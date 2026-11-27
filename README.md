@@ -19,7 +19,17 @@ configurations can be installed directly from any Git repository.
 See [Bundles](https://github.com/Dark-Alex-17/coyote/wiki/Bundles) to learn how to create, install, and share Coyote bundles.
 
 
+![Coyote's TUI](https://raw.githubusercontent.com/wiki/Dark-Alex-17/coyote/images/tui/hero.gif)
+
+Everything in the TUI also works in the REPL (`coyote --repl`, or `ui: repl` in the config), for anyone who prefers the
+original AIChat look or a line-based prompt, so it comes down to personal preference.
+
+<details>
+<summary>Prefer the REPL? Here it is running an agent.</summary>
+
 ![Agent example](https://raw.githubusercontent.com/wiki/Dark-Alex-17/coyote/images/agents/sql.gif)
+
+</details>
 
 Coming from [AIChat](https://github.com/sigoden/aichat)? Follow the [migration guide](https://github.com/Dark-Alex-17/coyote/wiki/AIChat-Migration) to get started.
 

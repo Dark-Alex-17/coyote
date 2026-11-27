@@ -1,0 +1,29 @@
+{
+  "replies": [
+    {
+      "match": "What tables",
+      "tool_calls": [{"name": "list_tables", "arguments": {}}]
+    },
+    {
+      "match_tool": "customers",
+      "pace_ms": 25,
+      "text": "The database has two tables: **customers** and **orders**."
+    },
+    {
+      "match": "top 3 customers",
+      "tool_calls": [
+        {
+          "name": "read_query",
+          "arguments": {
+            "query": "SELECT c.name, SUM(o.total) AS spend FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.id ORDER BY spend DESC LIMIT 3"
+          }
+        }
+      ]
+    },
+    {
+      "match_tool": "spend",
+      "pace_ms": 25,
+      "text": "| Customer | Total spend |\n|---|---|\n| Chloe Martin | 328.00 |\n| Ada Park | 200.50 |\n| Ben Okafor | 141.90 |\n\nChloe Martin spent the most, mostly on one large order."
+    }
+  ]
+}

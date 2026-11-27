@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""A scripted OpenAI-compatible chat endpoint for recording the TUI demos.
+
+Serves POST .../chat/completions, streamed (SSE) when the request asks for
+it and as one JSON message otherwise, POST .../embeddings and GET
+.../models. The wire format follows the test fake in tests/common/fake_llm.rs.
+An embedding is a hashed bag of words, so the same text always gets the same
+vector and texts that share words land close together.
+
+Replies come from a scenario file:
+
+    {
+      "model": "demo-model",
+      "replies": [
+        {"match": "fizzbuzz", "text": "Here is ..."},
+        {"match": "run the tests", "tool_calls": [{"name": "run_tests", "arguments": {}}]},
+        {"match_tool": "passed", "text": "All green.", "delay_ms": 500}
+      ]
+    }
+
+A request is answered with the first unused reply whose `match` is a
+substring of the last user message or whose `match_tool` is a substring of
+the last tool result, whichever the request ends with. With no such reply
+the first unused reply without either key is taken, in file order. A reply
+with "repeat": true stays available after use. `delay_ms` holds the answer
+back before the first byte, and `pace_ms` (default 20) spaces the word-sized
+chunks of a streamed text reply.
+
+The log gets a `request` and a `reply` line per chat request. A request no
+reply fits is answered with a fixed fallback text and logged as
+`reply <FALLBACK>`, and on SIGTERM every reply that was never used is logged
+as an `unused` line; record.sh fails the tape on either.
+
+record.sh adds the scenario's optional "config" string (YAML) to the demo
+config.yaml, where its top-level keys replace the same keys of the shared
+config; this server ignores it.
+
+Usage: mock_llm.py --scenario <file> --port-file <file> [--log <file>]
+"""
+
+import argparse
+import hashlib
+import itertools
+import json
+import math
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DEFAULT_PACE_MS = 20
+FALLBACK_TEXT = "mock llm: no reply scripted"
+EMBEDDING_DIMENSIONS = 64
+
+
+class Scenario:
+    def __init__(self, path):
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        self.model = data.get("model", "demo-model")
+        self.replies = data.get("replies", [])
+        self.used = [False] * len(self.replies)
+        self.lock = threading.Lock()
+        self.call_ids = itertools.count(1)
+
+    def pick(self, messages):
+        last = messages[-1] if messages else {}
+        role = last.get("role")
+        text = content_text(last.get("content"))
+        if role != "tool":
+            text = content_text(last_with_role(messages, "user").get("content"))
+        key = "match_tool" if role == "tool" else "match"
+        with self.lock:
+            for i, reply in enumerate(self.replies):
+                if self.available(i) and key in reply and reply[key] in text:
+                    return self.take(i)
+            for i, reply in enumerate(self.replies):
+                if self.available(i) and "match" not in reply and "match_tool" not in reply:
+                    return self.take(i)
+        return None
+
+    def available(self, i):
+        return not self.used[i] or self.replies[i].get("repeat")
+
+    def take(self, i):
+        reply = self.replies[i]
+        self.used[i] = True
+        return reply
+
+    def unused(self):
+        with self.lock:
+            return [reply for reply, used in zip(self.replies, self.used) if not used]
+
+    def tool_calls(self, reply):
+        calls = []
+        for call in reply.get("tool_calls", []):
+            arguments = call.get("arguments", {})
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments)
+            with self.lock:
+                call_id = f"call_{next(self.call_ids)}"
+            calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": arguments},
+                }
+            )
+        return calls
+
+
+def last_with_role(messages, role):
+    for message in reversed(messages):
+        if message.get("role") == role:
+            return message
+    return {}
+
+
+def content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return ""
+
+
+def word_chunks(text):
+    return re.findall(r"\s*\S+|\s+", text)
+
+
+def embed(text):
+    vector = [0.0] * EMBEDDING_DIMENSIONS
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        digest = hashlib.sha256(word.encode()).digest()
+        vector[digest[0] % EMBEDDING_DIMENSIONS] += 1.0 if digest[1] % 2 else -1.0
+    norm = math.sqrt(sum(v * v for v in vector)) or 1.0
+    return [v / norm for v in vector]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    scenario = None
+    log_file = None
+
+    def log_message(self, format, *args):
+        if self.log_file:
+            self.log_file.write("%s\n" % (format % args))
+            self.log_file.flush()
+
+    def log_body(self, body, reply):
+        if self.log_file:
+            messages = body.get("messages") or [{}]
+            last = messages[-1]
+            asked = "%s: %s" % (last.get("role"), content_text(last.get("content"))[:200])
+            if reply is None:
+                summary = "<FALLBACK>"
+            else:
+                summary = json.dumps({k: v for k, v in reply.items() if k != "text"})
+            self.log_file.write("request %s\nreply %s\n" % (json.dumps(asked), summary))
+            self.log_file.flush()
+
+    def do_GET(self):
+        if not self.path.rstrip("/").endswith("/models"):
+            self.send_plain(404, "not found")
+            return
+        body = {
+            "object": "list",
+            "data": [{"id": self.scenario.model, "object": "model", "owned_by": "demo"}],
+        }
+        self.send_json(body)
+
+    def do_POST(self):
+        embeddings = self.path.endswith("/embeddings")
+        if not embeddings and not self.path.endswith("/chat/completions"):
+            self.send_plain(404, "not found")
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError as err:
+            self.send_plain(400, f"body is not JSON: {err}")
+            return
+        if embeddings:
+            self.send_embeddings(body)
+            return
+        reply = self.scenario.pick(body.get("messages", []))
+        self.log_body(body, reply)
+        if reply is None:
+            reply = {"text": FALLBACK_TEXT}
+        time.sleep(reply.get("delay_ms", 0) / 1000)
+        calls = self.scenario.tool_calls(reply)
+        if body.get("stream") is True:
+            self.send_stream(reply, calls)
+        else:
+            self.send_message(reply, calls)
+
+    def send_embeddings(self, body):
+        texts = body.get("input", [])
+        if isinstance(texts, str):
+            texts = [texts]
+        self.log_message("embeddings for %d texts", len(texts))
+        self.send_json(
+            {
+                "object": "list",
+                "model": body.get("model", ""),
+                "data": [
+                    {"object": "embedding", "index": i, "embedding": embed(text)}
+                    for i, text in enumerate(texts)
+                ],
+            }
+        )
+
+    def send_message(self, reply, calls):
+        if calls:
+            message = {"role": "assistant", "content": None, "tool_calls": calls}
+            finish_reason = "tool_calls"
+        else:
+            message = {"role": "assistant", "content": reply.get("text", "")}
+            finish_reason = "stop"
+        self.send_json(
+            {
+                "id": "demo",
+                "object": "chat.completion",
+                "model": self.scenario.model,
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            }
+        )
+
+    def send_stream(self, reply, calls):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if calls:
+            deltas = [{"tool_calls": [dict(call, index=i)]} for i, call in enumerate(calls)]
+            finish_reason = "tool_calls"
+        else:
+            deltas = [{"content": chunk} for chunk in word_chunks(reply.get("text", ""))]
+            finish_reason = "stop"
+        pace = reply.get("pace_ms", DEFAULT_PACE_MS) / 1000
+        try:
+            for delta in deltas:
+                self.write_frame({"choices": [{"index": 0, "delta": delta}]})
+                time.sleep(pace)
+            self.write_frame({"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]})
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def write_frame(self, frame):
+        self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode())
+        self.wfile.flush()
+
+    def send_json(self, body):
+        payload = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(payload)
+
+    def send_plain(self, status, text):
+        payload = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(payload)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--scenario", required=True)
+    parser.add_argument("--port-file", required=True)
+    parser.add_argument("--log")
+    args = parser.parse_args()
+
+    Handler.scenario = Scenario(args.scenario)
+    if args.log:
+        Handler.log_file = open(args.log, "a", encoding="utf-8")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    with open(args.port_file + ".part", "w", encoding="utf-8") as f:
+        f.write(str(server.server_address[1]))
+    # record.sh polls for the port file, so it must appear complete.
+    os.replace(args.port_file + ".part", args.port_file)
+    try:
+        server.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    if Handler.log_file:
+        for reply in Handler.scenario.unused():
+            summary = {k: v for k, v in reply.items() if k != "text"}
+            Handler.log_file.write("unused %s\n" % json.dumps(summary))
+        Handler.log_file.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

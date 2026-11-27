@@ -1,0 +1,284 @@
+//! Opt-in doc lint for the TUI screenshots and gifs: the recording scripts in
+//! `scripts/record-demos/`, the README hero image, and the wiki pages that show
+//! them.
+//!
+//! The repo-only checks (every tape has a scenario and the reverse, the README
+//! hero) always run. The wiki half runs only when `COYOTE_WIKI_DIR` points at a
+//! coyote.wiki checkout; a relative value is resolved against the crate root:
+//!
+//! ```sh
+//! COYOTE_WIKI_DIR=../coyote.wiki cargo test --test tui_docs_media
+//! ```
+
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const WIKI_DIR: &str = "COYOTE_WIKI_DIR";
+const HERO: &str = "images/tui/hero.gif";
+/// Pages that show no TUI picture by design: themes need third-party
+/// downloads, and the others show no REPL.
+const NO_TUI_PAGES: [&str; 3] = ["Themes.md", "Shell-Integrations.md", "Clients.md"];
+/// REPL images with no TUI twin by design: `!<command>` hands the terminal
+/// to the shell, and Bash-Prompt-Helpers shows one prompt-modal gif up top
+/// for all of its per-helper REPL stills.
+const NO_TUI_IMAGES: [&str; 2] = ["images/repl/command-passthrough.png", "images/tools/prompt-utils-"];
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read(path: impl AsRef<Path>) -> String {
+    let path = path.as_ref();
+    fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+}
+
+fn wiki_dir() -> Option<PathBuf> {
+    let value = env::var_os(WIKI_DIR)
+        .map(|value| value.to_string_lossy().trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(value) = value else {
+        eprintln!("skipping: {WIKI_DIR} unset; point it at a coyote.wiki checkout");
+        return None;
+    };
+    let dir = repo_root().join(value);
+    assert!(
+        dir.join("TUI.md").is_file(),
+        "{WIKI_DIR}={} has no TUI.md; point it at a coyote.wiki checkout",
+        dir.display()
+    );
+    Some(dir)
+}
+
+fn demos() -> PathBuf {
+    repo_root().join("scripts").join("record-demos")
+}
+
+fn stems(dir: &Path, ext: &str) -> BTreeSet<String> {
+    fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("list {}: {err}", dir.display()))
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path.extension()? != ext {
+                return None;
+            }
+            Some(path.file_stem()?.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// The wiki-relative image paths every tape writes, per the naming rule:
+/// `<area>--<name>` lands as `images/<area>/tui-<file>`, any other tape as
+/// `images/tui/<file>`.
+fn recorded_images() -> BTreeSet<String> {
+    let mut images = BTreeSet::new();
+    for tape in stems(&demos().join("tapes"), "tape") {
+        let text = read(demos().join("tapes").join(format!("{tape}.tape")));
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(cmd), Some(file)) = (parts.next(), parts.next()) else { continue };
+            if !matches!(cmd, "Output" | "Screenshot") {
+                continue;
+            }
+            let file = file.trim_matches('"');
+            if !(file.ends_with(".gif") || file.ends_with(".png")) {
+                continue;
+            }
+            let dest = match tape.split_once("--") {
+                Some((area, _)) => format!("images/{area}/tui-{file}"),
+                None => format!("images/tui/{file}"),
+            };
+            images.insert(dest);
+        }
+    }
+    images
+}
+
+/// Image targets in markdown, normalised to wiki-relative paths, in order,
+/// with their line numbers.
+fn image_refs(text: &str) -> Vec<(usize, String)> {
+    let raw = "https://raw.githubusercontent.com/wiki/Dark-Alex-17/coyote/";
+    let mut refs = Vec::new();
+    for (no, line) in text.lines().enumerate() {
+        let mut rest = line;
+        while let Some(at) = rest.find("![") {
+            rest = &rest[at + 2..];
+            let Some(open) = rest.find("](") else { break };
+            let after = &rest[open + 2..];
+            let Some(close) = after.find(')') else { break };
+            let target = after[..close].split_whitespace().next().unwrap_or("");
+            let target = target.strip_prefix(raw).unwrap_or(target);
+            let target = target.trim_start_matches("./").to_string();
+            refs.push((no + 1, target));
+            rest = &after[close..];
+        }
+    }
+    refs
+}
+
+fn is_tui(path: &str) -> bool {
+    path.starts_with("images/tui/") || path.rsplit('/').next().is_some_and(|f| f.starts_with("tui-"))
+}
+
+fn pages(wiki: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = fs::read_dir(wiki)
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            (path.extension()? == "md")
+                .then(|| (path.file_name().unwrap().to_string_lossy().into_owned(), read(&path)))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn every_tape_has_a_scenario_and_every_scenario_a_tape() {
+    let tapes = stems(&demos().join("tapes"), "tape");
+    let scenarios = stems(&demos().join("scenarios"), "json");
+    assert!(!tapes.is_empty(), "no tapes in scripts/record-demos/tapes");
+    assert_eq!(tapes, scenarios, "tapes and scenarios must pair up by name");
+    for name in &scenarios {
+        let text = read(demos().join("scenarios").join(format!("{name}.json")));
+        assert!(text.trim_start().starts_with(['[', '{']), "{name}.json is not JSON");
+    }
+}
+
+#[test]
+fn record_script_says_how_to_rerun_it() {
+    let script = read(demos().join("record.sh"));
+    assert!(script.contains("# Usage:"), "record.sh has no usage comment");
+    assert!(script.contains("--wiki"), "record.sh usage does not name --wiki");
+    let contributing = read(repo_root().join("CONTRIBUTING.md"));
+    assert!(
+        contributing.contains("scripts/record-demos/record.sh --wiki"),
+        "CONTRIBUTING.md does not show the record.sh command"
+    );
+}
+
+#[test]
+fn readme_leads_with_the_tui_and_keeps_the_repl_as_the_alternative() {
+    let readme = read(repo_root().join("README.md"));
+    let refs = image_refs(&readme);
+    let first = refs
+        .iter()
+        .find(|(_, target)| target.starts_with("images/"))
+        .expect("README shows no wiki image");
+    assert_eq!(first.1, HERO, "README's first picture must be the TUI hero");
+    let hero_at = readme.find(HERO).unwrap();
+    let repl_at = readme.find("images/agents/sql.gif").expect("README dropped the REPL gif");
+    assert!(hero_at < repl_at, "the REPL gif comes before the TUI hero");
+    let between = &readme[hero_at..repl_at];
+    for needle in ["--repl", "ui: repl", "AIChat", "preference"] {
+        assert!(between.contains(needle), "README's TUI/REPL sentence lacks {needle:?}");
+    }
+    assert_eq!(
+        readme.matches("personal preference").count(),
+        1,
+        "README states the TUI/REPL equivalence more than once"
+    );
+}
+
+#[test]
+fn every_recorded_image_is_on_the_wiki_and_shown_on_a_page() {
+    let Some(wiki) = wiki_dir() else { return };
+    let mut shown: BTreeSet<String> = BTreeSet::new();
+    for (_, text) in pages(&wiki) {
+        shown.extend(image_refs(&text).into_iter().map(|(_, p)| p));
+    }
+    shown.extend(image_refs(&read(repo_root().join("README.md"))).into_iter().map(|(_, p)| p));
+    let recorded = recorded_images();
+    assert!(recorded.contains(HERO), "no tape records the README hero");
+    for image in &recorded {
+        assert!(wiki.join(image).is_file(), "a tape records {image} but the wiki lacks it");
+        assert!(shown.contains(image), "{image} is recorded but no page shows it");
+    }
+    for image in shown.iter().filter(|p| is_tui(p)) {
+        assert!(recorded.contains(image), "{image} is shown but no tape records it");
+        assert!(wiki.join(image).is_file(), "{image} is shown but missing from the wiki");
+    }
+}
+
+#[test]
+fn tui_page_shows_every_listed_area_in_its_section() {
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join("TUI.md"));
+    let mut heading = String::new();
+    let mut placed: Vec<(String, String)> = Vec::new();
+    for line in page.lines() {
+        if line.starts_with('#') {
+            heading = line.trim_start_matches('#').trim().to_string();
+        }
+        for (_, target) in image_refs(line) {
+            placed.push((heading.clone(), target));
+        }
+    }
+    let expect = [
+        ("Layout", "images/tui/main-screen.png"),
+        ("Layout", "images/tui/todo.gif"),
+        ("Key help", "images/tui/help.png"),
+        ("Composer", "images/tui/multiline.gif"),
+        ("Command palette", "images/tui/palette.gif"),
+        ("Transcript rows", "images/tui/tool-fold.gif"),
+        ("Diagrams", "images/tui/diagrams.gif"),
+        ("Charts", "images/tui/chart.png"),
+        ("Math", "images/tui/math.png"),
+        ("Rewind", "images/tui/sessions.gif"),
+        ("Tasks pop-up", "images/tui/tasks.png"),
+        ("Transcript view", "images/tui/pager-copy.gif"),
+        ("Transcript view", "images/tui/threads-tasks.gif"),
+    ];
+    for (section, image) in expect {
+        assert!(
+            placed.iter().any(|(h, t)| h == section && t == image),
+            "TUI.md does not show {image} under {section:?}; placed: {placed:?}"
+        );
+    }
+}
+
+#[test]
+fn tui_and_repl_pages_state_the_equivalence() {
+    let Some(wiki) = wiki_dir() else { return };
+    for page in ["TUI.md", "REPL.md"] {
+        let text = read(wiki.join(page));
+        let intro: String = text.lines().take(30).collect::<Vec<_>>().join("\n");
+        for needle in ["--repl", "ui: repl", "AIChat", "personal preference"] {
+            assert!(intro.contains(needle), "{page}'s opening lacks {needle:?}");
+        }
+    }
+}
+
+#[test]
+fn every_repl_image_has_its_tui_twin_shown_first() {
+    let Some(wiki) = wiki_dir() else { return };
+    let mut missing = Vec::new();
+    for (name, text) in pages(&wiki) {
+        if NO_TUI_PAGES.contains(&name.as_str()) {
+            continue;
+        }
+        let refs = image_refs(&text);
+        // Each REPL image needs a TUI image within the few lines before it,
+        // or sits right under a REPL image that has one.
+        let mut last_tui: Option<usize> = None;
+        let mut last_paired: Option<usize> = None;
+        for (line, target) in &refs {
+            if is_tui(target) {
+                last_tui = Some(*line);
+                continue;
+            }
+            if NO_TUI_IMAGES.iter().any(|skip| target.starts_with(skip)) {
+                continue;
+            }
+            let near_tui = last_tui.is_some_and(|t| line - t <= 8 && last_paired.is_none_or(|p| p < t));
+            let chained = last_paired.is_some_and(|p| p + 1 == *line);
+            if near_tui || chained {
+                last_paired = Some(*line);
+            } else {
+                missing.push(format!("{name}:{line} {target}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "REPL images with no TUI image right before them: {missing:#?}");
+}

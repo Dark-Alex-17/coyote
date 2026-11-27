@@ -1,0 +1,4 @@
+{
+  "config": "document_loaders:\n  git: 'git-files-json $1'\n",
+  "replies": []
+}

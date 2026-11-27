@@ -1,0 +1,9 @@
+{
+  "replies": [
+    {
+      "match": "Review this plan",
+      "pace_ms": 20,
+      "text": "The order works, with one change:\n\n1. **Parse first, then render**, as you have it: the renderer only sees blocks.\n2. Write the `parse` tests *before* the table output."
+    }
+  ]
+}

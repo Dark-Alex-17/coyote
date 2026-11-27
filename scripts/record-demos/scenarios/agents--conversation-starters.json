@@ -1,0 +1,18 @@
+{
+  "replies": [
+    {
+      "match": "How many orders",
+      "tool_calls": [
+        {
+          "name": "read_query",
+          "arguments": {"query": "SELECT COUNT(*) AS orders FROM orders WHERE shipped LIKE '2024-05-%'"}
+        }
+      ]
+    },
+    {
+      "match_tool": "orders",
+      "pace_ms": 25,
+      "text": "**8 orders** shipped in May."
+    }
+  ]
+}
