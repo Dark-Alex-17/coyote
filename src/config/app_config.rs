@@ -1287,36 +1287,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn load_envs_overrides_tui_chart_hint() {
-        let env_name = get_env_name("tui_chart_hint");
-        assert_eq!(env_name, "COYOTE_TUI_CHART_HINT");
-        let prev = env::var_os(&env_name);
-
-        let mut app = AppConfig::default();
-
-        unsafe { env::set_var(&env_name, "true") };
-        app.load_envs();
-        assert!(app.tui_chart_hint);
-
-        unsafe { env::set_var(&env_name, "false") };
-        app.load_envs();
-        assert!(!app.tui_chart_hint);
-
-        unsafe { env::remove_var(&env_name) };
-        app.tui_chart_hint = true;
-        app.load_envs();
-        assert!(app.tui_chart_hint);
-
-        unsafe {
-            match prev {
-                Some(v) => env::set_var(&env_name, v),
-                None => env::remove_var(&env_name),
-            }
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn load_envs_overrides_sync_models_ttl_hours() {
         let env_name = get_env_name("sync_models_ttl_hours");
         let prev = env::var_os(&env_name);
@@ -1338,6 +1308,29 @@ mod tests {
                 None => env::remove_var(&env_name),
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_overrides_tui_chart_hint() {
+        let env_name = get_env_name("tui_chart_hint");
+        assert_eq!(env_name, "COYOTE_TUI_CHART_HINT");
+        let mut app = AppConfig::default();
+
+        let on = crate::testing::EnvVarGuard::set(&env_name, "true");
+        app.load_envs();
+        assert!(app.tui_chart_hint);
+        drop(on);
+
+        let off = crate::testing::EnvVarGuard::set(&env_name, "false");
+        app.load_envs();
+        assert!(!app.tui_chart_hint);
+        drop(off);
+
+        let _unset = crate::testing::EnvVarGuard::unset(&env_name);
+        app.tui_chart_hint = true;
+        app.load_envs();
+        assert!(app.tui_chart_hint);
     }
 
     #[test]

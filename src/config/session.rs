@@ -4037,11 +4037,15 @@ last_run:
     /// must store the plain role prompt or its first request carries them
     /// twice.
     #[test]
+    #[serial]
     fn a_new_session_sends_the_prompt_additions_once() {
+        let _guard = crate::testing::TestConfigDirGuard::new("session-additions");
         let app = Arc::new(AppConfig {
             function_calling_support: true,
             auto_continue: true,
             inject_todo_instructions: true,
+            workspace_instructions: Some(false),
+            memory: Some(false),
             ..AppConfig::default()
         });
         let mut ctx = RequestContext::new(

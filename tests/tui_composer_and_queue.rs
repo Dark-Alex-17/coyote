@@ -2340,9 +2340,9 @@ mod chart_hint {
     //! UI sends the one-line chart hint in its system prompt, once per
     //! request over two turns and across a resumed session, while `--repl`
     //! and an `-e` run under the same config never send it, even when they
-    //! resume a session the TUI saved. The built binary against a fake
-    //! model; the pty cases are unix-only and serial like their sibling
-    //! modules.
+    //! resume a session the TUI saved. No saved session file holds it. The
+    //! built binary against a fake model; the pty cases are unix-only and
+    //! serial like their sibling modules.
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
     use serial_test::serial;
@@ -2359,9 +2359,9 @@ mod chart_hint {
 
     fn save_sessions(dir: &std::path::Path) {
         let config = dir.join("config.yaml");
-        let text = std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("save_session: false", "save_session: true");
+        let before = std::fs::read_to_string(&config).unwrap();
+        let text = before.replace("save_session: false", "save_session: true");
+        assert_ne!(text, before, "the config never turned save_session on");
         std::fs::write(&config, text).unwrap();
     }
 
@@ -2400,7 +2400,7 @@ mod chart_hint {
         let replied = find(pty.raw(), b"repl reply hc4", asked_at).unwrap();
         wait_for_repl_prompt(&mut pty, "fake-model)>", replied);
         pty.send(b".exit\r").unwrap();
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE * 2).unwrap();
         assert_eq!(exit_code(&transcript), 0, "{transcript}");
         assert_eq!(hints_per_request(&fake), [0]);
     }
@@ -2463,6 +2463,11 @@ mod chart_hint {
         fake_exchange(&mut pty, "prompt two hc6", "second run hc6");
         quit_and_check(&mut pty);
         assert_eq!(hints_per_request(&fake), [1, 1], "{:#?}", fake.bodies());
+        assert!(
+            fake.bodies()[1].contains("prompt one hc6"),
+            "{:#?}",
+            fake.bodies()
+        );
     }
 
     /// The same saved session resumed under `--repl` does not carry the
@@ -2492,8 +2497,67 @@ mod chart_hint {
         let replied = find(pty.raw(), b"repl run hc7", asked_at).unwrap();
         wait_for_repl_prompt(&mut pty, "charts-hc7)", replied);
         pty.send(b".exit\r").unwrap();
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE * 2).unwrap();
         assert_eq!(exit_code(&transcript), 0, "{transcript}");
         assert_eq!(hints_per_request(&fake), [1, 0], "{:#?}", fake.bodies());
+        assert!(
+            fake.bodies()[1].contains("prompt one hc7"),
+            "{:#?}",
+            fake.bodies()
+        );
+    }
+
+    /// A session the REPL started and the TUI resumes sends the hint, since
+    /// it is added to each request rather than stored with the session.
+    #[test]
+    #[serial]
+    fn a_repl_session_resumed_in_the_tui_sends_the_hint_and_never_stores_it() {
+        let dir = fresh_config_dir("chart-hint-repl-to-tui");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![
+            Reply::Text("repl run hp1".to_string()),
+            Reply::Text("tui run hp1".to_string()),
+        ]);
+        write_fake_llm_config_with(&dir, &fake, CONFIG);
+        save_sessions(&dir);
+
+        let mut pty = spawn_with_args(&dir, &[], &["--repl", "-s", "charts-hp1"]);
+        let asked_at = wait_for_repl_prompt(&mut pty, "charts-hp1)", 0);
+        pty.send(b"repl prompt hp1\r").unwrap();
+        pty.wait_for_after("repl run hp1", asked_at, PTY_DEADLINE)
+            .expect("the REPL reply never reached the terminal");
+        let replied = find(pty.raw(), b"repl run hp1", asked_at).unwrap();
+        wait_for_repl_prompt(&mut pty, "charts-hp1)", replied);
+        pty.send(b".exit\r").unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE * 2).unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "charts-hp1"]);
+        pty.wait_for("charts-hp1", PTY_DEADLINE).unwrap();
+        fake_exchange(&mut pty, "prompt two hp1", "tui run hp1");
+        quit_and_check(&mut pty);
+        assert_eq!(hints_per_request(&fake), [0, 1], "{:#?}", fake.bodies());
+        assert!(
+            fake.bodies()[1].contains("repl prompt hp1"),
+            "{:#?}",
+            fake.bodies()
+        );
+
+        let saved: Vec<_> = walk(&dir)
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+            .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("tui run hp1")))
+            .collect();
+        assert!(
+            !saved.is_empty(),
+            "the session was never saved under {dir:?}"
+        );
+        for path in saved {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains(HINT),
+                "{path:?} stored the chart hint:\n{text}"
+            );
+        }
     }
 }

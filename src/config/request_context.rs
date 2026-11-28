@@ -9754,8 +9754,8 @@ mod tests {
         assert_eq!(extracted.reasoning_effort(), Some("low".to_string()));
     }
 
-    /// The chart hint is added to the outgoing request only; a role prompt
-    /// that carried it would be stored by a new session.
+    /// A session stores its System row from the extracted role, so the hint
+    /// stays out of it and `Input::build_messages` adds it per request.
     #[test]
     #[serial]
     fn the_role_prompt_never_carries_the_chart_hint() {
@@ -9774,7 +9774,7 @@ mod tests {
             !ctx.extract_role(&app)
                 .unwrap()
                 .prompt()
-                .contains("```chart")
+                .contains(crate::config::input::TUI_CHART_HINT)
         );
     }
 
