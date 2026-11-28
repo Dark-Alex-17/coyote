@@ -1978,9 +1978,7 @@ fn no_edited_doc_or_this_lint_carries_a_planning_label() {
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
-/// Every edited section and row is ASCII. Separately, as a structure check,
-/// each Hooks.md turn and session row points at the footnote exactly once;
-/// the marker is ASCII and gets no exemption from the ASCII check.
+/// Every edited section and row is ASCII.
 #[test]
 fn edited_prose_is_ascii() {
     assert!(!run_command_description().is_empty());
@@ -1988,13 +1986,6 @@ fn edited_prose_is_ascii() {
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
     for (label, text) in edited_texts(&wiki) {
-        if label.starts_with(HOOKS_ROWS_LABEL) {
-            assert_eq!(
-                text.matches(ROLE_FOOTNOTE_MARKER).count(),
-                1,
-                "{label} carries exactly one {ROLE_FOOTNOTE_MARKER} footnote marker"
-            );
-        }
         for (i, line) in text.lines().enumerate() {
             if let Some(c) = line.chars().find(|c| !c.is_ascii()) {
                 hits.push(format!("{label} line {}: U+{:04X}", i + 1, c as u32));
@@ -2002,6 +1993,34 @@ fn edited_prose_is_ascii() {
         }
     }
     assert!(hits.is_empty(), "{}", hits.join("\n"));
+}
+
+/// Each Hooks.md turn and session row puts the marker once, right after
+/// `COYOTE_ROLE`, and the footnote it points at sits below the table.
+#[test]
+fn hooks_footnoted_rows_point_at_the_role_footnote() {
+    let Some(wiki) = wiki_dir() else { return };
+    let on_role = format!("`COYOTE_ROLE`&nbsp;{ROLE_FOOTNOTE_MARKER}");
+    let rows: Vec<(String, String)> = edited_rows(&wiki)
+        .into_iter()
+        .filter(|(label, _)| label.starts_with(HOOKS_ROWS_LABEL))
+        .collect();
+    assert!(!rows.is_empty(), "no {HOOKS_ROWS_LABEL} found");
+    for (label, text) in rows {
+        assert_eq!(
+            text.matches(ROLE_FOOTNOTE_MARKER).count(),
+            1,
+            "{label} carries exactly one {ROLE_FOOTNOTE_MARKER} footnote marker"
+        );
+        assert!(text.contains(&on_role), "{label} puts {on_role}");
+    }
+    let footnote = format!("{ROLE_FOOTNOTE_MARKER} Every");
+    assert!(
+        read(wiki.join("Hooks.md"))
+            .lines()
+            .any(|line| line.starts_with(&footnote)),
+        "Hooks.md has a line starting with {footnote:?}"
+    );
 }
 
 /// The `# Sessions` section says where a workspace session for an agent

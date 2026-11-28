@@ -145,7 +145,7 @@ Sessions and REPL pages. Every other tape writes to `images/tui/`. The wiki lint
 the key help runs with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --bin coyote keys::`. The recording setup itself (every
 tape has a scenario, the README hero, the leak checks in `scripts/record-demos/leak_scan.sh`, and every recorded image is
 on a wiki page next to its REPL twin) is checked with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_docs_media`.
-That every wiki page is plain ASCII is checked with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test wiki_ascii`.
+Wiki pages are plain ASCII; `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test wiki_ascii` checks every page.
 
 ### CI/CD Testing with Act
 If you also are planning on testing out your changes before pushing them with [Act](https://github.com/nektos/act), you will need to set up `act`,

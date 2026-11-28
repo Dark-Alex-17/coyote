@@ -84,7 +84,14 @@ fn non_ascii_hits(label: &str, bytes: &[u8]) -> Vec<String> {
 #[test]
 fn every_wiki_page_is_ascii() {
     let Some(wiki) = wiki_dir() else { return };
-    let hits: Vec<String> = markdown_files(&wiki)
+    let files = markdown_files(&wiki);
+    assert!(
+        files.iter().any(|path| path.ends_with(PAGE)) && files.len() > 10,
+        "the walk of {} found {} pages; expected {PAGE} and more than 10",
+        wiki.display(),
+        files.len()
+    );
+    let hits: Vec<String> = files
         .iter()
         .flat_map(|path| {
             let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
