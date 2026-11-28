@@ -11,6 +11,7 @@ Show
 
 Sleep 800ms
 Type "."
+Wait+Screen /Use an agent/
 Sleep 1500ms
 Tab
 Sleep 700ms
@@ -19,6 +20,7 @@ Sleep 700ms
 Tab
 Sleep 1s
 Type "ses"
+Wait+Screen /\.ses\s/
 Sleep 1500ms
 Tab
 Sleep 800ms

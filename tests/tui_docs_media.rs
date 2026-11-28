@@ -244,6 +244,197 @@ fn record_script_rejects_bad_arguments_before_touching_anything() {
     );
 }
 
+/// The user, `$HOME` and secret the leak scan runs under, so a planted dump
+/// can show them without the developer's own values reaching the test.
+#[cfg(unix)]
+const PLANTED_USER: &str = "quokkauser";
+#[cfg(unix)]
+const PLANTED_HOME: &str = "/opt/quokka-home";
+#[cfg(unix)]
+const PLANTED_SECRET: (&str, &str) = ("DEMO_ACCESS_TOKEN", "Zp9vQ2mXr7Lw");
+
+/// Sources leak_scan.sh the way record.sh does and scans the dump in `$2`
+/// and its whitespace-free copy, printing one finding per line.
+#[cfg(unix)]
+const LEAK_SCAN: &str = r#"set -euo pipefail
+here="$1" demo=/tmp/demo run=/tmp/coyote-demo.planted
+source "$here/leak_scan.sh"
+LC_ALL=C tr -d '[:space:]' < "$2" > "$2.squashed"
+dump_leaks "$2" "$2.squashed"
+"#;
+
+/// A clean environment with only the planted values and a PATH of the
+/// system dirs, which the scan needs for grep, tr and hostname.
+#[cfg(unix)]
+fn planted_bash() -> process::Command {
+    let mut bash = process::Command::new("/bin/bash");
+    bash.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("USER", PLANTED_USER)
+        .env("HOME", PLANTED_HOME)
+        .env(PLANTED_SECRET.0, PLANTED_SECRET.1);
+    bash
+}
+
+#[cfg(unix)]
+fn leak_findings(dump: &str) -> String {
+    let dir = TempDir::new("leak-scan");
+    let file = dir.0.join("dump.txt");
+    fs::write(&file, dump).unwrap();
+    let out = planted_bash()
+        .args(["-c", LEAK_SCAN, "leak-scan"])
+        .arg(demos())
+        .arg(&file)
+        .output()
+        .expect("run the leak scan");
+    assert!(out.status.success(), "the leak scan failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The string between the first `"` after `prefix` and the next `"`.
+fn quoted_after<'a>(text: &'a str, prefix: &str) -> &'a str {
+    let at = text
+        .find(prefix)
+        .unwrap_or_else(|| panic!("no {prefix:?} line"));
+    let rest = &text[at + prefix.len()..];
+    let rest = &rest[rest.find('"').expect("no opening quote") + 1..];
+    &rest[..rest.find('"').expect("no closing quote")]
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_refuses_every_kind_of_planted_leak() {
+    let host = planted_bash().args(["-c", "hostname -s"]).output().unwrap();
+    let host = String::from_utf8(host.stdout).unwrap().trim().to_string();
+    let tape = stems(&demos().join("tapes"), "tape")
+        .into_iter()
+        .find(|name| name.contains("--"))
+        .expect("no <area>--<name> tape");
+    let fallback = quoted_after(&read(demos().join("mock_llm.py")), "FALLBACK_TEXT = ").to_string();
+    let mut cases = vec![
+        ("key sk-proj1234\n".to_string(), "sk-".to_string()),
+        (
+            format!("token {}\n", "aB3".repeat(14)),
+            "a long key-like string".to_string(),
+        ),
+        (
+            format!("signed in as {PLANTED_USER}\n"),
+            "user name".to_string(),
+        ),
+        (
+            format!("cd {PLANTED_HOME}/notes\n"),
+            "your $HOME".to_string(),
+        ),
+        (
+            "saved to /Us\ners/alice/notes\n".to_string(),
+            "/Users/".to_string(),
+        ),
+        (format!("{tape}\n"), format!("the tape name {tape}")),
+        (
+            format!("{fallback}\n"),
+            "the mock model's fallback reply".to_string(),
+        ),
+        (
+            format!("export {}\n", PLANTED_SECRET.1),
+            "a secret from the environment".to_string(),
+        ),
+    ];
+    if host.len() >= 3 {
+        cases.push((format!("running on {host}\n"), "host name".to_string()));
+    } else {
+        eprintln!("skipping the host name case: hostname -s gave {host:?}");
+    }
+    for (dump, finding) in cases {
+        let found = leak_findings(&dump);
+        assert!(
+            found.lines().any(|line| line == finding),
+            "the leak scan let {dump:?} through without {finding:?}; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_passes_a_clean_dump() {
+    let found = leak_findings("> What is a lexer?\nIt splits text into tokens.\n");
+    assert!(found.is_empty(), "a clean dump was refused for: {found:?}");
+}
+
+#[test]
+fn launcher_passes_only_the_pinned_env_and_demo_dirs() {
+    let script = read(demos().join("record.sh"));
+    let start = script
+        .find("exec env -i \\\\\n")
+        .expect("the launcher no longer runs env -i");
+    let body = &script[start..];
+    let body = &body[body.find('\n').unwrap() + 1..body.find("alt_keys.py").unwrap()];
+    let vars: Vec<(&str, &str)> = body
+        .lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .collect();
+    let names: Vec<&str> = vars.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [
+            "PATH",
+            "HOME",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "SHELL",
+            "EDITOR",
+            "VISUAL",
+            "COYOTE_CONFIG_DIR",
+            "COYOTE_CACHE_DIR",
+        ],
+        "the launcher's env -i list changed"
+    );
+    let conf = quoted_after(&script, "\ndemo=/tmp/demo\nconf=").to_string();
+    for (name, value) in vars {
+        if !matches!(name, "HOME" | "COYOTE_CONFIG_DIR" | "COYOTE_CACHE_DIR") {
+            continue;
+        }
+        let value = value
+            .trim_end_matches('\\')
+            .trim()
+            .trim_matches('\'')
+            .replace("$conf", &conf)
+            .replace("$demo", "/tmp/demo");
+        assert!(
+            value == "/tmp/demo" || value.starts_with("/tmp/demo/"),
+            "the launcher's {name} is {value}, outside /tmp/demo"
+        );
+    }
+}
+
+#[test]
+fn record_script_and_mock_agree_on_the_log_markers() {
+    let mock = read(demos().join("mock_llm.py"));
+    let record = read(demos().join("record.sh"));
+    let scan = read(demos().join("leak_scan.sh"));
+    assert_eq!(
+        quoted_after(&mock, "FALLBACK_TEXT = "),
+        quoted_after(&scan, "fallback_text="),
+        "leak_scan.sh looks for a different fallback reply than the mock sends"
+    );
+    for (mock_side, record_side) in [
+        (r#"summary = "<FALLBACK>""#, "grep -q '^reply <FALLBACK>'"),
+        (r#"\nreply %s\n"#, "grep -q '^reply <FALLBACK>'"),
+        (r#""unused %s\n""#, "grep -q '^unused '"),
+        (r#"+ "done\n""#, "grep -q '^done$'"),
+    ] {
+        assert!(
+            mock.contains(mock_side),
+            "mock_llm.py no longer writes {mock_side:?}"
+        );
+        assert!(
+            record.contains(record_side),
+            "record.sh no longer checks {record_side:?}"
+        );
+    }
+}
+
 #[test]
 fn every_tape_has_a_scenario_and_every_scenario_a_tape() {
     let tapes = stems(&demos().join("tapes"), "tape");

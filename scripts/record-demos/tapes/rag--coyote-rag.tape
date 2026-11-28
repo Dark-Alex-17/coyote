@@ -3,11 +3,13 @@ Output coyote-rag.txt
 Set TypingSpeed 35ms
 
 Hide
+Type "unset PROMPT_COMMAND"
+Enter
 Type "PS1='> '"
 Enter
 Type "clear"
 Enter
-Wait+Line />$/
+Wait+Line /^>$/
 Show
 
 Sleep 500ms

@@ -108,7 +108,9 @@ release binary from `cargo build --release`. The `agents--sql` and `agents--conv
 replays a scripted model from `scripts/record-demos/scenarios/` in a throwaway config dir. Coyote starts under `env -i`
 and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `SHELL`, `EDITOR`, `VISUAL`, `COYOTE_CONFIG_DIR` and
 `COYOTE_CACHE_DIR`, all set by the script. Its `PATH` is the demo bin dir, then the dirs that hold `git`, `sqlite3` and
-`python3` on your `PATH`, then `/usr/bin:/bin:/usr/sbin:/sbin`.
+`python3` on your `PATH`, then `/usr/bin:/bin:/usr/sbin:/sbin`. `vhs` and the shell it films also start under `env -i`,
+with only `TERM`, `LANG`, a `PATH` of the same shape that holds `vhs`, `ttyd` and `ffmpeg`, and a `HOME` whose shell rc
+files are empty.
 
 A tape fails if it makes no gif or png, if the model got a request no scripted reply fits, if a scripted reply went
 unused, or if the mock model had to be killed or its log lacks the closing `done` line. Each tape must also write a
@@ -140,8 +142,8 @@ folder, not the page name: `agents--todo-system` is shown on the TODO System pag
 Sessions and REPL pages. Every other tape writes to `images/tui/`. The wiki lint suites run with
 `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_wiki_docs`, and the check that the TUI page's Keys table matches
 the key help runs with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --bin coyote keys::`. The recording setup itself (every
-tape has a scenario, the README hero, and every recorded image is on a wiki page next to its REPL twin) is checked with
-`env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_docs_media`.
+tape has a scenario, the README hero, the leak checks in `scripts/record-demos/leak_scan.sh`, and every recorded image is
+on a wiki page next to its REPL twin) is checked with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_docs_media`.
 
 ### CI/CD Testing with Act
 If you also are planning on testing out your changes before pushing them with [Act](https://github.com/nektos/act), you will need to set up `act`,

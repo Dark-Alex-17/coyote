@@ -1,6 +1,6 @@
 Output vault-repl-commands.txt
 
-# The secrets are added in a first run that stays hidden, and the shot comes
+# The secrets are added in a first run that stays hidden, and the shots come
 # from a second run, so its screen starts clean.
 Hide
 Type "coyote-demo"
@@ -34,6 +34,15 @@ Wait+Screen /no session/
 Sleep 500ms
 Show
 
+Type ".vault "
+Wait+Screen /update/
+Sleep 1s
+Screenshot vault-repl-commands.png
+Sleep 500ms
+Ctrl+U
+Wait+Screen /Type a prompt or a \.command/
+Sleep 500ms
+
 Type ".vault list"
 Enter
 Wait+Screen /list\ndemo_db_password/
@@ -46,7 +55,7 @@ Type ".vault list"
 Enter
 Wait+Screen /list\nnotes_sync_token/
 Sleep 1s
-Screenshot vault-repl-commands.png
+Screenshot vault-list.png
 Sleep 500ms
 
 Hide

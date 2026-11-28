@@ -29,6 +29,9 @@ set -euo pipefail
 # here, so no key or setting of yours reaches it or its tools. That PATH is
 # /tmp/demo/bin, then the dirs your PATH has git, sqlite3 and python3 in,
 # then /usr/bin:/bin:/usr/sbin:/sbin.
+# vhs and the shell it films start under env -i too, with only PATH (the
+# same shape, with the dirs of vhs, ttyd and ffmpeg), TERM, LANG and a HOME
+# at /tmp/demo/.demo/home whose shell rc files are empty.
 #
 # The path is fixed, so the tapes run one at a time and only one recording
 # can run at once. The lock is a coyote-record-demos.<uid>.lock dir under
@@ -63,11 +66,12 @@ set -euo pipefail
 here="${BASH_SOURCE[0]%/*}"
 [[ "$here" != "${BASH_SOURCE[0]}" ]] || here=.
 here="$(cd "$here" && pwd)"
+# shellcheck source=leak_scan.sh
+source "$here/leak_scan.sh"
 repo="$(cd "$here/../.." && pwd)"
 binary="$repo/target/release/coyote"
 wiki="${COYOTE_WIKI_DIR:-$repo/../coyote.wiki}"
 max_gif_bytes=$((3 * 1024 * 1024))
-fallback_text="mock llm: no reply scripted"
 
 usage() {
   echo "Usage: $0 [--wiki <wiki dir>] [tape names...]"
@@ -138,7 +142,9 @@ mock_killed=""
 saved_clipboard=""
 
 # A mock that needs SIGKILL never logs its unused replies, so mock_killed
-# makes check_mock_log refuse the log instead of passing it.
+# makes check_mock_log refuse the log instead of passing it. It is set from
+# whether the mock outlived the grace period, because kill -9 also succeeds
+# on a mock that exited and has not been reaped yet.
 stop_mock() {
   local _
   if [[ -n "$mock_pid" ]]; then
@@ -147,8 +153,9 @@ stop_mock() {
       kill -0 "$mock_pid" 2> /dev/null || break
       sleep 0.1
     done
-    if kill -9 "$mock_pid" 2> /dev/null; then
+    if kill -0 "$mock_pid" 2> /dev/null; then
       mock_killed=1
+      kill -9 "$mock_pid" 2> /dev/null || true
     fi
     wait "$mock_pid" 2> /dev/null || true
     mock_pid=""
@@ -619,6 +626,18 @@ EOF
   esac
 }
 
+# Prints a PATH of the demo bin dir, then the dirs the named tools are in on
+# this PATH, then the system dirs.
+pinned_path() {
+  local system="/usr/bin:/bin:/usr/sbin:/sbin" path="$demo/bin" tool dir
+  for tool in "$@"; do
+    dir="$(command -v "$tool")" || continue
+    dir="$(dirname "$dir")"
+    [[ ":$path:$system:" == *":$dir:"* ]] || path="$path:$dir"
+  done
+  printf '%s\n' "$path:$system"
+}
+
 # The tapes start Coyote through this wrapper, so the environment it sets
 # never shows on screen. env -i drops everything else, keys and EDITOR and
 # SHELL included, and PATH holds only the demo bin dir, the dirs of git,
@@ -627,18 +646,14 @@ EOF
 # sends Ctrl+] and then the key for Alt+<key>), and it copies all of
 # Coyote's output into screen.log.
 write_launcher() {
-  local system="/usr/bin:/bin:/usr/sbin:/sbin" path="$demo/bin" tool dir
-  for tool in git sqlite3 python3; do
-    dir="$(command -v "$tool")" || continue
-    dir="$(dirname "$dir")"
-    [[ ":$path:$system:" == *":$dir:"* ]] || path="$path:$dir"
-  done
+  local path
+  path="$(pinned_path git sqlite3 python3)"
   mkdir -p "$demo/bin"
   write_script "$demo/bin/coyote-demo" << EOF
 #!/usr/bin/env bash
 cd '$demo/work' || exit 1
 exec env -i \\
-  PATH='$path:$system' \\
+  PATH='$path' \\
   HOME='$demo' \\
   TERM=xterm-256color \\
   LANG=en_US.UTF-8 \\
@@ -667,8 +682,14 @@ record() {
   write_config "$conf" "$(cat "$meta/port")" "$here/scenarios/$name.json"
   fixtures "$name"
   cat "$here/settings.tape" "$here/tapes/$name.tape" > "$meta/run.tape"
+  # The filmed shell gets only what vhs, ttyd and ffmpeg need and a HOME
+  # whose rc files are empty, so nothing from your shell setup or
+  # environment can show in a gif.
+  mkdir -p "$meta/home"
+  touch "$meta/home/.bashrc" "$meta/home/.bash_profile" "$meta/home/.profile"
   echo "record.sh: recording $name"
-  (cd "$stage/$name" && PATH="$demo/bin:$PATH" vhs -q "$meta/run.tape") \
+  (cd "$stage/$name" && env -i PATH="$(pinned_path vhs ttyd ffmpeg)" TERM=xterm-256color \
+    LANG=en_US.UTF-8 HOME="$meta/home" vhs -q "$meta/run.tape") \
     || die "vhs failed on $name (mock log: $run/$name/.demo/mock.log)"
   stop_mock
   mv "$demo" "$run/$name"
@@ -704,85 +725,6 @@ optimise() {
       die "$(basename "$gif") is over 3 MB after optimising"
     fi
   done
-}
-
-# Values of the keys, tokens and passwords in this shell's environment, so a
-# dump that shows one of them fails the run. Short values are skipped because
-# they would match ordinary text.
-secret_values() {
-  local var
-  while IFS= read -r var; do
-    [[ ${#var} -ge 8 ]] && printf '%s\n' "$var"
-  done < <(env | grep -E '^[A-Za-z0-9_]*(API_KEY|TOKEN|SECRET|_KEY|PASSWORD|PASSWD|CREDENTIAL)[A-Za-z0-9_]*=' \
-    | cut -d= -f2-)
-}
-
-# Prints the text of the raw terminal output in $1. Cursor moves become line
-# breaks so text from different places on screen is not run together, and
-# colour changes are dropped so a word drawn in two colours stays whole.
-screen_text() {
-  python3 - "$1" << 'EOF'
-import re, sys
-data = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
-data = re.sub(r"\x1b\[[0-9;?]*m", "", data)
-data = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "\n", data)
-data = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)?", "", data)
-data = re.sub(r"\x1b[()][0-9A-Za-z]|\x1b.", "", data)
-sys.stdout.write(data)
-EOF
-}
-
-# Tapes whose names are ordinary words the screen shows anyway.
-plain_word_tapes=" help hero todo palette sessions diagrams multiline "
-
-# Prints what the text in $1 leaks, one finding per line. $2 is the same text
-# with all whitespace removed, so a path that wrapped or was redrawn in pieces
-# is still found. The sk- and key-shape tests read only $1: squashing joins
-# words into long runs that would look like keys and drops the boundary sk-
-# is anchored on.
-dump_leaks() {
-  local dump="$1" squashed="$2" user host secret tape hits=()
-  user="${USER:-$(id -un)}"
-  host="$(hostname -s)"
-  shows "$dump" "$squashed" '/Users/' && hits+=("/Users/")
-  shows "$dump" "$squashed" '/home/' && hits+=("/home/")
-  shows "$dump" "$squashed" 'coyote-demo.' && hits+=("the run dir name")
-  shows "$dump" "$squashed" "$run" && hits+=("the run dir")
-  shows "$dump" "$squashed" '/private/tmp' && hits+=("/private/tmp")
-  shows "$dump" "$squashed" '/tmp/coyote' && hits+=("/tmp/coyote")
-  if [[ ${#HOME} -ge 5 && $HOME != "$demo" ]]; then
-    shows "$dump" "$squashed" "$HOME" && hits+=("your \$HOME")
-  fi
-  for tape in "$here"/tapes/*.tape; do
-    tape="$(basename "$tape" .tape)"
-    [[ $plain_word_tapes == *" $tape "* ]] && continue
-    shows "$dump" "$squashed" "$tape" && hits+=("the tape name $tape")
-  done
-  grep -qE '(^|[^A-Za-z0-9])sk-' "$dump" && hits+=("sk-")
-  shows "$dump" "$squashed" 'api_key' && hits+=("api_key")
-  shows "$dump" "$squashed" "$fallback_text" && hits+=("the mock model's fallback reply")
-  [[ ${#user} -ge 3 ]] && shows_name "$dump" "$squashed" "$user" && hits+=("user name")
-  [[ ${#host} -ge 3 ]] && shows_name "$dump" "$squashed" "$host" && hits+=("host name")
-  while IFS= read -r secret; do
-    shows "$dump" "$squashed" "$secret" && hits+=("a secret from the environment")
-  done < <(secret_values)
-  # No -q on the second grep: it would exit at the first hit and the first
-  # grep would die of SIGPIPE, which pipefail turns into a miss.
-  if grep -oE '[A-Za-z0-9_-]{32,}' "$dump" | grep -vE '^[-_]+$' > /dev/null; then
-    hits+=("a long key-like string")
-  fi
-  [[ ${#hits[@]} -eq 0 ]] || printf '%s\n' "${hits[@]}"
-}
-
-# True when dump $1 shows $3 as is or squashed dump $2 shows it with all
-# whitespace removed.
-shows() {
-  grep -qF -e "$3" "$1" || grep -qF -e "${3//[[:space:]]/}" "$2"
-}
-
-# Like shows, but ignores case, and in dump $1 matches $3 only as a whole word.
-shows_name() {
-  grep -qiwF -e "$3" "$1" || grep -qiF -e "$3" "$2"
 }
 
 check_leaks() {

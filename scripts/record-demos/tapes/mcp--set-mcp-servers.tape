@@ -14,7 +14,8 @@ Sleep 500ms
 Type ".set enabled_mcp_servers notes"
 Enter
 Wait+Screen /> \.set enabled_mcp_servers notes/
-Sleep 500ms
+Wait+Screen /Type a prompt or a \.command/
+Sleep 2s
 Screenshot global-settings-overrides-repl.png
 Sleep 500ms
 

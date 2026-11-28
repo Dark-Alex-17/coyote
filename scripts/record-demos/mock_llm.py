@@ -34,7 +34,8 @@ on a fallback, an `unused` line or a missing `done`.
 
 record.sh adds the scenario's optional "config" string (YAML) to the demo
 config.yaml, where its top-level keys replace the same keys of the shared
-config; this server ignores it.
+config; this server ignores it, and any other top-level key, such as a
+"note" explaining the scenario.
 
 Usage: mock_llm.py --scenario <file> --port-file <file> [--log <file>]
 """
