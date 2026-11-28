@@ -38,6 +38,23 @@ EOF
 # Tapes whose names are ordinary words the screen shows anyway.
 plain_word_tapes=" help hero todo palette sessions diagrams multiline "
 
+# Words the fixtures put on screen on purpose that could also be a login or
+# host name: the model name, the shop customers and their cities, the git
+# author, the pager's root thread and the test tools. A user or host with one
+# of these names would fail every tape that shows it, so that check is skipped
+# with a warning instead.
+fixture_words=" demo coyote root test ada park ben okafor chloe martin dev rao eva lind lisbon leeds lyon pune malmo "
+
+# True, with a warning on stderr that the $1 check is skipped, when $2 is one
+# of the fixture words, ignoring case. The warning keeps a weaker scan from
+# passing unnoticed.
+skip_fixture_word() {
+  local lower
+  lower="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+  [[ -n $lower && $fixture_words == *" $lower "* ]] || return 1
+  echo "leak_scan: not checking for $1 $2: the fixtures show it" >&2
+}
+
 # Prints what the text in $1 leaks, one finding per line. $2 is the same text
 # with all whitespace removed, so a path that wrapped or was redrawn in pieces
 # is still found. The sk- and key-shape tests read only $1: squashing joins
@@ -45,8 +62,8 @@ plain_word_tapes=" help hero todo palette sessions diagrams multiline "
 # is anchored on.
 dump_leaks() {
   local dump="$1" squashed="$2" user host secret tape hits=()
-  user="${USER:-$(id -un)}"
-  host="$(hostname -s)"
+  user="${USER:-$(id -un 2> /dev/null || true)}"
+  host="$(hostname -s 2> /dev/null || true)"
   shows "$dump" "$squashed" '/Users/' && hits+=("/Users/")
   shows "$dump" "$squashed" '/home/' && hits+=("/home/")
   shows "$dump" "$squashed" 'coyote-demo.' && hits+=("the run dir name")
@@ -64,8 +81,12 @@ dump_leaks() {
   grep -qE '(^|[^A-Za-z0-9])sk-' "$dump" && hits+=("sk-")
   shows "$dump" "$squashed" 'api_key' && hits+=("api_key")
   shows "$dump" "$squashed" "$fallback_text" && hits+=("the mock model's fallback reply")
-  [[ ${#user} -ge 3 ]] && shows_name "$dump" "$squashed" "$user" && hits+=("user name")
-  [[ ${#host} -ge 3 ]] && shows_name "$dump" "$squashed" "$host" && hits+=("host name")
+  if [[ ${#user} -ge 3 ]] && ! skip_fixture_word "user name" "$user"; then
+    shows_name "$dump" "$squashed" "$user" && hits+=("user name")
+  fi
+  if [[ ${#host} -ge 3 ]] && ! skip_fixture_word "host name" "$host"; then
+    shows_name "$dump" "$squashed" "$host" && hits+=("host name")
+  fi
   while IFS= read -r secret; do
     shows "$dump" "$squashed" "$secret" && hits+=("a secret from the environment")
   done < <(secret_values)

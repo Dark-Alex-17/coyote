@@ -246,10 +246,12 @@ fn record_script_rejects_bad_arguments_before_touching_anything() {
     );
 }
 
-/// The user, `$HOME` and secret the leak scan runs under, so a planted dump
-/// can show them without the developer's own values reaching the test.
+/// The user, host, `$HOME` and secret the leak scan runs under, so a planted
+/// dump can show them without the developer's own values reaching the test.
 #[cfg(unix)]
 const PLANTED_USER: &str = "quokkauser";
+#[cfg(unix)]
+const PLANTED_HOST: &str = "wombathost";
 #[cfg(unix)]
 const PLANTED_HOME: &str = "/opt/quokka-home";
 #[cfg(unix)]
@@ -265,32 +267,43 @@ LC_ALL=C tr -d '[:space:]' < "$2" > "$2.squashed"
 dump_leaks "$2" "$2.squashed"
 "#;
 
-/// A clean environment with only the planted values and a PATH of the
-/// system dirs, which the scan needs for grep, tr and hostname.
+/// A clean environment with only the planted values and a PATH of `bin`,
+/// which holds a `hostname` that prints the planted host, then the system
+/// dirs, which the scan needs for grep and tr.
 #[cfg(unix)]
-fn planted_bash() -> process::Command {
+fn planted_bash(bin: &Path, user: &str) -> process::Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hostname = bin.join("hostname");
+    fs::write(&hostname, format!("#!/bin/sh\necho {PLANTED_HOST}\n")).unwrap();
+    fs::set_permissions(&hostname, fs::Permissions::from_mode(0o755)).unwrap();
     let mut bash = process::Command::new("/bin/bash");
     bash.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("USER", PLANTED_USER)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("USER", user)
         .env("HOME", PLANTED_HOME)
         .env(PLANTED_SECRET.0, PLANTED_SECRET.1);
     bash
 }
 
 #[cfg(unix)]
-fn leak_findings(dump: &str) -> String {
+fn run_leak_scan(dump: &str, user: &str) -> process::Output {
     let dir = TempDir::new("leak-scan");
     let file = dir.0.join("dump.txt");
     fs::write(&file, dump).unwrap();
-    let out = planted_bash()
+    let out = planted_bash(&dir.0, user)
         .args(["-c", LEAK_SCAN, "leak-scan"])
         .arg(demos())
         .arg(&file)
         .output()
         .expect("run the leak scan");
     assert!(out.status.success(), "the leak scan failed: {out:?}");
-    String::from_utf8(out.stdout).unwrap()
+    out
+}
+
+#[cfg(unix)]
+fn leak_findings(dump: &str) -> String {
+    String::from_utf8(run_leak_scan(dump, PLANTED_USER).stdout).unwrap()
 }
 
 /// The string between the first `"` after `prefix` and the next `"`.
@@ -306,14 +319,12 @@ fn quoted_after<'a>(text: &'a str, prefix: &str) -> &'a str {
 #[cfg(unix)]
 #[test]
 fn leak_scan_refuses_every_kind_of_planted_leak() {
-    let host = planted_bash().args(["-c", "hostname -s"]).output().unwrap();
-    let host = String::from_utf8(host.stdout).unwrap().trim().to_string();
     let tape = stems(&demos().join("tapes"), "tape")
         .into_iter()
         .find(|name| name.contains("--"))
         .expect("no <area>--<name> tape");
     let fallback = quoted_after(&read(demos().join("mock_llm.py")), "FALLBACK_TEXT = ").to_string();
-    let mut cases = vec![
+    let cases = vec![
         ("key sk-proj1234\n".to_string(), "sk-".to_string()),
         (
             format!("token {}\n", "aB3".repeat(14)),
@@ -322,6 +333,10 @@ fn leak_scan_refuses_every_kind_of_planted_leak() {
         (
             format!("signed in as {PLANTED_USER}\n"),
             "user name".to_string(),
+        ),
+        (
+            format!("running on {PLANTED_HOST}\n"),
+            "host name".to_string(),
         ),
         (
             format!("cd {PLANTED_HOME}/notes\n"),
@@ -341,11 +356,6 @@ fn leak_scan_refuses_every_kind_of_planted_leak() {
             "a secret from the environment".to_string(),
         ),
     ];
-    if host.len() >= 3 {
-        cases.push((format!("running on {host}\n"), "host name".to_string()));
-    } else {
-        eprintln!("skipping the host name case: hostname -s gave {host:?}");
-    }
     for (dump, finding) in cases {
         let found = leak_findings(&dump);
         assert!(
@@ -360,6 +370,22 @@ fn leak_scan_refuses_every_kind_of_planted_leak() {
 fn leak_scan_passes_a_clean_dump() {
     let found = leak_findings("> What is a lexer?\nIt splits text into tokens.\n");
     assert!(found.is_empty(), "a clean dump was refused for: {found:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_skips_a_user_name_the_fixtures_show_and_says_so() {
+    let out = run_leak_scan("model: demo:demo-model\n", "demo");
+    let found = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !found.lines().any(|line| line == "user name"),
+        "the user demo was flagged on a dump of fixture text: {found:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("leak_scan: not checking for user name demo: the fixtures show it"),
+        "skipping the user name check printed no warning: {stderr:?}"
+    );
 }
 
 #[test]

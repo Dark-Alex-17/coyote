@@ -59,7 +59,8 @@ set -euo pipefail
 # your environment (values under 8 chars are skipped), or (in the as-is text
 # only) sk- or something shaped like a key. User and host
 # names match as whole words in the as-is text and anywhere in the squashed
-# text, ignoring case. The tapes
+# text, ignoring case; a user or host named after a word the fixtures show,
+# such as demo or a customer name, is not checked, with a warning. The tapes
 # with copy in their name run `.copy`, which writes to the system clipboard;
 # on macOS a text clipboard is restored afterwards.
 
