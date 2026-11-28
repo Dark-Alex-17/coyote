@@ -2402,3 +2402,272 @@ mod drained_undo_and_unsaved_exit {
         assert!(files.is_empty(), "a session file was written: {files:?}");
     }
 }
+
+mod tall_question_at_80x12 {
+    //! A 60-line tool confirm on an 80x12
+    //! terminal says `lines a-b of 60`, no longer tells the user to enlarge
+    //! the terminal, refuses the approving keys until its last line has been
+    //! on screen, and then takes `y` with the terminal no larger.
+    use std::fs;
+    use std::time::Duration;
+
+    use super::common::fake_llm::{FakeLlm, Reply};
+    use super::common::tui_harness::*;
+    use serial_test::serial;
+
+    /// A confirm question of exactly 60 short lines, `q7z-line-01` to
+    /// `q7z-line-60`.
+    fn sixty_line_tool() -> String {
+        RECORDING_CONFIRM_TOOL.replace(
+            "v=\"$(confirm \"Really do it? q9d-q\")\"",
+            "local q i\n    q=\"q7z-line-01\"\n    for i in $(seq -w 2 60); do q+=$'\\n'\"q7z-line-$i\"; done\n    v=\"$(confirm \"$q\")\"",
+        )
+    }
+
+    /// The `<a>-<b>` of the newest `lines a-b of 60` marker in `shown`
+    /// (whitespace already squeezed out).
+    fn last_window(shown: &str) -> Option<(u32, u32)> {
+        let at = shown.rfind("of60")?;
+        let head = &shown[..at];
+        let start = head.rfind("lines")? + "lines".len();
+        let (a, b) = head[start..].split_once('-')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    }
+
+    #[test]
+    #[serial]
+    fn a_sixty_line_confirm_at_80x12_counts_its_lines_and_answers_once_paged_to_the_end() {
+        let dir = fresh_config_dir("probe-tall-80x12");
+        let _guard = TempDirGuard(dir.clone());
+        let out = dir.join("confirm-answer");
+        let fake = FakeLlm::start(vec![
+            Reply::ToolCall {
+                name: "fixture_confirm_rec".to_string(),
+                arguments: format!("{{\"out\": \"{}\"}}", out.display()),
+            },
+            Reply::Text("probe tall done q7z".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        write_tool(&dir, "fixture_confirm_rec.sh", &sixty_line_tool());
+        let mut pty = spawn_tui(&dir, &[]);
+
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(12, 80).unwrap();
+        pty.read_for(Duration::from_millis(500));
+        let asked_at = pty.raw().len();
+        pty.send(b"call the confirm tool\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "q7z-line-01", asked_at, "the question's head");
+        wait_for_squeezed_after(&mut pty, "of60", asked_at, "a `lines a-b of 60` marker");
+        pty.read_for(Duration::from_millis(500));
+        let opened = squeezed(&since(&pty, asked_at));
+        let (a, b) = last_window(&opened)
+            .unwrap_or_else(|| panic!("no `lines a-b of 60` marker:\n{opened}"));
+        assert_eq!(
+            a, 1,
+            "the question did not open at its first line:\n{opened}"
+        );
+        assert!(
+            b < 60,
+            "an 80x12 screen claimed to show all 60 lines:\n{opened}"
+        );
+        assert!(
+            !opened.contains("enlargetheterminal"),
+            "the modal still tells the user to enlarge the terminal:\n{opened}"
+        );
+
+        for key in [b"y", b"a"] {
+            pty.read_for(HOTKEY_GAP);
+            pty.send(key).unwrap();
+            pty.read_for(Duration::from_secs(1));
+            assert!(
+                !out.exists(),
+                "`{}` answered before the end was read (recorded {:?})",
+                key[0] as char,
+                fs::read_to_string(&out).unwrap_or_default()
+            );
+        }
+        assert_eq!(
+            fake.served(),
+            1,
+            "the turn moved on with the question unread"
+        );
+
+        let paged_at = pty.raw().len();
+        let mut presses = 0;
+        // Ctrl+L after each press: an incremental frame rewrites only the
+        // marker's changed cells, so the marker is read off a full repaint.
+        let mut repaint_at = paged_at;
+        while last_window(&squeezed(&since(&pty, repaint_at))).map(|w| w.1) != Some(60) {
+            assert!(
+                presses < 70,
+                "seventy PgDn presses never reached line 60:\n{}",
+                since(&pty, repaint_at)
+            );
+            pty.send(b"\x1b[6~").unwrap();
+            pty.read_for(Duration::from_millis(300));
+            repaint_at = pty.raw().len();
+            pty.send(b"\x0c").unwrap();
+            pty.read_for(Duration::from_millis(400));
+            presses += 1;
+        }
+        let at_end = squeezed(&since(&pty, paged_at));
+        assert!(
+            at_end.contains("q7z-line-60"),
+            "line 60 never painted:\n{at_end}"
+        );
+        wait_for_squeezed_after(&mut pty, "y=yes", paged_at, "the full hint at the end");
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"y").unwrap();
+        wait_for_file(&mut pty, &out, "the tool's answer once read");
+        wait_for_squeezed(&mut pty, "probe tall done q7z", "the reply after the tool");
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "1");
+        quit_and_check(&mut pty);
+    }
+}
+
+mod chart_hint_shape {
+    //! The chart hint is ONE short line (under ~220 chars)
+    //! naming the chart types and key fields, added to the system prompt
+    //! exactly once per request: also on the second request of a turn that
+    //! ran a tool, and next to a role's own prompt, which it must not
+    //! replace.
+    use std::fs;
+
+    use super::common::fake_llm::{FakeLlm, Reply};
+    use super::common::tui_harness::*;
+    use serial_test::serial;
+
+    const CONFIG: &str = "ui: tui\ntui_chart_hint: true\n";
+    const BUDGET: usize = 220;
+
+    const ECHO_TOOL: &str = "#!/usr/bin/env bash\n\
+        # @describe Echo a fixed line.\n\
+        # @env LLM_OUTPUT=/dev/stdout The output path\n\
+        main() {\n\
+        \x20   echo \"probe echo out w4k\" >> \"$LLM_OUTPUT\"\n\
+        }\n";
+
+    /// Every message of a request as (role, content text).
+    fn messages(body: &str) -> Vec<(String, String)> {
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let content = match &m["content"] {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (m["role"].as_str().unwrap_or("").to_string(), content)
+            })
+            .collect()
+    }
+
+    /// The one hint line of a request: asserts it is present once, only in
+    /// the system message, and hands it back.
+    fn the_hint(body: &str) -> String {
+        let lines: Vec<(String, String)> = messages(body)
+            .into_iter()
+            .flat_map(|(role, text)| {
+                text.lines()
+                    .filter(|l| l.contains("```chart"))
+                    .map(|l| (role.clone(), l.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected one hint line per request:\n{body}"
+        );
+        assert_eq!(
+            lines[0].0, "system",
+            "the hint is not in the system prompt:\n{body}"
+        );
+        lines[0].1.clone()
+    }
+
+    #[test]
+    #[serial]
+    fn the_hint_is_one_short_system_line_once_per_request_across_a_tool_turn() {
+        let dir = fresh_config_dir("probe-hint-tool-turn");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![
+            Reply::ToolCall {
+                name: "fixture_echo".to_string(),
+                arguments: "{}".to_string(),
+            },
+            Reply::Text("probe tool turn done w4k".to_string()),
+            Reply::Text("probe second turn w4k".to_string()),
+        ]);
+        write_fake_llm_config_with(&dir, &fake, CONFIG);
+        write_tool(&dir, "fixture_echo.sh", ECHO_TOOL);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        fake_exchange(
+            &mut pty,
+            "call the echo tool w4k",
+            "probe tool turn done w4k",
+        );
+        fake_exchange(&mut pty, "again w4k", "probe second turn w4k");
+        quit_and_check(&mut pty);
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 3, "{bodies:#?}");
+        assert!(bodies[1].contains("probe echo out w4k"), "{}", bodies[1]);
+        let hints: Vec<String> = bodies.iter().map(|b| the_hint(b)).collect();
+        assert!(hints.iter().all(|h| h == &hints[0]), "{hints:#?}");
+        let hint = &hints[0];
+        assert!(
+            hint.chars().count() <= BUDGET,
+            "the hint is {} chars, over {BUDGET}: {hint}",
+            hint.chars().count()
+        );
+        for word in [
+            "line",
+            "scatter",
+            "bar",
+            "sparkline",
+            "series",
+            "bars",
+            "title",
+        ] {
+            assert!(
+                hint.contains(word),
+                "the hint does not name `{word}`: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_roles_prompt_is_kept_and_gets_the_hint_once() {
+        let dir = fresh_config_dir("probe-hint-role");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text("probe role reply r9h".to_string())]);
+        write_fake_llm_config_with(&dir, &fake, CONFIG);
+        let roles = dir.join("roles");
+        fs::create_dir_all(&roles).unwrap();
+        fs::write(roles.join("charty.md"), "You are the charty role r9h.\n").unwrap();
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-r", "charty"]);
+        pty.wait_for("charty", PTY_DEADLINE).unwrap();
+        pty.read_for(std::time::Duration::from_millis(800));
+        fake_exchange(&mut pty, "hello role r9h", "probe role reply r9h");
+        quit_and_check(&mut pty);
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 1, "{bodies:#?}");
+        the_hint(&bodies[0]);
+        let system: Vec<String> = messages(&bodies[0])
+            .into_iter()
+            .filter(|(role, _)| role == "system")
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(system.len(), 1, "expected one system message: {system:#?}");
+        assert!(
+            system[0].contains("You are the charty role r9h."),
+            "the role's own prompt was lost: {system:#?}"
+        );
+    }
+}
