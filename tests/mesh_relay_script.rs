@@ -6,12 +6,14 @@
 //! ladder and the service managers are exercised by the `scripts` CI job and by hand on
 //! a VM.
 //!
-//! Unix only, like the script. Without `bash` on PATH the tests print `skipping:`.
+//! Unix only, like the script. Without `bash` on PATH the tests print `skipping:`;
+//! `COYOTE_TEST_BASH` names another interpreter to run them under.
 #![cfg(unix)]
 
 mod support;
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::ops::Deref;
@@ -21,7 +23,10 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use support::script::{self, current_uid, on_path, run, running_as_root};
+use support::{
+    relay_cases::{CASES, Entries, PROPAGATION_NODE_POINTER, RelayCase, SERVES_COYOTE, ToolPath},
+    script::{self, current_uid, on_path, run, running_as_root},
+};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -39,14 +44,18 @@ impl Home {
         Home(script::Home::new("coyote-mesh-relay", label))
     }
 
-    /// The config rnsd prefers over `~/.reticulum/config` when it exists.
-    fn xdg_reticulum_config(&self) -> PathBuf {
-        self.config_home().join("reticulum").join("config")
-    }
-
     /// The script, with `--allow-root` appended when the test process is root so a
     /// root-run CI container exercises the same paths.
     fn relay(&self, bash: &Path, args: &[&str]) -> Command {
+        let mut cmd = self.relay_as_given(bash, args);
+        if running_as_root() {
+            cmd.arg("--allow-root");
+        }
+        cmd
+    }
+
+    /// The script with exactly `args`, never adding `--allow-root`.
+    fn relay_as_given(&self, bash: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new(bash);
         cmd.arg(script())
             .args(args)
@@ -55,9 +64,6 @@ impl Home {
             .env("XDG_CONFIG_HOME", self.config_home())
             .env("BIN_DIR", self.bin_dir())
             .env_remove("COYOTE_CONFIG_DIR");
-        if running_as_root() {
-            cmd.arg("--allow-root");
-        }
         cmd
     }
 }
@@ -137,13 +143,6 @@ fn shimmed_path(home: &Home, os: &str) -> std::ffi::OsString {
     .unwrap()
 }
 
-const SHIM_ENTRIES: [&str; 3] = ["shim", "shim/launchctl", "shim/uname"];
-
-/// A hand-written config that can serve Coyote sessions: transport on and an enabled
-/// listener on 4242 (rnsd leaves a stanza without `enabled` down), with no header of the
-/// script's own, so the script proceeds without writing to it.
-const SERVES_COYOTE: &str = "[reticulum]\nenable_transport = True\n\n[interfaces]\n  [[Loop]]\n    type = TCPServerInterface\n    enabled = Yes\n    listen_ip = 127.0.0.1\n    listen_port = 4242\n";
-
 /// The line a macOS run prints after bootstrapping the agent.
 const FIREWALL_POINTER: &str = "If macOS asks whether Python may accept incoming connections, allow it, or the LAN interface stays silent (AutoInterface: 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected.";
 
@@ -191,74 +190,353 @@ fn mode_of(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-#[test]
-fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
-    let bash = bash_or_skip!();
-    let home = Home::new("dry-run");
+fn write_with_parents(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
 
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service", "--dry-run"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        err.is_empty(),
-        "a clean dry run keeps stderr empty, got:\n{err}"
-    );
-    for needle in [
-        "[reticulum]",
-        "enable_transport = True",
-        "[logging]",
-        "loglevel = 4",
-        "share_instance = Yes",
-        "shared_instance_port = 37428",
-        "instance_name = default",
-        "[[Coyote Local]]",
-        "type = AutoInterface",
-        "[[Coyote Sessions]]",
-        "type = TCPServerInterface",
-        "listen_ip = 127.0.0.1",
-        "listen_port = 4242",
-        "ingress_control = No",
-        "Service: skipped (--no-service)",
-        "Firewall:",
-        "mesh:\n  interfaces:\n    - type: local",
-        ".mesh on",
-    ] {
-        assert!(out.contains(needle), "dry run lacks {needle:?}:\n{out}");
-    }
-    assert!(
-        out.contains("share_instance = Yes"),
-        "the planned config pins the shared instance Coyote attaches to:\n{out}"
-    );
-    assert!(
-        !out.contains("[[Team Relay]]"),
-        "no relay was asked for:\n{out}"
-    );
-    assert_eq!(
-        home.entries(),
-        Vec::<String>::new(),
-        "the dry run created files"
-    );
+/// What one row of `CASES` left behind, for the checks a row cannot carry as data.
+struct Outcome {
+    case: &'static RelayCase,
+    stdout: String,
+    elapsed: Duration,
+    home: Home,
+}
 
-    let (code, out, _) = run(&mut home.relay(
-        &bash,
-        &["--no-service", "--dry-run", "--relay", "relay.example:4242"],
-    ));
-    assert_eq!(code, 0);
-    for needle in [
-        "[[Team Relay]]",
-        "type = TCPClientInterface",
-        "target_host = relay.example",
-        "target_port = 4242",
-    ] {
+impl Outcome {
+    /// What the row's stand-ins recorded. Only a row with stand-ins on PATH has a log.
+    fn calls(&self) -> String {
         assert!(
-            out.contains(needle),
-            "relay dry run lacks {needle:?}:\n{out}"
+            matches!(self.case.tools, ToolPath::Only { fakes, .. } if !fakes.is_empty()),
+            "{}: the row puts no stand-ins on PATH, so nothing records calls",
+            self.case.name
+        );
+        fs::read_to_string(self.home.path().join("calls.log")).unwrap()
+    }
+}
+
+/// The outcome of the row `name`, or `None` when there was no bash to run the rows.
+fn row<'a>(outcomes: &'a [Outcome], name: &str) -> Option<&'a Outcome> {
+    if outcomes.is_empty() {
+        return None;
+    }
+    let found = outcomes.iter().find(|outcome| outcome.case.name == name);
+    Some(found.unwrap_or_else(|| panic!("no row {name}")))
+}
+
+/// The interpreter every test in this file runs the script under: `COYOTE_TEST_BASH`
+/// when set, so a run can pin a particular bash, else the `bash` on PATH.
+fn rows_bash() -> Option<PathBuf> {
+    bash_from(env::var_os("COYOTE_TEST_BASH"))
+}
+
+/// The interpreter `pinned`, a value of `COYOTE_TEST_BASH`, selects: that path when it is
+/// set and not empty (it must exist), else the `bash` on PATH. `None`, after printing
+/// `skipping:`, when it is unset or empty and there is no bash on PATH.
+fn bash_from(pinned: Option<OsString>) -> Option<PathBuf> {
+    match pinned.filter(|path| !path.is_empty()) {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            assert!(
+                path.exists(),
+                "COYOTE_TEST_BASH is {}, which does not exist",
+                path.display()
+            );
+            Some(path)
+        }
+        None => {
+            let bash = script::bash();
+            if bash.is_none() {
+                eprintln!("skipping: no `bash` on PATH");
+            }
+            bash
+        }
+    }
+}
+
+/// `rows_bash()`, or `skipping:` printed and the test returned.
+macro_rules! pinned_bash_or_skip {
+    () => {
+        match rows_bash() {
+            Some(bash) => bash,
+            None => return,
+        }
+    };
+}
+
+/// Runs the rows of `CASES` that name `test`, each under a HOME of its own, and checks
+/// what each row states. Empty when there is no bash to run them under.
+fn relay_rows(test: &str) -> Vec<Outcome> {
+    let cases: Vec<&'static RelayCase> = CASES.iter().filter(|case| case.test == test).collect();
+    assert!(!cases.is_empty(), "no row in CASES names {test}");
+    let Some(bash) = rows_bash() else {
+        return Vec::new();
+    };
+    cases
+        .into_iter()
+        .map(|case| run_case(&bash, case))
+        .collect()
+}
+
+fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
+    let name = case.name;
+    let home = Home::new(name);
+    if case.seed_rnsd {
+        home.seed_rnsd();
+    }
+    let config = home.path().join(case.seed_at.relative());
+    if let Some(text) = &case.seed_config {
+        write_with_parents(&config, &text.render());
+    }
+    for (relative, text) in case.seed_files {
+        write_with_parents(&home.path().join(relative), text);
+    }
+    let path = match case.tools {
+        ToolPath::Inherited => None,
+        ToolPath::Shimmed { os } => Some(shimmed_path(&home, os)),
+        ToolPath::Only { os, fakes } => {
+            let tools = Tools::new(&home);
+            if let Some(os) = os {
+                tools.uname_answering(os);
+            }
+            let log = home.path().join("calls.log");
+            if !fakes.is_empty() {
+                fs::write(&log, "").unwrap();
+            }
+            for fake in fakes {
+                tools.fake(fake.name, &log, fake.body);
+            }
+            Some(tools.path().as_os_str().to_owned())
+        }
+    };
+    let fill = |text: &str| {
+        text.replace("{home}", &home.path().display().to_string())
+            .replace("{config}", &config.display().to_string())
+            .replace("{bin_dir}", &home.bin_dir().display().to_string())
+            .replace("{tools}", &home.path().join("tools").display().to_string())
+            .replace("{repo}", &repo_root().display().to_string())
+            .replace("{uid}", current_uid())
+    };
+    let command = |flags: &[&str]| {
+        let args: Vec<String> = flags.iter().map(|flag| fill(flag)).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut cmd = if case.allow_root_when_root {
+            home.relay(bash, &args)
+        } else {
+            home.relay_as_given(bash, &args)
+        };
+        if let Some(path) = &path {
+            cmd.env("PATH", path);
+        }
+        for (key, value) in case.env {
+            cmd.env(key, fill(value));
+        }
+        for key in case.env_remove {
+            cmd.env_remove(key);
+        }
+        cmd
+    };
+
+    for flags in case.before {
+        let (code, out, err) = run(&mut command(flags));
+        assert_eq!(
+            code, 0,
+            "{name}: the earlier run {flags:?}: stdout:\n{out}\nstderr:\n{err}"
         );
     }
+    if matches!(case.tools, ToolPath::Only { fakes, .. } if !fakes.is_empty()) {
+        fs::write(home.path().join("calls.log"), "").unwrap();
+    }
+    let kept: Vec<(PathBuf, Vec<u8>)> = case
+        .unchanged_files
+        .iter()
+        .map(|relative| {
+            let file = home.path().join(relative);
+            let bytes = fs::read(&file).unwrap_or_else(|e| panic!("{name}: {relative}: {e}"));
+            (file, bytes)
+        })
+        .collect();
+    let entries_before = home.entries();
+
+    let started = Instant::now();
+    let (code, stdout, stderr) = run(&mut command(case.flags_sh));
+    let elapsed = started.elapsed();
+
     assert_eq!(
-        home.entries(),
-        Vec::<String>::new(),
-        "the relay dry run created files"
+        code, case.exit,
+        "{name}: stdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    for needle in case.stdout_substrings.iter().map(|needle| fill(needle)) {
+        assert!(
+            stdout.contains(&needle),
+            "{name}: stdout lacks {needle:?}:\n{stdout}"
+        );
+    }
+    for absent in case.stdout_absent.iter().map(|absent| fill(absent)) {
+        assert!(
+            !stdout.contains(&absent),
+            "{name}: stdout holds {absent:?}:\n{stdout}"
+        );
+    }
+    for (needle, times) in case.stdout_counts {
+        let needle = fill(needle);
+        assert_eq!(
+            stdout.matches(&needle).count(),
+            *times,
+            "{name}: how often stdout holds {needle:?}:\n{stdout}"
+        );
+    }
+    let tail: String = case.stdout_tail.iter().map(|piece| fill(piece)).collect();
+    assert!(
+        stdout.ends_with(&tail),
+        "{name}: stdout does not end with {tail:?}:\n{stdout}"
+    );
+    if case.stdout_empty {
+        assert!(stdout.is_empty(), "{name}: stdout is not empty:\n{stdout}");
+    }
+    for needle in case.stderr_substrings.iter().map(|needle| fill(needle)) {
+        assert!(
+            stderr.contains(&needle),
+            "{name}: stderr lacks {needle:?}:\n{stderr}"
+        );
+    }
+    for absent in case.stderr_absent.iter().map(|absent| fill(absent)) {
+        assert!(
+            !stderr.contains(&absent),
+            "{name}: stderr holds {absent:?}:\n{stderr}"
+        );
+    }
+    if let Some(expected) = case.stderr_equals {
+        assert_eq!(stderr, fill(expected), "{name}: stdout:\n{stdout}");
+    }
+    if case.stderr_empty {
+        assert!(stderr.is_empty(), "{name}: stderr is not empty:\n{stderr}");
+    }
+    for (file, bytes) in &kept {
+        assert_eq!(
+            &fs::read(file).unwrap(),
+            bytes,
+            "{name}: the run changed {}",
+            file.display()
+        );
+    }
+    for relative in case.absent_paths {
+        assert!(
+            !home.path().join(relative).exists(),
+            "{name}: the run created {relative}"
+        );
+    }
+    match case.entries {
+        Entries::Unchecked => {}
+        Entries::Exactly(expected) => {
+            assert_eq!(
+                home.entries(),
+                expected,
+                "{name}: the HOME holds other entries"
+            )
+        }
+        Entries::Unchanged => {
+            assert_eq!(
+                home.entries(),
+                entries_before,
+                "{name}: the run changed the HOME"
+            )
+        }
+    }
+    Outcome {
+        case,
+        stdout,
+        elapsed,
+        home,
+    }
+}
+
+/// Every row of `CASES` runs: the test it names is in this file and hands that name to
+/// `relay_rows`. Attributes may sit between its `#[test]` and its `fn`.
+#[test]
+fn every_relay_case_is_run_by_the_test_it_names() {
+    let source = include_str!("mesh_relay_script.rs");
+    let mut names: Vec<&str> = CASES.iter().map(|case| case.name).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), CASES.len(), "two rows in CASES share a name");
+    for case in CASES {
+        let header = format!("\nfn {}() {{\n", case.test);
+        let start = source
+            .find(&header)
+            .unwrap_or_else(|| panic!("{}: no fn {}", case.name, case.test));
+        let is_test = source[..start]
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with("#["))
+            .any(|line| line == "#[test]");
+        assert!(is_test, "{}: {} is not a #[test]", case.name, case.test);
+        let body = &source[start + header.len()..];
+        let end = body.find("\n}\n").unwrap_or_else(|| {
+            panic!(
+                "{}: {} has no closing brace at the start of a line",
+                case.name, case.test
+            )
+        });
+        let body = &body[..end];
+        assert!(
+            body.contains("relay_rows(") && body.contains(&format!("\"{}\"", case.test)),
+            "{}: {} does not run its rows",
+            case.name,
+            case.test
+        );
+    }
+}
+
+/// A pinned interpreter is the one that runs the script: a stand-in that logs its
+/// arguments before handing them to the real bash runs a row through to its checks.
+#[test]
+fn a_pinned_interpreter_runs_the_rows() {
+    let Some(real) = script::bash() else {
+        eprintln!("skipping: no `bash` on PATH");
+        return;
+    };
+    let dir = Home::new("pinned-bash");
+    let log = dir.path().join("interpreter.log");
+    let stand_in = dir.path().join("bash");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+    let bash = bash_from(Some(stand_in.clone().into_os_string())).unwrap();
+    assert_eq!(bash, stand_in);
+
+    let case = CASES.iter().find(|case| case.name == "freebsd").unwrap();
+    run_case(&bash, case);
+    let lines = fs::read_to_string(&log).unwrap();
+    assert!(
+        lines.starts_with(&format!("{} --no-service", script().display())),
+        "the stand-in did not run the script:\n{lines}"
+    );
+}
+
+#[test]
+fn an_empty_pinned_interpreter_falls_back_to_the_bash_on_path() {
+    assert_eq!(bash_from(Some(OsString::new())), script::bash());
+    assert_eq!(bash_from(None), script::bash());
+}
+
+#[test]
+#[should_panic(expected = "COYOTE_TEST_BASH is")]
+fn a_pinned_interpreter_that_does_not_exist_panics() {
+    let dir = Home::new("pinned-bash-missing");
+    bash_from(Some(dir.path().join("no-such-bash").into_os_string()));
+}
+
+#[test]
+fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
+    relay_rows("the_dry_run_prints_the_whole_plan_and_creates_nothing");
 }
 
 /// The heartbeat comment the pins read in the script source reaches the config the
@@ -268,7 +546,6 @@ fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
 /// Reticulum's hourly default the comment describes.
 #[test]
 fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone() {
-    let bash = bash_or_skip!();
     let template = fs::read_to_string(repo_root().join("scripts/reticulum.config.tmpl")).unwrap();
     let reference = heartbeat_block(&template);
     assert!(
@@ -279,27 +556,22 @@ fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate
         "the template block names the hourly heartbeat and Reticulum's constant: {reference:#?}"
     );
 
-    let home = Home::new("heartbeat-comment");
-    home.seed_rnsd();
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let written = fs::read_to_string(home.reticulum_config()).unwrap();
-    assert_eq!(
-        heartbeat_block(&written),
-        reference,
-        "the written config's heartbeat comment differs from the template's:\n{written}"
-    );
-    assert_no_announce_rate_setting(&written, "written config");
-
-    let dry = Home::new("heartbeat-comment-dry");
-    let (code, plan, err) = run(&mut dry.relay(&bash, &["--no-service", "--dry-run"]));
-    assert_eq!(code, 0, "stdout:\n{plan}\nstderr:\n{err}");
-    assert_eq!(
-        heartbeat_block(&plan),
-        reference,
-        "the dry-run plan's heartbeat comment differs from the template's:\n{plan}"
-    );
-    assert_no_announce_rate_setting(&plan, "dry-run plan");
+    for outcome in relay_rows(
+        "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone",
+    ) {
+        let (text, what) = if outcome.case.flags_sh.contains(&"--dry-run") {
+            (outcome.stdout.clone(), "dry-run plan")
+        } else {
+            let config = outcome.home.path().join(outcome.case.seed_at.relative());
+            (fs::read_to_string(config).unwrap(), "written config")
+        };
+        assert_eq!(
+            heartbeat_block(&text),
+            reference,
+            "the {what}'s heartbeat comment differs from the template's:\n{text}"
+        );
+        assert_no_announce_rate_setting(&text, what);
+    }
 }
 
 /// The run of `#` comment lines right after `enable_transport = True` (blank lines between
@@ -350,60 +622,29 @@ fn assert_no_announce_rate_setting(text: &str, what: &str) {
 /// config has no listener on 4242, so the run stops there with exit 2 and says why.
 #[test]
 fn an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener() {
-    let bash = bash_or_skip!();
-    let home = Home::new("existing-shared-keys");
-    home.seed_rnsd();
-    fs::create_dir_all(home.reticulum_config().parent().unwrap()).unwrap();
-    let hand_written = "[reticulum]\nenable_transport = True\n\n[interfaces]\n";
-    fs::write(home.reticulum_config(), hand_written).unwrap();
-
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service", "--dry-run"]));
-    assert_eq!(code, 2, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        err.contains(&format!(
-            "Your Reticulum config at {} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.",
-            home.reticulum_config().display()
-        )),
-        "{err}"
-    );
-    assert!(out.contains("already exists, not touched"), "{out}");
-    let advice = &out[out.find("already exists, not touched").unwrap()..];
-    assert!(
-        advice.contains(
-            "share_instance = Yes\nshared_instance_port = 37428\ninstance_name = default\n"
-        ),
-        "the merge advice lacks the consecutive shared-instance keys:\n{advice}"
-    );
-    for needle in [
-        "type = TCPServerInterface",
-        "listen_ip = 127.0.0.1",
-        "listen_port = 4242",
-    ] {
+    for outcome in relay_rows(
+        "an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener",
+    ) {
+        let out = &outcome.stdout;
+        let advice = &out[out.find("already exists, not touched").unwrap()..];
         assert!(
-            advice.contains(needle),
-            "the merge advice lacks {needle:?}:\n{advice}"
+            advice.contains(
+                "share_instance = Yes\nshared_instance_port = 37428\ninstance_name = default\n"
+            ),
+            "the merge advice lacks the consecutive shared-instance keys:\n{advice}"
         );
+        for needle in [
+            "type = TCPServerInterface",
+            "listen_ip = 127.0.0.1",
+            "listen_port = 4242",
+        ] {
+            assert!(
+                advice.contains(needle),
+                "the merge advice lacks {needle:?}:\n{advice}"
+            );
+        }
     }
-    assert_eq!(
-        fs::read_to_string(home.reticulum_config()).unwrap(),
-        hand_written,
-        "an existing config was modified"
-    );
 }
-
-/// A config like the one an older Reticulum install leaves behind: transport off, no
-/// listener on 4242, an AutoInterface and a run of `TCPClientInterface` stanzas. Three of
-/// the enabled ones dial public hosts (a name, a routable address, 172.32/16 just past the
-/// RFC1918 block); the disabled one, the one without an `enabled` key, `localhost`,
-/// loopback, the three RFC1918 ranges, CGNAT, IPv4 link-local and the IPv6 ULA and
-/// link-local ranges do not count.
-const STALE_CONFIG: &str = "[reticulum]\n  enable_transport = no\n  share_instance = Yes\n\n[logging]\n  loglevel = 4\n\n[interfaces]\n  [[Default Interface]]\n    type = AutoInterface\n    enabled = Yes\n\n  [[RNS Testnet Dublin]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = dublin.connect.reticulum.network\n    target_port = 4965\n\n  [[Routable]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 203.0.113.7\n    target_port = 4242\n\n  [[Past RFC1918]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 172.32.0.5\n    target_port = 4242\n\n  [[Switched Off]]\n    type = TCPClientInterface\n    enabled = no\n    target_host = 198.51.100.1\n    target_port = 4242\n\n  [[Never Switched On]]\n    type = TCPClientInterface\n    target_host = 198.51.100.2\n    target_port = 4242\n\n  [[Home]]\n    type = TCPClientInterface\n    interface_enabled = True\n    target_host = 192.168.1.20\n    target_port = 4242\n\n  [[Office]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 10.1.2.3\n    target_port = 4242\n\n  [[Docker]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 172.20.0.5\n    target_port = 4242\n\n  [[Here]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = localhost\n    target_port = 4242\n\n  [[Loopback]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 127.0.0.1\n    target_port = 4243\n\n  [[Carrier NAT]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 100.64.0.1\n    target_port = 4242\n\n  [[Carrier NAT Top]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 100.127.255.254\n    target_port = 4242\n\n  [[IPv4 Link Local]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 169.254.10.20\n    target_port = 4242\n\n  [[IPv6 ULA]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = fd00:1234::5\n    target_port = 4242\n\n  [[IPv6 Link Local]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = fe80::1\n    target_port = 4242\n";
-
-const PUBLIC_DIALS_NOTE: &str = "Note: this config also dials 3 public Reticulum nodes; your announces reach them (see mesh.display_name_on_public).";
-
-/// The line a `--relay` run ends with, pointing at the config key that pins the relay's
-/// propagation node.
-const PROPAGATION_NODE_POINTER: &str = "[coyote-mesh] If that relay also runs a propagation node, add the destination hash of that propagation node (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.\n";
 
 /// An existing `~/.config/reticulum/config` that carries neither the 4242 listener nor
 /// `enable_transport` stops the run with exit 2 right after the printed stanzas, on a real
@@ -412,66 +653,15 @@ const PROPAGATION_NODE_POINTER: &str = "[coyote-mesh] If that relay also runs a 
 /// the public hosts the config dials are counted in a note.
 #[test]
 fn a_config_that_cannot_serve_coyote_stops_with_exit_2_before_any_service_step() {
-    let bash = bash_or_skip!();
-    let home = Home::new("stale-config");
-    home.seed_rnsd();
-    let config = home.xdg_reticulum_config();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, STALE_CONFIG).unwrap();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .fake("systemctl", &log, "exit 0")
-        .fake("journalctl", &log, "exit 0")
-        .fake("launchctl", &log, "exit 1");
-    let explanation = format!(
-        "[coyote-mesh] Error: Your Reticulum config at {} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.\n",
-        config.display()
-    );
-
-    for (os, args) in [
-        ("Linux", &[][..]),
-        ("Linux", &["--dry-run"][..]),
-        ("Darwin", &[][..]),
-        ("Darwin", &["--dry-run"][..]),
-    ] {
-        tools.uname_answering(os);
-        fs::write(&log, "").unwrap();
-        let (code, out, err) = run(home.relay(&bash, args).env("PATH", tools.path()));
-        assert_eq!(code, 2, "{os} {args:?}: stdout:\n{out}\nstderr:\n{err}");
-        assert_eq!(err, explanation, "{os} {args:?}: stdout:\n{out}");
-        assert!(
-            out.contains(&format!("{} already exists, not touched", config.display()))
-                && out.contains("[[Coyote Sessions]]")
-                && out.contains("enable_transport = True"),
-            "{os} {args:?}: the stanzas are printed before the stop:\n{out}"
-        );
+    for outcome in
+        relay_rows("a_config_that_cannot_serve_coyote_stops_with_exit_2_before_any_service_step")
+    {
         assert_eq!(
-            out.matches(PUBLIC_DIALS_NOTE).count(),
-            1,
-            "{os} {args:?}:\n{out}"
-        );
-        for absent in [
-            "Waiting for rnsd",
-            "rnsd did not open",
-            "does not name the config file",
-            "does not set enable_transport",
-            "Would write",
-            "Next:",
-        ] {
-            assert!(!out.contains(absent), "{os} {args:?}: {absent:?}:\n{out}");
-        }
-        assert_eq!(
-            recorded(&log),
+            outcome.calls(),
             "",
-            "{os} {args:?}: no service manager is called"
+            "{}: no service manager is called",
+            outcome.case.name
         );
-        assert!(
-            !home.config_home().join("systemd").exists(),
-            "{os} {args:?}"
-        );
-        assert!(!home.path().join("Library").exists(), "{os} {args:?}");
-        assert_eq!(fs::read_to_string(&config).unwrap(), STALE_CONFIG);
     }
 }
 
@@ -481,65 +671,7 @@ fn a_config_that_cannot_serve_coyote_stops_with_exit_2_before_any_service_step()
 /// what is missing. Transport counts only in the `[reticulum]` section.
 #[test]
 fn a_config_missing_one_of_the_listener_or_transport_names_only_that_gap() {
-    let bash = bash_or_skip!();
-    let home = Home::new("stale-one-gap");
-    home.seed_rnsd();
-    let config = home.reticulum_config();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let tail = "so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.";
-
-    for (text, gap) in [
-        (
-            SERVES_COYOTE.replace("enable_transport = True", "enable_transport = False"),
-            "has enable_transport off,",
-        ),
-        (
-            SERVES_COYOTE.replace("listen_port = 4242", "listen_port = 4965"),
-            "has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
-        ),
-        (
-            SERVES_COYOTE.replace("enabled = Yes", "enabled = No"),
-            "has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
-        ),
-        (
-            SERVES_COYOTE.replace("    enabled = Yes\n", ""),
-            "has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
-        ),
-        (
-            SERVES_COYOTE.replace("listen_ip = 127.0.0.1", "listen_ip = 192.168.1.5"),
-            "has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
-        ),
-        (
-            SERVES_COYOTE.replace("listen_ip = 127.0.0.1", "device = eth0"),
-            "has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
-        ),
-        (
-            SERVES_COYOTE.replace(
-                "enable_transport = True",
-                "share_instance = Yes\n\n[logging]\nenable_transport = True",
-            ),
-            "has enable_transport off,",
-        ),
-        (
-            SERVES_COYOTE.replace("enable_transport = True\n", "")
-                + "    enable_transport = True\n",
-            "has enable_transport off,",
-        ),
-    ] {
-        fs::write(&config, &text).unwrap();
-        let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-        assert_eq!(code, 2, "{text}\nstdout:\n{out}\nstderr:\n{err}");
-        assert!(
-            err.contains(&format!(
-                "Your Reticulum config at {} {gap} {tail}",
-                config.display()
-            )),
-            "{text}\n{err}"
-        );
-        assert!(!err.contains(" and enable_transport is off"), "{err}");
-        assert!(!out.contains("Note: this config also dials"), "{out}");
-        assert_eq!(fs::read_to_string(&config).unwrap(), text);
-    }
+    relay_rows("a_config_missing_one_of_the_listener_or_transport_names_only_that_gap");
 }
 
 /// The spellings rnsd reads as the same listener and transport serve Coyote: any true value
@@ -548,70 +680,14 @@ fn a_config_missing_one_of_the_listener_or_transport_names_only_that_gap() {
 /// binds loopback.
 #[test]
 fn a_config_rnsd_reads_as_the_same_listener_and_transport_serves_coyote() {
-    let bash = bash_or_skip!();
-    let home = Home::new("serves-variants");
-    home.seed_rnsd();
-    let config = home.reticulum_config();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-
-    for text in [
-        SERVES_COYOTE.replace("listen_port = 4242", "port = 4242"),
-        SERVES_COYOTE.replace("listen_port = 4242", "listen_port = 4965\n    port = 4242"),
-        SERVES_COYOTE.replace("enable_transport = True", "enable_transport = On"),
-        SERVES_COYOTE.replace("enable_transport = True", "enable_transport = 1 # relay"),
-        SERVES_COYOTE.replace("enabled = Yes", "interface_enabled = TRUE"),
-        SERVES_COYOTE.replace("enabled = Yes", "enabled = on"),
-        SERVES_COYOTE.replace("listen_ip = 127.0.0.1", "listen_ip = 0.0.0.0"),
-        SERVES_COYOTE.replace("    listen_ip = 127.0.0.1\n", ""),
-    ] {
-        fs::write(&config, &text).unwrap();
-        let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-        assert_eq!(code, 0, "{text}\nstdout:\n{out}\nstderr:\n{err}");
-        assert!(
-            out.contains("Next: start coyote and run `.mesh on`"),
-            "{text}\n{out}"
-        );
-        assert_eq!(fs::read_to_string(&config).unwrap(), text);
-    }
+    relay_rows("a_config_rnsd_reads_as_the_same_listener_and_transport_serves_coyote");
 }
 
 /// A config that serves Coyote proceeds as before, and still counts the public hosts it
 /// dials, in the singular for one; with none, the note is not printed.
 #[test]
 fn a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials() {
-    let bash = bash_or_skip!();
-    let home = Home::new("public-dials");
-    home.seed_rnsd();
-    let config = home.reticulum_config();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let interfaces = STALE_CONFIG.split_once("[interfaces]\n").unwrap().1;
-    let dialing = format!("{SERVES_COYOTE}{interfaces}");
-    fs::write(&config, &dialing).unwrap();
-
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert_eq!(out.matches(PUBLIC_DIALS_NOTE).count(), 1, "{out}");
-    assert!(
-        out.contains("Next: start coyote and run `.mesh on`"),
-        "{out}"
-    );
-    assert_eq!(fs::read_to_string(&config).unwrap(), dialing);
-
-    let one = format!(
-        "{SERVES_COYOTE}  [[Routable]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 203.0.113.7\n    target_port = 4242\n"
-    );
-    fs::write(&config, &one).unwrap();
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains("Note: this config also dials 1 public Reticulum node; your announces reach them (see mesh.display_name_on_public)."),
-        "{out}"
-    );
-
-    fs::write(&config, SERVES_COYOTE).unwrap();
-    let (code, out, _) = run(&mut home.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0);
-    assert!(!out.contains("Note: this config also dials"), "{out}");
+    relay_rows("a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials");
 }
 
 /// `--relay` on the config the script wrote puts the `[[Team Relay]]` stanza in the file,
@@ -620,7 +696,7 @@ fn a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials() {
 /// the same relay again changes nothing and restarts nothing.
 #[test]
 fn relay_on_the_scripts_own_config_replaces_the_stanza_and_restarts_the_linux_service() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let _port = hold_loopback_4242();
     let Some(_listener) = loopback_4242_open() else {
         eprintln!("skipping: cannot bind 127.0.0.1:4242");
@@ -726,7 +802,7 @@ fn relay_on_the_scripts_own_config_replaces_the_stanza_and_restarts_the_linux_se
 /// how to restart instead.
 #[test]
 fn relay_on_the_scripts_own_config_kickstarts_the_agent_or_says_how_to_restart() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let _port = hold_loopback_4242();
     let Some(_listener) = loopback_4242_open() else {
         eprintln!("skipping: cannot bind 127.0.0.1:4242");
@@ -793,145 +869,23 @@ fn relay_on_the_scripts_own_config_kickstarts_the_agent_or_says_how_to_restart()
 /// instead of the usual next step. A dry run on the script's own config plans the edit.
 #[test]
 fn relay_on_a_foreign_config_writes_nothing_and_names_the_path_and_the_restart() {
-    let bash = bash_or_skip!();
-    let home = Home::new("relay-foreign");
-    home.seed_rnsd();
-    let config = home.reticulum_config();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, SERVES_COYOTE).unwrap();
-    let tools = Tools::new(&home);
-    let uid = current_uid();
-
-    for (os, restart) in [
-        ("Linux", "systemctl --user restart coyote-rnsd".to_string()),
-        (
-            "Darwin",
-            format!("launchctl kickstart -k gui/{uid}/com.coyote.rnsd"),
-        ),
-    ] {
-        tools.uname_answering(os);
-        let (code, out, err) = run(home
-            .relay(&bash, &["--no-service", "--relay", "192.168.0.84:4244"])
-            .env("PATH", tools.path()));
-        assert_eq!(code, 0, "{os}: stdout:\n{out}\nstderr:\n{err}");
-        assert!(
-            out.contains("target_host = 192.168.0.84") && out.contains("[[Team Relay]]"),
-            "{os}:\n{out}"
-        );
-        assert!(
-            out.ends_with(&format!(
-                "[coyote-mesh] Next: add the [[Team Relay]] stanza above to {}, then {restart}\n{PROPAGATION_NODE_POINTER}",
-                config.display()
-            )),
-            "{os}:\n{out}"
-        );
-        assert!(!out.contains("Next: start coyote"), "{os}:\n{out}");
-        assert!(!out.contains("Added [[Team Relay]]"), "{os}:\n{out}");
-        assert_eq!(fs::read_to_string(&config).unwrap(), SERVES_COYOTE);
-    }
-
-    let own = Home::new("relay-own-dry");
-    own.seed_rnsd();
-    let (code, _, _) = run(&mut own.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0);
-    let before = fs::read(own.reticulum_config()).unwrap();
-    let (code, out, err) = run(&mut own.relay(
-        &bash,
-        &["--no-service", "--dry-run", "--relay", "192.168.0.84:4244"],
-    ));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "Would add [[Team Relay]] -> 192.168.0.84:4244 to {}",
-            own.reticulum_config().display()
-        )),
-        "{out}"
-    );
-    assert_eq!(fs::read(own.reticulum_config()).unwrap(), before);
+    relay_rows("relay_on_a_foreign_config_writes_nothing_and_names_the_path_and_the_restart");
 }
 
 #[test]
 fn usage_errors_exit_1_on_stderr_and_touch_nothing_while_help_exits_0() {
-    let bash = bash_or_skip!();
-    let home = Home::new("usage");
-
-    let bad: [&[&str]; 10] = [
-        &["--bogus"],
-        &["stray"],
-        &["--relay"],
-        &["--relay", "nonsense"],
-        &["--relay", "host:"],
-        &["--relay", ":4242"],
-        &["--relay", "host:99999"],
-        &["--relay", "host:abc"],
-        &["--version"],
-        &["--bin-dir"],
-    ];
-    for args in bad {
-        let mut full = vec!["--no-service", "--dry-run"];
-        full.extend_from_slice(args);
-        let (code, out, err) = run(&mut home.relay(&bash, &full));
-        assert_eq!(
-            code, 1,
-            "{args:?} should be a usage error; stdout:\n{out}\nstderr:\n{err}"
-        );
-        assert!(
-            err.contains("[coyote-mesh] Error:"),
-            "{args:?} must explain itself on stderr, got:\n{err}"
-        );
-        assert!(
-            out.is_empty(),
-            "{args:?} must keep stdout clean, got:\n{out}"
-        );
-    }
-    assert_eq!(
-        home.entries(),
-        Vec::<String>::new(),
-        "usage errors created files"
-    );
-
-    let (code, out, err) = run(&mut home.relay(&bash, &["--help"]));
-    assert_eq!(code, 0, "stderr:\n{err}");
-    assert!(
-        err.is_empty(),
-        "--help writes to stdout only, got stderr:\n{err}"
-    );
-    for flag in [
-        "--relay",
-        "--version",
-        "--bin-dir",
-        "--no-service",
-        "--keep-rnsd",
-        "--dry-run",
-        "--allow-root",
-        "--help",
-    ] {
-        assert!(out.contains(flag), "--help does not list {flag}:\n{out}");
-    }
+    relay_rows("usage_errors_exit_1_on_stderr_and_touch_nothing_while_help_exits_0");
 }
 
 #[test]
 fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
-    let bash = bash_or_skip!();
-    let home = Home::new("reuse");
-    let rnsd = home.seed_rnsd();
-
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains("rnsd already installed"),
-        "a working rnsd in BIN_DIR is reused, not reinstalled:\n{out}"
-    );
-    assert!(
-        !out.contains("Installing"),
-        "nothing is installed when rnsd already works:\n{out}"
-    );
-    assert!(
-        out.contains(&format!("Wrote {}", home.reticulum_config().display())),
-        "{out}"
-    );
+    let outcomes = relay_rows("a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only");
+    let Some(outcome) = row(&outcomes, "reuse") else {
+        return;
+    };
+    let home = &outcome.home;
     assert_eq!(
-        fs::metadata(&rnsd).unwrap().len(),
+        fs::metadata(home.bin_dir().join("rnsd")).unwrap().len(),
         "#!/bin/sh\necho 'rnsd 1.5.2'\n".len() as u64,
         "the seeded rnsd was replaced"
     );
@@ -977,7 +931,7 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
         .collect();
     assert_eq!(
         siblings,
-        vec![std::ffi::OsString::from("config")],
+        vec![OsString::from("config")],
         "the atomic write left a temp file behind"
     );
     for rc in [".bashrc", ".profile", ".zshrc", ".bash_profile"] {
@@ -986,121 +940,53 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
             "{rc} was created: rc files are never edited"
         );
     }
-
-    let before = fs::read(&config).unwrap();
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "[coyote-mesh] {} is the one this script wrote (already there); not touched\n",
-            config.display()
-        )),
-        "{out}"
-    );
-    assert!(
-        !out.contains("already exists, not touched")
-            && !out.contains("Make sure it carries these settings and stanzas")
-            && !out.contains("[[Coyote Sessions]]"),
-        "a re-run on the script's own config prints no stanzas to merge:\n{out}"
-    );
-    assert_eq!(
-        fs::read(&config).unwrap(),
-        before,
-        "the second run rewrote the config"
-    );
 }
 
 #[test]
 fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around() {
-    let bash = bash_or_skip!();
-    let home = Home::new("relay");
-    home.seed_rnsd();
-
-    let (code, out, err) =
-        run(&mut home.relay(&bash, &["--no-service", "--relay", "relay.example:4242"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let config = home.reticulum_config();
-    let text = fs::read_to_string(&config).unwrap();
-    for needle in [
-        "[[Team Relay]]",
-        "type = TCPClientInterface",
-        "target_host = relay.example",
-        "target_port = 4242",
-    ] {
-        assert!(
-            text.contains(needle),
-            "fresh config lacks {needle:?}:\n{text}"
-        );
+    for outcome in
+        relay_rows("a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around")
+    {
+        let config = outcome.home.reticulum_config();
+        match outcome.case.name {
+            "relay" => {
+                let text = fs::read_to_string(&config).unwrap();
+                for needle in [
+                    "[[Team Relay]]",
+                    "type = TCPClientInterface",
+                    "target_host = relay.example",
+                    "target_port = 4242",
+                ] {
+                    assert!(
+                        text.contains(needle),
+                        "fresh config lacks {needle:?}:\n{text}"
+                    );
+                }
+            }
+            "relay-replaced" => {
+                let text = fs::read_to_string(&config).unwrap();
+                assert!(
+                    text.contains("target_host = other.example")
+                        && text.contains("target_port = 5000")
+                        && !text.contains("relay.example"),
+                    "{}\n{text}",
+                    outcome.stdout
+                );
+            }
+            "relay-existing" => {}
+            other => panic!("{other}: no residual check is written for this row"),
+        }
     }
-
-    // A later run with a different relay replaces the stanza in the file the script wrote.
-    let (code, out, _) =
-        run(&mut home.relay(&bash, &["--no-service", "--relay", "other.example:5000"]));
-    assert_eq!(code, 0);
-    let text = fs::read_to_string(&config).unwrap();
-    assert!(
-        text.contains("target_host = other.example")
-            && text.contains("target_port = 5000")
-            && !text.contains("relay.example"),
-        "{out}\n{text}"
-    );
-
-    // A hand-written config the script knows nothing about is never written to; this one
-    // cannot serve Coyote at all, so the run stops with exit 2.
-    let other = Home::new("relay-existing");
-    other.seed_rnsd();
-    fs::create_dir_all(other.reticulum_config().parent().unwrap()).unwrap();
-    fs::write(other.reticulum_config(), "custom\n").unwrap();
-    let (code, out, _) =
-        run(&mut other.relay(&bash, &["--no-service", "--relay", "relay.example:4242"]));
-    assert_eq!(code, 2);
-    assert_eq!(
-        fs::read_to_string(other.reticulum_config()).unwrap(),
-        "custom\n"
-    );
-    assert!(
-        out.contains("[[Team Relay]]") && out.contains("[[Coyote Sessions]]"),
-        "{out}"
-    );
 }
 
 #[test]
 fn the_bin_dir_flag_beats_the_environment_and_relative_dirs_resolve_against_the_cwd() {
-    let bash = bash_or_skip!();
-    let home = Home::new("bin-dir");
-
-    let (code, out, _) = run(&mut home.relay(&bash, &["--no-service", "--dry-run"]));
-    assert_eq!(code, 0);
-    assert!(
-        out.contains(&format!("BIN_DIR: {}", home.bin_dir().display())),
-        "{out}"
-    );
-
-    let flagged = home.path().join("elsewhere");
-    let flagged = flagged.to_str().unwrap();
-    let (code, out, _) =
-        run(&mut home.relay(&bash, &["--no-service", "--dry-run", "--bin-dir", flagged]));
-    assert_eq!(code, 0);
-    assert!(out.contains(&format!("BIN_DIR: {flagged}")), "{out}");
-
-    let (code, out, _) = run(&mut home.relay(
-        &bash,
-        &["--no-service", "--dry-run", "--bin-dir", "./rel/bin"],
-    ));
-    assert_eq!(code, 0);
-    assert!(
-        out.contains(&format!(
-            "BIN_DIR: {}",
-            repo_root().join("rel/bin").display()
-        )),
-        "{out}"
-    );
-    assert_eq!(home.entries(), Vec::<String>::new());
+    relay_rows("the_bin_dir_flag_beats_the_environment_and_relative_dirs_resolve_against_the_cwd");
 }
 
 #[test]
 fn without_uv_pipx_or_a_new_enough_python_it_exits_2_before_touching_the_home() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("no-python");
 
     // A PATH holding only what the script needs to reach its install decision, plus a
@@ -1149,7 +1035,7 @@ fn without_uv_pipx_or_a_new_enough_python_it_exits_2_before_touching_the_home() 
 #[cfg(target_os = "linux")]
 #[test]
 fn the_linux_dry_run_plans_a_user_unit_with_the_absolute_rnsd_and_writes_nothing() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("systemd");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -1190,71 +1076,16 @@ fn the_linux_dry_run_plans_a_user_unit_with_the_absolute_rnsd_and_writes_nothing
 
 #[test]
 fn a_darwin_dry_run_plans_a_launch_agent_logging_to_the_library_and_writes_nothing() {
-    let bash = bash_or_skip!();
-    let home = Home::new("launchd");
-    let path = shimmed_path(&home, "Darwin");
-
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(out.contains("OS: darwin"), "{out}");
-    let log = home
-        .path()
-        .join("Library/Logs/coyote-rnsd.log")
-        .display()
-        .to_string();
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist")
-        .display()
-        .to_string();
-    for needle in [
-        "<key>Label</key>",
-        "<string>com.coyote.rnsd</string>",
-        &format!("<string>{}/rnsd</string>", home.bin_dir().display()),
-        "<key>RunAtLoad</key>",
-        "<key>KeepAlive</key>",
-        "<key>EnvironmentVariables</key>",
-        "<key>PYTHONUNBUFFERED</key>",
-        "<key>StandardOutPath</key>",
-        "<key>StandardErrorPath</key>",
-        &plist,
-        "launchctl bootstrap gui/",
-    ] {
-        assert!(out.contains(needle), "plan lacks {needle:?}:\n{out}");
-    }
-    assert_eq!(
-        out.matches(&format!("<string>{log}</string>")).count(),
-        2,
-        "stdout and stderr both go to the one log:\n{out}"
-    );
-    assert_eq!(
-        home.entries(),
-        SHIM_ENTRIES,
-        "the launchd dry run created files"
-    );
+    relay_rows("a_darwin_dry_run_plans_a_launch_agent_logging_to_the_library_and_writes_nothing");
 }
 
 #[test]
 fn root_is_a_usage_error_unless_allowed() {
-    let bash = bash_or_skip!();
     if !running_as_root() {
         eprintln!("skipping: not running as root; the CI smoke lane covers the refusal under sudo");
         return;
     }
-    let home = Home::new("root");
-    let mut cmd = Command::new(&bash);
-    cmd.arg(script())
-        .args(["--no-service", "--dry-run"])
-        .current_dir(repo_root())
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.config_home())
-        .env("BIN_DIR", home.bin_dir())
-        .env_remove("COYOTE_CONFIG_DIR");
-    let (code, out, err) = run(&mut cmd);
-    assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(err.contains("--allow-root"), "{err}");
-    assert!(out.is_empty(), "{out}");
-    assert_eq!(home.entries(), Vec::<String>::new());
+    relay_rows("root_is_a_usage_error_unless_allowed");
 }
 
 /// The venv rung, hermetically: a stand-in `python3` that passes the version probe,
@@ -1263,7 +1094,7 @@ fn root_is_a_usage_error_unless_allowed() {
 /// that a second run reuses the shim without reinstalling.
 #[test]
 fn without_uv_or_pipx_a_venv_lands_under_the_config_dir_behind_an_exec_shim() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("venv");
     let log = home.path().join("calls.log");
     let tools = Tools::new(&home);
@@ -1375,7 +1206,7 @@ exit 1"#,
 /// stops the run at exit 2 before any config is written.
 #[test]
 fn pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits_2() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("pipx");
     let log = home.path().join("calls.log");
     let tools = Tools::new(&home);
@@ -1468,7 +1299,7 @@ exit 1"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing_waited_for() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("no-bus");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -1557,63 +1388,50 @@ fn without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing
 /// the one log file.
 #[test]
 fn the_darwin_plist_parses_and_carries_the_launch_agent_contract() {
-    let bash = bash_or_skip!();
     let Some(python3) = on_path("python3") else {
         eprintln!("skipping: no `python3` on PATH to parse the plist");
         return;
     };
-    let home = Home::new("plist");
-    let path = shimmed_path(&home, "Darwin");
+    for outcome in relay_rows("the_darwin_plist_parses_and_carries_the_launch_agent_contract") {
+        let out = &outcome.stdout;
+        let home = &outcome.home;
+        let start = out.find("<?xml ").expect("plist start");
+        let end = out.find("</plist>").expect("plist end") + "</plist>".len();
+        let plist = &out[start..end];
 
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let start = out.find("<?xml ").expect("plist start");
-    let end = out.find("</plist>").expect("plist end") + "</plist>".len();
-    let plist = &out[start..end];
-
-    let mut parse = Command::new(python3);
-    parse.arg("-c").arg(
-        r#"import plistlib, sys, json
+        let mut parse = Command::new(&python3);
+        parse.arg("-c").arg(
+            r#"import plistlib, sys, json
 d = plistlib.loads(sys.stdin.buffer.read())
 print(json.dumps(d, sort_keys=True))"#,
-    );
-    parse.stdin(std::process::Stdio::piped());
-    parse.stdout(std::process::Stdio::piped());
-    parse.stderr(std::process::Stdio::piped());
-    let mut child = parse.spawn().unwrap();
-    use std::io::Write;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(plist.as_bytes())
-        .unwrap();
-    let parsed = child.wait_with_output().unwrap();
-    assert!(
-        parsed.status.success(),
-        "plistlib rejected the plan:\n{}\n{plist}",
-        String::from_utf8_lossy(&parsed.stderr)
-    );
-    let json = String::from_utf8_lossy(&parsed.stdout);
-    let log = home.path().join("Library/Logs/coyote-rnsd.log");
-    let expected = format!(
-        r#"{{"EnvironmentVariables": {{"PYTHONUNBUFFERED": "1"}}, "KeepAlive": true, "Label": "com.coyote.rnsd", "ProgramArguments": ["{rnsd}", "--config", "{dir}"], "RunAtLoad": true, "StandardErrorPath": "{log}", "StandardOutPath": "{log}"}}"#,
-        rnsd = home.bin_dir().join("rnsd").display(),
-        dir = home.path().join(".reticulum").display(),
-        log = log.display()
-    );
-    assert_eq!(json.trim(), expected, "plist:\n{plist}");
-    assert!(
-        out.contains(&format!(
-            "Would run: launchctl bootstrap gui/{} \"{}\"",
-            String::from_utf8_lossy(&Command::new("id").arg("-u").output().unwrap().stdout).trim(),
-            home.path()
-                .join("Library/LaunchAgents/com.coyote.rnsd.plist")
-                .display()
-        )),
-        "{out}"
-    );
-    assert!(out.contains(&format!("Logs: {}", log.display())), "{out}");
+        );
+        parse.stdin(std::process::Stdio::piped());
+        parse.stdout(std::process::Stdio::piped());
+        parse.stderr(std::process::Stdio::piped());
+        let mut child = parse.spawn().unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(plist.as_bytes())
+            .unwrap();
+        let parsed = child.wait_with_output().unwrap();
+        assert!(
+            parsed.status.success(),
+            "plistlib rejected the plan:\n{}\n{plist}",
+            String::from_utf8_lossy(&parsed.stderr)
+        );
+        let json = String::from_utf8_lossy(&parsed.stdout);
+        let log = home.path().join("Library/Logs/coyote-rnsd.log");
+        let expected = format!(
+            r#"{{"EnvironmentVariables": {{"PYTHONUNBUFFERED": "1"}}, "KeepAlive": true, "Label": "com.coyote.rnsd", "ProgramArguments": ["{rnsd}", "--config", "{dir}"], "RunAtLoad": true, "StandardErrorPath": "{log}", "StandardOutPath": "{log}"}}"#,
+            rnsd = home.bin_dir().join("rnsd").display(),
+            dir = home.path().join(".reticulum").display(),
+            log = log.display()
+        );
+        assert_eq!(json.trim(), expected, "plist:\n{plist}");
+    }
 }
 
 /// A working `rnsd` anywhere on PATH is reused: it is linked into BIN_DIR, no
@@ -1622,7 +1440,7 @@ print(json.dumps(d, sort_keys=True))"#,
 /// printed around in silence, one with it earns the warning.
 #[test]
 fn an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("path-reuse");
     let log = home.path().join("calls.log");
     let tools = Tools::new(&home);
@@ -1720,22 +1538,7 @@ fn an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs() {
 
 #[test]
 fn an_unsupported_os_exits_2_on_stderr_and_writes_nothing() {
-    let bash = bash_or_skip!();
-    let home = Home::new("freebsd");
-    let path = shimmed_path(&home, "FreeBSD");
-
-    let (code, out, err) = run(home.relay(&bash, &["--no-service"]).env("PATH", path));
-    assert_eq!(code, 2, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        err.contains("unsupported OS 'FreeBSD'") && err.contains("Linux and macOS"),
-        "{err}"
-    );
-    assert!(out.is_empty(), "{out}");
-    assert_eq!(
-        home.entries(),
-        SHIM_ENTRIES,
-        "an unsupported OS wrote files"
-    );
+    relay_rows("an_unsupported_os_exits_2_on_stderr_and_writes_nothing");
 }
 
 /// Where the venv rung puts its venv follows coyote's own config-directory rules:
@@ -1743,62 +1546,7 @@ fn an_unsupported_os_exits_2_on_stderr_and_writes_nothing() {
 /// `~/.config/coyote` while macOS uses `~/Library/Application Support/coyote`.
 #[test]
 fn the_venv_follows_coyote_config_dir_then_xdg_then_the_per_os_default() {
-    let bash = bash_or_skip!();
-    let home = Home::new("config-dir");
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.fake("python3", &log, "exit 0");
-    let plan_line = |venv: &Path| {
-        format!(
-            "Install: {}/python3 -m venv \"{}\" && pip install \"rns==1.5.2\"",
-            tools.path().display(),
-            venv.display()
-        )
-    };
-
-    let explicit = home.path().join("elsewhere/coyote-config");
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", tools.path())
-        .env("COYOTE_CONFIG_DIR", &explicit));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&plan_line(&explicit.join("mesh/rns-venv"))),
-        "COYOTE_CONFIG_DIR must win over XDG_CONFIG_HOME:\n{out}"
-    );
-
-    tools.uname_answering("Linux");
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", tools.path())
-        .env_remove("XDG_CONFIG_HOME"));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&plan_line(
-            &home.path().join(".config/coyote/mesh/rns-venv")
-        )),
-        "Linux without XDG_CONFIG_HOME defaults to ~/.config/coyote:\n{out}"
-    );
-
-    tools.uname_answering("Darwin");
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", tools.path())
-        .env_remove("XDG_CONFIG_HOME"));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&plan_line(
-            &home
-                .path()
-                .join("Library/Application Support/coyote/mesh/rns-venv")
-        )),
-        "macOS without XDG_CONFIG_HOME defaults to ~/Library/Application Support/coyote:\n{out}"
-    );
-    assert!(
-        !home.config_home().exists() && !home.path().join("Library").exists(),
-        "a dry run created a config directory: {:?}",
-        home.entries()
-    );
+    relay_rows("the_venv_follows_coyote_config_dir_then_xdg_then_the_per_os_default");
 }
 
 /// A user bus answers, the unit is enabled, and nothing ever listens on 4242: the
@@ -1808,7 +1556,7 @@ fn the_venv_follows_coyote_config_dir_then_xdg_then_the_per_os_default() {
 #[cfg(target_os = "linux")]
 #[test]
 fn exit_3_names_the_port_and_the_journal_when_the_listener_never_comes_up() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let _port = hold_loopback_4242();
     if loopback_4242_in_use() {
         eprintln!("skipping: something already listens on 127.0.0.1:4242");
@@ -1880,7 +1628,7 @@ fn exit_3_names_the_port_and_the_journal_when_the_listener_never_comes_up() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unchanged_service_is_left_alone_a_changed_unit_is_restarted_and_a_squatter_warned_about() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let _port = hold_loopback_4242();
     if loopback_4242_in_use() {
         eprintln!("skipping: something already listens on 127.0.0.1:4242");
@@ -1973,7 +1721,7 @@ fn an_unchanged_service_is_left_alone_a_changed_unit_is_restarted_and_a_squatter
 #[cfg(target_os = "linux")]
 #[test]
 fn a_linux_dry_run_over_a_stale_unit_and_an_active_service_announces_the_restart() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("stale-dry");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2018,7 +1766,7 @@ fn a_linux_dry_run_over_a_stale_unit_and_an_active_service_announces_the_restart
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stale_unit_whose_service_is_inactive_is_enabled_and_not_restarted() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("stale-inactive");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2092,7 +1840,7 @@ fn a_stale_unit_whose_service_is_inactive_is_enabled_and_not_restarted() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_restart_that_fails_after_the_daemon_reload_exits_3_with_the_manual_remedy() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("restart-fails");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2145,63 +1893,22 @@ fn a_restart_that_fails_after_the_daemon_reload_exits_3_with_the_manual_remedy()
 /// do", and the plist is left as it was.
 #[test]
 fn a_darwin_dry_run_over_a_stale_plist_and_a_loaded_agent_announces_the_reload() {
-    let bash = bash_or_skip!();
-    let home = Home::new("stale-launchd");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.uname_answering("Darwin").fake(
-        "launchctl",
-        &log,
-        "case \"$1\" in print) exit 0 ;; esac\nexit 1",
-    );
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
-    fs::create_dir_all(plist.parent().unwrap()).unwrap();
-    fs::write(&plist, "<plist>stale</plist>\n").unwrap();
-    fs::write(&log, "").unwrap();
-    let before = home.entries();
-
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    for needle in [
-        &format!("Would write {}:", plist.display()),
-        "<string>com.coyote.rnsd</string>",
-        &format!(
-            "Would run: launchctl bootout gui/{}/com.coyote.rnsd",
-            current_uid()
-        ),
-        "Would wait for launchd to unload com.coyote.rnsd (up to 5 s)",
-        &format!(
-            "Would run: launchctl bootstrap gui/{} \"{}\"",
-            current_uid(),
-            plist.display()
-        ),
-    ] {
-        assert!(out.contains(needle), "plan lacks {needle:?}:\n{out}");
+    for outcome in
+        relay_rows("a_darwin_dry_run_over_a_stale_plist_and_a_loaded_agent_announces_the_reload")
+    {
+        let calls = outcome.calls();
+        assert!(
+            !calls.contains("bootstrap") && !calls.contains("bootout"),
+            "a dry run only probes launchctl:\n{calls}"
+        );
     }
-    assert!(
-        !out.contains("nothing to do") && !out.contains("not restarted"),
-        "{out}"
-    );
-    assert_eq!(home.entries(), before, "the dry run changed the home");
-    assert_eq!(
-        fs::read_to_string(&plist).unwrap(),
-        "<plist>stale</plist>\n",
-        "the dry run rewrote the plist"
-    );
-    let calls = recorded(&log);
-    assert!(
-        !calls.contains("bootstrap") && !calls.contains("bootout"),
-        "a dry run only probes launchctl:\n{calls}"
-    );
 }
 
 /// A `launchctl` that behaves like launchd: `print` answers 0 while the agent is loaded,
 /// `bootstrap` fails with an I/O error while it is, and `bootout` only starts an unload
 /// that `print` reports finished after a few more probes. `bootstrap` keeps the plist it
-/// loaded.
+/// loaded. `LAUNCHCTL_WHOSE_BOOTSTRAP_FAILS_AFTER_THE_UNLOAD` in `support::relay_cases`
+/// copies its `print` and `bootout` arms, so a change to them goes to both.
 const LAUNCHCTL_LIKE_LAUNCHD: &str = r#"case "$1" in
   print)
     if [ -f "$HOME/launchd.unloading" ]; then
@@ -2225,28 +1932,6 @@ const LAUNCHCTL_LIKE_LAUNCHD: &str = r#"case "$1" in
 esac
 exit 1"#;
 
-/// Like `LAUNCHCTL_LIKE_LAUNCHD`, except `bootstrap` always fails, as launchd does when
-/// the gui domain refuses the plist: the unload goes through and nothing gets loaded.
-const LAUNCHCTL_WHOSE_BOOTSTRAP_FAILS_AFTER_THE_UNLOAD: &str = r#"case "$1" in
-  print)
-    if [ -f "$HOME/launchd.unloading" ]; then
-      left=$(($(cat "$HOME/launchd.unloading") - 1))
-      if [ "$left" -le 0 ]; then
-        rm -f "$HOME/launchd.unloading" "$HOME/launchd.loaded"
-        exit 1
-      fi
-      echo "$left" > "$HOME/launchd.unloading"
-      exit 0
-    fi
-    [ -f "$HOME/launchd.loaded" ] && exit 0
-    exit 1 ;;
-  bootout) echo 3 > "$HOME/launchd.unloading"; exit 0 ;;
-  bootstrap)
-    echo 'Bootstrap failed: 125: Domain does not support specified action' >&2
-    exit 125 ;;
-esac
-exit 1"#;
-
 /// The launchd real run against a `launchctl` that behaves like launchd: an unloaded
 /// agent is bootstrapped once; the next run leaves the loaded agent and the unchanged
 /// plist alone; a plist whose program path changed is rewritten on disk and, since
@@ -2255,7 +1940,7 @@ exit 1"#;
 /// pointer follows the first bootstrap and no other run.
 #[test]
 fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_unloads_it() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let _port = hold_loopback_4242();
     if loopback_4242_in_use() {
         eprintln!("skipping: something already listens on 127.0.0.1:4242");
@@ -2428,65 +2113,37 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
 /// that would have failed against the still-loaded agent.
 #[test]
 fn a_darwin_reload_whose_agent_never_unloads_exits_3_without_bootstrapping() {
-    let bash = bash_or_skip!();
-    let home = Home::new("launchd-stuck");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.uname_answering("Darwin").fake(
-        "launchctl",
-        &log,
-        "case \"$1\" in\n  print) exit 0 ;;\n  bootout) exit 0 ;;\nesac\nexit 1",
-    );
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
-    fs::create_dir_all(plist.parent().unwrap()).unwrap();
-    fs::write(&plist, "<plist>stale</plist>\n").unwrap();
-    fs::write(&log, "").unwrap();
     let uid = current_uid();
-
-    let started = Instant::now();
-    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
-    let elapsed = started.elapsed();
-    assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(60),
-        "the unload poll should give up after about 5 s, took {elapsed:?}"
-    );
-    assert!(
-        err.contains(&format!(
-            "launchd did not unload com.coyote.rnsd within 5 s; run: launchctl bootout gui/{uid}/com.coyote.rnsd, wait a moment, then launchctl bootstrap gui/{uid} \"{}\"",
-            plist.display()
-        )),
-        "{err}"
-    );
-    assert!(
-        out.contains("Restarting the rnsd agent so the new plist takes effect"),
-        "{out}"
-    );
-    assert!(!out.contains("Bootstrapped"), "{out}");
-    let calls = recorded(&log);
-    assert_eq!(
-        calls
-            .lines()
-            .filter(|line| *line == format!("launchctl bootout gui/{uid}/com.coyote.rnsd"))
-            .count(),
-        1,
-        "{calls}"
-    );
-    assert!(
-        !calls.contains("bootstrap"),
-        "bootstrap must not run against a still-loaded agent:\n{calls}"
-    );
-    assert!(
-        calls
-            .lines()
-            .filter(|line| line.starts_with("launchctl print "))
-            .count()
-            >= 20,
-        "the poll should have probed about 20 times:\n{calls}"
-    );
+    for outcome in
+        relay_rows("a_darwin_reload_whose_agent_never_unloads_exits_3_without_bootstrapping")
+    {
+        let elapsed = outcome.elapsed;
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(60),
+            "the unload poll should give up after about 5 s, took {elapsed:?}"
+        );
+        let calls = outcome.calls();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| *line == format!("launchctl bootout gui/{uid}/com.coyote.rnsd"))
+                .count(),
+            1,
+            "{calls}"
+        );
+        assert!(
+            !calls.contains("bootstrap"),
+            "bootstrap must not run against a still-loaded agent:\n{calls}"
+        );
+        assert!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("launchctl print "))
+                .count()
+                >= 20,
+            "the poll should have probed about 20 times:\n{calls}"
+        );
+    }
 }
 
 /// When the unload goes through but the `bootstrap` that follows fails, the old agent is
@@ -2494,78 +2151,49 @@ fn a_darwin_reload_whose_agent_never_unloads_exits_3_without_bootstrapping() {
 /// retry, instead of dying with launchctl's status and no remedy.
 #[test]
 fn a_darwin_bootstrap_that_fails_after_the_unload_exits_3_with_the_manual_remedy() {
-    let bash = bash_or_skip!();
-    let home = Home::new("launchd-bootstrap-fails");
-    let rnsd = home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.uname_answering("Darwin").fake(
-        "launchctl",
-        &log,
-        LAUNCHCTL_WHOSE_BOOTSTRAP_FAILS_AFTER_THE_UNLOAD,
-    );
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
-    fs::create_dir_all(plist.parent().unwrap()).unwrap();
-    fs::write(&plist, "<plist>stale</plist>\n").unwrap();
-    fs::write(home.path().join("launchd.loaded"), "<plist>stale</plist>\n").unwrap();
-    fs::write(&log, "").unwrap();
     let uid = current_uid();
-
-    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
-    assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        err.contains(&format!(
-            "launchctl bootstrap failed and the rnsd agent is not loaded; run: launchctl bootstrap gui/{uid} \"{}\"",
-            plist.display()
-        )),
-        "{err}"
-    );
-    assert!(!err.contains("did not unload"), "{err}");
-    assert!(
-        out.contains("Restarting the rnsd agent so the new plist takes effect"),
-        "{out}"
-    );
-    assert!(!out.contains("Bootstrapped"), "{out}");
-    assert!(!out.contains("rnsd is listening"), "{out}");
-    let calls = recorded(&log);
-    let bootout = format!("launchctl bootout gui/{uid}/com.coyote.rnsd");
-    let bootstrap = format!("launchctl bootstrap gui/{uid} {}", plist.display());
-    assert_eq!(
-        calls.lines().filter(|line| *line == bootout).count(),
-        1,
-        "{calls}"
-    );
-    assert_eq!(
-        calls.lines().filter(|line| *line == bootstrap).count(),
-        1,
-        "{calls}"
-    );
-    let bootout_at = calls.find(&bootout).unwrap();
-    let bootstrap_at = calls.find(&bootstrap).unwrap();
-    assert!(
-        bootout_at < bootstrap_at,
-        "the bootstrap must follow the bootout:\n{calls}"
-    );
-    let polls = calls[bootout_at..bootstrap_at]
-        .lines()
-        .filter(|line| line.starts_with("launchctl print "))
-        .count();
-    assert!(
-        polls >= 2,
-        "the script must poll launchctl print until the agent is gone, saw {polls} probes:\n{calls}"
-    );
-    assert!(
-        fs::read_to_string(&plist)
-            .unwrap()
-            .contains(&format!("<string>{}</string>", rnsd.display())),
-        "the stale plist was not rewritten"
-    );
-    assert!(
-        !home.path().join("launchd.loaded").exists(),
-        "nothing may be loaded once the old agent is gone and the bootstrap failed"
-    );
+    for outcome in
+        relay_rows("a_darwin_bootstrap_that_fails_after_the_unload_exits_3_with_the_manual_remedy")
+    {
+        let home = &outcome.home;
+        let plist = home
+            .path()
+            .join("Library/LaunchAgents/com.coyote.rnsd.plist");
+        let calls = outcome.calls();
+        let bootout = format!("launchctl bootout gui/{uid}/com.coyote.rnsd");
+        let bootstrap = format!("launchctl bootstrap gui/{uid} {}", plist.display());
+        assert_eq!(
+            calls.lines().filter(|line| *line == bootout).count(),
+            1,
+            "{calls}"
+        );
+        assert_eq!(
+            calls.lines().filter(|line| *line == bootstrap).count(),
+            1,
+            "{calls}"
+        );
+        let bootout_at = calls.find(&bootout).unwrap();
+        let bootstrap_at = calls.find(&bootstrap).unwrap();
+        assert!(
+            bootout_at < bootstrap_at,
+            "the bootstrap must follow the bootout:\n{calls}"
+        );
+        let polls = calls[bootout_at..bootstrap_at]
+            .lines()
+            .filter(|line| line.starts_with("launchctl print "))
+            .count();
+        assert!(
+            polls >= 2,
+            "the script must poll launchctl print until the agent is gone, saw {polls} probes:\n{calls}"
+        );
+        assert!(
+            fs::read_to_string(&plist).unwrap().contains(&format!(
+                "<string>{}</string>",
+                home.bin_dir().join("rnsd").display()
+            )),
+            "the stale plist was not rewritten"
+        );
+    }
 }
 
 /// A stale plist whose agent is not loaded (after a manual `bootout`, say) is rewritten
@@ -2574,7 +2202,7 @@ fn a_darwin_bootstrap_that_fails_after_the_unload_exits_3_with_the_manual_remedy
 /// depends on the host and the service step under test is decided before it.
 #[test]
 fn a_darwin_stale_plist_whose_agent_is_not_loaded_is_bootstrapped_without_a_bootout() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("launchd-stale-unloaded");
     let rnsd = home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2666,7 +2294,7 @@ exit 1"#;
 /// bootstrapped (five seconds in), one probe later the script gives up with exit 3.
 #[test]
 fn the_unload_poll_bootstraps_on_its_last_allowed_probe_and_gives_up_one_later() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("launchd-bound");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2758,7 +2386,7 @@ fn the_unload_poll_bootstraps_on_its_last_allowed_probe_and_gives_up_one_later()
 /// the stale-plist case above.
 #[test]
 fn a_darwin_bootout_that_reports_the_unload_still_in_progress_does_not_abort_the_reload() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("launchd-bootout-36");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2833,7 +2461,7 @@ fn a_darwin_bootout_that_reports_the_unload_still_in_progress_does_not_abort_the
 /// stand-in, so the comparison is the script's own text, not a hand copy.
 #[test]
 fn a_darwin_dry_run_over_a_loaded_agent_with_an_unchanged_plist_plans_no_reload() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("launchd-dry-unchanged");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2901,7 +2529,7 @@ fn a_darwin_dry_run_over_a_loaded_agent_with_an_unchanged_plist_plans_no_reload(
 /// it too.
 #[test]
 fn a_home_with_a_space_reloads_the_changed_plist_as_one_argument_and_quotes_it_in_the_plan() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("launchd home with a space");
     home.seed_rnsd();
     let log = home.path().join("calls.log");
@@ -2992,74 +2620,45 @@ fn a_home_with_a_space_reloads_the_changed_plist_as_one_argument_and_quotes_it_i
 
 /// The systemd unit quotes its ExecStart path and the launchd plist escapes XML, so a
 /// BIN_DIR with a space or an ampersand produces a definition each manager parses back
-/// to the same path.
+/// to the same path. The unit check runs on every host, not only on Linux: its row
+/// answers `uname -s` with Linux.
 #[test]
 fn awkward_bin_dir_characters_survive_the_unit_and_the_plist() {
-    let bash = bash_or_skip!();
-    let home = Home::new("awkward");
-    let bin = home.path().join("odd & \"bin\" <dir>");
+    let outcomes = relay_rows("awkward_bin_dir_characters_survive_the_unit_and_the_plist");
+    let Some(outcome) = row(&outcomes, "awkward") else {
+        return;
+    };
+    let Some(python3) = on_path("python3") else {
+        return;
+    };
+    let out = &outcome.stdout;
+    let bin = outcome.home.path().join("odd & \"bin\" <dir>");
     let bin_str = bin.to_str().unwrap();
-
-    let path = shimmed_path(&home, "Darwin");
-    let (code, out, err) = run(home
-        .relay(&bash, &["--dry-run", "--bin-dir", bin_str])
-        .env("PATH", path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let escaped = format!(
-        "<string>{}/odd &amp; &quot;bin&quot; &lt;dir&gt;/rnsd</string>",
-        home.path().display()
-    );
-    assert!(
-        out.contains(&escaped),
-        "plist must XML-escape the path:\n{out}"
-    );
-    assert!(
-        !out.contains(&format!("<string>{bin_str}/rnsd</string>")),
-        "{out}"
-    );
-    if let Some(python3) = on_path("python3") {
-        let start = out.find("<?xml ").expect("plist start");
-        let end = out.find("</plist>").expect("plist end") + "</plist>".len();
-        let mut parse = Command::new(python3);
-        parse.arg("-c").arg(
-            r#"import plistlib, sys
+    let start = out.find("<?xml ").expect("plist start");
+    let end = out.find("</plist>").expect("plist end") + "</plist>".len();
+    let mut parse = Command::new(python3);
+    parse.arg("-c").arg(
+        r#"import plistlib, sys
 d = plistlib.loads(sys.stdin.buffer.read())
 print(d["ProgramArguments"][0])"#,
-        );
-        parse.stdin(std::process::Stdio::piped());
-        parse.stdout(std::process::Stdio::piped());
-        let mut child = parse.spawn().unwrap();
-        use std::io::Write;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&out.as_bytes()[start..end])
-            .unwrap();
-        let parsed = child.wait_with_output().unwrap();
-        assert!(parsed.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&parsed.stdout).trim(),
-            format!("{bin_str}/rnsd"),
-            "plistlib must read the original path back"
-        );
-    }
-
-    if cfg!(target_os = "linux") {
-        let log = home.path().join("calls.log");
-        let tools = Tools::new(&home);
-        tools
-            .fake("systemctl", &log, "exit 0")
-            .fake("python3", &log, "exit 0");
-        let (code, out, err) = run(home
-            .relay(&bash, &["--dry-run", "--bin-dir", bin_str])
-            .env("PATH", tools.path()));
-        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-        assert!(
-            out.contains(&format!("ExecStart=\"{bin_str}/rnsd\"")),
-            "systemd needs the path quoted:\n{out}"
-        );
-    }
+    );
+    parse.stdin(std::process::Stdio::piped());
+    parse.stdout(std::process::Stdio::piped());
+    let mut child = parse.spawn().unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&out.as_bytes()[start..end])
+        .unwrap();
+    let parsed = child.wait_with_output().unwrap();
+    assert!(parsed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&parsed.stdout).trim(),
+        format!("{bin_str}/rnsd"),
+        "plistlib must read the original path back"
+    );
 }
 
 /// An existing config earns the firewall warning only for an AutoInterface that is
@@ -3067,37 +2666,11 @@ print(d["ProgramArguments"][0])"#,
 /// mentions a macOS prompt.
 #[test]
 fn the_firewall_warning_follows_an_enabled_autointerface_and_the_os() {
-    let bash = bash_or_skip!();
-    let home = Home::new("firewall");
-    home.seed_rnsd();
-    let tools = Tools::new(&home);
-    tools.uname_answering("Linux");
-    let config = home.reticulum_config();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-
-    fs::write(
-        &config,
-        "[reticulum]\nenable_transport = True\n[interfaces]\n  [[LAN]]\n    type = AutoInterface\n    enabled = No\n  [[Loop]]\n    type = TCPServerInterface\n    enabled = Yes\n    listen_port = 4242\n",
-    )
-    .unwrap();
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        !out.contains("Firewall:"),
-        "a disabled AutoInterface opens no port:\n{out}"
-    );
-
-    fs::write(
-        &config,
-        format!("{SERVES_COYOTE}  [[LAN]]\n    type = AutoInterface\n    enabled = Yes\n"),
-    )
-    .unwrap();
-    let (code, out, _) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0);
+    let outcomes = relay_rows("the_firewall_warning_follows_an_enabled_autointerface_and_the_os");
+    let Some(outcome) = row(&outcomes, "firewall-linux") else {
+        return;
+    };
+    let out = &outcome.stdout;
     let firewall = out
         .lines()
         .find(|line| line.contains("Firewall:"))
@@ -3106,16 +2679,6 @@ fn the_firewall_warning_follows_an_enabled_autointerface_and_the_os() {
         !firewall.contains("macOS") && !firewall.contains("Windows"),
         "Linux gets no macOS/Windows prompt talk:\n{firewall}"
     );
-
-    tools.uname_answering("Darwin");
-    let (code, out, _) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0);
-    assert!(
-        out.contains("macOS will ask whether python/rnsd may accept incoming connections"),
-        "{out}"
-    );
 }
 
 /// Reticulum reads `~/.config/reticulum/config` before `~/.reticulum/config` when it
@@ -3123,57 +2686,7 @@ fn the_firewall_warning_follows_an_enabled_autointerface_and_the_os() {
 /// service definitions pass with `--config`; `~/.reticulum` is never created.
 #[test]
 fn a_config_under_dot_config_reticulum_is_the_one_rnsd_reads_and_the_service_pins_it() {
-    let bash = bash_or_skip!();
-    let home = Home::new("xdg-config");
-    home.seed_rnsd();
-    let config = home.xdg_reticulum_config();
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, SERVES_COYOTE).unwrap();
-    let dir = config.parent().unwrap().display().to_string();
-
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    for needle in [
-        &format!("Config dir: rnsd reads {dir} because it already holds a config"),
-        &format!("{} already exists, not touched", config.display()),
-        "[[Coyote Sessions]]",
-        "[[Coyote Local]]",
-    ] {
-        assert!(out.contains(needle), "{needle:?} missing:\n{out}");
-    }
-    assert!(
-        !home.path().join(".reticulum").exists(),
-        "~/.reticulum must not be created when rnsd reads ~/.config/reticulum"
-    );
-    assert_eq!(fs::read_to_string(&config).unwrap(), SERVES_COYOTE);
-
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .uname_answering("Linux")
-        .fake("systemctl", &log, "exit 0");
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "ExecStart=\"{}/rnsd\" --config \"{dir}\"",
-            home.bin_dir().display()
-        )),
-        "the unit must pin the config dir:\n{out}"
-    );
-
-    tools
-        .uname_answering("Darwin")
-        .fake("launchctl", &log, "exit 1");
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "<string>--config</string>\n    <string>{dir}</string>"
-        )),
-        "the plist must pin the config dir:\n{out}"
-    );
-    assert!(!home.path().join(".reticulum").exists());
+    relay_rows("a_config_under_dot_config_reticulum_is_the_one_rnsd_reads_and_the_service_pins_it");
 }
 
 /// `/etc/reticulum/config` (pointed elsewhere for the test) belongs to the system:
@@ -3181,56 +2694,22 @@ fn a_config_under_dot_config_reticulum_is_the_one_rnsd_reads_and_the_service_pin
 /// installed, since one would start a second rnsd on that config.
 #[test]
 fn a_system_config_under_etc_reticulum_is_print_only_and_skips_the_service() {
-    let bash = bash_or_skip!();
-    let home = Home::new("etc-config");
-    home.seed_rnsd();
-    let etc = home.path().join("etc-reticulum");
-    fs::create_dir_all(&etc).unwrap();
-    fs::write(etc.join("config"), SERVES_COYOTE).unwrap();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .uname_answering("Linux")
-        .fake("systemctl", &log, "exit 0");
-
-    let (code, out, err) = run(home
-        .relay(&bash, &[])
-        .env("PATH", tools.path())
-        .env("COYOTE_MESH_ETC_RETICULUM", &etc));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    for needle in [
-        &format!(
-            "Config dir: rnsd reads {} because it holds a config",
-            etc.display()
-        ),
-        &format!("{}/config already exists, not touched", etc.display()),
-        "Service: skipped; rnsd reads the system config",
-        "Next: start coyote",
-    ] {
-        assert!(out.contains(needle), "{needle:?} missing:\n{out}");
+    for outcome in
+        relay_rows("a_system_config_under_etc_reticulum_is_print_only_and_skips_the_service")
+    {
+        assert_eq!(
+            outcome.calls(),
+            "",
+            "systemctl must not be called when the system config is in charge"
+        );
     }
-    assert!(
-        !out.contains("Waiting for rnsd") && !out.contains("Wrote"),
-        "{out}"
-    );
-    assert_eq!(
-        recorded(&log),
-        "",
-        "systemctl must not be called when the system config is in charge"
-    );
-    assert!(!home.config_home().join("systemd").exists());
-    assert!(!home.path().join(".reticulum").exists());
-    assert_eq!(
-        fs::read_to_string(etc.join("config")).unwrap(),
-        SERVES_COYOTE
-    );
 }
 
 /// An rnsd under uv's tool tree that reports an older version than the pin is
 /// upgraded with `uv tool install --force`; `--keep-rnsd` leaves it as it is and says so.
 #[test]
 fn an_older_rnsd_owned_by_uv_is_upgraded_through_uv_and_keep_rnsd_skips_it() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     // A 1.3.5 rnsd under <home>/.local/share/uv/tools, linked from <home>/.local/bin,
     // and a `uv` whose `tool install` bumps it to 1.5.2.
     let seed = |home: &Home, log: &Path| -> (Tools, PathBuf, std::ffi::OsString) {
@@ -3331,7 +2810,7 @@ exit 1"#,
 /// the plan and `--keep-rnsd` leaves it as it is and says so.
 #[test]
 fn an_older_rnsd_owned_by_pipx_is_upgraded_through_pipx_and_keep_rnsd_skips_it() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     // A 1.3.5 rnsd under <home>/.local/share/pipx/venvs, linked from <home>/.local/bin,
     // and a `pipx` whose `list` names it and whose `install --force` bumps it to 1.5.2.
     let seed = |home: &Home, log: &Path| -> (Tools, PathBuf, std::ffi::OsString) {
@@ -3430,7 +2909,7 @@ exit 1"#,
 /// states the plan and `--keep-rnsd` leaves it as it is and says so.
 #[test]
 fn an_older_rnsd_behind_the_scripts_own_venv_shim_is_upgraded_through_pip_and_keep_rnsd_skips_it() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     // A 1.3.5 rnsd at <XDG_CONFIG_HOME>/coyote/mesh/rns-venv/bin, a venv `python` whose
     // `-m pip install` bumps it to 1.5.2, and BIN_DIR/rnsd written exactly as write_shim
     // writes it. PATH carries neither uv nor pipx, so only the shim can name the owner.
@@ -3542,7 +3021,7 @@ exit 1
 /// commands; a newer one is kept with exactly one warning line.
 #[test]
 fn an_older_rnsd_of_unknown_owner_is_kept_with_a_warning_and_a_newer_one_earns_one_line() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("version-verdict");
     let log = home.path().join("calls.log");
     let tools = Tools::new(&home);
@@ -3613,7 +3092,7 @@ fn an_older_rnsd_of_unknown_owner_is_kept_with_a_warning_and_a_newer_one_earns_o
 /// daemon's own `Configuration loaded from` line when the log has one.
 #[test]
 fn the_readiness_failure_names_the_config_dir_and_the_log_tail() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let _port = hold_loopback_4242();
     if loopback_4242_in_use() {
         eprintln!("skipping: something already listens on 127.0.0.1:4242");
@@ -3742,7 +3221,7 @@ fn wiki_section(page: &str, heading: &str) -> String {
 /// script-side checks run on every run; the page comparison needs `COYOTE_WIKI_DIR`.
 #[test]
 fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line() {
-    let bash = bash_or_skip!();
+    let bash = pinned_bash_or_skip!();
     let home = Home::new("plan-vs-wiki");
 
     let (code, out, err) = run(&mut home.relay(&bash, &["--no-service", "--dry-run"]));
@@ -3973,30 +3452,24 @@ fn config_keys(plan: &str) -> Vec<(String, String, String)> {
 /// `[reticulum]` section, where rnsd reads them, with Reticulum's default values.
 #[test]
 fn the_shared_instance_keys_land_in_the_reticulum_section() {
-    let bash = bash_or_skip!();
-    let home = Home::new("shared-keys");
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service", "--dry-run"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let keys = config_keys(&out);
-    for (k, v) in [
-        ("share_instance", "Yes"),
-        ("shared_instance_port", "37428"),
-        ("instance_name", "default"),
-    ] {
-        let hits: Vec<_> = keys.iter().filter(|(_, key, _)| key == k).collect();
-        assert_eq!(hits.len(), 1, "{k} must appear exactly once:\n{out}");
-        assert_eq!(hits[0].0, "[reticulum]", "{k} outside [reticulum]:\n{out}");
-        assert_eq!(hits[0].2, v, "{k} has the wrong value:\n{out}");
+    for outcome in relay_rows("the_shared_instance_keys_land_in_the_reticulum_section") {
+        let out = &outcome.stdout;
+        let keys = config_keys(out);
+        for (k, v) in [
+            ("share_instance", "Yes"),
+            ("shared_instance_port", "37428"),
+            ("instance_name", "default"),
+        ] {
+            let hits: Vec<_> = keys.iter().filter(|(_, key, _)| key == k).collect();
+            assert_eq!(hits.len(), 1, "{k} must appear exactly once:\n{out}");
+            assert_eq!(hits[0].0, "[reticulum]", "{k} outside [reticulum]:\n{out}");
+            assert_eq!(hits[0].2, v, "{k} has the wrong value:\n{out}");
+        }
+        assert!(
+            !keys.iter().any(|(_, k, _)| k == "shared_instance_type"),
+            "the comment says the port is inert on Linux unless shared_instance_type = tcp; the config must not set it:\n{out}"
+        );
     }
-    assert!(
-        !keys.iter().any(|(_, k, _)| k == "shared_instance_type"),
-        "the comment says the port is inert on Linux unless shared_instance_type = tcp; the config must not set it:\n{out}"
-    );
-    assert_eq!(
-        home.entries(),
-        Vec::<String>::new(),
-        "the dry run created files"
-    );
 }
 
 /// The comment block directly above the `[[Coyote Sessions]]` header of a planned
@@ -4061,26 +3534,26 @@ fn a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only() {
         );
     }
 
-    let bash = bash_or_skip!();
-    let home = Home::new("remote-listener");
-    let (code, out, err) = run(&mut home.relay(&bash, &["--no-service", "--dry-run"]));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let listen_ip = config_keys(&out)
-        .into_iter()
-        .find(|(s, k, _)| s.ends_with("[[Coyote Sessions]]") && k == "listen_ip")
-        .map(|(_, _, v)| v)
-        .expect("[[Coyote Sessions]] has a listen_ip");
-    let comment = sessions_comment(&out);
-    assert!(
-        !misadvertises_the_listener(&comment, &listen_ip),
-        "the [[Coyote Sessions]] comment offers the listener to other hosts but it binds listen_ip = {listen_ip}, which only this machine can reach, and the comment does not say so: {comment:?}"
-    );
-    if listen_ip.starts_with("127.") {
+    for outcome in relay_rows("a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only")
+    {
+        let out = &outcome.stdout;
+        let listen_ip = config_keys(out)
+            .into_iter()
+            .find(|(s, k, _)| s.ends_with("[[Coyote Sessions]]") && k == "listen_ip")
+            .map(|(_, _, v)| v)
+            .expect("[[Coyote Sessions]] has a listen_ip");
+        let comment = sessions_comment(out);
         assert!(
-            comment.starts_with(
-                "The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on loopback only:"
-            ),
-            "the [[Coyote Sessions]] comment does not say the listener is loopback-only while listen_ip = {listen_ip}:\n{out}"
+            !misadvertises_the_listener(&comment, &listen_ip),
+            "the [[Coyote Sessions]] comment offers the listener to other hosts but it binds listen_ip = {listen_ip}, which only this machine can reach, and the comment does not say so: {comment:?}"
         );
+        if listen_ip.starts_with("127.") {
+            assert!(
+                comment.starts_with(
+                    "The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on loopback only:"
+                ),
+                "the [[Coyote Sessions]] comment does not say the listener is loopback-only while listen_ip = {listen_ip}:\n{out}"
+            );
+        }
     }
 }

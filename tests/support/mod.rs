@@ -11,4 +11,7 @@ pub mod bin;
 pub mod pty;
 
 #[allow(dead_code)] // each test crate uses a subset
+pub mod relay_cases;
+
+#[allow(dead_code)] // each test crate uses a subset
 pub mod script;
