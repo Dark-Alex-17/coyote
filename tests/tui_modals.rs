@@ -466,9 +466,9 @@ mod binary_menus {
     }
 
     /// A three-line question on a 40x5 frame cannot be shown whole: the modal
-    /// says so, offers only Esc, and `y` does nothing (the tool gets no
-    /// answer). Once the window is tall enough the whole question and the
-    /// approving keys are painted and `y` answers it.
+    /// offers only Esc and the ways to read on, and `y` does nothing (the
+    /// tool gets no answer). Once the window is tall enough the whole
+    /// question and the approving keys are painted and `y` answers it.
     #[test]
     #[serial]
     fn a_three_line_confirm_on_a_five_row_screen_refuses_y_until_the_terminal_is_enlarged() {
@@ -491,7 +491,7 @@ mod binary_menus {
         );
         let mut pty = spawn_tui(&dir, &[]);
 
-        let shown = open_confirm_on_short_screen(&mut pty, &asked, 5, "enlarge the terminal");
+        let shown = open_confirm_on_short_screen(&mut pty, &asked, 5, "PgDn = read on");
         let flat = squeezed(&shown);
         assert!(
             !flat.contains("linethreeq3l-c"),
@@ -499,8 +499,8 @@ mod binary_menus {
          case is moot):\n{shown}"
         );
         assert!(
-            flat.contains("enlargetheterminal"),
-            "the squeezed question carries no `enlarge the terminal` marker or legend:\n{shown}"
+            flat.contains("PgDn=readon"),
+            "the squeezed question carries no `PgDn = read on` legend:\n{shown}"
         );
         assert!(
             !flat.contains("y=yes"),
@@ -532,8 +532,8 @@ mod binary_menus {
             );
         };
         assert!(
-            !squeezed(&grown).contains("enlargetheterminal"),
-            "the enlarge legend is still shown once the question fits:\n{grown}"
+            !squeezed(&grown).contains("PgDn=readon"),
+            "the locked legend is still shown once the question fits:\n{grown}"
         );
         pty.read_for(HOTKEY_GAP);
         pty.send(b"y").unwrap();
@@ -586,8 +586,8 @@ mod binary_menus {
             "the one-line question was not painted whole on the 5-row screen:\n{shown}"
         );
         assert!(
-            !flat.contains("enlargetheterminal"),
-            "the question is painted whole yet the modal says to enlarge the terminal:\n{shown}"
+            !flat.contains("PgDn=readon"),
+            "the question is painted whole yet the modal says to read on:\n{shown}"
         );
         assert!(
             flat.contains("y=yes"),

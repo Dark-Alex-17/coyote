@@ -4,7 +4,8 @@
 //! again each time the child writes it, merged with the tool and node
 //! rows the child's hooks report as they happen, shown read-only. A find
 //! field takes the key legend's row, and the threads pop-up can be opened
-//! over the text.
+//! over the text. The pager also reads out a question too tall for the
+//! prompt modal, every line of it.
 
 use super::cells::{Cell, without_think_spans};
 use super::child_live::{ChildLive, ChildThread, call_summary};
@@ -415,6 +416,11 @@ fn live_rows<'a>(live: &'a ChildLive, session_id: &str) -> &'a [Cell] {
 enum Thread {
     Root,
     Child(Box<ChildView>),
+    /// A question's text and its help paragraph, as plain text.
+    Question {
+        question: String,
+        help: String,
+    },
 }
 
 /// Where the view lands at the next frame, once the lines it is made of
@@ -591,6 +597,11 @@ impl Pager {
         Self::new(Thread::Root, Jump::Cell(cell))
     }
 
+    /// A question from its first line, with the help under it.
+    pub(super) fn question(question: String, help: String) -> Self {
+        Self::new(Thread::Question { question, help }, Jump::Top)
+    }
+
     /// A child's thread, empty until its first read comes back.
     pub(super) fn child(session_id: String, agent: String, file: PathBuf) -> Self {
         Self::new(
@@ -633,10 +644,14 @@ impl Pager {
         matches!(self.thread, Thread::Root)
     }
 
+    pub(super) fn shows_question(&self) -> bool {
+        matches!(self.thread, Thread::Question { .. })
+    }
+
     pub(super) fn child_session(&self) -> Option<&str> {
         match &self.thread {
-            Thread::Root => None,
             Thread::Child(view) => Some(&view.session_id),
+            Thread::Root | Thread::Question { .. } => None,
         }
     }
 
@@ -979,7 +994,7 @@ impl Pager {
     ) -> Arc<PagerText> {
         let generation = match self.thread {
             Thread::Root => generation,
-            Thread::Child(_) => 0,
+            Thread::Child(_) | Thread::Question { .. } => 0,
         };
         if let Some((laid_width, laid_generation, text)) = &self.laid_out
             && *laid_width == width
@@ -1080,6 +1095,13 @@ impl Pager {
     ) -> PagerText {
         match &mut self.thread {
             Thread::Root => self.lay_out_root(cells, revisions, width, renderer),
+            Thread::Question { question, help } => {
+                let mut lines = render::plain_lines(question, width, Style::new());
+                if !help.is_empty() {
+                    lines.extend(render::plain_lines(help, width, DIM));
+                }
+                PagerText::single(lines)
+            }
             Thread::Child(view) => {
                 let mut head = Vec::new();
                 let no_color = renderer.no_color;
@@ -1294,6 +1316,7 @@ impl Pager {
     fn title(&self, width: usize) -> String {
         match &self.thread {
             Thread::Root => format!("Thread: {ROOT_THREAD}"),
+            Thread::Question { .. } => "Question".to_string(),
             Thread::Child(view) => {
                 let id = render::plain_text(&view.session_id);
                 let names: Vec<String> = view

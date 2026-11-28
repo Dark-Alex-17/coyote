@@ -2,6 +2,7 @@ use super::cells::LineCache;
 use super::composer::{RULE_ROWS, wrapped_rows};
 use super::context::context_title;
 use super::keys::ModalKind;
+use super::pager::Pager;
 use super::render::Renderer;
 use super::sink::unattended_answer;
 use super::theme::{ComposerState, Theme};
@@ -25,10 +26,11 @@ const CHECKBOX_HINT: &str = "Space = tick  Up/Down = move  Enter = answer  Esc =
 /// The last row of a select, the entry the REPL's prompter appends too;
 /// choosing it opens a free-text field in the list's place.
 pub(super) const CUSTOM_CHOICE_ROW: &str = crate::prompt::CUSTOM_MULTI_CHOICE_ANSWER_OPTION;
-/// The confirm legend while part of the question is off screen: nothing
-/// clipped may be approved, so the approving keys are not offered. Esc
-/// leads so a narrow wrap never splits it from its meaning.
-pub(super) const CLIPPED_HINT: &str = "Esc = cancel  enlarge the terminal to answer";
+/// The legend while part of the question has never been on screen:
+/// nothing unread may be approved, so the answering keys are not
+/// offered, only the ways to read on. Esc leads so a narrow wrap never
+/// splits it from its meaning.
+pub(super) const CLIPPED_HINT: &str = "Esc = cancel  PgDn = read on  Ctrl+T = full question";
 
 /// The key legend under a yes/no question, naming what a bare Enter answers.
 pub(super) fn confirm_hint(default: bool, tool: bool) -> String {
@@ -53,6 +55,13 @@ pub(super) struct PendingPrompt {
     /// The question rendered as markdown, laid out by the frame before
     /// it is measured or drawn.
     question_markdown: LineCache,
+    /// The first question line drawn while the question overflows its
+    /// rows.
+    question_top: usize,
+    /// Whether every line of the question has been on screen, scrolled
+    /// to or read in the pager. It never clears, so a later shrink does
+    /// not take the answer keys away again.
+    seen_all: bool,
 }
 
 impl PendingPrompt {
@@ -80,6 +89,8 @@ impl PendingPrompt {
             cursor: 0,
             checked,
             question_markdown: LineCache::default(),
+            question_top: 0,
+            seen_all: false,
         }
     }
 
@@ -221,10 +232,10 @@ impl PendingPrompt {
         u16::from(self.origin_line().is_some())
     }
 
-    /// The legend under the modal; a question that is clipped offers
-    /// only Esc.
-    fn hint(&self, clipped: bool) -> String {
-        if clipped {
+    /// The legend under the modal; a question not yet seen in full
+    /// offers only Esc and the ways to read the rest.
+    fn hint(&self, locked: bool) -> String {
+        if locked {
             return CLIPPED_HINT.to_string();
         }
         match self.kind() {
@@ -239,12 +250,12 @@ impl PendingPrompt {
         }
     }
 
-    fn hint_lines(&self, width: u16, clipped: bool) -> Vec<Line<'static>> {
-        render::plain_lines(&self.hint(clipped), width, DIM)
+    fn hint_lines(&self, width: u16, locked: bool) -> Vec<Line<'static>> {
+        render::plain_lines(&self.hint(locked), width, DIM)
     }
 
     /// Rows reserved for the legend: enough for either wording, so the
-    /// swap to the clipped one never changes the layout.
+    /// swap to the locked one never changes the layout.
     fn hint_rows(&self, width: u16) -> u16 {
         row_count(self.hint_lines(width, false).len())
             .max(row_count(self.hint_lines(width, true).len()))
@@ -253,12 +264,29 @@ impl PendingPrompt {
     /// The question's text with its escape sequences and blank lines
     /// gone: a tool controls it, and none may move the cursor, hide a
     /// word or push the rest of the question past the pane.
-    fn question_source(&self) -> String {
+    pub(super) fn question_source(&self) -> String {
         render::plain_text(&self.req.question)
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The help as one paragraph, however its lines were broken; empty
+    /// when there is none.
+    pub(super) fn help_text(&self) -> String {
+        self.req
+            .help
+            .as_deref()
+            .map(|help| {
+                render::plain_text(help)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
     }
 
     /// Renders the question as markdown at `width` for the frames that
@@ -291,19 +319,12 @@ impl PendingPrompt {
             Some(lines) => lines.to_vec(),
             None => render::plain_lines(&self.question_source(), width, Style::new()),
         };
-        // The help is one paragraph however its lines were broken.
-        let help = self.req.help.as_deref().map(|help| {
-            render::plain_text(help)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        });
-        let help = help
-            .filter(|help| !help.is_empty())
-            .map(|help| render::plain_lines(&help, width, DIM))
-            .unwrap_or_default();
+        let help = self.help_text();
+        let help = if help.is_empty() {
+            Vec::new()
+        } else {
+            render::plain_lines(&help, width, DIM)
+        };
         (question, help)
     }
 
@@ -314,6 +335,53 @@ impl PendingPrompt {
         let (mut lines, help) = self.question_parts(width);
         lines.extend(help);
         lines
+    }
+
+    pub(super) fn seen_all(&self) -> bool {
+        self.seen_all
+    }
+
+    pub(super) fn mark_seen(&mut self) {
+        self.seen_all = true;
+    }
+
+    /// Moves the question `delta` lines within the rows `given` it was
+    /// last drawn in, down when positive, never past its last line.
+    pub(super) fn scroll_question(&mut self, delta: i32, given: Rect) {
+        let magnitude = delta.unsigned_abs() as usize;
+        let top = if delta < 0 {
+            self.question_top.saturating_sub(magnitude)
+        } else {
+            self.question_top.saturating_add(magnitude)
+        };
+        self.question_top = top.min(self.last_question_top(given));
+    }
+
+    /// Moves the question by `direction` pages of the rows `given`: a
+    /// page is one line short of what shows, so a line carries over.
+    pub(super) fn page_question(&mut self, direction: i32, given: Rect) {
+        let page = question_text_rows(given.height).saturating_sub(1).max(1);
+        let page = i32::try_from(page).unwrap_or(i32::MAX);
+        self.scroll_question(direction.saturating_mul(page), given);
+    }
+
+    /// Keeps the view inside the question for the rows `given` this
+    /// frame, and records once the last line is among those drawn. A
+    /// frame that gave the question no rows showed none of it.
+    pub(super) fn settle_question(&mut self, given: Rect) {
+        if given.height == 0 {
+            return;
+        }
+        let total = self.question_lines(given.width).len();
+        self.question_top = self.question_top.min(self.last_question_top(given));
+        if self.question_top + question_rows_shown(total, given.height) >= total {
+            self.seen_all = true;
+        }
+    }
+
+    fn last_question_top(&self, given: Rect) -> usize {
+        let total = self.question_lines(given.width).len();
+        total.saturating_sub(question_rows_shown(total, given.height))
     }
 
     /// Rows the question may take on a frame `height` tall: the frame's
@@ -480,11 +548,28 @@ fn row_count(lines: usize) -> u16 {
     u16::try_from(lines).unwrap_or(u16::MAX)
 }
 
+/// Rows of question text in `rows` rows of an overflowing question: the
+/// last row is the position line, unless it is the only row.
+fn question_text_rows(rows: u16) -> usize {
+    usize::from(if rows >= 2 { rows - 1 } else { rows })
+}
+
+/// Question lines `rows` rows show of `total`: all of them when they
+/// fit, else what `question_text_rows` leaves.
+fn question_rows_shown(total: usize, rows: u16) -> usize {
+    if total <= usize::from(rows) {
+        usize::from(rows)
+    } else {
+        question_text_rows(rows)
+    }
+}
+
 /// A prompt drawn in the composer's box, between its rules: origin,
 /// question, the field or list, then the hint under the box. A question
-/// taller than its rows is cut with a marker counting the hidden lines
-/// and a legend offering only Esc; the cap grows with the terminal, so
-/// enlarging it shows them.
+/// taller than its rows shows a window of its lines from the prompt's
+/// scroll position, its last row saying which lines are on show, and
+/// until all of it has been seen the legend offers only Esc and the
+/// ways to read on.
 pub(super) struct PromptModal<'a> {
     pub(super) prompt: &'a PendingPrompt,
     pub(super) theme: &'a Theme,
@@ -524,14 +609,17 @@ impl Widget for PromptModal<'_> {
         lines.extend(help);
         let visible = usize::from(question.height);
         let clipped = lines.len() > visible;
-        if clipped && visible > 0 {
-            let kept = visible - 1;
-            let hidden = lines.len() - kept;
-            lines.truncate(kept);
-            lines.push(Line::from(Span::styled(
-                format!("(+{hidden} more lines; enlarge the terminal)"),
-                DIM,
-            )));
+        if clipped {
+            let total = lines.len();
+            let rows = question_text_rows(question.height);
+            let top = prompt.question_top.min(total - rows);
+            lines = lines.into_iter().skip(top).take(rows).collect();
+            if rows < visible {
+                lines.push(Line::from(Span::styled(
+                    format!("lines {}-{} of {total}", top + 1, top + rows),
+                    DIM,
+                )));
+            }
         }
         Paragraph::new(lines).render(question, buf);
         if let Some(line) = prompt.origin_line() {
@@ -549,7 +637,8 @@ impl Widget for PromptModal<'_> {
                 .render(middle, buf);
             }
         }
-        Paragraph::new(prompt.hint_lines(area.width, clipped)).render(hint, buf);
+        Paragraph::new(prompt.hint_lines(area.width, clipped && !prompt.seen_all))
+            .render(hint, buf);
     }
 }
 
@@ -585,6 +674,13 @@ impl App {
         self.front_since = (!self.prompts.is_empty()).then_some(now);
         self.question_area = None;
         self.origin_area = None;
+        // The pager reading the previous front's question goes with it:
+        // closing it later would count the new front as read.
+        if self.pager().is_some_and(Pager::shows_question) {
+            self.overlay = None;
+            self.overlay_stack.clear();
+            self.release_pager_lines();
+        }
     }
 
     /// Puts an agent's question to the user in the prompt modal of the

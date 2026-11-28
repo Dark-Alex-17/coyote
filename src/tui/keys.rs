@@ -131,11 +131,13 @@ pub(crate) struct KeyContext {
     /// field. Typing the answer is expected under a field, so it must
     /// not postpone sending it the way it postpones a hotkey.
     pub(crate) field_settled: bool,
-    /// Whether the whole question is on screen. A question taller than
-    /// its pane is clipped with a marker, and nothing clipped may be
-    /// approved: only Esc and Ctrl+C answer until the terminal is tall
-    /// enough to show all of it.
+    /// Whether the whole question is on screen, or has been: scrolled
+    /// through to its end or read in the pager. Nothing unread may be
+    /// approved, so until then only Esc and Ctrl+C answer.
     pub(crate) question_fully_shown: bool,
+    /// Whether the question is taller than the rows it was given; its
+    /// paging keys, and Ctrl+T for the pager, then go to it.
+    pub(crate) question_overflows: bool,
     /// Whether the transcript is scrolled away from its bottom; only
     /// then do End, and Shift+G on an empty composer, leave the
     /// composer to jump the view back.
@@ -219,6 +221,13 @@ pub(crate) enum Action {
     ModalToggle,
     /// Choose the select row at this index outright.
     ModalJump(usize),
+    /// Move a question taller than its rows by this many lines, down
+    /// when positive.
+    QuestionScroll(i32),
+    /// Move a question taller than its rows by this many pages.
+    QuestionPage(i32),
+    /// Read the whole question in the pager.
+    OpenQuestionPager,
     ModalInput(KeyEvent),
     ComposerInput(KeyEvent),
     /// Show the next older history entry in the composer.
@@ -598,6 +607,31 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         ),
         row(
             Question,
+            "PgUp / PgDn",
+            "Scroll a question too tall for the screen a page",
+        ),
+        row(
+            Question,
+            "Shift+Up / Shift+Down",
+            "Scroll a question too tall for the screen a line",
+        ),
+        row(
+            Question,
+            "Up / Down",
+            "Scroll a yes or no question too tall for the screen a line",
+        ),
+        row(
+            Question,
+            "Ctrl+T",
+            "Read a question too tall for the screen in the transcript view",
+        ),
+        row(
+            Question,
+            "Mouse wheel",
+            "Over a question too tall for the screen, scroll it",
+        ),
+        row(
+            Question,
             "Esc",
             "Cancel the question; the command that asked it may carry on",
         ),
@@ -756,6 +790,16 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Modal(modal) => Some(modal),
         Layer::Band(_) | Layer::Composer => None,
     };
+    if modal.is_some() && ctx.question_overflows {
+        match code {
+            KeyCode::PageUp if !alt => return Action::QuestionPage(-1),
+            KeyCode::PageDown if !alt => return Action::QuestionPage(1),
+            KeyCode::Up if shift => return Action::QuestionScroll(-1),
+            KeyCode::Down if shift => return Action::QuestionScroll(1),
+            KeyCode::Char('t') if ctrl => return Action::OpenQuestionPager,
+            _ => {}
+        }
+    }
     match code {
         KeyCode::Char('x') if ctrl => return Action::ToggleTodo,
         KeyCode::Char('c') if alt && !ctrl => return Action::CopyToolOutput,
@@ -775,6 +819,9 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             match code {
                 KeyCode::Esc => Action::Answer(PromptAnswer::Cancelled),
                 KeyCode::Char('c') if ctrl => Action::Answer(PromptAnswer::Interrupted),
+                // A confirm has no list or field for the arrows to move.
+                KeyCode::Up if ctx.question_overflows => Action::QuestionScroll(-1),
+                KeyCode::Down if ctx.question_overflows => Action::QuestionScroll(1),
                 _ if !answerable => Action::Nothing,
                 KeyCode::Enter => Action::Answer(PromptAnswer::Confirmed(default)),
                 KeyCode::Char('y') if !ctrl => Action::Answer(PromptAnswer::Confirmed(true)),
@@ -1140,6 +1187,7 @@ mod tests {
         idle_ok: true,
         field_settled: true,
         question_fully_shown: true,
+        question_overflows: false,
         scrolled: false,
         focused: false,
         popup: None,
@@ -1910,6 +1958,79 @@ mod tests {
         }
     }
 
+    /// A question taller than its rows takes the paging keys from the
+    /// transcript, and the plain arrows too on a confirm, which has no
+    /// list for them; the arrows keep moving a list, and until the
+    /// question has been read nothing but Esc and Ctrl+C answers.
+    #[test]
+    fn a_question_too_tall_for_its_rows_scrolls_and_refuses_answers() {
+        let shift = |code: KeyCode| press(code, KeyModifiers::SHIFT);
+        let alt = |code: KeyCode| press(code, KeyModifiers::ALT);
+        for ctx in [OVERFLOW_CONFIRM, OVERFLOW_INPUT, OVERFLOW_SELECT] {
+            let cases = [
+                (plain(KeyCode::PageUp), Action::QuestionPage(-1)),
+                (plain(KeyCode::PageDown), Action::QuestionPage(1)),
+                (shift(KeyCode::Up), Action::QuestionScroll(-1)),
+                (shift(KeyCode::Down), Action::QuestionScroll(1)),
+                (ctrl('t'), Action::OpenQuestionPager),
+                (alt(KeyCode::PageDown), Action::TodoPage(1)),
+                (plain(KeyCode::Esc), Action::Answer(PromptAnswer::Cancelled)),
+                (ctrl('c'), Action::Answer(PromptAnswer::Interrupted)),
+            ];
+            for (key, expected) in cases {
+                assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
+            }
+        }
+        assert_eq!(
+            map_key(plain(KeyCode::Down), &OVERFLOW_CONFIRM),
+            Action::QuestionScroll(1)
+        );
+        assert_eq!(
+            map_key(plain(KeyCode::Down), &OVERFLOW_SELECT),
+            Action::ModalMove(1)
+        );
+        assert_eq!(
+            map_key(plain(KeyCode::Down), &OVERFLOW_INPUT),
+            Action::ModalInput(plain(KeyCode::Down))
+        );
+        for (ctx, keys) in [
+            (
+                OVERFLOW_CONFIRM,
+                &[
+                    KeyCode::Char('y'),
+                    KeyCode::Char('n'),
+                    KeyCode::Char('a'),
+                    KeyCode::Enter,
+                ][..],
+            ),
+            (
+                OVERFLOW_SELECT,
+                &[KeyCode::Enter, KeyCode::Char('j'), KeyCode::Char('1')][..],
+            ),
+            (OVERFLOW_INPUT, &[KeyCode::Enter][..]),
+        ] {
+            for key in keys {
+                assert_eq!(
+                    map_key(plain(*key), &ctx),
+                    Action::Nothing,
+                    "{key:?} in {ctx:?}"
+                );
+            }
+        }
+        let read = KeyContext {
+            question_fully_shown: true,
+            ..OVERFLOW_CONFIRM
+        };
+        assert_eq!(
+            map_key(plain(KeyCode::Char('y')), &read),
+            Action::Answer(PromptAnswer::Confirmed(true))
+        );
+        assert_eq!(
+            map_key(plain(KeyCode::PageDown), &read),
+            Action::QuestionPage(1)
+        );
+    }
+
     /// The keys that act on a row are the modal's while one is up: a
     /// confirm swallows them (and Enter still answers it with a row
     /// focused), an input field types them.
@@ -2631,6 +2752,21 @@ mod tests {
         modal: Some(ModalKind::Checkbox),
         ..IDLE
     };
+    const OVERFLOW_CONFIRM: KeyContext = KeyContext {
+        question_fully_shown: false,
+        question_overflows: true,
+        ..CONFIRM
+    };
+    const OVERFLOW_INPUT: KeyContext = KeyContext {
+        question_fully_shown: false,
+        question_overflows: true,
+        ..INPUT
+    };
+    const OVERFLOW_SELECT: KeyContext = KeyContext {
+        question_fully_shown: false,
+        question_overflows: true,
+        ..SELECT
+    };
     const PALETTE: KeyContext = KeyContext {
         popup: Some(PopupKind::Palette),
         ..TYPING
@@ -2719,11 +2855,19 @@ mod tests {
                 [&composer[..], &[H::TurnRunning]].concat(),
             ),
             (
-                &[CONFIRM, CONFIRM_NO_TOOL, SCROLLED_CONFIRM, SELECT, CHECKBOX],
+                &[
+                    CONFIRM,
+                    CONFIRM_NO_TOOL,
+                    SCROLLED_CONFIRM,
+                    SELECT,
+                    CHECKBOX,
+                    OVERFLOW_CONFIRM,
+                    OVERFLOW_SELECT,
+                ],
                 vec![H::Anywhere, H::Transcript, H::Question],
             ),
             (
-                &[INPUT, PASSWORD, CUSTOM_FIELD],
+                &[INPUT, PASSWORD, CUSTOM_FIELD, OVERFLOW_INPUT],
                 vec![H::Anywhere, H::Transcript, H::Question, H::ComposerEditing],
             ),
             (
@@ -3168,6 +3312,68 @@ mod tests {
                     })
                     .collect(),
             ),
+            (
+                H::Question,
+                "PgUp / PgDn",
+                vec![
+                    (
+                        plain(KeyCode::PageUp),
+                        OVERFLOW_CONFIRM,
+                        Action::QuestionPage(-1),
+                    ),
+                    (
+                        plain(KeyCode::PageDown),
+                        OVERFLOW_INPUT,
+                        Action::QuestionPage(1),
+                    ),
+                    (
+                        plain(KeyCode::PageDown),
+                        OVERFLOW_SELECT,
+                        Action::QuestionPage(1),
+                    ),
+                ],
+            ),
+            (
+                H::Question,
+                "Shift+Up / Shift+Down",
+                vec![
+                    (
+                        shift(KeyCode::Up),
+                        OVERFLOW_SELECT,
+                        Action::QuestionScroll(-1),
+                    ),
+                    (
+                        shift(KeyCode::Down),
+                        OVERFLOW_INPUT,
+                        Action::QuestionScroll(1),
+                    ),
+                ],
+            ),
+            (
+                H::Question,
+                "Up / Down",
+                vec![
+                    (
+                        plain(KeyCode::Up),
+                        OVERFLOW_CONFIRM,
+                        Action::QuestionScroll(-1),
+                    ),
+                    (
+                        plain(KeyCode::Down),
+                        OVERFLOW_CONFIRM,
+                        Action::QuestionScroll(1),
+                    ),
+                ],
+            ),
+            (
+                H::Question,
+                "Ctrl+T",
+                vec![
+                    (ctrl('t'), OVERFLOW_CONFIRM, Action::OpenQuestionPager),
+                    (ctrl('t'), OVERFLOW_INPUT, Action::OpenQuestionPager),
+                ],
+            ),
+            (H::Question, "Mouse wheel", vec![]),
             (
                 H::Question,
                 "Esc",

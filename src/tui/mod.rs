@@ -80,7 +80,7 @@ use pager::{Pager, PagerView, text_area};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
@@ -931,18 +931,16 @@ impl App {
         // The cap says what the frame should allow; the rows the last
         // draw actually gave the question say what it got. A frame too
         // short for the layout squeezes the question below its cap, or
-        // drops the origin row that says a tool is asking.
-        let question_fully_shown = match (self.prompts.front(), self.frame_area) {
-            (Some(prompt), Some(area)) => {
-                prompt.question_fits_cap(area.width, area.height)
-                    && self
-                        .question_area
-                        .is_none_or(|given| prompt.question_fits_rows(given.width, given.height))
+        // drops the origin row that says a tool is asking. A question
+        // scrolled to its end or read in the pager stays read.
+        let question_fully_shown = match self.prompts.front() {
+            Some(prompt) => {
+                (prompt.seen_all() || self.front_question_fits())
                     && self
                         .origin_area
                         .is_none_or(|given| given.height >= prompt.origin_rows())
             }
-            _ => true,
+            None => true,
         };
         KeyContext {
             turn_running: self.turn.is_some() || self.exiting,
@@ -953,12 +951,35 @@ impl App {
             idle_ok,
             field_settled,
             question_fully_shown,
+            question_overflows: !self.front_question_fits(),
             scrolled: self.transcript.scrolled(),
             focused: self.transcript.focused(),
             popup: self.popup(),
             vi: self.vi_mode,
             overlay: self.overlay.as_ref().map(Overlay::kind),
-            child_thread: self.pager().is_some_and(|pager| !pager.shows_root()),
+            child_thread: self
+                .pager()
+                .is_some_and(|pager| pager.child_session().is_some()),
+        }
+    }
+
+    /// Whether the front question fits both the cap the frame allows and
+    /// the rows the last draw gave it; true with no question or frame.
+    fn front_question_fits(&self) -> bool {
+        match (self.prompts.front(), self.frame_area) {
+            (Some(prompt), Some(area)) => {
+                prompt.question_fits_cap(area.width, area.height)
+                    && self
+                        .question_area
+                        .is_none_or(|given| prompt.question_fits_rows(given.width, given.height))
+            }
+            _ => true,
+        }
+    }
+
+    fn scroll_question(&mut self, scroll: impl FnOnce(&mut PendingPrompt, Rect)) {
+        if let (Some(prompt), Some(given)) = (self.prompts.front_mut(), self.question_area) {
+            scroll(prompt, given);
         }
     }
 
@@ -1585,6 +1606,22 @@ impl App {
                     {
                         self.push_overlay(Overlay::Todo(TodoPopup::default()));
                     }
+                    Layer::Modal(_)
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        ) && !self.front_question_fits()
+                            && self.question_area.is_some_and(|given| {
+                                given.contains(Position::new(mouse.column, mouse.row))
+                            }) =>
+                    {
+                        let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                            -WHEEL_LINES
+                        } else {
+                            WHEEL_LINES
+                        };
+                        self.scroll_question(|prompt, given| prompt.scroll_question(delta, given));
+                    }
                     Layer::Modal(_) | Layer::Band(_) | Layer::Composer => match mouse.kind {
                         MouseEventKind::ScrollUp if self.todo.contains(mouse.column, mouse.row) => {
                             self.todo.scroll(-WHEEL_LINES);
@@ -1988,6 +2025,21 @@ impl App {
                 self.close_pager();
                 None
             }
+            Action::QuestionScroll(delta) => {
+                self.scroll_question(|prompt, given| prompt.scroll_question(delta, given));
+                None
+            }
+            Action::QuestionPage(direction) => {
+                self.scroll_question(|prompt, given| prompt.page_question(direction, given));
+                None
+            }
+            Action::OpenQuestionPager => {
+                if let Some(prompt) = self.prompts.front() {
+                    let pager = Pager::question(prompt.question_source(), prompt.help_text());
+                    self.open_pager(pager);
+                }
+                None
+            }
             Action::ThreadPickerChoose => {
                 self.choose_thread();
                 None
@@ -2137,13 +2189,18 @@ impl App {
     }
 
     /// Closes the pager, giving back what it was opened from, and frees
-    /// the lines it laid out.
+    /// the lines it laid out. Closing the pager on the front question
+    /// counts that question as read.
     fn close_pager(&mut self) {
-        if !matches!(self.overlay, Some(Overlay::Pager(_))) {
+        let Some(Overlay::Pager(pager)) = &self.overlay else {
             return;
-        }
+        };
+        let question = pager.shows_question();
         self.pop_overlay();
         self.release_pager_lines();
+        if question && let Some(prompt) = self.prompts.front_mut() {
+            prompt.mark_seen();
+        }
     }
 
     fn release_pager_lines(&mut self) {
@@ -2789,9 +2846,10 @@ impl App {
         );
         frame.render_widget(StatusStrip(self.status_text(status.width)), status);
 
-        let modal_areas = match self.prompts.front() {
+        let modal_areas = match self.prompts.front_mut() {
             Some(prompt) => {
                 let [_, origin, question, ..] = prompt.areas(bottom.intersection(area), area);
+                prompt.settle_question(question);
                 frame.render_widget(
                     PromptModal {
                         prompt,

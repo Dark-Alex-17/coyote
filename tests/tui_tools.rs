@@ -3148,6 +3148,7 @@ mod binary {
     //! a controlling tty, and a fork landing between another test's `openpty`
     //! and its `exec` has failed the spawn with a garbled errno.
     use std::fs;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::Duration;
 
@@ -4912,8 +4913,8 @@ mod binary {
     ];
 
     /// Starts the UI at 40x20 with the clipped-question confirm tool, submits
-    /// the prompt and returns once the modal's clip marker is on screen,
-    /// handing back the printable bytes since the prompt was sent.
+    /// the prompt and returns once the modal's `lines a-b of n` marker is on
+    /// screen, handing back the printable bytes since the prompt was sent.
     fn open_clipped_modal(pty: &mut Pty) -> String {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.resize(20, 40).unwrap();
@@ -4922,55 +4923,54 @@ mod binary {
         pty.send(b"call the confirm tool\r").unwrap();
         pty.wait_for_after("q9d-clip", before, PTY_DEADLINE)
             .expect("the tool's confirm question never reached the 40x20 screen");
-        pty.wait_for_after("more lines", before, PTY_DEADLINE)
-            .expect("the clipped question showed no `(+N more lines` marker");
+        pty.wait_for_after("lines 1-", before, PTY_DEADLINE)
+            .expect("the clipped question showed no `lines a-b of n` marker");
         pty.read_for(Duration::from_millis(500));
         strip_ansi(&String::from_utf8_lossy(&pty.raw()[before..]))
     }
 
-    /// A question taller than the screen is marked `(+N more lines; enlarge
-    /// the terminal)` and `y` does nothing while it is clipped: the tool gets
-    /// no answer, and the legend offers only Esc. Once the window is enlarged
-    /// the whole question is visible, the full hint is back and `y` answers
-    /// it.
-    #[test]
-    #[serial]
-    fn a_clipped_confirm_question_refuses_y_until_the_terminal_is_enlarged() {
-        let dir = fresh_config_dir("confirm-clipped-y");
-        let _guard = TempDirGuard(dir.clone());
+    /// The legend of a question not yet read to its end, whitespace
+    /// squeezed out.
+    const LOCKED_LEGEND: &str = "Esc=cancelPgDn=readonCtrl+T=fullquestion";
+
+    /// Starts the clipped-question confirm tool under a fake model whose
+    /// follow-up is `reply`, opens its modal and checks that it is locked:
+    /// the marker and the locked legend are painted, the tail is not, and
+    /// `y` reaches nothing. Hands back the fake, the answer file and the pty.
+    fn open_locked_clipped_modal(dir: &Path, reply: &str) -> (FakeLlm, PathBuf, Pty) {
         let out = dir.join("confirm-answer");
         let fake = FakeLlm::start(vec![
             Reply::ToolCall {
                 name: "fixture_confirm_rec".to_string(),
                 arguments: format!("{{\"out\": \"{}\"}}", out.display()),
             },
-            Reply::Text("fixture clipped done c7y".to_string()),
+            Reply::Text(reply.to_string()),
         ]);
-        write_fake_llm_config(&dir, &fake);
+        write_fake_llm_config(dir, &fake);
         write_tool(
-            &dir,
+            dir,
             "fixture_confirm_rec.sh",
             &clipped_question_confirm_tool(),
         );
-        let mut pty = spawn_tui(&dir, &[]);
+        let mut pty = spawn_tui(dir, &[]);
 
         let modal = open_clipped_modal(&mut pty);
         let shown = squeezed(&modal);
         assert!(
-            shown.contains("(+") && shown.contains("morelines;enlargetheterminal)"),
-            "no `(+N more lines; enlarge the terminal)` marker on the clipped modal:\n{modal}"
+            shown.contains("lines1-") && shown.contains("of"),
+            "no `lines a-b of n` marker on the clipped modal:\n{modal}"
         );
         assert!(
             !shown.contains("q9d-clip-end"),
             "the question's tail was painted although the marker says it is clipped:\n{modal}"
         );
         assert!(
-            shown.contains("Esc=cancelenlargetheterminaltoanswer"),
-            "the clipped legend is missing from the 40-column modal:\n{modal}"
+            shown.contains(LOCKED_LEGEND),
+            "the locked legend is missing from the 40-column modal:\n{modal}"
         );
         assert!(
             !shown.contains("y=yes"),
-            "the clipped legend still offers an approving key:\n{modal}"
+            "the locked legend still offers an approving key:\n{modal}"
         );
 
         pty.read_for(HOTKEY_GAP);
@@ -4978,44 +4978,52 @@ mod binary {
         let after_y = pty.read_for(Duration::from_secs(2));
         assert!(
             !out.exists(),
-            "`y` answered the confirm while its question was clipped (the tool recorded {:?}):\n{after_y}",
+            "`y` answered the confirm before its question was read (the tool recorded {:?}):\n{after_y}",
             fs::read_to_string(&out).unwrap_or_default()
         );
         assert_eq!(
             fake.served(),
             1,
-            "the turn moved on while the modal was clipped:\n{after_y}"
+            "the turn moved on while the question was unread:\n{after_y}"
         );
+        (fake, out, pty)
+    }
 
-        let grown_at = pty.raw().len();
-        pty.resize(50, 100).unwrap();
-        let grown = pty
-            .wait_for_after("q9d-clip-end", grown_at, PTY_DEADLINE)
-            .expect("enlarging the terminal did not reveal the rest of the question");
-        assert!(
-            !squeezed(&grown).contains("morelines;enlarge"),
-            "the clip marker is still shown after the whole question fits:\n{grown}"
+    /// Waits for `y = yes` after `from`, then repaints with Ctrl+L and waits
+    /// for every token of the full hint, answers `y` and checks that the
+    /// tool recorded a yes and the turn finished with `reply`; the UI then
+    /// exits cleanly on Ctrl+D. The repaint is there because the swap from
+    /// the locked legend only rewrites the cells that differ.
+    fn answer_yes_once_unlocked(
+        pty: &mut Pty,
+        fake: &FakeLlm,
+        out: &Path,
+        from: usize,
+        reply: &str,
+    ) {
+        wait_for_squeezed_after(
+            pty,
+            "y=yes",
+            from,
+            "the full hint once the question was read",
         );
-        // `read_for` hands back the whole screen so far; the approving keys
-        // were never offered before the question fit.
-        let grown = squeezed(&pty.read_for(HOTKEY_GAP));
+        let repaint_at = pty.raw().len();
+        pty.send(b"\x0c").unwrap();
         for token in HINT_TOKENS {
-            assert!(
-                grown.contains(token),
-                "the hint token {token:?} did not come back once the question fit:\n{grown}"
-            );
+            wait_for_squeezed_after(pty, token, repaint_at, "the full hint after a repaint");
         }
+        pty.read_for(HOTKEY_GAP);
         pty.send(b"y").unwrap();
-        wait_for_file(&mut pty, &out, "the tool's recorded answer after enlarging");
-        let transcript = wait_for_squeezed(
-            &mut pty,
-            "fixture clipped done c7y",
-            "the reply after the tool",
+        wait_for_file(
+            pty,
+            out,
+            "the tool's recorded answer once the question was read",
         );
+        let transcript = wait_for_squeezed(pty, reply, "the reply after the tool");
         assert_eq!(
-            fs::read_to_string(&out).unwrap().trim(),
+            fs::read_to_string(out).unwrap().trim(),
             "1",
-            "`y` on the fully visible modal did not reach the tool as a yes:\n{transcript}"
+            "`y` on the read question did not reach the tool as a yes:\n{transcript}"
         );
         assert_eq!(fake.served(), 2, "{transcript}");
 
@@ -5023,6 +5031,80 @@ mod binary {
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
         assert_eq!(exit_code(&transcript), 0, "{transcript}");
         assert_tty_restored(&transcript);
+    }
+
+    /// A question taller than the screen says which lines are on show and
+    /// `y` does nothing while part of it is unread: the tool gets no answer,
+    /// and the legend offers only Esc and the ways to read on. Once the
+    /// window is enlarged the whole question is visible, the full hint is
+    /// back and `y` answers it.
+    #[test]
+    #[serial]
+    fn a_clipped_confirm_question_refuses_y_until_the_terminal_is_enlarged() {
+        let dir = fresh_config_dir("confirm-clipped-y");
+        let _guard = TempDirGuard(dir.clone());
+        let reply = "fixture clipped done c7y";
+        let (fake, out, mut pty) = open_locked_clipped_modal(&dir, reply);
+
+        let grown_at = pty.raw().len();
+        pty.resize(50, 100).unwrap();
+        let grown = pty
+            .wait_for_after("q9d-clip-end", grown_at, PTY_DEADLINE)
+            .expect("enlarging the terminal did not reveal the rest of the question");
+        assert!(
+            !squeezed(&grown).contains(LOCKED_LEGEND),
+            "the locked legend is still shown after the whole question fits:\n{grown}"
+        );
+        answer_yes_once_unlocked(&mut pty, &fake, &out, grown_at, reply);
+    }
+
+    /// PgDn pages a question taller than the screen; once its last line
+    /// has been on screen the full hint is back and `y` answers it, with
+    /// the terminal no larger than before.
+    #[test]
+    #[serial]
+    fn a_clipped_confirm_question_is_answered_once_paged_to_its_end() {
+        let dir = fresh_config_dir("confirm-clipped-paged");
+        let _guard = TempDirGuard(dir.clone());
+        let reply = "fixture clipped paged c7p";
+        let (fake, out, mut pty) = open_locked_clipped_modal(&dir, reply);
+
+        let paged_at = pty.raw().len();
+        let mut presses = 0;
+        while !squeezed(&since(&pty, paged_at)).contains("y=yes") {
+            assert!(
+                presses < 10,
+                "ten PgDn presses never unlocked the question:\n{}",
+                since(&pty, paged_at)
+            );
+            pty.send(b"\x1b[6~").unwrap();
+            pty.read_for(Duration::from_millis(300));
+            presses += 1;
+        }
+        answer_yes_once_unlocked(&mut pty, &fake, &out, paged_at, reply);
+    }
+
+    /// Ctrl+T reads a question taller than the screen in the pager; once
+    /// `q` closes it the full hint is back and `y` answers the question.
+    #[test]
+    #[serial]
+    fn a_clipped_confirm_question_is_answered_once_read_in_the_pager() {
+        let dir = fresh_config_dir("confirm-clipped-pager");
+        let _guard = TempDirGuard(dir.clone());
+        let reply = "fixture clipped pager c7t";
+        let (fake, out, mut pty) = open_locked_clipped_modal(&dir, reply);
+
+        let opened_at = pty.raw().len();
+        pty.send(b"\x14").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            "Question",
+            opened_at,
+            "the question pager's title",
+        );
+        let closed_at = pty.raw().len();
+        pty.send(b"q").unwrap();
+        answer_yes_once_unlocked(&mut pty, &fake, &out, closed_at, reply);
     }
 
     /// Esc still cancels a clipped confirm: the tool reads no yes, the turn
