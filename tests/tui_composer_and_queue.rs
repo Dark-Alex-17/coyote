@@ -2334,3 +2334,77 @@ mod editor_status_history_reset_and_bare_agent {
         );
     }
 }
+
+mod chart_hint {
+    //! Black-box pins for `tui_chart_hint`: with the key on, the full-screen
+    //! UI sends the one-line chart hint in its system prompt, once per
+    //! request over two turns, while `--repl` and an `-e` run under the same
+    //! config never send it. The built binary against a fake model; the pty
+    //! cases are unix-only and serial like their sibling modules.
+    use super::common::fake_llm::{FakeLlm, Reply};
+    use super::common::tui_harness::*;
+    use serial_test::serial;
+
+    const CONFIG: &str = "ui: tui\ntui_chart_hint: true\n";
+    const HINT: &str = "Charts: reply with a ```chart block of YAML";
+
+    fn hints_per_request(fake: &FakeLlm) -> Vec<usize> {
+        fake.bodies()
+            .iter()
+            .map(|body| body.matches(HINT).count())
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn the_tui_sends_the_chart_hint_once_per_request() {
+        let dir = fresh_config_dir("chart-hint-tui");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![
+            Reply::Text("reply one hc4".to_string()),
+            Reply::Text("reply two hc4".to_string()),
+        ]);
+        write_fake_llm_config_with(&dir, &fake, CONFIG);
+        let mut pty = spawn_tui(&dir, &[]);
+
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        fake_exchange(&mut pty, "first prompt hc4", "reply one hc4");
+        fake_exchange(&mut pty, "second prompt hc4", "reply two hc4");
+        quit_and_check(&mut pty);
+        assert_eq!(hints_per_request(&fake), [1, 1]);
+    }
+
+    #[test]
+    #[serial]
+    fn the_plain_repl_never_sends_the_chart_hint() {
+        let dir = fresh_config_dir("chart-hint-repl");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text("repl reply hc4".to_string())]);
+        write_fake_llm_config_with(&dir, &fake, CONFIG);
+        let mut pty = spawn_with_args(&dir, &[], &["--repl"]);
+
+        let asked_at = wait_for_repl_prompt(&mut pty, "fake-model)>", 0);
+        pty.send(b"repl prompt hc4\r").unwrap();
+        pty.wait_for_after("repl reply hc4", asked_at, PTY_DEADLINE)
+            .expect("the REPL reply never reached the terminal");
+        let replied = find(pty.raw(), b"repl reply hc4", asked_at).unwrap();
+        wait_for_repl_prompt(&mut pty, "fake-model)>", replied);
+        pty.send(b".exit\r").unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+        assert_eq!(hints_per_request(&fake), [0]);
+    }
+
+    #[test]
+    #[serial]
+    fn an_execute_run_never_sends_the_chart_hint() {
+        let dir = fresh_config_dir("chart-hint-execute");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text("echo hc4".to_string())]);
+        write_fake_llm_config_with(&dir, &fake, CONFIG);
+
+        let (ok, out) = run_ttyless(&dir, &["-e", "say hc4"], "the -e run");
+        assert!(ok, "{out}");
+        assert_eq!(hints_per_request(&fake), [0]);
+    }
+}

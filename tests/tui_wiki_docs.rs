@@ -458,8 +458,14 @@ fn config_rows_match_the_template() {
 
     let Some(wiki) = wiki else { return };
     let tui = read(wiki.join(PAGE));
-    let row = table_row(PAGE, &tui, "`ui`");
-    assert_eq!(row[1], format!("`{}`", template_value("ui")), "{PAGE} `ui`");
+    for key in ["ui", "tui_chart_height", "tui_chart_hint"] {
+        let row = table_row(PAGE, &tui, &format!("`{key}`"));
+        assert_eq!(
+            row[1],
+            format!("`{}`", template_value(key)),
+            "{PAGE} `{key}`"
+        );
+    }
     for page in wiki_pages(&wiki) {
         let text = read(&page);
         assert!(
@@ -743,8 +749,8 @@ fn environment_page_documents_the_ui_and_reply_variables() {
 }
 
 /// The chart section of the TUI page names every chart type and spec
-/// field the parser reads, the setting that sizes a chart and the key
-/// that shows it as source.
+/// field the parser reads, the setting that sizes a chart, the setting
+/// that tells the model about charts and the key that shows it as source.
 #[test]
 fn tui_page_documents_every_chart_spec_name() {
     let chart = src(&["tui", "rich", "chart.rs"]);
@@ -753,13 +759,15 @@ fn tui_page_documents_every_chart_spec_name() {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
     }
     assert_eq!(template_value("tui_chart_height"), "12");
+    assert_eq!(template_value("tui_chart_hint"), "false");
 
     let Some(wiki) = wiki_dir() else { return };
     let charts = flat(&section(PAGE, &read(wiki.join(PAGE)), CHARTS_HEADING));
-    let needles = names
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .chain(["`tui_chart_height`".to_string(), "`Alt+M`".to_string()]);
+    let needles = names.iter().map(|name| format!("`{name}`")).chain([
+        "`tui_chart_height`".to_string(),
+        "`tui_chart_hint: true`".to_string(),
+        "`Alt+M`".to_string(),
+    ]);
     for needle in needles {
         assert!(
             charts.contains(&needle),

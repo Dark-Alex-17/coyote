@@ -270,6 +270,14 @@ fn memory_section_notice(section: &MemorySection, cap: usize) -> String {
 /// Above this share of the model window the system prompt draws a warning.
 const SYSTEM_PROMPT_SHARE_WARN_PERCENT: usize = 25;
 
+/// The system-prompt line `tui_chart_hint` adds under the TUI. Its field
+/// names follow the chart spec in src/tui/rich/chart.rs.
+const TUI_CHART_HINT: &str = "Charts: reply with a ```chart block of YAML: type line|scatter|bar|sparkline, title, series[{name,data:[[x,y]...]}], bars[{label,value}] or data[n...] (sparkline).";
+
+/// Every turn pays for the hint, so it stays one short line.
+#[cfg(test)]
+const TUI_CHART_HINT_BUDGET: usize = 220;
+
 /// Set by the first oversized system prompt of the process, so the warning
 /// is printed once rather than on every turn.
 static SYSTEM_PROMPT_SHARE_WARNING: OnceLock<()> = OnceLock::new();
@@ -2596,6 +2604,12 @@ impl RequestContext {
             }
         }
 
+        if app.tui_chart_hint && self.ui_kind() == UiKind::Tui {
+            let separator = if role.is_empty_prompt() { "" } else { "\n\n" };
+            role.append_to_prompt(separator);
+            role.append_to_prompt(TUI_CHART_HINT);
+        }
+
         let mut prompt_split = None;
         if inject_memory {
             let mut split = SystemPromptSplit {
@@ -3553,6 +3567,7 @@ impl RequestContext {
             ("raw_markdown", app.raw_markdown.to_string()),
             ("theme", super::format_option_value(&app.theme)),
             ("tui_chart_height", app.tui_chart_height.to_string()),
+            ("tui_chart_hint", app.tui_chart_hint.to_string()),
             ("config_dir", display_path(&paths::config_dir())),
             ("config_file", display_path(&paths::config_file())),
             ("env_file", display_path(&paths::env_file())),
@@ -9743,6 +9758,102 @@ mod tests {
         let extracted = ctx.extract_role(&app).unwrap();
 
         assert_eq!(extracted.reasoning_effort(), Some("low".to_string()));
+    }
+
+    #[test]
+    fn tui_chart_hint_is_one_short_pinned_line() {
+        assert_eq!(
+            TUI_CHART_HINT,
+            "Charts: reply with a ```chart block of YAML: type line|scatter|bar|sparkline, title, series[{name,data:[[x,y]...]}], bars[{label,value}] or data[n...] (sparkline)."
+        );
+        assert!(TUI_CHART_HINT.len() <= TUI_CHART_HINT_BUDGET);
+        assert!(TUI_CHART_HINT.is_ascii());
+        assert!(!TUI_CHART_HINT.contains('\n'));
+    }
+
+    fn chart_hint_ctx(mode: WorkingMode, ui: Option<UiMode>, hint: bool) -> RequestContext {
+        let mut ctx = RequestContext::new(default_app_state(), mode);
+        ctx.update_app_config(|app| {
+            app.ui = ui;
+            app.tui_chart_hint = hint;
+        });
+        ctx
+    }
+
+    fn chart_hint_count(ctx: &RequestContext) -> usize {
+        let app = ctx.app.config.clone();
+        let role = ctx.extract_role(&app).unwrap();
+        role.prompt().matches(TUI_CHART_HINT).count()
+    }
+
+    #[test]
+    #[serial]
+    fn tui_chart_hint_is_absent_by_default_under_the_tui() {
+        let _guard = HelperConfigDirGuard::new();
+        let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let ctx = chart_hint_ctx(WorkingMode::Repl, Some(UiMode::Tui), false);
+        assert_eq!(ctx.ui_kind(), UiKind::Tui);
+        assert_eq!(chart_hint_count(&ctx), 0);
+    }
+
+    /// The REPL and one-shot runs draw no charts, so the key alone does not
+    /// add the hint.
+    #[test]
+    #[serial]
+    fn tui_chart_hint_is_absent_outside_the_tui() {
+        let _guard = HelperConfigDirGuard::new();
+        let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let one_shot = chart_hint_ctx(WorkingMode::Cmd, Some(UiMode::Tui), true);
+        assert_eq!(one_shot.ui_kind(), UiKind::Repl);
+        assert_eq!(chart_hint_count(&one_shot), 0);
+        let repl = chart_hint_ctx(WorkingMode::Repl, Some(UiMode::Repl), true);
+        assert_eq!(repl.ui_kind(), UiKind::Repl);
+        assert_eq!(chart_hint_count(&repl), 0);
+    }
+
+    #[test]
+    #[serial]
+    fn tui_chart_hint_is_added_once_under_the_tui() {
+        let _guard = HelperConfigDirGuard::new();
+        let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let ctx = chart_hint_ctx(WorkingMode::Repl, Some(UiMode::Tui), true);
+        assert_eq!(chart_hint_count(&ctx), 1);
+        assert_eq!(chart_hint_count(&ctx), 1);
+    }
+
+    /// The session keeps the system message of its first turn and every
+    /// later turn recomputes the role from the session, so the hint is sent
+    /// once however many turns there are.
+    #[test]
+    #[serial]
+    fn tui_chart_hint_is_sent_once_across_session_turns() {
+        let _guard = HelperConfigDirGuard::new();
+        let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let mut ctx = chart_hint_ctx(WorkingMode::Repl, Some(UiMode::Tui), true);
+        ctx.session = Some(Session::default());
+        let hints = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|m| m.content.to_text().matches(TUI_CHART_HINT).count())
+                .sum::<usize>()
+        };
+
+        let first = Input::from_str(&ctx, "one", None).unwrap();
+        assert_eq!(hints(&first.build_messages().unwrap()), 1);
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .add_message(&first, "reply one")
+            .unwrap();
+
+        let second = Input::from_str(&ctx, "two", None).unwrap();
+        let messages = second.build_messages().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(hints(&messages), 1);
     }
 
     #[test]

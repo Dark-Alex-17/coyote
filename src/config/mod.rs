@@ -348,6 +348,7 @@ pub struct Config {
     pub raw_markdown: bool,
     pub theme: Option<String>,
     pub tui_chart_height: u16,
+    pub tui_chart_hint: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -445,6 +446,7 @@ impl Default for Config {
             raw_markdown: false,
             theme: None,
             tui_chart_height: 12,
+            tui_chart_hint: false,
             left_prompt: None,
             right_prompt: None,
 
@@ -1601,6 +1603,21 @@ clients:
         let cfg = Config::load_from_str("tui_chart_height: 20\n").unwrap();
         let app = AppConfig::from_config_lenient(cfg).unwrap();
         assert_eq!(app.tui_chart_height, 20);
+    }
+
+    #[test]
+    fn config_template_documents_tui_chart_hint() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_chart_hint: false "));
+            assert!(text.contains("The REPL and one-shot runs never send it"));
+        }
+        assert!(!Config::default().tui_chart_hint);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(!cfg.tui_chart_hint);
+        let cfg = Config::load_from_str("tui_chart_hint: true\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(app.tui_chart_hint);
     }
 
     #[test]
