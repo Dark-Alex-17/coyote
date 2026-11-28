@@ -1,5 +1,6 @@
 //! Opt-in doc lint: every `*.md` file in the wiki is plain ASCII, including
-//! image alt text and code blocks.
+//! image alt text and code blocks. The scan is over the file's bytes, so an
+//! HTML entity such as `&nbsp;` is plain ASCII and passes.
 //!
 //! The wiki is a separate clone, so the scan runs only when
 //! `COYOTE_WIKI_DIR` points at it; a relative value is resolved against the
@@ -110,5 +111,10 @@ fn non_ascii_hits_reports_line_column_and_codepoint() {
     assert_eq!(
         non_ascii_hits("Page.md", text.as_bytes()),
         vec!["Page.md:2:7 U+2014".to_string()]
+    );
+
+    assert_eq!(
+        non_ascii_hits("P.md", b"ok\n\xff\n"),
+        vec!["P.md:2:1 U+FFFD".to_string()]
     );
 }

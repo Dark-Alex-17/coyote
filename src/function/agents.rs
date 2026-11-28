@@ -287,7 +287,7 @@ pub fn build_pending_tasks_guardrail_prompt(tasks: &[PendingTask]) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         sections.push(format!(
-            "Completed but UNCOLLECTED, collect NOW ({count}):\n{cmd_list}\n\nCollect returns \
+            "Completed but UNCOLLECTED. Collect NOW ({count}):\n{cmd_list}\n\nCollect returns \
              instantly on a finished task. Their results are LOST if your turn ends without \
              collecting.",
             count = finished.len()

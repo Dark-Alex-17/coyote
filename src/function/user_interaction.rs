@@ -57,7 +57,7 @@ pub fn user_interaction_function_declarations() -> Vec<FunctionDeclaration> {
         FunctionDeclaration {
             name: format!("{USER_FUNCTION_PREFIX}confirm"),
             description: "Ask a genuinely binary yes/no question with no other choices. Do NOT \
-                          use for \"A or B?\" situations — use `select` instead. Returns \"yes\" \
+                          use for \"A or B?\" situations; use `select` instead. Returns \"yes\" \
                           or \"no\".".to_string(),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),

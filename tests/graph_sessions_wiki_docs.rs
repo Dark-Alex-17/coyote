@@ -1851,8 +1851,8 @@ fn edited_sections(wiki: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The label prefix of the Hooks.md rows in `edited_rows`; the ASCII sweep
-/// treats those rows' footnote marker specially.
+/// The label prefix of the Hooks.md turn and session rows in `edited_rows`,
+/// which must each point at the `COYOTE_ROLE` footnote.
 const HOOKS_ROWS_LABEL: &str = "Hooks.md footnoted row";
 
 /// The marker each Hooks.md turn and session row puts after `COYOTE_ROLE`
@@ -1978,23 +1978,22 @@ fn no_edited_doc_or_this_lint_carries_a_planning_label() {
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
-/// Every edited section and row is ASCII. Each Hooks.md turn and session row
-/// must carry exactly one `ROLE_FOOTNOTE_MARKER`, which is stripped before
-/// the ASCII check.
+/// Every edited section and row is ASCII. Separately, as a structure check,
+/// each Hooks.md turn and session row points at the footnote exactly once;
+/// the marker is ASCII and gets no exemption from the ASCII check.
 #[test]
 fn edited_prose_is_ascii() {
     assert!(!run_command_description().is_empty());
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
-    for (label, mut text) in edited_texts(&wiki) {
+    for (label, text) in edited_texts(&wiki) {
         if label.starts_with(HOOKS_ROWS_LABEL) {
             assert_eq!(
                 text.matches(ROLE_FOOTNOTE_MARKER).count(),
                 1,
                 "{label} carries exactly one {ROLE_FOOTNOTE_MARKER} footnote marker"
             );
-            text = text.replace(ROLE_FOOTNOTE_MARKER, "");
         }
         for (i, line) in text.lines().enumerate() {
             if let Some(c) = line.chars().find(|c| !c.is_ascii()) {
