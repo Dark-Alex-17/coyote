@@ -1855,11 +1855,15 @@ fn edited_sections(wiki: &Path) -> Vec<(&'static str, String)> {
 /// treats those rows' footnote marker specially.
 const HOOKS_ROWS_LABEL: &str = "Hooks.md footnoted row";
 
+/// The marker each Hooks.md turn and session row puts after `COYOTE_ROLE`
+/// to point at the footnote below the table.
+const ROLE_FOOTNOTE_MARKER: &str = "<sup>1</sup>";
+
 /// The Hooks.md turn rows that gained the graph variables, the
 /// Environment-Variables.md graph rows, and the rows the child-session
-/// pages touched (the Hooks.md agent and base-env rows carry no footnote
-/// dagger, so they are labelled apart from the turn and session rows), one
-/// string each.
+/// pages touched (the Hooks.md agent and base-env rows carry no
+/// `ROLE_FOOTNOTE_MARKER`, so they are labelled apart from the turn and
+/// session rows), one string each.
 fn edited_rows(wiki: &Path) -> Vec<(String, String)> {
     let hooks = read(wiki.join("Hooks.md"));
     let env = read(wiki.join("Environment-Variables.md"));
@@ -1974,9 +1978,9 @@ fn no_edited_doc_or_this_lint_carries_a_planning_label() {
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
-/// Every edited section and row is ASCII. The Hooks.md turn and session rows
-/// are checked with their one U+2020 `COYOTE_ROLE` footnote marker removed;
-/// the marker is counted so a second one trips.
+/// Every edited section and row is ASCII. Each Hooks.md turn and session row
+/// must carry exactly one `ROLE_FOOTNOTE_MARKER`, which is stripped before
+/// the ASCII check.
 #[test]
 fn edited_prose_is_ascii() {
     assert!(!run_command_description().is_empty());
@@ -1986,11 +1990,11 @@ fn edited_prose_is_ascii() {
     for (label, mut text) in edited_texts(&wiki) {
         if label.starts_with(HOOKS_ROWS_LABEL) {
             assert_eq!(
-                text.matches('\u{2020}').count(),
+                text.matches(ROLE_FOOTNOTE_MARKER).count(),
                 1,
-                "{label} carries exactly one footnote dagger"
+                "{label} carries exactly one {ROLE_FOOTNOTE_MARKER} footnote marker"
             );
-            text = text.replace('\u{2020}', "");
+            text = text.replace(ROLE_FOOTNOTE_MARKER, "");
         }
         for (i, line) in text.lines().enumerate() {
             if let Some(c) = line.chars().find(|c| !c.is_ascii()) {

@@ -2104,8 +2104,8 @@ pub(crate) fn select_rag_driver(prompter: &dyn Prompter) -> Result<String> {
     #[cfg(not(target_env = "musl"))]
     {
         let options = vec![
-            "yaml   — portable, in-memory HNSW; usable from several Coyote processes at once (default)".to_string(), // debris-exempt: inquire label kept verbatim
-            "duckdb — persistent on-disk store; vectors and content survive restarts; HNSW approximate search.".to_string(), // debris-exempt: inquire label kept verbatim
+            "yaml:   portable, in-memory HNSW; usable from several Coyote processes at once (default)".to_string(),
+            "duckdb: persistent on-disk store; vectors and content survive restarts; HNSW approximate search.".to_string(),
         ];
         let sel = select_closed(prompter, "RAG storage driver:", options)?;
         if sel.starts_with("duckdb") {
@@ -3137,8 +3137,8 @@ mod tests {
         // Under musl the driver question is not asked at all.
         #[cfg(not(target_env = "musl"))]
         {
-            let yaml_row = "yaml   — portable, in-memory HNSW; usable from several Coyote processes at once (default)"; // debris-exempt: inquire label kept verbatim
-            let duckdb_row = "duckdb — persistent on-disk store; vectors and content survive restarts; HNSW approximate search."; // debris-exempt: inquire label kept verbatim
+            let yaml_row = "yaml:   portable, in-memory HNSW; usable from several Coyote processes at once (default)";
+            let duckdb_row = "duckdb: persistent on-disk store; vectors and content survive restarts; HNSW approximate search.";
             let driver =
                 ScriptedPrompter::new(vec![PromptAnswer::Selected(duckdb_row.to_string())]);
             assert_eq!(select_rag_driver(&driver).unwrap(), "duckdb");

@@ -410,14 +410,14 @@ fn job_miss_error(supervisor: Option<&Arc<RwLock<Supervisor>>>, id: &str) -> Val
         json!({
             "status": "error",
             "message": format!(
-                "'{id}' is a spawned agent, not a background job — use agent__check / agent__collect / agent__cancel"
+                "'{id}' is a spawned agent, not a background job. Use agent__check / agent__collect / agent__cancel"
             ),
         })
     } else {
         json!({
             "status": "error",
             "message": format!(
-                "No job '{id}' is registered — it may have already been collected or cancelled. job__list shows active jobs."
+                "No job '{id}' is registered; it may have already been collected or cancelled. job__list shows active jobs."
             ),
         })
     }
@@ -433,11 +433,11 @@ fn whitelist_rejection(tool: &str) -> Option<Value> {
     let reason = if tool.starts_with(AGENT_FUNCTION_PREFIX) || tool.starts_with(JOB_FUNCTION_PREFIX)
     {
         Some(format!(
-            "'{tool}' is already asynchronous — call it directly. Agents may start jobs, but jobs never start agents or other jobs."
+            "'{tool}' is already asynchronous; call it directly. Agents may start jobs, but jobs never start agents or other jobs."
         ))
     } else if tool.starts_with(USER_FUNCTION_PREFIX) {
         Some(format!(
-            "'{tool}' is interactive and must run in-turn — a background job cannot touch the terminal. Call it directly."
+            "'{tool}' is interactive and must run in-turn, because a background job cannot touch the terminal. Call it directly."
         ))
     } else if tool.starts_with(TODO_FUNCTION_PREFIX)
         || tool.starts_with(MEMORY_FUNCTION_PREFIX)
@@ -449,7 +449,7 @@ fn whitelist_rejection(tool: &str) -> Option<Value> {
         ))
     } else if tool.starts_with("fs_") || tool == "ast_grep" {
         Some(format!(
-            "'{tool}' is fast — invoke it directly instead of backgrounding it."
+            "'{tool}' is fast; invoke it directly instead of backgrounding it."
         ))
     } else if non_invoke_mcp_prefixes
         .iter()
@@ -501,7 +501,7 @@ async fn handle_start(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
         return Ok(json!({
             "status": "error",
             "message": format!(
-                "'{tool}' is not enabled in this context — job__start can only background tools declared to you in this \
+                "'{tool}' is not enabled in this context: job__start can only background tools declared to you in this \
                  request. Use the exact name of a tool from your current catalog."
             ),
         }));

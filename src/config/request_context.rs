@@ -1584,7 +1584,7 @@ impl RequestContext {
             .unwrap_or_default();
         if layers.is_empty() {
             out.push_str(&format!(
-                "{:<INFO_LABEL_WIDTH$}(none — all tools allowed)\n",
+                "{:<INFO_LABEL_WIDTH$}(none, all tools allowed)\n",
                 "filter layers"
             ));
         } else {
@@ -35918,7 +35918,7 @@ mod tests {
             ctx.mcp_server_info("fixture").await.unwrap()
         });
 
-        assert!(info.contains("(none — all tools allowed)"), "got:\n{info}");
+        assert!(info.contains("(none, all tools allowed)"), "got:\n{info}");
         assert!(info.contains("tools (1 allowed / 1 total)"), "got:\n{info}");
         assert!(
             info.lines()
