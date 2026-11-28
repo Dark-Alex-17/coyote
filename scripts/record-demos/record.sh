@@ -42,13 +42,16 @@ set -euo pipefail
 # write a text dump with an Output <name>.txt line. Before anything is copied
 # into the wiki, two things are scanned for leaks: those dumps and
 # screen.log, every byte Coyote drew during the tape with the escape
-# sequences taken out, which covers the frames of the gifs and screenshots
-# too. Each is checked as is and again with all whitespace removed, so a path
-# that wrapped or was redrawn in pieces is still found. The run stops if one
-# shows a home path, your user or host name, the run dir, the name of any
-# tape but the few named after plain words, the mock model's fallback reply,
-# the value of a key, token or password variable from your environment, or
-# (in the as-is text only) sk- or something shaped like a key. User and host
+# sequences taken out. screen.log covers only what Coyote draws, not the
+# shell, so shell content must stay inside Hide; rag--coyote-rag films the
+# shell, and its shell part shows only the pinned PS1='> ' and the typed
+# command. Each is checked as is and again with all whitespace removed, so a
+# path that wrapped or was redrawn in pieces is still found. The run stops if
+# one shows a home path, your $HOME, your user or host name, the run dir, the
+# name of any tape but the few named after plain words, api_key, the mock
+# model's fallback reply, the value of a key, token or password variable from
+# your environment (values under 8 chars are skipped), or (in the as-is text
+# only) sk- or something shaped like a key. User and host
 # names match as whole words in the as-is text and anywhere in the squashed
 # text, ignoring case. The tapes
 # with copy in their name run `.copy`, which writes to the system clipboard;
@@ -400,7 +403,7 @@ memory: false
 EOF
   # The scenario's config lines go last and replace any top-level line above
   # with the same key, so a scenario can turn off a one-line setting.
-  python3 - "$dir/config.yaml" "$scenario" << 'EOF'
+  env -i PATH="$PATH" HOME="$demo" python3 - "$dir/config.yaml" "$scenario" << 'EOF'
 import json, re, sys
 path, scenario = sys.argv[1:]
 with open(scenario, encoding="utf-8") as f:
@@ -417,7 +420,7 @@ EOF
 # A small shop database and an agent whose tools query it with sqlite3.
 write_sql_agent() {
   command -v sqlite3 > /dev/null || die "sqlite3 is not on PATH"
-  sqlite3 "$demo/work/shop.db" << 'EOF'
+  env -i PATH="$PATH" HOME="$demo" sqlite3 "$demo/work/shop.db" << 'EOF'
 CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, city TEXT);
 CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total REAL, shipped TEXT);
 INSERT INTO customers VALUES
@@ -514,7 +517,8 @@ EOF
 # the tracked files into the JSON list of documents Coyote reads from a loader.
 write_git_repo() {
   local repo="$1"
-  local git=(env HOME="$demo" GIT_CONFIG_NOSYSTEM=1
+  local git=(env -i PATH="$PATH" HOME="$demo" XDG_CONFIG_HOME="$demo/.config"
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
     GIT_AUTHOR_NAME=Demo GIT_AUTHOR_EMAIL=demo@example.com
     GIT_COMMITTER_NAME=Demo GIT_COMMITTER_EMAIL=demo@example.com
     GIT_AUTHOR_DATE=2024-06-03T09:00:00Z GIT_COMMITTER_DATE=2024-06-03T09:00:00Z
@@ -524,7 +528,7 @@ write_git_repo() {
   "${git[@]}" -c commit.gpgsign=false commit -q -m "Parse and render notes"
   write_script "$demo/bin/git-files-json" << 'EOF'
 #!/usr/bin/env bash
-git -C "$1" ls-files | python3 -c '
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$1" ls-files | python3 -c '
 import json, sys
 root = sys.argv[1]
 docs = []
@@ -571,6 +575,9 @@ EOF
       command -v git > /dev/null || die "git is not on PATH"
       write_git_repo "$demo/work"
       sed -i.orig 's/"  \* {text}\\n"/"  - {text}\\n"/' "$demo/work/src/render.rs"
+      if cmp -s "$demo/work/src/render.rs" "$demo/work/src/render.rs.orig"; then
+        die "the macros fixture edit no longer matches src/render.rs"
+      fi
       rm "$demo/work/src/render.rs.orig"
       mkdir -p "$conf/macros"
       cat > "$conf/macros/generate-commit-message.yaml" << 'EOF'
@@ -653,6 +660,7 @@ record() {
 
 check_mock_log() {
   local name="$1" log="$run/$1/.demo/mock.log"
+  [[ -f "$log" ]] || die "$name left no mock log to check"
   if grep -q '^reply <FALLBACK>' "$log"; then
     die "no scripted reply fit a request in $name (see $log)"
   fi
@@ -716,6 +724,9 @@ dump_leaks() {
   shows "$dump" "$squashed" "$run" && hits+=("the run dir")
   shows "$dump" "$squashed" '/private/tmp' && hits+=("/private/tmp")
   shows "$dump" "$squashed" '/tmp/coyote' && hits+=("/tmp/coyote")
+  if [[ ${#HOME} -ge 5 && $HOME != "$demo" ]]; then
+    shows "$dump" "$squashed" "$HOME" && hits+=("your \$HOME")
+  fi
   for tape in "$here"/tapes/*.tape; do
     tape="$(basename "$tape" .tape)"
     [[ $plain_word_tapes == *" $tape "* ]] && continue

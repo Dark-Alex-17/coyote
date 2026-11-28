@@ -23,7 +23,10 @@ const NO_TUI_PAGES: [&str; 3] = ["Themes.md", "Shell-Integrations.md", "Clients.
 /// REPL images with no TUI twin by design: `!<command>` hands the terminal
 /// to the shell, and Bash-Prompt-Helpers shows one prompt-modal gif up top
 /// for all of its per-helper REPL stills.
-const NO_TUI_IMAGES: [&str; 2] = ["images/repl/command-passthrough.png", "images/tools/prompt-utils-"];
+const NO_TUI_IMAGES: [&str; 2] = [
+    "images/repl/command-passthrough.png",
+    "images/tools/prompt-utils-",
+];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -77,7 +80,9 @@ fn recorded_images() -> BTreeSet<String> {
         let text = read(demos().join("tapes").join(format!("{tape}.tape")));
         for line in text.lines() {
             let mut parts = line.split_whitespace();
-            let (Some(cmd), Some(file)) = (parts.next(), parts.next()) else { continue };
+            let (Some(cmd), Some(file)) = (parts.next(), parts.next()) else {
+                continue;
+            };
             if !matches!(cmd, "Output" | "Screenshot") {
                 continue;
             }
@@ -118,7 +123,11 @@ fn image_refs(text: &str) -> Vec<(usize, String)> {
 }
 
 fn is_tui(path: &str) -> bool {
-    path.starts_with("images/tui/") || path.rsplit('/').next().is_some_and(|f| f.starts_with("tui-"))
+    path.starts_with("images/tui/")
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|f| f.starts_with("tui-"))
 }
 
 fn pages(wiki: &Path) -> Vec<(String, String)> {
@@ -126,8 +135,12 @@ fn pages(wiki: &Path) -> Vec<(String, String)> {
         .unwrap()
         .filter_map(|e| {
             let path = e.ok()?.path();
-            (path.extension()? == "md")
-                .then(|| (path.file_name().unwrap().to_string_lossy().into_owned(), read(&path)))
+            (path.extension()? == "md").then(|| {
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    read(&path),
+                )
+            })
         })
         .collect();
     out.sort();
@@ -142,15 +155,24 @@ fn every_tape_has_a_scenario_and_every_scenario_a_tape() {
     assert_eq!(tapes, scenarios, "tapes and scenarios must pair up by name");
     for name in &scenarios {
         let text = read(demos().join("scenarios").join(format!("{name}.json")));
-        assert!(text.trim_start().starts_with(['[', '{']), "{name}.json is not JSON");
+        assert!(
+            text.trim_start().starts_with(['[', '{']),
+            "{name}.json is not JSON"
+        );
     }
 }
 
 #[test]
 fn record_script_says_how_to_rerun_it() {
     let script = read(demos().join("record.sh"));
-    assert!(script.contains("# Usage:"), "record.sh has no usage comment");
-    assert!(script.contains("--wiki"), "record.sh usage does not name --wiki");
+    assert!(
+        script.contains("# Usage:"),
+        "record.sh has no usage comment"
+    );
+    assert!(
+        script.contains("--wiki"),
+        "record.sh usage does not name --wiki"
+    );
     let contributing = read(repo_root().join("CONTRIBUTING.md"));
     assert!(
         contributing.contains("scripts/record-demos/record.sh --wiki"),
@@ -168,11 +190,16 @@ fn readme_leads_with_the_tui_and_keeps_the_repl_as_the_alternative() {
         .expect("README shows no wiki image");
     assert_eq!(first.1, HERO, "README's first picture must be the TUI hero");
     let hero_at = readme.find(HERO).unwrap();
-    let repl_at = readme.find("images/agents/sql.gif").expect("README dropped the REPL gif");
+    let repl_at = readme
+        .find("images/agents/sql.gif")
+        .expect("README dropped the REPL gif");
     assert!(hero_at < repl_at, "the REPL gif comes before the TUI hero");
     let between = &readme[hero_at..repl_at];
     for needle in ["--repl", "ui: repl", "AIChat", "preference"] {
-        assert!(between.contains(needle), "README's TUI/REPL sentence lacks {needle:?}");
+        assert!(
+            between.contains(needle),
+            "README's TUI/REPL sentence lacks {needle:?}"
+        );
     }
     assert_eq!(
         readme.matches("personal preference").count(),
@@ -188,16 +215,32 @@ fn every_recorded_image_is_on_the_wiki_and_shown_on_a_page() {
     for (_, text) in pages(&wiki) {
         shown.extend(image_refs(&text).into_iter().map(|(_, p)| p));
     }
-    shown.extend(image_refs(&read(repo_root().join("README.md"))).into_iter().map(|(_, p)| p));
+    shown.extend(
+        image_refs(&read(repo_root().join("README.md")))
+            .into_iter()
+            .map(|(_, p)| p),
+    );
     let recorded = recorded_images();
     assert!(recorded.contains(HERO), "no tape records the README hero");
     for image in &recorded {
-        assert!(wiki.join(image).is_file(), "a tape records {image} but the wiki lacks it");
-        assert!(shown.contains(image), "{image} is recorded but no page shows it");
+        assert!(
+            wiki.join(image).is_file(),
+            "a tape records {image} but the wiki lacks it"
+        );
+        assert!(
+            shown.contains(image),
+            "{image} is recorded but no page shows it"
+        );
     }
     for image in shown.iter().filter(|p| is_tui(p)) {
-        assert!(recorded.contains(image), "{image} is shown but no tape records it");
-        assert!(wiki.join(image).is_file(), "{image} is shown but missing from the wiki");
+        assert!(
+            recorded.contains(image),
+            "{image} is shown but no tape records it"
+        );
+        assert!(
+            wiki.join(image).is_file(),
+            "{image} is shown but missing from the wiki"
+        );
     }
 }
 
@@ -271,7 +314,8 @@ fn every_repl_image_has_its_tui_twin_shown_first() {
             if NO_TUI_IMAGES.iter().any(|skip| target.starts_with(skip)) {
                 continue;
             }
-            let near_tui = last_tui.is_some_and(|t| line - t <= 8 && last_paired.is_none_or(|p| p < t));
+            let near_tui =
+                last_tui.is_some_and(|t| line - t <= 8 && last_paired.is_none_or(|p| p < t));
             let chained = last_paired.is_some_and(|p| p + 1 == *line);
             if near_tui || chained {
                 last_paired = Some(*line);
@@ -280,5 +324,8 @@ fn every_repl_image_has_its_tui_twin_shown_first() {
             }
         }
     }
-    assert!(missing.is_empty(), "REPL images with no TUI image right before them: {missing:#?}");
+    assert!(
+        missing.is_empty(),
+        "REPL images with no TUI image right before them: {missing:#?}"
+    );
 }

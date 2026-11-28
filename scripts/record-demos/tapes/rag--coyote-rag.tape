@@ -3,6 +3,8 @@ Output coyote-rag.txt
 Set TypingSpeed 35ms
 
 Hide
+Type "PS1='> '"
+Enter
 Type "clear"
 Enter
 Wait+Line />$/

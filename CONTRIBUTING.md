@@ -113,10 +113,12 @@ and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `SHELL`, `EDITOR`,
 A tape fails if it makes no gif or png, if the model got a request no scripted reply fits, or if a scripted reply went
 unused. Each tape must also write a text dump with an `Output <name>.txt` line. Before anything is copied into the
 wiki, the script scans those dumps and a log of everything Coyote drew during each tape, with escape sequences taken
-out. It checks each one as is and again with all whitespace removed, so a path that wrapped or was redrawn in pieces
-is still caught. The run stops if one of them shows a home path, your user or host name, the run dir, the name of any
-tape (apart from tapes named after plain words such as `help`, `todo` or `sessions`), the mock model's fallback reply,
-the value of a key, token or password variable from your environment, or something shaped like a key. User and host
+out. That log holds only what Coyote draws, not the shell around it, so anything a tape does in the shell must stay
+inside a `Hide` block. It checks each one as is and again with all whitespace removed, so a path that wrapped or was
+redrawn in pieces is still caught. The run stops if one of them shows a home path, your own `$HOME`, your user or host
+name, the run dir, the name of any tape (apart from tapes named after plain words such as `help`, `todo` or
+`sessions`), `api_key`, the mock model's fallback reply, the value of a key, token or password variable from your
+environment (values shorter than 8 characters are skipped), `sk-`, or something shaped like a key. User and host
 names are matched without regard to case, as whole words in the as-is text and anywhere in the whitespace-free text.
 The `sk-` and key-shape checks run on the as-is text only, because removing whitespace joins words into long runs. A
 gif over 3 MB after optimising also fails the run. The wiki dir defaults to `$COYOTE_WIKI_DIR`, else `../coyote.wiki`
