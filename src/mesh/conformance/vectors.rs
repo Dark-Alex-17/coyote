@@ -966,16 +966,9 @@ fn raw(fields: Option<serde_json::Value>, title: Option<&str>, content: &str) ->
         title: title.map(str::to_string),
         content: content.to_string(),
         fields,
-        timestamp: 1_700_000_000.0,
         message_id: "m-1".to_string(),
-        in_reply_to: None,
-        kind: PeerKind::Message,
         via: PeerVia::StoreAndForward,
-        thread: None,
-        disposition: None,
-        retry_after: None,
-        parts: Vec::new(),
-        dropped_parts: 0,
+        ..RawPeerMessage::fixture()
     }
 }
 

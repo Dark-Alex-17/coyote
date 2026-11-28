@@ -4405,23 +4405,15 @@ impl RecordGen {
         let age = u64::from(self.age_secs) % (2 * PENDING_TTL.as_secs());
         let sent_at = UNIX_EPOCH + Duration::from_secs(FIXED_NOW_SECS - age);
         let id = format!("q{:08x}", self.id);
-        let reply = self.with_reply.then(|| PeerMessage {
-            source_identity: "0a".repeat(ADDRESS_HASH_SIZE),
-            source_destination: "0b".repeat(ADDRESS_HASH_SIZE),
-            destination: "0c".repeat(ADDRESS_HASH_SIZE),
-            title: None,
-            content: "answer".to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: format!("r{:08x}", self.id),
-            in_reply_to: Some(id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+        let reply = self.with_reply.then(|| {
+            PeerMessage::fixture()
+                .with_source_identity("0a".repeat(ADDRESS_HASH_SIZE))
+                .with_source_destination("0b".repeat(ADDRESS_HASH_SIZE))
+                .with_destination("0c".repeat(ADDRESS_HASH_SIZE))
+                .with_content("answer")
+                .with_message_id(format!("r{:08x}", self.id))
+                .with_in_reply_to(Some(id.clone()))
+                .with_kind(PeerKind::Reply)
         });
         PendingRecord {
             version: PENDING_RECORD_VERSION,

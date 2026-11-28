@@ -9280,24 +9280,13 @@ mod tests {
     const PEER_INSTANCE: [u8; 16] = [0xab; 16];
 
     fn peer_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> PeerMessage {
-        PeerMessage {
-            source_identity: hex_lower(&PEER_IDENTITY),
-            source_destination: hex_lower(&PEER_INSTANCE),
-            destination: hex_lower(&[0x01; 16]),
-            title: None,
-            content: format!("words of {id}"),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: id.to_string(),
-            in_reply_to: in_reply_to.map(str::to_string),
-            kind,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        }
+        PeerMessage::fixture()
+            .with_source_identity(hex_lower(&PEER_IDENTITY))
+            .with_source_destination(hex_lower(&PEER_INSTANCE))
+            .with_content(format!("words of {id}"))
+            .with_message_id(id)
+            .with_in_reply_to(in_reply_to.map(str::to_string))
+            .with_kind(kind)
     }
 
     fn pending(id: &str) -> PendingRecord {
@@ -11519,24 +11508,13 @@ mod tests {
         assert!(slot.is_from_self(after), "{after:?}");
         assert!(!slot.is_from_self(peer_payload(&envelopes[0])));
 
-        let resumed = PeerMessage::new(RawPeerMessage {
-            source_identity: hex_lower(&PEER_IDENTITY),
-            source_destination: old_hash.clone(),
-            destination: new_hash.clone(),
-            title: None,
-            content: "from the original, now a peer".to_string(),
-            fields: None,
-            timestamp: unix_now(),
-            message_id: uuid::Uuid::new_v4().simple().to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Message,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        });
+        let resumed = PeerMessage::fixture()
+            .with_source_identity(hex_lower(&PEER_IDENTITY))
+            .with_source_destination(old_hash.clone())
+            .with_destination(new_hash.clone())
+            .with_content("from the original, now a peer")
+            .with_timestamp(unix_now())
+            .with_message_id(uuid::Uuid::new_v4().simple().to_string());
         slot.deliver_peer(resumed.clone());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(envelopes.len(), 1, "{envelopes:?}");
@@ -26816,20 +26794,9 @@ mod tests {
         let message = PeerMessage::new(RawPeerMessage {
             source_identity: hex_lower(&PEER_IDENTITY),
             source_destination: hex_lower(&PEER_INSTANCE),
-            destination: hex_lower(&[0x01; 16]),
-            title: None,
             content: "hello".to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
             message_id: format!("\u{1b}[2J{}", "i".repeat(PEER_ID_MAX_CHARS + 5)),
-            in_reply_to: None,
-            kind: PeerKind::Message,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         });
 
         slot.deliver_peer(message);

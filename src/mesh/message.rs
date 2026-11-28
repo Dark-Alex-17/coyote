@@ -436,6 +436,101 @@ impl PeerMessage {
     }
 }
 
+#[cfg(test)]
+impl RawPeerMessage {
+    /// A direct message from the `cd` identity's `ab` instance to `01`, every value one
+    /// `PeerMessage::new` keeps as it is.
+    pub(crate) fn fixture() -> Self {
+        Self {
+            source_identity: "cd".repeat(16),
+            source_destination: "ab".repeat(16),
+            destination: "01".repeat(16),
+            title: None,
+            content: String::new(),
+            fields: None,
+            timestamp: 1_700_000_000.0,
+            message_id: "m1".repeat(16),
+            in_reply_to: None,
+            kind: PeerKind::Message,
+            via: PeerVia::Direct,
+            thread: None,
+            disposition: None,
+            retry_after: None,
+            parts: Vec::new(),
+            dropped_parts: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PeerMessage {
+    /// `RawPeerMessage::fixture` as it lands; the setters write fields as they are,
+    /// past the sanitiser.
+    pub(crate) fn fixture() -> Self {
+        Self::new(RawPeerMessage::fixture())
+    }
+
+    pub(crate) fn with_source_identity(mut self, source_identity: impl Into<String>) -> Self {
+        self.source_identity = source_identity.into();
+        self
+    }
+
+    pub(crate) fn with_source_destination(mut self, source_destination: impl Into<String>) -> Self {
+        self.source_destination = source_destination.into();
+        self
+    }
+
+    pub(crate) fn with_destination(mut self, destination: impl Into<String>) -> Self {
+        self.destination = destination.into();
+        self
+    }
+
+    pub(crate) fn with_content(mut self, content: impl Into<String>) -> Self {
+        self.content = content.into();
+        self
+    }
+
+    pub(crate) fn with_timestamp(mut self, timestamp: f64) -> Self {
+        self.timestamp = timestamp;
+        self
+    }
+
+    pub(crate) fn with_message_id(mut self, message_id: impl Into<String>) -> Self {
+        self.message_id = message_id.into();
+        self
+    }
+
+    pub(crate) fn with_in_reply_to(mut self, in_reply_to: Option<String>) -> Self {
+        self.in_reply_to = in_reply_to;
+        self
+    }
+
+    pub(crate) fn with_kind(mut self, kind: PeerKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub(crate) fn with_via(mut self, via: PeerVia) -> Self {
+        self.via = via;
+        self
+    }
+
+    pub(crate) fn with_thread(mut self, thread: Option<String>) -> Self {
+        self.thread = thread;
+        self
+    }
+
+    pub(crate) fn with_disposition(mut self, disposition: Option<Disposition>) -> Self {
+        self.disposition = disposition;
+        self
+    }
+
+    pub(crate) fn with_parts(mut self, parts: Vec<Part>) -> Self {
+        self.parts = parts;
+        self
+    }
+}
+
 /// `fields` as this node will keep or send it: every string cleaned, every object key
 /// cleaned, refused when it nests past `PEER_FIELDS_MAX_DEPTH` or serialises past
 /// `PEER_FIELDS_MAX_BYTES`.
@@ -3996,19 +4091,9 @@ mod tests {
             source_identity: hash_of("identity"),
             source_destination: hash_of("instance"),
             destination: hash_of("me"),
-            title: None,
             content: content.to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
             message_id: "id-1".to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Message,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         }
     }
 

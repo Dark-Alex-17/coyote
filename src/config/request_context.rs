@@ -12706,12 +12706,8 @@ mod tests {
 
     #[test]
     fn compress_session_impl_bails_when_kept_tail_covers_session() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 10,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 10);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         ctx.session = Some(Session::default());
         let input = Input::from_str(&ctx, "hello", Some(Role::new("", ""))).unwrap();
         ctx.session
@@ -12769,16 +12765,14 @@ mod tests {
         create_dir_all(index.parent().unwrap()).unwrap();
         let fact = format!("- {}\n", "x".repeat(158));
         write(&index, fact.repeat(10_000)).unwrap();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_threshold: 0,
-            compression_keep_last: 10,
-            memory: Some(true),
-            memory_facts_cap: Some(2_000_000),
-            memory_drill_cap: Some(2_000_000),
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.compression_threshold = 0;
+            config.compression_keep_last = 10;
+            config.memory = Some(true);
+            config.memory_facts_cap = Some(2_000_000);
+            config.memory_drill_cap = Some(2_000_000);
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        let mut ctx = RequestContext::new(app, WorkingMode::Repl);
         let app = ctx.app.config.clone();
         let role = ctx.extract_role(&app).unwrap();
         let memory_tokens = ctx.system_prompt_split.lock().unwrap().memory_tokens;
@@ -12805,14 +12799,12 @@ mod tests {
     {
         let _guard = HelperConfigDirGuard::new();
         write_global_memory_store();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_threshold: 0,
-            compression_keep_last: 10,
-            memory: Some(true),
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.compression_threshold = 0;
+            config.compression_keep_last = 10;
+            config.memory = Some(true);
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        let mut ctx = RequestContext::new(app, WorkingMode::Repl);
         let app = ctx.app.config.clone();
         let role = ctx.extract_role(&app).unwrap();
         assert!(ctx.system_prompt_split.lock().unwrap().memory_tokens > 0);
@@ -12872,12 +12864,8 @@ mod tests {
     fn extract_role_records_a_memoryless_split_when_memory_is_off() {
         let _guard = HelperConfigDirGuard::new();
         write_global_memory_store();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            memory: Some(false),
-            ..AppConfig::default()
-        });
-        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.memory = Some(false));
+        let ctx = RequestContext::new(app, WorkingMode::Cmd);
         let app = ctx.app.config.clone();
 
         ctx.extract_role(&app).unwrap();
@@ -12889,14 +12877,12 @@ mod tests {
     #[serial]
     fn memory_role_tokens_pins_the_role_prompt_estimate() {
         let _guard = HelperConfigDirGuard::new();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            memory: Some(false),
-            workspace_instructions: Some(false),
-            function_calling_support: false,
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.memory = Some(false);
+            config.workspace_instructions = Some(false);
+            config.function_calling_support = false;
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let prompt = "You are a careful reviewer of pull requests.";
         ctx.role = Some(Role::new("pinned", prompt));
         let app = ctx.app.config.clone();
@@ -13086,12 +13072,8 @@ mod tests {
 
     #[test]
     fn compress_session_impl_clears_runtime_readings_on_success() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 1,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 1);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         ctx.session = Some(Session::default());
         for text in ["first", "second"] {
             let input = Input::from_str(&ctx, text, Some(Role::new("", ""))).unwrap();
@@ -13121,12 +13103,8 @@ mod tests {
     /// client the config does not declare fails before any network round trip.
     #[test]
     fn compress_session_uses_the_test_summary_fetch_when_set() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 2,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 2);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         session.set_model(Model::from_config("test-seeded", &[ModelData::new("chat")]).remove(0));
         ctx.session = Some(session);
@@ -13242,9 +13220,8 @@ mod tests {
     /// A ctx holding a session whose model declares `window` as
     /// `max_input_tokens`, or no window at all for `None`.
     fn checkpoint_ctx(window: Option<usize>, config: AppConfig) -> RequestContext {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(config);
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|default| *default = config);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         if let Some(window) = window {
             session.set_model(windowed_model(window));
@@ -13611,12 +13588,8 @@ mod tests {
 
     #[test]
     fn compress_session_folds_forward_across_chunks() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 2,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 2);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         // A 2_000-token window gives a 1_200-token chunk budget; the session
         // built below estimates past the window itself.
@@ -22990,7 +22963,7 @@ mod tests {
     async fn mesh_tool_handlers_run_against_an_installed_node() {
         use crate::function::mesh::{PEER_TEXT_IS_DATA, handle_mesh_tool};
         use crate::mesh::hex_lower;
-        use crate::mesh::message::{PeerKind, PeerMessage, PeerVia, RawPeerMessage};
+        use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
             PendingState,
@@ -23070,24 +23043,16 @@ mod tests {
                 kind: CorrelationKind::Ask,
             })
             .unwrap();
-        ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
-            source_identity: b_identity.clone(),
-            source_destination: b_dest.clone(),
-            destination: started.runtime.current_destination_hash(),
-            title: None,
-            content: "all good here".into(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "r1".into(),
-            in_reply_to: Some("q1".into()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        }));
+        ctx.app.mesh.deliver_peer(
+            PeerMessage::fixture()
+                .with_source_identity(b_identity.clone())
+                .with_source_destination(b_dest.clone())
+                .with_destination(started.runtime.current_destination_hash())
+                .with_content("all good here")
+                .with_message_id("r1")
+                .with_in_reply_to(Some("q1".into()))
+                .with_kind(PeerKind::Reply),
+        );
         let replied = handle_mesh_tool(
             &mut ctx,
             "mesh__collect",
@@ -23142,7 +23107,7 @@ mod tests {
     #[serial]
     async fn mesh_ask_and_send_succeed_against_a_trusted_reachable_peer() {
         use crate::function::mesh::handle_mesh_tool;
-        use crate::mesh::message::{PeerKind, PeerMessage, PeerVia, RawPeerMessage};
+        use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::mesh::test_support::{PeerStub, derived_sighting, started_runtime_on};
         use crate::mesh::trust::TrustOptions;
         use crate::utils::untrusted_content::wrap_short;
@@ -23220,24 +23185,16 @@ mod tests {
             .expect("the ask opens a correlation");
         assert_eq!(question.record.peer_destination, to);
         assert_eq!(question.record.peer_identity, stub.identity_hex());
-        ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
-            source_identity: stub.identity_hex(),
-            source_destination: to.clone(),
-            destination: runtime.current_destination_hash(),
-            title: None,
-            content: "soon".into(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "r1".into(),
-            in_reply_to: Some(id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        }));
+        ctx.app.mesh.deliver_peer(
+            PeerMessage::fixture()
+                .with_source_identity(stub.identity_hex())
+                .with_source_destination(to.clone())
+                .with_destination(runtime.current_destination_hash())
+                .with_content("soon")
+                .with_message_id("r1")
+                .with_in_reply_to(Some(id.clone()))
+                .with_kind(PeerKind::Reply),
+        );
         let collected = handle_mesh_tool(
             &mut ctx,
             "mesh__collect",

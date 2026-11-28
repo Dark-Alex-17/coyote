@@ -2833,22 +2833,12 @@ mod tests {
 
     fn raw_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> RawPeerMessage {
         RawPeerMessage {
-            source_identity: hex_lower(&[0xcd; 16]),
-            source_destination: hex_lower(&[0xab; 16]),
-            destination: hex_lower(&[0x01; 16]),
             title: Some("hello".into()),
             content: format!("content of {id}"),
-            fields: None,
-            timestamp: 1_700_000_000.0,
             message_id: id.to_string(),
             in_reply_to: in_reply_to.map(str::to_string),
             kind,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         }
     }
 

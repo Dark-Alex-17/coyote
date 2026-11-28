@@ -1772,15 +1772,10 @@ mod tests {
     }
 
     fn app_configured(tweak: impl FnOnce(&mut AppConfig)) -> Arc<AppState> {
-        let mut config = AppConfig {
-            model_id: TEST_MODEL_ID.into(),
-            function_calling_support: true,
-            ..AppConfig::default()
-        };
-        tweak(&mut config);
-        Arc::new(AppState {
-            config: Arc::new(config),
-            ..AppState::test_default()
+        AppState::test_with(|config| {
+            config.model_id = TEST_MODEL_ID.into();
+            config.function_calling_support = true;
+            tweak(config);
         })
     }
 
@@ -1814,21 +1809,10 @@ mod tests {
     fn raw_job(kind: PeerKind, id: &str, content: &str) -> RawPeerMessage {
         RawPeerMessage {
             source_identity: hex_lower(&PEER_IDENTITY),
-            source_destination: hex_lower(&[0xab; 16]),
-            destination: hex_lower(&[0x01; 16]),
-            title: None,
             content: content.into(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
             message_id: id.into(),
-            in_reply_to: None,
             kind,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         }
     }
 
