@@ -21,7 +21,7 @@ Sleep 800ms
 Type "0.2"
 Sleep 600ms
 Enter
-Wait+Screen /temperature 0\.2\n/
+Wait+Screen /> \.set temperature 0\.2/
 Sleep 2500ms
 
 Hide

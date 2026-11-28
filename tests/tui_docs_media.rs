@@ -226,6 +226,13 @@ fn record_script_rejects_bad_arguments_before_touching_anything() {
         String::from_utf8_lossy(&out.stderr).starts_with("Usage: "),
         "unknown flag prints no usage on stderr: {out:?}"
     );
+    let out = run_record(&["hero", "hero"]);
+    assert_eq!(out.status.code(), Some(1), "a tape named twice: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "record.sh: tape named twice: hero\n",
+        "a tape named twice is not refused before the tool checks: {out:?}"
+    );
     let out = run_record(&["help"]);
     assert_eq!(
         out.status.code(),

@@ -107,6 +107,9 @@ while [[ $# -gt 0 ]]; do
       exit 2
       ;;
     *)
+      for seen in ${names[@]+"${names[@]}"}; do
+        [[ "$seen" != "$1" ]] || die "tape named twice: $1"
+      done
       names+=("$1")
       shift
       ;;

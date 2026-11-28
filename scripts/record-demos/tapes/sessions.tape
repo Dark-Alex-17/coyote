@@ -20,7 +20,10 @@ Wait+Screen /and symbols\./
 Sleep 1s
 Type ".undo"
 Enter
-Sleep 2s
+# The prefill lands in the composer, the line under "your turn"; the
+# transcript's copy of the prompt follows "> " instead.
+Wait+Screen /your turn\s+What is a lexer\?/
+Sleep 1s
 Ctrl+U
 Wait+Screen /Type a prompt or a \.command/
 Sleep 500ms
@@ -42,7 +45,8 @@ Sleep 1500ms
 Down
 Sleep 700ms
 Enter
-Sleep 1500ms
+Wait+Screen /your turn\s+What does a parser do\?/
+Sleep 1s
 Ctrl+U
 Wait+Screen /Type a prompt or a \.command/
 Sleep 500ms
