@@ -14,6 +14,10 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const WIKI_DIR: &str = "COYOTE_WIKI_DIR";
 const HERO: &str = "images/tui/hero.gif";
@@ -145,6 +149,99 @@ fn pages(wiki: &Path) -> Vec<(String, String)> {
         .collect();
     out.sort();
     out
+}
+
+#[cfg(unix)]
+struct TempDir(PathBuf);
+
+#[cfg(unix)]
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "coyote-docs-media-{label}-{}-{unique}",
+            process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs record.sh with the given args, an empty dir as PATH and a wiki dir
+/// that does not exist, so whatever the host has installed, the script
+/// stops at its tool check before it takes the lock or makes /tmp/demo.
+#[cfg(unix)]
+fn run_record(args: &[&str]) -> std::process::Output {
+    let empty = TempDir::new("record-path");
+    process::Command::new("/bin/bash")
+        .arg(demos().join("record.sh"))
+        .args(args)
+        .env("PATH", &empty.0)
+        .env(WIKI_DIR, empty.0.join("no-such-wiki"))
+        .output()
+        .expect("run record.sh")
+}
+
+#[cfg(unix)]
+#[test]
+fn record_script_help_lists_every_tape_and_exits_zero() {
+    let out = run_record(&["--help"]);
+    assert!(out.status.success(), "record.sh --help failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("Usage: ") && stdout.contains("--wiki <wiki dir>"),
+        "record.sh --help prints no usage line: {stdout}"
+    );
+    let listed: BTreeSet<String> = stdout
+        .lines()
+        .skip_while(|line| *line != "Tapes:")
+        .skip(1)
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        listed,
+        stems(&demos().join("tapes"), "tape"),
+        "record.sh --help does not list exactly the tapes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn record_script_rejects_bad_arguments_before_touching_anything() {
+    let out = run_record(&["--wiki"]);
+    assert_eq!(out.status.code(), Some(1), "--wiki with no dir: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--wiki needs a directory"),
+        "--wiki with no dir gives no reason: {out:?}"
+    );
+    let out = run_record(&["--no-such-flag"]);
+    assert_eq!(out.status.code(), Some(2), "unknown flag: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with("Usage: "),
+        "unknown flag prints no usage on stderr: {out:?}"
+    );
+    let out = run_record(&["help"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "record.sh ran with no vhs on PATH: {out:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "record.sh: vhs is not on PATH\n",
+        "a missing tool is not named: {out:?}"
+    );
 }
 
 #[test]

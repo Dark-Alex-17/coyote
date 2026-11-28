@@ -38,7 +38,8 @@ set -euo pipefail
 # inspection when the run fails.
 #
 # A tape fails when it makes no gif or png, when the model got a request no
-# scripted reply fits, or when a scripted reply went unused. Every tape must
+# scripted reply fits, when a scripted reply went unused, or when the mock
+# had to be killed or its log lacks the closing done line. Every tape must
 # write a text dump with an Output <name>.txt line. Before anything is copied
 # into the wiki, two things are scanned for leaks: those dumps and
 # screen.log, every byte Coyote drew during the tape with the escape
@@ -57,7 +58,11 @@ set -euo pipefail
 # with copy in their name run `.copy`, which writes to the system clipboard;
 # on macOS a text clipboard is restored afterwards.
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Only builtins run before the tool check below, so --help and argument
+# errors work with nothing on PATH.
+here="${BASH_SOURCE[0]%/*}"
+[[ "$here" != "${BASH_SOURCE[0]}" ]] || here=.
+here="$(cd "$here" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 binary="$repo/target/release/coyote"
 wiki="${COYOTE_WIKI_DIR:-$repo/../coyote.wiki}"
@@ -69,7 +74,8 @@ usage() {
   echo
   echo "Tapes:"
   for tape in "$here"/tapes/*.tape; do
-    echo "  $(basename "$tape" .tape)"
+    tape="${tape##*/}"
+    echo "  ${tape%.tape}"
   done
 }
 
@@ -128,8 +134,11 @@ mkdir -m 700 "$lock" 2> /dev/null \
 run=""
 current=""
 mock_pid=""
+mock_killed=""
 saved_clipboard=""
 
+# A mock that needs SIGKILL never logs its unused replies, so mock_killed
+# makes check_mock_log refuse the log instead of passing it.
 stop_mock() {
   local _
   if [[ -n "$mock_pid" ]]; then
@@ -138,7 +147,9 @@ stop_mock() {
       kill -0 "$mock_pid" 2> /dev/null || break
       sleep 0.1
     done
-    kill -9 "$mock_pid" 2> /dev/null || true
+    if kill -9 "$mock_pid" 2> /dev/null; then
+      mock_killed=1
+    fi
     wait "$mock_pid" 2> /dev/null || true
     mock_pid=""
   fi
@@ -187,6 +198,7 @@ fi
 
 start_mock() {
   local dir="$1" name="$2"
+  mock_killed=""
   python3 "$here/mock_llm.py" \
     --scenario "$here/scenarios/$name.json" \
     --port-file "$dir/port" \
@@ -401,17 +413,25 @@ enabled_tools:
 workspace_instructions: false
 memory: false
 EOF
-  # The scenario's config lines go last and replace any top-level line above
-  # with the same key, so a scenario can turn off a one-line setting.
+  # The scenario's config lines go last and replace any top-level key above
+  # with the same name, dropping its whole block (the key line and the
+  # indented or blank lines under it), so a scenario can override any setting.
   env -i PATH="$PATH" HOME="$demo" python3 - "$dir/config.yaml" "$scenario" << 'EOF'
 import json, re, sys
 path, scenario = sys.argv[1:]
 with open(scenario, encoding="utf-8") as f:
     extra = json.load(f).get("config", "")
 keys = set(re.findall(r"^(\w+):", extra, re.M))
+kept, dropping = [], False
 with open(path, encoding="utf-8") as f:
-    kept = [line for line in f if re.match(r"(\w+):", line) is None
-            or re.match(r"(\w+):", line).group(1) not in keys]
+    for line in f:
+        top = re.match(r"(\w+):", line)
+        if top:
+            dropping = top.group(1) in keys
+        elif line.strip() and not line[0].isspace():
+            dropping = False
+        if not dropping:
+            kept.append(line)
 with open(path, "w", encoding="utf-8") as f:
     f.write("".join(kept) + extra)
 EOF
@@ -661,6 +681,12 @@ record() {
 check_mock_log() {
   local name="$1" log="$run/$1/.demo/mock.log"
   [[ -f "$log" ]] || die "$name left no mock log to check"
+  if [[ -n "$mock_killed" ]]; then
+    die "the mock model for $name ignored SIGTERM and was killed, so $log is incomplete"
+  fi
+  if ! grep -q '^done$' "$log"; then
+    die "the mock log for $name has no closing done line (see $log)"
+  fi
   if grep -q '^reply <FALLBACK>' "$log"; then
     die "no scripted reply fit a request in $name (see $log)"
   fi

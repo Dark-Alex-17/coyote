@@ -29,7 +29,8 @@ chunks of a streamed text reply.
 The log gets a `request` and a `reply` line per chat request. A request no
 reply fits is answered with a fixed fallback text and logged as
 `reply <FALLBACK>`, and on SIGTERM every reply that was never used is logged
-as an `unused` line; record.sh fails the tape on either.
+as an `unused` line, followed by a final `done` line; record.sh fails the tape
+on a fallback, an `unused` line or a missing `done`.
 
 record.sh adds the scenario's optional "config" string (YAML) to the demo
 config.yaml, where its top-level keys replace the same keys of the shared
@@ -50,6 +51,10 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Handler threads share the log, and record.sh greps it line by line, so a
+# line must never be split by another thread's write.
+LOG_LOCK = threading.Lock()
 
 DEFAULT_PACE_MS = 20
 FALLBACK_TEXT = "mock llm: no reply scripted"
@@ -145,10 +150,15 @@ class Handler(BaseHTTPRequestHandler):
     scenario = None
     log_file = None
 
+    @classmethod
+    def write_log(cls, text):
+        if cls.log_file:
+            with LOG_LOCK:
+                cls.log_file.write(text)
+                cls.log_file.flush()
+
     def log_message(self, format, *args):
-        if self.log_file:
-            self.log_file.write("%s\n" % (format % args))
-            self.log_file.flush()
+        self.write_log("%s\n" % (format % args))
 
     def log_body(self, body, reply):
         if self.log_file:
@@ -159,8 +169,7 @@ class Handler(BaseHTTPRequestHandler):
                 summary = "<FALLBACK>"
             else:
                 summary = json.dumps({k: v for k, v in reply.items() if k != "text"})
-            self.log_file.write("request %s\nreply %s\n" % (json.dumps(asked), summary))
-            self.log_file.flush()
+            self.write_log("request %s\nreply %s\n" % (json.dumps(asked), summary))
 
     def do_GET(self):
         if not self.path.rstrip("/").endswith("/models"):
@@ -286,7 +295,7 @@ def main():
 
     Handler.scenario = Scenario(args.scenario)
     if args.log:
-        Handler.log_file = open(args.log, "a", encoding="utf-8")
+        Handler.log_file = open(args.log, "a", buffering=1, encoding="utf-8")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -299,9 +308,12 @@ def main():
     except (KeyboardInterrupt, SystemExit):
         pass
     if Handler.log_file:
-        for reply in Handler.scenario.unused():
-            summary = {k: v for k, v in reply.items() if k != "text"}
-            Handler.log_file.write("unused %s\n" % json.dumps(summary))
+        unused = [
+            "unused %s\n" % json.dumps({k: v for k, v in reply.items() if k != "text"})
+            for reply in Handler.scenario.unused()
+        ]
+        # Without this line record.sh treats the log as cut short.
+        Handler.write_log("".join(unused) + "done\n")
         Handler.log_file.close()
     return 0
 
