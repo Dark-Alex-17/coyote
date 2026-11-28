@@ -132,8 +132,9 @@ pub(crate) struct KeyContext {
     /// not postpone sending it the way it postpones a hotkey.
     pub(crate) field_settled: bool,
     /// Whether the whole question is on screen, or has been: scrolled
-    /// through to its end or read in the pager. Nothing unread may be
-    /// approved, so until then only Esc and Ctrl+C answer.
+    /// through to its end or read to its end in the pager. A frame that
+    /// cut the origin row naming who asks does not count. Nothing unread
+    /// may be approved, so until then only Esc and Ctrl+C answer.
     pub(crate) question_fully_shown: bool,
     /// Whether the question is taller than the rows it was given; its
     /// paging keys, and Ctrl+T for the pager, then go to it.
@@ -224,7 +225,8 @@ pub(crate) enum Action {
     /// Move a question taller than its rows by this many lines, down
     /// when positive.
     QuestionScroll(i32),
-    /// Move a question taller than its rows by this many pages.
+    /// Move a question taller than its rows by this many pages, down
+    /// when positive.
     QuestionPage(i32),
     /// Read the whole question in the pager.
     OpenQuestionPager,
@@ -620,11 +622,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Up / Down",
             "Scroll a yes or no question too tall for the screen a line",
         ),
-        row(
-            Question,
-            "Ctrl+T",
-            "Read a question too tall for the screen in the transcript view",
-        ),
+        row(Question, "Ctrl+T", "Read the whole question full screen"),
         row(
             Question,
             "Mouse wheel",
@@ -770,10 +768,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
     let code = lowercase(key.code);
     let searching = ctx.popup == Some(PopupKind::HistorySearch);
     // Job control and repaint are the terminal's, not the
-    // modal's: they work the same whatever is on screen. So do the keys
-    // that only move the view or copy from it: a question waiting below
-    // does not stop the user reading what came before it. Keys that act on
-    // a row stay with the modal.
+    // modal's: they work the same whatever is on screen.
     match code {
         KeyCode::Char('z') if ctrl => return Action::Suspend,
         KeyCode::Char('l') if ctrl => return Action::ScheduleFrame,
@@ -790,6 +785,9 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Modal(modal) => Some(modal),
         Layer::Band(_) | Layer::Composer => None,
     };
+    // A question taller than its rows takes the paging keys before the
+    // transcript can: it must be read to its end before it can be
+    // approved.
     if modal.is_some() && ctx.question_overflows {
         match code {
             KeyCode::PageUp if !alt => return Action::QuestionPage(-1),
@@ -800,6 +798,10 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             _ => {}
         }
     }
+    // Otherwise the keys that only move the view or copy from it work
+    // under a modal too: a question waiting below does not stop the user
+    // reading what came before it. Keys that act on a row stay with the
+    // modal.
     match code {
         KeyCode::Char('x') if ctrl => return Action::ToggleTodo,
         KeyCode::Char('c') if alt && !ctrl => return Action::CopyToolOutput,
@@ -1919,8 +1921,8 @@ mod tests {
     }
 
     /// Suspend and repaint belong to the terminal, and the keys that only
-    /// move the view belong to the transcript: a modal, answerable or
-    /// not, does not take them.
+    /// move the view belong to the transcript: a modal whose question
+    /// fits its rows, answerable or not, does not take them.
     #[test]
     fn terminal_and_view_keys_work_under_every_modal() {
         let confirm = KeyContext {

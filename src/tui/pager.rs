@@ -526,6 +526,9 @@ pub(super) struct Pager {
     /// The user scrolled since the last frame; whether that reached the
     /// end decides `follow`.
     scrolled: bool,
+    /// The last line has been on a drawn frame. A question pager counts
+    /// its question as read only then.
+    reached_end: bool,
     /// The find field while it is open.
     field: Option<String>,
     query: String,
@@ -559,6 +562,7 @@ impl Pager {
             jump: Some(jump),
             follow: false,
             scrolled: false,
+            reached_end: false,
             field: None,
             query: String::new(),
             matched: None,
@@ -653,6 +657,10 @@ impl Pager {
             Thread::Question { id, .. } => Some(id),
             Thread::Root | Thread::Child(_) => None,
         }
+    }
+
+    pub(super) fn reached_end(&self) -> bool {
+        self.reached_end
     }
 
     pub(super) fn child_session(&self) -> Option<&str> {
@@ -1278,6 +1286,9 @@ impl Pager {
         self.top = self.top.min(last_top);
         if std::mem::take(&mut self.scrolled) {
             self.follow = self.top == last_top;
+        }
+        if self.top + rows >= total {
+            self.reached_end = true;
         }
     }
 

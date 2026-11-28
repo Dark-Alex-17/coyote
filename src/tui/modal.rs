@@ -60,9 +60,13 @@ pub(super) struct PendingPrompt {
     /// The first question line drawn while the question overflows its
     /// rows.
     question_top: usize,
+    /// The width and line count `question_top` was last settled for. A
+    /// re-wrap moves every line, so the old index no longer says what
+    /// was read.
+    question_layout: Option<(u16, usize)>,
     /// Whether every line of the question has been on screen, scrolled
-    /// to or read in the pager. It never clears, so a later shrink does
-    /// not take the answer keys away again.
+    /// to or paged to in the pager. It never clears, so a later shrink
+    /// does not take the answer keys away again.
     seen_all: bool,
 }
 
@@ -93,6 +97,7 @@ impl PendingPrompt {
             checked,
             question_markdown: LineCache::default(),
             question_top: 0,
+            question_layout: None,
             seen_all: false,
         }
     }
@@ -370,12 +375,23 @@ impl PendingPrompt {
 
     /// Keeps the view inside the question for the rows `given` this
     /// frame, and records once the last line is among those drawn. A
-    /// frame that gave the question no rows showed none of it.
+    /// frame that gave the question no rows showed none of it. A question
+    /// not yet read that wraps anew is read again from its top: clamping
+    /// the old index into a shorter layout would skip lines never shown.
     pub(super) fn settle_question(&mut self, given: Rect) {
         if given.height == 0 {
             return;
         }
         let total = self.question_lines(given.width).len();
+        let layout = (given.width, total);
+        if !self.seen_all
+            && self
+                .question_layout
+                .is_some_and(|settled| settled != layout)
+        {
+            self.question_top = 0;
+        }
+        self.question_layout = Some(layout);
         self.question_top = self.question_top.min(self.last_question_top(given));
         if self.question_top + question_rows_shown(total, given.height) >= total {
             self.seen_all = true;

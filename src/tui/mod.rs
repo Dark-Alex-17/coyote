@@ -934,7 +934,7 @@ impl App {
         // draw actually gave the question say what it got. A frame too
         // short for the layout squeezes the question below its cap, or
         // drops the origin row that says a tool is asking. A question
-        // scrolled to its end or read in the pager stays read.
+        // scrolled to its end here or in the pager stays read.
         let question_fully_shown = match self.prompts.front() {
             Some(prompt) => {
                 (prompt.seen_all() || self.front_question_fits())
@@ -2193,12 +2193,13 @@ impl App {
 
     /// Closes the pager, giving back what it was opened from, and frees
     /// the lines it laid out. Closing a pager opened on the front
-    /// question counts that question as read.
+    /// question counts that question as read once the pager has shown
+    /// its last line.
     fn close_pager(&mut self) {
         let Some(Overlay::Pager(pager)) = &self.overlay else {
             return;
         };
-        let question = pager.question_id();
+        let question = pager.question_id().filter(|_| pager.reached_end());
         self.pop_overlay();
         self.release_pager_lines();
         if let Some(prompt) = self.prompts.front_mut()
