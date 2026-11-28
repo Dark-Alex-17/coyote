@@ -1351,7 +1351,7 @@ impl Correlations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::message::{PeerKind, PeerVia};
+    use crate::mesh::message::PeerKind;
     use crate::mesh::test_support::{TempDir, t_epoch};
     use crate::mesh::{hex_lower, rfc3339_utc};
 
@@ -1436,24 +1436,11 @@ mod tests {
     }
 
     fn reply_to(id: &str) -> PeerMessage {
-        PeerMessage {
-            source_identity: hex_lower(&[0xcd; 16]),
-            source_destination: hex_lower(&[0xab; 16]),
-            destination: hex_lower(&[0x01; 16]),
-            title: None,
-            content: format!("answer to {id}"),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: format!("reply-{id}"),
-            in_reply_to: Some(id.to_string()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        }
+        PeerMessage::fixture()
+            .with_content(format!("answer to {id}"))
+            .with_message_id(format!("reply-{id}"))
+            .with_in_reply_to(Some(id.to_string()))
+            .with_kind(PeerKind::Reply)
     }
 
     /// A store write waits on the file lock another process may hold, and none of it

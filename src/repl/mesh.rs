@@ -18408,22 +18408,11 @@ mod tests {
 
     fn message(kind: PeerKind, content: &str, in_reply_to: Option<&str>) -> PeerMessage {
         PeerMessage::new(RawPeerMessage {
-            source_identity: "cd".repeat(16),
-            source_destination: "ab".repeat(16),
-            destination: "01".repeat(16),
-            title: None,
             content: content.to_string(),
-            fields: None,
             timestamp: 0.0,
-            message_id: "m1".repeat(16),
             in_reply_to: in_reply_to.map(str::to_string),
             kind,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         })
     }
 
@@ -22030,22 +22019,10 @@ mod tests {
 
             let raw = |content: String, id: &str| {
                 PeerMessage::new(RawPeerMessage {
-                    source_identity: "cd".repeat(16),
-                    source_destination: "ab".repeat(16),
-                    destination: "01".repeat(16),
-                    title: None,
                     content,
-                    fields: None,
                     timestamp: 0.0,
                     message_id: id.repeat(16),
-                    in_reply_to: None,
-                    kind: PeerKind::Message,
-                    via: PeerVia::Direct,
-                    thread: None,
-                    disposition: None,
-                    retry_after: None,
-                    parts: Vec::new(),
-                    dropped_parts: 0,
+                    ..RawPeerMessage::fixture()
                 })
             };
             let _capture = capture::install();
@@ -22125,24 +22102,10 @@ mod tests {
         }
 
         fn inbox_message(id: &str) -> PeerMessage {
-            PeerMessage::new(crate::mesh::message::RawPeerMessage {
-                source_identity: "cd".repeat(16),
-                source_destination: "ab".repeat(16),
-                destination: "01".repeat(16),
-                title: None,
-                content: format!("content of {id}"),
-                fields: None,
-                timestamp: 0.0,
-                message_id: id.repeat(16),
-                in_reply_to: None,
-                kind: PeerKind::Message,
-                via: PeerVia::Direct,
-                thread: None,
-                disposition: None,
-                retry_after: None,
-                parts: Vec::new(),
-                dropped_parts: 0,
-            })
+            PeerMessage::fixture()
+                .with_content(format!("content of {id}"))
+                .with_timestamp(0.0)
+                .with_message_id(id.repeat(16))
         }
 
         /// The header lines of an inbox listing, one per block.
@@ -22411,27 +22374,15 @@ mod tests {
         #[test]
         #[serial]
         fn inbox_with_the_mesh_off_heads_every_block_from_a_peer() {
-            use crate::mesh::message::RawPeerMessage;
-
             let raw = |source: String, id: &str| {
-                PeerMessage::new(RawPeerMessage {
-                    source_identity: "cd".repeat(16),
-                    source_destination: source,
-                    destination: "ab".repeat(16),
-                    title: None,
-                    content: format!("content of {id}"),
-                    fields: None,
-                    timestamp: 0.0,
-                    message_id: id.repeat(16),
-                    in_reply_to: Some("q1".repeat(16)),
-                    kind: PeerKind::Reply,
-                    via: PeerVia::Direct,
-                    thread: None,
-                    disposition: None,
-                    retry_after: None,
-                    parts: Vec::new(),
-                    dropped_parts: 0,
-                })
+                PeerMessage::fixture()
+                    .with_source_destination(source)
+                    .with_destination("ab".repeat(16))
+                    .with_content(format!("content of {id}"))
+                    .with_timestamp(0.0)
+                    .with_message_id(id.repeat(16))
+                    .with_in_reply_to(Some("q1".repeat(16)))
+                    .with_kind(PeerKind::Reply)
             };
             let _capture = capture::install();
             let mut ctx = off_ctx();
@@ -22474,30 +22425,15 @@ mod tests {
         #[test]
         #[serial]
         fn inbox_file_line_stays_one_clean_line_whatever_the_peer_put_in_its_paths() {
-            use crate::mesh::message::{Part, RawPeerMessage};
+            use crate::mesh::message::Part;
 
             let hostile = "docs/\nREADME\r\u{1b}[31m\u{2028}notes\u{FE0F}.md";
             let raw = |id: &str, parts: Vec<Part>| {
-                let mut message = PeerMessage::new(RawPeerMessage {
-                    source_identity: "cd".repeat(16),
-                    source_destination: "ab".repeat(16),
-                    destination: "01".repeat(16),
-                    title: None,
-                    content: "see attached".into(),
-                    fields: None,
-                    timestamp: 0.0,
-                    message_id: id.repeat(16),
-                    in_reply_to: None,
-                    kind: PeerKind::Message,
-                    via: PeerVia::Direct,
-                    thread: None,
-                    disposition: None,
-                    retry_after: None,
-                    parts: Vec::new(),
-                    dropped_parts: 0,
-                });
-                message.parts = parts;
-                message
+                PeerMessage::fixture()
+                    .with_content("see attached")
+                    .with_timestamp(0.0)
+                    .with_message_id(id.repeat(16))
+                    .with_parts(parts)
             };
             let _capture = capture::install();
             let mut ctx = off_ctx();
@@ -25429,8 +25365,6 @@ mod tests {
             #[test]
             #[serial]
             fn inbox_drain_marks_this_nodes_own_replies_and_names_the_peer_they_answered() {
-                use crate::mesh::message::RawPeerMessage;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-inbox-own-replies");
                 let _capture = capture::install();
                 run_async(async {
@@ -25451,24 +25385,12 @@ mod tests {
                         SystemTime::now(),
                     );
                     let own = started.runtime.current_destination_hash();
-                    let question = PeerMessage::new(RawPeerMessage {
-                        source_identity: hex_lower(&[0xcd; 16]),
-                        source_destination: peer.clone(),
-                        destination: own.clone(),
-                        title: None,
-                        content: "content of m1".to_string(),
-                        fields: None,
-                        timestamp: 0.0,
-                        message_id: "m1".repeat(16),
-                        in_reply_to: None,
-                        kind: PeerKind::Message,
-                        via: PeerVia::Direct,
-                        thread: None,
-                        disposition: None,
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    });
+                    let question = PeerMessage::fixture()
+                        .with_source_identity(hex_lower(&[0xcd; 16]))
+                        .with_source_destination(peer.clone())
+                        .with_destination(own.clone())
+                        .with_content("content of m1")
+                        .with_timestamp(0.0);
                     ctx.app
                         .mesh
                         .record_envoy_exchange(&question, "content of r1");
@@ -25516,8 +25438,6 @@ mod tests {
             #[test]
             #[serial]
             fn inbox_drain_heads_the_envoys_filed_reply_this_node() {
-                use crate::mesh::message::RawPeerMessage;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-inbox-envoy-reply");
                 let _capture = capture::install();
                 run_async(async {
@@ -25525,24 +25445,14 @@ mod tests {
                     let mut ctx = ctx_with(MeshConfig::default(), true);
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let peer = hex_lower(&[0xab; 16]);
-                    let question = PeerMessage::new(RawPeerMessage {
-                        source_identity: hex_lower(&[0xcd; 16]),
-                        source_destination: peer.clone(),
-                        destination: started.runtime.current_destination_hash(),
-                        title: None,
-                        content: "is the build green?".to_string(),
-                        fields: None,
-                        timestamp: 0.0,
-                        message_id: "a1".repeat(16),
-                        in_reply_to: None,
-                        kind: PeerKind::Ask,
-                        via: PeerVia::Direct,
-                        thread: None,
-                        disposition: None,
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    });
+                    let question = PeerMessage::fixture()
+                        .with_source_identity(hex_lower(&[0xcd; 16]))
+                        .with_source_destination(peer.clone())
+                        .with_destination(started.runtime.current_destination_hash())
+                        .with_content("is the build green?")
+                        .with_timestamp(0.0)
+                        .with_message_id("a1".repeat(16))
+                        .with_kind(PeerKind::Ask);
 
                     ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
                     let out = out_of(&mut ctx, ".mesh messaging inbox").await.unwrap();
@@ -25584,8 +25494,6 @@ mod tests {
             #[test]
             #[serial]
             fn inbox_drain_after_mesh_off_still_heads_the_reply_this_node_filed() {
-                use crate::mesh::message::RawPeerMessage;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-inbox-reply-after-off");
                 let _capture = capture::install();
                 run_async(async {
@@ -25593,24 +25501,14 @@ mod tests {
                     let mut ctx = ctx_with(MeshConfig::default(), true);
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let peer = hex_lower(&[0xab; 16]);
-                    let question = PeerMessage::new(RawPeerMessage {
-                        source_identity: hex_lower(&[0xcd; 16]),
-                        source_destination: peer.clone(),
-                        destination: started.runtime.current_destination_hash(),
-                        title: None,
-                        content: "is the build green?".to_string(),
-                        fields: None,
-                        timestamp: 0.0,
-                        message_id: "a1".repeat(16),
-                        in_reply_to: None,
-                        kind: PeerKind::Ask,
-                        via: PeerVia::Direct,
-                        thread: None,
-                        disposition: None,
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    });
+                    let question = PeerMessage::fixture()
+                        .with_source_identity(hex_lower(&[0xcd; 16]))
+                        .with_source_destination(peer.clone())
+                        .with_destination(started.runtime.current_destination_hash())
+                        .with_content("is the build green?")
+                        .with_timestamp(0.0)
+                        .with_message_id("a1".repeat(16))
+                        .with_kind(PeerKind::Ask);
                     ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     started.relay_handle.abort();
@@ -54337,7 +54235,6 @@ mod tests {
                 #[serial]
                 fn a_peers_refused_reply_keeps_the_peer_side_clause_beside_this_nodes_own_dismissal()
                  {
-                    use crate::mesh::message::RawPeerMessage;
                     use crate::mesh::pending::{
                         PENDING_RECORD_VERSION, PendingRecord, PendingState,
                     };
@@ -54370,24 +54267,17 @@ mod tests {
                         };
                         let from_stub =
                             |content: &str, id: &str, asked: &str, disposition: Disposition| {
-                                PeerMessage::new(RawPeerMessage {
-                                    source_identity: fx.stub.identity_hex(),
-                                    source_destination: fx.stub.destination_hex(),
-                                    destination: fx.started.runtime.current_destination_hash(),
-                                    title: None,
-                                    content: content.to_string(),
-                                    fields: None,
-                                    timestamp: 1_790_000_000.0,
-                                    message_id: id.repeat(16),
-                                    in_reply_to: Some(asked.repeat(16)),
-                                    kind: PeerKind::Reply,
-                                    via: PeerVia::Direct,
-                                    thread: Some(asked.repeat(16)),
-                                    disposition: Some(disposition),
-                                    retry_after: None,
-                                    parts: Vec::new(),
-                                    dropped_parts: 0,
-                                })
+                                PeerMessage::fixture()
+                                    .with_source_identity(fx.stub.identity_hex())
+                                    .with_source_destination(fx.stub.destination_hex())
+                                    .with_destination(fx.started.runtime.current_destination_hash())
+                                    .with_content(content)
+                                    .with_timestamp(1_790_000_000.0)
+                                    .with_message_id(id.repeat(16))
+                                    .with_in_reply_to(Some(asked.repeat(16)))
+                                    .with_kind(PeerKind::Reply)
+                                    .with_thread(Some(asked.repeat(16)))
+                                    .with_disposition(Some(disposition))
                             };
                         asked("4e");
                         asked("5f");
@@ -55182,8 +55072,6 @@ mod tests {
                 #[serial]
                 fn messaging_follow_up_continues_a_sent_messages_thread_after_its_reply_closed_it()
                 {
-                    use crate::mesh::message::RawPeerMessage;
-
                     let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-closed");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
@@ -55191,28 +55079,21 @@ mod tests {
                         let mut fx = PeerFixture::new("repl-mesh-follow-up-closed").await;
                         let to = fx.stub.destination_hex();
                         let from_stub = |id: &str, in_reply_to: Option<&str>, thread: &str| {
-                            PeerMessage::new(RawPeerMessage {
-                                source_identity: fx.stub.identity_hex(),
-                                source_destination: fx.stub.destination_hex(),
-                                destination: fx.started.runtime.current_destination_hash(),
-                                title: None,
-                                content: "done".to_string(),
-                                fields: None,
-                                timestamp: 1_790_000_000.0,
-                                message_id: id.to_string(),
-                                in_reply_to: in_reply_to.map(str::to_string),
-                                kind: if in_reply_to.is_some() {
+                            PeerMessage::fixture()
+                                .with_source_identity(fx.stub.identity_hex())
+                                .with_source_destination(fx.stub.destination_hex())
+                                .with_destination(fx.started.runtime.current_destination_hash())
+                                .with_content("done")
+                                .with_timestamp(1_790_000_000.0)
+                                .with_message_id(id)
+                                .with_in_reply_to(in_reply_to.map(str::to_string))
+                                .with_kind(if in_reply_to.is_some() {
                                     PeerKind::Reply
                                 } else {
                                     PeerKind::Message
-                                },
-                                via: PeerVia::Direct,
-                                thread: Some(thread.to_string()),
-                                disposition: in_reply_to.map(|_| Disposition::Answered),
-                                retry_after: None,
-                                parts: Vec::new(),
-                                dropped_parts: 0,
-                            })
+                                })
+                                .with_thread(Some(thread.to_string()))
+                                .with_disposition(in_reply_to.map(|_| Disposition::Answered))
                         };
                         out_of(
                             &mut fx.ctx,
@@ -55317,8 +55198,6 @@ mod tests {
                 #[test]
                 #[serial]
                 fn messaging_follow_up_by_the_short_id_the_inbox_shows_continues_a_closed_thread() {
-                    use crate::mesh::message::RawPeerMessage;
-
                     let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-closed-short");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
@@ -55332,24 +55211,17 @@ mod tests {
                         .await
                         .unwrap();
                         let id = fx.stub.seen()[0].id.clone();
-                        let reply = PeerMessage::new(RawPeerMessage {
-                            source_identity: fx.stub.identity_hex(),
-                            source_destination: fx.stub.destination_hex(),
-                            destination: fx.started.runtime.current_destination_hash(),
-                            title: None,
-                            content: "done".to_string(),
-                            fields: None,
-                            timestamp: 1_790_000_000.0,
-                            message_id: "7e".repeat(16),
-                            in_reply_to: Some(id.clone()),
-                            kind: PeerKind::Reply,
-                            via: PeerVia::Direct,
-                            thread: Some(id.clone()),
-                            disposition: Some(Disposition::Answered),
-                            retry_after: None,
-                            parts: Vec::new(),
-                            dropped_parts: 0,
-                        });
+                        let reply = PeerMessage::fixture()
+                            .with_source_identity(fx.stub.identity_hex())
+                            .with_source_destination(fx.stub.destination_hex())
+                            .with_destination(fx.started.runtime.current_destination_hash())
+                            .with_content("done")
+                            .with_timestamp(1_790_000_000.0)
+                            .with_message_id("7e".repeat(16))
+                            .with_in_reply_to(Some(id.clone()))
+                            .with_kind(PeerKind::Reply)
+                            .with_thread(Some(id.clone()))
+                            .with_disposition(Some(Disposition::Answered));
                         fx.ctx.app.mesh.deliver_peer(reply);
                         assert!(
                             !fx.ctx.app.mesh.correlations().is_open(&id),
@@ -55422,24 +55294,17 @@ mod tests {
                             kind: crate::mesh::pending::CorrelationKind::Message,
                         })
                         .unwrap();
-                    PeerMessage::new(crate::mesh::message::RawPeerMessage {
-                        source_identity: identity,
-                        source_destination: destination,
-                        destination: fx.started.runtime.current_destination_hash(),
-                        title: None,
-                        content: "done".to_string(),
-                        fields: None,
-                        timestamp: 1_790_000_000.0,
-                        message_id: id.to_string(),
-                        in_reply_to: Some(asked.to_string()),
-                        kind: PeerKind::Reply,
-                        via: PeerVia::Direct,
-                        thread: Some(claimed.to_string()),
-                        disposition: Some(Disposition::Answered),
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    })
+                    PeerMessage::fixture()
+                        .with_source_identity(identity)
+                        .with_source_destination(destination)
+                        .with_destination(fx.started.runtime.current_destination_hash())
+                        .with_content("done")
+                        .with_timestamp(1_790_000_000.0)
+                        .with_message_id(id)
+                        .with_in_reply_to(Some(asked.to_string()))
+                        .with_kind(PeerKind::Reply)
+                        .with_thread(Some(claimed.to_string()))
+                        .with_disposition(Some(Disposition::Answered))
                 }
 
                 /// A thread sent before this session kept where each message went has

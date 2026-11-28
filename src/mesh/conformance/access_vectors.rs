@@ -702,24 +702,14 @@ fn delivered(reply: &OutboundPeer) -> PeerMessage {
 
 /// A peer's question as the envoy holds it, with or without a thread of its own.
 fn question(id: &str, thread: Option<&str>) -> PeerMessage {
-    PeerMessage {
-        source_identity: identity(),
-        source_destination: destination(),
-        destination: hex_lower(&[0x11; 16]),
-        title: None,
-        content: "may I merge?".to_string(),
-        fields: None,
-        timestamp: 1_700_000_000.0,
-        message_id: id.to_string(),
-        in_reply_to: None,
-        kind: PeerKind::Ask,
-        via: PeerVia::Direct,
-        thread: thread.map(str::to_string),
-        disposition: None,
-        retry_after: None,
-        parts: Vec::new(),
-        dropped_parts: 0,
-    }
+    PeerMessage::fixture()
+        .with_source_identity(identity())
+        .with_source_destination(destination())
+        .with_destination(hex_lower(&[0x11; 16]))
+        .with_content("may I merge?")
+        .with_message_id(id)
+        .with_kind(PeerKind::Ask)
+        .with_thread(thread.map(str::to_string))
 }
 
 fn declined(text: &str) -> Result<String, String> {

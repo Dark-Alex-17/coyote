@@ -1221,7 +1221,7 @@ mod tests {
 #[cfg(unix)]
 mod network {
     use super::*;
-    use crate::mesh::message::{PeerKind, PeerMessage, PeerSurface, PeerVia, RawPeerMessage};
+    use crate::mesh::message::{PeerMessage, PeerSurface, PeerVia};
     use crate::mesh::node::MeshSlot;
     use crate::mesh::request::STATUS_PATH;
     use crate::mesh::test_support::{
@@ -1414,24 +1414,14 @@ mod network {
         let asked = status_requests(a_rt);
         PeerSurface::deliver_peer(
             slot_a.as_ref(),
-            PeerMessage::new(RawPeerMessage {
-                source_identity: b_identity.clone(),
-                source_destination: b_dest.clone(),
-                destination: a_rt.current_destination_hash(),
-                title: None,
-                content: "sent before the revoke".to_string(),
-                fields: None,
-                timestamp: 1_790_000_000.0,
-                message_id: "4d".repeat(16),
-                in_reply_to: None,
-                kind: PeerKind::Message,
-                via: PeerVia::StoreAndForward,
-                thread: None,
-                disposition: None,
-                retry_after: None,
-                parts: Vec::new(),
-                dropped_parts: 0,
-            }),
+            PeerMessage::fixture()
+                .with_source_identity(b_identity.clone())
+                .with_source_destination(b_dest.clone())
+                .with_destination(a_rt.current_destination_hash())
+                .with_content("sent before the revoke")
+                .with_timestamp(1_790_000_000.0)
+                .with_message_id("4d".repeat(16))
+                .with_via(PeerVia::StoreAndForward),
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(
