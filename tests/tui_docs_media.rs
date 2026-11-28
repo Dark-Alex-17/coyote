@@ -10,6 +10,8 @@
 //! COYOTE_WIKI_DIR=../coyote.wiki cargo test --test tui_docs_media
 //! ```
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -18,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use common::source_scan::{read, repo_root};
 
 const WIKI_DIR: &str = "COYOTE_WIKI_DIR";
 const HERO: &str = "images/tui/hero.gif";
@@ -31,15 +35,6 @@ const NO_TUI_IMAGES: [&str; 2] = [
     "images/repl/command-passthrough.png",
     "images/tools/prompt-utils-",
 ];
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn read(path: impl AsRef<Path>) -> String {
-    let path = path.as_ref();
-    fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
-}
 
 fn wiki_dir() -> Option<PathBuf> {
     let value = env::var_os(WIKI_DIR)
@@ -466,6 +461,51 @@ fn record_script_says_how_to_rerun_it() {
         contributing.contains("scripts/record-demos/record.sh --wiki"),
         "CONTRIBUTING.md does not show the record.sh command"
     );
+}
+
+/// The leak scan reads only Coyote's output, so a tape may type while shown
+/// only once Coyote is running: from the `Type` that starts the launcher
+/// until the `Ctrl+D` that quits it. Before that, and after it, keys go to
+/// the bare shell, so they must sit inside `Hide`. The tapes listed here
+/// film the shell on purpose and may show the launcher being typed.
+const SHOWN_SHELL_TAPES: [&str; 1] = ["rag--coyote-rag"];
+
+#[test]
+fn no_tape_types_at_the_shell_while_shown() {
+    for name in stems(&demos().join("tapes"), "tape") {
+        let tape = read(demos().join("tapes").join(format!("{name}.tape")));
+        let mut shown = true;
+        let mut in_coyote = false;
+        for (number, line) in tape.lines().enumerate() {
+            let line = line.trim();
+            let directive = line.split_whitespace().next().unwrap_or("");
+            match directive {
+                "Hide" => shown = false,
+                "Show" => shown = true,
+                "Ctrl+D" => in_coyote = false,
+                _ if directive.starts_with("Type") => {
+                    let text = line[directive.len()..].trim().trim_matches(['"', '\'']);
+                    let launches = text == "coyote-demo"
+                        || text.starts_with("coyote-demo ")
+                        || text.starts_with("coyote ");
+                    let allowed =
+                        in_coyote || (launches && SHOWN_SHELL_TAPES.contains(&name.as_str()));
+                    assert!(
+                        !shown || allowed,
+                        "{name}.tape:{} types {text:?} at the shell while shown; put it inside Hide",
+                        number + 1
+                    );
+                    in_coyote |= launches;
+                }
+                "Enter" => assert!(
+                    !shown || in_coyote,
+                    "{name}.tape:{} presses Enter at the shell while shown; put it inside Hide",
+                    number + 1
+                ),
+                _ => {}
+            }
+        }
+    }
 }
 
 #[test]

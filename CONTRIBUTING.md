@@ -104,20 +104,21 @@ scripts/record-demos/record.sh --wiki ../coyote.wiki palette  # just one
 
 It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` on your `PATH`, and the
 release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters` tapes also need
-`sqlite3`, and the `rag--git-loader` and `macros--macros` tapes need `git`. Each tape in `scripts/record-demos/tapes/`
-replays a scripted model from `scripts/record-demos/scenarios/` in a throwaway config dir. Coyote starts under `env -i`
-and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `SHELL`, `EDITOR`, `VISUAL`, `COYOTE_CONFIG_DIR` and
-`COYOTE_CACHE_DIR`, all set by the script. Its `PATH` is the demo bin dir, then the dirs that hold `git`, `sqlite3` and
-`python3` on your `PATH`, then `/usr/bin:/bin:/usr/sbin:/sbin`. `vhs` and the shell it films also start under `env -i`,
-with only `TERM`, `LANG`, a `PATH` of the same shape that holds `vhs`, `ttyd` and `ffmpeg`, and a `HOME` whose shell rc
-files are empty.
+`sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal` tape needs `jq`.
+Each tape in `scripts/record-demos/tapes/` replays a scripted model from `scripts/record-demos/scenarios/` in a
+throwaway config dir. Coyote starts under `env -i` and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`,
+`SHELL`, `EDITOR`, `VISUAL`, `COYOTE_CONFIG_DIR` and `COYOTE_CACHE_DIR`, all set by the script. Its `PATH` is the demo
+bin dir, then the dirs that hold `git`, `sqlite3`, `python3` and `jq` on your `PATH`, then
+`/usr/bin:/bin:/usr/sbin:/sbin`. `vhs` and the shell it films also start under `env -i`, with only `TERM`, `LANG`, a
+`PATH` of the same shape that holds `vhs`, `ttyd` and `ffmpeg`, and a `HOME` whose shell rc files are empty.
 
 A tape fails if it makes no gif or png, if the model got a request no scripted reply fits, if a scripted reply went
-unused, or if the mock model had to be killed or its log lacks the closing `done` line. Each tape must also write a
-text dump with an `Output <name>.txt` line. Before anything is copied into the wiki, the script scans those dumps and a
-log of everything Coyote drew during each tape, with escape sequences taken out. That log holds only what Coyote draws,
-not the shell around it, so anything a tape does in the shell must stay inside a `Hide` block; the one tape that films
-the shell (`rag--coyote-rag`) pins `PS1='> '` inside `Hide` first, because nothing the shell draws is leak-scanned. It
+unused, or if the mock model had to be killed or its log lacks the closing `done` line. Each tape must also write a text
+dump with an `Output <name>.txt` line. Before anything is copied into the wiki, the script scans those dumps and a log
+of everything Coyote drew during each tape, with escape sequences taken out, plus anything the launcher printed to
+stderr. That log does not hold the shell around Coyote, so anything a tape does in the shell must stay inside a `Hide`
+block; the one tape that films the shell (`rag--coyote-rag`) pins `PS1='> '` inside `Hide` first, because nothing the
+shell draws is leak-scanned. It
 checks each one as is and again with all whitespace removed, so a path that wrapped or was redrawn in pieces is still
 caught. The run stops if one of them shows a home path, your own `$HOME`, your user or host
 name, the run dir, the name of any tape (apart from tapes named after plain words such as `help`, `todo` or

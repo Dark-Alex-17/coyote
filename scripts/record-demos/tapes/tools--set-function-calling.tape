@@ -9,13 +9,16 @@ Show
 
 Type ".set function_calling_support true"
 Enter
-Sleep 1s
+Wait+Screen /> \.set function_calling_support true/
+Sleep 500ms
 Type ".set enabled_tools run_tests"
 Enter
-Sleep 1s
+Wait+Screen /> \.set enabled_tools run_tests/
+Sleep 500ms
 Type "Run the tests"
 Enter
 Wait+Screen /tests pass/
+Wait+Screen /> \.set enabled_tools run_tests/
 Sleep 1s
 Screenshot global-settings-overrides-repl.png
 Sleep 500ms

@@ -17,7 +17,7 @@ set -euo pipefail
 # Needs vhs, ttyd, ffmpeg, gifsicle and python3 on PATH, and the release binary
 # from `cargo build --release`. The agents--sql and agents--conversation-starters
 # tapes also need sqlite3, and the rag--git-loader and macros--macros tapes
-# need git.
+# need git. The tools--prompt-modal tape needs jq.
 #
 # Each tape runs against a scripted model (mock_llm.py replaying
 # scenarios/<tape>.json) with HOME set to a fresh /tmp/demo, the config dir at
@@ -27,8 +27,8 @@ set -euo pipefail
 # needs. Coyote starts under env -i with only PATH, HOME, TERM, LANG, LC_ALL,
 # TZ, SHELL, EDITOR, VISUAL, COYOTE_CONFIG_DIR and COYOTE_CACHE_DIR, all set
 # here, so no key or setting of yours reaches it or its tools. That PATH is
-# /tmp/demo/bin, then the dirs your PATH has git, sqlite3 and python3 in,
-# then /usr/bin:/bin:/usr/sbin:/sbin.
+# /tmp/demo/bin, then the dirs your PATH has git, sqlite3, python3 and jq
+# in, then /usr/bin:/bin:/usr/sbin:/sbin.
 # vhs and the shell it films start under env -i too, with only PATH (the
 # same shape, with the dirs of vhs, ttyd and ffmpeg), TERM, LANG and a HOME
 # at /tmp/demo/.demo/home whose shell rc files are empty.
@@ -46,10 +46,12 @@ set -euo pipefail
 # write a text dump with an Output <name>.txt line. Before anything is copied
 # into the wiki, two things are scanned for leaks: those dumps and
 # screen.log, every byte Coyote drew during the tape with the escape
-# sequences taken out. screen.log covers only what Coyote draws, not the
-# shell, so shell content must stay inside Hide; rag--coyote-rag films the
-# shell, and its shell part shows only the pinned PS1='> ' and the typed
-# command. Each is checked as is and again with all whitespace removed, so a
+# sequences taken out, plus whatever the launcher printed to stderr.
+# screen.log does not cover the shell, so shell content must stay inside
+# Hide; rag--coyote-rag films the shell, and its shell part shows only the
+# pinned PS1='> ' and the typed command. tui_docs_media.rs checks that no
+# other tape types at the shell while shown. Each is checked as is and
+# again with all whitespace removed, so a
 # path that wrapped or was redrawn in pieces is still found. The run stops if
 # one shows a home path, your $HOME, your user or host name, the run dir, the
 # name of any tape but the few named after plain words, api_key, the mock
@@ -167,8 +169,12 @@ cleanup() {
   local rc=$?
   set +e
   stop_mock
+  # Removed before a failed run's dir is kept, so your clipboard never
+  # stays behind in /tmp.
   if [[ -n "$saved_clipboard" ]]; then
     pbcopy < "$saved_clipboard"
+    rm -f "$saved_clipboard"
+    saved_clipboard=""
   fi
   if [[ -n "$current" && -d "$demo" && ! -L "$demo" ]]; then
     if [[ $rc -eq 0 ]]; then
@@ -622,6 +628,9 @@ EOF
 }
 EOF
       ;;
+    tools--prompt-modal)
+      command -v jq > /dev/null || die "jq is not on PATH"
+      ;;
     *) ;;
   esac
 }
@@ -641,17 +650,20 @@ pinned_path() {
 # The tapes start Coyote through this wrapper, so the environment it sets
 # never shows on screen. env -i drops everything else, keys and EDITOR and
 # SHELL included, and PATH holds only the demo bin dir, the dirs of git,
-# sqlite3 and python3, and the system dirs. alt_keys.py stands between the
+# sqlite3, python3 and jq, and the system dirs. alt_keys.py stands between the
 # recorder and Coyote because vhs cannot send Alt chords on macOS (a tape
 # sends Ctrl+] and then the key for Alt+<key>), and it copies all of
-# Coyote's output into screen.log.
+# Coyote's output into screen.log. The wrapper's own stderr, where
+# alt_keys.py reports its errors, is copied there too, so the leak scan
+# also sees whatever it prints.
 write_launcher() {
   local path
-  path="$(pinned_path git sqlite3 python3)"
+  path="$(pinned_path git sqlite3 python3 jq)"
   mkdir -p "$demo/bin"
   write_script "$demo/bin/coyote-demo" << EOF
 #!/usr/bin/env bash
 cd '$demo/work' || exit 1
+exec 2> >(tee -a '$demo/.demo/screen.log' >&2)
 exec env -i \\
   PATH='$path' \\
   HOME='$demo' \\
