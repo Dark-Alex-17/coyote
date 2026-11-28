@@ -587,8 +587,9 @@ fn flags_in(text: &str) -> Vec<&str> {
 }
 
 /// `label:line: ...` for every flag a `.mesh` sample of `page` spells that its row's usage
-/// does not name, and how many samples carried a flag. `--help` is accepted after every
-/// verb, so it is never a hit.
+/// does not name, and how many samples carried a flag. A sample whose whole argument tail
+/// is `--help` is exempt, since `run_verb` prints the usage for exactly that tail and
+/// refuses `--help` anywhere else.
 fn unknown_flag_hits(label: &str, page: &str) -> (Vec<String>, usize) {
     let mut hits = Vec::new();
     let mut flagged = 0;
@@ -598,12 +599,15 @@ fn unknown_flag_hits(label: &str, page: &str) -> (Vec<String>, usize) {
             continue;
         }
         flagged += 1;
+        if rest.trim() == "--help" {
+            continue;
+        }
         let Some(usage) = mesh_usage(&path) else {
             continue;
         };
         let known = flags_in(usage);
         for flag in flags {
-            if flag != "--help" && !known.contains(&flag) {
+            if !known.contains(&flag) {
                 hits.push(format!(
                     "{label}:{line}: `{path}` takes no {flag} (usage: {usage})"
                 ));
@@ -870,6 +874,97 @@ fn command_table_hits(label: &str, page: &str) -> Vec<String> {
     hits
 }
 
+/// The memory caps as the memory page's Default cells print them: key to `4,000 chars`.
+fn memory_cap_cells() -> Vec<(String, String)> {
+    [
+        ("facts_cap", DEFAULT_MEMORY_FACTS_CAP),
+        ("drill_cap", DEFAULT_MEMORY_DRILL_CAP),
+    ]
+    .into_iter()
+    .map(|(key, cap)| (key.to_string(), format!("{} chars", with_thousands(cap))))
+    .collect()
+}
+
+/// `label:line: ...` for every `memory_*` Default row of `page` that is missing, wrong or
+/// unknown to the code, and for a missing run-state TTL default.
+fn memory_default_hits(label: &str, page: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    default_hits(
+        &mut hits,
+        label,
+        &keyed_defaults(page, "memory_"),
+        &memory_cap_cells(),
+    );
+    require_phrase(
+        &mut hits,
+        label,
+        page,
+        &format!("`memory_run_state_ttl_days` (default {DEFAULT_MEMORY_RUN_STATE_TTL_DAYS})"),
+    );
+    hits
+}
+
+/// `label:line -> link` for every section link that resolves to no heading of `pages`:
+/// the links on or into a `Mesh*` page and every one of `source_links`. A dangling link
+/// that `known` lists is not a hit, and an entry of `known` that matches no dangling link
+/// is. Also returns how many links were checked.
+fn dangling_anchor_hits(
+    pages: &[(String, String)],
+    source_links: &[(String, usize, String, String, String)],
+    known: &[(&str, &str)],
+) -> (Vec<String>, usize) {
+    let anchors: BTreeMap<&str, BTreeSet<String>> = pages
+        .iter()
+        .map(|(name, text)| (name.trim_end_matches(".md"), heading_anchors(text)))
+        .collect();
+    let resolves = |page: &str, anchor: &str| {
+        anchors
+            .get(page)
+            .is_some_and(|slugs| slugs.contains(anchor))
+    };
+    let mut dangling: Vec<(String, usize, String)> = Vec::new();
+    let mut checked = 0;
+    for (name, text) in pages {
+        let page = name.trim_end_matches(".md");
+        for (line, target, anchor, link) in section_links(page, text) {
+            if !(page.starts_with("Mesh") || target.starts_with("Mesh")) {
+                continue;
+            }
+            checked += 1;
+            if !resolves(target, anchor) {
+                dangling.push((name.clone(), line, link.to_string()));
+            }
+        }
+    }
+    for (file, line, page, anchor, link) in source_links {
+        checked += 1;
+        if !resolves(page, anchor) {
+            dangling.push((file.clone(), *line, link.clone()));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut hits = Vec::new();
+    for (label, line, link) in &dangling {
+        match known
+            .iter()
+            .find(|(known_label, known_link)| known_label == label && known_link == link)
+        {
+            Some(entry) => {
+                seen.insert(*entry);
+            }
+            None => hits.push(format!("{label}:{line} -> {link}")),
+        }
+    }
+    for entry in known {
+        if !seen.contains(entry) {
+            hits.push(format!(
+                "KNOWN_DANGLING_ANCHORS lists {entry:?}, which no longer dangles; drop it"
+            ));
+        }
+    }
+    (hits, checked)
+}
+
 #[test]
 fn the_commands_page_tables_list_the_repl_command_table_row_for_row() {
     let rendered = render_command_tables();
@@ -972,20 +1067,20 @@ fn every_mesh_path_a_wiki_page_spells_is_one_the_repl_dispatches() {
 fn every_flag_a_wiki_mesh_sample_spells_is_in_that_commands_usage() {
     let dot = ".mesh";
     let fixture = format!(
-        "prose `{dot} files request bob a.md --reasons \"x --yes\"` and `{dot} on --yes --help`\n```text\n> {dot} off --force (or --macro)\n```\n"
+        "prose `{dot} files request bob a.md --reasons \"x --yes\"` and `{dot} on --yes --help` and `{dot} on --help`\n```text\n> {dot} off --force (or --macro)\n```\n"
     );
     let (hits, flagged) = unknown_flag_hits("fixture", &fixture);
     assert_eq!(
-        flagged, 3,
+        flagged, 4,
         "the fixture's flagged samples were not all read"
     );
     assert_eq!(
         hits.len(),
-        2,
-        "the scan does not go red on exactly --reasons and --force: {hits:?}"
+        3,
+        "the scan does not go red on exactly --reasons, the trailing --help and --force: {hits:?}"
     );
     assert!(
-        hits[0].contains("--reasons") && hits[1].contains("--force"),
+        hits[0].contains("--reasons") && hits[1].contains("--help") && hits[2].contains("--force"),
         "{hits:?}"
     );
 
@@ -1162,9 +1257,10 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
         panic!("EnvoyMemoryConfig does not serialize to a map");
     };
     let expected: Vec<(String, String)> = fields
-        .into_iter()
-        .map(|(key, value)| (key, format!("`{value}`")))
+        .iter()
+        .map(|(key, value)| (key.clone(), format!("`{value}`")))
         .collect();
+    let limits = fields.values().filter(|value| value.is_number()).count();
     let mut hits = Vec::new();
 
     let label = "config.example.yaml";
@@ -1191,43 +1287,91 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
         })
         .collect();
     default_hits(&mut hits, label, &documented, &expected);
-    let readme = keyed_defaults(&read(&repo_root().join("README.md")), "mesh.envoy_memory.");
-    default_hits(&mut hits, "README.md", &readme, &expected);
+    let readme = read(&repo_root().join("README.md"));
+    default_hits(
+        &mut hits,
+        "README.md",
+        &keyed_defaults(&readme, "mesh.envoy_memory."),
+        &expected,
+    );
+    require_phrase(
+        &mut hits,
+        "README.md",
+        &readme,
+        &format!("the {} `mesh.envoy_memory.*` limits", number_word(limits)),
+    );
     report("repo envoy_memory entries that differ from the code", &hits);
 
     let Some(wiki) = wiki_dir() else { return };
     let label = "Mesh-Configuration.md";
-    let documented = keyed_defaults(&wiki_page(&wiki, label), "envoy_memory.");
-    default_hits(&mut hits, label, &documented, &expected);
+    let page = wiki_page(&wiki, label);
+    default_hits(
+        &mut hits,
+        label,
+        &keyed_defaults(&page, "envoy_memory."),
+        &expected,
+    );
+    let lowered = flat(&page).to_lowercase();
+    let noun = "`envoy_memory.*` keys";
+    let lead = format!("the {} ", number_word(expected.len()));
+    let mentions: Vec<usize> = lowered.match_indices(noun).map(|(at, _)| at).collect();
+    if mentions.is_empty() {
+        hits.push(format!("{label}: does not say \"{lead}{noun}\""));
+    }
+    for at in mentions {
+        if !lowered[..at].ends_with(&lead) {
+            let before: Vec<&str> = lowered[..at].split_whitespace().rev().take(2).collect();
+            hits.push(format!(
+                "{label}: says \"{} {noun}\", not \"{lead}{noun}\"",
+                before.into_iter().rev().collect::<Vec<_>>().join(" ")
+            ));
+        }
+    }
     report("wiki envoy_memory rows that differ from the code", &hits);
 }
 
 #[test]
 fn the_memory_page_states_the_caps_and_ttl_the_code_defaults_to() {
+    let render = |rows: &[(String, String)]| {
+        let mut page = format!(
+            "Run-state files expire after `memory_run_state_ttl_days` (default {DEFAULT_MEMORY_RUN_STATE_TTL_DAYS}).\n\n| Key | Default | What it bounds |\n|---|---|---|\n"
+        );
+        for (key, cell) in rows {
+            page.push_str(&format!("| `memory_{key}` | {cell} | x |\n"));
+        }
+        page
+    };
+    let expected = memory_cap_cells();
+    assert_eq!(
+        memory_default_hits("fixture", &render(&expected)),
+        Vec::<String>::new()
+    );
+    let mut mutated = expected.clone();
+    mutated[0].1 = format!("{} chars", with_thousands(DEFAULT_MEMORY_FACTS_CAP + 1));
+    assert_eq!(
+        memory_default_hits("fixture", &render(&mutated)),
+        [format!(
+            "fixture:5: `{}` defaults to {}, the code to {}",
+            expected[0].0, mutated[0].1, expected[0].1
+        )]
+    );
+    assert_eq!(
+        memory_default_hits("fixture", &render(&expected[1..])),
+        [format!("fixture: no `{}` row", expected[0].0)]
+    );
+    let mut extra = expected.clone();
+    extra.push(("index_cap".to_string(), "1,000 chars".to_string()));
+    assert_eq!(
+        memory_default_hits("fixture", &render(&extra)),
+        ["fixture:7: `index_cap` is not a key the code reads"]
+    );
+
     let Some(wiki) = wiki_dir() else { return };
     let label = "Memory.md";
-    let page = wiki_page(&wiki, label);
-    let mut hits = Vec::new();
-    let expected: Vec<(String, String)> = [
-        ("facts_cap", DEFAULT_MEMORY_FACTS_CAP),
-        ("drill_cap", DEFAULT_MEMORY_DRILL_CAP),
-    ]
-    .into_iter()
-    .map(|(key, cap)| (key.to_string(), format!("{} chars", with_thousands(cap))))
-    .collect();
-    default_hits(
-        &mut hits,
-        label,
-        &keyed_defaults(&page, "memory_"),
-        &expected,
+    report(
+        "memory defaults that differ from the code",
+        &memory_default_hits(label, &wiki_page(&wiki, label)),
     );
-    require_phrase(
-        &mut hits,
-        label,
-        &page,
-        &format!("`memory_run_state_ttl_days` (default {DEFAULT_MEMORY_RUN_STATE_TTL_DAYS})"),
-    );
-    report("memory defaults that differ from the code", &hits);
 }
 
 #[test]
@@ -1248,6 +1392,29 @@ fn every_section_link_on_or_into_a_mesh_page_and_every_source_wiki_url_resolves_
         ),
         [(1, "There", "one", "There#one"), (1, "Here", "two", "#two"),]
     );
+    let pages = [
+        ("Mesh.md".to_string(), "# Mesh\n## Setup\n".to_string()),
+        (
+            "Mesh-Commands.md".to_string(),
+            "# Commands\nSee [setup](Mesh#setup) and [gone](Mesh#gone).\n".to_string(),
+        ),
+    ];
+    assert_eq!(
+        dangling_anchor_hits(&pages, &[], &[]),
+        (vec!["Mesh-Commands.md:2 -> Mesh#gone".to_string()], 2)
+    );
+    let stale = ("Mesh.md", "Mesh#nothing");
+    assert_eq!(
+        dangling_anchor_hits(&pages, &[], &[stale]).0,
+        [
+            "Mesh-Commands.md:2 -> Mesh#gone".to_string(),
+            format!("KNOWN_DANGLING_ANCHORS lists {stale:?}, which no longer dangles; drop it"),
+        ]
+    );
+    assert_eq!(
+        dangling_anchor_hits(&pages, &[], &[("Mesh-Commands.md", "Mesh#gone")]).0,
+        Vec::<String>::new()
+    );
     let root = repo_root();
     let source_links = source_wiki_links(root);
     assert!(
@@ -1256,60 +1423,12 @@ fn every_section_link_on_or_into_a_mesh_page_and_every_source_wiki_url_resolves_
     );
 
     let Some(wiki) = wiki_dir() else { return };
-    let pages = wiki_pages(&wiki);
-    let anchors: BTreeMap<&str, BTreeSet<String>> = pages
-        .iter()
-        .map(|(name, text)| (name.trim_end_matches(".md"), heading_anchors(text)))
-        .collect();
-    let resolves = |page: &str, anchor: &str| {
-        anchors
-            .get(page)
-            .is_some_and(|slugs| slugs.contains(anchor))
-    };
-    let mut dangling: Vec<(String, usize, String)> = Vec::new();
-    let mut checked = 0;
-    for (name, text) in &pages {
-        let page = name.trim_end_matches(".md");
-        for (line, target, anchor, link) in section_links(page, text) {
-            if !(page.starts_with("Mesh") || target.starts_with("Mesh")) {
-                continue;
-            }
-            checked += 1;
-            if !resolves(target, anchor) {
-                dangling.push((name.clone(), line, link.to_string()));
-            }
-        }
-    }
-    for (file, line, page, anchor, link) in &source_links {
-        checked += 1;
-        if !resolves(page, anchor) {
-            dangling.push((file.clone(), *line, link.clone()));
-        }
-    }
+    let (hits, checked) =
+        dangling_anchor_hits(&wiki_pages(&wiki), &source_links, KNOWN_DANGLING_ANCHORS);
     assert!(
         checked >= 20,
         "only {checked} section links found; the scan reads nothing"
     );
-    let mut seen = BTreeSet::new();
-    let mut hits = Vec::new();
-    for (label, line, link) in &dangling {
-        match KNOWN_DANGLING_ANCHORS
-            .iter()
-            .find(|(known_label, known_link)| known_label == label && known_link == link)
-        {
-            Some(entry) => {
-                seen.insert(*entry);
-            }
-            None => hits.push(format!("{label}:{line} -> {link}")),
-        }
-    }
-    for entry in KNOWN_DANGLING_ANCHORS {
-        if !seen.contains(entry) {
-            hits.push(format!(
-                "KNOWN_DANGLING_ANCHORS lists {entry:?}, which no longer dangles; drop it"
-            ));
-        }
-    }
     report("section links that resolve to no heading", &hits);
 }
 
