@@ -2,7 +2,6 @@ use super::cells::LineCache;
 use super::composer::{RULE_ROWS, wrapped_rows};
 use super::context::context_title;
 use super::keys::ModalKind;
-use super::pager::Pager;
 use super::render::Renderer;
 use super::sink::unattended_answer;
 use super::theme::{ComposerState, Theme};
@@ -43,6 +42,9 @@ pub(super) fn confirm_hint(default: bool, tool: bool) -> String {
 }
 
 pub(super) struct PendingPrompt {
+    /// Tells this prompt apart from every other the session queued, so
+    /// a pager opened on its question cannot count another as read.
+    pub(super) id: u64,
     pub(super) req: PromptRequest,
     reply: mpsc::Sender<PromptAnswer>,
     /// The text field of an input or password, or of a select whose
@@ -83,6 +85,7 @@ impl PendingPrompt {
         };
         let checked = vec![false; req.options.len()];
         Self {
+            id: 0,
             req,
             reply,
             field,
@@ -674,9 +677,11 @@ impl App {
         self.front_since = (!self.prompts.is_empty()).then_some(now);
         self.question_area = None;
         self.origin_area = None;
-        // The pager reading the previous front's question goes with it:
-        // closing it later would count the new front as read.
-        if self.pager().is_some_and(Pager::shows_question) {
+        // A pager reading the previous front's question goes with it,
+        // even one under the help or a pop-up.
+        if self.overlay.iter().chain(&self.overlay_stack).any(
+            |overlay| matches!(overlay, Overlay::Pager(pager) if pager.question_id().is_some()),
+        ) {
             self.overlay = None;
             self.overlay_stack.clear();
             self.release_pager_lines();
@@ -778,7 +783,10 @@ impl App {
         self.overlay = None;
         self.overlay_stack.clear();
         let becomes_front = self.prompts.is_empty();
-        self.prompts.push_back(PendingPrompt::new(req, reply));
+        let mut prompt = PendingPrompt::new(req, reply);
+        prompt.id = self.next_prompt_id;
+        self.next_prompt_id += 1;
+        self.prompts.push_back(prompt);
         if becomes_front {
             self.arm_front_gates();
         }

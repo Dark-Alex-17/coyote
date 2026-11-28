@@ -416,8 +416,10 @@ fn live_rows<'a>(live: &'a ChildLive, session_id: &str) -> &'a [Cell] {
 enum Thread {
     Root,
     Child(Box<ChildView>),
-    /// A question's text and its help paragraph, as plain text.
+    /// A question's text and its help paragraph, as plain text, with
+    /// the id of the prompt that asked it.
     Question {
+        id: u64,
         question: String,
         help: String,
     },
@@ -597,9 +599,10 @@ impl Pager {
         Self::new(Thread::Root, Jump::Cell(cell))
     }
 
-    /// A question from its first line, with the help under it.
-    pub(super) fn question(question: String, help: String) -> Self {
-        Self::new(Thread::Question { question, help }, Jump::Top)
+    /// Prompt `id`'s question from its first line, with the help under
+    /// it.
+    pub(super) fn question(id: u64, question: String, help: String) -> Self {
+        Self::new(Thread::Question { id, question, help }, Jump::Top)
     }
 
     /// A child's thread, empty until its first read comes back.
@@ -644,8 +647,12 @@ impl Pager {
         matches!(self.thread, Thread::Root)
     }
 
-    pub(super) fn shows_question(&self) -> bool {
-        matches!(self.thread, Thread::Question { .. })
+    /// The id of the prompt whose question is on show.
+    pub(super) fn question_id(&self) -> Option<u64> {
+        match self.thread {
+            Thread::Question { id, .. } => Some(id),
+            Thread::Root | Thread::Child(_) => None,
+        }
     }
 
     pub(super) fn child_session(&self) -> Option<&str> {
@@ -1095,7 +1102,7 @@ impl Pager {
     ) -> PagerText {
         match &mut self.thread {
             Thread::Root => self.lay_out_root(cells, revisions, width, renderer),
-            Thread::Question { question, help } => {
+            Thread::Question { question, help, .. } => {
                 let mut lines = render::plain_lines(question, width, Style::new());
                 if !help.is_empty() {
                     lines.extend(render::plain_lines(help, width, DIM));

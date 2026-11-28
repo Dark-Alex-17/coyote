@@ -460,6 +460,7 @@ pub(crate) struct App {
     /// what the model did not get, one per turn, once it ends.
     queued: Vec<QueuedLine>,
     prompts: VecDeque<PendingPrompt>,
+    next_prompt_id: u64,
     /// Work waiting for the terminal to be released to it; the loop runs
     /// each after the step that queued it.
     lend_requests: Vec<LendJob>,
@@ -620,6 +621,7 @@ impl App {
             stashed_pasted_images: Vec::new(),
             queued: Vec::new(),
             prompts: VecDeque::new(),
+            next_prompt_id: 0,
             lend_requests: Vec::new(),
             copy_requests: Vec::new(),
             turn: None,
@@ -2035,7 +2037,8 @@ impl App {
             }
             Action::OpenQuestionPager => {
                 if let Some(prompt) = self.prompts.front() {
-                    let pager = Pager::question(prompt.question_source(), prompt.help_text());
+                    let pager =
+                        Pager::question(prompt.id, prompt.question_source(), prompt.help_text());
                     self.open_pager(pager);
                 }
                 None
@@ -2189,16 +2192,18 @@ impl App {
     }
 
     /// Closes the pager, giving back what it was opened from, and frees
-    /// the lines it laid out. Closing the pager on the front question
-    /// counts that question as read.
+    /// the lines it laid out. Closing a pager opened on the front
+    /// question counts that question as read.
     fn close_pager(&mut self) {
         let Some(Overlay::Pager(pager)) = &self.overlay else {
             return;
         };
-        let question = pager.shows_question();
+        let question = pager.question_id();
         self.pop_overlay();
         self.release_pager_lines();
-        if question && let Some(prompt) = self.prompts.front_mut() {
+        if let Some(prompt) = self.prompts.front_mut()
+            && question == Some(prompt.id)
+        {
             prompt.mark_seen();
         }
     }

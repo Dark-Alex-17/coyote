@@ -1101,13 +1101,22 @@ fn a_confirm_whose_help_outgrows_a_short_frame_offers_only_esc() {
 
 /// A tool's 60-line yes/no question, asked under a running turn.
 fn tall_tool_confirm(harness: &mut Harness) -> Asker {
-    harness.app.begin_turn("clean up", false);
+    tall_tool_confirm_for(harness, None)
+}
+
+/// A tool's 60-line yes/no question asked by tool call `call_id`, under
+/// a running turn.
+fn tall_tool_confirm_for(harness: &mut Harness, call_id: Option<&str>) -> Asker {
+    if harness.app.turn.is_none() {
+        harness.app.begin_turn("clean up", false);
+    }
     let question = (1..=60)
         .map(|n| format!("step {n} of the plan"))
         .collect::<Vec<_>>()
         .join("\n");
     let req = PromptRequest {
         tool: Some("fs_rm".to_string()),
+        call_id: call_id.map(str::to_string),
         ..PromptRequest::new(PromptAction::Confirm, &question, Origin::detached())
     };
     ask_on_a_thread(harness, req)
@@ -1191,7 +1200,7 @@ fn a_tall_question_is_answered_once_read_in_the_pager() {
         press_ctrl(&mut harness, 't');
         let rendered = harness.draw();
         assert!(
-            harness.app.pager().is_some_and(Pager::shows_question),
+            harness.app.pager().and_then(Pager::question_id).is_some(),
             "{rendered}"
         );
         assert!(rendered.contains("Question"), "{rendered}");
@@ -1235,6 +1244,46 @@ fn a_question_pager_closed_by_a_new_question_does_not_count_as_read() {
     harness.press(KeyCode::Esc);
     harness.press(KeyCode::Esc);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+    assert_eq!(second.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+}
+
+/// A pager on a question whose asker ends goes with it, even from
+/// under the key help, and closing a pager opened on another question
+/// never counts the new front as read.
+#[test]
+fn a_question_pager_outliving_its_question_does_not_unlock_the_next() {
+    let mut harness = Harness::standalone(80, 12);
+    let first = tall_tool_confirm_for(&mut harness, Some("call-a"));
+    let second = tall_tool_confirm_for(&mut harness, Some("call-b"));
+    let first_id = harness.app.prompts[0].id;
+    harness.draw();
+    press_ctrl(&mut harness, 't');
+    harness.draw();
+    harness.app.push_overlay(Overlay::Help(Help::default()));
+    harness.app.handle_msg(UiMsg::ToolFinished {
+        call_id: "call-a".to_string(),
+        ok: true,
+        error: None,
+        duration_ms: None,
+    });
+    assert_eq!(first.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+    assert!(harness.app.overlay.is_none());
+    assert!(harness.app.overlay_stack.is_empty());
+    harness.press(KeyCode::Char('q'));
+    harness.press(KeyCode::Char('q'));
+    harness.draw();
+    assert_refused(&mut harness, &second);
+
+    harness.app.open_pager(Pager::question(
+        first_id,
+        "step 1 of the plan".to_string(),
+        String::new(),
+    ));
+    harness.press(KeyCode::Char('q'));
+    assert!(harness.app.overlay.is_none());
+    harness.draw();
+    assert_refused(&mut harness, &second);
+    harness.press(KeyCode::Esc);
     assert_eq!(second.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
 
@@ -1940,4 +1989,124 @@ fn only_a_question_without_a_tool_is_rendered_as_markdown() {
     let (colour, _) = style_at(&harness, source);
     assert_eq!(colour, Color::Yellow, "the tool's question is not orange");
     harness.press(KeyCode::Esc);
+}
+
+/// A 60-line question of the given kind, asked by a tool under a turn.
+fn tall_tool_request(harness: &mut Harness, action: PromptAction) -> Asker {
+    harness.app.begin_turn("pick", false);
+    let question = (1..=60)
+        .map(|n| format!("note {n} of the choice"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let req = PromptRequest {
+        tool: Some("fixture_pick".to_string()),
+        options: ["alpha", "beta", "gamma"].map(str::to_string).to_vec(),
+        ..PromptRequest::new(action, &question, Origin::detached())
+    };
+    ask_on_a_thread(harness, req)
+}
+
+/// On a tall select the list keeps Up and Down; Shift+Down and PgDn
+/// scroll the question, and no choosing key answers until its end has
+/// been on screen.
+#[test]
+fn a_tall_select_keeps_its_arrows_and_answers_once_read() {
+    let mut harness = Harness::standalone(80, 16);
+    let asker = tall_tool_request(&mut harness, PromptAction::Select);
+    let rendered = harness.draw();
+    assert!(rendered.contains("lines 1-"), "{rendered}");
+    assert!(rendered.contains(" of 60"), "{rendered}");
+    assert!(rendered.contains("alpha"), "the list is hidden\n{rendered}");
+
+    harness.press(KeyCode::Down);
+    let rendered = harness.draw();
+    assert!(
+        rendered.contains("lines 1-"),
+        "Down scrolled the question instead of moving the list\n{rendered}"
+    );
+    harness.clock.advance(HOTKEY_IDLE);
+    for key in [KeyCode::Char('1'), KeyCode::Enter] {
+        harness.press(key);
+        assert_eq!(harness.app.prompts.len(), 1, "{key:?} chose unread");
+    }
+    assert!(!asker.is_finished());
+
+    harness
+        .app
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    let rendered = harness.draw();
+    assert!(rendered.contains("lines 2-"), "{rendered}");
+    let mut presses = 0;
+    while !harness.draw().contains("note 60 of the choice") {
+        harness.press(KeyCode::PageDown);
+        presses += 1;
+        assert!(presses < 60, "PgDn never reached the end");
+    }
+    let rendered = harness.draw();
+    assert!(
+        rendered.contains("> beta"),
+        "the list scrolled away\n{rendered}"
+    );
+    harness.clock.advance(HOTKEY_IDLE);
+    harness.press(KeyCode::Char('2'));
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Selected("beta".to_string())
+    );
+}
+
+/// On a tall typed question the field takes the typing while the
+/// question is unread, Enter does not send, and reading it in full
+/// with Ctrl+T lets Enter send what was typed.
+#[test]
+fn a_tall_input_takes_typing_and_sends_once_read_in_the_pager() {
+    let mut harness = Harness::standalone(80, 12);
+    let asker = tall_tool_request(&mut harness, PromptAction::Input);
+    harness.draw();
+    harness.type_text("ab");
+    harness.clock.advance(HOTKEY_IDLE);
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.app.prompts.len(), 1, "Enter sent unread");
+    assert!(!asker.is_finished());
+
+    press_ctrl(&mut harness, 't');
+    let rendered = harness.draw();
+    assert!(rendered.contains("note 1 of the choice"), "{rendered}");
+    harness.press(KeyCode::Char('q'));
+    assert!(harness.app.overlay.is_none());
+    let rendered = harness.draw();
+    assert!(
+        rendered.contains("ab"),
+        "the typed text was lost\n{rendered}"
+    );
+    harness.clock.advance(HOTKEY_IDLE);
+    harness.press(KeyCode::Enter);
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Text("ab".to_string())
+    );
+}
+
+/// The wheel over the transcript, not the question, leaves the
+/// question where it is and does not unlock it.
+#[test]
+fn the_wheel_over_the_transcript_does_not_scroll_a_tall_question() {
+    let mut harness = Harness::standalone(80, 12);
+    let asker = tall_tool_confirm(&mut harness);
+    harness.draw();
+    let given = harness.app.question_area.expect("the modal was drawn");
+    assert!(given.y > 0, "no transcript row above the question");
+    for _ in 0..80 {
+        harness.app.handle_input(TermInput::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+    let rendered = harness.draw();
+    assert!(rendered.contains("lines 1-"), "{rendered}");
+    assert_refused(&mut harness, &asker);
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
