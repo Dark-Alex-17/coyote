@@ -8093,15 +8093,16 @@ mod tall_question_with_an_answer_area {
         let (fake, out, mut pty) =
             open_tall(&dir, "fixture_input_rec", &recording_tool(&call), reply);
 
-        let typed_at = pty.raw().len();
         pty.send(b"typed-w4").unwrap();
-        wait_for_squeezed_after(
-            &mut pty,
-            "typed-w4",
-            typed_at,
-            "the typed text in the field",
-        );
+        pty.read_for(Duration::from_millis(500));
+        // The field is redrawn a cell at a time between throbber frames, so
+        // the typed text is looked for on the repainted screen, not in the
+        // raw stream.
         let locked = screen(&mut pty, COLS);
+        assert!(
+            squeezed(&locked).contains("typed-w4"),
+            "the typed text is not in the field:\n{locked}"
+        );
         assert!(
             squeezed(&locked).contains(LOCKED_LEGEND),
             "no locked legend:\n{locked}"
