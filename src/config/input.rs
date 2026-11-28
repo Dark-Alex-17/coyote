@@ -558,6 +558,8 @@ impl Input {
     pub fn without_structured_output(&self) -> Input {
         let mut input = self.clone();
         input.role.set_structured_output(None);
+        // The schema moves into the prompt, which still asks for JSON only.
+        input.chart_hint = false;
         input
     }
 
@@ -766,7 +768,8 @@ fn is_long_lived(ctx: &RequestContext, with_session: bool) -> bool {
 /// Only the root conversation, whose replies the transcript draws, gets the
 /// hint. Spawned agents run under a `self_agent_id`, and internal one-shots
 /// (summaries, titles, graph nodes) pass their own role to `from_str`, so
-/// both are left out.
+/// both are left out. `attached_with_role` builds a turn of the conversation
+/// itself (the graph session turn), so it keeps the hint.
 fn chart_hint(ctx: &RequestContext) -> bool {
     ctx.app.config.tui_chart_hint && ctx.self_agent_id.is_none() && ctx.ui_kind() == UiKind::Tui
 }
@@ -3299,6 +3302,8 @@ mod tests {
 
             let input = Input::attached_with_role(&ctx, "hi", role, None).unwrap();
             assert_eq!(hints(&input.build_messages().unwrap()), 0);
+            let prompt_carried = input.without_structured_output();
+            assert_eq!(hints(&prompt_carried.build_messages().unwrap()), 0);
         }
 
         /// The summarizer, the session autonamer and graph nodes pass their
