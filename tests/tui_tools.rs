@@ -5079,6 +5079,25 @@ mod binary {
         answer_yes_once_unlocked(&mut pty, &fake, &out, grown_at, reply);
     }
 
+    /// Presses `key` up to twenty times, 300 ms apart, until the full hint
+    /// (`y = yes`) is painted after the first press; fails if it never is.
+    /// Hands back the offset the presses started at.
+    fn press_until_unlocked(pty: &mut Pty, key: &[u8], what: &str) -> usize {
+        let from = pty.raw().len();
+        let mut presses = 0;
+        while !squeezed(&since(pty, from)).contains("y=yes") {
+            assert!(
+                presses < 20,
+                "twenty {what} never unlocked the question:\n{}",
+                since(pty, from)
+            );
+            pty.send(key).unwrap();
+            pty.read_for(Duration::from_millis(300));
+            presses += 1;
+        }
+        from
+    }
+
     /// PgDn pages a question taller than the screen; once its last line
     /// has been on screen the full hint is back and `y` answers it, with
     /// the terminal no larger than before.
@@ -5143,6 +5162,12 @@ mod binary {
         open_question_pager_on_a_short_screen(&mut pty);
         let early_at = pty.raw().len();
         pty.send(b"q").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            LOCKED_LEGEND,
+            early_at,
+            "the locked modal once q closed the pager",
+        );
         pty.read_for(HOTKEY_GAP);
         pty.send(b"y").unwrap();
         pty.read_for(Duration::from_secs(2));
@@ -5159,25 +5184,6 @@ mod binary {
 
         let closed_at = read_the_question_pager_to_its_end(&mut pty, b"q");
         answer_yes_once_unlocked(&mut pty, &fake, &out, closed_at, reply);
-    }
-
-    /// Presses `key` up to twenty times, 300 ms apart, until the full hint
-    /// (`y = yes`) is painted after the first press; fails if it never is.
-    /// Hands back the offset the presses started at.
-    fn press_until_unlocked(pty: &mut Pty, key: &[u8], what: &str) -> usize {
-        let from = pty.raw().len();
-        let mut presses = 0;
-        while !squeezed(&since(pty, from)).contains("y=yes") {
-            assert!(
-                presses < 20,
-                "twenty {what} never unlocked the question:\n{}",
-                since(pty, from)
-            );
-            pty.send(key).unwrap();
-            pty.read_for(Duration::from_millis(300));
-            presses += 1;
-        }
-        from
     }
 
     /// A confirm has no list or field for the arrows to move, so plain

@@ -875,6 +875,7 @@ fn tui_page_quotes_the_code() {
     let editor = fn_body(&src(&["config", "app_config.rs"]), "pub fn editor(&self)");
     assert!(editor.contains("env::var(\"VISUAL\")") && editor.contains("env::var(\"EDITOR\")"));
     assert!(src(&["utils", "mod.rs"]).contains("env::var(\"NO_COLOR\")"));
+    assert!(src(&["tui", "modal.rs"]).contains("\"lines {}-{} of {total}\""));
 
     let Some(wiki) = wiki_dir() else { return };
     let page = flat(&read(wiki.join(PAGE)));
@@ -908,6 +909,7 @@ fn tui_page_quotes_the_code() {
         "`setsid`".to_string(),
         "`/dev/tty`".to_string(),
         "use the REPL".to_string(),
+        "`lines 1-9 of 60`".to_string(),
     ];
     needles.extend(footer.iter().map(|text| format!("`{text}`")));
     needles.extend(

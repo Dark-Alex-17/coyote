@@ -428,6 +428,31 @@ fn escalation_kind(question: &str) -> (Option<PromptAction>, &str) {
     .unwrap_or((None, question))
 }
 
+/// Whether `prompt`'s question fits both the cap a frame of `frame`
+/// allows and the `question` rows a draw gave it; true with no frame.
+fn question_fits(prompt: &PendingPrompt, frame: Option<Rect>, question: Option<Rect>) -> bool {
+    frame.is_none_or(|area| {
+        prompt.question_fits_cap(area.width, area.height)
+            && question.is_none_or(|given| prompt.question_fits_rows(given.width, given.height))
+    })
+}
+
+/// Whether `prompt` may be answered after a draw that gave its question
+/// and origin the rows `question` and `origin` of a `frame`. The cap says
+/// what the frame should allow; the rows given say what it got. A frame
+/// too short for the layout squeezes the question below its cap, or
+/// drops the origin row that says a tool is asking, and either locks
+/// it. A question scrolled to its end here or in the pager stays read.
+fn question_fully_shown(
+    prompt: &PendingPrompt,
+    frame: Option<Rect>,
+    question: Option<Rect>,
+    origin: Option<Rect>,
+) -> bool {
+    (prompt.seen_all() || question_fits(prompt, frame, question))
+        && origin.is_none_or(|given| given.height >= prompt.origin_rows())
+}
+
 fn new_textarea() -> TextArea<'static> {
     let mut textarea = TextArea::default();
     textarea.set_cursor_line_style(Style::new());
@@ -930,18 +955,13 @@ impl App {
         let field_settled = self
             .front_since
             .is_some_and(|at| now.duration_since(at) >= HOTKEY_IDLE);
-        // The cap says what the frame should allow; the rows the last
-        // draw actually gave the question say what it got. A frame too
-        // short for the layout squeezes the question below its cap, or
-        // drops the origin row that says a tool is asking. A question
-        // scrolled to its end here or in the pager stays read.
         let question_fully_shown = match self.prompts.front() {
-            Some(prompt) => {
-                (prompt.seen_all() || self.front_question_fits())
-                    && self
-                        .origin_area
-                        .is_none_or(|given| given.height >= prompt.origin_rows())
-            }
+            Some(prompt) => question_fully_shown(
+                prompt,
+                self.frame_area,
+                self.question_area,
+                self.origin_area,
+            ),
             None => true,
         };
         KeyContext {
@@ -962,21 +982,18 @@ impl App {
             child_thread: self
                 .pager()
                 .is_some_and(|pager| pager.child_session().is_some()),
+            question_pager: self
+                .pager()
+                .is_some_and(|pager| pager.question_id().is_some()),
         }
     }
 
     /// Whether the front question fits both the cap the frame allows and
     /// the rows the last draw gave it; true with no question or frame.
     fn front_question_fits(&self) -> bool {
-        match (self.prompts.front(), self.frame_area) {
-            (Some(prompt), Some(area)) => {
-                prompt.question_fits_cap(area.width, area.height)
-                    && self
-                        .question_area
-                        .is_none_or(|given| prompt.question_fits_rows(given.width, given.height))
-            }
-            _ => true,
-        }
+        self.prompts
+            .front()
+            .is_none_or(|prompt| question_fits(prompt, self.frame_area, self.question_area))
     }
 
     fn scroll_question(&mut self, scroll: impl FnOnce(&mut PendingPrompt, Rect)) {
@@ -1301,7 +1318,7 @@ impl App {
     /// clipboard, or a notice saying why there is none. Over a child's
     /// thread the target is that thread's focused row.
     fn copy_tool_output(&mut self) -> Option<Command> {
-        let copied = match self.pager().filter(|pager| !pager.shows_root()) {
+        let copied = match self.pager().filter(|pager| pager.child_session().is_some()) {
             Some(pager) => pager.focused_child_cell(&self.child_live),
             None => {
                 let floor = self.transcript.view_floor();
@@ -2230,7 +2247,7 @@ impl App {
             Some(Overlay::Pager(previous)) => {
                 // A child's thread giving way to another thread, or to
                 // the root, frees what its rows laid out.
-                if !previous.shows_root() {
+                if previous.child_session().is_some() {
                     self.child_live.release_full_output_caches();
                 }
             }
@@ -2240,7 +2257,7 @@ impl App {
                     self.pop_overlay();
                     return;
                 }
-                Some(Overlay::Pager(origin)) if !origin.shows_root() => {
+                Some(Overlay::Pager(origin)) if origin.child_session().is_some() => {
                     self.overlay_stack.pop();
                     self.child_live.release_full_output_caches();
                     if pager.shows_root()
@@ -2856,11 +2873,14 @@ impl App {
             Some(prompt) => {
                 let [_, origin, question, ..] = prompt.areas(bottom.intersection(area), area);
                 prompt.settle_question(question);
+                let locked =
+                    !question_fully_shown(prompt, Some(area), Some(question), Some(origin));
                 frame.render_widget(
                     PromptModal {
                         prompt,
                         theme: &self.theme,
                         context: self.context_label.as_deref(),
+                        locked,
                     },
                     bottom,
                 );

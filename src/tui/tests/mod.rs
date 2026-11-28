@@ -3300,16 +3300,18 @@ fn every_custom_widget_clamps_its_area_to_the_buffer() {
     let mut todo = TodoPanel::default();
     todo.set("ship it".to_string(), todo_items());
     let (reply, _answers) = mpsc::channel();
-    let confirm = PendingPrompt::new(confirm_request(Some("fs_write")), reply.clone());
+    let confirm = PendingPrompt::new(0, confirm_request(Some("fs_write")), reply.clone());
     let input = PendingPrompt::new(
+        1,
         PromptRequest::new(PromptAction::Input, "Name?", Origin::detached()),
         reply.clone(),
     );
     let select = PendingPrompt::new(
+        2,
         list_request(PromptAction::Select, Some("ask")),
         reply.clone(),
     );
-    let checkbox = PendingPrompt::new(list_request(PromptAction::Checkbox, None), reply);
+    let checkbox = PendingPrompt::new(3, list_request(PromptAction::Checkbox, None), reply);
     let dot = crate::config::CommandPrefix::Dot;
     let palette = PaletteState::build(".in", dot, PaletteSnapshot::EMPTY, &[], None)
         .expect("`.in` lists commands");
@@ -3375,6 +3377,7 @@ fn every_custom_widget_clamps_its_area_to_the_buffer() {
                     prompt: &confirm,
                     theme: &theme,
                     context: None,
+                    locked: false,
                 }
                 .render(area, buf)
             }),
@@ -3386,6 +3389,7 @@ fn every_custom_widget_clamps_its_area_to_the_buffer() {
                     prompt: &input,
                     theme: &theme,
                     context: None,
+                    locked: false,
                 }
                 .render(area, buf)
             }),
@@ -3397,6 +3401,7 @@ fn every_custom_widget_clamps_its_area_to_the_buffer() {
                     prompt: &select,
                     theme: &theme,
                     context: None,
+                    locked: false,
                 }
                 .render(area, buf)
             }),
@@ -3408,6 +3413,7 @@ fn every_custom_widget_clamps_its_area_to_the_buffer() {
                     prompt: &checkbox,
                     theme: &theme,
                     context: None,
+                    locked: false,
                 }
                 .render(area, buf)
             }),

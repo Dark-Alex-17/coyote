@@ -29,7 +29,7 @@ pub(super) const CUSTOM_CHOICE_ROW: &str = crate::prompt::CUSTOM_MULTI_CHOICE_AN
 /// nothing unread may be approved, so the answering keys are not
 /// offered, only the ways to read on. Esc leads so a narrow wrap never
 /// splits it from its meaning.
-pub(super) const CLIPPED_HINT: &str = "Esc = cancel  PgDn = read on  Ctrl+T = full question";
+pub(super) const LOCKED_HINT: &str = "Esc = cancel  PgDn = read on  Ctrl+T = full question";
 
 /// The key legend under a yes/no question, naming what a bare Enter answers.
 pub(super) fn confirm_hint(default: bool, tool: bool) -> String {
@@ -60,6 +60,10 @@ pub(super) struct PendingPrompt {
     /// The first question line drawn while the question overflows its
     /// rows.
     question_top: usize,
+    /// How far the question has been read without a gap: every line
+    /// before it was on a drawn frame. A jump past it, as when keys
+    /// outpace the frames, leaves the skipped lines unread.
+    read_through: usize,
     /// The width and line count `question_top` was last settled for. A
     /// re-wrap moves every line, so the old index no longer says what
     /// was read.
@@ -71,7 +75,7 @@ pub(super) struct PendingPrompt {
 }
 
 impl PendingPrompt {
-    pub(super) fn new(req: PromptRequest, reply: mpsc::Sender<PromptAnswer>) -> Self {
+    pub(super) fn new(id: u64, req: PromptRequest, reply: mpsc::Sender<PromptAnswer>) -> Self {
         let field = match req.action {
             PromptAction::Input => {
                 let mut field = new_field(false);
@@ -89,7 +93,7 @@ impl PendingPrompt {
         };
         let checked = vec![false; req.options.len()];
         Self {
-            id: 0,
+            id,
             req,
             reply,
             field,
@@ -97,6 +101,7 @@ impl PendingPrompt {
             checked,
             question_markdown: LineCache::default(),
             question_top: 0,
+            read_through: 0,
             question_layout: None,
             seen_all: false,
         }
@@ -244,7 +249,7 @@ impl PendingPrompt {
     /// offers only Esc and the ways to read the rest.
     fn hint(&self, locked: bool) -> String {
         if locked {
-            return CLIPPED_HINT.to_string();
+            return LOCKED_HINT.to_string();
         }
         match self.kind() {
             ModalKind::Confirm { default, tool } => confirm_hint(default, tool),
@@ -374,10 +379,11 @@ impl PendingPrompt {
     }
 
     /// Keeps the view inside the question for the rows `given` this
-    /// frame, and records once the last line is among those drawn. A
-    /// frame that gave the question no rows showed none of it. A question
-    /// not yet read that wraps anew is read again from its top: clamping
-    /// the old index into a shorter layout would skip lines never shown.
+    /// frame, and extends what has been read when this window starts
+    /// inside it; the question is read once that reaches its last line.
+    /// A frame that gave the question no rows showed none of it. A
+    /// question not yet read that wraps anew is read again from its top:
+    /// the old indexes say nothing about the new layout's lines.
     pub(super) fn settle_question(&mut self, given: Rect) {
         if given.height == 0 {
             return;
@@ -390,10 +396,15 @@ impl PendingPrompt {
                 .is_some_and(|settled| settled != layout)
         {
             self.question_top = 0;
+            self.read_through = 0;
         }
         self.question_layout = Some(layout);
         self.question_top = self.question_top.min(self.last_question_top(given));
-        if self.question_top + question_rows_shown(total, given.height) >= total {
+        if self.question_top <= self.read_through {
+            let shown_to = self.question_top + question_rows_shown(total, given.height);
+            self.read_through = self.read_through.max(shown_to);
+        }
+        if self.read_through >= total {
             self.seen_all = true;
         }
     }
@@ -432,29 +443,34 @@ impl PendingPrompt {
         }
     }
 
-    /// Rows of the field or the list as they wrap, none for a confirm; a
-    /// list or field taller than the frame allows (one question row, the
-    /// fixed rows, the rules and the transcript's minimum kept) scrolls
-    /// inside what it gets.
+    /// Rows of the field or the list as they wrap, none for a confirm. A
+    /// question that fits beside one row of them keeps all its rows and
+    /// the field or list scrolls in the rest; a taller question scrolls
+    /// anyway, so the field or list keeps its rows and the question
+    /// keeps two, a line of text and the line saying which are on show.
     fn middle_rows(&self, width: u16, height: u16) -> u16 {
         if matches!(self.kind(), ModalKind::Confirm { .. }) {
             return 0;
         }
-        let fixed = 1
-            + FIXED_ROWS
+        let fixed = FIXED_ROWS
             + RULE_ROWS
             + TRANSCRIPT_MIN_ROWS
             + self.hint_rows(width)
-            + self.origin_rows()
-            // A field or a wrapped list grows, but never into the rows the
-            // question needs: a cut question cannot be answered, and the
-            // field and the list both scroll inside what they get.
-            + row_count(self.question_lines(width).len()).saturating_sub(1);
+            + self.origin_rows();
+        let room = height.saturating_sub(fixed);
+        let question = row_count(self.question_lines(width).len()).max(1);
+        // A question that does not fit even beside one row drops the
+        // rules too, which gives their rows to the question and the list.
+        let cap = if question < room + RULE_ROWS {
+            room.saturating_sub(question)
+        } else {
+            (room + RULE_ROWS).saturating_sub(2)
+        };
         let wanted = match &self.field {
             Some(field) => wrapped_rows(field.lines(), width, field.mask_char()),
             None => self.option_rows(width).iter().map(Vec::len).sum(),
         };
-        row_count(wanted).clamp(1, height.saturating_sub(fixed).max(1))
+        row_count(wanted).clamp(1, cap.max(1))
     }
 
     fn question_rows(&self, width: u16, height: u16) -> u16 {
@@ -586,14 +602,16 @@ fn question_rows_shown(total: usize, rows: u16) -> usize {
 /// A prompt drawn in the composer's box, between its rules: origin,
 /// question, the field or list, then the hint under the box. A question
 /// taller than its rows shows a window of its lines from the prompt's
-/// scroll position, its last row saying which lines are on show, and
-/// until all of it has been seen the legend offers only Esc and the
-/// ways to read on.
+/// scroll position, its last row saying which lines are on show; while
+/// it is locked the legend offers only Esc and the ways to read on.
 pub(super) struct PromptModal<'a> {
     pub(super) prompt: &'a PendingPrompt,
     pub(super) theme: &'a Theme,
     /// The context label the composer's top rule would carry.
     pub(super) context: Option<&'a str>,
+    /// Whether the answering keys are withheld, as the key gate judges
+    /// it, so the legend never offers a key that would be refused.
+    pub(super) locked: bool,
 }
 
 impl Widget for PromptModal<'_> {
@@ -627,8 +645,7 @@ impl Widget for PromptModal<'_> {
         }
         lines.extend(help);
         let visible = usize::from(question.height);
-        let clipped = lines.len() > visible;
-        if clipped {
+        if lines.len() > visible {
             let total = lines.len();
             let rows = question_text_rows(question.height);
             let top = prompt.question_top.min(total - rows);
@@ -656,8 +673,7 @@ impl Widget for PromptModal<'_> {
                 .render(middle, buf);
             }
         }
-        Paragraph::new(prompt.hint_lines(area.width, clipped && !prompt.seen_all))
-            .render(hint, buf);
+        Paragraph::new(prompt.hint_lines(area.width, self.locked)).render(hint, buf);
     }
 }
 
@@ -799,8 +815,7 @@ impl App {
         self.overlay = None;
         self.overlay_stack.clear();
         let becomes_front = self.prompts.is_empty();
-        let mut prompt = PendingPrompt::new(req, reply);
-        prompt.id = self.next_prompt_id;
+        let prompt = PendingPrompt::new(self.next_prompt_id, req, reply);
         self.next_prompt_id += 1;
         self.prompts.push_back(prompt);
         if becomes_front {

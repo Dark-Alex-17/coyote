@@ -1,5 +1,5 @@
 use super::*;
-use crate::tui::modal::{CLIPPED_HINT, CUSTOM_CHOICE_ROW, confirm_hint};
+use crate::tui::modal::{CUSTOM_CHOICE_ROW, LOCKED_HINT, confirm_hint};
 
 /// Keys a confirm ignores are still typing: five of them at 200 ms
 /// spacing after the modal appears keep the gate armed, so a `y` at
@@ -616,6 +616,7 @@ fn a_modal_paints_no_empty_help_row() {
     let (reply, _answers) = mpsc::channel();
     let with_help = |help: &str| {
         PendingPrompt::new(
+            0,
             PromptRequest {
                 help: Some(help.to_string()),
                 ..PromptRequest::new(PromptAction::Confirm, "Continue?", Origin::detached())
@@ -1018,12 +1019,12 @@ fn a_clipped_question_shows_a_marker_and_cannot_be_approved() {
     assert!(rendered.contains("lines 1-9 of 12"), "{rendered}");
     assert!(!rendered.contains("line 10 of"), "{rendered}");
     assert!(
-        squeezed(&rendered).contains(&squeezed(CLIPPED_HINT)),
+        squeezed(&rendered).contains(&squeezed(LOCKED_HINT)),
         "{rendered}"
     );
     assert!(!rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
     for key in [KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Enter] {
+        harness.clock.advance(HOTKEY_IDLE);
         assert_eq!(harness.press(key), None);
         assert_eq!(
             harness.app.prompts.len(),
@@ -1068,12 +1069,12 @@ fn a_confirm_whose_help_outgrows_a_short_frame_offers_only_esc() {
 
     let rendered = harness.draw();
     assert!(
-        squeezed(&rendered).contains(&squeezed(CLIPPED_HINT)),
+        squeezed(&rendered).contains(&squeezed(LOCKED_HINT)),
         "{rendered}"
     );
     assert!(!rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
     for key in [KeyCode::Char('y'), KeyCode::Enter] {
+        harness.clock.advance(HOTKEY_IDLE);
         assert_eq!(harness.press(key), None);
         assert_eq!(
             harness.app.prompts.len(),
@@ -1087,7 +1088,7 @@ fn a_confirm_whose_help_outgrows_a_short_frame_offers_only_esc() {
     let rendered = harness.draw();
     assert!(rendered.contains("help sentence 8"), "{rendered}");
     assert!(
-        !squeezed(&rendered).contains(&squeezed(CLIPPED_HINT)),
+        !squeezed(&rendered).contains(&squeezed(LOCKED_HINT)),
         "{rendered}"
     );
     assert!(rendered.contains("y = yes"), "{rendered}");
@@ -1107,10 +1108,16 @@ fn tall_tool_confirm(harness: &mut Harness) -> Asker {
 /// A tool's 60-line yes/no question asked by tool call `call_id`, under
 /// a running turn.
 fn tall_tool_confirm_for(harness: &mut Harness, call_id: Option<&str>) -> Asker {
+    tool_confirm_of(harness, 60, call_id)
+}
+
+/// A tool's yes/no question of `steps` lines asked by tool call
+/// `call_id`, under a running turn.
+fn tool_confirm_of(harness: &mut Harness, steps: usize, call_id: Option<&str>) -> Asker {
     if harness.app.turn.is_none() {
         harness.app.begin_turn("clean up", false);
     }
-    let question = (1..=60)
+    let question = (1..=steps)
         .map(|n| format!("step {n} of the plan"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -1128,10 +1135,11 @@ fn press_ctrl(harness: &mut Harness, c: char) -> Option<Command> {
         .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
 }
 
-/// Every answering key is refused, and the asker is still waiting.
+/// Every answering key is refused, and the asker is still waiting. Each
+/// key comes after an idle second, so the read gate is the one tested.
 fn assert_refused(harness: &mut Harness, asker: &Asker) {
-    harness.clock.advance(HOTKEY_IDLE);
     for key in [KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Enter] {
+        harness.clock.advance(HOTKEY_IDLE);
         assert_eq!(harness.press(key), None);
         assert_eq!(
             harness.app.prompts.len(),
@@ -1174,7 +1182,7 @@ fn a_tall_question_is_answered_once_scrolled_to_its_end() {
     assert!(rendered.contains("lines 1-"), "{rendered}");
     assert!(rendered.contains(" of 60"), "{rendered}");
     assert!(
-        squeezed(&rendered).contains(&squeezed(CLIPPED_HINT)),
+        squeezed(&rendered).contains(&squeezed(LOCKED_HINT)),
         "{rendered}"
     );
     let given = harness.app.question_area.expect("the modal was drawn");
@@ -1277,21 +1285,24 @@ fn a_question_pager_closed_before_its_end_does_not_count_as_read() {
     }
 }
 
-/// A question short enough for one pager screen is read on the pager's
-/// first frame.
+/// A question too tall for the modal but short enough for one pager
+/// screen is read on the pager's first frame.
 #[test]
 fn a_question_fitting_the_pager_counts_as_read_on_its_first_frame() {
     let mut harness = Harness::standalone(80, 12);
-    let asker = tall_tool_confirm(&mut harness);
-    let id = harness.app.prompts[0].id;
-    harness.draw();
-    harness.app.open_pager(Pager::question(
-        id,
-        "step 1 of the plan".to_string(),
-        String::new(),
-    ));
-    harness.draw();
+    let asker = tool_confirm_of(&mut harness, 6, None);
+    let rendered = harness.draw();
+    assert!(line_marker(&rendered).is_some(), "{rendered}");
+    assert_refused(&mut harness, &asker);
+    press_ctrl(&mut harness, 't');
+    let rendered = harness.draw();
+    assert!(
+        harness.app.pager().and_then(Pager::question_id).is_some(),
+        "{rendered}"
+    );
+    assert!(rendered.contains("step 6 of the plan"), "{rendered}");
     harness.press(KeyCode::Char('q'));
+    assert!(harness.app.overlay.is_none());
     let rendered = harness.draw();
     assert!(rendered.contains("y = yes"), "{rendered}");
     harness.clock.advance(HOTKEY_IDLE);
@@ -1393,10 +1404,44 @@ fn the_wheel_over_a_tall_question_scrolls_it() {
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
 
-/// A question once seen whole stays answerable on a smaller screen,
-/// whether it was scrolled through or fit before the shrink.
+/// Two pages handled between two frames skip a window that was never
+/// drawn, so reaching the end does not unlock the question; paging
+/// back over the skipped window and on to the end does.
 #[test]
-fn shrinking_the_screen_does_not_lock_a_question_already_read() {
+fn a_page_skipped_between_frames_keeps_the_question_locked() {
+    // Tall enough that a page is several lines, so two of them jump past
+    // everything the first frame showed.
+    let mut harness = Harness::standalone(80, 16);
+    let asker = tall_tool_confirm(&mut harness);
+    harness.draw();
+    harness.press(KeyCode::PageDown);
+    harness.press(KeyCode::PageDown);
+    page_to_step_sixty(&mut harness);
+    let rendered = harness.draw();
+    assert!(!rendered.contains("y = yes"), "{rendered}");
+    assert_refused(&mut harness, &asker);
+
+    let mut presses = 0;
+    while line_marker(&harness.draw()).is_none_or(|marker| !marker.starts_with("lines 1-")) {
+        assert!(presses < 60, "PgUp never reached the top");
+        harness.press(KeyCode::PageUp);
+        presses += 1;
+    }
+    page_to_step_sixty(&mut harness);
+    let rendered = harness.draw();
+    assert!(rendered.contains("y = yes"), "{rendered}");
+    harness.clock.advance(HOTKEY_IDLE);
+    assert_eq!(harness.press(KeyCode::Char('y')), None);
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Confirmed(true)
+    );
+}
+
+/// A question scrolled through to its end stays answerable on a
+/// smaller screen.
+#[test]
+fn shrinking_the_screen_keeps_a_scrolled_through_question_read() {
     let mut harness = Harness::standalone(80, 12);
     let asker = tall_tool_confirm(&mut harness);
     harness.draw();
@@ -1411,7 +1456,12 @@ fn shrinking_the_screen_does_not_lock_a_question_already_read() {
         asker.join().unwrap().unwrap(),
         PromptAnswer::Confirmed(true)
     );
+}
 
+/// A question that fit before the screen shrank stays answerable once
+/// it no longer fits.
+#[test]
+fn shrinking_the_screen_keeps_a_question_that_fit_read() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.begin_turn("clean up", false);
     let question = (1..=8)
@@ -2162,7 +2212,12 @@ fn a_tall_select_keeps_its_arrows_and_answers_once_read() {
     let rendered = harness.draw();
     assert!(rendered.contains("lines 1-"), "{rendered}");
     assert!(rendered.contains(" of 60"), "{rendered}");
-    assert!(rendered.contains("alpha"), "the list is hidden\n{rendered}");
+    for row in ["alpha", "beta", "gamma", CUSTOM_CHOICE_ROW] {
+        assert!(
+            rendered.contains(row),
+            "list row {row:?} is hidden\n{rendered}"
+        );
+    }
 
     harness.press(KeyCode::Down);
     let rendered = harness.draw();
@@ -2170,8 +2225,8 @@ fn a_tall_select_keeps_its_arrows_and_answers_once_read() {
         rendered.contains("lines 1-"),
         "Down scrolled the question instead of moving the list\n{rendered}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
     for key in [KeyCode::Char('1'), KeyCode::Enter] {
+        harness.clock.advance(HOTKEY_IDLE);
         harness.press(key);
         assert_eq!(harness.app.prompts.len(), 1, "{key:?} chose unread");
     }
@@ -2198,6 +2253,51 @@ fn a_tall_select_keeps_its_arrows_and_answers_once_read() {
     assert_eq!(
         asker.join().unwrap().unwrap(),
         PromptAnswer::Selected("beta".to_string())
+    );
+}
+
+/// On a tall checkbox Up and Down move the cursor while the question is
+/// unread, Space ticks nothing and Enter sends nothing; once the end has
+/// been on screen Space ticks and Enter sends the ticked options.
+#[test]
+fn a_tall_checkbox_ticks_and_answers_only_once_read() {
+    let mut harness = Harness::standalone(80, 16);
+    let asker = tall_tool_request(&mut harness, PromptAction::Checkbox);
+    let rendered = harness.draw();
+    assert!(rendered.contains("lines 1-"), "{rendered}");
+    assert!(rendered.contains("> [ ] alpha"), "{rendered}");
+
+    harness.press(KeyCode::Down);
+    let rendered = harness.draw();
+    assert!(rendered.contains("lines 1-"), "{rendered}");
+    assert!(rendered.contains("> [ ] beta"), "{rendered}");
+    for key in [KeyCode::Char(' '), KeyCode::Enter] {
+        harness.clock.advance(HOTKEY_IDLE);
+        harness.press(key);
+        assert_eq!(harness.app.prompts.len(), 1, "{key:?} answered unread");
+    }
+    let rendered = harness.draw();
+    assert!(
+        rendered.contains("> [ ] beta"),
+        "Space ticked unread\n{rendered}"
+    );
+    assert!(!asker.is_finished());
+
+    let mut presses = 0;
+    while !harness.draw().contains("note 60 of the choice") {
+        harness.press(KeyCode::PageDown);
+        presses += 1;
+        assert!(presses < 60, "PgDn never reached the end");
+    }
+    harness.clock.advance(HOTKEY_IDLE);
+    harness.press(KeyCode::Char(' '));
+    let rendered = harness.draw();
+    assert!(rendered.contains("> [x] beta"), "{rendered}");
+    harness.clock.advance(HOTKEY_IDLE);
+    harness.press(KeyCode::Enter);
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Checked(vec!["beta".to_string()])
     );
 }
 

@@ -154,6 +154,9 @@ pub(crate) struct KeyContext {
     /// Whether the pager shows a child's thread, whose rows open and
     /// close as the transcript's do.
     pub(crate) child_thread: bool,
+    /// Whether the pager shows the front question; it leaves only by
+    /// closing, back to the question, so the threads pop-up stays shut.
+    pub(crate) question_pager: bool,
 }
 
 impl KeyContext {
@@ -419,7 +422,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Select with the terminal instead (Option in iTerm2)",
         ),
         row(Transcript, "Ctrl+X", "Show or hide the todo panel"),
-        row(Transcript, "PgUp / PgDn", "Scroll the transcript a page"),
+        row(
+            Transcript,
+            "PgUp / PgDn",
+            "Scroll the transcript a page, unless a question too tall for the screen is up",
+        ),
         row(
             Transcript,
             "Alt+PgUp / Alt+PgDn",
@@ -428,7 +435,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             Transcript,
             "Shift+Up / Shift+Down",
-            "Scroll the transcript a line",
+            "Scroll the transcript a line, unless a question too tall for the screen is up",
         ),
         row(
             Transcript,
@@ -622,7 +629,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Up / Down",
             "Scroll a yes or no question too tall for the screen a line",
         ),
-        row(Question, "Ctrl+T", "Read the whole question full screen"),
+        row(
+            Question,
+            "Ctrl+T",
+            "Read a question too tall for the screen, full screen",
+        ),
         row(
             Question,
             "Mouse wheel",
@@ -696,7 +707,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Pager, "g / Home / G / End", "Top or bottom"),
         row(Pager, "/", "Find"),
         row(Pager, "n / N", "Next or previous match"),
-        row(Pager, "Tab", "Pick a thread"),
+        row(
+            Pager,
+            "Tab",
+            "Pick a thread, unless the view shows a question",
+        ),
         row(
             Pager,
             "Ctrl+Up / Ctrl+Down",
@@ -776,7 +791,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
     }
     let modal = match ctx.layer() {
         Layer::Overlay(OverlayKind::Pager(mode)) => {
-            return pager_key(key, code, mode, ctx.child_thread);
+            return pager_key(key, code, mode, ctx.child_thread, ctx.question_pager);
         }
         Layer::Overlay(OverlayKind::Help) => return help_key(key, code),
         Layer::Overlay(OverlayKind::Tasks) => return tasks_key(key, code),
@@ -1086,7 +1101,13 @@ fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
 /// for the threads pop-up, and over a child's thread the transcript's
 /// fold keys. `code` is the case-folded key; `G` and `N` are told from
 /// `g` and `n` by the key as typed or by Shift.
-fn pager_key(key: KeyEvent, code: KeyCode, mode: PagerMode, child_thread: bool) -> Action {
+fn pager_key(
+    key: KeyEvent,
+    code: KeyCode,
+    mode: PagerMode,
+    child_thread: bool,
+    question_pager: bool,
+) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let upper = key.modifiers.contains(KeyModifiers::SHIFT)
@@ -1122,7 +1143,7 @@ fn pager_key(key: KeyEvent, code: KeyCode, mode: PagerMode, child_thread: bool) 
             KeyCode::Char('g') => Action::PagerTop,
             KeyCode::Char('/') => Action::PagerFindOpen,
             KeyCode::Char('n') => Action::PagerFindNext { forward: !upper },
-            KeyCode::Tab => Action::OpenThreads,
+            KeyCode::Tab if !question_pager => Action::OpenThreads,
             _ => Action::Nothing,
         },
     }
@@ -1196,6 +1217,7 @@ mod tests {
         vi: None,
         overlay: None,
         child_thread: false,
+        question_pager: false,
     };
 
     #[test]
@@ -2563,6 +2585,10 @@ mod tests {
             child_thread: true,
             ..find
         };
+        let question = KeyContext {
+            question_pager: true,
+            ..browse
+        };
         let control = |code: KeyCode| press(code, KeyModifiers::CONTROL);
         let shift = |c: char| press(KeyCode::Char(c), KeyModifiers::SHIFT);
         let cases = [
@@ -2608,6 +2634,8 @@ mod tests {
                 Action::PagerFindNext { forward: false },
             ),
             (plain(KeyCode::Tab), browse, Action::OpenThreads),
+            (plain(KeyCode::Tab), question, Action::Nothing),
+            (plain(KeyCode::Char('q')), question, Action::ClosePager),
             (plain(KeyCode::Char('x')), browse, Action::Nothing),
             (plain(KeyCode::Char('q')), find, Action::PagerFindChar('q')),
             (plain(KeyCode::Char('G')), find, Action::PagerFindChar('G')),

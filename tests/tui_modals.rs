@@ -1,8 +1,9 @@
 //! Real-process checks of the modals: the command menus, the setup
 //! wizards, and a Confirm modal at the awkward corners (Ctrl-Z, SIGTERM,
-//! a one-row window) next to an `$EDITOR` shell-out whose editor fails.
-//! Every module drives the binary through the shared pty harness in
-//! `common`, so the file is unix-only.
+//! a one-row window) next to an `$EDITOR` shell-out whose editor fails,
+//! and a tool's question taller than the screen asked with a list or a
+//! field. Every module drives the binary through the shared pty harness
+//! in `common`, so the file is unix-only.
 #![cfg(unix)]
 
 mod common;
@@ -7865,5 +7866,315 @@ mod modal_extremes_and_editor_failure {
             .expect("Ctrl-O did not release the terminal for the editor");
         let re_entered = wait_for_re_entry(&mut pty, left);
         assert_back_with_draft_and_quit(pty, re_entered, "keep me m6s", "a signal-killed editor");
+    }
+}
+
+mod tall_question_with_an_answer_area {
+    //! A tool's question taller than the screen, asked as a select or a
+    //! text field: the list or the field stays on screen while the
+    //! question scrolls, the answering key does nothing until the
+    //! question's end has been shown, and the arrows still belong to the
+    //! list. A width change before the end starts the question again from
+    //! its top. Unix-only and serial like the other pty cases.
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use super::common::fake_llm::{FakeLlm, Reply};
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+    use serial_test::serial;
+
+    const ROWS: u16 = 20;
+    const COLS: u16 = 40;
+    /// The legend of a question not yet read to its end, whitespace
+    /// squeezed out.
+    const LOCKED_LEGEND: &str = "Esc=cancelPgDn=readonCtrl+T=fullquestion";
+
+    fn tall_question() -> String {
+        tall_question_of(30)
+    }
+
+    /// A question of one long path in `parts` components, between the
+    /// markers `z8s-clip` and `z8s-clip-end`.
+    fn tall_question_of(parts: usize) -> String {
+        let path: String = (0..parts)
+            .map(|i| format!("/component-{i:02}-{}", "x".repeat(24)))
+            .collect();
+        format!("z8s-clip Remove '{path}'? z8s-clip-end")
+    }
+
+    /// A bash tool running `helper_call` and recording its answer (or
+    /// `cancelled`) in the file given as `out`.
+    fn recording_tool(helper_call: &str) -> String {
+        format!(
+            "#!/usr/bin/env bash\n\
+             # @describe Ask the user and record the answer.\n\
+             # @option --out! Where to write the answer.\n\
+             # @env LLM_OUTPUT=/dev/stdout The output path\n\
+             # shellcheck disable=SC1090\n\
+             source \"$LLM_PROMPT_UTILS_FILE\"\n\
+             main() {{\n\
+             \x20   local out v\n\
+             \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
+             \x20   v=\"$({helper_call})\"\n\
+             \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out\"\n\
+             \x20   echo \"fixture answered: ${{v:-cancelled}}\" >> \"$LLM_OUTPUT\"\n\
+             }}\n"
+        )
+    }
+
+    /// The screen after a Ctrl+L repaint, rows joined by newlines.
+    fn screen(pty: &mut Pty, cols: u16) -> String {
+        screen_sized(pty, ROWS, cols)
+    }
+
+    fn screen_sized(pty: &mut Pty, rows: u16, cols: u16) -> String {
+        let at = pty.raw().len();
+        pty.send(b"\x0c").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        screen_after(pty.raw(), at, rows, cols).join("\n")
+    }
+
+    /// Boots the UI at 40x20 under a fake model that calls `tool`, and
+    /// waits for the tall question's `lines 1-` marker.
+    fn open_tall(dir: &Path, tool: &str, body: &str, reply: &str) -> (FakeLlm, PathBuf, Pty) {
+        open_tall_sized(dir, tool, body, reply, ROWS, COLS)
+    }
+
+    fn open_tall_sized(
+        dir: &Path,
+        tool: &str,
+        body: &str,
+        reply: &str,
+        rows: u16,
+        cols: u16,
+    ) -> (FakeLlm, PathBuf, Pty) {
+        let out = dir.join("answer");
+        let fake = FakeLlm::start(vec![
+            Reply::ToolCall {
+                name: tool.to_string(),
+                arguments: format!("{{\"out\": \"{}\"}}", out.display()),
+            },
+            Reply::Text(reply.to_string()),
+        ]);
+        write_fake_llm_config(dir, &fake);
+        write_tool(dir, &format!("{tool}.sh"), body);
+        let mut pty = spawn_tui(dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(rows, cols).unwrap();
+        pty.read_for(Duration::from_millis(500));
+        let before = pty.raw().len();
+        pty.send(b"call the tool\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "z8s-clip", before, "the tall question");
+        wait_for_squeezed_after(&mut pty, "lines1-", before, "the `lines a-b of n` marker");
+        pty.read_for(Duration::from_millis(500));
+        (fake, out, pty)
+    }
+
+    /// Waits two seconds and checks the tool recorded no answer and the
+    /// turn did not move on.
+    fn assert_unanswered(pty: &mut Pty, out: &Path, fake: &FakeLlm, what: &str) {
+        let shown = pty.read_for(Duration::from_secs(2));
+        assert!(
+            !out.exists(),
+            "{what} answered an unread question (tool recorded {:?}):\n{shown}",
+            fs::read_to_string(out).unwrap_or_default()
+        );
+        assert_eq!(fake.served(), 1, "the turn moved on: {what}\n{shown}");
+    }
+
+    /// Presses `key` until the question's tail has been painted.
+    fn press_to_the_end(pty: &mut Pty, key: &[u8], what: &str) {
+        let from = pty.raw().len();
+        let mut presses = 0;
+        while !squeezed(&since(pty, from)).contains("z8s-clip-end") {
+            assert!(
+                presses < 60,
+                "sixty {what} never reached the tail:\n{}",
+                since(pty, from)
+            );
+            pty.send(key).unwrap();
+            pty.read_for(Duration::from_millis(250));
+            presses += 1;
+        }
+    }
+
+    /// A select on an 80x30 terminal keeps all its rows on screen beside
+    /// the scrolling question. `Enter` and a digit answer nothing while it
+    /// is unread; plain `Down` moves the list cursor, not the question;
+    /// `Shift+Down` scrolls the question, and at its end `Enter` chooses
+    /// the row `Down` moved to.
+    #[test]
+    #[serial]
+    fn a_tall_select_keeps_its_options_and_answers_only_once_read() {
+        const TALL_ROWS: u16 = 30;
+        const WIDE_COLS: u16 = 80;
+        let dir = fresh_config_dir("tall-select");
+        let _guard = TempDirGuard(dir.clone());
+        let reply = "fixture tall select done z8a";
+        let call = format!(
+            "list \"{}\" opt-alpha-z1 opt-beta-z2 opt-gamma-z3",
+            tall_question_of(60)
+        );
+        let (fake, out, mut pty) = open_tall_sized(
+            &dir,
+            "fixture_list_rec",
+            &recording_tool(&call),
+            reply,
+            TALL_ROWS,
+            WIDE_COLS,
+        );
+        let opened = screen_sized(&mut pty, TALL_ROWS, WIDE_COLS);
+        assert!(
+            squeezed(&opened).contains(LOCKED_LEGEND),
+            "no locked legend:\n{opened}"
+        );
+
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"\r").unwrap();
+        assert_unanswered(&mut pty, &out, &fake, "Enter");
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"3").unwrap();
+        assert_unanswered(&mut pty, &out, &fake, "the digit 3");
+
+        pty.send(b"\x1b[B").unwrap();
+        pty.read_for(Duration::from_millis(400));
+        let moved = screen_sized(&mut pty, TALL_ROWS, WIDE_COLS);
+        let moved_flat = squeezed(&moved);
+        assert!(
+            moved_flat.contains("lines1-"),
+            "plain Down scrolled the question instead of moving the list:\n{moved}"
+        );
+        assert!(
+            moved_flat.contains(">opt-beta-z2"),
+            "plain Down did not move the list cursor to the second row:\n{moved}"
+        );
+        press_to_the_end(&mut pty, b"\x1b[1;2B", "Shift+Down presses");
+        let read = screen_sized(&mut pty, TALL_ROWS, WIDE_COLS);
+        assert!(
+            squeezed(&read).contains("Enter=choose"),
+            "not unlocked at the end:\n{read}"
+        );
+
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"\r").unwrap();
+        wait_for_file(&mut pty, &out, "the select's recorded answer");
+        wait_for_squeezed(&mut pty, reply, "the reply after the tool");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap().trim(),
+            "1",
+            "Enter after reading did not choose the row Down moved to (list answers the index)"
+        );
+        assert_eq!(fake.served(), 2);
+        pty.send(CTRL_D).unwrap();
+
+        for (what, frame) in [("opened", &opened), ("read to the end", &read)] {
+            let flat = squeezed(frame);
+            for opt in ["opt-alpha-z1", "opt-beta-z2", "opt-gamma-z3", "Other"] {
+                assert!(
+                    flat.contains(opt),
+                    "row {opt:?} of the 4-row list is not on the 80x30 screen ({what}):\n{frame}"
+                );
+            }
+        }
+    }
+
+    /// Typing reaches a text field while its question is unread, `Enter`
+    /// sends nothing until `PageDown` has shown the end, and then sends
+    /// the typed text; the field stays on screen with the tail.
+    #[test]
+    #[serial]
+    fn a_tall_input_keeps_its_field_and_sends_only_once_read() {
+        let dir = fresh_config_dir("tall-input");
+        let _guard = TempDirGuard(dir.clone());
+        let reply = "fixture tall input done z8b";
+        let call = format!("input \"{}\"", tall_question());
+        let (fake, out, mut pty) =
+            open_tall(&dir, "fixture_input_rec", &recording_tool(&call), reply);
+
+        let typed_at = pty.raw().len();
+        pty.send(b"typed-w4").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            "typed-w4",
+            typed_at,
+            "the typed text in the field",
+        );
+        let locked = screen(&mut pty, COLS);
+        assert!(
+            squeezed(&locked).contains(LOCKED_LEGEND),
+            "no locked legend:\n{locked}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"\r").unwrap();
+        assert_unanswered(&mut pty, &out, &fake, "Enter in the field");
+
+        press_to_the_end(&mut pty, b"\x1b[6~", "PgDn presses");
+        let read = screen(&mut pty, COLS);
+        let flat = squeezed(&read);
+        assert!(
+            flat.contains("Enter=answer"),
+            "not unlocked at the end:\n{read}"
+        );
+        assert!(
+            flat.contains("typed-w4"),
+            "the field scrolled away with the question:\n{read}"
+        );
+
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"\r").unwrap();
+        wait_for_file(&mut pty, &out, "the input's recorded answer");
+        wait_for_squeezed(&mut pty, reply, "the reply after the tool");
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "typed-w4");
+        pty.send(CTRL_D).unwrap();
+    }
+
+    /// A width change before the end has been read starts the question
+    /// again from its top and leaves it locked.
+    #[test]
+    #[serial]
+    fn a_width_change_before_the_end_restarts_from_the_top_still_locked() {
+        let dir = fresh_config_dir("tall-rewrap");
+        let _guard = TempDirGuard(dir.clone());
+        let call = format!("confirm \"{}\"", tall_question());
+        let (fake, out, mut pty) = open_tall(
+            &dir,
+            "fixture_confirm_rec",
+            &recording_tool(&call),
+            "unused z8c",
+        );
+
+        pty.send(b"\x1b[6~").unwrap();
+        pty.read_for(Duration::from_millis(600));
+        let paged = screen(&mut pty, COLS);
+        let flat = squeezed(&paged);
+        assert!(
+            !flat.contains("lines1-"),
+            "PgDn did not move off the top:\n{paged}"
+        );
+        assert!(
+            !flat.contains("z8s-clip-end"),
+            "one PgDn reached the end:\n{paged}"
+        );
+
+        pty.resize(ROWS, 44).unwrap();
+        pty.read_for(Duration::from_millis(800));
+        let rewrapped = screen(&mut pty, 44);
+        let flat = squeezed(&rewrapped);
+        assert!(
+            flat.contains("lines1-"),
+            "the re-wrapped question did not restart at its top:\n{rewrapped}"
+        );
+        assert!(
+            flat.contains(LOCKED_LEGEND),
+            "the re-wrapped question is unlocked:\n{rewrapped}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"y").unwrap();
+        assert_unanswered(&mut pty, &out, &fake, "y after a re-wrap");
+        pty.send(b"\x1b").unwrap();
+        wait_for_file(&mut pty, &out, "the cancelled answer");
+        pty.send(CTRL_D).unwrap();
     }
 }
