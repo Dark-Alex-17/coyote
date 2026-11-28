@@ -4127,6 +4127,30 @@ mod tests {
     }
 
     #[test]
+    fn new_keeps_every_raw_fixture_value_so_fixture_matches_new_of_raw_fixture() {
+        let raw = RawPeerMessage::fixture();
+        let msg = PeerMessage::fixture();
+        assert_eq!(PeerMessage::new(RawPeerMessage::fixture()), msg);
+        assert_eq!(msg.source_identity, raw.source_identity);
+        assert_eq!(msg.source_destination, raw.source_destination);
+        assert_eq!(msg.destination, raw.destination);
+        assert_eq!(msg.title, raw.title);
+        assert_eq!(msg.content, raw.content);
+        assert_eq!(msg.fields, raw.fields);
+        assert_eq!(msg.timestamp, raw.timestamp);
+        assert_eq!(msg.message_id, raw.message_id);
+        assert_eq!(msg.in_reply_to, raw.in_reply_to);
+        assert_eq!(msg.kind, raw.kind);
+        assert_eq!(msg.via, raw.via);
+        assert_eq!(msg.thread, raw.thread);
+        assert_eq!(msg.disposition, raw.disposition);
+        assert_eq!(msg.retry_after, raw.retry_after);
+        assert!(raw.parts.is_empty());
+        assert!(msg.parts.is_empty());
+        assert_eq!(msg.dropped_parts, 0);
+    }
+
+    #[test]
     fn peer_message_new_caps_and_sanitises_every_peer_string() {
         let deep = (0..PEER_FIELDS_MAX_DEPTH + 1).fold(
             serde_json::json!(1),

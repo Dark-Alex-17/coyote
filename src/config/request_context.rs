@@ -13220,7 +13220,7 @@ mod tests {
     /// A ctx holding a session whose model declares `window` as
     /// `max_input_tokens`, or no window at all for `None`.
     fn checkpoint_ctx(window: Option<usize>, config: AppConfig) -> RequestContext {
-        let app = AppState::test_with(|default| *default = config);
+        let app = AppState::test_with(|app_config| *app_config = config);
         let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         if let Some(window) = window {
@@ -15292,23 +15292,7 @@ mod tests {
 
     #[test]
     fn select_functions_returns_none_when_function_calling_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec!["all".to_string()]));
@@ -16260,23 +16244,7 @@ mod tests {
 
     #[test]
     fn select_enabled_mcp_servers_returns_empty_when_mcp_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                mcp_server_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.mcp_server_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         let mut role = Role::new("r", "p");
         role.set_enabled_mcp_servers(Some(vec!["all".to_string()]));
@@ -16400,23 +16368,7 @@ mod tests {
 
     #[test]
     fn state_omits_function_calling_when_app_disables_it() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
 
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
 
@@ -16559,23 +16511,7 @@ mod tests {
 
     #[test]
     fn tools_info_errors_when_function_calling_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
 
         let err = ctx.tools_info().unwrap_err();
@@ -37078,23 +37014,7 @@ mod tests {
 
     #[test]
     fn select_functions_returns_none_when_no_tools_enabled_and_jobs_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                max_concurrent_jobs: Some(0),
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.max_concurrent_jobs = Some(0));
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         assert!(ctx.select_functions(&Role::default()).is_none());
     }
