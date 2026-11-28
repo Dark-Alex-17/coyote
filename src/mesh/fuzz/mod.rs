@@ -1360,21 +1360,11 @@ fn fuzz_corpus_files_belong_to_the_classes_their_names_claim() {
 
 #[test]
 fn fuzz_source_never_gates_on_platform_or_ignores() {
-    let needles = [
-        ["cfg(", "unix)"].concat(),
-        ["cfg(", "windows)"].concat(),
-        ["target", "_os"].concat(),
-        ["std::", "os::"].concat(),
-        ["#[", "ignore"].concat(),
-    ];
     let fuzz = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("mesh")
         .join("fuzz");
-    let sources: Vec<PathBuf> = crate::mesh::test_support::rust_sources()
-        .into_iter()
-        .filter(|path| path.starts_with(&fuzz))
-        .collect();
+    let sources = crate::source_scan::rust_files(&[&fuzz]);
     assert!(
         sources.len() >= 2,
         "expected mod.rs and oracles.rs under {}",
@@ -1382,9 +1372,9 @@ fn fuzz_source_never_gates_on_platform_or_ignores() {
     );
     for path in sources {
         let text = fs::read_to_string(&path).unwrap();
-        for needle in &needles {
+        for needle in crate::source_scan::needles::PLATFORM_GATES {
             assert!(
-                !text.contains(needle.as_str()),
+                !text.contains(needle),
                 "{} must run identically on every platform; found {needle:?}",
                 path.display()
             );
