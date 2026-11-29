@@ -21,10 +21,13 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use support::{
-    relay_cases::{CASES, Entries, PROPAGATION_NODE_POINTER, RelayCase, SERVES_COYOTE, ToolPath},
+    relay_cases::{
+        BLANK, CASES, Entries, FIREWALL_POINTER, LAUNCHCTL_LIKE_LAUNCHD, LAUNCHCTL_UNLOADING_AFTER,
+        PROPAGATION_NODE_POINTER, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
+    },
     script::{self, current_uid, on_path, run, running_as_root},
 };
 
@@ -143,9 +146,6 @@ fn shimmed_path(home: &Home, os: &str) -> std::ffi::OsString {
     .unwrap()
 }
 
-/// The line a macOS run prints after bootstrapping the agent.
-const FIREWALL_POINTER: &str = "If macOS asks whether Python may accept incoming connections, allow it, or the LAN interface stays silent (AutoInterface: 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected.";
-
 /// Tests that bind or probe 127.0.0.1:4242 run one at a time; the test threads are
 /// otherwise parallel and one test's listener would answer another's readiness probe.
 /// The systemd scenarios (Linux) and the launchd real run reach the readiness wait
@@ -231,15 +231,15 @@ fn rows_bash() -> Option<PathBuf> {
 }
 
 /// The interpreter `pinned`, a value of `COYOTE_TEST_BASH`, selects: that path when it is
-/// set and not empty (it must exist), else the `bash` on PATH. `None`, after printing
+/// set and not empty (it must be a file), else the `bash` on PATH. `None`, after printing
 /// `skipping:`, when it is unset or empty and there is no bash on PATH.
 fn bash_from(pinned: Option<OsString>) -> Option<PathBuf> {
     match pinned.filter(|path| !path.is_empty()) {
         Some(path) => {
             let path = PathBuf::from(path);
             assert!(
-                path.exists(),
-                "COYOTE_TEST_BASH is {}, which does not exist",
+                path.is_file(),
+                "COYOTE_TEST_BASH is {}, which is not a file",
                 path.display()
             );
             Some(path)
@@ -280,17 +280,43 @@ fn relay_rows(test: &str) -> Vec<Outcome> {
 
 fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     let name = case.name;
+    assert!(
+        case.states_an_outcome() || RESIDUAL_CHECK_ROWS.contains(&name),
+        "{name}: the row states nothing about stdout, stderr or the HOME; give it an expectation, or list it in RESIDUAL_CHECK_ROWS if its test checks the outcome"
+    );
     let home = Home::new(name);
+    let config = home.path().join(case.seed_at.relative());
+    let fill = |text: &str| {
+        text.replace("{home}", &home.path().display().to_string())
+            .replace("{config}", &config.display().to_string())
+            .replace("{bin_dir}", &home.bin_dir().display().to_string())
+            .replace("{tools}", &home.path().join("tools").display().to_string())
+            .replace("{repo}", &repo_root().display().to_string())
+            .replace("{uid}", current_uid())
+    };
     if case.seed_rnsd {
         home.seed_rnsd();
     }
-    let config = home.path().join(case.seed_at.relative());
     if let Some(text) = &case.seed_config {
         write_with_parents(&config, &text.render());
     }
     for (relative, text) in case.seed_files {
-        write_with_parents(&home.path().join(relative), text);
+        write_with_parents(&home.path().join(relative), &fill(text));
     }
+    for (relative, text) in case.seed_scripts {
+        let file = home.path().join(relative);
+        write_with_parents(&file, &fill(text));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (relative, target) in case.seed_links {
+        let link = home.path().join(relative);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(fill(target), link).unwrap();
+    }
+    assert!(
+        case.path_after_tools.is_empty() || matches!(case.tools, ToolPath::Only { .. }),
+        "{name}: path_after_tools follows the ToolPath::Only tools, and the row has none"
+    );
     let path = match case.tools {
         ToolPath::Inherited => None,
         ToolPath::Shimmed { os } => Some(shimmed_path(&home, os)),
@@ -304,18 +330,14 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
                 fs::write(&log, "").unwrap();
             }
             for fake in fakes {
-                tools.fake(fake.name, &log, fake.body);
+                tools.fake(fake.name, &log, &fill(fake.body));
             }
-            Some(tools.path().as_os_str().to_owned())
+            let after = case
+                .path_after_tools
+                .iter()
+                .map(|dir| home.path().join(dir));
+            Some(env::join_paths(std::iter::once(tools.path().to_path_buf()).chain(after)).unwrap())
         }
-    };
-    let fill = |text: &str| {
-        text.replace("{home}", &home.path().display().to_string())
-            .replace("{config}", &config.display().to_string())
-            .replace("{bin_dir}", &home.bin_dir().display().to_string())
-            .replace("{tools}", &home.path().join("tools").display().to_string())
-            .replace("{repo}", &repo_root().display().to_string())
-            .replace("{uid}", current_uid())
     };
     let command = |flags: &[&str]| {
         let args: Vec<String> = flags.iter().map(|flag| fill(flag)).collect();
@@ -347,13 +369,14 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     if matches!(case.tools, ToolPath::Only { fakes, .. } if !fakes.is_empty()) {
         fs::write(home.path().join("calls.log"), "").unwrap();
     }
-    let kept: Vec<(PathBuf, Vec<u8>)> = case
+    let kept: Vec<(PathBuf, Vec<u8>, SystemTime)> = case
         .unchanged_files
         .iter()
         .map(|relative| {
             let file = home.path().join(relative);
             let bytes = fs::read(&file).unwrap_or_else(|e| panic!("{name}: {relative}: {e}"));
-            (file, bytes)
+            let modified = fs::metadata(&file).unwrap().modified().unwrap();
+            (file, bytes, modified)
         })
         .collect();
     let entries_before = home.entries();
@@ -362,9 +385,13 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     let (code, stdout, stderr) = run(&mut command(case.flags_sh));
     let elapsed = started.elapsed();
 
-    assert_eq!(
-        code, case.exit,
-        "{name}: stdout:\n{stdout}\nstderr:\n{stderr}"
+    let timed_out = case.readiness_may_time_out
+        && code == 3
+        && stderr.contains("did not open 127.0.0.1:4242 within 1s");
+    assert!(
+        code == case.exit || timed_out,
+        "{name}: exit {code}, expected {}: stdout:\n{stdout}\nstderr:\n{stderr}",
+        case.exit
     );
     for needle in case.stdout_substrings.iter().map(|needle| fill(needle)) {
         assert!(
@@ -412,11 +439,17 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     if case.stderr_empty {
         assert!(stderr.is_empty(), "{name}: stderr is not empty:\n{stderr}");
     }
-    for (file, bytes) in &kept {
+    for (file, bytes, modified) in &kept {
         assert_eq!(
             &fs::read(file).unwrap(),
             bytes,
             "{name}: the run changed {}",
+            file.display()
+        );
+        assert_eq!(
+            &fs::metadata(file).unwrap().modified().unwrap(),
+            modified,
+            "{name}: the run rewrote {}",
             file.display()
         );
     }
@@ -532,6 +565,36 @@ fn an_empty_pinned_interpreter_falls_back_to_the_bash_on_path() {
 fn a_pinned_interpreter_that_does_not_exist_panics() {
     let dir = Home::new("pinned-bash-missing");
     bash_from(Some(dir.path().join("no-such-bash").into_os_string()));
+}
+
+#[test]
+#[should_panic(expected = "COYOTE_TEST_BASH is")]
+fn a_pinned_interpreter_that_is_a_directory_panics() {
+    let dir = Home::new("pinned-bash-dir");
+    bash_from(Some(dir.path().as_os_str().to_owned()));
+}
+
+/// A row with only an exit code to check is refused before anything runs, so a row
+/// whose expectations were lost cannot pass by exiting 0.
+#[test]
+#[should_panic(expected = "states-nothing: the row states nothing")]
+fn a_row_that_states_nothing_beyond_its_exit_code_is_refused() {
+    static STATES_NOTHING: RelayCase = RelayCase {
+        test: "a_row_that_states_nothing_beyond_its_exit_code_is_refused",
+        name: "states-nothing",
+        ..BLANK
+    };
+    run_case(Path::new("bash"), &STATES_NOTHING);
+}
+
+#[test]
+fn every_residual_check_row_is_a_row() {
+    for name in RESIDUAL_CHECK_ROWS {
+        assert!(
+            CASES.iter().any(|case| case.name == *name),
+            "RESIDUAL_CHECK_ROWS names {name}, which is no row in CASES"
+        );
+    }
 }
 
 #[test]
@@ -1035,43 +1098,15 @@ fn without_uv_pipx_or_a_new_enough_python_it_exits_2_before_touching_the_home() 
 #[cfg(target_os = "linux")]
 #[test]
 fn the_linux_dry_run_plans_a_user_unit_with_the_absolute_rnsd_and_writes_nothing() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("systemd");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.fake("systemctl", &log, "exit 0");
-
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let unit = home.config_home().join("systemd/user/coyote-rnsd.service");
-    for needle in [
-        &format!("ExecStart=\"{}/rnsd\"", home.bin_dir().display()),
-        "Environment=PYTHONUNBUFFERED=1",
-        "Restart=on-failure",
-        "RestartSec=5",
-        "WantedBy=default.target",
-        "enable-linger",
-        "journalctl --user -u coyote-rnsd",
-        "Would run: systemctl --user daemon-reload && systemctl --user enable --now coyote-rnsd",
-        &unit.display().to_string(),
-    ] {
-        assert!(out.contains(needle), "plan lacks {needle:?}:\n{out}");
+    for outcome in
+        relay_rows("the_linux_dry_run_plans_a_user_unit_with_the_absolute_rnsd_and_writes_nothing")
+    {
+        let calls = outcome.calls();
+        assert!(
+            !calls.contains("daemon-reload") && !calls.contains("enable"),
+            "a dry run only probes systemctl:\n{calls}"
+        );
     }
-    assert!(
-        !out.contains("ExecStart=rnsd"),
-        "the unit must not rely on systemd's fixed search path:\n{out}"
-    );
-    assert!(
-        !home.config_home().exists() && !home.path().join(".reticulum").exists(),
-        "the service dry run created files: {:?}",
-        home.entries()
-    );
-    let calls = recorded(&log);
-    assert!(
-        !calls.contains("daemon-reload") && !calls.contains("enable"),
-        "a dry run only probes systemctl:\n{calls}"
-    );
 }
 
 #[test]
@@ -1094,111 +1129,49 @@ fn root_is_a_usage_error_unless_allowed() {
 /// that a second run reuses the shim without reinstalling.
 #[test]
 fn without_uv_or_pipx_a_venv_lands_under_the_config_dir_behind_an_exec_shim() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("venv");
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    // The copy placed at <venv>/bin/python serves the pip step, so the body keys on
-    // the subcommand, never on which copy is running.
-    tools.fake(
-        "python3",
-        &log,
-        r#"case "$1 $2" in
-  "-c "*) exit 0 ;;
-  "-m venv") d="$3"; mkdir -p "$d/bin"; cp "$0" "$d/bin/python"; chmod 755 "$d/bin/python"; exit 0 ;;
-  "-m pip") printf '#!/bin/sh\necho rnsd 9.9.9\n' > "$(dirname "$0")/rnsd"; chmod 755 "$(dirname "$0")/rnsd"; exit 0 ;;
-esac
-exit 1"#,
-    );
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run", "--version", "0.9.6"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let venv = home.config_home().join("coyote/mesh/rns-venv");
-    assert!(
-        out.contains(&format!(
-            "Install: {}/python3 -m venv \"{}\" && pip install \"rns==0.9.6\"",
-            tools.path().display(),
-            venv.display()
-        )),
-        "the plan names the venv rung, the venv path and the overridden spec:\n{out}"
-    );
-    assert!(!venv.exists(), "a dry run started the venv");
-    assert_eq!(
-        recorded(&log).matches("python3 -m").count(),
-        0,
-        "{}",
-        recorded(&log)
-    );
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--version", "0.9.6"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(venv.join("bin/rnsd").is_file(), "no rnsd in the venv");
-    let calls = recorded(&log);
-    assert!(
-        calls.contains(&format!("python3 -m venv {}", venv.display())),
-        "{calls}"
-    );
-    assert!(
-        calls.contains("python3 -m pip install --quiet rns==0.9.6"),
-        "pip must be asked for exactly the pinned-or-overridden spec:\n{calls}"
-    );
-    let shim = home.bin_dir().join("rnsd");
-    assert!(
-        shim.is_file() && !shim.symlink_metadata().unwrap().file_type().is_symlink(),
-        "the shim is a regular file, not a link into the venv"
-    );
-    assert_eq!(mode_of(&shim), 0o755);
-    assert_eq!(
-        fs::read_to_string(&shim).unwrap(),
-        format!("#!/bin/sh\nexec \"{}/bin/rnsd\" \"$@\"\n", venv.display()),
-        "the shim execs the venv's rnsd with the caller's arguments"
-    );
-    assert_eq!(
-        names_in(&home.bin_dir()),
-        vec!["rnsd".to_string()],
-        "the atomic shim write left a temp file in BIN_DIR"
-    );
-    assert!(
-        out.contains("rnsd ready:") && out.contains("(rnsd 9.9.9)"),
-        "{out}"
-    );
-    assert!(
-        out.contains(&format!(
-            "Note: {} is not in PATH",
-            home.bin_dir().display()
-        )),
-        "{out}"
-    );
-    assert!(
-        out.contains(&format!(
-            "export PATH=\"{}:$PATH\"",
-            home.bin_dir().display()
-        )),
-        "{out}"
-    );
-    assert!(home.reticulum_config().is_file());
-
-    let shim_before = fs::read(&shim).unwrap();
-    let calls_before = recorded(&log);
-    let (code, out, _) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0);
-    assert!(out.contains("rnsd already installed"), "{out}");
-    assert_eq!(
-        fs::read(&shim).unwrap(),
-        shim_before,
-        "the second run rewrote the shim"
-    );
-    assert_eq!(
-        recorded(&log),
-        calls_before,
-        "the second run must not call python again: the working shim is reused"
-    );
+    for outcome in
+        relay_rows("without_uv_or_pipx_a_venv_lands_under_the_config_dir_behind_an_exec_shim")
+    {
+        let home = &outcome.home;
+        let venv = home.config_home().join("coyote/mesh/rns-venv");
+        let shim = home.bin_dir().join("rnsd");
+        let calls = outcome.calls();
+        match outcome.case.name {
+            "venv-dry" => assert_eq!(calls.matches("python3 -m").count(), 0, "{calls}"),
+            "venv" => {
+                assert!(venv.join("bin/rnsd").is_file(), "no rnsd in the venv");
+                assert!(
+                    calls.contains(&format!("python3 -m venv {}", venv.display())),
+                    "{calls}"
+                );
+                assert!(
+                    calls.contains("python3 -m pip install --quiet rns==0.9.6"),
+                    "pip must be asked for exactly the pinned-or-overridden spec:\n{calls}"
+                );
+                assert!(
+                    shim.is_file() && !shim.symlink_metadata().unwrap().file_type().is_symlink(),
+                    "the shim is a regular file, not a link into the venv"
+                );
+                assert_eq!(mode_of(&shim), 0o755);
+                assert_eq!(
+                    fs::read_to_string(&shim).unwrap(),
+                    format!("#!/bin/sh\nexec \"{}/bin/rnsd\" \"$@\"\n", venv.display()),
+                    "the shim execs the venv's rnsd with the caller's arguments"
+                );
+                assert_eq!(
+                    names_in(&home.bin_dir()),
+                    vec!["rnsd".to_string()],
+                    "the atomic shim write left a temp file in BIN_DIR"
+                );
+                assert!(home.reticulum_config().is_file());
+            }
+            "venv-again" => assert_eq!(
+                calls, "",
+                "the second run must not call python again: the working shim is reused"
+            ),
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+    }
 }
 
 /// The pipx rung, hermetically, and the ladder's order above it: pipx is used only
@@ -1206,90 +1179,34 @@ exit 1"#,
 /// stops the run at exit 2 before any config is written.
 #[test]
 fn pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits_2() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("pipx");
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    let pipx_bin = home.path().join(".local/bin");
-    tools.fake(
-        "pipx",
-        &log,
-        &format!(
-            r#"case "$1" in
-  environment) echo "{bin}"; exit 0 ;;
-  install) mkdir -p "{bin}"; printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{bin}/rnsd"; chmod 755 "{bin}/rnsd"; exit 0 ;;
-esac
-exit 1"#,
-            bin = pipx_bin.display()
-        ),
-    );
-
-    let (code, out, _) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0);
-    assert!(
-        out.contains("Install: pipx install \"rns==1.5.2\""),
-        "{out}"
-    );
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let calls = recorded(&log);
-    assert!(calls.contains("pipx install rns==1.5.2"), "{calls}");
-    assert!(
-        !calls.contains("ensurepath"),
-        "pipx ensurepath edits rc files and must only be suggested:\n{calls}"
-    );
-    assert!(
-        out.contains("'pipx ensurepath'"),
-        "the hint is printed:\n{out}"
-    );
-    let shim = home.bin_dir().join("rnsd");
-    assert_eq!(
-        fs::read_link(&shim).unwrap(),
-        pipx_bin.join("rnsd"),
-        "BIN_DIR/rnsd links to the rnsd pipx installed"
-    );
-    assert!(out.contains("rnsd ready:"), "{out}");
-    for rc in [".bashrc", ".profile", ".zshrc", ".bash_profile"] {
-        assert!(!home.path().join(rc).exists(), "{rc} was created");
+    for outcome in relay_rows(
+        "pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits_2",
+    ) {
+        let calls = outcome.calls();
+        match outcome.case.name {
+            "pipx" => {
+                assert!(calls.contains("pipx install rns==1.5.2"), "{calls}");
+                assert!(
+                    !calls.contains("ensurepath"),
+                    "pipx ensurepath edits rc files and must only be suggested:\n{calls}"
+                );
+                assert_eq!(
+                    fs::read_link(outcome.home.bin_dir().join("rnsd")).unwrap(),
+                    outcome.home.path().join(".local/bin/rnsd"),
+                    "BIN_DIR/rnsd links to the rnsd pipx installed"
+                );
+            }
+            // uv first: with both present the plan names uv, and when uv then fails the
+            // run stops at exit 2 with nothing written, so a half-install never gets a
+            // config.
+            "uv-fails" => assert!(
+                calls.contains("uv tool install --python 3.12 rns==1.5.2"),
+                "{calls}"
+            ),
+            "pipx-dry" | "uv-fails-dry" => {}
+            other => panic!("{other}: no residual check is written for this row"),
+        }
     }
-
-    // uv first: with both present the plan names uv, and when uv then fails the run
-    // stops at exit 2 with nothing written, so a half-install never gets a config.
-    let other = Home::new("uv-fails");
-    let other_log = other.path().join("calls.log");
-    let other_tools = Tools::new(&other);
-    other_tools
-        .fake("pipx", &other_log, "exit 1")
-        .fake("uv", &other_log, "exit 1");
-    let (code, out, _) = run(other
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", other_tools.path()));
-    assert_eq!(code, 0);
-    assert!(
-        out.contains("Install: uv tool install --python 3.12 \"rns==1.5.2\""),
-        "uv outranks pipx:\n{out}"
-    );
-    let (code, out, err) = run(other
-        .relay(&bash, &["--no-service"])
-        .env("PATH", other_tools.path()));
-    assert_eq!(code, 2, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(err.contains("uv tool install failed"), "{err}");
-    assert!(
-        recorded(&other_log).contains("uv tool install --python 3.12 rns==1.5.2"),
-        "{}",
-        recorded(&other_log)
-    );
-    assert!(
-        !other.reticulum_config().exists(),
-        "a failed install must not be followed by the config write"
-    );
-    assert!(!other.bin_dir().exists(), "BIN_DIR was created for nothing");
-    assert!(!out.contains("Wrote"), "{out}");
 }
 
 /// A real Linux run on a host without a user session bus (ssh into a headless box,
@@ -1299,22 +1216,18 @@ exit 1"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing_waited_for() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("no-bus");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.fake("systemctl", &log, "exit 1");
-
-    let started = std::time::Instant::now();
-    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
-    let elapsed = started.elapsed();
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let outcomes = relay_rows(
+        "without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing_waited_for",
+    );
+    let Some(outcome) = row(&outcomes, "no-bus") else {
+        return;
+    };
+    let home = &outcome.home;
+    let elapsed = outcome.elapsed;
     assert!(
-        elapsed < std::time::Duration::from_secs(10),
+        elapsed < Duration::from_secs(10),
         "no service was started, so nothing may wait for the port (took {elapsed:?})"
     );
-
     let unit = home.config_home().join("systemd/user/coyote-rnsd.service");
     let expected = format!(
         "[Unit]\nDescription=Reticulum daemon for Coyote mesh\nAfter=network.target\n\n[Service]\nExecStart=\"{}/rnsd\" --config \"{}/.reticulum\"\nEnvironment=PYTHONUNBUFFERED=1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
@@ -1328,59 +1241,11 @@ fn without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing
         vec!["coyote-rnsd.service".to_string()],
         "the atomic unit write left a temp file behind"
     );
-    for needle in [
-        &format!("Wrote {}", unit.display()),
-        "No user session bus",
-        "systemctl --user daemon-reload && systemctl --user enable --now coyote-rnsd",
-        "enable-linger",
-        "journalctl --user -u coyote-rnsd",
-        "Firewall:",
-    ] {
-        assert!(out.contains(needle), "run lacks {needle:?}:\n{out}");
-    }
-    assert!(!out.contains("Waiting for rnsd"), "{out}");
-    let calls = recorded(&log);
+    let calls = outcome.calls();
     assert!(
         !calls.contains("daemon-reload") && !calls.contains("enable"),
         "with no bus, systemctl is only probed, never asked to act:\n{calls}"
     );
-
-    let before = fs::read(&unit).unwrap();
-    let mtime = fs::metadata(&unit).unwrap().modified().unwrap();
-    let (code, out, _) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
-    assert_eq!(code, 0);
-    assert!(
-        out.contains(&format!(
-            "{} already present with this content",
-            unit.display()
-        )),
-        "{out}"
-    );
-    assert_eq!(fs::read(&unit).unwrap(), before);
-    assert_eq!(
-        fs::metadata(&unit).unwrap().modified().unwrap(),
-        mtime,
-        "the second run rewrote an identical unit"
-    );
-    assert!(
-        out.contains(&format!(
-            "{} is the one this script wrote (already there); not touched",
-            home.reticulum_config().display()
-        )),
-        "{out}"
-    );
-    assert!(
-        !out.contains("Make sure it carries these settings and stanzas"),
-        "a re-run on the script's own config prints no stanzas to merge:\n{out}"
-    );
-
-    // The dry run against a present, identical unit says so and writes nothing new.
-    let entries = home.entries();
-    let (code, out, _) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0);
-    assert!(out.contains("already present with this content"), "{out}");
-    assert!(out.contains("No user session bus here"), "{out}");
-    assert_eq!(home.entries(), entries);
 }
 
 /// The launchd plan is a property list a Mac will load: parsed with plistlib, it
@@ -1440,99 +1305,24 @@ print(json.dumps(d, sort_keys=True))"#,
 /// printed around in silence, one with it earns the warning.
 #[test]
 fn an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("path-reuse");
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .fake("uv", &log, "exit 0")
-        .fake("rnsd", &log, "echo 'rnsd 1.5.2'");
-    let real = tools.path().join("rnsd");
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "Install: reuse {} (already works)",
-            real.display()
-        )),
-        "the plan names the rnsd found on PATH:\n{out}"
-    );
-    assert!(!home.bin_dir().exists(), "a dry run created BIN_DIR");
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let shim = home.bin_dir().join("rnsd");
+    let outcomes = relay_rows("an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs");
+    let Some(outcome) = row(&outcomes, "rnsd-on-path") else {
+        return;
+    };
+    let shim = outcome.home.bin_dir().join("rnsd");
     assert!(
         shim.symlink_metadata().unwrap().file_type().is_symlink(),
         "an rnsd that lives elsewhere is linked, not copied, into BIN_DIR"
     );
     assert_eq!(
         fs::read_link(&shim).unwrap(),
-        real,
+        outcome.home.path().join("tools/rnsd"),
         "the link must point at the PATH rnsd"
     );
-    assert!(
-        out.contains(&format!("Linked {} -> {}", shim.display(), real.display())),
-        "{out}"
-    );
-    let calls = recorded(&log);
+    let calls = outcome.calls();
     assert!(
         !calls.contains("uv "),
         "uv must not be invoked when a working rnsd is already on PATH:\n{calls}"
-    );
-    assert!(!out.contains("Installing"), "{out}");
-    assert!(
-        out.contains("Firewall: AutoInterface listens for LAN peers"),
-        "the freshly written config enables an AutoInterface, so the warning is due:\n{out}"
-    );
-
-    // An existing config without an AutoInterface: printed around, no firewall talk.
-    let config = home.reticulum_config();
-    fs::write(
-        &config,
-        "[reticulum]\nenable_transport = True\n[interfaces]\n  [[Loop]]\n    type = TCPServerInterface\n    enabled = Yes\n    listen_ip = 127.0.0.1\n    listen_port = 4242\n",
-    )
-    .unwrap();
-    let before = fs::read(&config).unwrap();
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(out.contains("already exists, not touched"), "{out}");
-    assert!(
-        !out.contains("Firewall:"),
-        "no AutoInterface in the existing config means no firewall warning:\n{out}"
-    );
-    assert_eq!(
-        fs::read(&config).unwrap(),
-        before,
-        "the existing config was rewritten"
-    );
-
-    // The same file with an AutoInterface: the warning comes back, the file still untouched.
-    fs::write(
-        &config,
-        format!("{SERVES_COYOTE}  [[LAN]]\n    type = AutoInterface\n"),
-    )
-    .unwrap();
-    let before = fs::read(&config).unwrap();
-    let (code, out, _) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0);
-    assert!(
-        out.contains("Firewall: AutoInterface listens for LAN peers"),
-        "{out}"
-    );
-    assert_eq!(
-        fs::read(&config).unwrap(),
-        before,
-        "the existing config was rewritten"
     );
 }
 
@@ -1721,42 +1511,17 @@ fn an_unchanged_service_is_left_alone_a_changed_unit_is_restarted_and_a_squatter
 #[cfg(target_os = "linux")]
 #[test]
 fn a_linux_dry_run_over_a_stale_unit_and_an_active_service_announces_the_restart() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("stale-dry");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.fake("systemctl", &log, "exit 0");
-    let unit = home.config_home().join("systemd/user/coyote-rnsd.service");
-    fs::create_dir_all(unit.parent().unwrap()).unwrap();
-    fs::write(&unit, "[Unit]\nDescription=stale\n").unwrap();
-    fs::write(&log, "").unwrap();
-    let before = home.entries();
-
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    for needle in [
-        &format!("Would write {}:", unit.display()),
-        "Description=Reticulum daemon for Coyote mesh",
-        "Would run: systemctl --user daemon-reload && systemctl --user restart coyote-rnsd",
-    ] {
-        assert!(out.contains(needle), "plan lacks {needle:?}:\n{out}");
+    for outcome in
+        relay_rows("a_linux_dry_run_over_a_stale_unit_and_an_active_service_announces_the_restart")
+    {
+        let calls = outcome.calls();
+        assert!(
+            !calls.contains("daemon-reload")
+                && !calls.contains("enable")
+                && !calls.contains("restart"),
+            "a dry run only probes systemctl:\n{calls}"
+        );
     }
-    assert!(
-        !out.contains("nothing to do") && !out.contains("not restarted"),
-        "{out}"
-    );
-    assert_eq!(home.entries(), before, "the dry run changed the home");
-    assert_eq!(
-        fs::read_to_string(&unit).unwrap(),
-        "[Unit]\nDescription=stale\n",
-        "the dry run rewrote the unit"
-    );
-    let calls = recorded(&log);
-    assert!(
-        !calls.contains("daemon-reload") && !calls.contains("enable") && !calls.contains("restart"),
-        "a dry run only probes systemctl:\n{calls}"
-    );
 }
 
 /// A stale unit whose service is not active is written and enabled, never restarted:
@@ -1766,63 +1531,22 @@ fn a_linux_dry_run_over_a_stale_unit_and_an_active_service_announces_the_restart
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stale_unit_whose_service_is_inactive_is_enabled_and_not_restarted() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("stale-inactive");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.fake(
-        "systemctl",
-        &log,
-        "case \"$*\" in *is-active*) exit 3 ;; esac\nexit 0",
-    );
-    let unit = home.config_home().join("systemd/user/coyote-rnsd.service");
-    fs::create_dir_all(unit.parent().unwrap()).unwrap();
-    fs::write(&unit, "[Unit]\nDescription=stale\n").unwrap();
-    fs::write(&log, "").unwrap();
-    let before = home.entries();
-
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!("Would write {}:", unit.display()))
-            && out.contains(
-                "Would run: systemctl --user daemon-reload && systemctl --user enable --now coyote-rnsd (unless already active)"
-            ),
-        "{out}"
-    );
-    assert!(
-        !out.contains("systemctl --user restart"),
-        "an inactive service has nothing to restart:\n{out}"
-    );
-    assert_eq!(home.entries(), before, "the dry run changed the home");
-    assert_eq!(
-        fs::read_to_string(&unit).unwrap(),
-        "[Unit]\nDescription=stale\n"
-    );
-
-    fs::write(&log, "").unwrap();
-    let (code, out, err) = run(home
-        .relay(&bash, &[])
-        .env("PATH", tools.path())
-        .env("COYOTE_MESH_READY_TIMEOUT", "1"));
-    assert!(
-        code == 0 || (code == 3 && err.contains("did not open 127.0.0.1:4242 within 1s")),
-        "only the readiness wait may fail here, code {code}:\nstdout:\n{out}\nstderr:\n{err}"
-    );
-    assert!(
-        out.contains(&format!("Wrote {}", unit.display()))
-            && out.contains("Enabled and started coyote-rnsd"),
-        "{out}"
-    );
-    assert!(!out.contains("Restarting coyote-rnsd"), "{out}");
+    let outcomes =
+        relay_rows("a_stale_unit_whose_service_is_inactive_is_enabled_and_not_restarted");
+    let Some(outcome) = row(&outcomes, "stale-unit-inactive") else {
+        return;
+    };
+    let unit = outcome
+        .home
+        .config_home()
+        .join("systemd/user/coyote-rnsd.service");
     assert!(
         fs::read_to_string(&unit)
             .unwrap()
             .contains("Description=Reticulum daemon for Coyote mesh"),
         "the stale unit was not rewritten"
     );
-    let calls = recorded(&log);
+    let calls = outcome.calls();
     assert!(
         calls.contains("systemctl --user daemon-reload\n")
             && calls.contains("systemctl --user enable --now coyote-rnsd\n"),
@@ -1840,52 +1564,31 @@ fn a_stale_unit_whose_service_is_inactive_is_enabled_and_not_restarted() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_restart_that_fails_after_the_daemon_reload_exits_3_with_the_manual_remedy() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("restart-fails");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools.fake(
-        "systemctl",
-        &log,
-        "case \"$*\" in *restart*) exit 1 ;; esac\nexit 0",
-    );
-    let unit = home.config_home().join("systemd/user/coyote-rnsd.service");
-    fs::create_dir_all(unit.parent().unwrap()).unwrap();
-    fs::write(&unit, "[Unit]\nDescription=stale\n").unwrap();
-    fs::write(&log, "").unwrap();
-
-    let (code, out, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
-    assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        err.contains(
-            "systemctl --user restart coyote-rnsd failed and the service may be stopped; check: systemctl --user status coyote-rnsd, then run: systemctl --user restart coyote-rnsd"
-        ),
-        "{err}"
-    );
-    assert!(
-        out.contains("Restarting coyote-rnsd so the new unit takes effect..."),
-        "{out}"
-    );
-    assert!(!out.contains("rnsd is listening"), "{out}");
-    assert!(!out.contains("Enabled and started"), "{out}");
-    assert!(
-        fs::read_to_string(&unit)
-            .unwrap()
-            .contains("Description=Reticulum daemon for Coyote mesh"),
-        "the changed unit was not rewritten"
-    );
-    let calls = recorded(&log);
-    let reload = calls
-        .find("systemctl --user daemon-reload\n")
-        .expect("daemon-reload ran");
-    let restart = calls
-        .find("systemctl --user restart coyote-rnsd\n")
-        .expect("the restart was attempted");
-    assert!(
-        reload < restart,
-        "the daemon-reload must precede the restart:\n{calls}"
-    );
+    for outcome in
+        relay_rows("a_restart_that_fails_after_the_daemon_reload_exits_3_with_the_manual_remedy")
+    {
+        let unit = outcome
+            .home
+            .config_home()
+            .join("systemd/user/coyote-rnsd.service");
+        assert!(
+            fs::read_to_string(&unit)
+                .unwrap()
+                .contains("Description=Reticulum daemon for Coyote mesh"),
+            "the changed unit was not rewritten"
+        );
+        let calls = outcome.calls();
+        let reload = calls
+            .find("systemctl --user daemon-reload\n")
+            .expect("daemon-reload ran");
+        let restart = calls
+            .find("systemctl --user restart coyote-rnsd\n")
+            .expect("the restart was attempted");
+        assert!(
+            reload < restart,
+            "the daemon-reload must precede the restart:\n{calls}"
+        );
+    }
 }
 
 /// The Darwin twin: a loaded agent whose plist on disk is stale is told the bootout,
@@ -1903,34 +1606,6 @@ fn a_darwin_dry_run_over_a_stale_plist_and_a_loaded_agent_announces_the_reload()
         );
     }
 }
-
-/// A `launchctl` that behaves like launchd: `print` answers 0 while the agent is loaded,
-/// `bootstrap` fails with an I/O error while it is, and `bootout` only starts an unload
-/// that `print` reports finished after a few more probes. `bootstrap` keeps the plist it
-/// loaded. `LAUNCHCTL_WHOSE_BOOTSTRAP_FAILS_AFTER_THE_UNLOAD` in `support::relay_cases`
-/// copies its `print` and `bootout` arms, so a change to them goes to both.
-const LAUNCHCTL_LIKE_LAUNCHD: &str = r#"case "$1" in
-  print)
-    if [ -f "$HOME/launchd.unloading" ]; then
-      left=$(($(cat "$HOME/launchd.unloading") - 1))
-      if [ "$left" -le 0 ]; then
-        rm -f "$HOME/launchd.unloading" "$HOME/launchd.loaded"
-        exit 1
-      fi
-      echo "$left" > "$HOME/launchd.unloading"
-      exit 0
-    fi
-    [ -f "$HOME/launchd.loaded" ] && exit 0
-    exit 1 ;;
-  bootout) echo 3 > "$HOME/launchd.unloading"; exit 0 ;;
-  bootstrap)
-    if [ -f "$HOME/launchd.loaded" ]; then
-      echo 'Bootstrap failed: 5: Input/output error' >&2
-      exit 5
-    fi
-    cp "$3" "$HOME/launchd.loaded"; exit 0 ;;
-esac
-exit 1"#;
 
 /// The launchd real run against a `launchctl` that behaves like launchd: an unloaded
 /// agent is bootstrapped once; the next run leaves the loaded agent and the unchanged
@@ -2202,92 +1877,37 @@ fn a_darwin_bootstrap_that_fails_after_the_unload_exits_3_with_the_manual_remedy
 /// depends on the host and the service step under test is decided before it.
 #[test]
 fn a_darwin_stale_plist_whose_agent_is_not_loaded_is_bootstrapped_without_a_bootout() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("launchd-stale-unloaded");
-    let rnsd = home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .uname_answering("Darwin")
-        .fake("launchctl", &log, LAUNCHCTL_LIKE_LAUNCHD);
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
-    fs::create_dir_all(plist.parent().unwrap()).unwrap();
-    fs::write(&plist, "<plist>stale</plist>\n").unwrap();
-    fs::write(&log, "").unwrap();
     let uid = current_uid();
-
-    let (code, out, err) = run(home
-        .relay(&bash, &[])
-        .env("PATH", tools.path())
-        .env("COYOTE_MESH_READY_TIMEOUT", "1"));
-    assert!(
-        code == 0 || (code == 3 && err.contains("did not open 127.0.0.1:4242 within 1s")),
-        "only the readiness wait may fail here, code {code}:\nstdout:\n{out}\nstderr:\n{err}"
-    );
-    for needle in [
-        &format!("Wrote {}", plist.display()),
-        "Bootstrapped com.coyote.rnsd",
-        FIREWALL_POINTER,
-    ] {
-        assert!(out.contains(needle), "{needle:?} missing:\n{out}");
+    for outcome in relay_rows(
+        "a_darwin_stale_plist_whose_agent_is_not_loaded_is_bootstrapped_without_a_bootout",
+    ) {
+        let home = &outcome.home;
+        let plist = home
+            .path()
+            .join("Library/LaunchAgents/com.coyote.rnsd.plist");
+        let calls = outcome.calls();
+        assert!(
+            !calls.contains("bootout"),
+            "an agent that is not loaded has nothing to boot out:\n{calls}"
+        );
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| *line == format!("launchctl bootstrap gui/{uid} {}", plist.display()))
+                .count(),
+            1,
+            "{calls}"
+        );
+        let loaded = fs::read_to_string(home.path().join("launchd.loaded")).unwrap();
+        assert!(
+            loaded.contains(&format!(
+                "<string>{}</string>",
+                home.bin_dir().join("rnsd").display()
+            )),
+            "launchd did not end up with the rewritten plist:\n{loaded}"
+        );
     }
-    assert!(!out.contains("Restarting the rnsd agent"), "{out}");
-    assert!(!out.contains("Would "), "{out}");
-    assert!(!err.contains("Bootstrap failed"), "{err}");
-    let calls = recorded(&log);
-    assert!(
-        !calls.contains("bootout"),
-        "an agent that is not loaded has nothing to boot out:\n{calls}"
-    );
-    assert_eq!(
-        calls
-            .lines()
-            .filter(|line| *line == format!("launchctl bootstrap gui/{uid} {}", plist.display()))
-            .count(),
-        1,
-        "{calls}"
-    );
-    let loaded = fs::read_to_string(home.path().join("launchd.loaded")).unwrap();
-    assert!(
-        loaded.contains(&format!("<string>{}</string>", rnsd.display())),
-        "launchd did not end up with the rewritten plist:\n{loaded}"
-    );
 }
-
-/// Like `LAUNCHCTL_LIKE_LAUNCHD`, with the number of `print` probes an unload takes read
-/// from `$HOME/unload.after` so a test can place the unload exactly at the poll's bound,
-/// and a `bootout` that reports the unload as still in progress (launchd's status 36)
-/// while `$HOME/bootout.slow` exists.
-const LAUNCHCTL_UNLOADING_AFTER: &str = r#"case "$1" in
-  print)
-    if [ -f "$HOME/launchd.unloading" ]; then
-      left=$(($(cat "$HOME/launchd.unloading") - 1))
-      if [ "$left" -le 0 ]; then
-        rm -f "$HOME/launchd.unloading" "$HOME/launchd.loaded"
-        exit 1
-      fi
-      echo "$left" > "$HOME/launchd.unloading"
-      exit 0
-    fi
-    [ -f "$HOME/launchd.loaded" ] && exit 0
-    exit 1 ;;
-  bootout)
-    cat "$HOME/unload.after" > "$HOME/launchd.unloading"
-    if [ -f "$HOME/bootout.slow" ]; then
-      echo 'Boot-out failed: 36: Operation now in progress' >&2
-      exit 36
-    fi
-    exit 0 ;;
-  bootstrap)
-    if [ -f "$HOME/launchd.loaded" ]; then
-      echo 'Bootstrap failed: 5: Input/output error' >&2
-      exit 5
-    fi
-    cp "$3" "$HOME/launchd.loaded"; exit 0 ;;
-esac
-exit 1"#;
 
 /// The unload poll is twenty 0.25 s steps, so the 21st `launchctl print` after `bootout`
 /// is the last one allowed to still find the agent gone: an unload seen there is
@@ -2386,73 +2006,43 @@ fn the_unload_poll_bootstraps_on_its_last_allowed_probe_and_gives_up_one_later()
 /// the stale-plist case above.
 #[test]
 fn a_darwin_bootout_that_reports_the_unload_still_in_progress_does_not_abort_the_reload() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("launchd-bootout-36");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .uname_answering("Darwin")
-        .fake("launchctl", &log, LAUNCHCTL_UNLOADING_AFTER);
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
-    fs::create_dir_all(plist.parent().unwrap()).unwrap();
-    fs::write(&plist, "<plist>stale</plist>\n").unwrap();
-    fs::write(home.path().join("launchd.loaded"), "old\n").unwrap();
-    fs::write(home.path().join("unload.after"), "3\n").unwrap();
-    fs::write(home.path().join("bootout.slow"), "").unwrap();
-    fs::write(&log, "").unwrap();
     let uid = current_uid();
-
-    let (code, out, err) = run(home
-        .relay(&bash, &[])
-        .env("PATH", tools.path())
-        .env("COYOTE_MESH_READY_TIMEOUT", "1"));
-    assert!(
-        code == 0 || (code == 3 && err.contains("did not open 127.0.0.1:4242 within 1s")),
-        "only the readiness wait may fail here, code {code}:\nstdout:\n{out}\nstderr:\n{err}"
-    );
-    for needle in [
-        "Restarting the rnsd agent so the new plist takes effect (launchctl bootout, then bootstrap)...",
-        "Bootstrapped com.coyote.rnsd",
-    ] {
-        assert!(out.contains(needle), "{needle:?} missing:\n{out}");
+    for outcome in relay_rows(
+        "a_darwin_bootout_that_reports_the_unload_still_in_progress_does_not_abort_the_reload",
+    ) {
+        let home = &outcome.home;
+        let plist = home
+            .path()
+            .join("Library/LaunchAgents/com.coyote.rnsd.plist");
+        let calls = outcome.calls();
+        let bootout = format!("launchctl bootout gui/{uid}/com.coyote.rnsd");
+        let bootstrap = format!("launchctl bootstrap gui/{uid} {}", plist.display());
+        assert_eq!(
+            calls.lines().filter(|line| *line == bootout).count(),
+            1,
+            "{calls}"
+        );
+        assert_eq!(
+            calls.lines().filter(|line| *line == bootstrap).count(),
+            1,
+            "{calls}"
+        );
+        assert!(
+            calls.find(&bootout).unwrap() < calls.find(&bootstrap).unwrap(),
+            "the bootstrap must follow the bootout:\n{calls}"
+        );
+        assert!(
+            fs::read_to_string(&plist)
+                .unwrap()
+                .contains("<string>com.coyote.rnsd</string>"),
+            "the plist is rewritten before the reload"
+        );
+        let loaded = fs::read_to_string(home.path().join("launchd.loaded")).unwrap();
+        assert!(
+            loaded != "old\n" && loaded.contains("<string>com.coyote.rnsd</string>"),
+            "the new plist must be the one loaded:\n{loaded}"
+        );
     }
-    assert!(
-        err.contains("Boot-out failed: 36: Operation now in progress"),
-        "launchctl's own stderr stays visible:\n{err}"
-    );
-    assert!(!err.contains("within 5 s"), "{err}");
-    assert!(!err.contains("Bootstrap failed"), "{err}");
-    let calls = recorded(&log);
-    let bootout = format!("launchctl bootout gui/{uid}/com.coyote.rnsd");
-    let bootstrap = format!("launchctl bootstrap gui/{uid} {}", plist.display());
-    assert_eq!(
-        calls.lines().filter(|line| *line == bootout).count(),
-        1,
-        "{calls}"
-    );
-    assert_eq!(
-        calls.lines().filter(|line| *line == bootstrap).count(),
-        1,
-        "{calls}"
-    );
-    assert!(
-        calls.find(&bootout).unwrap() < calls.find(&bootstrap).unwrap(),
-        "the bootstrap must follow the bootout:\n{calls}"
-    );
-    assert!(
-        fs::read_to_string(&plist)
-            .unwrap()
-            .contains("<string>com.coyote.rnsd</string>"),
-        "the plist is rewritten before the reload"
-    );
-    let loaded = fs::read_to_string(home.path().join("launchd.loaded")).unwrap();
-    assert!(
-        loaded != "old\n" && loaded.contains("<string>com.coyote.rnsd</string>"),
-        "the new plist must be the one loaded:\n{loaded}"
-    );
 }
 
 /// A loaded agent whose plist on disk already matches is left alone by the dry run:
@@ -2529,93 +2119,48 @@ fn a_darwin_dry_run_over_a_loaded_agent_with_an_unchanged_plist_plans_no_reload(
 /// it too.
 #[test]
 fn a_home_with_a_space_reloads_the_changed_plist_as_one_argument_and_quotes_it_in_the_plan() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("launchd home with a space");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .uname_answering("Darwin")
-        .fake("launchctl", &log, LAUNCHCTL_LIKE_LAUNCHD);
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
-    assert!(plist.to_str().unwrap().contains(' '));
-    fs::create_dir_all(plist.parent().unwrap()).unwrap();
-    fs::write(&plist, "<plist>stale</plist>\n").unwrap();
-    fs::write(home.path().join("launchd.loaded"), "old\n").unwrap();
-    fs::write(&log, "").unwrap();
     let uid = current_uid();
-
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "Would run: launchctl bootstrap gui/{uid} \"{}\"",
-            plist.display()
-        )),
-        "the planned bootstrap must quote a path with a space:\n{out}"
-    );
-    assert_eq!(
-        fs::read_to_string(&plist).unwrap(),
-        "<plist>stale</plist>\n"
-    );
-
-    fs::write(&log, "").unwrap();
-    let (code, out, err) = run(home
-        .relay(&bash, &[])
-        .env("PATH", tools.path())
-        .env("COYOTE_MESH_READY_TIMEOUT", "1"));
-    assert!(
-        code == 0 || (code == 3 && err.contains("did not open 127.0.0.1:4242 within 1s")),
-        "only the readiness wait may fail here, code {code}:\nstdout:\n{out}\nstderr:\n{err}"
-    );
-    assert!(
-        out.contains("Restarting the rnsd agent so the new plist takes effect")
-            && out.contains("Bootstrapped com.coyote.rnsd"),
-        "{out}"
-    );
-    assert!(!err.contains("Bootstrap failed"), "{err}");
-    let calls = recorded(&log);
-    assert_eq!(
-        calls
-            .lines()
-            .filter(|line| *line == format!("launchctl bootstrap gui/{uid} {}", plist.display()))
-            .count(),
-        1,
-        "{calls}"
-    );
-    // The stand-in copies `$3`; a split path leaves nothing loaded.
-    let loaded = fs::read_to_string(home.path().join("launchd.loaded")).unwrap_or_default();
-    assert!(
-        loaded.contains("<string>com.coyote.rnsd</string>"),
-        "the bootstrap must have received the whole plist path:\n{loaded}"
-    );
-
-    // The same home against an agent that never unloads: the advice names the path in
-    // quotes, so pasting it works.
-    tools.fake(
-        "launchctl",
-        &log,
-        "case \"$1\" in\n  print) exit 0 ;;\n  bootout) exit 0 ;;\nesac\nexit 1",
-    );
-    fs::write(&plist, "<plist>stale</plist>\n").unwrap();
-    fs::write(&log, "").unwrap();
-    let (code, _, err) = run(home.relay(&bash, &[]).env("PATH", tools.path()));
-    assert_eq!(code, 3, "{err}");
-    assert!(
-        err.contains(&format!(
-            "then launchctl bootstrap gui/{uid} \"{}\"",
-            plist.display()
-        )),
-        "{err}"
-    );
-    assert!(
-        fs::read_to_string(&plist)
-            .unwrap()
-            .contains("<string>com.coyote.rnsd</string>"),
-        "the plist the advice points at must already be the new one"
-    );
+    for outcome in relay_rows(
+        "a_home_with_a_space_reloads_the_changed_plist_as_one_argument_and_quotes_it_in_the_plan",
+    ) {
+        let home = &outcome.home;
+        let plist = home
+            .path()
+            .join("Library/LaunchAgents/com.coyote.rnsd.plist");
+        assert!(plist.to_str().unwrap().contains(' '));
+        match outcome.case.name {
+            "launchd home with a space" => {}
+            "launchd home with a space reloaded" => {
+                let calls = outcome.calls();
+                assert_eq!(
+                    calls
+                        .lines()
+                        .filter(|line| {
+                            *line == format!("launchctl bootstrap gui/{uid} {}", plist.display())
+                        })
+                        .count(),
+                    1,
+                    "{calls}"
+                );
+                // The stand-in copies `$3`; a split path leaves nothing loaded.
+                let loaded =
+                    fs::read_to_string(home.path().join("launchd.loaded")).unwrap_or_default();
+                assert!(
+                    loaded.contains("<string>com.coyote.rnsd</string>"),
+                    "the bootstrap must have received the whole plist path:\n{loaded}"
+                );
+            }
+            // An agent that never unloads: the advice names the path in quotes, so
+            // pasting it works.
+            "launchd home with a space that never unloads" => assert!(
+                fs::read_to_string(&plist)
+                    .unwrap()
+                    .contains("<string>com.coyote.rnsd</string>"),
+                "the plist the advice points at must already be the new one"
+            ),
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+    }
 }
 
 /// The systemd unit quotes its ExecStart path and the launchd plist escapes XML, so a
@@ -2709,100 +2254,29 @@ fn a_system_config_under_etc_reticulum_is_print_only_and_skips_the_service() {
 /// upgraded with `uv tool install --force`; `--keep-rnsd` leaves it as it is and says so.
 #[test]
 fn an_older_rnsd_owned_by_uv_is_upgraded_through_uv_and_keep_rnsd_skips_it() {
-    let bash = pinned_bash_or_skip!();
-    // A 1.3.5 rnsd under <home>/.local/share/uv/tools, linked from <home>/.local/bin,
-    // and a `uv` whose `tool install` bumps it to 1.5.2.
-    let seed = |home: &Home, log: &Path| -> (Tools, PathBuf, std::ffi::OsString) {
-        let tree = home.path().join(".local/share/uv/tools/rns/bin");
-        fs::create_dir_all(&tree).unwrap();
-        let real = tree.join("rnsd");
-        fs::write(&real, "#!/bin/sh\necho 'rnsd 1.3.5'\n").unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
-        let local_bin = home.path().join(".local/bin");
-        fs::create_dir_all(&local_bin).unwrap();
-        let linked = local_bin.join("rnsd");
-        symlink(&real, &linked).unwrap();
-        let tools = Tools::new(home);
-        tools.fake(
-            "uv",
-            log,
-            &format!(
-                r#"case "$1 $2" in
-  "tool install") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{real}"; exit 0 ;;
-  "tool list") echo 'rns v1.3.5'; exit 0 ;;
-  "tool dir") echo "{bin}"; exit 0 ;;
-esac
-exit 1"#,
-                real = real.display(),
-                bin = local_bin.display()
+    for outcome in
+        relay_rows("an_older_rnsd_owned_by_uv_is_upgraded_through_uv_and_keep_rnsd_skips_it")
+    {
+        let calls = outcome.calls();
+        match outcome.case.name {
+            "uv-upgrade-dry" => assert!(
+                !calls.contains("install"),
+                "a dry run must not upgrade:\n{calls}"
             ),
-        );
-        let path = env::join_paths([tools.path().to_path_buf(), local_bin]).unwrap();
-        (tools, linked, path)
-    };
-
-    let home = Home::new("uv-upgrade");
-    let log = home.path().join("calls.log");
-    let (_tools, linked, path) = seed(&home, &log);
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(
-            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via uv tool install --force --python 3.12 \"rns==1.5.2\""
-        ),
-        "{out}"
-    );
-    assert!(
-        !recorded(&log).contains("install"),
-        "a dry run must not upgrade:\n{}",
-        recorded(&log)
-    );
-
-    let (code, out, err) = run(home.relay(&bash, &["--no-service"]).env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let calls = recorded(&log);
-    assert!(
-        calls.contains("uv tool install --force --python 3.12 rns==1.5.2"),
-        "{calls}"
-    );
-    assert!(
-        out.contains("Upgrading rnsd 1.3.5 -> 1.5.2 with uv")
-            && out.contains(&format!(
-                "rnsd ready: {}/rnsd (rnsd 1.5.2)",
-                home.bin_dir().display()
-            )),
-        "{out}"
-    );
-    assert!(!out.contains("WARNING"), "{out}");
-    assert_eq!(fs::read_link(home.bin_dir().join("rnsd")).unwrap(), linked);
-
-    let kept = Home::new("uv-keep");
-    let kept_log = kept.path().join("calls.log");
-    let (_tools, linked, path) = seed(&kept, &kept_log);
-    let (code, out, err) = run(kept
-        .relay(&bash, &["--no-service", "--keep-rnsd"])
-        .env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(err.is_empty(), "{err}");
-    assert!(
-        out.contains(&format!(
-            "Install: reuse {} (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
-            linked.display()
-        )),
-        "{out}"
-    );
-    assert!(
-        !recorded(&kept_log).contains("uv tool install"),
-        "{}",
-        recorded(&kept_log)
-    );
-    assert!(
-        out.contains("rnsd ready:") && out.contains("(rnsd 1.3.5)"),
-        "{out}"
-    );
+            "uv-upgrade" => {
+                assert!(
+                    calls.contains("uv tool install --force --python 3.12 rns==1.5.2"),
+                    "{calls}"
+                );
+                assert_eq!(
+                    fs::read_link(outcome.home.bin_dir().join("rnsd")).unwrap(),
+                    outcome.home.path().join(".local/bin/rnsd")
+                );
+            }
+            "uv-keep" => assert!(!calls.contains("uv tool install"), "{calls}"),
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+    }
 }
 
 /// An rnsd under pipx's venv tree, linked from `~/.local/bin`, that reports an older
@@ -2810,97 +2284,26 @@ exit 1"#,
 /// the plan and `--keep-rnsd` leaves it as it is and says so.
 #[test]
 fn an_older_rnsd_owned_by_pipx_is_upgraded_through_pipx_and_keep_rnsd_skips_it() {
-    let bash = pinned_bash_or_skip!();
-    // A 1.3.5 rnsd under <home>/.local/share/pipx/venvs, linked from <home>/.local/bin,
-    // and a `pipx` whose `list` names it and whose `install --force` bumps it to 1.5.2.
-    let seed = |home: &Home, log: &Path| -> (Tools, PathBuf, std::ffi::OsString) {
-        let tree = home.path().join(".local/share/pipx/venvs/rns/bin");
-        fs::create_dir_all(&tree).unwrap();
-        let real = tree.join("rnsd");
-        fs::write(&real, "#!/bin/sh\necho 'rnsd 1.3.5'\n").unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
-        let local_bin = home.path().join(".local/bin");
-        fs::create_dir_all(&local_bin).unwrap();
-        let linked = local_bin.join("rnsd");
-        symlink(&real, &linked).unwrap();
-        let tools = Tools::new(home);
-        tools.fake(
-            "pipx",
-            log,
-            &format!(
-                r#"case "$1 $2" in
-  "install --force") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{real}"; exit 0 ;;
-  "list ") echo '   package rns 1.3.5, installed using Python 3.12.3'; echo '    - rnsd'; exit 0 ;;
-  "environment --value") echo "{bin}"; exit 0 ;;
-esac
-exit 1"#,
-                real = real.display(),
-                bin = local_bin.display()
+    for outcome in
+        relay_rows("an_older_rnsd_owned_by_pipx_is_upgraded_through_pipx_and_keep_rnsd_skips_it")
+    {
+        let calls = outcome.calls();
+        match outcome.case.name {
+            "pipx-upgrade-dry" => assert!(
+                !calls.contains("install"),
+                "a dry run must not upgrade:\n{calls}"
             ),
-        );
-        let path = env::join_paths([tools.path().to_path_buf(), local_bin]).unwrap();
-        (tools, linked, path)
-    };
-
-    let home = Home::new("pipx-upgrade");
-    let log = home.path().join("calls.log");
-    let (_tools, linked, path) = seed(&home, &log);
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(
-            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via pipx install --force \"rns==1.5.2\""
-        ),
-        "{out}"
-    );
-    assert!(
-        !recorded(&log).contains("install"),
-        "a dry run must not upgrade:\n{}",
-        recorded(&log)
-    );
-
-    let (code, out, err) = run(home.relay(&bash, &["--no-service"]).env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let calls = recorded(&log);
-    assert!(calls.contains("pipx install --force rns==1.5.2"), "{calls}");
-    assert!(
-        out.contains("Upgrading rnsd 1.3.5 -> 1.5.2 with pipx")
-            && out.contains(&format!(
-                "rnsd ready: {}/rnsd (rnsd 1.5.2)",
-                home.bin_dir().display()
-            )),
-        "{out}"
-    );
-    assert!(!out.contains("WARNING"), "{out}");
-    assert_eq!(fs::read_link(home.bin_dir().join("rnsd")).unwrap(), linked);
-
-    let kept = Home::new("pipx-keep");
-    let kept_log = kept.path().join("calls.log");
-    let (_tools, linked, path) = seed(&kept, &kept_log);
-    let (code, out, err) = run(kept
-        .relay(&bash, &["--no-service", "--keep-rnsd"])
-        .env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(err.is_empty(), "{err}");
-    assert!(
-        out.contains(&format!(
-            "Install: reuse {} (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
-            linked.display()
-        )),
-        "{out}"
-    );
-    assert!(
-        !recorded(&kept_log).contains("pipx install"),
-        "{}",
-        recorded(&kept_log)
-    );
-    assert!(
-        out.contains("rnsd ready:") && out.contains("(rnsd 1.3.5)"),
-        "{out}"
-    );
+            "pipx-upgrade" => {
+                assert!(calls.contains("pipx install --force rns==1.5.2"), "{calls}");
+                assert_eq!(
+                    fs::read_link(outcome.home.bin_dir().join("rnsd")).unwrap(),
+                    outcome.home.path().join(".local/bin/rnsd")
+                );
+            }
+            "pipx-keep" => assert!(!calls.contains("pipx install"), "{calls}"),
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+    }
 }
 
 /// An rnsd in the script's own venv, reached through the shim `write_shim` left in
@@ -2909,181 +2312,46 @@ exit 1"#,
 /// states the plan and `--keep-rnsd` leaves it as it is and says so.
 #[test]
 fn an_older_rnsd_behind_the_scripts_own_venv_shim_is_upgraded_through_pip_and_keep_rnsd_skips_it() {
-    let bash = pinned_bash_or_skip!();
-    // A 1.3.5 rnsd at <XDG_CONFIG_HOME>/coyote/mesh/rns-venv/bin, a venv `python` whose
-    // `-m pip install` bumps it to 1.5.2, and BIN_DIR/rnsd written exactly as write_shim
-    // writes it. PATH carries neither uv nor pipx, so only the shim can name the owner.
-    let seed = |home: &Home, log: &Path| -> (Tools, PathBuf, std::ffi::OsString) {
-        let venv = home.config_home().join("coyote/mesh/rns-venv");
-        let venv_bin = venv.join("bin");
-        fs::create_dir_all(&venv_bin).unwrap();
-        let real = venv_bin.join("rnsd");
-        fs::write(&real, "#!/bin/sh\necho 'rnsd 1.3.5'\n").unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
-        let python = venv_bin.join("python");
-        fs::write(
-            &python,
-            format!(
-                r#"#!/bin/sh
-printf '%s\n' "python $*" >> "{log}"
-case "$1 $2 $3" in
-  "-m pip install") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{real}"; exit 0 ;;
-esac
-exit 1
-"#,
-                log = log.display(),
-                real = real.display()
+    for outcome in relay_rows(
+        "an_older_rnsd_behind_the_scripts_own_venv_shim_is_upgraded_through_pip_and_keep_rnsd_skips_it",
+    ) {
+        // The venv's own python writes this log; no stand-in on PATH does.
+        let calls = recorded(&outcome.home.path().join("calls.log"));
+        match outcome.case.name {
+            "venv-upgrade-dry" => assert!(
+                !calls.contains("install"),
+                "a dry run must not upgrade:\n{calls}"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
-        let bin = home.bin_dir();
-        fs::create_dir_all(&bin).unwrap();
-        let shim = bin.join("rnsd");
-        fs::write(
-            &shim,
-            format!("#!/bin/sh\nexec \"{}/bin/rnsd\" \"$@\"\n", venv.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-        let tools = Tools::new(home);
-        let path = env::join_paths([tools.path().to_path_buf()]).unwrap();
-        (tools, venv, path)
-    };
-
-    let home = Home::new("venv-upgrade");
-    let log = home.path().join("calls.log");
-    let (_tools, venv, path) = seed(&home, &log);
-    let shim = home.bin_dir().join("rnsd");
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via \"{}/bin/python\" -m pip install --quiet \"rns==1.5.2\"",
-            venv.display()
-        )),
-        "the shim must name the venv as the owner:\n{out}"
-    );
-    assert!(
-        !recorded(&log).contains("install"),
-        "a dry run must not upgrade:\n{}",
-        recorded(&log)
-    );
-
-    let (code, out, err) = run(home.relay(&bash, &["--no-service"]).env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    let calls = recorded(&log);
-    assert!(
-        calls.contains("python -m pip install --quiet rns==1.5.2"),
-        "{calls}"
-    );
-    assert!(
-        out.contains("Upgrading rnsd 1.3.5 -> 1.5.2 with venv")
-            && out.contains(&format!("rnsd ready: {} (rnsd 1.5.2)", shim.display())),
-        "{out}"
-    );
-    assert!(!out.contains("WARNING"), "{out}");
-    assert!(
-        !shim.is_symlink(),
-        "the shim stays a plain file; link_rnsd must not replace BIN_DIR's own entry"
-    );
-
-    let kept = Home::new("venv-keep");
-    let kept_log = kept.path().join("calls.log");
-    let (_tools, _venv, path) = seed(&kept, &kept_log);
-    let (code, out, err) = run(kept
-        .relay(&bash, &["--no-service", "--keep-rnsd"])
-        .env("PATH", &path));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(err.is_empty(), "{err}");
-    assert!(
-        out.contains(&format!(
-            "Install: reuse {} (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
-            kept.bin_dir().join("rnsd").display()
-        )),
-        "{out}"
-    );
-    assert!(
-        !recorded(&kept_log).contains("pip install"),
-        "{}",
-        recorded(&kept_log)
-    );
-    assert!(
-        out.contains("rnsd ready:") && out.contains("(rnsd 1.3.5)"),
-        "{out}"
-    );
+            "venv-upgrade" => {
+                assert!(
+                    calls.contains("python -m pip install --quiet rns==1.5.2"),
+                    "{calls}"
+                );
+                assert!(
+                    !outcome.home.bin_dir().join("rnsd").is_symlink(),
+                    "the shim stays a plain file; link_rnsd must not replace BIN_DIR's own entry"
+                );
+            }
+            "venv-keep" => assert!(!calls.contains("pip install"), "{calls}"),
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+    }
 }
 
 /// An older rnsd nobody claims is kept, with a warning that names the upgrade
 /// commands; a newer one is kept with exactly one warning line.
 #[test]
 fn an_older_rnsd_of_unknown_owner_is_kept_with_a_warning_and_a_newer_one_earns_one_line() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("version-verdict");
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .fake("uv", &log, "exit 0")
-        .fake("rnsd", &log, "echo 'rnsd 1.3.5'");
-    let real = tools.path().join("rnsd");
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    for needle in [
-        &format!(
-            "Install: reuse {} (already works; rnsd 1.3.5 is older than the pin 1.5.2 and its installer is unknown; upgrade it yourself or pass --keep-rnsd)",
-            real.display()
-        ),
-        &format!(
-            "WARNING: rnsd 1.3.5 at {} is older than the pinned 1.5.2 and this script cannot tell what installed it",
-            real.display()
-        ),
-        "uv tool install --force --python 3.12 \"rns==1.5.2\" or pipx install --force \"rns==1.5.2\"",
-        "or pass --keep-rnsd",
-    ] {
-        assert!(out.contains(needle), "{needle:?} missing:\n{out}");
-    }
-    let calls = recorded(&log);
+    let outcomes = relay_rows(
+        "an_older_rnsd_of_unknown_owner_is_kept_with_a_warning_and_a_newer_one_earns_one_line",
+    );
+    let Some(outcome) = row(&outcomes, "older-rnsd-unknown-owner") else {
+        return;
+    };
+    let calls = outcome.calls();
     assert!(
         !calls.contains("install"),
         "an rnsd of unknown origin is never upgraded:\n{calls}"
-    );
-
-    tools.fake("rnsd", &log, "echo 'rnsd 1.6.0'");
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert_eq!(
-        out.lines()
-            .filter(|line| line.contains(
-                "WARNING: rnsd 1.6.0 is newer than the version this script was tested with (1.5.2); continuing"
-            ))
-            .count(),
-        1,
-        "{out}"
-    );
-    assert!(!out.contains("Upgrading"), "{out}");
-
-    let (code, out, err) = run(home
-        .relay(&bash, &["--no-service", "--dry-run"])
-        .env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(&format!(
-            "Install: reuse {}/rnsd (already works; rnsd 1.6.0 is newer than the version this script was tested with, 1.5.2)",
-            home.bin_dir().display()
-        )),
-        "{out}"
-    );
-    assert!(
-        !out.contains("WARNING"),
-        "a dry run states the verdict in the Install: line only:\n{out}"
     );
 }
 

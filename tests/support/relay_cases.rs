@@ -4,10 +4,62 @@
 //! `scripts/mesh-relay.sh`. `flags_ps1` records the PowerShell spelling of the flags for
 //! a future executor over `scripts/mesh-relay.ps1`; nothing reads it yet.
 //!
-//! Flags, env values, expected output and expected paths may carry tokens the executor
-//! fills in for the run: `{home}` the throwaway HOME, `{config}` the Reticulum config at
-//! `seed_at`, `{bin_dir}` the HOME's `bin`, `{tools}` the HOME's `tools`, `{repo}` the
-//! checkout the script runs from and `{uid}` the user id.
+//! Flags, env values, seeded file contents and link targets, stand-in bodies, expected
+//! output and expected paths may carry tokens the executor fills in for the run: `{home}`
+//! the throwaway HOME, `{config}` the Reticulum config at `seed_at`, `{bin_dir}` the
+//! HOME's `bin`, `{tools}` the HOME's `tools`, `{repo}` the checkout the script runs from
+//! and `{uid}` the user id.
+
+/// The end of every refusal of a config that cannot serve Coyote.
+macro_rules! would_not_serve_tail {
+    () => {
+        " so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again."
+    };
+}
+
+/// The opening of the launchd-like `launchctl` stand-ins and their `print` arm: 0 while
+/// the agent is loaded, and once a `bootout` has started an unload, 0 for as many more
+/// probes as `$HOME/launchd.unloading` counts down, then 1.
+macro_rules! launchctl_print_arm {
+    () => {
+        r#"case "$1" in
+  print)
+    if [ -f "$HOME/launchd.unloading" ]; then
+      left=$(($(cat "$HOME/launchd.unloading") - 1))
+      if [ "$left" -le 0 ]; then
+        rm -f "$HOME/launchd.unloading" "$HOME/launchd.loaded"
+        exit 1
+      fi
+      echo "$left" > "$HOME/launchd.unloading"
+      exit 0
+    fi
+    [ -f "$HOME/launchd.loaded" ] && exit 0
+    exit 1 ;;
+"#
+    };
+}
+
+/// A `bootout` arm that starts an unload `print` reports finished three probes later.
+macro_rules! launchctl_bootout_arm {
+    () => {
+        r#"  bootout) echo 3 > "$HOME/launchd.unloading"; exit 0 ;;
+"#
+    };
+}
+
+/// A `bootstrap` arm that fails with an I/O error while the agent is loaded, as launchd
+/// does, and otherwise keeps the plist it loaded in `$HOME/launchd.loaded`.
+macro_rules! launchd_bootstrap_arm {
+    () => {
+        r#"  bootstrap)
+    if [ -f "$HOME/launchd.loaded" ]; then
+      echo 'Bootstrap failed: 5: Input/output error' >&2
+      exit 5
+    fi
+    cp "$3" "$HOME/launchd.loaded"; exit 0 ;;
+"#
+    };
+}
 
 /// What a HOME whose PATH was shimmed holds before the script writes anything.
 pub const SHIM_ENTRIES: [&str; 3] = ["shim", "shim/launchctl", "shim/uname"];
@@ -32,38 +84,68 @@ pub const PUBLIC_DIALS_NOTE: &str = "Note: this config also dials 3 public Retic
 /// propagation node.
 pub const PROPAGATION_NODE_POINTER: &str = "[coyote-mesh] If that relay also runs a propagation node, add the destination hash of that propagation node (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.\n";
 
-/// Like `LAUNCHCTL_LIKE_LAUNCHD` in `tests/mesh_relay_script.rs`, except `bootstrap`
-/// always fails, as launchd does when the gui domain refuses the plist: the unload goes
-/// through and nothing gets loaded. Its `print` and `bootout` arms are copies of that
-/// one's, so a change to them goes to both.
-pub const LAUNCHCTL_WHOSE_BOOTSTRAP_FAILS_AFTER_THE_UNLOAD: &str = r#"case "$1" in
-  print)
-    if [ -f "$HOME/launchd.unloading" ]; then
-      left=$(($(cat "$HOME/launchd.unloading") - 1))
-      if [ "$left" -le 0 ]; then
-        rm -f "$HOME/launchd.unloading" "$HOME/launchd.loaded"
-        exit 1
-      fi
-      echo "$left" > "$HOME/launchd.unloading"
-      exit 0
-    fi
-    [ -f "$HOME/launchd.loaded" ] && exit 0
-    exit 1 ;;
-  bootout) echo 3 > "$HOME/launchd.unloading"; exit 0 ;;
-  bootstrap)
+/// The line a macOS run prints after bootstrapping the agent.
+pub const FIREWALL_POINTER: &str = "If macOS asks whether Python may accept incoming connections, allow it, or the LAN interface stays silent (AutoInterface: 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected.";
+
+/// A `launchctl` that behaves like launchd: `print` answers 0 while the agent is loaded,
+/// `bootstrap` fails with an I/O error while it is, and `bootout` only starts an unload
+/// that `print` reports finished after a few more probes. `bootstrap` keeps the plist it
+/// loaded.
+pub const LAUNCHCTL_LIKE_LAUNCHD: &str = concat!(
+    launchctl_print_arm!(),
+    launchctl_bootout_arm!(),
+    launchd_bootstrap_arm!(),
+    "esac\nexit 1"
+);
+
+/// Like `LAUNCHCTL_LIKE_LAUNCHD`, except `bootstrap` always fails, as launchd does when
+/// the gui domain refuses the plist: the unload goes through and nothing gets loaded.
+pub const LAUNCHCTL_WHOSE_BOOTSTRAP_FAILS_AFTER_THE_UNLOAD: &str = concat!(
+    launchctl_print_arm!(),
+    launchctl_bootout_arm!(),
+    r#"  bootstrap)
     echo 'Bootstrap failed: 125: Domain does not support specified action' >&2
     exit 125 ;;
 esac
-exit 1"#;
+exit 1"#
+);
+
+/// Like `LAUNCHCTL_LIKE_LAUNCHD`, with the number of `print` probes an unload takes read
+/// from `$HOME/unload.after` so a test can place the unload exactly at the poll's bound,
+/// and a `bootout` that reports the unload as still in progress (launchd's status 36)
+/// while `$HOME/bootout.slow` exists.
+pub const LAUNCHCTL_UNLOADING_AFTER: &str = concat!(
+    launchctl_print_arm!(),
+    r#"  bootout)
+    cat "$HOME/unload.after" > "$HOME/launchd.unloading"
+    if [ -f "$HOME/bootout.slow" ]; then
+      echo 'Boot-out failed: 36: Operation now in progress' >&2
+      exit 36
+    fi
+    exit 0 ;;
+"#,
+    launchd_bootstrap_arm!(),
+    "esac\nexit 1"
+);
+
+/// A `launchctl` whose agent never unloads: `print` always finds it.
+const LAUNCHCTL_NEVER_UNLOADS: &str =
+    "case \"$1\" in\n  print) exit 0 ;;\n  bootout) exit 0 ;;\nesac\nexit 1";
 
 /// The head of `STALE_CONFIG` through its `[interfaces]` line, so a row can swap it for
 /// `SERVES_COYOTE` and keep the stale config's interfaces. It must stay an exact prefix
 /// of `STALE_CONFIG`; `ConfigText::render` panics when it is not found.
 const STALE_HEAD: &str = "[reticulum]\n  enable_transport = no\n  share_instance = Yes\n\n[logging]\n  loglevel = 4\n\n[interfaces]\n";
 
-const NO_LISTENER: &str = "Your Reticulum config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.";
+const NO_LISTENER: &str = concat!(
+    "Your Reticulum config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
+    would_not_serve_tail!()
+);
 
-const TRANSPORT_OFF: &str = "Your Reticulum config at {config} has enable_transport off, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.";
+const TRANSPORT_OFF: &str = concat!(
+    "Your Reticulum config at {config} has enable_transport off,",
+    would_not_serve_tail!()
+);
 
 const UNIX_OS: &str = "answers `uname -s` with a Unix OS; the ps1 runs on Windows only";
 const SH_STAND_INS: &str = "puts POSIX sh stand-ins on PATH";
@@ -74,7 +156,8 @@ const BINDER: &str = "PowerShell's parameter binder rejects this before the scri
 pub struct RelayCase {
     /// The `#[test]` fn that runs this row.
     pub test: &'static str,
-    /// Unique across the table, and the label of the row's HOME, so kebab-case.
+    /// Unique across the table, and the label of the row's HOME, so kebab-case unless
+    /// the row needs a HOME whose path holds a space.
     pub name: &'static str,
     /// The Reticulum config written at `seed_at` before the run.
     pub seed_config: Option<ConfigText>,
@@ -82,9 +165,15 @@ pub struct RelayCase {
     pub seed_at: ConfigAt,
     /// Further files written before the run, as (HOME-relative path, contents).
     pub seed_files: &'static [(&'static str, &'static str)],
+    /// Like `seed_files`, written executable (0755).
+    pub seed_scripts: &'static [(&'static str, &'static str)],
+    /// Symlinks made before the run, after the files, as (HOME-relative link, target).
+    pub seed_links: &'static [(&'static str, &'static str)],
     /// Seed a stand-in `rnsd` in the HOME's `bin`, so the script reuses it.
     pub seed_rnsd: bool,
     pub tools: ToolPath,
+    /// HOME-relative dirs put on PATH after the `ToolPath::Only` tools.
+    pub path_after_tools: &'static [&'static str],
     /// Set for the run, after the HOME, XDG and BIN_DIR variables.
     pub env: &'static [(&'static str, &'static str)],
     pub env_remove: &'static [&'static str],
@@ -96,6 +185,10 @@ pub struct RelayCase {
     /// When the tests run as root, pass the flag that allows it.
     pub allow_root_when_root: bool,
     pub exit: i32,
+    /// The run may instead exit 3 because nothing opened 127.0.0.1:4242 within the 1 s
+    /// the row's `COYOTE_MESH_READY_TIMEOUT` allows: whether 4242 answers depends on the
+    /// host, and the step under test is decided before the wait.
+    pub readiness_may_time_out: bool,
     pub stdout_substrings: &'static [&'static str],
     pub stdout_absent: &'static [&'static str],
     /// (needle, how many times stdout holds it).
@@ -107,12 +200,43 @@ pub struct RelayCase {
     pub stderr_absent: &'static [&'static str],
     pub stderr_equals: Option<&'static str>,
     pub stderr_empty: bool,
-    /// HOME-relative files whose bytes the run (after `before`) must leave alone.
+    /// HOME-relative files whose bytes and modification time the run (after `before`)
+    /// must leave alone.
     pub unchanged_files: &'static [&'static str],
     /// HOME-relative paths that must not exist after the run.
     pub absent_paths: &'static [&'static str],
     pub entries: Entries,
 }
+
+impl RelayCase {
+    /// Whether the row states anything about stdout, stderr or the HOME beyond the exit
+    /// code.
+    pub fn states_an_outcome(&self) -> bool {
+        !self.stdout_substrings.is_empty()
+            || !self.stdout_absent.is_empty()
+            || !self.stdout_counts.is_empty()
+            || !self.stdout_tail.is_empty()
+            || self.stdout_empty
+            || !self.stderr_substrings.is_empty()
+            || !self.stderr_absent.is_empty()
+            || self.stderr_equals.is_some()
+            || self.stderr_empty
+            || !self.unchanged_files.is_empty()
+            || !self.absent_paths.is_empty()
+            || !matches!(self.entries, Entries::Unchecked)
+    }
+}
+
+/// The rows that state nothing beyond the exit code because every check of their
+/// outcome lives in the body of the test that runs them.
+pub const RESIDUAL_CHECK_ROWS: &[&str] = &[
+    "heartbeat-comment",
+    "heartbeat-comment-dry",
+    "relay",
+    "relay-replaced",
+    "firewall-linux",
+    "remote-listener",
+];
 
 /// A config text: `base`, each `(from, to)` in `edits` replaced everywhere in turn, then
 /// `append` added. Rendering panics on an edit whose `from` is not in the text, so a
@@ -201,14 +325,19 @@ pub enum Entries {
     Unchanged,
 }
 
-const BLANK: RelayCase = RelayCase {
+/// A row that seeds nothing, passes no flags and expects exit 0; rows fill in the rest
+/// and take these defaults with `..BLANK`.
+pub const BLANK: RelayCase = RelayCase {
     test: "",
     name: "",
     seed_config: None,
     seed_at: ConfigAt::UserHome,
     seed_files: &[],
+    seed_scripts: &[],
+    seed_links: &[],
     seed_rnsd: false,
     tools: ToolPath::Inherited,
+    path_after_tools: &[],
     env: &[],
     env_remove: &[],
     before: &[],
@@ -216,6 +345,7 @@ const BLANK: RelayCase = RelayCase {
     flags_ps1: Ps1Flags::Mapped(&[]),
     allow_root_when_root: true,
     exit: 0,
+    readiness_may_time_out: false,
     stdout_substrings: &[],
     stdout_absent: &[],
     stdout_counts: &[],
@@ -265,6 +395,103 @@ const PYTHON3_OK: &[Fake] = &[Fake {
 
 const PLIST: &str = "Library/LaunchAgents/com.coyote.rnsd.plist";
 const STALE_PLIST: &str = "<plist>stale</plist>\n";
+const UNIT: &str = ".config/systemd/user/coyote-rnsd.service";
+const STALE_UNIT: &str = "[Unit]\nDescription=stale\n";
+const RNS_VENV: &str = ".config/coyote/mesh/rns-venv";
+const RC_FILES: &[&str] = &[".bashrc", ".profile", ".zshrc", ".bash_profile"];
+const READY_WITHIN_1S: &[(&str, &str)] = &[("COYOTE_MESH_READY_TIMEOUT", "1")];
+const OLDER_RNSD: &str = "#!/bin/sh\necho 'rnsd 1.3.5'\n";
+const NOT_FOR_PS1_STAND_INS: Ps1Flags = Ps1Flags::NotSupported {
+    reason: SH_STAND_INS,
+};
+
+/// A `python3` that passes the version probe, creates a venv on `-m venv` and drops an
+/// `rnsd` into it on `-m pip install`. The copy placed at `<venv>/bin/python` serves the
+/// pip step, so the body keys on the subcommand, never on which copy is running.
+const PYTHON3_MAKING_A_VENV: &str = r#"case "$1 $2" in
+  "-c "*) exit 0 ;;
+  "-m venv") d="$3"; mkdir -p "$d/bin"; cp "$0" "$d/bin/python"; chmod 755 "$d/bin/python"; exit 0 ;;
+  "-m pip") printf '#!/bin/sh\necho rnsd 9.9.9\n' > "$(dirname "$0")/rnsd"; chmod 755 "$(dirname "$0")/rnsd"; exit 0 ;;
+esac
+exit 1"#;
+
+/// A `pipx` whose `install` puts an rnsd in `~/.local/bin`, the dir its `environment`
+/// names.
+const PIPX_INSTALLING: &str = r#"case "$1" in
+  environment) echo "{home}/.local/bin"; exit 0 ;;
+  install) mkdir -p "{home}/.local/bin"; printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.local/bin/rnsd"; chmod 755 "{home}/.local/bin/rnsd"; exit 0 ;;
+esac
+exit 1"#;
+
+/// A `uv` whose tool tree holds the 1.3.5 rnsd `UV_OWNED` seeds and whose `tool install`
+/// bumps it to 1.5.2.
+const UV_OWNING_AN_OLDER_RNSD: &str = r#"case "$1 $2" in
+  "tool install") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.local/share/uv/tools/rns/bin/rnsd"; exit 0 ;;
+  "tool list") echo 'rns v1.3.5'; exit 0 ;;
+  "tool dir") echo "{home}/.local/bin"; exit 0 ;;
+esac
+exit 1"#;
+
+/// A `pipx` whose `list` names the 1.3.5 rnsd `PIPX_OWNED` seeds and whose
+/// `install --force` bumps it to 1.5.2.
+const PIPX_OWNING_AN_OLDER_RNSD: &str = r#"case "$1 $2" in
+  "install --force") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.local/share/pipx/venvs/rns/bin/rnsd"; exit 0 ;;
+  "list ") echo '   package rns 1.3.5, installed using Python 3.12.3'; echo '    - rnsd'; exit 0 ;;
+  "environment --value") echo "{home}/.local/bin"; exit 0 ;;
+esac
+exit 1"#;
+
+/// The venv's own `python`, which logs its call and whose `-m pip install` bumps the
+/// venv's 1.3.5 rnsd to 1.5.2.
+const VENV_PYTHON_UPGRADING: &str = r#"#!/bin/sh
+printf '%s\n' "python $*" >> "{home}/calls.log"
+case "$1 $2 $3" in
+  "-m pip install") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.config/coyote/mesh/rns-venv/bin/rnsd"; exit 0 ;;
+esac
+exit 1
+"#;
+
+const UV_OWNED_FAKES: &[Fake] = &[Fake {
+    name: "uv",
+    body: UV_OWNING_AN_OLDER_RNSD,
+}];
+
+const PIPX_OWNED_FAKES: &[Fake] = &[Fake {
+    name: "pipx",
+    body: PIPX_OWNING_AN_OLDER_RNSD,
+}];
+
+const SYSTEMCTL_WITHOUT_A_BUS: &[Fake] = &[Fake {
+    name: "systemctl",
+    body: "exit 1",
+}];
+
+const LAUNCHD_LIKE_FAKES: &[Fake] = &[Fake {
+    name: "launchctl",
+    body: LAUNCHCTL_LIKE_LAUNCHD,
+}];
+
+const RNSD_ON_PATH_FAKES: &[Fake] = &[
+    Fake {
+        name: "uv",
+        body: "exit 0",
+    },
+    Fake {
+        name: "rnsd",
+        body: "echo 'rnsd 1.5.2'",
+    },
+];
+
+const NEWER_RNSD_FAKES: &[Fake] = &[
+    Fake {
+        name: "uv",
+        body: "exit 0",
+    },
+    Fake {
+        name: "rnsd",
+        body: "echo 'rnsd 1.6.0'",
+    },
+];
 
 const DRY_RUN_PLAN: &str = "the_dry_run_prints_the_whole_plan_and_creates_nothing";
 const HEARTBEAT: &str =
@@ -305,6 +532,32 @@ const XDG_CONFIG: &str =
 const ETC_CONFIG: &str = "a_system_config_under_etc_reticulum_is_print_only_and_skips_the_service";
 const SHARED_KEYS: &str = "the_shared_instance_keys_land_in_the_reticulum_section";
 const REMOTE_LISTENER: &str = "a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only";
+const LINUX_DRY: &str =
+    "the_linux_dry_run_plans_a_user_unit_with_the_absolute_rnsd_and_writes_nothing";
+const VENV: &str = "without_uv_or_pipx_a_venv_lands_under_the_config_dir_behind_an_exec_shim";
+const PIPX: &str =
+    "pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits_2";
+const NO_BUS: &str =
+    "without_a_user_bus_the_unit_is_written_the_enable_command_printed_and_nothing_waited_for";
+const RNSD_ON_PATH: &str = "an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs";
+const STALE_UNIT_DRY: &str =
+    "a_linux_dry_run_over_a_stale_unit_and_an_active_service_announces_the_restart";
+const STALE_INACTIVE: &str = "a_stale_unit_whose_service_is_inactive_is_enabled_and_not_restarted";
+const RESTART_FAILS: &str =
+    "a_restart_that_fails_after_the_daemon_reload_exits_3_with_the_manual_remedy";
+const STALE_UNLOADED: &str =
+    "a_darwin_stale_plist_whose_agent_is_not_loaded_is_bootstrapped_without_a_bootout";
+const BOOTOUT_IN_PROGRESS: &str =
+    "a_darwin_bootout_that_reports_the_unload_still_in_progress_does_not_abort_the_reload";
+const SPACE: &str =
+    "a_home_with_a_space_reloads_the_changed_plist_as_one_argument_and_quotes_it_in_the_plan";
+const UV_UPGRADE: &str = "an_older_rnsd_owned_by_uv_is_upgraded_through_uv_and_keep_rnsd_skips_it";
+const PIPX_UPGRADE: &str =
+    "an_older_rnsd_owned_by_pipx_is_upgraded_through_pipx_and_keep_rnsd_skips_it";
+const VENV_UPGRADE: &str =
+    "an_older_rnsd_behind_the_scripts_own_venv_shim_is_upgraded_through_pip_and_keep_rnsd_skips_it";
+const UNKNOWN_OWNER: &str =
+    "an_older_rnsd_of_unknown_owner_is_kept_with_a_warning_and_a_newer_one_earns_one_line";
 
 const STALE_CONFIG_ROW: RelayCase = RelayCase {
     test: CANNOT_SERVE,
@@ -317,9 +570,11 @@ const STALE_CONFIG_ROW: RelayCase = RelayCase {
     seed_at: ConfigAt::UserConfig,
     flags_ps1: NOT_ON_WINDOWS,
     exit: 2,
-    stderr_equals: Some(
-        "[coyote-mesh] Error: Your Reticulum config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.\n",
-    ),
+    stderr_equals: Some(concat!(
+        "[coyote-mesh] Error: Your Reticulum config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off,",
+        would_not_serve_tail!(),
+        "\n"
+    )),
     stdout_substrings: &[
         "{config} already exists, not touched",
         "[[Coyote Sessions]]",
@@ -418,6 +673,173 @@ const XDG_CONFIG_ROW: RelayCase = RelayCase {
     flags_sh: &["--dry-run"],
     flags_ps1: NOT_ON_WINDOWS,
     absent_paths: &[".reticulum"],
+    ..BLANK
+};
+
+const NO_SERVICE: &[&str] = &["--no-service"];
+const NO_SERVICE_DRY_RUN: &[&str] = &["--no-service", "--dry-run"];
+const VENV_DRY_RUN: &[&str] = &["--no-service", "--dry-run", "--version", "0.9.6"];
+const VENV_INSTALL: &[&str] = &["--no-service", "--version", "0.9.6"];
+
+const VENV_ROW: RelayCase = RelayCase {
+    test: VENV,
+    tools: ToolPath::Only {
+        os: None,
+        fakes: &[Fake {
+            name: "python3",
+            body: PYTHON3_MAKING_A_VENV,
+        }],
+    },
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    ..BLANK
+};
+
+const PIPX_ROW: RelayCase = RelayCase {
+    test: PIPX,
+    tools: ToolPath::Only {
+        os: None,
+        fakes: &[Fake {
+            name: "pipx",
+            body: PIPX_INSTALLING,
+        }],
+    },
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    ..BLANK
+};
+
+const UV_FAILS_ROW: RelayCase = RelayCase {
+    test: PIPX,
+    tools: ToolPath::Only {
+        os: None,
+        fakes: &[
+            Fake {
+                name: "pipx",
+                body: "exit 1",
+            },
+            Fake {
+                name: "uv",
+                body: "exit 1",
+            },
+        ],
+    },
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    ..BLANK
+};
+
+const NO_BUS_ROW: RelayCase = RelayCase {
+    test: NO_BUS,
+    seed_rnsd: true,
+    tools: ToolPath::Only {
+        os: Some("Linux"),
+        fakes: SYSTEMCTL_WITHOUT_A_BUS,
+    },
+    flags_ps1: NOT_ON_WINDOWS,
+    ..BLANK
+};
+
+const RNSD_ON_PATH_ROW: RelayCase = RelayCase {
+    test: RNSD_ON_PATH,
+    tools: ToolPath::Only {
+        os: None,
+        fakes: RNSD_ON_PATH_FAKES,
+    },
+    flags_sh: NO_SERVICE,
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    ..BLANK
+};
+
+const STALE_UNIT_ROW: RelayCase = RelayCase {
+    seed_rnsd: true,
+    seed_files: &[(UNIT, STALE_UNIT)],
+    flags_ps1: NOT_ON_WINDOWS,
+    ..BLANK
+};
+
+const STALE_INACTIVE_ROW: RelayCase = RelayCase {
+    test: STALE_INACTIVE,
+    tools: ToolPath::Only {
+        os: Some("Linux"),
+        fakes: &[Fake {
+            name: "systemctl",
+            body: "case \"$*\" in *is-active*) exit 3 ;; esac\nexit 0",
+        }],
+    },
+    ..STALE_UNIT_ROW
+};
+
+const SPACE_ROW: RelayCase = RelayCase {
+    test: SPACE,
+    seed_rnsd: true,
+    seed_files: &[(PLIST, STALE_PLIST), ("launchd.loaded", "old\n")],
+    tools: ToolPath::Only {
+        os: Some("Darwin"),
+        fakes: LAUNCHD_LIKE_FAKES,
+    },
+    flags_ps1: NOT_ON_WINDOWS,
+    ..BLANK
+};
+
+/// A 1.3.5 rnsd under uv's tool tree, linked from `~/.local/bin`, which is on PATH.
+const UV_OWNED: RelayCase = RelayCase {
+    test: UV_UPGRADE,
+    seed_scripts: &[(".local/share/uv/tools/rns/bin/rnsd", OLDER_RNSD)],
+    seed_links: &[(
+        ".local/bin/rnsd",
+        "{home}/.local/share/uv/tools/rns/bin/rnsd",
+    )],
+    tools: ToolPath::Only {
+        os: None,
+        fakes: UV_OWNED_FAKES,
+    },
+    path_after_tools: &[".local/bin"],
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    ..BLANK
+};
+
+/// A 1.3.5 rnsd under pipx's venv tree, linked from `~/.local/bin`, which is on PATH.
+const PIPX_OWNED: RelayCase = RelayCase {
+    test: PIPX_UPGRADE,
+    seed_scripts: &[(".local/share/pipx/venvs/rns/bin/rnsd", OLDER_RNSD)],
+    seed_links: &[(
+        ".local/bin/rnsd",
+        "{home}/.local/share/pipx/venvs/rns/bin/rnsd",
+    )],
+    tools: ToolPath::Only {
+        os: None,
+        fakes: PIPX_OWNED_FAKES,
+    },
+    path_after_tools: &[".local/bin"],
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    ..BLANK
+};
+
+/// A 1.3.5 rnsd in the script's own venv behind `BIN_DIR/rnsd` written exactly as
+/// `write_shim` writes it. PATH carries neither uv nor pipx, so only the shim can name
+/// the owner.
+const VENV_OWNED: RelayCase = RelayCase {
+    test: VENV_UPGRADE,
+    seed_scripts: &[
+        (".config/coyote/mesh/rns-venv/bin/rnsd", OLDER_RNSD),
+        (
+            ".config/coyote/mesh/rns-venv/bin/python",
+            VENV_PYTHON_UPGRADING,
+        ),
+        (
+            "bin/rnsd",
+            "#!/bin/sh\nexec \"{home}/.config/coyote/mesh/rns-venv/bin/rnsd\" \"$@\"\n",
+        ),
+    ],
+    tools: ToolPath::Only {
+        os: None,
+        fakes: &[],
+    },
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    ..BLANK
+};
+
+const UNKNOWN_OWNER_ROW: RelayCase = RelayCase {
+    test: UNKNOWN_OWNER,
+    flags_ps1: NOT_FOR_PS1_STAND_INS,
     ..BLANK
 };
 
@@ -1047,7 +1469,7 @@ pub const CASES: &[RelayCase] = &[
             os: Some("Darwin"),
             fakes: &[Fake {
                 name: "launchctl",
-                body: "case \"$1\" in\n  print) exit 0 ;;\n  bootout) exit 0 ;;\nesac\nexit 1",
+                body: LAUNCHCTL_NEVER_UNLOADS,
             }],
         },
         flags_ps1: NOT_ON_WINDOWS,
@@ -1223,5 +1645,453 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service", "--dry-run"],
         flags_ps1: Ps1Flags::Mapped(&["-NoService", "-DryRun"]),
         ..BLANK
+    },
+    RelayCase {
+        test: LINUX_DRY,
+        name: "systemd",
+        seed_rnsd: true,
+        tools: ToolPath::Only {
+            os: Some("Linux"),
+            fakes: SYSTEMCTL_UP,
+        },
+        flags_sh: &["--dry-run"],
+        flags_ps1: NOT_ON_WINDOWS,
+        stdout_substrings: &[
+            "ExecStart=\"{bin_dir}/rnsd\"",
+            "Environment=PYTHONUNBUFFERED=1",
+            "Restart=on-failure",
+            "RestartSec=5",
+            "WantedBy=default.target",
+            "enable-linger",
+            "journalctl --user -u coyote-rnsd",
+            "Would run: systemctl --user daemon-reload && systemctl --user enable --now coyote-rnsd",
+            "{home}/.config/systemd/user/coyote-rnsd.service",
+        ],
+        stdout_absent: &["ExecStart=rnsd"],
+        absent_paths: &[".config", ".reticulum"],
+        ..BLANK
+    },
+    RelayCase {
+        name: "venv-dry",
+        flags_sh: VENV_DRY_RUN,
+        stdout_substrings: &[
+            "Install: {tools}/python3 -m venv \"{home}/.config/coyote/mesh/rns-venv\" && pip install \"rns==0.9.6\"",
+        ],
+        absent_paths: &[RNS_VENV],
+        ..VENV_ROW
+    },
+    RelayCase {
+        name: "venv",
+        before: &[VENV_DRY_RUN],
+        flags_sh: VENV_INSTALL,
+        stdout_substrings: &[
+            "rnsd ready:",
+            "(rnsd 9.9.9)",
+            "Note: {bin_dir} is not in PATH",
+            "export PATH=\"{bin_dir}:$PATH\"",
+        ],
+        ..VENV_ROW
+    },
+    RelayCase {
+        name: "venv-again",
+        before: &[VENV_DRY_RUN, VENV_INSTALL],
+        flags_sh: NO_SERVICE,
+        stdout_substrings: &["rnsd already installed"],
+        unchanged_files: &["bin/rnsd"],
+        ..VENV_ROW
+    },
+    RelayCase {
+        name: "pipx-dry",
+        flags_sh: NO_SERVICE_DRY_RUN,
+        stdout_substrings: &["Install: pipx install \"rns==1.5.2\""],
+        ..PIPX_ROW
+    },
+    RelayCase {
+        name: "pipx",
+        before: &[NO_SERVICE_DRY_RUN],
+        flags_sh: NO_SERVICE,
+        stdout_substrings: &["'pipx ensurepath'", "rnsd ready:"],
+        absent_paths: RC_FILES,
+        ..PIPX_ROW
+    },
+    RelayCase {
+        name: "uv-fails-dry",
+        flags_sh: NO_SERVICE_DRY_RUN,
+        stdout_substrings: &["Install: uv tool install --python 3.12 \"rns==1.5.2\""],
+        ..UV_FAILS_ROW
+    },
+    RelayCase {
+        name: "uv-fails",
+        before: &[NO_SERVICE_DRY_RUN],
+        flags_sh: NO_SERVICE,
+        exit: 2,
+        stderr_substrings: &["uv tool install failed"],
+        stdout_absent: &["Wrote"],
+        absent_paths: &[".reticulum/config", "bin"],
+        ..UV_FAILS_ROW
+    },
+    RelayCase {
+        name: "no-bus",
+        stdout_substrings: &[
+            "Wrote {home}/.config/systemd/user/coyote-rnsd.service",
+            "No user session bus",
+            "systemctl --user daemon-reload && systemctl --user enable --now coyote-rnsd",
+            "enable-linger",
+            "journalctl --user -u coyote-rnsd",
+            "Firewall:",
+        ],
+        stdout_absent: &["Waiting for rnsd"],
+        ..NO_BUS_ROW
+    },
+    RelayCase {
+        name: "no-bus-again",
+        before: &[&[]],
+        stdout_substrings: &[
+            "{home}/.config/systemd/user/coyote-rnsd.service already present with this content",
+            "{config} is the one this script wrote (already there); not touched",
+        ],
+        stdout_absent: &["Make sure it carries these settings and stanzas"],
+        unchanged_files: &[UNIT],
+        ..NO_BUS_ROW
+    },
+    RelayCase {
+        name: "no-bus-dry",
+        before: &[&[], &[]],
+        flags_sh: &["--dry-run"],
+        stdout_substrings: &[
+            "already present with this content",
+            "No user session bus here",
+        ],
+        entries: Entries::Unchanged,
+        ..NO_BUS_ROW
+    },
+    RelayCase {
+        name: "rnsd-on-path-dry",
+        flags_sh: NO_SERVICE_DRY_RUN,
+        stdout_substrings: &["Install: reuse {tools}/rnsd (already works)"],
+        absent_paths: &["bin"],
+        ..RNSD_ON_PATH_ROW
+    },
+    RelayCase {
+        name: "rnsd-on-path",
+        before: &[NO_SERVICE_DRY_RUN],
+        stdout_substrings: &[
+            "Linked {bin_dir}/rnsd -> {tools}/rnsd",
+            "Firewall: AutoInterface listens for LAN peers",
+        ],
+        stdout_absent: &["Installing"],
+        ..RNSD_ON_PATH_ROW
+    },
+    RelayCase {
+        name: "rnsd-on-path-foreign-config",
+        seed_config: Some(ConfigText {
+            base: "[reticulum]\nenable_transport = True\n[interfaces]\n  [[Loop]]\n    type = TCPServerInterface\n    enabled = Yes\n    listen_ip = 127.0.0.1\n    listen_port = 4242\n",
+            edits: &[],
+            append: "",
+        }),
+        before: &[NO_SERVICE],
+        stdout_substrings: &["already exists, not touched"],
+        stdout_absent: &["Firewall:"],
+        unchanged_files: &[".reticulum/config"],
+        ..RNSD_ON_PATH_ROW
+    },
+    RelayCase {
+        name: "rnsd-on-path-foreign-autointerface",
+        seed_config: Some(ConfigText {
+            append: "  [[LAN]]\n    type = AutoInterface\n",
+            ..SERVES
+        }),
+        before: &[NO_SERVICE],
+        stdout_substrings: &["Firewall: AutoInterface listens for LAN peers"],
+        unchanged_files: &[".reticulum/config"],
+        ..RNSD_ON_PATH_ROW
+    },
+    RelayCase {
+        test: STALE_UNIT_DRY,
+        name: "stale-unit-dry",
+        tools: ToolPath::Only {
+            os: Some("Linux"),
+            fakes: SYSTEMCTL_UP,
+        },
+        flags_sh: &["--dry-run"],
+        stdout_substrings: &[
+            "Would write {home}/.config/systemd/user/coyote-rnsd.service:",
+            "Description=Reticulum daemon for Coyote mesh",
+            "Would run: systemctl --user daemon-reload && systemctl --user restart coyote-rnsd",
+        ],
+        stdout_absent: &["nothing to do", "not restarted"],
+        entries: Entries::Unchanged,
+        unchanged_files: &[UNIT],
+        ..STALE_UNIT_ROW
+    },
+    RelayCase {
+        name: "stale-unit-inactive-dry",
+        flags_sh: &["--dry-run"],
+        stdout_substrings: &[
+            "Would write {home}/.config/systemd/user/coyote-rnsd.service:",
+            "Would run: systemctl --user daemon-reload && systemctl --user enable --now coyote-rnsd (unless already active)",
+        ],
+        stdout_absent: &["systemctl --user restart"],
+        entries: Entries::Unchanged,
+        unchanged_files: &[UNIT],
+        ..STALE_INACTIVE_ROW
+    },
+    RelayCase {
+        name: "stale-unit-inactive",
+        before: &[&["--dry-run"]],
+        env: READY_WITHIN_1S,
+        readiness_may_time_out: true,
+        stdout_substrings: &[
+            "Wrote {home}/.config/systemd/user/coyote-rnsd.service",
+            "Enabled and started coyote-rnsd",
+        ],
+        stdout_absent: &["Restarting coyote-rnsd"],
+        ..STALE_INACTIVE_ROW
+    },
+    RelayCase {
+        test: RESTART_FAILS,
+        name: "restart-fails",
+        tools: ToolPath::Only {
+            os: Some("Linux"),
+            fakes: &[Fake {
+                name: "systemctl",
+                body: "case \"$*\" in *restart*) exit 1 ;; esac\nexit 0",
+            }],
+        },
+        exit: 3,
+        stderr_substrings: &[
+            "systemctl --user restart coyote-rnsd failed and the service may be stopped; check: systemctl --user status coyote-rnsd, then run: systemctl --user restart coyote-rnsd",
+        ],
+        stdout_substrings: &["Restarting coyote-rnsd so the new unit takes effect..."],
+        stdout_absent: &["rnsd is listening", "Enabled and started"],
+        ..STALE_UNIT_ROW
+    },
+    RelayCase {
+        test: STALE_UNLOADED,
+        name: "launchd-stale-unloaded",
+        seed_rnsd: true,
+        seed_files: &[(PLIST, STALE_PLIST)],
+        tools: ToolPath::Only {
+            os: Some("Darwin"),
+            fakes: LAUNCHD_LIKE_FAKES,
+        },
+        env: READY_WITHIN_1S,
+        flags_ps1: NOT_ON_WINDOWS,
+        readiness_may_time_out: true,
+        stdout_substrings: &[
+            "Wrote {home}/Library/LaunchAgents/com.coyote.rnsd.plist",
+            "Bootstrapped com.coyote.rnsd",
+            FIREWALL_POINTER,
+        ],
+        stdout_absent: &["Restarting the rnsd agent", "Would "],
+        stderr_absent: &["Bootstrap failed"],
+        ..BLANK
+    },
+    RelayCase {
+        test: BOOTOUT_IN_PROGRESS,
+        name: "launchd-bootout-in-progress",
+        seed_rnsd: true,
+        seed_files: &[
+            (PLIST, STALE_PLIST),
+            ("launchd.loaded", "old\n"),
+            ("unload.after", "3\n"),
+            ("bootout.slow", ""),
+        ],
+        tools: ToolPath::Only {
+            os: Some("Darwin"),
+            fakes: &[Fake {
+                name: "launchctl",
+                body: LAUNCHCTL_UNLOADING_AFTER,
+            }],
+        },
+        env: READY_WITHIN_1S,
+        flags_ps1: NOT_ON_WINDOWS,
+        readiness_may_time_out: true,
+        stdout_substrings: &[
+            "Restarting the rnsd agent so the new plist takes effect (launchctl bootout, then bootstrap)...",
+            "Bootstrapped com.coyote.rnsd",
+        ],
+        stderr_substrings: &["Boot-out failed: 36: Operation now in progress"],
+        stderr_absent: &["within 5 s", "Bootstrap failed"],
+        ..BLANK
+    },
+    RelayCase {
+        name: "launchd home with a space",
+        flags_sh: &["--dry-run"],
+        stdout_substrings: &[
+            "Would run: launchctl bootstrap gui/{uid} \"{home}/Library/LaunchAgents/com.coyote.rnsd.plist\"",
+        ],
+        unchanged_files: &[PLIST],
+        ..SPACE_ROW
+    },
+    RelayCase {
+        name: "launchd home with a space reloaded",
+        before: &[&["--dry-run"]],
+        env: READY_WITHIN_1S,
+        readiness_may_time_out: true,
+        stdout_substrings: &[
+            "Restarting the rnsd agent so the new plist takes effect",
+            "Bootstrapped com.coyote.rnsd",
+        ],
+        stderr_absent: &["Bootstrap failed"],
+        ..SPACE_ROW
+    },
+    RelayCase {
+        name: "launchd home with a space that never unloads",
+        tools: ToolPath::Only {
+            os: Some("Darwin"),
+            fakes: &[Fake {
+                name: "launchctl",
+                body: LAUNCHCTL_NEVER_UNLOADS,
+            }],
+        },
+        exit: 3,
+        stderr_substrings: &[
+            "then launchctl bootstrap gui/{uid} \"{home}/Library/LaunchAgents/com.coyote.rnsd.plist\"",
+        ],
+        ..SPACE_ROW
+    },
+    RelayCase {
+        name: "uv-upgrade-dry",
+        flags_sh: NO_SERVICE_DRY_RUN,
+        stdout_substrings: &[
+            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via uv tool install --force --python 3.12 \"rns==1.5.2\"",
+        ],
+        ..UV_OWNED
+    },
+    RelayCase {
+        name: "uv-upgrade",
+        before: &[NO_SERVICE_DRY_RUN],
+        flags_sh: NO_SERVICE,
+        stdout_substrings: &[
+            "Upgrading rnsd 1.3.5 -> 1.5.2 with uv",
+            "rnsd ready: {bin_dir}/rnsd (rnsd 1.5.2)",
+        ],
+        stdout_absent: &["WARNING"],
+        ..UV_OWNED
+    },
+    RelayCase {
+        name: "uv-keep",
+        flags_sh: &["--no-service", "--keep-rnsd"],
+        stderr_empty: true,
+        stdout_substrings: &[
+            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
+            "rnsd ready:",
+            "(rnsd 1.3.5)",
+        ],
+        ..UV_OWNED
+    },
+    RelayCase {
+        name: "pipx-upgrade-dry",
+        flags_sh: NO_SERVICE_DRY_RUN,
+        stdout_substrings: &[
+            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via pipx install --force \"rns==1.5.2\"",
+        ],
+        ..PIPX_OWNED
+    },
+    RelayCase {
+        name: "pipx-upgrade",
+        before: &[NO_SERVICE_DRY_RUN],
+        flags_sh: NO_SERVICE,
+        stdout_substrings: &[
+            "Upgrading rnsd 1.3.5 -> 1.5.2 with pipx",
+            "rnsd ready: {bin_dir}/rnsd (rnsd 1.5.2)",
+        ],
+        stdout_absent: &["WARNING"],
+        ..PIPX_OWNED
+    },
+    RelayCase {
+        name: "pipx-keep",
+        flags_sh: &["--no-service", "--keep-rnsd"],
+        stderr_empty: true,
+        stdout_substrings: &[
+            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
+            "rnsd ready:",
+            "(rnsd 1.3.5)",
+        ],
+        ..PIPX_OWNED
+    },
+    RelayCase {
+        name: "venv-upgrade-dry",
+        flags_sh: NO_SERVICE_DRY_RUN,
+        stdout_substrings: &[
+            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via \"{home}/.config/coyote/mesh/rns-venv/bin/python\" -m pip install --quiet \"rns==1.5.2\"",
+        ],
+        ..VENV_OWNED
+    },
+    RelayCase {
+        name: "venv-upgrade",
+        before: &[NO_SERVICE_DRY_RUN],
+        flags_sh: NO_SERVICE,
+        stdout_substrings: &[
+            "Upgrading rnsd 1.3.5 -> 1.5.2 with venv",
+            "rnsd ready: {bin_dir}/rnsd (rnsd 1.5.2)",
+        ],
+        stdout_absent: &["WARNING"],
+        ..VENV_OWNED
+    },
+    RelayCase {
+        name: "venv-keep",
+        flags_sh: &["--no-service", "--keep-rnsd"],
+        stderr_empty: true,
+        stdout_substrings: &[
+            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
+            "rnsd ready:",
+            "(rnsd 1.3.5)",
+        ],
+        ..VENV_OWNED
+    },
+    RelayCase {
+        name: "older-rnsd-unknown-owner",
+        tools: ToolPath::Only {
+            os: None,
+            fakes: &[
+                Fake {
+                    name: "uv",
+                    body: "exit 0",
+                },
+                Fake {
+                    name: "rnsd",
+                    body: "echo 'rnsd 1.3.5'",
+                },
+            ],
+        },
+        flags_sh: NO_SERVICE,
+        stdout_substrings: &[
+            "Install: reuse {tools}/rnsd (already works; rnsd 1.3.5 is older than the pin 1.5.2 and its installer is unknown; upgrade it yourself or pass --keep-rnsd)",
+            "WARNING: rnsd 1.3.5 at {tools}/rnsd is older than the pinned 1.5.2 and this script cannot tell what installed it",
+            "uv tool install --force --python 3.12 \"rns==1.5.2\" or pipx install --force \"rns==1.5.2\"",
+            "or pass --keep-rnsd",
+        ],
+        ..UNKNOWN_OWNER_ROW
+    },
+    RelayCase {
+        name: "newer-rnsd",
+        tools: ToolPath::Only {
+            os: None,
+            fakes: NEWER_RNSD_FAKES,
+        },
+        before: &[NO_SERVICE],
+        flags_sh: NO_SERVICE,
+        stdout_counts: &[(
+            "WARNING: rnsd 1.6.0 is newer than the version this script was tested with (1.5.2); continuing",
+            1,
+        )],
+        stdout_absent: &["Upgrading"],
+        ..UNKNOWN_OWNER_ROW
+    },
+    RelayCase {
+        name: "newer-rnsd-dry",
+        tools: ToolPath::Only {
+            os: None,
+            fakes: NEWER_RNSD_FAKES,
+        },
+        before: &[NO_SERVICE],
+        flags_sh: NO_SERVICE_DRY_RUN,
+        stdout_substrings: &[
+            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.6.0 is newer than the version this script was tested with, 1.5.2)",
+        ],
+        stdout_absent: &["WARNING"],
+        ..UNKNOWN_OWNER_ROW
     },
 ];
