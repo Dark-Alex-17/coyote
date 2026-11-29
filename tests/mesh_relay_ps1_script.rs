@@ -618,7 +618,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
 }
 
 /// Every mapped row is accounted for: a deferred one is a mapped row of `CASES` listed
-/// once with a reason that states no outcome of its own, and every other one has a shape
+/// once, with a reason, that states no outcome of its own; every other one has a shape
 /// this executor runs, is run by the test it names, in this file, through `ps1_rows`, and
 /// can neither install nor register. `runs_here` keeps the two apart.
 #[test]
