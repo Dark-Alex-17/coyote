@@ -118,7 +118,7 @@ use fancy_regex::Regex;
 use gman::providers::SupportedProvider;
 use indexmap::IndexMap;
 use indoc::formatdoc;
-use inquire::{Confirm, Select, Text};
+use inquire::{Confirm, InquireError, Select, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -1122,9 +1122,7 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
         }
     };
 
-    let command_prefix = command_prefix_for_choice(
-        Select::new("Command prefix:", command_prefix_labels()).prompt()?,
-    );
+    let command_prefix = prompt_command_prefix()?;
 
     let config_data =
         render_config_template(&model, Some(&secrets), &clients_config, command_prefix)?;
@@ -1175,31 +1173,52 @@ async fn create_config_file_sandbox(config_path: &Path) -> Result<()> {
 
     let model = set_client_models_config(&mut client_config, client).await?;
 
-    let command_prefix = command_prefix_for_choice(
-        Select::new("Command prefix:", command_prefix_labels()).prompt()?,
-    );
+    let command_prefix = prompt_command_prefix()?;
 
     let config_data =
         render_config_template(&model, None, &json!([client_config]), command_prefix)?;
     write_config_file(config_path, &config_data)
 }
 
-const COMMAND_PREFIX_CHOICES: [(&str, CommandPrefix); 3] = [
-    (". (the default: .info)", CommandPrefix::Dot),
-    ("/ (/info)", CommandPrefix::Slash),
-    ("both (. or /)", CommandPrefix::Both),
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixChoice(CommandPrefix);
 
-fn command_prefix_labels() -> Vec<&'static str> {
-    COMMAND_PREFIX_CHOICES.map(|(label, _)| label).to_vec()
+impl PrefixChoice {
+    const ALL: [Self; 3] = [
+        Self(CommandPrefix::Dot),
+        Self(CommandPrefix::Slash),
+        Self(CommandPrefix::Both),
+    ];
 }
 
-fn command_prefix_for_choice(choice: &str) -> CommandPrefix {
-    COMMAND_PREFIX_CHOICES
-        .into_iter()
-        .find(|(label, _)| *label == choice)
-        .map(|(_, prefix)| prefix)
-        .unwrap_or_else(|| unreachable!("Select only hands back an offered option"))
+impl std::fmt::Display for PrefixChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            CommandPrefix::Dot => ". (the default: .info)",
+            CommandPrefix::Slash => "/ (/info)",
+            CommandPrefix::Both => "both (. or /)",
+        })
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "first-run config wizard; runs before any UI starts"
+)]
+fn prompt_command_prefix() -> Result<CommandPrefix> {
+    command_prefix_from_answer(Select::new("Command prefix:", PrefixChoice::ALL.to_vec()).prompt())
+}
+
+/// Esc on this last question keeps the default instead of throwing away the
+/// setup already done; Ctrl+C still aborts the wizard.
+fn command_prefix_from_answer(
+    answer: std::result::Result<PrefixChoice, InquireError>,
+) -> Result<CommandPrefix> {
+    match answer {
+        Ok(choice) => Ok(choice.0),
+        Err(InquireError::OperationCanceled) => Ok(CommandPrefix::Dot),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn render_config_template(
@@ -1241,6 +1260,11 @@ fn render_config_template_from(
 
 /// Rewrites the value on the template's `command_prefix:` line and pads it
 /// so the trailing comment keeps its column.
+///
+/// The template must hold exactly one line starting with `command_prefix: `
+/// and that line must end in a `#` comment at or past column 33, wide enough
+/// for the longest value. `Dot` leaves the template byte-identical. A missing
+/// line or comment is an error.
 fn set_command_prefix_line(mut config: String, command_prefix: CommandPrefix) -> Result<String> {
     let missing =
         || anyhow!("the config template has no `command_prefix:` line with a trailing comment");
@@ -1697,19 +1721,79 @@ clients:
     }
 
     #[test]
-    fn each_command_prefix_choice_maps_to_its_prefix() {
+    fn set_command_prefix_line_fails_without_the_line() {
+        let err = set_command_prefix_line(
+            "model: x\nkeybindings: emacs\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("command_prefix:"), "{err}");
+    }
+
+    #[test]
+    fn set_command_prefix_line_fails_without_a_trailing_comment() {
+        let err = set_command_prefix_line(
+            "model: x\ncommand_prefix: dot\nkeybindings: emacs\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("trailing comment"), "{err}");
+    }
+
+    #[test]
+    fn prefix_choices_cover_every_command_prefix_once() {
+        let names: Vec<String> = PrefixChoice::ALL
+            .iter()
+            .map(|choice| choice.0.to_string())
+            .collect();
+
+        assert_eq!(names, CommandPrefix::NAMES);
+        for name in CommandPrefix::NAMES {
+            let prefix: CommandPrefix = serde_yaml::from_str(name).unwrap();
+            assert_eq!(
+                PrefixChoice::ALL
+                    .iter()
+                    .filter(|choice| choice.0 == prefix)
+                    .count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_choice_labels_match_the_wizard_options() {
         assert_eq!(
-            command_prefix_labels()
-                .into_iter()
-                .map(command_prefix_for_choice)
-                .collect::<Vec<_>>(),
-            [
-                CommandPrefix::Dot,
-                CommandPrefix::Slash,
-                CommandPrefix::Both
-            ]
+            PrefixChoice::ALL.map(|choice| choice.to_string()),
+            [". (the default: .info)", "/ (/info)", "both (. or /)"]
         );
-        assert_eq!(command_prefix_labels()[0], ". (the default: .info)");
+    }
+
+    #[test]
+    fn each_command_prefix_answer_maps_to_its_prefix() {
+        for choice in PrefixChoice::ALL {
+            assert_eq!(command_prefix_from_answer(Ok(choice)).unwrap(), choice.0);
+        }
+    }
+
+    #[test]
+    fn esc_on_the_command_prefix_question_keeps_the_dot_default() {
+        assert_eq!(
+            command_prefix_from_answer(Err(InquireError::OperationCanceled)).unwrap(),
+            CommandPrefix::Dot
+        );
+    }
+
+    #[test]
+    fn ctrl_c_on_the_command_prefix_question_aborts_the_wizard() {
+        let err = command_prefix_from_answer(Err(InquireError::OperationInterrupted)).unwrap_err();
+
+        assert!(matches!(
+            err.downcast_ref::<InquireError>(),
+            Some(InquireError::OperationInterrupted)
+        ));
     }
 
     #[test]
