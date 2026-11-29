@@ -7,8 +7,9 @@
 //! on `test`, and a whole file whose declaring parent gates its `mod x;` on `test`, which
 //! makes every module below it test code as well.
 //!
-//! The strings the scanners look for live in `needles`. This file sits outside `src/mesh`
-//! and `rust_files` skips it by path, so no scan reads its own needles back.
+//! The strings the scanners look for live in `needles`, and the vocabulary matchers spell
+//! theirs as plain literals. No scan reads them back: this file sits outside `src/mesh`
+//! and `rust_files` skips it by path.
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -948,9 +949,6 @@ fn letter_number(text: &str, letter: u8, max_digits: usize, values: RangeInclusi
 /// A spec draft id, a wire-spec id or the plan docs directory: citations even when
 /// quoted or inside a code span, so `text` is the raw comment line.
 fn cites_spec_or_docs(text: &str) -> bool {
-    let draft_prefix = ["SCO", "PE-"].concat();
-    let wire_prefix = ["MES", "H-"].concat();
-    let plan_docs = ["docs/", "mesh/"].concat();
     let draft_id_tail = |rest: &[u8]| {
         let letters = rest.iter().take_while(|b| b.is_ascii_uppercase()).count();
         letters > 0 && rest.get(letters) == Some(&b'-') && {
@@ -961,10 +959,10 @@ fn cites_spec_or_docs(text: &str) -> bool {
             digits == 3 && is_word_boundary(rest.get(letters + 1 + digits))
         }
     };
-    follows_word(text, &draft_prefix, |rest| {
+    follows_word(text, "SCOPE-", |rest| {
         rest.first().is_some_and(u8::is_ascii_uppercase)
-    }) || follows_word(text, &wire_prefix, draft_id_tail)
-        || text.contains(&plan_docs)
+    }) || follows_word(text, "MESH-", draft_id_tail)
+        || text.contains("docs/mesh/")
 }
 
 /// A comment that cites planning vocabulary instead of behaviour: the plan prefix, a task
@@ -978,71 +976,52 @@ fn cites_spec_or_docs(text: &str) -> bool {
 fn cites_plan_vocabulary(text: &str) -> bool {
     let starts_with_digit = |rest: &[u8]| rest.first().is_some_and(u8::is_ascii_digit);
     let anything = |_: &[u8]| true;
-    let plan_prefix = ["PL", "AN-"].concat();
-    let lettered_t = ["T", "-"].concat();
     let lower = text.to_ascii_lowercase();
-    let task = ["ta", "sk-"].concat();
-    let ruling = ["rul", "ing "].concat();
-    let rulings = ["rul", "ings"].concat();
-    let qualified_rulings = [
-        ["user", " rul", "ing"].concat(),
-        ["plan", " rul", "ing"].concat(),
-    ];
-    let phase = ["pha", "se "].concat();
-    let dashed = [
-        ["t", "-"].concat(),
-        ["g", "-"].concat(),
-        ["b", "-"].concat(),
-    ];
-    let design_doc = ["des", "ign doc"].concat();
-    let bake_off = [["bake", "-off"].concat(), ["bake", " off"].concat()];
-    let dashed_pass = ["ro", "und-"].concat();
-    let spaced_pass = ["ro", "und "].concat();
+    let qualified_rulings = ["user ruling", "plan ruling"];
+    let dashed = ["t-", "g-", "b-"];
+    let bake_off = ["bake-off", "bake off"];
     let review_words = [
-        ["rev", "iew"].concat(),
-        ["rev", "iewer"].concat(),
-        ["pro", "be"].concat(),
-        ["gaunt", "let"].concat(),
-        ["adver", "sary"].concat(),
-        ["find", "ing"].concat(),
-        ["find", "ings"].concat(),
+        "review",
+        "reviewer",
+        "probe",
+        "gauntlet",
+        "adversary",
+        "finding",
+        "findings",
     ];
     let review_lane = [
-        ["sp", "ec-first"].concat(),
-        ["sp", "ec first"].concat(),
-        ["pl", "an table"].concat(),
-        ["usa", "ge probe"].concat(),
-        ["usa", "ge-probe"].concat(),
-        ["pro", "be verdict"].concat(),
+        "spec-first",
+        "spec first",
+        "plan table",
+        "usage probe",
+        "usage-probe",
+        "probe verdict",
     ];
-    let spec_appeals = [
-        ["the sp", "ec says"].concat(),
-        ["per the sp", "ec"].concat(),
-    ];
-    follows_word(text, &plan_prefix, |rest| {
+    let spec_appeals = ["the spec says", "per the spec"];
+    follows_word(text, "PLAN-", |rest| {
         rest.first().is_some_and(u8::is_ascii_alphanumeric)
-    }) || follows_word(text, &lettered_t, |rest| {
+    }) || follows_word(text, "T-", |rest| {
         rest.first().is_some_and(|b| (b'a'..=b'k').contains(b)) && is_word_boundary(rest.get(1))
     }) || letter_number(text, b'T', 1, 1..=9)
         || letter_number(text, b'R', 2, 1..=99)
         || letter_number(text, b'G', 2, 1..=99)
         || letter_number(text, b'D', 2, 1..=20)
-        || follows(&lower, &task, starts_with_digit)
-        || follows(&lower, &ruling, starts_with_digit)
-        || contains_word(&lower, &rulings)
+        || follows(&lower, "task-", starts_with_digit)
+        || follows(&lower, "ruling ", starts_with_digit)
+        || contains_word(&lower, "rulings")
         || qualified_rulings
             .iter()
             .any(|needle| contains_word(&lower, needle))
-        || follows_word(&lower, &phase, starts_with_digit)
+        || follows_word(&lower, "phase ", starts_with_digit)
         || dashed
             .iter()
             .any(|needle| follows_word(&lower, needle, starts_with_digit))
-        || follows_word(&lower, &design_doc, anything)
+        || follows_word(&lower, "design doc", anything)
         || bake_off
             .iter()
             .any(|needle| follows_word(&lower, needle, anything))
-        || follows_word(&lower, &dashed_pass, starts_with_digit)
-        || (follows_word(&lower, &spaced_pass, starts_with_digit)
+        || follows_word(&lower, "round-", starts_with_digit)
+        || (follows_word(&lower, "round ", starts_with_digit)
             && review_words.iter().any(|word| contains_word(&lower, word)))
         || review_lane
             .iter()
@@ -1407,26 +1386,25 @@ mod tests {
     #[test]
     fn vocabulary_and_ascii_matchers_flag_citations_and_non_ascii_prose() {
         for hit in [
-            ["see TA", "SK-118"].concat(),
-            ["PL", "AN-mesh lands it"].concat(),
-            ["pha", "se 2 adds it"].concat(),
-            ["fixed in rev", "iew ro", "und 2"].concat(),
-            ["SCO", "PE-MSG-041"].concat(),
-            ["see `docs/", "mesh/spec.md`"].concat(),
+            "see TASK-118",
+            "PLAN-mesh lands it",
+            "phase 2 adds it",
+            "fixed in review round 2",
+            "SCOPE-MSG-041",
+            "see `docs/mesh/spec.md`",
         ] {
-            assert!(vocabulary_hit(&hit), "{hit:?}");
+            assert!(vocabulary_hit(hit), "{hit:?}");
         }
         for miss in [
-            ["the ro", "und 1 reply was not a list of ids"].concat(),
-            ["see `TA", "SK-12` quoted"].concat(),
-            "the probe writes a file under the root".to_string(),
+            "the round 1 reply was not a list of ids",
+            "see `TASK-12` quoted",
+            "the probe writes a file under the root",
         ] {
-            assert!(!vocabulary_hit(&miss), "{miss:?}");
+            assert!(!vocabulary_hit(miss), "{miss:?}");
         }
-        let dash = '\u{2014}';
-        assert_eq!(ascii_hit(&format!("a {dash} dash")), Some(dash));
-        assert_eq!(ascii_hit(&format!("a `{dash}` span")), None);
-        assert_eq!(ascii_hit(&format!("a \"{dash}\" quote")), Some(dash));
+        assert_eq!(ascii_hit("a \u{2014} dash"), Some('\u{2014}'));
+        assert_eq!(ascii_hit("a `\u{2014}` span"), None);
+        assert_eq!(ascii_hit("a \"\u{2014}\" quote"), Some('\u{2014}'));
         assert_eq!(ascii_hit("plain ascii"), None);
     }
 }
