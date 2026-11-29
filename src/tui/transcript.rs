@@ -1459,7 +1459,9 @@ mod tests {
             highlight: false,
             ..Default::default()
         };
-        let renderer = Renderer::new(config.render_options().unwrap()).unwrap();
+        let mut renderer = Renderer::new(config.render_options().unwrap()).unwrap();
+        // The default reads whether stdout is a terminal.
+        renderer.no_color = true;
         let mut transcript = Transcript::new();
         transcript.clear_welcome();
         (transcript, renderer)

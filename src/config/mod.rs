@@ -1259,25 +1259,26 @@ fn render_config_template_from(
 }
 
 /// Rewrites the value on the template's `command_prefix:` line and pads it
-/// so the trailing comment keeps its column.
+/// so the trailing comment keeps its column, or sits one space after a
+/// value that reaches it.
 ///
 /// The template must hold exactly one line starting with `command_prefix: `
-/// and that line must end in a `#` comment at or past column 33, wide enough
-/// for the longest value. `Dot` leaves the template byte-identical. A missing
-/// line or comment is an error.
+/// and that line must end in a `#` comment. `Dot` leaves the template
+/// byte-identical. A missing line or comment is an error.
 fn set_command_prefix_line(mut config: String, command_prefix: CommandPrefix) -> Result<String> {
-    let missing =
-        || anyhow!("the config template has no `command_prefix:` line with a trailing comment");
-    let start = config.find("\ncommand_prefix: ").ok_or_else(missing)? + 1;
+    let start = config
+        .find("\ncommand_prefix: ")
+        .ok_or_else(|| anyhow!("the config template has no `command_prefix:` line"))?
+        + 1;
     let end = config[start..]
         .find('\n')
         .map_or(config.len(), |offset| start + offset);
-    let comment_column = config[start..end].find('#').ok_or_else(missing)?;
-    let line = format!(
-        "{:<comment_column$}{}",
-        format!("command_prefix: {command_prefix}"),
-        &config[start + comment_column..end]
-    );
+    let comment_column = config[start..end].find('#').ok_or_else(|| {
+        anyhow!("the config template's `command_prefix:` line has no trailing comment")
+    })?;
+    let head = format!("command_prefix: {command_prefix}");
+    let width = comment_column.max(head.len() + 1);
+    let line = format!("{head:<width$}{}", &config[start + comment_column..end]);
     config.replace_range(start..end, &line);
     Ok(config)
 }
@@ -1728,7 +1729,10 @@ clients:
         )
         .unwrap_err();
 
-        assert!(err.to_string().contains("command_prefix:"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "the config template has no `command_prefix:` line"
+        );
     }
 
     #[test]
@@ -1739,7 +1743,21 @@ clients:
         )
         .unwrap_err();
 
-        assert!(err.to_string().contains("trailing comment"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "the config template's `command_prefix:` line has no trailing comment"
+        );
+    }
+
+    #[test]
+    fn set_command_prefix_line_keeps_a_space_before_a_near_comment() {
+        let config = set_command_prefix_line(
+            "model: x\ncommand_prefix: dot # prefix\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap();
+
+        assert_eq!(config, "model: x\ncommand_prefix: slash # prefix\n");
     }
 
     #[test]

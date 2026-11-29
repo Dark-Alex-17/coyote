@@ -296,11 +296,13 @@ pub(crate) fn to_unicode(tex: &str) -> Option<String> {
     (!line.is_empty() && !line.contains(['\\', '\n'])).then(|| line.to_string())
 }
 
-/// Written-out text, and whether it is a fraction or root, which reads
-/// as part of an atom right beside it unless it is put in parentheses.
+/// Written-out text, and whether it starts or ends with a fraction or
+/// root, which reads as part of an atom right beside it unless it is put
+/// in parentheses.
 struct Piece {
     text: String,
-    kind: Kind,
+    head: Edge,
+    tail: Edge,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,54 +312,105 @@ enum Kind {
     Root,
 }
 
+/// The fraction or root at one end of a piece, `len` bytes of its text.
+#[derive(Clone, Copy)]
+struct Edge {
+    kind: Kind,
+    len: usize,
+}
+
+impl Edge {
+    const PLAIN: Self = Self {
+        kind: Kind::Plain,
+        len: 0,
+    };
+}
+
 impl Piece {
     fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            kind: Kind::Plain,
+            head: Edge::PLAIN,
+            tail: Edge::PLAIN,
         }
+    }
+
+    fn compound(text: String, kind: Kind) -> Self {
+        let edge = Edge {
+            kind,
+            len: text.len(),
+        };
+        Self {
+            text,
+            head: edge,
+            tail: edge,
+        }
+    }
+
+    /// Whether the whole piece is one fraction or root.
+    fn is_compound(&self) -> bool {
+        self.head.kind != Kind::Plain && self.head.len == self.text.len()
     }
 
     /// `pieces` in a row, each fraction or root in parentheses when an
     /// atom is right beside it. A row of just one fraction or root is
     /// one itself, so a group around it is grouped against its own
-    /// neighbours.
+    /// neighbours, and one the row starts or ends with unparenthesised
+    /// is its head or tail, parenthesised when the row's own neighbour
+    /// crowds it.
     fn joined(pieces: Vec<Piece>) -> Self {
         let filled: Vec<Piece> = pieces.into_iter().filter(|p| !p.text.is_empty()).collect();
         let mut solid = filled.iter().filter(|p| !p.text.trim().is_empty());
         if let (Some(only), None) = (solid.next(), solid.next())
-            && only.kind != Kind::Plain
+            && only.is_compound()
         {
-            return Self {
-                text: only.text.clone(),
-                kind: only.kind,
-            };
+            return Self::compound(only.text.clone(), only.head.kind);
         }
         let mut text = String::new();
+        let mut head = Edge::PLAIN;
+        let mut tail = Edge::PLAIN;
         for (at, piece) in filled.iter().enumerate() {
-            let crowded = piece.kind != Kind::Plain
-                && (at.checked_sub(1).is_some_and(|before| {
-                    filled[before]
-                        .text
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| !separates(c, OPENING))
-                }) || filled.get(at + 1).is_some_and(|after| {
-                    after
-                        .text
-                        .chars()
-                        .next()
-                        .is_some_and(|c| !separates(c, CLOSING))
-                }));
-            if crowded {
-                text.push('(');
-                text.push_str(&piece.text);
-                text.push(')');
-            } else {
-                text.push_str(&piece.text);
+            let left = at.checked_sub(1).is_some_and(|before| {
+                filled[before]
+                    .text
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !separates(c, OPENING))
+            });
+            let right = filled.get(at + 1).is_some_and(|after| {
+                after
+                    .text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !separates(c, CLOSING))
+            });
+            let whole = piece.is_compound();
+            let wrap_head = piece.head.kind != Kind::Plain && (left || whole && right);
+            let wrap_tail = !whole && piece.tail.kind != Kind::Plain && right;
+            let tail_len = if whole { 0 } else { piece.tail.len };
+            let (head_text, rest) = piece.text.split_at(piece.head.len);
+            let (middle, tail_text) = rest.split_at(rest.len() - tail_len);
+            push_wrapped(&mut text, head_text, wrap_head);
+            text.push_str(middle);
+            push_wrapped(&mut text, tail_text, wrap_tail);
+            if at == 0 && !wrap_head {
+                head = piece.head;
+            }
+            if at + 1 == filled.len() && !(wrap_tail || whole && wrap_head) {
+                tail = piece.tail;
             }
         }
-        Self::plain(text)
+        Self { text, head, tail }
+    }
+}
+
+fn push_wrapped(text: &mut String, part: &str, wrap: bool) {
+    if wrap {
+        text.push('(');
+        text.push_str(part);
+        text.push(')');
+    } else {
+        text.push_str(part);
     }
 }
 
@@ -478,14 +531,14 @@ impl Parser<'_> {
             "frac" | "dfrac" | "tfrac" => {
                 let over = self.argument()?.text;
                 let under = self.argument()?.text;
-                Some(Piece {
-                    text: format!(
+                Some(Piece::compound(
+                    format!(
                         "{}/{}",
                         parenthesised(&over, char::is_alphanumeric),
                         parenthesised(&under, |c| c.is_ascii_digit())
                     ),
-                    kind: Kind::Fraction,
-                })
+                    Kind::Fraction,
+                ))
             }
             "sqrt" => {
                 self.skip_whitespace();
@@ -493,10 +546,10 @@ impl Parser<'_> {
                     return None;
                 }
                 let argument = self.argument()?.text;
-                Some(Piece {
-                    text: format!("√{}", parenthesised(&argument, |c| c.is_ascii_digit())),
-                    kind: Kind::Root,
-                })
+                Some(Piece::compound(
+                    format!("√{}", parenthesised(&argument, |c| c.is_ascii_digit())),
+                    Kind::Root,
+                ))
             }
             "text" => self.text().map(Piece::plain),
             "mathrm" | "mathbf" | "mathit" | "operatorname" => self.argument(),
@@ -650,6 +703,8 @@ mod tests {
             ("\\frac{a}{b}^2", "(a/b)²"),
             ("{\\frac12}x", "(1/2)x"),
             ("\\mathrm{\\frac12}x", "(1/2)x"),
+            ("{x \\frac{a}{b}}y", "x (a/b)y"),
+            ("x{\\frac{a}{b} y}", "x(a/b) y"),
             ("1/\\frac{a}{b}", "1/(a/b)"),
             ("(x)\\frac{a}{b}", "(x)(a/b)"),
             ("\\frac{a}{b}(x)", "(a/b)(x)"),

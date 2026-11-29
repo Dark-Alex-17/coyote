@@ -1555,7 +1555,10 @@ mod tests {
             highlight: false,
             ..Default::default()
         };
-        Renderer::new(config.render_options().unwrap()).unwrap()
+        let mut renderer = Renderer::new(config.render_options().unwrap()).unwrap();
+        // The default reads whether stdout is a terminal.
+        renderer.no_color = true;
+        renderer
     }
 
     /// A finished `execute_command` row that printed `lines` numbered

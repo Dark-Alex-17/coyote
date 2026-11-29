@@ -75,13 +75,16 @@ struct Harness {
 impl Harness {
     fn new(width: u16, height: u16, config: Arc<AppConfig>, footer: FooterInfo) -> Self {
         let clock = Arc::new(ManualClock::new());
-        let app = App::new(
+        let mut app = App::new(
             Arc::clone(&clock) as Arc<dyn Clock>,
             config,
             Arc::new(PromptMemory::default()),
             footer,
         )
         .unwrap();
+        // The default reads whether stdout is a terminal; the snapshots
+        // were recorded colourless, and a test that wants colour asks.
+        app.set_no_color(true);
         let terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         Self {
             clock,
@@ -707,6 +710,8 @@ async fn the_composer_stays_responsive_while_a_tool_sleeps() {
         footer,
     )
     .unwrap();
+    // Pinned as in `Harness::new`.
+    app.set_no_color(true);
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     let (tx, _rx) = unbounded_channel();
     app.begin_turn("run the tool", false);
