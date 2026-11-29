@@ -31,6 +31,119 @@ fn paste_image(harness: &mut Harness, name: &str) -> String {
     path.to_str().unwrap().to_string()
 }
 
+/// `[Image #1]` in the draft: a pasted image's placeholder, or the same
+/// text typed by hand.
+fn image_placeholder(harness: &mut Harness, pasted: bool) {
+    if pasted {
+        paste_image(harness, "shot.png");
+    } else {
+        harness.type_text("[Image #1]");
+    }
+}
+
+/// A turn sent from a draft with `[Image #1]` and a typed `[Image #9]`,
+/// started as the loop starts a submitted line, and answered.
+fn image_turn(no_color: bool, pasted: bool) -> Harness {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.set_no_color(no_color);
+    harness.type_text("see ");
+    image_placeholder(&mut harness, pasted);
+    harness.type_text(" and [Image #9]");
+    let Some(Command::Submit(line, images)) = harness.press(KeyCode::Enter) else {
+        panic!("the line is sent");
+    };
+    harness
+        .app
+        .begin_turn_with_images(&line, false, images.len());
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("a reply".to_string()));
+    harness.app.end_turn(false, &TurnOutcome::default());
+    harness
+}
+
+fn draft_with_image(harness: &mut Harness, pasted: bool) {
+    harness.type_text("next ");
+    image_placeholder(harness, pasted);
+    harness.type_text(" and [Image #9]");
+}
+
+/// The cells `needle` takes on row `y` of the last frame.
+fn cells_of<'a>(harness: &'a Harness, y: u16, needle: &str) -> Vec<&'a ratatui::buffer::Cell> {
+    let row = row_text(harness, y);
+    let at = row
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle} in {row}"));
+    let x = u16::try_from(row[..at].chars().count()).unwrap();
+    let width = u16::try_from(needle.len()).unwrap();
+    let buffer = harness.terminal.backend().buffer();
+    (x..x + width).map(|x| &buffer[(x, y)]).collect()
+}
+
+/// On row `y`, the pasted image's placeholder is in the accent and the
+/// typed one is not, both in the row's own boldness.
+fn assert_placeholders_on_row(harness: &Harness, y: u16, bold: bool, frame: &str) {
+    let accent = harness.app.theme.image_placeholder.fg.unwrap();
+    for cell in cells_of(harness, y, "[Image #1]") {
+        assert_eq!(cell.fg, accent, "{frame}");
+        assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{frame}");
+    }
+    for cell in cells_of(harness, y, "[Image #9]") {
+        assert_eq!(cell.fg, Color::Reset, "{frame}");
+        assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{frame}");
+    }
+}
+
+#[test]
+fn a_sent_lines_image_placeholder_is_coloured_in_the_transcript_and_the_pager() {
+    let mut harness = image_turn(false, true);
+    let frame = harness.draw();
+    insta::assert_snapshot!("image_placeholder_transcript_80x24", &frame);
+    let row = screen_row(&harness, "\u{258E} see [Image #1] and [Image #9]");
+    assert_placeholders_on_row(&harness, row, true, &frame);
+    let tint = harness.app.theme.user_prompt_tint.bg.unwrap();
+    assert!(
+        cells_of(&harness, row, "[Image #1]")
+            .iter()
+            .all(|cell| cell.bg == tint),
+        "{frame}"
+    );
+
+    harness.app.handle_key(ctrl(KeyCode::Char('t')));
+    let frame = harness.draw();
+    let row = screen_row(&harness, "\u{258E} see [Image #1] and [Image #9]");
+    assert_placeholders_on_row(&harness, row, true, &frame);
+}
+
+#[test]
+fn a_drafts_image_placeholder_is_coloured_in_the_composer() {
+    let mut harness = image_turn(false, true);
+    draft_with_image(&mut harness, true);
+    let frame = harness.draw();
+    insta::assert_snapshot!("image_placeholder_composer_80x24", &frame);
+    assert_placeholders_on_row(&harness, COMPOSER_TEXT_ROW, false, &frame);
+}
+
+/// Under `NO_COLOR` a pasted image's placeholder is drawn exactly as the
+/// same text typed by hand.
+#[test]
+fn no_color_draws_an_image_placeholder_as_plain_text() {
+    let mut harness = image_turn(true, true);
+    draft_with_image(&mut harness, true);
+    let frame = harness.draw();
+    insta::assert_snapshot!("image_placeholder_no_color_80x24", &frame);
+    let mut typed = image_turn(true, false);
+    draft_with_image(&mut typed, false);
+    assert_eq!(typed.draw(), frame);
+    assert_eq!(
+        typed.terminal.backend().buffer(),
+        harness.terminal.backend().buffer()
+    );
+    for cell in cells_of(&harness, COMPOSER_TEXT_ROW, "[Image #1]") {
+        assert_eq!(cell.fg, Color::Reset, "{frame}");
+    }
+}
+
 #[test]
 fn ctrl_v_and_alt_v_ask_the_loop_to_paste() {
     let mut harness = Harness::standalone(80, 24);
@@ -230,7 +343,7 @@ fn a_line_with_images_waits_for_the_turn_and_a_plain_one_is_queued() {
     assert!(harness.app.queued.is_empty());
     let frame = harness.draw();
     assert!(
-        frame.contains("A line with images waits for the turn to end"),
+        frame.contains("To send a line with images, wait for the turn to end"),
         "{frame}"
     );
 

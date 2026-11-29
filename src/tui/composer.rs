@@ -1,20 +1,25 @@
 //! The composer: the field the user types into, drawn as a surface under a
 //! rule that separates it from the status row. A typed command is painted
 //! over the field after the textarea has drawn it, green when it names
-//! something that would run and red when it does not.
+//! something that would run and red when it does not, and so is every
+//! `[Image #N]` that names a pasted image.
 
 use super::context::context_title;
 use super::keys::ViMotion;
 use super::theme::{ComposerState, DIM, Theme};
 use crate::config::CommandPrefix;
-use crate::repl::{CommandSpan, classify_command, placeholder_ending_at, placeholder_starting_at};
+use crate::repl::{
+    CommandSpan, classify_command, placeholder_ending_at, placeholder_starting_at,
+    recorded_placeholder_indices,
+};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Widget};
-use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use ratatui_textarea::{CursorMove, DataCursor, TextArea, WrapMode};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -271,6 +276,7 @@ impl Composer {
             vi_normal,
             state,
             context,
+            pasted: 0,
         }
     }
 }
@@ -364,9 +370,17 @@ pub(super) struct ComposerView<'a> {
     vi_normal: bool,
     state: ComposerState,
     context: Option<&'a str>,
+    pasted: usize,
 }
 
 impl ComposerView<'_> {
+    /// Paints the `[Image #N]` placeholders that name one of the `pasted`
+    /// images.
+    pub(super) fn pasted_images(mut self, pasted: usize) -> Self {
+        self.pasted = pasted;
+        self
+    }
+
     /// Repaints the command's cells on the first text row. The textarea
     /// has just drawn, so its scroll offset is the one the row was laid
     /// out with; a draft scrolled past its first line shows no command.
@@ -396,6 +410,47 @@ impl ComposerView<'_> {
             self.theme.unknown_command
         };
         buf.set_style(Rect::new(inner.x + start, inner.y, end - start, 1), style);
+    }
+
+    /// Repaints the cells of each placeholder naming a pasted image, on
+    /// every text row in view, after the textarea has drawn and scrolled.
+    /// A cell past the end of a row maps onto the next row's first
+    /// character, so only cells before the row's end are painted.
+    fn paint_placeholders(&self, inner: Rect, buf: &mut Buffer) {
+        let textarea = &self.composer.textarea;
+        let lines = textarea.lines();
+        let placeholders: Vec<(usize, Range<usize>)> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(row, line)| {
+                recorded_placeholder_indices(line, self.pasted).map(move |(span, _)| {
+                    let chars = |at: usize| line[..at].chars().count();
+                    (row, chars(span.start)..chars(span.end))
+                })
+            })
+            .collect();
+        if placeholders.is_empty() {
+            return;
+        }
+        let (top_row, top_col) = textarea.scroll_offset();
+        let rows = wrapped_rows(lines, inner.width, None);
+        for y in 0..inner.height {
+            let row = usize::from(top_row) + usize::from(y);
+            if row >= rows {
+                break;
+            }
+            let row_end = textarea.screen_to_data(row, usize::MAX).1;
+            for x in 0..inner.width {
+                let DataCursor(line, at) =
+                    textarea.screen_to_data(row, usize::from(top_col) + usize::from(x));
+                let named = placeholders
+                    .iter()
+                    .any(|(row, chars)| *row == line && chars.contains(&at));
+                if at < row_end && named {
+                    buf[(inner.x + x, inner.y + y)].set_style(self.theme.image_placeholder);
+                }
+            }
+        }
     }
 }
 
@@ -432,6 +487,7 @@ impl Widget for ComposerView<'_> {
         if let Some(span) = &self.command {
             self.paint_command(span, inner, buf);
         }
+        self.paint_placeholders(inner, buf);
     }
 }
 
@@ -899,5 +955,76 @@ mod tests {
                 .count();
             assert_eq!(wrapped_rows(composer.lines(), 20, None), drawn, "{line:?}");
         }
+    }
+
+    fn render_pasted(text: &str, pasted: usize, area: Rect, no_color: bool) -> Buffer {
+        let theme = Theme::fallback(no_color);
+        let mut composer = Composer::new(CommandPrefix::Dot);
+        composer.set_text(text);
+        let mut buf = Buffer::empty(area);
+        composer
+            .view(
+                CommandPrefix::Dot,
+                &[],
+                &theme,
+                false,
+                ComposerState::YourTurn,
+                None,
+            )
+            .pasted_images(pasted)
+            .render(area, &mut buf);
+        buf
+    }
+
+    /// The symbols of each text row's cells painted in the placeholder
+    /// colour.
+    fn placeholder_cells(buf: &Buffer) -> Vec<String> {
+        let colour = Theme::fallback(false).image_placeholder.fg.unwrap();
+        let area = buf.area;
+        (1..area.height - 1)
+            .map(|y| {
+                (0..area.width)
+                    .filter(|&x| buf[(x, y)].fg == colour)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_placeholder_naming_a_pasted_image_is_painted_and_a_typed_one_is_not() {
+        let area = Rect::new(0, 0, 40, 5);
+        let buf = render_pasted("see [Image #1] and [Image #9]", 1, area, false);
+        assert_eq!(placeholder_cells(&buf), ["[Image #1]", "", ""]);
+        let accent = &buf[(4, 1)];
+        assert!(!accent.modifier.contains(Modifier::BOLD), "{accent:?}");
+        let buf = render_pasted("see [Image #1]", 0, area, false);
+        assert_eq!(placeholder_cells(&buf), ["", "", ""]);
+    }
+
+    /// A placeholder broken over two rows is painted on both, and the
+    /// cells past the end of the first row stay plain.
+    #[test]
+    fn a_wrapped_placeholder_is_painted_on_each_of_its_rows() {
+        let buf = render_pasted("abcdefghijklmnopq [Image #1]", 1, AREA, false);
+        assert_eq!(placeholder_cells(&buf), ["[", "Image #1]", ""]);
+    }
+
+    #[test]
+    fn a_scrolled_draft_paints_the_placeholder_on_the_row_it_shows_on() {
+        let text = ["a", "b", "c", "d", "see [Image #1]"].join("\n");
+        let buf = render_pasted(&text, 1, AREA, false);
+        assert_eq!(placeholder_cells(&buf), ["", "", "[Image #1]"]);
+        let symbols: String = (0..AREA.width).map(|x| buf[(x, 3)].symbol()).collect();
+        assert!(symbols.starts_with("see [Image #1]"), "{symbols:?}");
+    }
+
+    #[test]
+    fn no_color_paints_no_placeholder() {
+        let text = "see [Image #1]";
+        assert_eq!(
+            render_pasted(text, 1, AREA, true),
+            render_pasted(text, 0, AREA, true)
+        );
     }
 }

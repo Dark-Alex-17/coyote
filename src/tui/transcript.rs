@@ -320,6 +320,7 @@ impl Transcript {
                     text,
                     opened: true,
                     mid_turn: false,
+                    images: 0,
                     cache: LineCache::default(),
                 },
                 ChildEntry::Assistant(text) => Cell::assistant(text, true),

@@ -635,6 +635,7 @@ impl App {
         );
         renderer.faded = theme.faded;
         renderer.user_prompt_bar = theme.user_prompt_bar;
+        renderer.image_placeholder = theme.image_placeholder;
         renderer.accent = theme.accent;
         let mut composer = Composer::new(config.command_prefix);
         composer.set_placeholder_style(theme.faded);
@@ -734,6 +735,7 @@ impl App {
     fn set_theme(&mut self, theme: Theme) {
         self.renderer.faded = theme.faded;
         self.renderer.user_prompt_bar = theme.user_prompt_bar;
+        self.renderer.image_placeholder = theme.image_placeholder;
         self.renderer.accent = theme.accent;
         self.renderer.forget_rich_blocks();
         self.composer.set_placeholder_style(theme.faded);
@@ -1229,7 +1231,7 @@ impl App {
         self.transcript.push_notice(
             self.notice_merge_from(),
             NoticeKind::ToolWarning,
-            "A line with images waits for the turn to end; press Enter then".to_string(),
+            "To send a line with images, wait for the turn to end".to_string(),
         );
         true
     }
@@ -2922,14 +2924,16 @@ impl App {
                     self.composer.is_empty(),
                 );
                 frame.render_widget(
-                    self.composer.view(
-                        self.config.command_prefix,
-                        &macro_names,
-                        &self.theme,
-                        self.vi_mode == Some(ViMode::Normal),
-                        state,
-                        self.context_label.as_deref(),
-                    ),
+                    self.composer
+                        .view(
+                            self.config.command_prefix,
+                            &macro_names,
+                            &self.theme,
+                            self.vi_mode == Some(ViMode::Normal),
+                            state,
+                            self.context_label.as_deref(),
+                        )
+                        .pasted_images(self.pasted_images.len()),
                     field,
                 );
                 None

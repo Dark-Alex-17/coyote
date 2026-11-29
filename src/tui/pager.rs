@@ -150,7 +150,7 @@ pub(super) fn session_entries(compressed: &[Message], active: &[Message]) -> Vec
 fn entry_lines(entry: &ChildEntry, width: u16, renderer: &mut Renderer) -> Vec<Line<'static>> {
     match entry {
         ChildEntry::Compressed => render::plain_lines(COMPRESSED_DIVIDER, width, DIM),
-        ChildEntry::User(text) => user_prompt_lines(text, None, width, renderer),
+        ChildEntry::User(text) => user_prompt_lines(text, 0, None, width, renderer),
         ChildEntry::Assistant(text) => {
             renderer.markdown_source(without_think_spans(text, true), width)
         }

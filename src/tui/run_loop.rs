@@ -264,9 +264,9 @@ fn start_turn(
     images: Vec<String>,
 ) -> Task {
     abort.reset();
-    ctx.pasted_images = images;
     let command = is_command(&line, ctx.app.config.command_prefix);
-    app.begin_turn(&line, command);
+    app.begin_turn_with_images(&line, command, images.len());
+    ctx.pasted_images = images;
     immediate.turn_started(&ctx);
     let queue = Arc::clone(&ctx.notification_queue);
     Task::Turn {

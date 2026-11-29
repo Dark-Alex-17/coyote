@@ -332,6 +332,8 @@ pub(crate) struct Renderer {
     pub(super) faded: Style,
     /// The bar in front of each row of a user's line; set with `faded`.
     pub(super) user_prompt_bar: Style,
+    /// A pasted image's placeholder in a user's line; set with `faded`.
+    pub(super) image_placeholder: Style,
     /// The theme's accent, which the welcome wordmark is painted in; set
     /// with `faded`.
     pub(super) accent: super::theme::Gradient,
@@ -368,6 +370,7 @@ impl Renderer {
             no_color: *crate::utils::NO_COLOR,
             faded: super::theme::DIM,
             user_prompt_bar: Style::new(),
+            image_placeholder: Style::new(),
             accent: super::theme::Gradient::PLAIN,
             tick: Tick { origin: now, now },
             rich: true,

@@ -369,8 +369,9 @@ impl App {
     /// now, so the transcript shows what is running under a modal the
     /// command raises; the output fills in when the turn ends. The view
     /// follows again so the line just sent is not out of sight, and a
-    /// focused row lets go: the line opens a new context.
-    pub(crate) fn begin_turn(&mut self, line: &str, command: bool) {
+    /// focused row lets go: the line opens a new context. `images` is how
+    /// many images were pasted into the line.
+    pub(crate) fn begin_turn_with_images(&mut self, line: &str, command: bool, images: usize) {
         self.transcript.clear_welcome();
         self.transcript.scroll_to_bottom();
         self.transcript.clear_focus();
@@ -378,7 +379,7 @@ impl App {
         self.transcript.push(if command {
             Cell::command(line)
         } else {
-            Cell::user(line)
+            Cell::user_with_images(line, images)
         });
         self.turn = Some(TurnStatus {
             started: self.clock.now(),
@@ -389,6 +390,11 @@ impl App {
             requested: false,
         });
         self.schedule_frame();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_turn(&mut self, line: &str, command: bool) {
+        self.begin_turn_with_images(line, command, 0);
     }
 
     /// Commits what the work task brought back.

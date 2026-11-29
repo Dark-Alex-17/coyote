@@ -328,6 +328,9 @@ pub(super) struct Theme {
     pub(super) user_prompt_tint: Style,
     /// The bar at the left of each of those rows, in the your-turn colour.
     pub(super) user_prompt_bar: Style,
+    /// An `[Image #N]` that names a pasted image, in the your-turn colour
+    /// so it reads apart from typed text.
+    pub(super) image_placeholder: Style,
     /// A sub-session's name and state in the thread pop-up, by state; a
     /// cancelled or crashed one is drawn as failed.
     pub(super) thread_running: Style,
@@ -402,6 +405,7 @@ impl Theme {
             faded,
             user_prompt_tint: surface(palette.raised),
             user_prompt_bar: thread(your_turn.accent),
+            image_placeholder: paint(Style::new(), rgb(your_turn.accent)),
             thread_running: thread(threads.running),
             thread_completed: thread(threads.completed),
             thread_failed: thread(threads.failed),
@@ -574,6 +578,25 @@ mod tests {
         }
     }
 
+    /// A pasted image's placeholder is body text in the your-turn colour,
+    /// so it holds the AA ratio on the surfaces a line is drawn on.
+    #[test]
+    fn the_image_placeholder_meets_the_aa_contrast_on_the_base_and_the_raised_surface() {
+        for (palette, your_turn) in [
+            (&DARK_PALETTE, &DARK_YOUR_TURN),
+            (&LIGHT_PALETTE, &LIGHT_YOUR_TURN),
+        ] {
+            for surface in [palette.base, palette.raised] {
+                let ratio = contrast(your_turn.accent, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{:?} on {surface:?}: {ratio:.2}",
+                    your_turn.accent
+                );
+            }
+        }
+    }
+
     /// With no markdown theme loaded the chrome still has colours, and
     /// `NO_COLOR` takes every one of them while the attributes stay.
     #[test]
@@ -603,6 +626,7 @@ mod tests {
             (coloured.unknown_command, plain.unknown_command),
             (coloured.user_prompt_tint, plain.user_prompt_tint),
             (coloured.user_prompt_bar, plain.user_prompt_bar),
+            (coloured.image_placeholder, plain.image_placeholder),
         ];
         for (coloured, plain) in pairs {
             assert_eq!((plain.fg, plain.bg), (None, None), "{plain:?}");
@@ -636,6 +660,8 @@ mod tests {
         assert!(coloured.user_prompt_bar.fg.is_some());
         assert_eq!(plain.user_prompt_tint, Style::new());
         assert_eq!(plain.user_prompt_bar, Style::new());
+        assert!(coloured.image_placeholder.fg.is_some());
+        assert_eq!(plain.image_placeholder, Style::new());
     }
 
     /// The box waits on the user whenever no turn runs or a question is
@@ -693,6 +719,10 @@ mod tests {
             assert_eq!(theme.your_turn, BOLD.fg(rgb(palette.accent)));
             assert_eq!(theme.your_turn_soft, BOLD.fg(rgb(palette.soft)));
             assert_eq!(theme.user_prompt_bar, Style::new().fg(rgb(palette.accent)));
+            assert_eq!(
+                theme.image_placeholder,
+                Style::new().fg(rgb(palette.accent))
+            );
         }
     }
 
