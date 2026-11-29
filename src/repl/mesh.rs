@@ -23775,18 +23775,16 @@ mod tests {
             use crate::mesh::events::RecordingHookSink;
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
-            use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
+            use crate::mesh::idle::{IdleNotify, Origin};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
-            use crate::mesh::notify::{
-                Notification, NotificationSink, RenderedNotification, Source,
-            };
+            use crate::mesh::notify::{Notification, Source};
             use crate::mesh::pending::INBOUND_RECORD_VERSION;
             use crate::mesh::rfc3339_utc;
             use crate::mesh::test_support::{
-                FakeNode, PEER_TTL, PeerSighting, PeerStub, StartedRuntime, TempDir,
-                TransportRelay, closed_port, held_port, loopback_relay, mesh_paths, private_config,
-                serve_as_daemon, serve_as_sink, snapshot_fixture, started_runtime,
-                started_runtime_on, started_runtime_on_with, started_runtime_with,
+                FakeNode, PEER_TTL, PeerSighting, PeerStub, RecordingIdleSink, RecordingSink,
+                StartedRuntime, TempDir, TransportRelay, closed_port, held_port, loopback_relay,
+                mesh_paths, private_config, serve_as_daemon, serve_as_sink, snapshot_fixture,
+                started_runtime, started_runtime_on, started_runtime_on_with, started_runtime_with,
                 started_runtime_with_options, status_round_trip, wait_until,
             };
             use crate::mesh::trust::{KeyChangeOutcome, LiveMesh, TrustOptions};
@@ -23879,24 +23877,6 @@ mod tests {
                     .verdict
             }
 
-            #[derive(Default)]
-            struct Recording(Mutex<Vec<String>>);
-
-            impl IdleSink for Recording {
-                fn push(&self, note: IdleNotify) -> std::result::Result<(), IdleNotify> {
-                    self.0.lock().push(note.text.plain());
-                    Ok(())
-                }
-
-                fn request_sync(&self) {}
-            }
-
-            impl NotificationSink for Recording {
-                fn notify(&self, rendered: RenderedNotification) {
-                    self.0.lock().extend(rendered.lines().iter().cloned());
-                }
-            }
-
             /// An envoy that takes nothing and only counts how often it is interrupted.
             #[derive(Default)]
             struct BusyEnvoy {
@@ -23929,8 +23909,8 @@ mod tests {
                     let started = started_runtime("repl-mesh-off").await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
-                    let notifier = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
+                    let notifier = Arc::new(RecordingSink::default());
                     let envoy = Arc::new(BusyEnvoy::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     ctx.app.mesh.set_notifier(notifier.clone());
@@ -23954,11 +23934,11 @@ mod tests {
                         origin: Origin::Local,
                         model_note: None,
                     }));
-                    assert_eq!(idle.0.lock().as_slice(), ["still routed"]);
+                    assert_eq!(idle.texts().as_slice(), ["still routed"]);
                     ctx.app
                         .mesh
                         .notify(Notification::new(Source::Mesh, "still printed"));
-                    let printed = notifier.0.lock();
+                    let printed = notifier.lines();
                     assert_eq!(printed.len(), 1, "{printed:?}");
                     assert!(printed[0].contains("still printed"), "{printed:?}");
                     started.relay_handle.abort();
@@ -25568,8 +25548,8 @@ mod tests {
                     ctx.session = Some(Session::default());
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
                     assert!(mesh_tool_names(&ctx).is_empty());
-                    let idle = Arc::new(Recording::default());
-                    let notifier = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
+                    let notifier = Arc::new(RecordingSink::default());
                     let envoy = Arc::new(BusyEnvoy::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     ctx.app.mesh.set_notifier(notifier.clone());
@@ -25586,7 +25566,7 @@ mod tests {
                         model_note: None,
                     }));
                     assert!(
-                        idle.0.lock().contains(&"routed after on".to_string()),
+                        idle.texts().contains(&"routed after on".to_string()),
                         "the idle hook attached before `.mesh on` still receives events"
                     );
                     ctx.app
@@ -25594,8 +25574,7 @@ mod tests {
                         .notify(Notification::new(Source::Mesh, "printed after on"));
                     assert!(
                         notifier
-                            .0
-                            .lock()
+                            .lines()
                             .iter()
                             .any(|line| line.contains("printed after on")),
                         "the notifier attached before `.mesh on` still prints"
@@ -27425,7 +27404,7 @@ mod tests {
                     let started = started_runtime("repl-mesh-probe-peers-judges-only").await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27481,9 +27460,9 @@ mod tests {
                         runtime.trust().records()
                     );
                     assert!(
-                        idle.0.lock().is_empty(),
+                        idle.texts().is_empty(),
                         "listing tells the owner nothing: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
                     assert!(runtime.trust().records().iter().any(|r| r.hash == old_dest));
 
@@ -27514,7 +27493,7 @@ mod tests {
                     let started = started_runtime("repl-mesh-probe-presence-remedies").await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let runtime = started.runtime.clone();
                     let trust = runtime.trust();
@@ -27582,11 +27561,11 @@ mod tests {
                     };
 
                     assert_eq!(judge(&new_identity, heard_at), refused);
-                    assert_eq!(idle.0.lock().len(), 1, "{:#?}", idle.0.lock());
+                    assert_eq!(idle.texts().len(), 1, "{:#?}", idle.texts());
                     assert!(
-                        idle.0.lock()[0].starts_with("error: "),
+                        idle.texts()[0].starts_with("error: "),
                         "{:#?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
                     let aged_out = heard_at + PEER_TTL;
                     assert_eq!(
@@ -27683,12 +27662,7 @@ mod tests {
                          admitted with the old row gone"
                     );
 
-                    assert_eq!(
-                        idle.0.lock().len(),
-                        1,
-                        "one line only: {:#?}",
-                        idle.0.lock()
-                    );
+                    assert_eq!(idle.texts().len(), 1, "one line only: {:#?}", idle.texts());
                     assert!(
                         trust
                             .records()
@@ -27758,7 +27732,7 @@ mod tests {
                     let started = started_runtime("repl-mesh-probe-info-served-labels").await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27835,9 +27809,9 @@ mod tests {
                         runtime.trust().records()
                     );
                     assert!(
-                        idle.0.lock().is_empty(),
+                        idle.texts().is_empty(),
                         "describing tells the owner nothing: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
@@ -28296,7 +28270,7 @@ mod tests {
                         },
                     );
                     ctx.session = Some(Session::default());
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let label = format!("private 127.0.0.1:{held}");
 
@@ -28312,17 +28286,16 @@ mod tests {
                         "{before}"
                     );
                     assert!(
-                        idle.0.lock().is_empty(),
+                        idle.texts().is_empty(),
                         "nothing connected yet: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
 
                     // Something starts listening on the held port.
                     let listener = socket.listen(16).unwrap();
                     let (sink_handle, _) = serve_as_sink(listener).await;
                     wait_until("the idle line for the late connect", || {
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .any(|text| *text == format!("{label} connected"))
                     })
@@ -28346,14 +28319,13 @@ mod tests {
                         "the late interface now counts among the connected ones"
                     );
                     assert_eq!(
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .filter(|text| **text == format!("{label} connected"))
                             .count(),
                         1,
                         "{:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
                     assert_eq!(
                         warnings(),
@@ -28557,7 +28529,7 @@ mod tests {
                         },
                     );
                     ctx.session = Some(Session::default());
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let label = format!("local rnsd at {endpoint}");
                     let relay_label = format!("private 127.0.0.1:{}", addr.port());
@@ -28650,8 +28622,7 @@ mod tests {
                     assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
 
                     let told = || -> Vec<String> {
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .filter(|text| text.contains("local rnsd"))
                             .cloned()
@@ -28710,7 +28681,7 @@ mod tests {
                 env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
                     let relay_label = format!("private 127.0.0.1:{}", addr.port());
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     let (entry, endpoint) = absent_local_entry(closed_port().await);
                     let mut ctx = test_ctx(
                         CtxMode::Tools,
@@ -28802,12 +28773,11 @@ mod tests {
                         stderr_lines()
                     );
                     assert!(
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .all(|text| !text.contains("local rnsd")),
                         "a local rnsd prints no idle line: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
 
                     run(&mut ctx, ".mesh off --yes").await.unwrap();
@@ -39522,7 +39492,7 @@ mod tests {
                     let runtime = started.runtime.clone();
                     let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     stub.know_identity(runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -39547,7 +39517,7 @@ mod tests {
                     })
                     .await;
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                    assert!(idle.0.lock().is_empty(), "{:?}", idle.0.lock());
+                    assert!(idle.texts().is_empty(), "{:?}", idle.texts());
 
                     let now = SystemTime::now();
                     let asked = now - Duration::from_secs(2 * 86400);
@@ -39577,12 +39547,12 @@ mod tests {
                         ),
                         crate::mesh::test_support::LeftMark::Marked
                     );
-                    announce_until(&stub, "the is-back line", || !idle.0.lock().is_empty()).await;
+                    announce_until(&stub, "the is-back line", || !idle.texts().is_empty()).await;
                     assert!(runtime.peers().get(&peer).unwrap().left_at.is_none());
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     stub.announce(Some("Tia")).await;
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    let lines = idle.0.lock().clone();
+                    let lines = idle.texts();
                     assert_eq!(
                         lines,
                         [format!(
@@ -49601,61 +49571,8 @@ mod tests {
 
                 mod request_verb {
                     use super::*;
-                    use crate::mesh::access::{
-                        ACCESS_REASON_MAX_CHARS, access_reply, decode_access,
-                    };
-                    use crate::mesh::test_support::{
-                        ACCESS_PATH, AdmittedRequest, Handler, RefusalCode, Reply,
-                    };
-                    use async_trait::async_trait;
-                    use std::sync::atomic::{AtomicBool, Ordering};
-
-                    /// The stub's `/access`: keeps every request that reaches it and
-                    /// answers with the outcome set, or not at all while none is. A held
-                    /// stub answers only once released.
-                    #[derive(Default)]
-                    struct ScriptedAccess {
-                        answer: Mutex<Option<AccessOutcome>>,
-                        asked: Mutex<Vec<ValidAccess>>,
-                        held: AtomicBool,
-                        release: tokio::sync::Notify,
-                    }
-
-                    impl ScriptedAccess {
-                        fn answer(&self, outcome: AccessOutcome) {
-                            *self.answer.lock() = Some(outcome);
-                        }
-
-                        fn hold(&self) {
-                            self.held.store(true, Ordering::SeqCst);
-                        }
-
-                        fn release(&self) {
-                            self.release.notify_one();
-                        }
-
-                        fn asked(&self) -> Vec<ValidAccess> {
-                            self.asked.lock().clone()
-                        }
-                    }
-
-                    #[async_trait]
-                    impl Handler for ScriptedAccess {
-                        async fn handle(&self, request: AdmittedRequest) -> Reply {
-                            let Ok(access) = decode_access(&request.body) else {
-                                return Reply::Code(RefusalCode::InvalidData);
-                            };
-                            let id = access.id.clone();
-                            self.asked.lock().push(access);
-                            if self.held.load(Ordering::SeqCst) {
-                                self.release.notified().await;
-                            }
-                            match &*self.answer.lock() {
-                                Some(outcome) => Reply::Value(access_reply(&id, outcome)),
-                                None => Reply::Silent,
-                            }
-                        }
-                    }
+                    use crate::mesh::access::ACCESS_REASON_MAX_CHARS;
+                    use crate::mesh::test_support::{ACCESS_PATH, ScriptedAccess};
 
                     async fn fixture(tag: &str) -> (PeerFixture, Arc<ScriptedAccess>) {
                         let fx = PeerFixture::new(tag).await;
@@ -53195,7 +53112,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-pending-sweep").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
@@ -53231,7 +53148,7 @@ mod tests {
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
 
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [
                                 format!("access request old-a from Stub / {} expired", fx.dest()),
                                 format!(
@@ -53249,7 +53166,7 @@ mod tests {
                         assert_eq!(fx.pending_ids(), ["p1"]);
 
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
-                        assert_eq!(idle.0.lock().len(), 2, "each expiry is announced once");
+                        assert_eq!(idle.texts().len(), 2, "each expiry is announced once");
                         assert!(out.contains(" . expires in 6d . id p1"), "{out}");
                         fx.stop().await;
                     });
@@ -53269,7 +53186,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-unswept").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
@@ -53366,7 +53283,7 @@ mod tests {
                                 }
                             });
                             assert_eq!(
-                                *idle.0.lock(),
+                                idle.texts(),
                                 expected_idle,
                                 "the expiry line is pushed once, before the refusal: {line}"
                             );
@@ -53404,7 +53321,7 @@ mod tests {
                             "{out}"
                         );
                         assert_eq!(
-                            idle.0.lock().len(),
+                            idle.texts().len(),
                             5,
                             "a fresh row's dismissal sweeps nothing more"
                         );
@@ -53429,7 +53346,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-dismiss-own-copy").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let dest8 = fx.dest();
@@ -53438,7 +53355,7 @@ mod tests {
                         out_of(&mut fx.ctx, ".mesh envoy dismiss p1").await.unwrap();
 
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [format!("you declined the question from {who}")],
                             "one idle line, saying what the human did"
                         );
@@ -53774,7 +53691,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-id-reused").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let question =
@@ -53821,9 +53738,9 @@ mod tests {
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
 
                         assert!(
-                            idle.0.lock().is_empty(),
+                            idle.texts().is_empty(),
                             "a direct store write pushes no line; the slot's filing paths announce the displaced row: {:?}",
-                            idle.0.lock()
+                            idle.texts()
                         );
                         let listed: Vec<&str> =
                             out.lines().filter(|line| line.contains(" . id ")).collect();
@@ -53867,7 +53784,7 @@ mod tests {
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
 
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [format!(
                                 "question gone from Stub / {} expired unanswered",
                                 fx.dest()
@@ -54083,7 +54000,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let fx = PeerFixture::new("repl-mesh-access-race-before-node").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let race = |id: &str| {
@@ -54120,7 +54037,7 @@ mod tests {
                             "nothing was sent for a closed request"
                         );
                         assert!(fx.grants().is_empty(), "no grant was written");
-                        assert!(idle.0.lock().is_empty(), "nothing is announced here");
+                        assert!(idle.texts().is_empty(), "nothing is announced here");
                         assert!(fx.pending_ids().is_empty());
                         fx.stop().await;
                     });
@@ -54143,7 +54060,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-unsweepable").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let long_ago = SystemTime::now() - Duration::from_secs(8 * 86_400);
                         fx.file_at("old-a", InboundKind::Access, &["src/x.rs"], long_ago);
@@ -54175,7 +54092,7 @@ mod tests {
                                 "no paths, notice or block is printed before the refusal: {line}"
                             );
                             assert!(
-                                idle.0.lock().is_empty(),
+                                idle.texts().is_empty(),
                                 "a sweep that removed nothing announces nothing: {line}"
                             );
                             assert!(
@@ -54200,7 +54117,7 @@ mod tests {
                             !out.contains("old-"),
                             "the expired rows never render: {out}"
                         );
-                        let mut lines = idle.0.lock().clone();
+                        let mut lines = idle.texts();
                         lines.sort();
                         assert_eq!(
                             lines,
@@ -54584,7 +54501,7 @@ mod tests {
                                 config.envoy_memory.enabled = true;
                             })
                             .await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let id = "7a8b9c0d1e2f3a4b7a8b9c0d1e2f3a4b";
                         let id8 = &id[..8];
@@ -54654,7 +54571,7 @@ mod tests {
                         assert_eq!(fx.pending_ids(), [id], "the untold question stays filed");
                         assert!(fx.stub.seen().is_empty(), "nothing reached the mesh");
                         assert!(
-                            idle.0.lock().is_empty(),
+                            idle.texts().is_empty(),
                             "no `you declined` line for a refusal the asker never heard"
                         );
                         assert_eq!(
@@ -54681,7 +54598,7 @@ mod tests {
                         );
                         assert!(fx.pending_ids().is_empty(), "the silent retry took it");
                         assert!(fx.stub.seen().is_empty(), "and sent nothing");
-                        assert!(idle.0.lock().is_empty(), "and announced nothing");
+                        assert!(idle.texts().is_empty(), "and announced nothing");
                         assert_eq!(
                             turns_of(&memory),
                             vec![asked.clone()],
@@ -54722,7 +54639,7 @@ mod tests {
                         );
                         assert_eq!(fx.heard(), HUMAN_DECLINED);
                         assert_eq!(
-                            idle.0.lock().clone(),
+                            idle.texts(),
                             [format!("you declined the question from {}", fx.who())],
                             "one idle line, once the asker heard"
                         );
@@ -54757,7 +54674,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-dismiss-all-sweeps").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
@@ -54812,7 +54729,7 @@ mod tests {
                             store.get("old-q").unwrap().is_some(),
                             "a refused line reaches no sweep"
                         );
-                        assert!(idle.0.lock().is_empty());
+                        assert!(idle.texts().is_empty());
 
                         // The dry run of `--all` sweeps first: one expiry line, the row is
                         // gone from the store, and the listing shows only the live question.
@@ -54825,7 +54742,7 @@ mod tests {
                             "the expired question is never listed: {out}"
                         );
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             std::slice::from_ref(&expiry),
                             "exactly one expiry line, pushed by the sweep at the top of --all"
                         );
@@ -54864,7 +54781,7 @@ mod tests {
                         );
                         drop(script);
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [
                                 expiry,
                                 format!(
@@ -57565,29 +57482,8 @@ mod tests {
                 use super::*;
                 use crate::mesh::card::build_card;
                 use crate::mesh::message::PEER_WIRE_VERSION;
-                use crate::mesh::test_support::{AdmittedRequest, FETCH_PATH, Handler, Reply};
-                use async_trait::async_trait;
+                use crate::mesh::test_support::{FETCH_PATH, ScriptedFetch};
                 use sha2::{Digest as _, Sha256};
-                use std::collections::VecDeque;
-
-                /// The `/fetch` provider of a scripted peer: answers each request with the
-                /// next queued reply and keeps the request bodies it heard.
-                #[derive(Default)]
-                struct ScriptedFetch {
-                    replies: Mutex<VecDeque<Value>>,
-                    heard: Mutex<Vec<Value>>,
-                }
-
-                #[async_trait]
-                impl Handler for ScriptedFetch {
-                    async fn handle(&self, request: AdmittedRequest) -> Reply {
-                        self.heard.lock().push(request.body);
-                        match self.replies.lock().pop_front() {
-                            Some(value) => Reply::Value(value),
-                            None => Reply::Silent,
-                        }
-                    }
-                }
 
                 /// A node trusting a stub peer that trusts it back, the stub serving
                 /// `/fetch` from a script unless `serves_files` is off.
@@ -57644,11 +57540,11 @@ mod tests {
                                 .into_iter()
                                 .map(|(key, value)| (Value::from(key), value)),
                         );
-                        self.script.replies.lock().push_back(Value::Map(entries));
+                        self.script.queue(Value::Map(entries));
                     }
 
                     fn heard(&self) -> Vec<Value> {
-                        self.script.heard.lock().clone()
+                        self.script.heard()
                     }
 
                     fn dest(&self) -> String {
@@ -57735,10 +57631,7 @@ mod tests {
                             ),
                             (Value::from("mtime"), Value::F64(1_700_000_000.0)),
                         ]);
-                        fx.script
-                            .replies
-                            .lock()
-                            .push_back(page(vec![entry], Value::from("page-2")));
+                        fx.script.queue(page(vec![entry], Value::from("page-2")));
                         let to = fx.stub.destination_hex();
                         let who = fx.started.runtime.who_at(&to).to_string();
                         let named = format!("{who}{}", hash_after(&who, &to));
@@ -57783,10 +57676,7 @@ mod tests {
                             Some("docs/")
                         );
 
-                        fx.script
-                            .replies
-                            .lock()
-                            .push_back(page(Vec::new(), Value::Nil));
+                        fx.script.queue(page(Vec::new(), Value::Nil));
                         let out = out_of(&mut fx.ctx, &format!(".mesh files list {to}"))
                             .await
                             .unwrap();
@@ -57835,7 +57725,7 @@ mod tests {
                             .trust()
                             .set_session_alias(&fx.stub.identity_hex(), &to, Some("bob[work]"), &[])
                             .unwrap();
-                        fx.script.replies.lock().push_back(Value::Map(vec![
+                        fx.script.queue(Value::Map(vec![
                             (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
                             (Value::from("entries"), Value::Array(Vec::new())),
                             (Value::from("next"), Value::Nil),
@@ -57897,7 +57787,7 @@ mod tests {
                                 (Value::from("mtime"), Value::F64(1_700_000_000.0)),
                             ])
                         };
-                        fx.script.replies.lock().push_back(Value::Map(vec![
+                        fx.script.queue(Value::Map(vec![
                             (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
                             (
                                 Value::from("entries"),
@@ -57930,7 +57820,7 @@ mod tests {
                             "{out}"
                         );
 
-                        fx.script.replies.lock().push_back(Value::Map(vec![(
+                        fx.script.queue(Value::Map(vec![(
                             Value::from("v"),
                             Value::from(PEER_WIRE_VERSION),
                         )]));
