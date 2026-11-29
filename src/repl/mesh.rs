@@ -2937,10 +2937,12 @@ fn message_send_failure(
 
 #[cfg(test)]
 mod peer_side_refusal_tests {
+    use super::verb_error_text::shown_as;
     use super::*;
     use crate::mesh::request::{NoAnswer, RemoteRefusal};
     use crate::render::{MeshVerbError, command_error_text};
-    use crate::repl::mesh::verb_error_text::shown_as;
+
+    const FETCH_FAILED: &str = "`.mesh files fetch` failed";
 
     /// A fetch whose answer the link dropped under names what was cut off and from whom,
     /// says nothing was kept and gives the retry with the session as typed; the
@@ -3223,22 +3225,14 @@ mod peer_side_refusal_tests {
         ];
         for (quoted, today) in cases {
             assert_eq!(
-                shown_as(
-                    quoted(),
-                    Some("`.mesh files fetch` failed"),
-                    CommandPrefix::Dot
-                ),
+                shown_as(quoted(), Some(FETCH_FAILED), CommandPrefix::Dot),
                 shown_as(
                     anyhow!(today.clone()),
-                    Some("`.mesh files fetch` failed"),
+                    Some(FETCH_FAILED),
                     CommandPrefix::Dot
                 )
             );
-            let slash = shown_as(
-                quoted(),
-                Some("`.mesh files fetch` failed"),
-                CommandPrefix::Slash,
-            );
+            let slash = shown_as(quoted(), Some(FETCH_FAILED), CommandPrefix::Slash);
             assert!(
                 slash.starts_with("Error: `/mesh files fetch` failed"),
                 "{slash}"
@@ -3275,18 +3269,18 @@ mod peer_side_refusal_tests {
                     &"ab".repeat(16),
                     "abababab"
                 ),
-                Some("`.mesh files fetch` failed"),
+                Some(FETCH_FAILED),
                 CommandPrefix::Dot
             ),
             shown_as(
                 anyhow!(named.clone()),
-                Some("`.mesh files fetch` failed"),
+                Some(FETCH_FAILED),
                 CommandPrefix::Dot
             )
         );
         let slash = shown_as(
             quoted_access_failure(err, &"ab".repeat(16), "abababab"),
-            Some("`.mesh files fetch` failed"),
+            Some(FETCH_FAILED),
             CommandPrefix::Slash,
         );
         assert!(
@@ -3315,7 +3309,7 @@ mod peer_side_refusal_tests {
             NoAnswer::new(&destination, "ab".repeat(16)).named(Some("01a53635 / 5d5d5d5d"));
         let slash = shown_as(
             quoted_send_failure(SendError::NoAnswer(no_answer).into(), "Alice / notes"),
-            Some("`.mesh files fetch` failed"),
+            Some(FETCH_FAILED),
             CommandPrefix::Slash,
         );
 
@@ -4525,8 +4519,8 @@ fn undelivered_refusal(
 
 #[cfg(test)]
 mod fetch_path_refusal_tests {
+    use super::verb_error_text::shown_as;
     use super::*;
-    use crate::repl::mesh::verb_error_text::shown_as;
 
     /// Each refusal for the path `.vault/key` from the session `Ann / laptop (1a2b3c4d)`,
     /// with its dot text.
@@ -7360,12 +7354,13 @@ fn held_elsewhere(
 
 #[cfg(test)]
 mod peer_text_prefix_tests {
+    use super::verb_error_text::shown_as;
     use super::*;
-    use crate::render::{MeshVerbError, command_error_text};
 
     fn shown_under_slash(err: anyhow::Error) -> String {
-        command_error_text(
-            &MeshVerbError::wrap(err.context("`.mesh files grant` failed")),
+        shown_as(
+            err,
+            Some("`.mesh files grant` failed"),
             CommandPrefix::Slash,
         )
     }
@@ -9195,8 +9190,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod name_addressing_tests {
     use super::tests::{peer, table_header, table_rows};
+    use super::verb_error_text::shown_as;
     use super::*;
-    use crate::render::{MeshVerbError, command_error_text};
 
     const TEMP: &str = "11111111111111111111111111111111";
     const LAPTOP: &str = "22222222222222222222222222222222";
@@ -9390,7 +9385,7 @@ mod name_addressing_tests {
             ),
             quote_status_tail(".info"),
         );
-        let text = command_error_text(&MeshVerbError::wrap(refused), CommandPrefix::Slash);
+        let text = shown_as(refused, None, CommandPrefix::Slash);
         assert!(text.contains("'working' is not a session hash"), "{text}");
         assert!(
             text.contains("no user or session you know is called that"),
@@ -11060,6 +11055,8 @@ pub(crate) mod capture {
 mod verb_error_text {
     use crate::config::CommandPrefix;
     use crate::render::{MeshVerbError, command_error_text};
+
+    pub(crate) const ENVOY_ANSWER_FAILED: &str = "`.mesh envoy answer` failed";
 
     /// How `err` reads once a `.mesh` verb fails with it, wrapped in `context` when given.
     pub(crate) fn shown_as(
@@ -19845,8 +19842,8 @@ mod tests {
     }
 
     mod pending_quoting_tests {
+        use super::super::verb_error_text::{ENVOY_ANSWER_FAILED, shown_as};
         use super::*;
-        use crate::repl::mesh::verb_error_text::shown_as;
 
         /// A peer's question whose name, id and words all read as commands.
         fn command_shaped_row() -> QuestionRow {
@@ -19954,8 +19951,7 @@ mod tests {
                 let err = refused.unwrap_err();
                 assert_eq!(err.to_string(), dot);
                 assert!(
-                    shown_as(err, Some("`.mesh envoy answer` failed"), CommandPrefix::Dot)
-                        .ends_with(dot)
+                    shown_as(err, Some(ENVOY_ANSWER_FAILED), CommandPrefix::Dot).ends_with(dot)
                 );
             }
 
@@ -19969,7 +19965,7 @@ mod tests {
                     ]),
                 )
                 .unwrap_err(),
-                Some("`.mesh envoy answer` failed"),
+                Some(ENVOY_ANSWER_FAILED),
                 CommandPrefix::Slash,
             );
             assert!(
@@ -19984,7 +19980,7 @@ mod tests {
             );
             let short = shown_as(
                 resolve_pending_id(".vault", held(&[(".vault:a", question)])).unwrap_err(),
-                Some("`.mesh envoy answer` failed"),
+                Some(ENVOY_ANSWER_FAILED),
                 CommandPrefix::Slash,
             );
             assert!(
@@ -19995,9 +19991,9 @@ mod tests {
     }
 
     mod sibling_id_quoting_tests {
+        use super::super::verb_error_text::{ENVOY_ANSWER_FAILED, shown_as};
         use super::*;
         use crate::mesh::already_closed;
-        use crate::repl::mesh::verb_error_text::shown_as;
 
         /// Each refusal for an id a peer chose, with the id `.vault`, and the sentence
         /// it reads as under the dot and the slash prefix.
@@ -20036,7 +20032,7 @@ mod tests {
             for (err, dot, _) in refusals() {
                 assert_eq!(err.to_string(), dot);
                 assert_eq!(
-                    shown_as(err, Some("`.mesh envoy answer` failed"), CommandPrefix::Dot),
+                    shown_as(err, Some(ENVOY_ANSWER_FAILED), CommandPrefix::Dot),
                     format!("Error: `.mesh envoy answer` failed\n\nCaused by:\n    {dot}")
                 );
             }
@@ -20046,11 +20042,7 @@ mod tests {
         fn under_slash_each_refusal_keeps_the_id_and_slashes_its_hints() {
             for (err, _, slash) in refusals() {
                 assert_eq!(
-                    shown_as(
-                        err,
-                        Some("`.mesh envoy answer` failed"),
-                        CommandPrefix::Slash
-                    ),
+                    shown_as(err, Some(ENVOY_ANSWER_FAILED), CommandPrefix::Slash),
                     format!("Error: `/mesh envoy answer` failed\n\nCaused by:\n    {slash}")
                 );
             }
@@ -20850,22 +20842,28 @@ mod tests {
         /// and output capture a test opts into.
         struct MeshTestEnv {
             // Fields drop in declaration order, so the cache env is put back before the
-            // config guard restores the cache dir it pinned itself.
+            // config guard restores the cache dir it pinned itself. That order holds
+            // whichever order the builder methods were called in. The capture and script
+            // guards touch disjoint statics, so their order relative to each other is
+            // arbitrary.
             _capture: Option<capture::CaptureGuard>,
             _script: Option<prompt_script::ScriptGuard>,
             _cache: EnvVarGuard,
             config: TestConfigDirGuard,
+            cache: std::path::PathBuf,
         }
 
         impl MeshTestEnv {
             fn new(label: &str) -> Self {
                 let config = TestConfigDirGuard::new(label);
-                let cache = EnvVarGuard::set(get_env_name("cache_dir"), config.path.join("cache"));
+                let cache = config.path.join("cache");
+                let cache_env = EnvVarGuard::set(get_env_name("cache_dir"), &cache);
                 Self {
                     _capture: None,
                     _script: None,
-                    _cache: cache,
+                    _cache: cache_env,
                     config,
+                    cache,
                 }
             }
 
@@ -20879,10 +20877,11 @@ mod tests {
                 self
             }
 
-            fn cache_dir(&self) -> std::path::PathBuf {
-                self.config.path.join("cache")
+            fn cache_dir(&self) -> &std::path::Path {
+                &self.cache
             }
 
+            /// Runs `f` on the test runtime while this env's guards are held.
             fn run<F>(&self, f: F) -> F::Output
             where
                 F: Future + Send,
@@ -22030,8 +22029,6 @@ mod tests {
         #[test]
         #[serial]
         fn public_on_confirmation_reaches_the_human_and_a_home_cwd_warns_on_stderr() {
-            use crate::testing::EnvVarGuard;
-
             let public = || {
                 let mut ctx = test_ctx(CtxMode::Tools, super::public_config());
                 ctx.session = Some(Session::default());
@@ -41262,7 +41259,7 @@ mod tests {
             fn mesh_on_refuses_a_pre_scope_peer_table_and_stays_off() {
                 let env = MeshTestEnv::new("repl-mesh-on-pre-scope-peers").with_capture();
                 let cache_dir = env.cache_dir();
-                let peers_path = crate::mesh::mesh_cache_dir(&cache_dir).join("peers.json");
+                let peers_path = crate::mesh::mesh_cache_dir(cache_dir).join("peers.json");
                 fs::create_dir_all(peers_path.parent().unwrap()).unwrap();
                 let old = br#"{"version":1,"peers":[]}"#.to_vec();
                 fs::write(&peers_path, &old).unwrap();
