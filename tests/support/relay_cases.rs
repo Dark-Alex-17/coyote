@@ -19,6 +19,13 @@ macro_rules! would_not_serve_tail {
     };
 }
 
+/// Why a row whose stand-ins on PATH are POSIX sh scripts has no ps1 flags.
+macro_rules! sh_stand_ins {
+    () => {
+        "puts POSIX sh stand-ins on PATH"
+    };
+}
+
 /// The opening of the launchd-like `launchctl` stand-ins and their `print` arm: 0 while
 /// the agent is loaded, and once a `bootout` has started an unload, 0 for as many more
 /// probes as `$HOME/launchd.unloading` counts down, then 1.
@@ -150,7 +157,11 @@ const TRANSPORT_OFF: &str = concat!(
 );
 
 const UNIX_OS: &str = "answers `uname -s` with a Unix OS; the ps1 runs on Windows only";
-const SH_STAND_INS: &str = "puts POSIX sh stand-ins on PATH";
+const SH_STAND_INS_FOR_UNIX_CONFIG_DIR: &str = concat!(
+    sh_stand_ins!(),
+    ", a `uname -s` that answers a Unix OS among them, and expects that OS's default coyote config dir; the ps1 runs on Windows only, where that default is %APPDATA%\\coyote"
+);
+const SH_STAND_INS: &str = sh_stand_ins!();
 const SH_SEEDS: &str = "seeds POSIX sh scripts as the rnsd and the venv python the run calls";
 const UNIT_OR_PLIST: &str =
     "checks the systemd unit or launchd plist; the ps1 registers a Scheduled Task instead";
@@ -1289,9 +1300,21 @@ pub const CASES: &[RelayCase] = &[
         test: USAGE,
         name: "usage-help",
         flags_sh: &["--help"],
-        flags_ps1: Ps1Flags::NotSupported {
-            reason: "the ps1 help lists its own -Flag spellings",
-        },
+        flags_ps1: Ps1Flags::Mapped(&["-Help"]),
+        ps1: Some(Ps1Expect {
+            exit: None,
+            stdout_swaps: &[
+                ("--relay", "-Relay"),
+                ("--version", "-Version"),
+                ("--bin-dir", "-BinDir"),
+                ("--no-service", "-NoService"),
+                ("--keep-rnsd", "-KeepRnsd"),
+                ("--dry-run", "-DryRun"),
+                ("--allow-root", "-AllowRoot"),
+                ("--help", "-Help"),
+            ],
+            stderr_swaps: &[],
+        }),
         stderr_empty: true,
         stdout_substrings: &[
             "--relay",
@@ -1496,6 +1519,9 @@ pub const CASES: &[RelayCase] = &[
         stdout_substrings: &[
             "Install: {tools}/python3 -m venv \"{home}/.config/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
         ],
+        flags_ps1: Ps1Flags::NotSupported {
+            reason: SH_STAND_INS_FOR_UNIX_CONFIG_DIR,
+        },
         ..VENV_DIR_ROW
     },
     RelayCase {
@@ -1508,6 +1534,9 @@ pub const CASES: &[RelayCase] = &[
         stdout_substrings: &[
             "Install: {tools}/python3 -m venv \"{home}/Library/Application Support/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
         ],
+        flags_ps1: Ps1Flags::NotSupported {
+            reason: SH_STAND_INS_FOR_UNIX_CONFIG_DIR,
+        },
         ..VENV_DIR_ROW
     },
     RelayCase {
