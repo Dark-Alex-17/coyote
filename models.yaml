@@ -9359,9 +9359,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.015
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0075
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -9666,9 +9666,9 @@
   - name: moonshotai/kimi-k3.1-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.2403
-    output_price: 8.4023
-    cache_read_price: 0.2
+    input_price: 0.253
+    output_price: 8.8
+    cache_read_price: 0.18
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9795,9 +9795,9 @@
     type: chat
     max_input_tokens: 262144
     input_price: 0.5
-    output_price: 2.2
+    output_price: 2.15
     cache_read_price: 0.1
-    max_output_tokens: 16384
+    max_output_tokens: 235929
     supports_function_calling: true
     supports_structured_output: true
   - name: nvidia/nemotron-3-ultra-550b-a55b:free
@@ -9817,9 +9817,9 @@
   - name: nvidia/nemotron-3.5-lightning
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.05
+    input_price: 0.07
     output_price: 0.2
-    cache_read_price: 0.01
+    cache_read_price: 0.04
     max_output_tokens: 235929
     supports_function_calling: true
     supports_structured_output: true
@@ -11002,10 +11002,10 @@
   - name: openai/gpt-oss-20b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.03
-    output_price: 0.13
-    cache_read_price: 0.03
-    max_output_tokens: 117964
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0375
+    max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
   - name: openai/gpt-oss-20b:batch
@@ -11398,9 +11398,9 @@
   - name: qwen/qwen3.5-9b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.077
-    output_price: 0.114
-    cache_read_price: 0.07
+    input_price: 0.085
+    output_price: 0.125
+    cache_read_price: 0.0765
     max_output_tokens: 40960
     supports_vision: true
     supports_function_calling: true
@@ -12163,9 +12163,9 @@
   - name: z-ai/glm-5.2
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.62
-    output_price: 2.42
-    cache_read_price: 0.14
+    input_price: 0.007
+    output_price: 6.8
+    cache_read_price: 0.006
     max_output_tokens: 943718
     supports_function_calling: true
     supports_structured_output: true
