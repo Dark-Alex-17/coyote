@@ -285,10 +285,11 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
     for anchor in [
         "FOLLOW-UPS by default",
         "you judge small and safe",
-        "`git add -A && git write-tree`",
+        "`git add -A && git write-tree && git reset -q`",
         "ONE bounded re-review",
         "no fix rounds",
-        "`git add -A && git read-tree -u --reset <passing tree>`",
+        "--no-edit` any commits it made",
+        "`git add -A && git read-tree -u --reset <passing tree> && git reset -q`",
         "record the adopted items as FOLLOW-UPS",
     ] {
         assert!(
@@ -298,7 +299,7 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
     }
     for stale in [
         "is IMPLEMENTED in this run",
-        "Size: small",
+        "**Size**",
         "`git rev-parse HEAD`",
     ] {
         assert!(
@@ -343,7 +344,7 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
     for stale in [
         "exactly like",
         "route findings per the Phase E rules",
-        "Size: small",
+        "**Size**",
     ] {
         assert!(
             !retro.contains(stale),
@@ -361,7 +362,7 @@ fn design_retrospective_readme_describes_follow_ups_first() {
         "follow-ups by default",
         "small and safe",
         "one bounded re-review",
-        "reverted",
+        "reverted to the passing tree",
         "never loops a passing run",
     ] {
         assert!(

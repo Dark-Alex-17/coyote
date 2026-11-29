@@ -717,17 +717,18 @@ Handling the result:
   per item; the run finishes with the change that passed.
 - **Adopt in this run only what you judge small and safe.** That is your judgement of the item
   itself, not a reading of its labels. Before adopting, snapshot the tree that passed, committed
-  or not: `git add -A && git write-tree` stages without committing and prints the passing tree
-  id; keep it in the todo item. Then resume the SAME coder session with the adopted items pasted
-  verbatim (a fresh coder only when its budget is spent).
+  or not: `git add -A && git write-tree && git reset -q` prints the passing tree id and leaves
+  nothing staged; keep it in the todo item. Then resume the SAME coder session with the adopted
+  items pasted verbatim (a fresh coder only when its budget is spent).
 - **ONE bounded re-review.** Run one FRESH review gauntlet over the refactor changes (the same
   Diff form), with no fix rounds after it. It does not enter the normal fix loop: a BLOCKED there
   never sends "Fix:" to the coder.
-- **It blocks, or the refactor's build or tests fail** -> revert the refactor:
-  `git add -A && git read-tree -u --reset <passing tree>` restores the passing tree, new files
-  included, and `git add -A && git write-tree` printing that same id confirms it. A refactor
-  that was already committed gets that restore committed as a revert (no history rewrite). Then
-  record the adopted items as FOLLOW-UPS lines and finish.
+- **It blocks, or the refactor's build or tests fail** -> revert the refactor: `git revert
+  --no-edit` any commits it made (no history rewrite), then
+  `git add -A && git read-tree -u --reset <passing tree> && git reset -q` restores the passing
+  tree, new files included, and leaves nothing staged, so no untracked local file is ever
+  committed. The snapshot command printing that same id confirms it.
+  Then record the adopted items as FOLLOW-UPS lines and finish.
 - **Declined** -> one line `retro-declined: <item> -- <reason>` in your final report. No bare
   declines.
 - **Would restructure code outside the task's scope** -> put it to the user as a
