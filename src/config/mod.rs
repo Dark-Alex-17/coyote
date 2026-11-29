@@ -1122,7 +1122,12 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
         }
     };
 
-    let config_data = render_config_template(&model, Some(&secrets), &clients_config)?;
+    let command_prefix = command_prefix_for_choice(
+        Select::new("Command prefix:", command_prefix_labels()).prompt()?,
+    );
+
+    let config_data =
+        render_config_template(&model, Some(&secrets), &clients_config, command_prefix)?;
     write_config_file(config_path, &config_data)
 }
 
@@ -1170,16 +1175,40 @@ async fn create_config_file_sandbox(config_path: &Path) -> Result<()> {
 
     let model = set_client_models_config(&mut client_config, client).await?;
 
-    let config_data = render_config_template(&model, None, &json!([client_config]))?;
+    let command_prefix = command_prefix_for_choice(
+        Select::new("Command prefix:", command_prefix_labels()).prompt()?,
+    );
+
+    let config_data =
+        render_config_template(&model, None, &json!([client_config]), command_prefix)?;
     write_config_file(config_path, &config_data)
+}
+
+const COMMAND_PREFIX_CHOICES: [(&str, CommandPrefix); 3] = [
+    (". (the default: .info)", CommandPrefix::Dot),
+    ("/ (/info)", CommandPrefix::Slash),
+    ("both (. or /)", CommandPrefix::Both),
+];
+
+fn command_prefix_labels() -> Vec<&'static str> {
+    COMMAND_PREFIX_CHOICES.map(|(label, _)| label).to_vec()
+}
+
+fn command_prefix_for_choice(choice: &str) -> CommandPrefix {
+    COMMAND_PREFIX_CHOICES
+        .into_iter()
+        .find(|(label, _)| *label == choice)
+        .map(|(_, prefix)| prefix)
+        .unwrap_or_else(|| unreachable!("Select only hands back an offered option"))
 }
 
 fn render_config_template(
     model: &str,
     secrets: Option<&serde_json::Value>,
     clients: &serde_json::Value,
+    command_prefix: CommandPrefix,
 ) -> Result<String> {
-    render_config_template_from(CONFIG_TEMPLATE, model, secrets, clients)
+    render_config_template_from(CONFIG_TEMPLATE, model, secrets, clients, command_prefix)
 }
 
 fn render_config_template_from(
@@ -1187,6 +1216,7 @@ fn render_config_template_from(
     model: &str,
     secrets: Option<&serde_json::Value>,
     clients: &serde_json::Value,
+    command_prefix: CommandPrefix,
 ) -> Result<String> {
     let to_yaml = |value: &serde_json::Value| {
         serde_yaml::to_string(value).with_context(|| "Failed to create config")
@@ -1201,11 +1231,31 @@ fn render_config_template_from(
     };
     let clients_block = to_yaml(&json!({ CLIENTS_FIELD: clients }))?;
 
-    Ok(template
+    let config = template
         .replace("\r\n", "\n")
         .replacen("__MODEL_BLOCK__\n", &model_block, 1)
         .replacen("__SECRETS_BLOCK__\n", &secrets_block, 1)
-        .replacen("__CLIENTS_BLOCK__\n", &clients_block, 1))
+        .replacen("__CLIENTS_BLOCK__\n", &clients_block, 1);
+    set_command_prefix_line(config, command_prefix)
+}
+
+/// Rewrites the value on the template's `command_prefix:` line and pads it
+/// so the trailing comment keeps its column.
+fn set_command_prefix_line(mut config: String, command_prefix: CommandPrefix) -> Result<String> {
+    let missing =
+        || anyhow!("the config template has no `command_prefix:` line with a trailing comment");
+    let start = config.find("\ncommand_prefix: ").ok_or_else(missing)? + 1;
+    let end = config[start..]
+        .find('\n')
+        .map_or(config.len(), |offset| start + offset);
+    let comment_column = config[start..end].find('#').ok_or_else(missing)?;
+    let line = format!(
+        "{:<comment_column$}{}",
+        format!("command_prefix: {command_prefix}"),
+        &config[start + comment_column..end]
+    );
+    config.replace_range(start..end, &line);
+    Ok(config)
 }
 
 fn write_config_file(config_path: &Path, config_data: &str) -> Result<()> {
@@ -1497,7 +1547,13 @@ clients:
         let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered = render_config_template("openai:gpt-4o", Some(&secrets), &clients).unwrap();
+        let rendered = render_config_template(
+            "openai:gpt-4o",
+            Some(&secrets),
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__MODEL_BLOCK__"));
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
@@ -1527,8 +1583,13 @@ clients:
     fn config_template_renders_parseable_sandbox_config() {
         let clients = json!([{ "type": "claude" }]);
 
-        let rendered =
-            render_config_template("claude:claude-sonnet-4-20250514", None, &clients).unwrap();
+        let rendered = render_config_template(
+            "claude:claude-sonnet-4-20250514",
+            None,
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
 
@@ -1550,9 +1611,14 @@ clients:
         let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered =
-            render_config_template_from(&crlf_template, "openai:gpt-4o", Some(&secrets), &clients)
-                .unwrap();
+        let rendered = render_config_template_from(
+            &crlf_template,
+            "openai:gpt-4o",
+            Some(&secrets),
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__MODEL_BLOCK__"));
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
@@ -1562,6 +1628,88 @@ clients:
         let cfg = Config::load_from_str(&rendered).unwrap();
         assert_eq!(cfg.model_id, "openai:gpt-4o");
         assert_eq!(cfg.clients.len(), 1);
+    }
+
+    #[test]
+    fn config_template_renders_the_chosen_command_prefix() {
+        let template_line = CONFIG_TEMPLATE
+            .lines()
+            .find(|line| line.starts_with("command_prefix: "))
+            .unwrap();
+        let comment_column = template_line.find('#').unwrap();
+        let comment = &template_line[comment_column..];
+        let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+
+        for prefix in [
+            CommandPrefix::Dot,
+            CommandPrefix::Slash,
+            CommandPrefix::Both,
+        ] {
+            for secrets in [Some(&secrets), None] {
+                let rendered =
+                    render_config_template("openai:gpt-4o", secrets, &clients, prefix).unwrap();
+
+                let lines: Vec<&str> = rendered
+                    .lines()
+                    .filter(|line| line.starts_with("command_prefix:"))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{prefix}: {lines:?}");
+                let line = lines[0];
+                assert!(line.starts_with(&format!("command_prefix: {prefix} ")));
+                assert_eq!(line.find('#'), Some(comment_column), "{line}");
+                assert_eq!(&line[comment_column..], comment);
+
+                let cfg = Config::load_from_str(&rendered).unwrap();
+                assert_eq!(cfg.command_prefix, prefix);
+            }
+        }
+    }
+
+    #[test]
+    fn config_template_render_with_dot_leaves_the_command_prefix_line_untouched() {
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
+        let template_line = CONFIG_TEMPLATE
+            .lines()
+            .find(|line| line.starts_with("command_prefix: "))
+            .unwrap();
+
+        assert!(rendered.lines().any(|line| line == template_line));
+    }
+
+    #[test]
+    fn config_template_render_fails_without_a_command_prefix_line() {
+        let template = CONFIG_TEMPLATE.replace("command_prefix: ", "prefix: ");
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+
+        assert!(
+            render_config_template_from(
+                &template,
+                "openai:gpt-4o",
+                None,
+                &clients,
+                CommandPrefix::Dot
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn each_command_prefix_choice_maps_to_its_prefix() {
+        assert_eq!(
+            command_prefix_labels()
+                .into_iter()
+                .map(command_prefix_for_choice)
+                .collect::<Vec<_>>(),
+            [
+                CommandPrefix::Dot,
+                CommandPrefix::Slash,
+                CommandPrefix::Both
+            ]
+        );
+        assert_eq!(command_prefix_labels()[0], ". (the default: .info)");
     }
 
     #[test]
@@ -1878,7 +2026,8 @@ clients:
     fn config_template_renders_with_empty_hooks() {
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered = render_config_template("openai:gpt-4o", None, &clients).unwrap();
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
 
         assert!(rendered.contains("\nhooks:"));
         assert!(!rendered.contains("global_hooks"));
