@@ -419,9 +419,9 @@ impl Renderer {
         rendered
     }
 
-    /// A markdown run with each inline formula that draws on one row drawn
-    /// in place of its source, the drawing from the cache when the formula
-    /// was drawn at this width before.
+    /// A markdown run with each inline formula that draws on one line
+    /// drawn in place of its source, the drawing from the cache when the
+    /// formula was drawn at this width before.
     fn prose_run(&mut self, run: &str, width: u16) -> Rendered {
         let room = self.wrap_cap.map_or(width, |cap| width.min(cap)).max(1);
         let backend = self.math.as_ref();
@@ -430,7 +430,7 @@ impl Renderer {
             let key = RichKey::inline_math(tex, room);
             let drawn = cache.get(&key).unwrap_or_else(|| {
                 let drawn = Arc::new(
-                    math_render::one_row(backend, tex, room)
+                    math_render::one_line(backend, tex, room)
                         .map(|row| vec![Line::from(row)])
                         .ok_or_else(String::new),
                 );
@@ -1464,18 +1464,17 @@ mod tests {
         assert_eq!(fake.calls(), 0);
     }
 
-    /// An inline formula is drawn in its sentence by the real markdown
-    /// renderer, styled as the words around it, and its columns copy as
-    /// its source; without rich blocks the sentence is its source.
+    /// An inline formula is written out in its sentence without asking the
+    /// backend, styled as the words around it by the real markdown
+    /// renderer, and its columns copy as its source; without rich blocks
+    /// the sentence is its source.
     #[test]
     fn inline_math_is_drawn_in_its_sentence() {
-        let (mut renderer, _) = math_faked(|tex| {
-            assert_eq!(tex, "x^2");
-            "x²".to_string()
-        });
+        let (mut renderer, fake) = math_faked(|_| "backend".to_string());
         let source = "the **value $x^2$ here** and `$y$`";
         let rendered = renderer.render_reply(source, 80, true);
         assert_eq!(texts(&rendered.lines), ["the value x² here and $y$"]);
+        assert_eq!(fake.calls(), 0);
         let drawn = every_span(&rendered.lines)
             .find(|span| span.content.contains('²'))
             .unwrap();
@@ -1502,7 +1501,7 @@ mod tests {
     fn an_inline_formula_split_by_the_wrap_is_drawn_on_both_rows() {
         let (mut renderer, _) = math_faked(|_| "abcdefghijklmnop".to_string());
         let word = "w".repeat(20);
-        let rendered = renderer.render_reply(&format!("{word}$x$"), 24, true);
+        let rendered = renderer.render_reply(&format!("{word}$\\binom{{n}}{{k}}$"), 24, true);
         assert_eq!(
             texts(&rendered.lines),
             [format!("{word}abcd"), "efghijklmnop".to_string()]
@@ -1513,7 +1512,7 @@ mod tests {
                 CopyRegion::Inline {
                     row: 0,
                     cols: 20..24,
-                    source: Arc::from("$x$"),
+                    source: Arc::from("$\\binom{n}{k}$"),
                 },
                 CopyRegion::Inline {
                     row: 1,
