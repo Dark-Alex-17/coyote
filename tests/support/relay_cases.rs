@@ -5,10 +5,11 @@
 //! a future executor over `scripts/mesh-relay.ps1`; nothing reads it yet.
 //!
 //! Flags, env values, seeded file contents and link targets, stand-in bodies, expected
-//! output and expected paths may carry tokens the executor fills in for the run: `{home}`
-//! the throwaway HOME, `{config}` the Reticulum config at `seed_at`, `{bin_dir}` the
-//! HOME's `bin`, `{tools}` the HOME's `tools`, `{repo}` the checkout the script runs from
-//! and `{uid}` the user id.
+//! output may carry tokens the executor fills in for the run: `{home}` the throwaway
+//! HOME, `{config}` the Reticulum config at `seed_at`, `{bin_dir}` the HOME's `bin`,
+//! `{tools}` the HOME's `tools`, `{repo}` the checkout the script runs from and `{uid}`
+//! the user id. The paths in `absent_paths` and `unchanged_files` are HOME-relative and
+//! carry no tokens.
 
 /// The end of every refusal of a config that cannot serve Coyote.
 macro_rules! would_not_serve_tail {
@@ -165,7 +166,9 @@ pub struct RelayCase {
     pub seed_at: ConfigAt,
     /// Further files written before the run, as (HOME-relative path, contents).
     pub seed_files: &'static [(&'static str, &'static str)],
-    /// Like `seed_files`, written executable (0755).
+    /// Like `seed_files`, written executable (0755). The content carries its own `#!`
+    /// line and any logging of its calls, unlike a `Fake` body, which `Tools::fake` wraps
+    /// in both.
     pub seed_scripts: &'static [(&'static str, &'static str)],
     /// Symlinks made before the run, after the files, as (HOME-relative link, target).
     pub seed_links: &'static [(&'static str, &'static str)],

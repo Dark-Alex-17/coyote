@@ -239,8 +239,13 @@ fn bash_from(pinned: Option<OsString>) -> Option<PathBuf> {
             let path = PathBuf::from(path);
             assert!(
                 path.is_file(),
-                "COYOTE_TEST_BASH is {}, which is not a file",
-                path.display()
+                "COYOTE_TEST_BASH is {}, which is {}",
+                path.display(),
+                if path.exists() {
+                    "not a file"
+                } else {
+                    "not there"
+                }
             );
             Some(path)
         }
@@ -329,6 +334,15 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     assert!(
         case.path_after_tools.is_empty() || matches!(case.tools, ToolPath::Only { .. }),
         "{name}: path_after_tools follows the ToolPath::Only tools, and the row has none"
+    );
+    assert!(
+        !(case.readiness_may_time_out || case.before_may_time_out)
+            || case.env.contains(&("COYOTE_MESH_READY_TIMEOUT", "1")),
+        "{name}: a row that may time out on readiness expects the 1s wait; set COYOTE_MESH_READY_TIMEOUT to 1 in env (READY_WITHIN_1S)"
+    );
+    assert!(
+        case.host_tool_links.is_empty() || matches!(case.tools, ToolPath::Inherited),
+        "{name}: host_tool_links and ToolPath::{{Shimmed, Only}} both fill the HOME's tools; use ToolPath::Inherited"
     );
     let path = match case.tools {
         ToolPath::Inherited => None,
@@ -475,6 +489,10 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     }
     for relative in case.absent_paths {
         assert!(
+            !relative.contains('{'),
+            "{name}: {relative} is HOME-relative; tokens are not filled here"
+        );
+        assert!(
             !home.path().join(relative).exists(),
             "{name}: the run created {relative}"
         );
@@ -610,9 +628,15 @@ fn a_row_that_states_nothing_beyond_its_exit_code_is_refused() {
 #[test]
 fn every_residual_check_row_is_a_row() {
     for name in RESIDUAL_CHECK_ROWS {
+        let case = CASES
+            .iter()
+            .find(|case| case.name == *name)
+            .unwrap_or_else(|| {
+                panic!("RESIDUAL_CHECK_ROWS names {name}, which is no row in CASES")
+            });
         assert!(
-            CASES.iter().any(|case| case.name == *name),
-            "RESIDUAL_CHECK_ROWS names {name}, which is no row in CASES"
+            !case.states_an_outcome(),
+            "{name} states an outcome now; drop it from RESIDUAL_CHECK_ROWS"
         );
     }
 }
@@ -1163,13 +1187,15 @@ fn pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits
         "pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits_2",
     ) {
         let calls = outcome.calls();
+        if matches!(outcome.case.name, "pipx" | "pipx-dry") {
+            assert!(
+                !calls.contains("ensurepath"),
+                "pipx ensurepath edits rc files and must only be suggested:\n{calls}"
+            );
+        }
         match outcome.case.name {
             "pipx" => {
                 assert!(calls.contains("pipx install rns==1.5.2"), "{calls}");
-                assert!(
-                    !calls.contains("ensurepath"),
-                    "pipx ensurepath edits rc files and must only be suggested:\n{calls}"
-                );
                 assert_eq!(
                     fs::read_link(outcome.home.bin_dir().join("rnsd")).unwrap(),
                     outcome.home.path().join(".local/bin/rnsd"),
@@ -1183,11 +1209,7 @@ fn pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits
                 calls.contains("uv tool install --python 3.12 rns==1.5.2"),
                 "{calls}"
             ),
-            "pipx-dry" => assert!(
-                !calls.contains("ensurepath"),
-                "pipx ensurepath edits rc files and must only be suggested:\n{calls}"
-            ),
-            "uv-fails-dry" => {}
+            "pipx-dry" | "uv-fails-dry" => {}
             other => panic!("{other}: no residual check is written for this row"),
         }
     }
