@@ -74,6 +74,13 @@ pub(crate) const REFUSAL_MARKER: &str = "REFUSED:";
 pub(crate) const DECLINED_FALLBACK_TEXT: &str = "this session will not handle that request";
 /// What the peer hears when the provider refused to answer; the category stays local.
 pub(crate) const PROVIDER_REFUSAL_TEXT: &str = "the envoy declined to answer";
+/// What the peer hears when the envoy run outlived `ENVOY_RUN_TIMEOUT_SECS`.
+pub(crate) const TIMED_OUT_REPLY_TEXT: &str = "no answer (timed out)";
+/// What the peer hears when the run was cut short before it answered: the session
+/// shutting down, or the mesh going off.
+pub(crate) const SHUTTING_DOWN_REPLY_TEXT: &str = "no answer (this session is shutting down)";
+/// What the peer hears when the envoy could not run or its run failed.
+pub(crate) const UNAVAILABLE_REPLY_TEXT: &str = "this session cannot answer right now";
 /// The idle line's reason for a message the envoy never ran because the mesh went off
 /// first; the message itself is in the inbox.
 pub(crate) const LEFT_BEFORE_ENVOY_RAN: &str = "you left the mesh before the envoy could run";
@@ -1143,23 +1150,20 @@ impl EnvoyRunner {
                 None,
             ),
             EnvoyOutcome::TimedOut => (
-                "no answer (timed out)".to_string(),
+                TIMED_OUT_REPLY_TEXT.to_string(),
                 Some(format!("timed out after {ENVOY_RUN_TIMEOUT_SECS} s")),
             ),
             EnvoyOutcome::Interrupted => (
-                "no answer (this session is shutting down)".to_string(),
+                SHUTTING_DOWN_REPLY_TEXT.to_string(),
                 Some("shutting down".to_string()),
             ),
             EnvoyOutcome::Unavailable(reason) => (
-                "this session cannot answer right now".to_string(),
+                UNAVAILABLE_REPLY_TEXT.to_string(),
                 Some(format!("unavailable: {reason}")),
             ),
             EnvoyOutcome::Failed(err) | EnvoyOutcome::ProviderFailed(err) => {
                 warn!("Mesh envoy run for {id} failed: {}", redact_hashes(err));
-                (
-                    "this session cannot answer right now".to_string(),
-                    Some(err.clone()),
-                )
+                (UNAVAILABLE_REPLY_TEXT.to_string(), Some(err.clone()))
             }
             EnvoyOutcome::Refused(refusal) => (
                 refusal.reason.peer_text().to_string(),
@@ -1567,7 +1571,7 @@ fn run_error_outcome(err: &anyhow::Error) -> EnvoyOutcome {
         redact_hashes(&format!("{err:#}"))
     );
     EnvoyOutcome::ProviderFailed(format!(
-        "{plain}; the sender was told this session cannot answer right now"
+        "{plain}; the sender was told {UNAVAILABLE_REPLY_TEXT}"
     ))
 }
 
