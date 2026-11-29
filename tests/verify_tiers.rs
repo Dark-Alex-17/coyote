@@ -2511,7 +2511,7 @@ fn round_infra_failure_ends_the_run_instead_of_the_fix_loop() {
     let dir = committed(&root.0);
     let envs = round("true");
     let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
-    await_base(&dir, str_field(&base, "baseline_key"));
+    settle_base(&dir, &base, "true");
     let counter = root.0.join("runs.txt");
     let cmd = infra_cmd(&counter, 99);
     let state = lap_state(&dir, &base, &[&cmd], &["touch impacted.txt"]);

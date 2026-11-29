@@ -767,6 +767,13 @@ fn a_red_run_without_a_diff_base_has_a_not_run_baseline_and_blocks() {
     );
 }
 
+/// A command that writes `line` to `stream` (`stdout` or `stderr`) and exits
+/// `rc`. run_checks.py runs commands through the platform shell, so this
+/// sticks to a form sh and cmd.exe read the same way.
+fn py_exit(stream: &str, line: &str, rc: i32) -> String {
+    format!("python3 -c \"import sys; sys.{stream}.write('{line}\\n'); sys.exit({rc})\"")
+}
+
 /// A run its build_lock wrapper could not run (exit 75 or 255 with an
 /// `<wrapper>: infra-failure` line) gets an `infra-failure` baseline without a
 /// base run, never `regression`, and the verdict blocks on it as a pipeline
@@ -778,6 +785,7 @@ fn an_infra_failed_run_is_recorded_as_infra_failure_not_regression() {
     }
     let dir = fixture_dir("infra-failure");
     let line = "gatewrap: infra-failure remote run lost";
+    let lost = py_exit("stderr", line, 255);
     let out = script(
         &dir.0,
         "run_checks.py",
@@ -785,9 +793,9 @@ fn an_infra_failed_run_is_recorded_as_infra_failure_not_regression() {
         &json!({
             "project_dir": dir.0.to_string_lossy(),
             "verification_commands": [
-                format!("echo '{line}' >&2; exit 255"),
-                "echo 'no capacity'; exit 75",
-                "echo 'gatewrap: infra-failure x' >&2; exit 75",
+                lost,
+                py_exit("stdout", "no capacity", 75),
+                py_exit("stderr", "gatewrap: infra-failure x", 75),
                 "exit 255",
             ],
             "diff_base": "HEAD",
@@ -819,7 +827,7 @@ fn an_infra_failed_run_is_recorded_as_infra_failure_not_regression() {
     assert!(text.starts_with("ADVERSARIAL_REVIEW: DIVERGES"), "{text}");
     assert!(
         text.contains(&format!(
-            "1. PIPELINE-FAULT: verification run `echo '{line}' >&2; exit 255` hit an infra failure"
+            "1. PIPELINE-FAULT: verification run `{lost}` hit an infra failure"
         )),
         "{text}"
     );
@@ -846,8 +854,8 @@ fn an_infra_failure_line_without_its_exit_code_or_reason_is_an_ordinary_red_run(
         &json!({
             "project_dir": dir.0.to_string_lossy(),
             "verification_commands": [
-                "echo 'gatewrap: infra-failure no capacity' >&2; exit 101",
-                "echo 'gatewrap: infra-failure' >&2; exit 75",
+                py_exit("stderr", "gatewrap: infra-failure no capacity", 101),
+                py_exit("stderr", "gatewrap: infra-failure", 75),
             ],
             "diff_base": "HEAD",
         }),
