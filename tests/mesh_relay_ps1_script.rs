@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use support::relay_cases::{CASES, Entries, Ps1Flags, RelayCase, ToolPath};
+use support::relay_cases::{CASES, Entries, Ps1Flags, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath};
 use support::script::{stand_in_file_name, write_echo_command};
 
 fn repo_root() -> PathBuf {
@@ -32,8 +32,10 @@ fn script() -> PathBuf {
     repo_root().join("scripts").join("mesh-relay.ps1")
 }
 
-/// Mapped rows this file does not run yet, each with the reason. All of them are rows
-/// whose checks live in the body of their bash test, which has no ps1 counterpart here.
+/// Mapped rows this file does not run yet, each with the reason. Only a row of
+/// `RESIDUAL_CHECK_ROWS` may be deferred, as its checks live in the body of its bash
+/// test; a row whose ps1 output differs takes a `Ps1Expect` swap or a `NotSupported`
+/// reason instead.
 const DEFERRED: &[(&str, &str)] = &[
     (
         "heartbeat-comment",
@@ -296,27 +298,13 @@ fn swapped(piece: &'static str, swaps: &[(&'static str, &'static str)]) -> &'sta
 }
 
 /// Fails unless every run of the row, earlier runs included, stops short of installing
-/// rnsd and of registering the Scheduled Task. The ps1's top level runs `-Help`, then
-/// every exit 1, then `Install-Rnsd` unless `-DryRun`, then `Write-Config`, whose
-/// Assert-ConfigServesCoyote gap exits 2, then `Install-Service` unless `-NoService`.
-/// Any other run must therefore find the seeded `rnsd.cmd` in the default `BIN_DIR`, so
-/// the rung is `present`, and must skip the service or stop at that gap.
+/// rnsd and of registering the Scheduled Task: it passes `-Help` or `-DryRun`, or it
+/// finds the seeded `rnsd.cmd` in the default `BIN_DIR` and passes `-NoService`.
 fn assert_cannot_install_or_register(case: &RelayCase) {
     let name = case.name;
     let Ps1Flags::Mapped(flags) = case.flags_ps1 else {
         panic!("{name}: the row has no ps1 flags");
     };
-    let (exit, stderr_swaps) = match case.ps1 {
-        Some(ps1) => (ps1.exit.unwrap_or(case.exit), ps1.stderr_swaps),
-        None => (case.exit, &[][..]),
-    };
-    let stops_at_the_config_gap = exit == 2
-        && case
-            .stderr_substrings
-            .iter()
-            .copied()
-            .chain(case.stderr_equals)
-            .any(|piece| swapped(piece, stderr_swaps).contains("would not serve Coyote"));
     let befores: Vec<Vec<&str>> = case
         .before
         .iter()
@@ -324,10 +312,10 @@ fn assert_cannot_install_or_register(case: &RelayCase) {
         .collect();
     let runs = befores
         .iter()
-        .map(|flags| ("the earlier run", flags.as_slice(), false))
-        .chain([("the run", flags, true)]);
-    for (which, flags, main) in runs {
-        if flags.contains(&"-Help") || flags.contains(&"-DryRun") || (main && exit == 1) {
+        .map(|flags| ("the earlier run", flags.as_slice()))
+        .chain([("the run", flags)]);
+    for (which, flags) in runs {
+        if flags.contains(&"-Help") || flags.contains(&"-DryRun") {
             continue;
         }
         let finds_the_seeded_rnsd = case.seed_rnsd
@@ -339,15 +327,17 @@ fn assert_cannot_install_or_register(case: &RelayCase) {
             "{name}: {which} {flags:?} would install rnsd; pass -DryRun, or seed rnsd in the default BIN_DIR"
         );
         assert!(
-            flags.contains(&"-NoService") || (main && stops_at_the_config_gap),
+            flags.contains(&"-NoService"),
             "{name}: {which} {flags:?} would register a Scheduled Task; pass -NoService or -DryRun"
         );
     }
 }
 
-fn run_case(pwsh: &Path, case: &'static RelayCase) {
+/// The row's ps1 flags, after failing unless the row has a shape this executor runs:
+/// mapped flags, an outcome stated in the row, and none of the POSIX set-up or readiness
+/// waits the bash executor provides.
+fn assert_row_shape_runs_here(case: &RelayCase) -> &'static [&'static str] {
     let name = case.name;
-    assert_cannot_install_or_register(case);
     let Ps1Flags::Mapped(flags) = case.flags_ps1 else {
         panic!("{name}: the row has no ps1 flags");
     };
@@ -365,6 +355,13 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
             && !case.before_may_time_out,
         "{name}: the row sets up POSIX tools or a readiness wait, which this executor does not"
     );
+    flags
+}
+
+fn run_case(pwsh: &Path, case: &'static RelayCase) {
+    let name = case.name;
+    let flags = assert_row_shape_runs_here(case);
+    assert_cannot_install_or_register(case);
     let (exit, stdout_swaps, stderr_swaps) = match case.ps1 {
         Some(ps1) => (
             ps1.exit.unwrap_or(case.exit),
@@ -621,9 +618,9 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
 }
 
 /// Every mapped row is accounted for: a deferred one is a mapped row of `CASES` listed
-/// once with a reason, and every other one is run by the test it names, in this file,
-/// through `ps1_rows`, and can neither install nor register. `runs_here` keeps the two
-/// apart.
+/// once with a reason that states no outcome of its own, and every other one has a shape
+/// this executor runs, is run by the test it names, in this file, through `ps1_rows`, and
+/// can neither install nor register. `runs_here` keeps the two apart.
 #[test]
 fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
     for (name, reason) in DEFERRED {
@@ -636,6 +633,10 @@ fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
             "{name} is deferred, but the row has no ps1 flags to run"
         );
         assert!(!reason.is_empty(), "{name} is deferred without a reason");
+        assert!(
+            RESIDUAL_CHECK_ROWS.contains(name) && !case.states_an_outcome(),
+            "{name} is deferred, but is no row of RESIDUAL_CHECK_ROWS stating nothing of its own; give it a Ps1Expect swap or a NotSupported reason"
+        );
         assert_eq!(
             DEFERRED.iter().filter(|(other, _)| other == name).count(),
             1,
@@ -644,6 +645,7 @@ fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
     }
     let source = include_str!("mesh_relay_ps1_script.rs");
     for case in CASES.iter().filter(|case| runs_here(case)) {
+        assert_row_shape_runs_here(case);
         assert_cannot_install_or_register(case);
         let header = format!("\nfn {}() {{\n", case.test);
         let start = source.find(&header).unwrap_or_else(|| {
@@ -701,8 +703,36 @@ fn declared_ps1_parameters() -> Vec<(String, bool)> {
     params
 }
 
-/// Every `-Name` in a mapped row is a parameter the ps1 declares, spelled as declared,
-/// and one that takes a value is given one. A text parse, so it runs without pwsh.
+/// Fails unless every `-Name` in `flags` is a parameter in `params`, spelled as declared,
+/// and one that takes a value is given one. `which` names the run in the message.
+fn assert_declared(params: &[(String, bool)], name: &str, which: &str, flags: &[&str]) {
+    let mut tokens = flags.iter();
+    while let Some(token) = tokens.next() {
+        let flag = token.strip_prefix('-').unwrap_or_else(|| {
+            panic!(
+                "{name}: {which}: {token:?} is no -Name and follows no parameter that takes a value"
+            )
+        });
+        let (_, takes_value) = params
+            .iter()
+            .find(|(param, _)| param == flag)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{name}: {which}: -{flag} is not a parameter of scripts/mesh-relay.ps1, which declares {params:?}"
+                )
+            });
+        if *takes_value {
+            assert!(
+                tokens.next().is_some(),
+                "{name}: {which}: -{flag} is given no value"
+            );
+        }
+    }
+}
+
+/// Every `-Name` a mapped row passes is a parameter the ps1 declares: the row's own
+/// flags, its earlier runs in their ps1 spelling, and the `-AllowRoot` the executor adds
+/// as Administrator. A text parse, so it runs without pwsh.
 #[test]
 fn every_mapped_flag_is_a_parameter_the_ps1_declares() {
     let params = declared_ps1_parameters();
@@ -710,30 +740,13 @@ fn every_mapped_flag_is_a_parameter_the_ps1_declares() {
         let Ps1Flags::Mapped(flags) = case.flags_ps1 else {
             continue;
         };
-        let mut tokens = flags.iter();
-        while let Some(token) = tokens.next() {
-            let flag = token.strip_prefix('-').unwrap_or_else(|| {
-                panic!(
-                    "{}: {token:?} is no -Name and follows no parameter that takes a value",
-                    case.name
-                )
-            });
-            let (_, takes_value) = params
-                .iter()
-                .find(|(param, _)| param == flag)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{}: -{flag} is not a parameter of scripts/mesh-relay.ps1, which declares {params:?}",
-                        case.name
-                    )
-                });
-            if *takes_value {
-                assert!(
-                    tokens.next().is_some(),
-                    "{}: -{flag} is given no value",
-                    case.name
-                );
-            }
+        assert_declared(&params, case.name, "the run", flags);
+        for before in case.before {
+            let before: Vec<&str> = before.iter().map(|flag| ps1_spelling(flag)).collect();
+            assert_declared(&params, case.name, "the earlier run", &before);
+        }
+        if case.allow_root_when_root {
+            assert_declared(&params, case.name, "the added flag", &["-AllowRoot"]);
         }
     }
 }

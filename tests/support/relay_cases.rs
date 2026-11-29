@@ -336,6 +336,8 @@ pub enum Ps1Flags {
 /// What the ps1 says where the bash script says something else. A swap `(bash, ps1)`
 /// replaces every expected piece equal to `bash` with `ps1`; the pwsh executor panics on
 /// a swap whose `bash` piece the row does not expect, so a drifted swap cannot pass.
+/// `before_stdout_substrings` takes no swaps, so its needles use wording both scripts
+/// print.
 #[derive(Clone, Copy)]
 pub struct Ps1Expect {
     /// The ps1's exit code, where it is not `exit`.
@@ -1439,7 +1441,7 @@ pub const CASES: &[RelayCase] = &[
         name: "root",
         flags_sh: &["--no-service", "--dry-run"],
         flags_ps1: Ps1Flags::NotSupported {
-            reason: "needs the tests to run as root; off Windows the pwsh executor answers the ps1's Administrator check as non-admin",
+            reason: "needs the tests to run elevated and expects the bash `--allow-root` wording; off Windows the pwsh executor answers the ps1's Administrator check as non-admin, and on Windows the ps1 names `-AllowRoot` instead",
         },
         allow_root_when_root: false,
         exit: 1,
