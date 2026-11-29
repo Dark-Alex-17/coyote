@@ -342,7 +342,7 @@ fn assert_row_shape_runs_here(case: &RelayCase) -> &'static [&'static str] {
     };
     assert!(
         case.states_an_outcome() || RESIDUAL_CHECK_ROWS.contains(&name),
-        "{name}: the row states nothing beyond its exit code and is no row of RESIDUAL_CHECK_ROWS"
+        "{name}: the row states nothing beyond its exit code and is no row of RESIDUAL_CHECK_ROWS; give it an expectation, or list it in RESIDUAL_CHECK_ROWS and check its outcome in its test"
     );
     assert!(
         matches!(case.tools, ToolPath::Inherited)
@@ -784,34 +784,53 @@ fn every_not_supported_row_gives_a_reason() {
     }
 }
 
-/// The help row's stdout swaps are the ps1 spellings of the flags the bash help names,
-/// one for each.
+/// The help row's swaps are the ps1 spellings of the flags the bash help names, one for
+/// each flag in any piece of the output the row expects.
 #[test]
 fn the_help_swaps_are_the_ps1_spellings_of_the_flags() {
     let case = CASES
         .iter()
         .find(|case| case.name == "usage-help")
         .expect("a usage-help row");
-    let swaps = case
-        .ps1
-        .expect("usage-help says how the ps1 help differs")
-        .stdout_swaps;
-    for (bash, ps1) in swaps {
+    let ps1 = case.ps1.expect("usage-help says how the ps1 help differs");
+    for (bash, ps1) in ps1.stdout_swaps.iter().chain(ps1.stderr_swaps) {
         assert_eq!(
             ps1_spelling(bash),
             *ps1,
             "usage-help: the swap of {bash:?} is not its ps1 spelling"
         );
     }
-    for flag in case
+    let stdout_pieces = case
         .stdout_substrings
         .iter()
-        .filter(|piece| piece.starts_with("--"))
-    {
-        assert!(
-            swaps.iter().any(|(bash, _)| bash == flag),
-            "usage-help: {flag:?} has no stdout swap"
-        );
+        .chain(case.stdout_absent)
+        .chain(case.stdout_tail)
+        .copied()
+        .chain(case.stdout_counts.iter().map(|(needle, _)| *needle));
+    let stderr_pieces = case
+        .stderr_substrings
+        .iter()
+        .chain(case.stderr_absent)
+        .copied()
+        .chain(case.stderr_equals);
+    for (stream, pieces, swaps) in [
+        (
+            "stdout",
+            stdout_pieces.collect::<Vec<_>>(),
+            ps1.stdout_swaps,
+        ),
+        (
+            "stderr",
+            stderr_pieces.collect::<Vec<_>>(),
+            ps1.stderr_swaps,
+        ),
+    ] {
+        for flag in pieces.iter().filter(|piece| piece.starts_with("--")) {
+            assert!(
+                swaps.iter().any(|(bash, _)| bash == flag),
+                "usage-help: {flag:?} has no {stream} swap"
+            );
+        }
     }
 }
 
@@ -884,6 +903,49 @@ fn a_row_that_would_register_the_scheduled_task_is_refused() {
         ..BLANK
     };
     assert_cannot_install_or_register(&REGISTERS);
+}
+
+#[test]
+#[should_panic(
+    expected = "bin-dir-flag: the run [\"-NoService\", \"-BinDir\", \"{home}/elsewhere\"] would install rnsd"
+)]
+fn a_row_that_moves_the_bin_dir_by_flag_is_refused() {
+    static BIN_DIR_FLAG: RelayCase = RelayCase {
+        test: "a_row_that_moves_the_bin_dir_by_flag_is_refused",
+        name: "bin-dir-flag",
+        seed_rnsd: true,
+        flags_ps1: Ps1Flags::Mapped(&["-NoService", "-BinDir", "{home}/elsewhere"]),
+        ..BLANK
+    };
+    assert_cannot_install_or_register(&BIN_DIR_FLAG);
+}
+
+#[test]
+#[should_panic(expected = "bin-dir-env: the run [\"-NoService\"] would install rnsd")]
+fn a_row_that_moves_the_bin_dir_by_environment_is_refused() {
+    static BIN_DIR_ENV: RelayCase = RelayCase {
+        test: "a_row_that_moves_the_bin_dir_by_environment_is_refused",
+        name: "bin-dir-env",
+        seed_rnsd: true,
+        flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
+        env: &[("BIN_DIR", "{home}/elsewhere")],
+        ..BLANK
+    };
+    assert_cannot_install_or_register(&BIN_DIR_ENV);
+}
+
+#[test]
+#[should_panic(expected = "bin-dir-unset: the run [\"-NoService\"] would install rnsd")]
+fn a_row_that_unsets_the_bin_dir_is_refused() {
+    static BIN_DIR_UNSET: RelayCase = RelayCase {
+        test: "a_row_that_unsets_the_bin_dir_is_refused",
+        name: "bin-dir-unset",
+        seed_rnsd: true,
+        flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
+        env_remove: &["BIN_DIR"],
+        ..BLANK
+    };
+    assert_cannot_install_or_register(&BIN_DIR_UNSET);
 }
 
 #[test]
@@ -1151,54 +1213,57 @@ fn usage_errors_exit_1_on_stderr_and_touch_nothing_while_help_exits_0() {
 fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
     for outcome in ps1_rows("a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only") {
         match outcome.case.name {
-            "reuse" => {}
-            "reuse-again" => continue,
-            other => panic!("{other}: no residual check is written for this row"),
-        }
-        let home = outcome.profile.home();
-        let seeded = outcome.profile.root.join("rnsd-as-seeded.cmd");
-        write_echo_command(&seeded, &["rnsd 1.5.2"]);
-        assert_eq!(
-            fs::read(home.join("bin").join("rnsd.cmd")).unwrap(),
-            fs::read(&seeded).unwrap(),
-            "the seeded rnsd was replaced"
-        );
+            "reuse" => {
+                let home = outcome.profile.home();
+                let seeded = outcome.profile.root.join("rnsd-as-seeded.cmd");
+                write_echo_command(&seeded, &["rnsd 1.5.2"]);
+                assert_eq!(
+                    fs::read(home.join("bin").join("rnsd.cmd")).unwrap(),
+                    fs::read(&seeded).unwrap(),
+                    "the seeded rnsd was replaced"
+                );
 
-        let config = outcome.config();
-        let text = fs::read_to_string(&config).unwrap();
-        for needle in [
-            "[reticulum]",
-            "enable_transport = True",
-            "[logging]",
-            "loglevel = 4",
-            "share_instance = Yes",
-            "shared_instance_port = 37428",
-            "instance_name = default",
-            "[[Coyote Local]]",
-            "type = AutoInterface",
-            "[[Coyote Sessions]]",
-            "listen_ip = 127.0.0.1",
-            "listen_port = 4242",
-            "ingress_control = No",
-        ] {
-            assert!(text.contains(needle), "config lacks {needle:?}:\n{text}");
-        }
-        assert!(!text.contains("[[Team Relay]]"), "{text}");
-        let siblings: Vec<String> = fs::read_dir(config.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            siblings,
-            vec!["config".to_string()],
-            "the atomic write left a temp file behind"
-        );
-        for rc in [".bashrc", ".profile", ".zshrc", ".bash_profile"] {
-            assert!(
-                !home.join(rc).exists(),
-                "{rc} was created: rc files are never edited"
-            );
+                // No 0600/0700 mode checks as in the bash test: the ps1 config is guarded
+                // by Windows ACLs, not POSIX modes.
+                let config = outcome.config();
+                let text = fs::read_to_string(&config).unwrap();
+                for needle in [
+                    "[reticulum]",
+                    "enable_transport = True",
+                    "[logging]",
+                    "loglevel = 4",
+                    "share_instance = Yes",
+                    "shared_instance_port = 37428",
+                    "instance_name = default",
+                    "[[Coyote Local]]",
+                    "type = AutoInterface",
+                    "[[Coyote Sessions]]",
+                    "listen_ip = 127.0.0.1",
+                    "listen_port = 4242",
+                    "ingress_control = No",
+                ] {
+                    assert!(text.contains(needle), "config lacks {needle:?}:\n{text}");
+                }
+                assert!(!text.contains("[[Team Relay]]"), "{text}");
+                let siblings: Vec<String> = fs::read_dir(config.parent().unwrap())
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(
+                    siblings,
+                    vec!["config".to_string()],
+                    "the atomic write left a temp file behind"
+                );
+                for rc in [".bashrc", ".profile", ".zshrc", ".bash_profile"] {
+                    assert!(
+                        !home.join(rc).exists(),
+                        "{rc} was created: rc files are never edited"
+                    );
+                }
+            }
+            "reuse-again" => {}
+            other => panic!("{other}: no residual check is written for this row"),
         }
     }
 }
