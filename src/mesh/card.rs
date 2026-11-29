@@ -40,6 +40,11 @@ pub(crate) const CAP_MAX_CHARS: usize = 32;
 /// Cap on a person's or a session's name, in characters after `display_text` cleaning:
 /// the owner's alias and the `session` and `person_name` names a card advertises.
 pub(crate) const NAME_MAX_CHARS: usize = 64;
+/// Heads the line naming the session a card advertises, as against the bare `session`
+/// key, which always holds your own name for it.
+pub(crate) const ADVERTISED_SESSION_LABEL: &str = "advertised session: ";
+/// Heads the line naming the user a card advertises, as against the bare `user` key.
+pub(crate) const ADVERTISED_USER_LABEL: &str = "advertised user: ";
 /// Most `/status` requests in flight at once from one caller: a `mesh__peers` listing
 /// with its cards, or the background card fetches.
 pub(crate) const STATUS_MAX_CONCURRENCY: usize = 4;
@@ -336,10 +341,10 @@ pub(crate) fn render_for_human(card: &StatusCard, now: SystemTime) -> String {
         card.display_name.as_deref().unwrap_or("(none)")
     )];
     if let Some(session) = &card.session {
-        lines.push(format!("advertised session: {session}"));
+        lines.push(format!("{ADVERTISED_SESSION_LABEL}{session}"));
     }
     if let Some(person_name) = &card.person_name {
-        lines.push(format!("advertised user: {person_name}"));
+        lines.push(format!("{ADVERTISED_USER_LABEL}{person_name}"));
     }
     lines.push(format!(
         "objective: {}",

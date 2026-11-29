@@ -5,8 +5,8 @@ use crate::mesh::access::{
     AccessRequestOutcome,
 };
 use crate::mesh::card::{
-    DISPLAY_NAME_MAX_CHARS, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING, STATUS_MAX_CONCURRENCY,
-    StatusCard, StatusError,
+    ADVERTISED_SESSION_LABEL, ADVERTISED_USER_LABEL, DISPLAY_NAME_MAX_CHARS, STATE_IDLE,
+    STATE_UNKNOWN, STATE_WORKING, STATUS_MAX_CONCURRENCY, StatusCard, StatusError,
 };
 use crate::mesh::fetch::{
     FetchError as FileFetchError, Fetched, GONE_COPY_TAIL, NotSharedReason, SharesPage,
@@ -953,10 +953,10 @@ impl Naming {
         };
         let mut advertised = Vec::new();
         if shown.user != local.user {
-            advertised.push(format!("advertised user: {}", shown.user));
+            advertised.push(format!("{ADVERTISED_USER_LABEL}{}", shown.user));
         }
         if shown.session != local.session {
-            advertised.push(format!("advertised session: {}", shown.session));
+            advertised.push(format!("{ADVERTISED_SESSION_LABEL}{}", shown.session));
         }
         fields.insert("user".into(), json!(local.user));
         fields.insert("session".into(), json!(local.session));
@@ -1020,10 +1020,10 @@ fn card_value(card: &StatusCard, destination: &str) -> Value {
     };
     let mut lines = Vec::new();
     if let Some(session) = &card.session {
-        lines.push(format!("advertised session: {session}"));
+        lines.push(format!("{ADVERTISED_SESSION_LABEL}{session}"));
     }
     if let Some(person_name) = &card.person_name {
-        lines.push(format!("advertised user: {person_name}"));
+        lines.push(format!("{ADVERTISED_USER_LABEL}{person_name}"));
     }
     if let Some(objective) = &card.objective {
         lines.push(format!("objective: {objective}"));
