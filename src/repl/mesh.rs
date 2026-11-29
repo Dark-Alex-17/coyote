@@ -20849,20 +20849,18 @@ mod tests {
             _script: Option<prompt_script::ScriptGuard>,
             _cache: EnvVarGuard,
             config: TestConfigDirGuard,
-            cache: PathBuf,
         }
 
         impl MeshTestEnv {
             fn new(label: &str) -> Self {
                 let config = TestConfigDirGuard::new(label);
-                let cache = config.path.join("cache");
-                let cache_env = EnvVarGuard::set(get_env_name("cache_dir"), &cache);
+                let cache_env =
+                    EnvVarGuard::set(get_env_name("cache_dir"), config.path.join("cache"));
                 Self {
                     _capture: None,
                     _script: None,
                     _cache: cache_env,
                     config,
-                    cache,
                 }
             }
 
@@ -20876,8 +20874,8 @@ mod tests {
                 self
             }
 
-            fn cache_dir(&self) -> &Path {
-                &self.cache
+            fn cache_dir(&self) -> PathBuf {
+                self.config.path.join("cache")
             }
 
             /// Runs `f` on the test runtime while this env's guards are held.
@@ -41246,7 +41244,7 @@ mod tests {
             fn mesh_on_refuses_a_pre_scope_peer_table_and_stays_off() {
                 let env = MeshTestEnv::new("repl-mesh-on-pre-scope-peers").with_capture();
                 let cache_dir = env.cache_dir();
-                let peers_path = crate::mesh::mesh_cache_dir(cache_dir).join("peers.json");
+                let peers_path = crate::mesh::mesh_cache_dir(&cache_dir).join("peers.json");
                 fs::create_dir_all(peers_path.parent().unwrap()).unwrap();
                 let old = br#"{"version":1,"peers":[]}"#.to_vec();
                 fs::write(&peers_path, &old).unwrap();
