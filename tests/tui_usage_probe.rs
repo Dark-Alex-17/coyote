@@ -2671,3 +2671,474 @@ mod chart_hint_shape {
         );
     }
 }
+
+mod prompt_look_math_and_placeholders {
+    //! The real binary on a pty, read back through a small screen model
+    //! built from the paint stream: a user's line leads with a bar and sits
+    //! on a full-width tint (a `> ` and no colour under `NO_COLOR`), in the
+    //! main view and the transcript view; inline math in a reply is written
+    //! out on one line in Unicode while prices stay text; a hand-typed
+    //! `[Image #9]` with no pasted image is not coloured.
+    use std::time::Duration;
+
+    use super::common::fake_llm::{FakeLlm, Reply};
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+    use serial_test::serial;
+
+    const BAR: char = '\u{258E}';
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Cell {
+        ch: char,
+        fg: Option<String>,
+        bg: Option<String>,
+        dim: bool,
+    }
+
+    /// A screen of `rows` x `cols` cells rebuilt from raw paint bytes:
+    /// cursor moves (`CSI r;c H`), SGR colours and DIM, a clear
+    /// (`CSI 2J`), and printed characters. Anything else is stepped over.
+    fn screen(raw: &[u8], rows: usize, cols: usize) -> Vec<Vec<Cell>> {
+        let blank = Cell {
+            ch: ' ',
+            ..Cell::default()
+        };
+        let mut grid = vec![vec![blank.clone(); cols]; rows];
+        let text = String::from_utf8_lossy(raw);
+        let chars: Vec<char> = text.chars().collect();
+        let (mut r, mut c) = (0usize, 0usize);
+        let mut pen = Cell::default();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '\x1b' {
+                match chars.get(i + 1) {
+                    Some('[') => {
+                        let mut j = i + 2;
+                        while j < chars.len() && !('\x40'..='\x7e').contains(&chars[j]) {
+                            j += 1;
+                        }
+                        let params: String = chars[i + 2..j.min(chars.len())].iter().collect();
+                        match chars.get(j) {
+                            Some('H') => {
+                                let mut it = params.split(';');
+                                r = it.next().and_then(|p| p.parse().ok()).unwrap_or(1usize) - 1;
+                                c = it.next().and_then(|p| p.parse().ok()).unwrap_or(1usize) - 1;
+                            }
+                            Some('J') if params == "2" => {
+                                grid = vec![vec![blank.clone(); cols]; rows];
+                            }
+                            Some('m') => apply_sgr(&mut pen, &params),
+                            _ => {}
+                        }
+                        i = j + 1;
+                    }
+                    Some(']') => {
+                        let mut j = i + 2;
+                        while j < chars.len() && chars[j] != '\x07' && chars[j] != '\x1b' {
+                            j += 1;
+                        }
+                        i = if chars.get(j) == Some(&'\x1b') {
+                            j + 2
+                        } else {
+                            j + 1
+                        };
+                    }
+                    _ => i += 2,
+                }
+                continue;
+            }
+            match ch {
+                '\r' => c = 0,
+                '\n' => r += 1,
+                ch if ch < ' ' => {}
+                ch => {
+                    if r < rows && c < cols {
+                        grid[r][c] = Cell { ch, ..pen.clone() };
+                    }
+                    c += 1;
+                }
+            }
+            i += 1;
+        }
+        grid
+    }
+
+    fn apply_sgr(pen: &mut Cell, params: &str) {
+        let p: Vec<u16> = if params.is_empty() {
+            vec![0]
+        } else {
+            params
+                .split([';', ':'])
+                .map(|x| x.parse().unwrap_or(0))
+                .collect()
+        };
+        let mut i = 0;
+        while i < p.len() {
+            match p[i] {
+                0 => *pen = Cell::default(),
+                2 => pen.dim = true,
+                22 => pen.dim = false,
+                n @ (38 | 48) => {
+                    let (len, value) = match p.get(i + 1) {
+                        Some(5) => (3, format!("5;{}", p.get(i + 2).copied().unwrap_or(0))),
+                        Some(2) => (5, format!("{:?}", p.get(i + 2..i + 5))),
+                        _ => (1, String::new()),
+                    };
+                    if n == 38 {
+                        pen.fg = Some(value);
+                    } else {
+                        pen.bg = Some(value);
+                    }
+                    i += len;
+                    continue;
+                }
+                39 => pen.fg = None,
+                49 => pen.bg = None,
+                n @ (30..=37 | 90..=97) => pen.fg = Some(n.to_string()),
+                n @ (40..=47 | 100..=107) => pen.bg = Some(n.to_string()),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn row_text(row: &[Cell]) -> String {
+        row.iter().map(|c| c.ch).collect::<String>()
+    }
+
+    fn dump(grid: &[Vec<Cell>]) -> String {
+        grid.iter().map(|r| row_text(r) + "\n").collect()
+    }
+
+    /// The screen after a full repaint at `rows` x `cols` showing every
+    /// marker.
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, markers: &[&str]) -> Vec<Vec<Cell>> {
+        let at = repaint_showing(pty, rows, cols, markers);
+        screen(&pty.raw()[at..], rows as usize, cols as usize)
+    }
+
+    fn rows_starting(grid: &[Vec<Cell>], lead: &str) -> Vec<usize> {
+        grid.iter()
+            .enumerate()
+            .filter(|(_, r)| row_text(r).starts_with(lead))
+            .map(|(y, _)| y)
+            .collect()
+    }
+
+    const PROMPT: &str = "probe-tint-q4w the line I typed wraps once it is past forty columns";
+
+    /// Each row of the sent line leads with the bar in a colour, the whole
+    /// row (every column) sits on one tint, the text is not dimmed, and the
+    /// reply's row is not on that tint. Returns the tint.
+    fn assert_prompt_look(grid: &[Vec<Cell>], cols: usize, rows_expected: usize) -> String {
+        let shown = dump(grid);
+        let first = rows_starting(grid, &format!("{BAR} probe-tint-q4w"));
+        assert_eq!(first.len(), 1, "no single bar-led prompt row:\n{shown}");
+        let first = first[0];
+        let rows: Vec<usize> = (first..grid.len())
+            .take_while(|&y| grid[y][0].ch == BAR)
+            .collect();
+        assert_eq!(rows.len(), rows_expected, "prompt rows:\n{shown}");
+        let tint = grid[first][0].bg.clone();
+        assert!(tint.is_some(), "the bar row has no background:\n{shown}");
+        for &y in &rows {
+            assert!(
+                grid[y][0].fg.is_some(),
+                "row {y}: the bar has no colour:\n{shown}"
+            );
+            for x in 0..cols {
+                assert_eq!(
+                    grid[y][x].bg, tint,
+                    "({x}, {y}) {:?} is off the tint:\n{shown}",
+                    grid[y][x].ch
+                );
+            }
+            assert!(
+                !grid[y][2].dim,
+                "row {y}: the prompt text is dimmed:\n{shown}"
+            );
+        }
+        let reply = rows_starting(grid, "probe-reply-q4w");
+        assert_eq!(reply.len(), 1, "the reply row:\n{shown}");
+        assert_ne!(
+            grid[reply[0]][0].bg, tint,
+            "the reply sits on the tint:\n{shown}"
+        );
+        tint.unwrap()
+    }
+
+    fn exchange(no_color: bool) -> (Pty, FakeLlm, TempDirGuard) {
+        let dir = fresh_config_dir(if no_color {
+            "probe-look-nc"
+        } else {
+            "probe-look"
+        });
+        let guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text("probe-reply-q4w".to_string())]);
+        write_fake_llm_config(&dir, &fake);
+        let env: &[(&str, &str)] = if no_color { &[("NO_COLOR", "1")] } else { &[] };
+        let mut pty = spawn_tui(&dir, env);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        fake_exchange(&mut pty, PROMPT, "probe-reply-q4w");
+        (pty, fake, guard)
+    }
+
+    #[test]
+    #[serial]
+    fn a_sent_line_has_a_bar_and_a_full_width_tint_at_80_and_40_and_in_the_transcript_view() {
+        let (mut pty, _fake, _guard) = exchange(false);
+        let wide = frame(&mut pty, 24, 80, &["probe-reply-q4w"]);
+        let tint = assert_prompt_look(&wide, 80, 1);
+        let narrow = frame(&mut pty, 20, 40, &["probe-reply-q4w"]);
+        assert_eq!(
+            assert_prompt_look(&narrow, 40, 2),
+            tint,
+            "the tint changed with the width"
+        );
+
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"\x14").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        let paged = frame(&mut pty, 24, 80, &["probe-reply-q4w"]);
+        assert_eq!(
+            assert_prompt_look(&paged, 80, 1),
+            tint,
+            "the transcript view draws the line on another tint"
+        );
+        pty.send(b"q").unwrap();
+        pty.read_for(Duration::from_millis(500));
+        quit_and_check(&mut pty);
+    }
+
+    #[test]
+    #[serial]
+    fn under_no_color_a_sent_line_leads_with_an_ascii_gutter_and_no_colour() {
+        let (mut pty, _fake, _guard) = exchange(true);
+        for (rows, cols, expected) in [(24u16, 80u16, 1usize), (20, 40, 2)] {
+            let grid = frame(&mut pty, rows, cols, &["probe-reply-q4w"]);
+            let shown = dump(&grid);
+            assert!(
+                !shown.contains(BAR),
+                "the bar is drawn under NO_COLOR:\n{shown}"
+            );
+            let first = rows_starting(&grid, "> probe-tint-q4w");
+            assert_eq!(first.len(), 1, "no `> ` prompt row:\n{shown}");
+            for y in first[0]..first[0] + expected {
+                assert!(row_text(&grid[y]).starts_with("> "), "row {y}:\n{shown}");
+                for (x, cell) in grid[y].iter().enumerate() {
+                    assert_eq!(
+                        (cell.fg.as_deref(), cell.bg.as_deref()),
+                        (None, None),
+                        "({x}, {y}) is coloured under NO_COLOR:\n{shown}"
+                    );
+                }
+            }
+        }
+        quit_and_check(&mut pty);
+    }
+
+    const MATH_REPLY: &str = "m7q mass $E=mc^2$, half $\\frac{a+b}{2}$, $\\alpha_i \\le \\beta$, \
+                              root $\\sqrt{2}$ and $\\foo{x}$ end.\n\n\
+                              m7q it costs $5 and $10 at $HOME and `$y^2$` today.";
+
+    #[test]
+    #[serial]
+    fn inline_math_in_a_reply_is_written_out_in_unicode_and_prices_stay_text() {
+        let dir = fresh_config_dir("probe-inline-math");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text(MATH_REPLY.to_string())]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        fake_exchange(&mut pty, "show math m7q", "today");
+        let grid = frame(&mut pty, 30, 100, &["end.", "today."]);
+        let shown = dump(&grid);
+        let flat = squeezed(&shown);
+        for (want, what) in [
+            ("massE=mc²,", "x^2 as a superscript"),
+            ("half(a+b)/2,", "a compound fraction with parentheses"),
+            ("αᵢ≤β,", "Greek, a subscript and \\le"),
+            ("root√2", "a square root"),
+            ("$\\foo{x}$end.", "an unknown command kept as source"),
+            (
+                "itcosts$5and$10at$HOMEand$y^2$today.",
+                "prices, a shell variable and a code span left as text",
+            ),
+        ] {
+            assert!(flat.contains(want), "{what}: {want:?} not shown:\n{shown}");
+        }
+
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"\x1bm").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        let source = squeezed(&dump(&frame(&mut pty, 30, 100, &["today."])));
+        assert!(
+            source.contains("$E=mc^2$") && source.contains("$\\frac{a+b}{2}$"),
+            "Alt+M did not show the source:\n{source}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    #[test]
+    #[serial]
+    fn a_typed_image_placeholder_with_no_image_stays_plain_in_composer_and_transcript() {
+        let dir = fresh_config_dir("probe-fake-image");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text("probe-reply-i3k".to_string())]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.send(b"see zz [Image #9] here").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        let check = |grid: &[Vec<Cell>], what: &str| {
+            let shown = dump(grid);
+            let (y, byte) = grid
+                .iter()
+                .enumerate()
+                .find_map(|(y, r)| row_text(r).find("zz [Image #9]").map(|x| (y, x)))
+                .unwrap_or_else(|| panic!("{what}: no typed placeholder:\n{shown}"));
+            let x = row_text(&grid[y])[..byte].chars().count();
+            let typed = &grid[y][x];
+            let bracket = &grid[y][x + 3];
+            assert_eq!(bracket.ch, '[', "{shown}");
+            assert_eq!(
+                (bracket.fg.clone(), bracket.bg.clone()),
+                (typed.fg.clone(), typed.bg.clone()),
+                "{what}: a typed `[Image #9]` with no image is coloured unlike the text before it:\n{shown}"
+            );
+            y
+        };
+        check(&frame(&mut pty, 24, 80, &["[Image #9]"]), "composer");
+        let at = pty.raw().len();
+        pty.send(b"\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "probe-reply-i3k", at, "the reply");
+        pty.read_for(Duration::from_millis(1200));
+        let sent = frame(&mut pty, 24, 80, &["probe-reply-i3k"]);
+        let y = check(&sent, "transcript");
+        assert_eq!(sent[y][0].ch, BAR, "{}", dump(&sent));
+        quit_and_check(&mut pty);
+    }
+}
+
+mod first_run_command_prefix {
+    //! The first-run wizard on a real terminal asks which command prefix
+    //! to use, in the REPL and the full-screen UI paths, and writes the
+    //! answer as the active `command_prefix:` value with the template's
+    //! comment kept in its column.
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+    use serial_test::serial;
+
+    const TEMPLATE: &str = include_str!("../assets/config-template.yaml");
+
+    /// Answers the sandbox flavour of the wizard (no vault step) with each
+    /// prompt's default until the command-prefix pick, then presses Down
+    /// `downs` times and Enter, and returns the written config.yaml.
+    fn run_wizard(mut pty: Pty, dir: &Path, downs: usize) -> String {
+        pty.wait_for("create a new one?", PTY_DEADLINE)
+            .expect("the first run did not ask to create a config file");
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last = pty.raw().len();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "never asked for the command prefix:\n{}",
+                since(&pty, 0)
+            );
+            pty.read_for(Duration::from_millis(800));
+            if since(&pty, 0).contains("Command prefix") {
+                break;
+            }
+            if pty.raw().len() > last {
+                last = pty.raw().len();
+                pty.send(b"\r").unwrap();
+            }
+        }
+        pty.read_for(Duration::from_millis(500));
+        let asked = since(&pty, 0);
+        for label in [". (the default", "/ (/info)", "both"] {
+            assert!(
+                asked.contains(label),
+                "choice {label:?} not offered:\n{asked}"
+            );
+        }
+        for _ in 0..downs {
+            pty.send(b"\x1b[B").unwrap();
+            pty.read_for(Duration::from_millis(300));
+        }
+        pty.send(b"\r").unwrap();
+        let config = dir.join("config.yaml");
+        let deadline = Instant::now() + PTY_DEADLINE;
+        while !config.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "no config written:\n{}",
+                since(&pty, 0)
+            );
+            pty.read_for(Duration::from_millis(200));
+        }
+        pty.read_for(Duration::from_millis(500));
+        drop(pty);
+        fs::read_to_string(config).unwrap()
+    }
+
+    fn assert_prefix_line(written: &str, value: &str) {
+        let template = TEMPLATE
+            .lines()
+            .find(|l| l.starts_with("command_prefix: "))
+            .unwrap();
+        let column = template.find('#').unwrap();
+        let lines: Vec<&str> = written
+            .lines()
+            .filter(|l| {
+                l.trim_start()
+                    .trim_start_matches('#')
+                    .trim_start()
+                    .starts_with("command_prefix:")
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert!(
+            line.starts_with(&format!("command_prefix: {value} ")),
+            "{line}"
+        );
+        assert_eq!(line.find('#'), Some(column), "comment column moved: {line}");
+        assert_eq!(&line[column..], &template[column..]);
+    }
+
+    #[test]
+    #[serial]
+    fn the_repl_first_run_writes_slash_when_slash_is_picked() {
+        let dir = fresh_config_dir("probe-prefix-repl");
+        let _guard = TempDirGuard(dir.clone());
+        let pty = spawn_repl_under(&dir, &[("IS_SANDBOX", "1")], WAIT_WRAPPER, "/dev/tty");
+        assert_prefix_line(&run_wizard(pty, &dir, 1), "slash");
+    }
+
+    #[test]
+    #[serial]
+    fn the_tui_first_run_writes_both_when_both_is_picked() {
+        let dir = fresh_config_dir("probe-prefix-tui");
+        let _guard = TempDirGuard(dir.clone());
+        let pty = spawn_tui_under(&dir, &[("IS_SANDBOX", "1")], WAIT_WRAPPER, "/dev/tty");
+        assert_prefix_line(&run_wizard(pty, &dir, 2), "both");
+    }
+
+    #[test]
+    #[serial]
+    fn enter_on_the_prefix_pick_keeps_dot() {
+        let dir = fresh_config_dir("probe-prefix-dot");
+        let _guard = TempDirGuard(dir.clone());
+        let pty = spawn_repl_under(&dir, &[("IS_SANDBOX", "1")], WAIT_WRAPPER, "/dev/tty");
+        assert_prefix_line(&run_wizard(pty, &dir, 0), "dot");
+    }
+}
