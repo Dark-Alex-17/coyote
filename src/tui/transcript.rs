@@ -757,6 +757,23 @@ impl Transcript {
         }
     }
 
+    /// Paints `style` across the whole width of the rows of the last
+    /// frame that a user's line took.
+    pub(super) fn paint_user_prompts(&self, buf: &mut Buffer, style: Style) {
+        let area = self.last_area.intersection(*buf.area());
+        for span in &self.last_layout {
+            if matches!(self.cells[span.cell], Cell::User { .. }) {
+                let rows = Rect::new(
+                    area.x,
+                    self.last_area.y + span.first_row,
+                    area.width,
+                    span.rows,
+                );
+                buf.set_style(rows.intersection(area), style);
+            }
+        }
+    }
+
     /// Lays the cells out for `area` and hands back the rows to draw.
     /// The scroll offset is clamped to what the transcript can show, and
     /// the rows each cell received are kept so a click can find its cell.

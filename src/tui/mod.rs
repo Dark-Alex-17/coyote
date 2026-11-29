@@ -634,6 +634,7 @@ impl App {
             config.light_theme(),
         );
         renderer.faded = theme.faded;
+        renderer.user_prompt_bar = theme.user_prompt_bar;
         renderer.accent = theme.accent;
         let mut composer = Composer::new(config.command_prefix);
         composer.set_placeholder_style(theme.faded);
@@ -732,6 +733,7 @@ impl App {
     /// every laid-out line.
     fn set_theme(&mut self, theme: Theme) {
         self.renderer.faded = theme.faded;
+        self.renderer.user_prompt_bar = theme.user_prompt_bar;
         self.renderer.accent = theme.accent;
         self.renderer.forget_rich_blocks();
         self.composer.set_placeholder_style(theme.faded);
@@ -2811,6 +2813,8 @@ impl App {
             .view(transcript, &mut self.renderer)
             .centred_in(self.resting_transcript_rows(area));
         frame.render_widget(view, transcript);
+        self.transcript
+            .paint_user_prompts(frame.buffer_mut(), self.theme.user_prompt_tint);
         if let Some(selection) = self.selection.shown()
             && selection.region == Region::Transcript
         {

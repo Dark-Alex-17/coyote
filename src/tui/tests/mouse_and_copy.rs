@@ -433,6 +433,34 @@ fn copying_a_wrapped_quote_leaves_out_the_repeated_bar() {
     );
 }
 
+/// A wrapped prompt copies back as the line typed, in the main view and
+/// the transcript view, with or without colour: the bar or the `> ` in
+/// front of each row is left out.
+#[test]
+fn copying_a_wrapped_prompt_leaves_out_its_bar() {
+    for no_color in [false, true] {
+        let mut harness = Harness::standalone(40, 24);
+        harness.app.set_no_color(no_color);
+        harness.app.begin_turn(PARAGRAPH, false);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        for pager in [false, true] {
+            if pager {
+                harness.app.handle_key(ctrl(KeyCode::Char('t')));
+            }
+            harness.draw();
+            let first = row_with(&harness, "The quick brown");
+            let last = row_with(&harness, "hills.");
+            assert!(last > first + 1, "the prompt did not wrap");
+            let copied = left_drag(&mut harness, (0, first), (39, last));
+            assert_eq!(
+                copied,
+                selected(PARAGRAPH),
+                "no_color {no_color}, pager {pager}"
+            );
+        }
+    }
+}
+
 /// Under `NO_COLOR` the selection is reversed instead.
 #[test]
 fn under_no_color_a_selection_is_reversed() {

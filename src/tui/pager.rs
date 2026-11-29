@@ -7,7 +7,7 @@
 //! over the text. The pager also reads out a question too tall for the
 //! prompt modal, every line of it.
 
-use super::cells::{Cell, without_think_spans};
+use super::cells::{Cell, user_prompt_lines, without_think_spans};
 use super::child_live::{ChildLive, ChildThread, call_summary};
 use super::keys::PagerMode;
 use super::render::{self, Renderer};
@@ -150,7 +150,7 @@ pub(super) fn session_entries(compressed: &[Message], active: &[Message]) -> Vec
 fn entry_lines(entry: &ChildEntry, width: u16, renderer: &mut Renderer) -> Vec<Line<'static>> {
     match entry {
         ChildEntry::Compressed => render::plain_lines(COMPRESSED_DIVIDER, width, DIM),
-        ChildEntry::User(text) => render::plain_lines(&format!("> {text}"), width, BOLD),
+        ChildEntry::User(text) => user_prompt_lines(text, None, width, renderer),
         ChildEntry::Assistant(text) => {
             renderer.markdown_source(without_think_spans(text, true), width)
         }
@@ -446,6 +446,8 @@ struct Piece {
     cell: Option<usize>,
     start: usize,
     lines: Arc<[Line<'static>]>,
+    /// Whether the lines are a user's, which the view tints.
+    prompt: bool,
 }
 
 /// The text of a thread laid out at one width. Root cells are kept as
@@ -464,6 +466,7 @@ impl PagerText {
                 cell: None,
                 start: 0,
                 lines: lines.into(),
+                prompt: false,
             }],
         }
     }
@@ -481,6 +484,19 @@ impl PagerText {
             .checked_sub(1)?;
         let piece = &self.pieces[at];
         piece.lines.get(index - piece.start)
+    }
+
+    /// Whether line `index` is one of a user's lines.
+    fn is_prompt(&self, index: usize) -> bool {
+        let Some(at) = self
+            .pieces
+            .partition_point(|piece| piece.start <= index)
+            .checked_sub(1)
+        else {
+            return false;
+        };
+        let piece = &self.pieces[at];
+        piece.prompt && index - piece.start < piece.lines.len()
     }
 
     fn cell_start(&self, cell: usize) -> Option<usize> {
@@ -1143,8 +1159,16 @@ impl Pager {
                     cell: None,
                     start: 0,
                     lines: head.into(),
+                    prompt: false,
                 }];
                 for (index, &row) in view.rows.iter().enumerate() {
+                    let prompt = match row {
+                        ChildRow::Live(at) => matches!(live[at], Cell::User { .. }),
+                        ChildRow::Disk(at) => {
+                            view.recorded[at].is_none()
+                                && matches!(entries[at], ChildEntry::User(_))
+                        }
+                    };
                     let mut lines = match row {
                         ChildRow::Live(at) => live[at].thread_lines(width, renderer),
                         ChildRow::Disk(at) => match view.recorded[at].as_mut() {
@@ -1183,6 +1207,7 @@ impl Pager {
                         cell: Some(index),
                         start: total,
                         lines: lines.into(),
+                        prompt,
                     });
                     total += rows;
                 }
@@ -1230,6 +1255,7 @@ impl Pager {
                 cell: Some(index),
                 start: total,
                 lines: Arc::clone(&lines),
+                prompt: matches!(cell, Cell::User { .. }),
             });
             total += lines.len();
             kept.insert(revision, lines);
@@ -1469,6 +1495,14 @@ impl Widget for PagerView<'_> {
             .map(|index| text.line(index).cloned().unwrap_or_default())
             .collect();
         Paragraph::new(visible).render(body, buf);
+        for (y, index) in (body.y..body.bottom()).zip(start..end) {
+            if text.is_prompt(index) {
+                buf.set_style(
+                    Rect::new(body.x, y, body.width, 1),
+                    self.theme.user_prompt_tint,
+                );
+            }
+        }
         if let Some(line) = pager.matched
             && (start..end).contains(&line)
         {

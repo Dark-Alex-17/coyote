@@ -3063,11 +3063,17 @@ mod bottom_pane {
             &mut pty,
             40,
             101,
-            &["tail q9d-t", "> follow-up q9d-n", "second reply q9d-s"],
+            &[
+                "tail q9d-t",
+                "\u{258E} follow-up q9d-n",
+                "second reply q9d-s",
+            ],
         );
         let frame = since(&pty, repainted);
-        let [tail, header, second] =
-            squeezed_positions(&frame, ["tailq9d-t", ">follow-upq9d-n", "secondreplyq9d-s"]);
+        let [tail, header, second] = squeezed_positions(
+            &frame,
+            ["tailq9d-t", "\u{258E}follow-upq9d-n", "secondreplyq9d-s"],
+        );
         assert!(
             tail < header && header < second,
             "the queued line is not a prompt between the two replies:\n{frame}"

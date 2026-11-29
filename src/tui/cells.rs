@@ -631,6 +631,53 @@ pub(super) const EXPANDED_ARROW: &str = "\u{25BE} ";
 /// header.
 pub(super) const BODY_INDENT: &str = "  ";
 
+/// What leads every row of a user's line: a bar in the your-turn colour,
+/// or an ASCII `> ` where there is no colour.
+pub(super) const PROMPT_BAR: &str = "\u{258E} ";
+pub(super) const PLAIN_PROMPT_BAR: &str = "> ";
+
+/// What follows a line the model was handed during a turn.
+const MID_TURN_MARKER: &str = "(sent mid-turn)";
+
+/// A user's line in bold at normal brightness, `marker` after it in its
+/// own style, and every row led by the prompt bar, ahead of any wrap
+/// mark so a copy leaves the bar out. The views tint these rows across
+/// their whole width.
+pub(super) fn user_prompt_lines(
+    text: &str,
+    marker: Option<(&'static str, Style)>,
+    width: u16,
+    renderer: &Renderer,
+) -> Vec<Line<'static>> {
+    let bar = if renderer.no_color {
+        PLAIN_PROMPT_BAR
+    } else {
+        PROMPT_BAR
+    };
+    let body_width = width.saturating_sub(bar.width() as u16).max(1);
+    let mut lines =
+        render::plain_lines(text, body_width, Style::new().add_modifier(Modifier::BOLD));
+    if let Some((marker, style)) = marker {
+        let room = usize::from(body_width);
+        match lines.last_mut() {
+            Some(last) if last.width() + 1 + marker.width() <= room => {
+                last.spans.push(Span::styled(format!(" {marker}"), style));
+            }
+            Some(_) => lines.push(Line::from(vec![
+                render::wrap_mark(true),
+                Span::styled(marker, style),
+            ])),
+            None => lines.push(Line::from(Span::styled(marker, style))),
+        }
+        lines = render::hard_wrap(lines, body_width);
+    }
+    for line in &mut lines {
+        line.spans
+            .insert(0, Span::styled(bar, renderer.user_prompt_bar));
+    }
+    lines
+}
+
 /// The fewest argument characters a header keeps when the row is too
 /// narrow for `SHORT_ARGS_BUDGET`, the `...` included.
 const MIN_ARGS_BUDGET: usize = 6;
@@ -1144,15 +1191,9 @@ impl Cell {
                 mid_turn: false,
                 cache,
                 ..
-            } => cache.get(width, || {
-                render::plain_lines(
-                    &format!("> {text}"),
-                    width,
-                    Style::new().add_modifier(Modifier::BOLD),
-                )
-            }),
+            } => cache.get(width, || user_prompt_lines(text, None, width, renderer)),
             Cell::User { text, cache, .. } => cache.get(width, || {
-                render::plain_lines(&format!("> {text} (sent mid-turn)"), width, faded)
+                user_prompt_lines(text, Some((MID_TURN_MARKER, faded)), width, renderer)
             }),
             Cell::Assistant {
                 source,

@@ -4,7 +4,7 @@
 //! a laid-out row by its cell and the row inside it, so a selection
 //! holds while the view scrolls under it.
 
-use super::cells::{BODY_INDENT, COLLAPSED_ARROW, EXPANDED_ARROW};
+use super::cells::{BODY_INDENT, COLLAPSED_ARROW, EXPANDED_ARROW, PLAIN_PROMPT_BAR, PROMPT_BAR};
 use super::render::{is_wrap_mark, wrap_join};
 use super::rich::CopyRegion;
 use ratatui::buffer::Buffer;
@@ -125,8 +125,9 @@ pub(super) fn mark_regions(rows: &mut [Row], regions: &[CopyRegion]) {
     }
 }
 
-/// The columns the fold arrow and the body indent take at the start of
-/// `line`; each is a span of its own, and a wrap mark may sit among them.
+/// The columns the fold arrow, the body indent and a user line's bar take
+/// at the start of `line`; each is a span of its own, and a wrap mark may
+/// sit among them.
 /// Everything in front of a wrap mark is gutter too: a markdown row puts
 /// the mark after the hanging indent or quote bar it repeats.
 fn gutter_width(line: &Line) -> usize {
@@ -137,7 +138,7 @@ fn gutter_width(line: &Line) -> usize {
             is_wrap_mark(span)
                 || matches!(
                     span.content.as_ref(),
-                    BODY_INDENT | COLLAPSED_ARROW | EXPANDED_ARROW
+                    BODY_INDENT | COLLAPSED_ARROW | EXPANDED_ARROW | PROMPT_BAR | PLAIN_PROMPT_BAR
                 )
         })
         .map(|span| span.content.width())

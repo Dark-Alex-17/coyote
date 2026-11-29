@@ -330,6 +330,8 @@ pub(crate) struct Renderer {
     /// What faded text in the cells is drawn with: the theme's, which the
     /// App sets each time it builds one.
     pub(super) faded: Style,
+    /// The bar in front of each row of a user's line; set with `faded`.
+    pub(super) user_prompt_bar: Style,
     /// The theme's accent, which the welcome wordmark is painted in; set
     /// with `faded`.
     pub(super) accent: super::theme::Gradient,
@@ -365,6 +367,7 @@ impl Renderer {
             wrap_cap,
             no_color: *crate::utils::NO_COLOR,
             faded: super::theme::DIM,
+            user_prompt_bar: Style::new(),
             accent: super::theme::Gradient::PLAIN,
             tick: Tick { origin: now, now },
             rich: true,

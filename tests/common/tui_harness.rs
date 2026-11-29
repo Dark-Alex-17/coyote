@@ -1877,7 +1877,7 @@ pub fn picker_frame(pty: &mut Pty, picker_at: usize, cols: u16) -> String {
 pub fn dry_run_exchange(pty: &mut Pty, prompt: &str) {
     let at = pty.raw().len();
     pty.send(format!("{prompt}\r").as_bytes()).unwrap();
-    wait_for_squeezed_after(pty, &format!("> {prompt}"), at, "the exchange");
+    wait_for_squeezed_after(pty, &format!("\u{258E} {prompt}"), at, "the exchange");
     pty.read_for(Duration::from_millis(2500));
 }
 

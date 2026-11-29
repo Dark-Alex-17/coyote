@@ -488,13 +488,18 @@ mod queue_vi_and_headless {
 
         let first_at = pty.raw().len();
         pty.send(b"alpha-history-kq7\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "> alpha-history-kq7", first_at, "the exchange");
+        wait_for_squeezed_after(
+            &mut pty,
+            "\u{258E} alpha-history-kq7",
+            first_at,
+            "the exchange",
+        );
         pty.read_for(Duration::from_millis(2500));
         let second_at = pty.raw().len();
         pty.send(b"bravo-history-kq7\r").unwrap();
         wait_for_squeezed_after(
             &mut pty,
-            "> bravo-history-kq7",
+            "\u{258E} bravo-history-kq7",
             second_at,
             "the second exchange",
         );
@@ -538,7 +543,7 @@ mod queue_vi_and_headless {
             "Enter on the history match left the composer empty:\n{frame}"
         );
         assert_eq!(
-            flat.matches(">alpha-history-kq7").count(),
+            flat.matches("\u{258E}alpha-history-kq7").count(),
             1,
             "Enter on the history match submitted the prompt instead of recalling it:\n{frame}"
         );
@@ -1955,7 +1960,7 @@ mod editor_status_history_reset_and_bare_agent {
                 "the chosen row was not prefilled (composer: `{row}`):\n{frame}"
             ));
         }
-        if squeezed(&frame).contains(">h3-w4p") {
+        if squeezed(&frame).contains("\u{258E}h3-w4p") {
             misses.push(format!("the chosen exchange was not popped:\n{frame}"));
         }
 
@@ -2171,7 +2176,7 @@ mod editor_status_history_reset_and_bare_agent {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if flat.contains(">after-w4a") || flat.contains(">before-w4a") {
+        if flat.contains("\u{258E}after-w4a") || flat.contains("\u{258E}before-w4a") {
             misses.push(format!(
                 "choosing the older row across a bare `.agent` did not pop both exchanges:\n{frame}"
             ));

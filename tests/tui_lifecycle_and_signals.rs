@@ -1735,7 +1735,7 @@ mod suspend_and_signals {
         );
         let frame = squeezed(&repainted);
         assert!(
-            frame.contains(">draft-r12-d(sentmid-turn)"),
+            frame.contains("\u{258E}draft-r12-d(sentmid-turn)"),
             "the transcript has no mid-turn cell for the line the model read:\n{repainted}"
         );
         assert_eq!(

@@ -1245,32 +1245,29 @@ fn mid_turn_transcript(harness: &mut Harness) -> String {
 }
 
 #[test]
-fn the_mid_turn_cell_is_faded_with_a_marker() {
+fn the_mid_turn_cell_takes_the_prompt_look_with_a_faded_marker() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.set_no_color(false);
     let frame = mid_turn_transcript(&mut harness);
     insta::assert_snapshot!("mid_turn_cell_80x24", &frame);
-    let row = screen_row(&harness, "> follow-up k4e-m (sent mid-turn)");
+    let row = screen_row(&harness, "\u{258E} follow-up k4e-m (sent mid-turn)");
     let faded = harness.app.theme.faded.fg.unwrap();
+    let tint = harness.app.theme.user_prompt_tint.bg.unwrap();
+    let bar = harness.app.theme.user_prompt_bar.fg.unwrap();
     let buffer = harness.terminal.backend().buffer();
-    assert_eq!(buffer[(0, row)].fg, faded, "{frame}");
-    assert!(
-        !buffer[(0, row)].modifier.contains(Modifier::DIM),
-        "{frame}"
-    );
-    assert!(
-        !buffer[(0, row)].modifier.contains(Modifier::BOLD),
-        "{frame}"
-    );
-    let typed = screen_row(&harness, "> explain");
-    assert!(
-        buffer[(0, typed)].modifier.contains(Modifier::BOLD),
-        "{frame}"
-    );
-    assert!(
-        !buffer[(0, typed)].modifier.contains(Modifier::DIM),
-        "{frame}"
-    );
+    assert_eq!((buffer[(0, row)].fg, buffer[(0, row)].bg), (bar, tint));
+    let text = &buffer[(2, row)];
+    assert_eq!((text.fg, text.bg), (Color::Reset, tint), "{frame}");
+    assert!(text.modifier.contains(Modifier::BOLD), "{frame}");
+    assert!(!text.modifier.contains(Modifier::DIM), "{frame}");
+    let marker = &buffer[(18, row)];
+    assert_eq!(marker.symbol(), "(", "{frame}");
+    assert_eq!((marker.fg, marker.bg), (faded, tint), "{frame}");
+    assert!(!marker.modifier.contains(Modifier::BOLD), "{frame}");
+    let typed = screen_row(&harness, "\u{258E} explain");
+    let text = &buffer[(2, typed)];
+    assert!(text.modifier.contains(Modifier::BOLD), "{frame}");
+    assert!(!text.modifier.contains(Modifier::DIM), "{frame}");
     let placeholder = &buffer[(1, COMPOSER_TEXT_ROW)];
     assert_eq!(placeholder.symbol(), "T", "{frame}");
     assert_eq!(placeholder.fg, faded, "{frame}");
@@ -1290,7 +1287,13 @@ fn the_mid_turn_marker_survives_no_color() {
     assert!(frame.contains("(sent mid-turn)"), "{frame}");
     let row = screen_row(&harness, "> follow-up k4e-m (sent mid-turn)");
     let buffer = harness.terminal.backend().buffer();
-    assert!(buffer[(0, row)].modifier.contains(Modifier::DIM), "{frame}");
+    let text = &buffer[(2, row)];
+    assert!(text.modifier.contains(Modifier::BOLD), "{frame}");
+    assert!(!text.modifier.contains(Modifier::DIM), "{frame}");
+    assert!(
+        buffer[(18, row)].modifier.contains(Modifier::DIM),
+        "{frame}"
+    );
     let placeholder = &buffer[(1, COMPOSER_TEXT_ROW)];
     assert_eq!(placeholder.symbol(), "T", "{frame}");
     assert!(placeholder.modifier.contains(Modifier::DIM), "{frame}");
@@ -4180,8 +4183,9 @@ fn surface_frame(width: u16, height: u16, light: bool, no_color: bool) -> (Harne
 
 /// Each region sits on its own surface: the transcript and the rule under
 /// it on the base, the status row and the footer on the chrome, the
-/// composer with its two rules on the raised one. The echoed command and
-/// the line sent mid-turn take the faded colour.
+/// composer with its two rules on the raised one, and each row of a
+/// user's line on the tint across the whole width. The echoed command and
+/// the mid-turn marker take the faded colour.
 #[test]
 fn each_region_is_drawn_on_its_theme_surface() {
     for (width, height) in [(80, 24), (40, 20)] {
@@ -4191,12 +4195,15 @@ fn each_region_is_drawn_on_its_theme_surface() {
                 assert_welcome_snapshot(&format!("surface_colours_{width}x{height}"), &frame);
             }
             let theme = &harness.app.theme;
-            let [base, raised, chrome] = [
+            let [base, raised, chrome, tint] = [
                 theme.surface_base,
                 theme.surface_raised,
                 theme.surface_chrome,
+                theme.user_prompt_tint,
             ]
             .map(|surface| surface.bg.expect("a coloured surface"));
+            let follow_up = screen_row(&harness, "\u{258E} follow-up k4e-m");
+            let explain = screen_row(&harness, "\u{258E} explain");
             let rules = full_rules(&harness);
             let [rule, composer_top, composer_bottom] = rules[..] else {
                 panic!("three rules expected: {rules:?}\n{frame}");
@@ -4207,6 +4214,7 @@ fn each_region_is_drawn_on_its_theme_surface() {
                 .map(|y| match y {
                     y if y == rule + 1 || y == footer => chrome,
                     y if (composer_top..=composer_bottom).contains(&y) => raised,
+                    y if y == follow_up || y == explain => tint,
                     _ => base,
                 })
                 .collect();
@@ -4219,7 +4227,7 @@ fn each_region_is_drawn_on_its_theme_surface() {
                 );
             }
             let faded = theme.faded.fg;
-            for needle in ["> .info", "> follow-up"] {
+            for needle in ["> .info", "(sent mid-turn)"] {
                 assert_eq!(Some(style_at(&harness, needle).0), faded, "{needle}");
             }
         }
@@ -4251,7 +4259,8 @@ fn markdown_frame(width: u16, height: u16, no_color: bool) -> (Harness, String) 
 
 /// Every cell of a rendered markdown reply (heading, list, inline code,
 /// link, prose and the fenced block) sits on the transcript's surface:
-/// no span carries the terminal's own background over it.
+/// no span carries the terminal's own background over it. The prompt
+/// above it sits on the tint.
 #[test]
 fn rendered_markdown_sits_on_the_transcript_surface() {
     for (width, height) in [(80, 24), (40, 20)] {
@@ -4262,13 +4271,19 @@ fn rendered_markdown_sits_on_the_transcript_surface() {
             "{frame}"
         );
         let base = harness.app.theme.surface_base.bg.expect("a coloured base");
+        let tint = harness.app.theme.user_prompt_tint.bg.expect("a tint");
         let rule = full_rules(&harness)[0];
         let buffer = harness.terminal.backend().buffer();
         for y in 0..rule {
+            let expected = if buffer[(0, y)].symbol() == "\u{258E}" {
+                tint
+            } else {
+                base
+            };
             for x in 0..width {
                 assert_eq!(
                     buffer[(x, y)].bg,
-                    base,
+                    expected,
                     "({x}, {y}) {:?}:\n{frame}",
                     buffer[(x, y)].symbol()
                 );
@@ -4281,6 +4296,103 @@ fn rendered_markdown_sits_on_the_transcript_surface() {
         buffer.content().iter().all(|cell| cell.bg == Color::Reset),
         "{frame}"
     );
+}
+
+/// One row on a frame 80 columns wide and two on one 40 wide.
+const LONG_PROMPT: &str = "explain how the transcript marks the lines I typed apart from replies";
+
+/// An idle frame after one turn sent `LONG_PROMPT` and got a reply.
+fn prompt_frame(width: u16, height: u16, no_color: bool) -> (Harness, String) {
+    let mut harness = Harness::standalone(width, height);
+    harness.app.set_no_color(no_color);
+    harness.app.begin_turn(LONG_PROMPT, false);
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("a reply".to_string()));
+    harness.app.end_turn(false, &TurnOutcome::default());
+    let frame = harness.draw();
+    (harness, frame)
+}
+
+/// The rows of the last frame a user's line took, from the one that
+/// starts with the bar and `text` to the last that starts with the bar,
+/// each checked for the look: the bar in the your-turn colour, the tint
+/// across the whole width, and the text bold at the terminal's own
+/// brightness.
+fn assert_user_prompt_rows(harness: &Harness, text: &str, frame: &str) -> Vec<u16> {
+    let theme = &harness.app.theme;
+    let tint = theme.user_prompt_tint.bg.expect("a tint");
+    let bar = theme.user_prompt_bar.fg.expect("a bar colour");
+    let buffer = harness.terminal.backend().buffer();
+    let first = screen_row(harness, &format!("{}{text}", cells::PROMPT_BAR));
+    let rows: Vec<u16> = (first..buffer.area.height)
+        .take_while(|&y| buffer[(0, y)].symbol() == "\u{258E}")
+        .collect();
+    for &y in &rows {
+        assert_eq!(buffer[(0, y)].fg, bar, "row {y}: {frame}");
+        for x in 0..buffer.area.width {
+            assert_eq!(buffer[(x, y)].bg, tint, "({x}, {y}): {frame}");
+        }
+        let text = &buffer[(2, y)];
+        assert_eq!(text.fg, Color::Reset, "row {y}: {frame}");
+        assert!(text.modifier.contains(Modifier::BOLD), "row {y}: {frame}");
+        assert!(!text.modifier.contains(Modifier::DIM), "row {y}: {frame}");
+    }
+    rows
+}
+
+/// Every row of a user's line, the wrapped one too, leads with the bar
+/// and sits on the tint across the transcript's width; the rows around
+/// it stay on the base.
+#[test]
+fn a_user_line_sits_on_a_full_width_tint_behind_an_accent_bar() {
+    for (width, height, rows) in [(80, 24, 1), (40, 20, 2)] {
+        let (harness, frame) = prompt_frame(width, height, false);
+        assert_welcome_snapshot(&format!("user_prompt_{width}x{height}"), &frame);
+        let prompt = assert_user_prompt_rows(&harness, "explain", &frame);
+        assert_eq!(prompt.len(), rows, "{frame}");
+        let base = harness.app.theme.surface_base.bg;
+        let below = prompt[rows - 1] + 1;
+        let buffer = harness.terminal.backend().buffer();
+        assert_eq!(Some(buffer[(0, below)].bg), base, "{frame}");
+    }
+}
+
+/// Under `NO_COLOR` each row of a user's line leads with an ASCII `> `
+/// and nothing is tinted or coloured; the text stays bold.
+#[test]
+fn under_no_color_a_user_line_keeps_an_ascii_bar_and_no_tint() {
+    for (width, height, rows) in [(80, 24, 1), (40, 20, 2)] {
+        let (harness, frame) = prompt_frame(width, height, true);
+        assert_welcome_snapshot(&format!("user_prompt_nocolor_{width}x{height}"), &frame);
+        assert!(!frame.contains('\u{258E}'), "{frame}");
+        let first = screen_row(&harness, "> explain");
+        let buffer = harness.terminal.backend().buffer();
+        for y in first..first + rows {
+            assert!(row_text(&harness, y).starts_with("> "), "row {y}: {frame}");
+            for x in 0..width {
+                let cell = &buffer[(x, y)];
+                assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "{frame}");
+            }
+            assert!(buffer[(2, y)].modifier.contains(Modifier::BOLD), "{frame}");
+        }
+        assert!(
+            !row_text(&harness, first + rows).starts_with("> "),
+            "{frame}"
+        );
+    }
+}
+
+/// The transcript view draws a user's line as the main view does.
+#[test]
+fn the_transcript_view_draws_a_user_line_as_the_main_view_does() {
+    for (width, height, rows) in [(80, 24, 1), (40, 20, 2)] {
+        let (mut harness, _) = prompt_frame(width, height, false);
+        harness.app.handle_key(ctrl(KeyCode::Char('t')));
+        let frame = harness.draw();
+        let prompt = assert_user_prompt_rows(&harness, "explain", &frame);
+        assert_eq!(prompt.len(), rows, "{frame}");
+    }
 }
 
 /// Under `NO_COLOR` no region is filled.

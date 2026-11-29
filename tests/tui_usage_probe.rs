@@ -1955,7 +1955,7 @@ mod session_undo_and_rename {
         let undone = frame_where(&mut pty, |f| !f.contains("replied-1-u5r"));
         let flat = squeezed(&undone);
         assert!(
-            !flat.contains("replied-1-u5r") && !flat.contains(">asked-1-u5r"),
+            !flat.contains("replied-1-u5r") && !flat.contains("\u{258E}asked-1-u5r"),
             "/undo left the newest restored exchange on screen:\n{undone}"
         );
         assert!(

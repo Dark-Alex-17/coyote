@@ -370,9 +370,9 @@ mod transcript {
 
         let frame = ctrl_l_repaint(&mut pty);
         for cell in [
-            ">alphamarkerone",
+            "\u{258E}alphamarkerone",
             "reply-alpha-xx",
-            ">bravomarkertwo",
+            "\u{258E}bravomarkertwo",
             "reply-bravo-yy",
         ] {
             assert!(
@@ -385,7 +385,7 @@ mod transcript {
         pty.read_for(Duration::from_secs(1));
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
-            !frame.contains(">bravomarkertwo"),
+            !frame.contains("\u{258E}bravomarkertwo"),
             ".undo left the second exchange's user cell on screen:\n{frame}"
         );
         assert!(
@@ -393,7 +393,7 @@ mod transcript {
             ".undo left the second exchange's reply cell on screen:\n{frame}"
         );
         assert!(
-            frame.contains(">alphamarkerone") && frame.contains("reply-alpha-xx"),
+            frame.contains("\u{258E}alphamarkerone") && frame.contains("reply-alpha-xx"),
             ".undo removed more than the last exchange:\n{frame}"
         );
         assert!(
@@ -1229,7 +1229,7 @@ mod transcript {
         pty.read_for(Duration::from_millis(500));
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
-            frame.contains(">draftwinsk7q"),
+            frame.contains("\u{258E}draftwinsk7q"),
             "the draft did not become a user cell:\n{frame}"
         );
         assert!(
@@ -1851,7 +1851,11 @@ mod transcript {
         pty.wait_for("previous conversation", PTY_DEADLINE)
             .expect("the resumed history never showed its divider");
         let frame = repainted_frame_showing(&mut pty, "answer 00001", "the resumed history");
-        for shown in ["> question 00000", "answer 00000", "> question 00001"] {
+        for shown in [
+            "\u{258E} question 00000",
+            "answer 00000",
+            "\u{258E} question 00001",
+        ] {
             assert!(
                 squeezed(&frame).contains(&squeezed(shown)),
                 "{shown:?} is not shown:\n{frame}"
@@ -1877,7 +1881,7 @@ mod transcript {
                 ".undo left the restored reply {answer:?} on screen:\n{frame}"
             );
             assert!(
-                !flat.contains(&squeezed(&format!("> {question}"))),
+                !flat.contains(&squeezed(&format!("\u{258E} {question}"))),
                 ".undo left the restored prompt {question:?} as a transcript row:\n{frame}"
             );
             assert!(
@@ -1891,7 +1895,7 @@ mod transcript {
             );
             if let Some(kept) = kept {
                 assert!(
-                    flat.contains(&squeezed(&format!("> question {kept:05}")))
+                    flat.contains(&squeezed(&format!("\u{258E} question {kept:05}")))
                         && flat.contains(&squeezed(&format!("answer {kept:05}"))),
                     ".undo took more than the newest exchange:\n{frame}"
                 );
@@ -1921,9 +1925,9 @@ mod transcript {
             "`.session` did not show the history's divider",
         );
         for shown in [
-            "> question 00000",
+            "\u{258E} question 00000",
             "answer 00000",
-            "> question 00002",
+            "\u{258E} question 00002",
             "answer 00002",
         ] {
             assert!(
@@ -2289,7 +2293,7 @@ mod transcript {
         pty.send(b"\r").unwrap();
         wait_for_squeezed_after(
             &mut pty,
-            ">123456",
+            "\u{258E}123456",
             before,
             "the draft typed across the resizes, as the user cell",
         );
@@ -2357,7 +2361,7 @@ mod transcript {
         pty.read_for(Duration::from_secs(1));
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
-            !frame.contains("reply-solo-zz") && !frame.contains(">solomarkerone"),
+            !frame.contains("reply-solo-zz") && !frame.contains("\u{258E}solomarkerone"),
             ".undo left the only exchange on screen:\n{frame}"
         );
         assert!(
