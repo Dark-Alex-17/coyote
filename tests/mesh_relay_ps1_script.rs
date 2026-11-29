@@ -7,6 +7,8 @@
 //! rnsd gets a stand-in `rnsd.cmd` in `BIN_DIR`. `assert_cannot_install_or_register`
 //! keeps every run off `Install-Rnsd` and `Install-Service`, so nothing is installed and
 //! no Scheduled Task is touched, even on a Windows runner that runs the real script.
+//! A row of `RESIDUAL_CHECK_ROWS` is checked by the body of its test here, as in the
+//! bash executor.
 //!
 //! On Windows the script runs as it is. Elsewhere it stops with exit 2 before doing
 //! anything, so `RELAY_DRIVER` runs its text with the two Windows probes answered and
@@ -21,7 +23,9 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use support::relay_cases::{CASES, Entries, Ps1Flags, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath};
+use support::relay_cases::{
+    BLANK, CASES, Entries, Ps1Flags, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
+};
 use support::script::{stand_in_file_name, write_echo_command};
 
 fn repo_root() -> PathBuf {
@@ -31,33 +35,6 @@ fn repo_root() -> PathBuf {
 fn script() -> PathBuf {
     repo_root().join("scripts").join("mesh-relay.ps1")
 }
-
-/// Mapped rows this file does not run yet, each with the reason. Only a row of
-/// `RESIDUAL_CHECK_ROWS` may be deferred, as its checks live in the body of its bash
-/// test; a row whose ps1 output differs takes a `Ps1Expect` swap or a `NotSupported`
-/// reason instead.
-const DEFERRED: &[(&str, &str)] = &[
-    (
-        "heartbeat-comment",
-        "the heartbeat-comment check of the written config lives in the bash test body",
-    ),
-    (
-        "heartbeat-comment-dry",
-        "the heartbeat-comment check of the dry-run plan lives in the bash test body",
-    ),
-    (
-        "relay",
-        "the check of the [[Team Relay]] stanza in the written config lives in the bash test body",
-    ),
-    (
-        "relay-replaced",
-        "the check that the second relay replaced the first lives in the bash test body",
-    ),
-    (
-        "remote-listener",
-        "the check of the planned listener's comment lives in the bash test body",
-    ),
-];
 
 /// Runs `scripts/mesh-relay.ps1`, named by `COYOTE_RELAY_PS1`, off Windows, with the
 /// script's arguments. The probe table is the only place the run departs from the file.
@@ -165,7 +142,10 @@ impl Profile {
 
     /// Sets the variables every pwsh run under this profile gets. pwsh rewrites its
     /// caches, unlocked, as it exits, and the rows run in parallel, so each run keeps its
-    /// own (see `tests/mesh_relay_task.rs`).
+    /// own module analysis cache, and off Windows its own startup profile cache too (see
+    /// `tests/mesh_relay_task.rs`). On Windows pwsh puts the startup profile cache in the
+    /// user's known local app data folder, which neither `XDG_CACHE_HOME` nor
+    /// `LOCALAPPDATA` moves, so the runs there share it.
     fn pwsh(&self, pwsh: &Path) -> Command {
         let cache = self.cache();
         let mut cmd = Command::new(pwsh);
@@ -269,24 +249,42 @@ fn running_as_administrator(pwsh: &Path, profile: &Profile) -> bool {
         })
 }
 
-/// A row runs here when it has ps1 flags and is not deferred.
+/// A row runs here when it has ps1 flags.
 fn runs_here(case: &RelayCase) -> bool {
     matches!(case.flags_ps1, Ps1Flags::Mapped(_))
-        && !DEFERRED.iter().any(|(name, _)| *name == case.name)
+}
+
+/// What one row left behind, for the checks a row cannot carry as data.
+struct Outcome {
+    case: &'static RelayCase,
+    flags: &'static [&'static str],
+    stdout: String,
+    profile: Profile,
+}
+
+impl Outcome {
+    /// The Reticulum config at the row's `seed_at`.
+    fn config(&self) -> PathBuf {
+        under(&self.profile.home(), self.case.seed_at.relative())
+    }
 }
 
 /// Runs the rows of `CASES` that name `test` and run here, each under a profile of its
-/// own, and checks what each row states.
-fn ps1_rows(test: &str) {
+/// own, and checks what each row states. Empty when there is no pwsh to run them under.
+fn ps1_rows(test: &str) -> Vec<Outcome> {
     let cases: Vec<&'static RelayCase> = CASES
         .iter()
         .filter(|case| case.test == test && runs_here(case))
         .collect();
     assert!(!cases.is_empty(), "no row of {test} runs against the ps1");
-    let pwsh = pwsh_or_skip!();
-    for case in cases {
-        run_case(&pwsh, case);
-    }
+    let Some(pwsh) = support::script::pwsh() else {
+        eprintln!("skipping: no pwsh on PATH");
+        return Vec::new();
+    };
+    cases
+        .into_iter()
+        .map(|case| run_case(&pwsh, case))
+        .collect()
 }
 
 /// `piece`, or what the ps1 says in its place.
@@ -334,16 +332,17 @@ fn assert_cannot_install_or_register(case: &RelayCase) {
 }
 
 /// The row's ps1 flags, after failing unless the row has a shape this executor runs:
-/// mapped flags, an outcome stated in the row, and none of the POSIX set-up or readiness
-/// waits the bash executor provides.
+/// mapped flags, an outcome stated in the row or checked by its test, none of the POSIX
+/// set-up or readiness waits the bash executor provides, and no `{tools}` or `{uid}`
+/// token, which this executor has no value for.
 fn assert_row_shape_runs_here(case: &RelayCase) -> &'static [&'static str] {
     let name = case.name;
     let Ps1Flags::Mapped(flags) = case.flags_ps1 else {
         panic!("{name}: the row has no ps1 flags");
     };
     assert!(
-        case.states_an_outcome(),
-        "{name}: the row states nothing beyond its exit code; its checks live in its bash test body, so defer it"
+        case.states_an_outcome() || RESIDUAL_CHECK_ROWS.contains(&name),
+        "{name}: the row states nothing beyond its exit code and is no row of RESIDUAL_CHECK_ROWS"
     );
     assert!(
         matches!(case.tools, ToolPath::Inherited)
@@ -355,10 +354,35 @@ fn assert_row_shape_runs_here(case: &RelayCase) -> &'static [&'static str] {
             && !case.before_may_time_out,
         "{name}: the row sets up POSIX tools or a readiness wait, which this executor does not"
     );
+    let mut texts: Vec<&str> = flags.to_vec();
+    texts.extend(case.before.iter().flat_map(|before| before.iter().copied()));
+    texts.extend(case.env.iter().map(|(_, value)| *value));
+    texts.extend(case.seed_files.iter().map(|(_, text)| *text));
+    texts.extend_from_slice(case.before_stdout_substrings);
+    texts.extend_from_slice(case.stdout_substrings);
+    texts.extend_from_slice(case.stdout_absent);
+    texts.extend(case.stdout_counts.iter().map(|(needle, _)| *needle));
+    texts.extend_from_slice(case.stdout_tail);
+    texts.extend_from_slice(case.stderr_substrings);
+    texts.extend_from_slice(case.stderr_absent);
+    texts.extend(case.stderr_equals);
+    if let Some(ps1) = case.ps1 {
+        texts.extend(
+            ps1.stdout_swaps
+                .iter()
+                .chain(ps1.stderr_swaps)
+                .map(|(_, text)| *text),
+        );
+    }
+    for token in ["{tools}", "{uid}"] {
+        if let Some(text) = texts.iter().find(|text| text.contains(token)) {
+            panic!("{name}: {text:?} carries {token}, which this executor does not fill");
+        }
+    }
     flags
 }
 
-fn run_case(pwsh: &Path, case: &'static RelayCase) {
+fn run_case(pwsh: &Path, case: &'static RelayCase) -> Outcome {
     let name = case.name;
     let flags = assert_row_shape_runs_here(case);
     assert_cannot_install_or_register(case);
@@ -408,7 +432,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
         ("{bin_dir}", bin_dir.display().to_string()),
         ("{repo}", repo_root().display().to_string()),
     ];
-    let fill = |text: &str| fill(text, &tokens);
+    let filled = |text: &str| fill(text, &tokens);
     if case.seed_rnsd {
         fs::create_dir_all(&bin_dir).unwrap();
         write_echo_command(&bin_dir.join("rnsd.cmd"), &["rnsd 1.5.2"]);
@@ -417,7 +441,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
         write_with_parents(&config, &text.render());
     }
     for (relative, text) in case.seed_files {
-        write_with_parents(&under(&home, relative), &fill(text));
+        write_with_parents(&under(&home, relative), &filled(text));
     }
     // No row run here calls these: with them on PATH, a run without an rnsd plans its
     // install as a host with an installer would, instead of stopping for want of one.
@@ -446,7 +470,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
                 .arg(profile.driver())
                 .env("COYOTE_RELAY_PS1", script());
         }
-        cmd.args(flags.iter().map(|flag| fill(flag)));
+        cmd.args(flags.iter().map(|flag| filled(flag)));
         if allow_root {
             cmd.arg("-AllowRoot");
         }
@@ -458,7 +482,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
             .env("PATH", &path)
             .env_remove("COYOTE_CONFIG_DIR");
         for (key, value) in case.env {
-            cmd.env(key, fill(value));
+            cmd.env(key, filled(value));
         }
         for key in case.env_remove {
             cmd.env_remove(key);
@@ -482,7 +506,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
         for needle in case
             .before_stdout_substrings
             .iter()
-            .map(|needle| fill(needle))
+            .map(|needle| filled(needle))
         {
             assert!(
                 out.contains(&needle),
@@ -511,7 +535,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
     for needle in case
         .stdout_substrings
         .iter()
-        .map(|needle| fill(swapped(needle, stdout_swaps)))
+        .map(|needle| filled(swapped(needle, stdout_swaps)))
     {
         assert!(
             stdout.contains(&needle),
@@ -521,7 +545,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
     for absent in case
         .stdout_absent
         .iter()
-        .map(|absent| fill(swapped(absent, stdout_swaps)))
+        .map(|absent| filled(swapped(absent, stdout_swaps)))
     {
         assert!(
             !stdout.contains(&absent),
@@ -529,7 +553,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
         );
     }
     for (needle, times) in case.stdout_counts {
-        let needle = fill(swapped(needle, stdout_swaps));
+        let needle = filled(swapped(needle, stdout_swaps));
         assert_eq!(
             stdout.matches(&needle).count(),
             *times,
@@ -539,7 +563,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
     let tail: String = case
         .stdout_tail
         .iter()
-        .map(|piece| fill(swapped(piece, stdout_swaps)))
+        .map(|piece| filled(swapped(piece, stdout_swaps)))
         .collect();
     assert!(
         stdout.ends_with(&tail),
@@ -551,7 +575,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
     for needle in case
         .stderr_substrings
         .iter()
-        .map(|needle| fill(swapped(needle, stderr_swaps)))
+        .map(|needle| filled(swapped(needle, stderr_swaps)))
     {
         assert!(
             stderr.contains(&needle),
@@ -561,7 +585,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
     for absent in case
         .stderr_absent
         .iter()
-        .map(|absent| fill(swapped(absent, stderr_swaps)))
+        .map(|absent| filled(swapped(absent, stderr_swaps)))
     {
         assert!(
             !stderr.contains(&absent),
@@ -571,7 +595,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
     if let Some(expected) = case.stderr_equals {
         assert_eq!(
             stderr,
-            fill(swapped(expected, stderr_swaps)),
+            filled(swapped(expected, stderr_swaps)),
             "{name}: stdout:\n{stdout}"
         );
     }
@@ -615,34 +639,19 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
             )
         }
     }
+    Outcome {
+        case,
+        flags,
+        stdout,
+        profile,
+    }
 }
 
-/// Every mapped row is accounted for: a deferred one is a mapped row of `CASES` listed
-/// once, with a reason, that states no outcome of its own; every other one has a shape
-/// this executor runs, is run by the test it names, in this file, through `ps1_rows`, and
-/// can neither install nor register. `runs_here` keeps the two apart.
+/// Every mapped row has a shape this executor runs, is run by the test it names, in this
+/// file, through `ps1_rows`, and can neither install nor register. The test of a row of
+/// `RESIDUAL_CHECK_ROWS` goes through the outcomes `ps1_rows` returns.
 #[test]
-fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
-    for (name, reason) in DEFERRED {
-        let case = CASES
-            .iter()
-            .find(|case| case.name == *name)
-            .unwrap_or_else(|| panic!("DEFERRED names {name}, which is no row in CASES"));
-        assert!(
-            matches!(case.flags_ps1, Ps1Flags::Mapped(_)),
-            "{name} is deferred, but the row has no ps1 flags to run"
-        );
-        assert!(!reason.is_empty(), "{name} is deferred without a reason");
-        assert!(
-            RESIDUAL_CHECK_ROWS.contains(name) && !case.states_an_outcome(),
-            "{name} is deferred, but is no row of RESIDUAL_CHECK_ROWS stating nothing of its own; give it a Ps1Expect swap or a NotSupported reason"
-        );
-        assert_eq!(
-            DEFERRED.iter().filter(|(other, _)| other == name).count(),
-            1,
-            "DEFERRED lists {name} twice"
-        );
-    }
+fn every_mapped_row_runs_here() {
     let source = include_str!("mesh_relay_ps1_script.rs");
     for case in CASES.iter().filter(|case| runs_here(case)) {
         assert_row_shape_runs_here(case);
@@ -650,7 +659,7 @@ fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
         let header = format!("\nfn {}() {{\n", case.test);
         let start = source.find(&header).unwrap_or_else(|| {
             panic!(
-                "{}: no fn {} runs the row; add one or defer the row",
+                "{}: no fn {} runs the row; add one or mark the row NotSupported with the reason",
                 case.name, case.test
             )
         });
@@ -663,12 +672,138 @@ fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
         let body = &source[start + header.len()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(
-            body.contains(&format!("ps1_rows(\"{}\")", case.test)),
+            body.contains("ps1_rows(") && body.contains(&format!("\"{}\"", case.test)),
             "{}: {} does not run its rows",
             case.name,
             case.test
         );
+        let words: Vec<&str> = body.split_whitespace().collect();
+        assert!(
+            !RESIDUAL_CHECK_ROWS.contains(&case.name) || words.join(" ").contains(" in ps1_rows("),
+            "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test",
+            case.name,
+            case.test
+        );
     }
+}
+
+/// A mapped row passes the ps1 the flags the bash run gets, in the ps1 spelling; a row
+/// whose ps1 run needs other flags is NotSupported, with the reason.
+#[test]
+fn every_mapped_row_spells_the_bash_flags_the_ps1_way() {
+    for case in CASES {
+        let Ps1Flags::Mapped(flags) = case.flags_ps1 else {
+            continue;
+        };
+        let spelled: Vec<&str> = case
+            .flags_sh
+            .iter()
+            .map(|flag| ps1_spelling(flag))
+            .collect();
+        assert_eq!(
+            flags,
+            spelled.as_slice(),
+            "{}: flags_ps1 is not flags_sh in the ps1 spelling",
+            case.name
+        );
+    }
+}
+
+/// A row that says how the ps1 run differs is run under pwsh.
+#[test]
+fn every_row_with_ps1_expectations_runs_here() {
+    for case in CASES.iter().filter(|case| case.ps1.is_some()) {
+        assert!(
+            runs_here(case),
+            "{}: the row says how the ps1 run differs, but never runs under pwsh",
+            case.name
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "installs-rnsd: the run [\"-NoService\"] would install rnsd")]
+fn a_row_that_would_install_rnsd_is_refused() {
+    static INSTALLS: RelayCase = RelayCase {
+        test: "a_row_that_would_install_rnsd_is_refused",
+        name: "installs-rnsd",
+        flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
+        ..BLANK
+    };
+    assert_cannot_install_or_register(&INSTALLS);
+}
+
+#[test]
+#[should_panic(expected = "earlier-install: the earlier run [] would install rnsd")]
+fn a_row_whose_earlier_run_would_install_rnsd_is_refused() {
+    static EARLIER: RelayCase = RelayCase {
+        test: "a_row_whose_earlier_run_would_install_rnsd_is_refused",
+        name: "earlier-install",
+        before: &[&[]],
+        flags_ps1: Ps1Flags::Mapped(&["-DryRun"]),
+        ..BLANK
+    };
+    assert_cannot_install_or_register(&EARLIER);
+}
+
+#[test]
+#[should_panic(expected = "registers-task: the run [] would register a Scheduled Task")]
+fn a_row_that_would_register_the_scheduled_task_is_refused() {
+    static REGISTERS: RelayCase = RelayCase {
+        test: "a_row_that_would_register_the_scheduled_task_is_refused",
+        name: "registers-task",
+        seed_rnsd: true,
+        ..BLANK
+    };
+    assert_cannot_install_or_register(&REGISTERS);
+}
+
+#[test]
+#[should_panic(expected = "states-nothing: the row states nothing beyond its exit code")]
+fn a_row_that_states_nothing_beyond_its_exit_code_is_refused() {
+    static STATES_NOTHING: RelayCase = RelayCase {
+        test: "a_row_that_states_nothing_beyond_its_exit_code_is_refused",
+        name: "states-nothing",
+        ..BLANK
+    };
+    assert_row_shape_runs_here(&STATES_NOTHING);
+}
+
+#[test]
+#[should_panic(expected = "posix-tools: the row sets up POSIX tools")]
+fn a_row_with_posix_tools_is_refused() {
+    static POSIX_TOOLS: RelayCase = RelayCase {
+        test: "a_row_with_posix_tools_is_refused",
+        name: "posix-tools",
+        tools: ToolPath::Shimmed { os: "Linux" },
+        stdout_empty: true,
+        ..BLANK
+    };
+    assert_row_shape_runs_here(&POSIX_TOOLS);
+}
+
+#[test]
+#[should_panic(expected = "tools-token: \"{tools}/rnsd\" carries {tools}")]
+fn a_row_carrying_the_tools_token_is_refused() {
+    static TOOLS_TOKEN: RelayCase = RelayCase {
+        test: "a_row_carrying_the_tools_token_is_refused",
+        name: "tools-token",
+        stdout_substrings: &["{tools}/rnsd"],
+        ..BLANK
+    };
+    assert_row_shape_runs_here(&TOOLS_TOKEN);
+}
+
+#[test]
+#[should_panic(expected = "uid-token: \"gui/{uid}\" carries {uid}")]
+fn a_row_carrying_the_uid_token_is_refused() {
+    static UID_TOKEN: RelayCase = RelayCase {
+        test: "a_row_carrying_the_uid_token_is_refused",
+        name: "uid-token",
+        stdout_substrings: &["gui/{uid}"],
+        ..BLANK
+    };
+    assert_row_shape_runs_here(&UID_TOKEN);
 }
 
 /// The parameters `scripts/mesh-relay.ps1` declares, as (name, takes a value), read from
@@ -756,6 +891,83 @@ fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
     ps1_rows("the_dry_run_prints_the_whole_plan_and_creates_nothing");
 }
 
+/// The heartbeat comment reaches the config the ps1 writes, and its dry-run plan, byte
+/// for byte as `scripts/reticulum.config.tmpl` carries it, right under
+/// `enable_transport = True`; and neither output sets an announce-rate key.
+#[test]
+fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone() {
+    let template =
+        fs::read_to_string(repo_root().join("scripts").join("reticulum.config.tmpl")).unwrap();
+    let reference = heartbeat_block(&template);
+    assert!(
+        reference.iter().any(|line| line.contains("hourly"))
+            && reference
+                .iter()
+                .any(|line| line.contains("DEFAULT_AR_TARGET")),
+        "the template block names the hourly heartbeat and Reticulum's constant: {reference:#?}"
+    );
+
+    for outcome in ps1_rows(
+        "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone",
+    ) {
+        let (text, what) = if outcome.flags.contains(&"-DryRun") {
+            (outcome.stdout.clone(), "dry-run plan")
+        } else {
+            (
+                fs::read_to_string(outcome.config()).unwrap(),
+                "written config",
+            )
+        };
+        assert_eq!(
+            heartbeat_block(&text),
+            reference,
+            "{}: the {what}'s heartbeat comment differs from the template's:\n{text}",
+            outcome.case.name
+        );
+        assert_no_announce_rate_setting(&text, what);
+    }
+}
+
+/// The run of `#` comment lines right after `enable_transport = True` (blank lines between
+/// skipped), trimmed.
+fn heartbeat_block(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == "enable_transport = True")
+        .unwrap_or_else(|| panic!("no `enable_transport = True` in:\n{text}"));
+    lines[at + 1..]
+        .iter()
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| line.starts_with('#'))
+        .map(|line| line.to_string())
+        .collect()
+}
+
+/// No uncommented line of `text` assigns an announce-rate key or a `[reticulum]`
+/// announce-rate default.
+fn assert_no_announce_rate_setting(text: &str, what: &str) {
+    let offending: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| {
+            let key = line.split('=').next().unwrap_or_default().trim();
+            key.starts_with("announce_rate")
+        })
+        .collect();
+    assert!(
+        offending.is_empty(),
+        "the {what} sets an announce-rate key: {offending:?}"
+    );
+    assert!(
+        text.lines()
+            .filter(|line| !line.trim().starts_with('#'))
+            .all(|line| !line.contains("default_ar_")),
+        "the {what} sets a [reticulum] announce-rate default"
+    );
+}
+
 #[test]
 fn an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener() {
     ps1_rows("an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener");
@@ -793,7 +1005,38 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
 
 #[test]
 fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around() {
-    ps1_rows("a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around");
+    for outcome in
+        ps1_rows("a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around")
+    {
+        match outcome.case.name {
+            "relay" => {
+                let text = fs::read_to_string(outcome.config()).unwrap();
+                for needle in [
+                    "[[Team Relay]]",
+                    "type = TCPClientInterface",
+                    "target_host = relay.example",
+                    "target_port = 4242",
+                ] {
+                    assert!(
+                        text.contains(needle),
+                        "fresh config lacks {needle:?}:\n{text}"
+                    );
+                }
+            }
+            "relay-replaced" => {
+                let text = fs::read_to_string(outcome.config()).unwrap();
+                assert!(
+                    text.contains("target_host = other.example")
+                        && text.contains("target_port = 5000")
+                        && !text.contains("relay.example"),
+                    "{}\n{text}",
+                    outcome.stdout
+                );
+            }
+            "relay-existing" => {}
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+    }
 }
 
 #[test]
@@ -809,4 +1052,109 @@ fn a_config_under_dot_config_reticulum_is_the_one_rnsd_reads_and_the_service_pin
 #[test]
 fn the_shared_instance_keys_land_in_the_reticulum_section() {
     ps1_rows("the_shared_instance_keys_land_in_the_reticulum_section");
+}
+
+/// The planned config, split into `(section, key, value)` the way rnsd's ConfigObj reads
+/// it: `[x]` opens a section, `[[y]]` a subsection; comments and blanks are skipped.
+fn config_keys(plan: &str) -> Vec<(String, String, String)> {
+    let mut section = String::new();
+    let mut out = Vec::new();
+    for raw in plan.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("[coyote-mesh]") {
+            continue;
+        }
+        if line.starts_with("[[") {
+            section = format!("{}/{}", section.split('/').next().unwrap(), line);
+        } else if line.starts_with('[') {
+            section = line.to_string();
+        } else if let Some((k, v)) = line.split_once(" = ") {
+            out.push((section.clone(), k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// The comment block directly above the `[[Coyote Sessions]]` header of a planned
+/// config, its `#` lines trimmed and joined with spaces.
+fn sessions_comment(plan: &str) -> String {
+    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
+    let header = lines
+        .iter()
+        .position(|line| *line == "[[Coyote Sessions]]")
+        .unwrap_or_else(|| panic!("the plan has no [[Coyote Sessions]] stanza:\n{plan}"));
+    let mut comment: Vec<&str> = lines[..header]
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with('#'))
+        .map(|line| line.trim_start_matches('#').trim())
+        .collect();
+    comment.reverse();
+    comment.join(" ")
+}
+
+/// True when `comment` invites other hosts to dial a listener bound to `listen_ip`
+/// that only this machine can reach, without saying it listens on loopback only.
+fn misadvertises_the_listener(comment: &str, listen_ip: &str) -> bool {
+    let comment = comment.to_lowercase();
+    let invites_other_hosts = comment.contains("other hosts") || comment.contains("--relay");
+    invites_other_hosts && listen_ip.starts_with("127.") && !comment.contains("loopback only")
+}
+
+/// A listener the planned config offers to other hosts must say it listens on loopback
+/// only while `listen_ip` is a loopback address.
+#[test]
+fn a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only() {
+    for (comment, listen_ip, expected) in [
+        (
+            "The TCP hop for other hosts that dial this one as their relay (--relay <this host>:4242)",
+            "127.0.0.1",
+            true,
+        ),
+        (
+            "Other hosts can use this one as their relay.",
+            "127.0.0.1",
+            true,
+        ),
+        ("Point --relay at this host.", "127.0.0.1", true),
+        (
+            "It listens on loopback only: for other hosts to dial this one, set listen_ip.",
+            "127.0.0.1",
+            false,
+        ),
+        ("For other hosts that dial this one.", "0.0.0.0", false),
+        (
+            "The TCP hop for a session on this host.",
+            "127.0.0.1",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            misadvertises_the_listener(comment, listen_ip),
+            expected,
+            "the predicate misjudges {comment:?} at listen_ip = {listen_ip}"
+        );
+    }
+
+    for outcome in ps1_rows("a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only") {
+        let out = &outcome.stdout;
+        let listen_ip = config_keys(out)
+            .into_iter()
+            .find(|(s, k, _)| s.ends_with("[[Coyote Sessions]]") && k == "listen_ip")
+            .map(|(_, _, v)| v)
+            .expect("[[Coyote Sessions]] has a listen_ip");
+        let comment = sessions_comment(out);
+        assert!(
+            !misadvertises_the_listener(&comment, &listen_ip),
+            "the [[Coyote Sessions]] comment offers the listener to other hosts but it binds listen_ip = {listen_ip}, which only this machine can reach, and the comment does not say so: {comment:?}"
+        );
+        if listen_ip.starts_with("127.") {
+            assert!(
+                comment.starts_with(
+                    "The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on loopback only:"
+                ),
+                "the [[Coyote Sessions]] comment does not say the listener is loopback-only while listen_ip = {listen_ip}:\n{out}"
+            );
+        }
+    }
 }

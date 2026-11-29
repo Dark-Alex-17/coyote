@@ -150,6 +150,7 @@ const TRANSPORT_OFF: &str = concat!(
 );
 
 const UNIX_OS: &str = "answers `uname -s` with a Unix OS; the ps1 runs on Windows only";
+const UNIX_CONFIG_DIR: &str = "answers `uname -s` with a Unix OS and expects that OS's default coyote config dir; the ps1 runs on Windows only, where that default is %APPDATA%\\coyote";
 const SH_STAND_INS: &str = "puts POSIX sh stand-ins on PATH";
 const SH_SEEDS: &str = "seeds POSIX sh scripts as the rnsd and the venv python the run calls";
 const UNIT_OR_PLIST: &str =
@@ -1289,9 +1290,21 @@ pub const CASES: &[RelayCase] = &[
         test: USAGE,
         name: "usage-help",
         flags_sh: &["--help"],
-        flags_ps1: Ps1Flags::NotSupported {
-            reason: "the ps1 help lists its own -Flag spellings",
-        },
+        flags_ps1: Ps1Flags::Mapped(&["-Help"]),
+        ps1: Some(Ps1Expect {
+            exit: None,
+            stdout_swaps: &[
+                ("--relay", "-Relay"),
+                ("--version", "-Version"),
+                ("--bin-dir", "-BinDir"),
+                ("--no-service", "-NoService"),
+                ("--keep-rnsd", "-KeepRnsd"),
+                ("--dry-run", "-DryRun"),
+                ("--allow-root", "-AllowRoot"),
+                ("--help", "-Help"),
+            ],
+            stderr_swaps: &[],
+        }),
         stderr_empty: true,
         stdout_substrings: &[
             "--relay",
@@ -1496,6 +1509,9 @@ pub const CASES: &[RelayCase] = &[
         stdout_substrings: &[
             "Install: {tools}/python3 -m venv \"{home}/.config/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
         ],
+        flags_ps1: Ps1Flags::NotSupported {
+            reason: UNIX_CONFIG_DIR,
+        },
         ..VENV_DIR_ROW
     },
     RelayCase {
@@ -1508,6 +1524,9 @@ pub const CASES: &[RelayCase] = &[
         stdout_substrings: &[
             "Install: {tools}/python3 -m venv \"{home}/Library/Application Support/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
         ],
+        flags_ps1: Ps1Flags::NotSupported {
+            reason: UNIX_CONFIG_DIR,
+        },
         ..VENV_DIR_ROW
     },
     RelayCase {
