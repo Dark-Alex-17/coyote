@@ -647,17 +647,47 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) -> Outcome {
     }
 }
 
+/// Where `fn test()` starts in `source`, and its body: the text after the opening line
+/// up to the first `}` that starts a line. `None` when `source` has no such fn; `row`
+/// names the row asking, in the panic for a fn with no closing brace.
+fn fn_body<'a>(source: &'a str, test: &str, row: &str) -> Option<(usize, &'a str)> {
+    let header = format!("\nfn {test}() {{\n");
+    let start = source.find(&header)?;
+    let body = &source[start + header.len()..];
+    let end = body
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{row}: {test} has no closing brace at the start of a line"));
+    Some((start, &body[..end]))
+}
+
+/// Whether `body`, the text of the test `test`, hands its own name to `ps1_rows`.
+fn runs_its_rows(body: &str, test: &str) -> bool {
+    body.contains("ps1_rows(") && body.contains(&format!("\"{test}\""))
+}
+
+/// Whether `body` loops over the outcomes `runner` returns, as `for ... in runner(`,
+/// however rustfmt wraps the line.
+fn checks_its_outcomes(body: &str, runner: &str) -> bool {
+    let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let call = format!(" in {runner}(");
+    words.match_indices(&call).any(|(at, _)| {
+        let statement = words[..at].rsplit([';', '{', '}']).next().unwrap();
+        statement.trim_start().starts_with("for ")
+    })
+}
+
 /// Every mapped row has a shape this executor runs, is run by the test it names, in this
 /// file, through `ps1_rows`, and can neither install nor register. The test of a row of
-/// `RESIDUAL_CHECK_ROWS` goes through the outcomes `ps1_rows` returns.
+/// `RESIDUAL_CHECK_ROWS`, or of a row whose bash test loops over its outcomes, loops
+/// over the outcomes `ps1_rows` returns.
 #[test]
 fn every_mapped_row_runs_here() {
     let source = include_str!("mesh_relay_ps1_script.rs");
+    let bash_source = include_str!("mesh_relay_script.rs");
     for case in CASES.iter().filter(|case| runs_here(case)) {
         assert_row_shape_runs_here(case);
         assert_cannot_install_or_register(case);
-        let header = format!("\nfn {}() {{\n", case.test);
-        let start = source.find(&header).unwrap_or_else(|| {
+        let (start, body) = fn_body(source, case.test, case.name).unwrap_or_else(|| {
             panic!(
                 "{}: no fn {} runs the row; add one or mark the row NotSupported with the reason",
                 case.name, case.test
@@ -669,20 +699,118 @@ fn every_mapped_row_runs_here() {
             .take_while(|line| line.starts_with("#["))
             .any(|line| line == "#[test]");
         assert!(is_test, "{}: {} is not a #[test]", case.name, case.test);
-        let body = &source[start + header.len()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
         assert!(
-            body.contains("ps1_rows(") && body.contains(&format!("\"{}\"", case.test)),
+            runs_its_rows(body, case.test),
             "{}: {} does not run its rows",
             case.name,
             case.test
         );
-        let words: Vec<&str> = body.split_whitespace().collect();
+        let (_, bash_body) = fn_body(bash_source, case.test, case.name).unwrap_or_else(|| {
+            panic!(
+                "{}: no fn {} in tests/mesh_relay_script.rs",
+                case.name, case.test
+            )
+        });
+        let has_residual_checks = RESIDUAL_CHECK_ROWS.contains(&case.name)
+            || checks_its_outcomes(bash_body, "relay_rows");
         assert!(
-            !RESIDUAL_CHECK_ROWS.contains(&case.name) || words.join(" ").contains(" in ps1_rows("),
-            "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test",
+            !has_residual_checks || checks_its_outcomes(body, "ps1_rows"),
+            "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test in a `for ... in ps1_rows(` loop",
             case.name,
             case.test
+        );
+    }
+}
+
+#[test]
+fn the_body_scans_read_a_test_the_way_it_is_written() {
+    for (body, runs, checks) in [
+        ("    ps1_rows(\"t\");", true, false),
+        ("    ps1_rows(\"other\");", false, false),
+        (
+            "    for outcome in ps1_rows(\"t\") {\n        check(outcome);\n    }",
+            true,
+            true,
+        ),
+        (
+            "    for outcome in\n        ps1_rows(\"t\")\n    {\n    }",
+            true,
+            true,
+        ),
+        (
+            "    let x = 1;\n    for (a, b) in ps1_rows(\"t\") {}",
+            true,
+            true,
+        ),
+        (
+            "    let outcomes = ps1_rows(\"t\");\n    check(&outcomes);",
+            true,
+            false,
+        ),
+        (
+            "    // checks every outcome in ps1_rows(\"t\")\n    ps1_rows(\"t\");",
+            true,
+            false,
+        ),
+        ("    for outcome in relay_rows(\"t\") {}", false, false),
+    ] {
+        assert_eq!(
+            runs_its_rows(body, "t"),
+            runs,
+            "runs_its_rows misjudges {body:?}"
+        );
+        assert_eq!(
+            checks_its_outcomes(body, "ps1_rows"),
+            checks,
+            "checks_its_outcomes misjudges {body:?}"
+        );
+    }
+    assert!(checks_its_outcomes(
+        "    for outcome in relay_rows(\"t\") {}",
+        "relay_rows"
+    ));
+}
+
+#[test]
+fn every_not_supported_row_gives_a_reason() {
+    for case in CASES {
+        if let Ps1Flags::NotSupported { reason } = case.flags_ps1 {
+            assert!(
+                !reason.trim().is_empty(),
+                "{}: the row is NotSupported with an empty reason",
+                case.name
+            );
+        }
+    }
+}
+
+/// The help row's stdout swaps are the ps1 spellings of the flags the bash help names,
+/// one for each.
+#[test]
+fn the_help_swaps_are_the_ps1_spellings_of_the_flags() {
+    let case = CASES
+        .iter()
+        .find(|case| case.name == "usage-help")
+        .expect("a usage-help row");
+    let swaps = case
+        .ps1
+        .expect("usage-help says how the ps1 help differs")
+        .stdout_swaps;
+    for (bash, ps1) in swaps {
+        assert_eq!(
+            ps1_spelling(bash),
+            *ps1,
+            "usage-help: the swap of {bash:?} is not its ps1 spelling"
+        );
+    }
+    for flag in case
+        .stdout_substrings
+        .iter()
+        .filter(|piece| piece.starts_with("--"))
+    {
+        assert!(
+            swaps.iter().any(|(bash, _)| bash == flag),
+            "usage-help: {flag:?} has no stdout swap"
         );
     }
 }
@@ -970,7 +1098,28 @@ fn assert_no_announce_rate_setting(text: &str, what: &str) {
 
 #[test]
 fn an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener() {
-    ps1_rows("an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener");
+    for outcome in ps1_rows(
+        "an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener",
+    ) {
+        let out = &outcome.stdout;
+        let advice = &out[out.find("already exists, not touched").unwrap()..];
+        assert!(
+            advice.contains(
+                "share_instance = Yes\nshared_instance_port = 37428\ninstance_name = default\n"
+            ),
+            "the merge advice lacks the consecutive shared-instance keys:\n{advice}"
+        );
+        for needle in [
+            "type = TCPServerInterface",
+            "listen_ip = 127.0.0.1",
+            "listen_port = 4242",
+        ] {
+            assert!(
+                advice.contains(needle),
+                "the merge advice lacks {needle:?}:\n{advice}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1000,7 +1149,58 @@ fn usage_errors_exit_1_on_stderr_and_touch_nothing_while_help_exits_0() {
 
 #[test]
 fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
-    ps1_rows("a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only");
+    for outcome in ps1_rows("a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only") {
+        match outcome.case.name {
+            "reuse" => {}
+            "reuse-again" => continue,
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+        let home = outcome.profile.home();
+        let seeded = outcome.profile.root.join("rnsd-as-seeded.cmd");
+        write_echo_command(&seeded, &["rnsd 1.5.2"]);
+        assert_eq!(
+            fs::read(home.join("bin").join("rnsd.cmd")).unwrap(),
+            fs::read(&seeded).unwrap(),
+            "the seeded rnsd was replaced"
+        );
+
+        let config = outcome.config();
+        let text = fs::read_to_string(&config).unwrap();
+        for needle in [
+            "[reticulum]",
+            "enable_transport = True",
+            "[logging]",
+            "loglevel = 4",
+            "share_instance = Yes",
+            "shared_instance_port = 37428",
+            "instance_name = default",
+            "[[Coyote Local]]",
+            "type = AutoInterface",
+            "[[Coyote Sessions]]",
+            "listen_ip = 127.0.0.1",
+            "listen_port = 4242",
+            "ingress_control = No",
+        ] {
+            assert!(text.contains(needle), "config lacks {needle:?}:\n{text}");
+        }
+        assert!(!text.contains("[[Team Relay]]"), "{text}");
+        let siblings: Vec<String> = fs::read_dir(config.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            siblings,
+            vec!["config".to_string()],
+            "the atomic write left a temp file behind"
+        );
+        for rc in [".bashrc", ".profile", ".zshrc", ".bash_profile"] {
+            assert!(
+                !home.join(rc).exists(),
+                "{rc} was created: rc files are never edited"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1049,9 +1249,28 @@ fn a_config_under_dot_config_reticulum_is_the_one_rnsd_reads_and_the_service_pin
     ps1_rows("a_config_under_dot_config_reticulum_is_the_one_rnsd_reads_and_the_service_pins_it");
 }
 
+/// The shared-instance keys Coyote's default `local` entry attaches through sit in the
+/// `[reticulum]` section, where rnsd reads them, with Reticulum's default values.
 #[test]
 fn the_shared_instance_keys_land_in_the_reticulum_section() {
-    ps1_rows("the_shared_instance_keys_land_in_the_reticulum_section");
+    for outcome in ps1_rows("the_shared_instance_keys_land_in_the_reticulum_section") {
+        let out = &outcome.stdout;
+        let keys = config_keys(out);
+        for (k, v) in [
+            ("share_instance", "Yes"),
+            ("shared_instance_port", "37428"),
+            ("instance_name", "default"),
+        ] {
+            let hits: Vec<_> = keys.iter().filter(|(_, key, _)| key == k).collect();
+            assert_eq!(hits.len(), 1, "{k} must appear exactly once:\n{out}");
+            assert_eq!(hits[0].0, "[reticulum]", "{k} outside [reticulum]:\n{out}");
+            assert_eq!(hits[0].2, v, "{k} has the wrong value:\n{out}");
+        }
+        assert!(
+            !keys.iter().any(|(_, k, _)| k == "shared_instance_type"),
+            "the comment says the port is inert on Linux unless shared_instance_type = tcp; the config must not set it:\n{out}"
+        );
+    }
 }
 
 /// The planned config, split into `(section, key, value)` the way rnsd's ConfigObj reads
