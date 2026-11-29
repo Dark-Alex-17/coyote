@@ -9359,9 +9359,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -9609,13 +9609,6 @@
     output_price: 2.5
     max_output_tokens: 4096
     supports_vision: true
-  - name: moonshotai/kimi-k2
-    type: chat
-    max_input_tokens: 131072
-    input_price: 0.57
-    output_price: 2.3
-    max_output_tokens: 98304
-    supports_function_calling: true
   - name: moonshotai/kimi-k2-0905
     type: chat
     max_input_tokens: 262144
@@ -9817,9 +9810,9 @@
   - name: nvidia/nemotron-3.5-lightning
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.07
+    input_price: 0.05
     output_price: 0.2
-    cache_read_price: 0.04
+    cache_read_price: 0.01
     max_output_tokens: 235929
     supports_function_calling: true
     supports_structured_output: true
@@ -13263,6 +13256,14 @@
     output_price: 0.18
     max_output_tokens: 163840
     supports_vision: true
+  - name: Qwen/Qwen3-14B
+    type: chat
+    max_input_tokens: 40960
+    input_price: 0.12
+    output_price: 0.24
+    max_output_tokens: 32768
+    supports_function_calling: true
+    supports_structured_output: true
   - name: Qwen/Qwen3-30B-A3B
     type: chat
     max_input_tokens: 40960
@@ -13329,12 +13330,27 @@
     output_price: 0.89
     max_output_tokens: 8192
     supports_function_calling: true
+  - name: microsoft/phi-4
+    type: chat
+    max_input_tokens: 16384
+    input_price: 0.07
+    output_price: 0.14
+    max_output_tokens: 16384
+    supports_structured_output: true
   - name: meta-llama/Llama-3.3-70B-Instruct-Turbo
     type: chat
     max_input_tokens: 131072
     input_price: 0.1
     output_price: 0.32
     max_output_tokens: 16384
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: Qwen/Qwen2.5-72B-Instruct
+    type: chat
+    max_input_tokens: 32768
+    input_price: 0.36
+    output_price: 0.4
+    max_output_tokens: 8192
     supports_function_calling: true
     supports_structured_output: true
   - name: Sao10K/L3.1-70B-Euryale-v2.2
