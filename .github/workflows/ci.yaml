@@ -58,17 +58,17 @@ jobs:
       RUSTFLAGS: --deny warnings
 
     steps:
+    # The hygiene checks in src/hygiene_pins.rs diff origin/main...HEAD, which needs the
+    # full history and the origin/main ref. One leg is enough: the check is
+    # platform-independent.
     - uses: actions/checkout@v4
-      # The hygiene checks in src/hygiene_pins.rs diff origin/main...HEAD, which needs the
-      # full history and the origin/main ref. One leg is enough: the check is
-      # platform-independent.
       with:
         fetch-depth: ${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}
 
     # The hygiene checks skip rather than fail without origin/main, so this leg fails here.
     - name: The Hygiene Diff Has Its Base
       if: matrix.os == 'ubuntu-latest'
-      run: git merge-base origin/main HEAD
+      run: git merge-base origin/main HEAD || { echo "::error::origin/main is not in this checkout, so the hygiene checks in src/hygiene_pins.rs would skip instead of run; this leg must check out with fetch-depth 0."; exit 1; }
 
     - name: Install Rust Toolchain Components
       uses: dtolnay/rust-toolchain@stable
@@ -182,9 +182,10 @@ jobs:
   # Administrator), the launchd plist under plutil on macOS, the Windows-only scenarios,
   # the venv rung under the Roaming profile and Windows PowerShell 5.1. The other relay
   # scenarios run as the relay scenario table inside `cargo test --all`
-  # (tests/mesh_relay_script.rs, tests/mesh_relay_ps1_script.rs). The Windows smoke keeps
-  # the config scenarios inline because the ps1 executor skips those rows or runs them
-  # without these checks.
+  # (tests/mesh_relay_script.rs, tests/mesh_relay_ps1_script.rs). The checks the table
+  # does not make stay inline: on Windows the config scenarios whose rows the ps1
+  # executor skips or runs without these checks, and on both shells the --relay and
+  # existing-config checks on a real install.
   # Service installation is NOT exercised here: GitHub runners have no user session
   # manager (no `systemctl --user` bus, no logged-in launchd GUI domain, no interactive
   # logon for a Scheduled Task), so that path is checked by hand on a VM.
@@ -314,6 +315,29 @@ jobs:
           exit 1
         fi
         [ "$(shasum -a 256 "$cfg")" = "$before" ]
+        echo "::endgroup::"
+
+        echo "::group::--relay adds the stanza to the config the script wrote"
+        "${relay[@]}" --no-service --relay relay.example:4242
+        [ "$(grep -c '^  \[\[Team Relay\]\]$' "$cfg")" -eq 1 ]
+        grep -q 'target_host = relay.example' "$cfg"
+        relayed=$(shasum -a 256 "$cfg")
+        "${relay[@]}" --no-service --relay relay.example:4242
+        [ "$(shasum -a 256 "$cfg")" = "$relayed" ]
+        echo "::endgroup::"
+
+        echo "::group::an existing config that cannot serve Coyote is printed around, never touched, and stops with exit 2"
+        home2="$RUNNER_TEMP/mesh-home-existing"
+        mkdir -p "$home2/.reticulum"
+        printf 'custom\n' > "$home2/.reticulum/config"
+        printf 'custom\n' > "$RUNNER_TEMP/expected-config"
+        rc=0; out=$(HOME="$home2" "${relay[@]}" --no-service --relay relay.example:4242 2>&1) || rc=$?
+        printf '%s\n' "$out"
+        [ "$rc" -eq 2 ]
+        cmp "$RUNNER_TEMP/expected-config" "$home2/.reticulum/config"
+        grep -q '\[\[Team Relay\]\]' <<<"$out"
+        grep -q 'target_host = relay.example' <<<"$out"
+        grep -qF "Error: Your Reticulum config at $home2/.reticulum/config has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote." <<<"$out"
         echo "::endgroup::"
 
         echo "::group::root is refused without --allow-root"
