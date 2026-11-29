@@ -2940,7 +2940,6 @@ mod peer_side_refusal_tests {
     use super::verb_error_text::shown_as;
     use super::*;
     use crate::mesh::request::{NoAnswer, RemoteRefusal};
-    use crate::render::{MeshVerbError, command_error_text};
 
     const FETCH_FAILED: &str = "`.mesh files fetch` failed";
 
@@ -2975,7 +2974,7 @@ mod peer_side_refusal_tests {
     #[test]
     fn a_fetch_the_link_dropped_under_keeps_the_typed_path_under_slash() {
         let err = fetch_link_dropped_failure("Maki / m (51515151)", "m", ".session", ".session");
-        let slash = command_error_text(&MeshVerbError::wrap(err), CommandPrefix::Slash);
+        let slash = shown_as(err, None, CommandPrefix::Slash);
         assert_eq!(
             slash,
             "Error: The transfer of `.session` from Maki / m (51515151) stopped partway: the link to that session dropped. Nothing was kept; run /mesh files fetch m .session again once /mesh people list shows it reachable."
@@ -20850,7 +20849,7 @@ mod tests {
             _script: Option<prompt_script::ScriptGuard>,
             _cache: EnvVarGuard,
             config: TestConfigDirGuard,
-            cache: std::path::PathBuf,
+            cache: PathBuf,
         }
 
         impl MeshTestEnv {
@@ -20877,7 +20876,7 @@ mod tests {
                 self
             }
 
-            fn cache_dir(&self) -> &std::path::Path {
+            fn cache_dir(&self) -> &Path {
                 &self.cache
             }
 
@@ -20893,7 +20892,7 @@ mod tests {
 
         /// How a test context's config is set up apart from its mesh section.
         enum CtxMode {
-            /// The default config, which declares function calling.
+            /// The default config with function calling declared supported.
             Tools,
             /// The default config with function calling declared unsupported.
             NoTools,
@@ -20911,7 +20910,7 @@ mod tests {
             let app = AppState::test_with(|config| {
                 config.mesh = mesh;
                 match mode {
-                    CtxMode::Tools => {}
+                    CtxMode::Tools => config.function_calling_support = true,
                     CtxMode::NoTools => config.function_calling_support = false,
                     CtxMode::Chat(prefix) => {
                         config.command_prefix = prefix;
@@ -25738,10 +25737,13 @@ mod tests {
                     .with_capture();
                 env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig {
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
+                        MeshConfig {
                             enabled: true,
                             ..private_config(addr.port())
-                        });
+                        },
+                    );
                     ctx.session = Some(Session::default());
 
                     autostart(&mut ctx).await.unwrap();
@@ -28183,13 +28185,16 @@ mod tests {
                     .with_capture();
                 env.run(async {
                     let closed = closed_port().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig {
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
+                        MeshConfig {
                             interfaces: vec![MeshInterface::Private {
                                 host: "127.0.0.1".to_string(),
                                 port: closed,
                             }],
                             ..MeshConfig::default()
-                        });
+                        },
+                    );
                     ctx.session = Some(Session::default());
 
                     let err = refusal(&mut ctx, ".mesh on").await;
@@ -28375,7 +28380,9 @@ mod tests {
                 env.run(async {
                     let closed = closed_port().await;
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig {
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
+                        MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
                                     host: "127.0.0.2".to_string(),
@@ -28387,7 +28394,8 @@ mod tests {
                                 },
                             ],
                             ..MeshConfig::default()
-                        });
+                        },
+                    );
                     ctx.session = Some(Session::default());
                     let label = format!("private 127.0.0.2:{closed}");
 
@@ -28535,7 +28543,9 @@ mod tests {
                 env.run(async {
                     let (entry, endpoint) = absent_local_entry(closed_port().await);
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig {
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
+                        MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
                                     host: "127.0.0.1".to_string(),
@@ -28544,7 +28554,8 @@ mod tests {
                                 entry,
                             ],
                             ..MeshConfig::default()
-                        });
+                        },
+                    );
                     ctx.session = Some(Session::default());
                     let idle = Arc::new(Recording::default());
                     ctx.app.mesh.set_idle(idle.clone());
@@ -28701,7 +28712,9 @@ mod tests {
                     let relay_label = format!("private 127.0.0.1:{}", addr.port());
                     let idle = Arc::new(Recording::default());
                     let (entry, endpoint) = absent_local_entry(closed_port().await);
-                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig {
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
+                        MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
                                     host: "127.0.0.1".to_string(),
@@ -28710,7 +28723,8 @@ mod tests {
                                 entry,
                             ],
                             ..MeshConfig::default()
-                        });
+                        },
+                    );
                     ctx.session = Some(Session::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let stderr_before = stderr_lines().len();
@@ -28833,10 +28847,13 @@ mod tests {
                         vec![relay.clone(), first.clone(), second.clone()],
                         vec![first.clone(), second.clone()],
                     ] {
-                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig {
+                        let mut ctx = test_ctx(
+                            CtxMode::Tools,
+                            MeshConfig {
                                 interfaces,
                                 ..MeshConfig::default()
-                            });
+                            },
+                        );
                         ctx.session = Some(Session::default());
                         let before = stdout_lines().len();
 
@@ -59923,8 +59940,8 @@ mod tests {
             #[serial]
             fn forget_reaches_the_records_on_disk_while_the_mesh_and_the_memory_are_off() {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
@@ -59961,8 +59978,8 @@ mod tests {
             #[serial]
             fn forget_accepts_a_prefix_of_a_remembered_identity_while_the_mesh_is_off() {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
@@ -60006,8 +60023,8 @@ mod tests {
             #[serial]
             fn forget_runs_on_an_unvalidated_config_while_the_mesh_is_off() {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let mut ctx = test_ctx(
@@ -60045,8 +60062,8 @@ mod tests {
             #[serial]
             fn forget_with_nothing_remembered_says_so_and_asks_nothing() {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let short_a = short(ID_A);
 
@@ -60124,8 +60141,8 @@ mod tests {
             #[serial]
             fn forget_fails_closed_when_the_stores_directory_cannot_be_listed() {
                 let _env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
                 fs::create_dir_all(stores.parent().unwrap()).unwrap();
@@ -60211,8 +60228,8 @@ mod tests {
 
                 install_log_collector();
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
@@ -60311,8 +60328,8 @@ mod tests {
                 #[serial]
                 fn forget_does_not_claim_a_thread_forgotten_that_a_refusing_store_still_holds() {
                     let env = MeshTestEnv::new(TAG)
-                        .with_capture()
-                        .with_script(prompt_script::install(&[]));
+                        .with_script(prompt_script::install(&[]))
+                        .with_capture();
                     let cache_dir = MeshPaths::from_env().cache_dir;
                     seed(&cache_dir);
                     let second = cache_dir.join("mesh").join("envoy-sessions").join("inst-b");
@@ -60388,8 +60405,8 @@ mod tests {
                 fn forget_of_a_thread_and_of_all_name_what_a_refusing_store_kept_and_their_own_remedy()
                  {
                     let env = MeshTestEnv::new(TAG)
-                        .with_capture()
-                        .with_script(prompt_script::install(&[]));
+                        .with_script(prompt_script::install(&[]))
+                        .with_capture();
                     let cache_dir = MeshPaths::from_env().cache_dir;
                     seed(&cache_dir);
                     let second = cache_dir.join("mesh").join("envoy-sessions").join("inst-b");
@@ -60484,8 +60501,8 @@ mod tests {
             fn forget_all_drops_an_unindexed_record_file_that_a_dry_run_and_an_identity_scope_leave()
              {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let second = cache_dir.join("mesh").join("envoy-sessions").join("inst-b");
@@ -60557,8 +60574,8 @@ mod tests {
             fn a_store_whose_index_cannot_be_read_is_named_and_all_empties_it_unread_while_an_identity_scope_leaves_it()
              {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let third = cache_dir.join("mesh").join("envoy-sessions").join("inst-c");
@@ -60658,8 +60675,8 @@ mod tests {
             #[serial]
             fn forget_all_reaches_a_store_that_holds_only_a_record_file_no_index_names() {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
                 let orphan_only = stores.join("inst-z");
@@ -60719,8 +60736,8 @@ mod tests {
             #[serial]
             fn forget_of_an_identity_nothing_is_remembered_of_names_the_store_it_could_not_read() {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let third = cache_dir.join("mesh").join("envoy-sessions").join("inst-c");
                 fs::create_dir_all(&third).unwrap();
@@ -60769,8 +60786,8 @@ mod tests {
             #[serial]
             fn forget_all_empties_stores_that_are_only_unreadable_and_joins_three_subjects() {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
                 let with_record = stores.join("inst-c");
@@ -60872,8 +60889,8 @@ mod tests {
             fn forgetting_one_thread_leaves_an_unreadable_store_and_says_so_after_the_forgot_line()
             {
                 let env = MeshTestEnv::new(TAG)
-                    .with_capture()
-                    .with_script(prompt_script::install(&[]));
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let third = cache_dir.join("mesh").join("envoy-sessions").join("inst-c");
@@ -60944,8 +60961,8 @@ mod tests {
                 #[serial]
                 fn forget_all_neither_lists_nor_empties_a_store_behind_a_symlink() {
                     let env = MeshTestEnv::new(TAG)
-                        .with_capture()
-                        .with_script(prompt_script::install(&[]));
+                        .with_script(prompt_script::install(&[]))
+                        .with_capture();
                     let cache_dir = MeshPaths::from_env().cache_dir;
                     seed(&cache_dir);
                     let stores = cache_dir.join("mesh").join("envoy-sessions");
