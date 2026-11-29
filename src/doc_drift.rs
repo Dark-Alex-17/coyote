@@ -1638,9 +1638,8 @@ fn trust_label_list_hits(label: &str, section: &str) -> Vec<String> {
         return vec![format!("{label}: does not say {lead:?}")];
     };
     let mut listed: Vec<&str> = rest
-        .split(';')
-        .next()
-        .unwrap_or_default()
+        .split_once(';')
+        .map_or(rest, |(head, _)| head)
         .split(", ")
         .map(|cell| unbacktick(cell).unwrap_or(cell))
         .collect();
@@ -2885,8 +2884,7 @@ fn the_commands_and_deployment_pages_quote_the_interface_states_config_show_prin
     let states = interface_states();
     let page = states.join("\n\n");
     assert_eq!(phrase_hits("fixture", &page, &states), Vec::<String>::new());
-    // `connected` and `connecting` begin other rows, so dropping either alone leaves it
-    // said.
+    // `connecting` begins `connecting, retrying: ...`, so dropping it alone leaves it said.
     let begins_another = |state: &str| {
         states
             .iter()

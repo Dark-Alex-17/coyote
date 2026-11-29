@@ -4131,22 +4131,23 @@ mod key_change_prefix_tests {
     }
 }
 
-/// Both presence-collision lines: the session's old key. These fragments keep the
-/// unrendered `.` command prefix, which rendering respells.
+/// Both presence-collision lines: the session's old key.
 pub(crate) const PRESENCE_HEARD_UNDER: &str = "was heard under the key of user";
 /// Both presence-collision lines: the key the session now presents.
 pub(crate) const PRESENCE_NOW_PRESENTED: &str = "is now presented under the key of user";
 /// Both presence-collision lines: why no record changes.
 pub(crate) const PRESENCE_NOTHING_MARKED: &str =
     "no record carries the session, so nothing is marked";
-/// Both presence-collision lines: the hint to block the new key.
+/// Both presence-collision lines: the hint to block the new key, with the unrendered `.`
+/// command prefix that rendering respells.
 pub(crate) const PRESENCE_BLOCK_HINT: &str = "otherwise .mesh access block";
 /// The served presence-collision warning: why the session is still served.
 pub(crate) const PRESENCE_SERVED: &str =
     "is served while it asks because collision_protection is off";
 /// The refused presence-collision error: the session's outcome.
 pub(crate) const PRESENCE_REFUSED: &str = "is refused when it asks";
-/// The refused presence-collision error: the hint to trust the new session.
+/// The refused presence-collision error: the hint to trust the new session, with the
+/// unrendered `.` command prefix that rendering respells.
 pub(crate) const PRESENCE_TRUST_HINT: &str = "run .mesh access trust";
 
 /// The line a collision found only in the peer table earns. No record carries the
