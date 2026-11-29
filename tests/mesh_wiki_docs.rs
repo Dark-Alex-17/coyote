@@ -325,16 +325,6 @@ fn the_spec_repository_link_appears_before_the_first_section_heading_on_the_page
     }
 }
 
-/// A graph agent's chat turn never declares the mesh tools for a built-in agent.
-#[test]
-fn a_graph_session_chat_turn_excludes_built_in_agents_from_the_mesh_tools() {
-    let chat_turn = fn_body("src/graph/session_turn.rs", "chat_tool_declarations");
-    assert!(
-        chat_turn.contains("&& !ctx.agent.as_ref().is_some_and(Agent::is_builtin)"),
-        "chat_tool_declarations does not exclude built-in agents"
-    );
-}
-
 mod request_bad_path_tests {
     use super::*;
 

@@ -1024,17 +1024,19 @@ fn phrase_hits(label: &str, text: &str, needles: &[String]) -> Vec<String> {
     hits
 }
 
-/// Holds `phrase_hits` to a page made of `needles`: no hit, then exactly the first
-/// needle's once its last character is cut.
+/// Holds `phrase_hits` to a page made of `needles`: no hit, then, for each needle
+/// in turn, exactly that needle's once its last character is cut.
 fn assert_phrase_fixture(needles: &[String]) {
     let page = needles.join("\n\n");
     assert_eq!(phrase_hits("fixture", &page, needles), Vec::<String>::new());
-    let mut cut = needles[0].clone();
-    cut.pop();
-    assert_eq!(
-        phrase_hits("fixture", &page.replacen(&needles[0], &cut, 1), needles),
-        [format!("fixture: does not say {:?}", needles[0])]
-    );
+    for needle in needles {
+        let mut cut = needle.clone();
+        cut.pop();
+        assert_eq!(
+            phrase_hits("fixture", &page.replacen(needle, &cut, 1), needles),
+            [format!("fixture: does not say {needle:?}")]
+        );
+    }
 }
 
 /// The line and cells of `tool`'s row in the first table of `page` headed `Tool`.
@@ -2092,6 +2094,12 @@ fn the_commands_page_shows_the_card_s_advertised_lines_as_the_code_renders_them(
     ] {
         assert!(lines.contains(&line.as_str()), "{rendered}");
     }
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("session: ") || line.starts_with("user: ")),
+        "a peer-advertised name shows under the bare key: {rendered}"
+    );
     let session = ADVERTISED_SESSION_LABEL
         .strip_suffix(": ")
         .expect("the advertised label ends with a colon and a space");
@@ -2438,4 +2446,84 @@ fn number_words_spell_the_counts_the_pages_use() {
     assert_eq!(with_thousands(4_000), "4,000");
     assert_eq!(with_thousands(1_234_567), "1,234,567");
     assert_eq!(with_thousands(999), "999");
+}
+
+#[cfg(unix)]
+mod chat_turn {
+    use super::*;
+
+    use indexmap::IndexMap;
+    use serial_test::serial;
+
+    use crate::client::{Model, ModelData};
+    use crate::config::{
+        Agent, AgentConfig, AppState, RESERVED_AGENT_NAMES, RequestContext, WorkingMode,
+    };
+    use crate::graph::session_turn::chat_tool_declarations;
+    use crate::graph::types::{ChatBlock, SessionBlock};
+    use crate::testing::TestConfigDirGuard;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_graph_chat_turn_takes_the_mesh_tools_from_the_global_mesh_and_never_for_a_built_in_agent()
+     {
+        let _guard = TestConfigDirGuard::new("doc-drift-chat-turn");
+        let started = crate::mesh::test_support::started_runtime("doc-drift-chat-turn").await;
+        let mut ctx = RequestContext::new(
+            AppState::test_with(|config| config.mesh.enabled = true),
+            WorkingMode::Cmd,
+        );
+        let mut data = ModelData::new("fc-model");
+        data.supports_function_calling = true;
+        let model = Model::from_config("openai", &[data]).remove(0);
+        let block = SessionBlock {
+            expose: vec![],
+            route: None,
+            chat: ChatBlock {
+                model: None,
+                instructions: Some("hi".to_string()),
+                memory: false,
+                tools: vec![],
+                agent: None,
+                variables: IndexMap::new(),
+            },
+        };
+        let with_mesh_pool = |name: &str| {
+            let mut agent = Agent::test_new(AgentConfig {
+                name: name.to_string(),
+                ..Default::default()
+            });
+            agent.functions_mut().append_mesh_functions();
+            agent
+        };
+        let mesh_names = |ctx: &mut RequestContext| -> Vec<String> {
+            chat_tool_declarations(ctx, &block, &model)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|declaration| declaration.name)
+                .filter(|name| name.starts_with(MESH_FUNCTION_PREFIX))
+                .collect()
+        };
+        let mesh_tools: Vec<String> = mesh_function_declarations()
+            .into_iter()
+            .map(|declaration| declaration.name)
+            .collect();
+
+        ctx.agent = Some(with_mesh_pool("doc-drift-graph"));
+        assert_eq!(mesh_names(&mut ctx), Vec::<String>::new(), "mesh off");
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        assert_eq!(mesh_names(&mut ctx), mesh_tools, "mesh on");
+
+        ctx.agent = Some(with_mesh_pool(RESERVED_AGENT_NAMES[0]));
+        assert_eq!(
+            mesh_names(&mut ctx),
+            Vec::<String>::new(),
+            "a built-in agent's chat turn, mesh on"
+        );
+
+        ctx.agent = Some(with_mesh_pool("doc-drift-graph"));
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        assert_eq!(mesh_names(&mut ctx), Vec::<String>::new(), "mesh off again");
+        started.relay_handle.abort();
+    }
 }
