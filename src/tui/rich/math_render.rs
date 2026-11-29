@@ -16,12 +16,12 @@ use unicode_width::UnicodeWidthStr;
 /// The most TeX a formula may have before it is shown as source without
 /// trying to draw it. The backend's parser recurses, and a stack overflow
 /// cannot be caught the way a panic can.
-const MAX_TEX_BYTES: usize = 4096;
+pub(super) const MAX_TEX_BYTES: usize = 4096;
 
 /// The deepest braces may nest before a formula is shown as source. The
 /// backend's layout time grows steeply with depth (a thousand nested
 /// superscripts take seconds), and it runs on the draw path.
-const MAX_NESTING: usize = 32;
+pub(super) const MAX_NESTING: usize = 32;
 
 /// The most constructs that nest what follows them a formula may have:
 /// fractions, roots, `^`, `_`, `(` and `{`. Without braces the backend

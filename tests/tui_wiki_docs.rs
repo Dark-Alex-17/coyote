@@ -1413,7 +1413,8 @@ fn edited_texts(wiki: &Path) -> Vec<(String, String)> {
 
 /// `text` with the contents of fenced code blocks and inline code spans of
 /// any backtick length blanked out, one output line per input line so line
-/// numbers still match.
+/// numbers still match. An unclosed fence panics, as it would otherwise
+/// blank out the rest of the page and let it pass unchecked.
 fn prose_outside_code(text: &str) -> String {
     let mut out = Vec::new();
     let mut fenced = false;
@@ -1444,6 +1445,7 @@ fn prose_outside_code(text: &str) -> String {
         prose.push_str(rest);
         out.push(prose);
     }
+    assert!(!fenced, "a code fence is not closed in:\n{text}");
     out.join("\n")
 }
 
@@ -1473,6 +1475,12 @@ fn prose_outside_code_keeps_only_prose() {
     assert!(!ascii("```\nx\u{b2}\n```\nafter \u{2014}"));
     assert!(!ascii("an open ` tick then x\u{b2}"));
     assert_eq!(prose_outside_code("a\n```\nb\n```\nc"), "a\n\n\n\nc");
+}
+
+#[test]
+#[should_panic(expected = "a code fence is not closed")]
+fn prose_outside_code_refuses_an_unclosed_fence() {
+    prose_outside_code("before\n```\nx\u{b2} \u{2014}\nafter");
 }
 
 /// Non-ASCII characters in prose outside code, task or plan ids and planning

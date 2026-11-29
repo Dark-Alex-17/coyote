@@ -4,6 +4,7 @@
 //! formula with a command this does not know is not written out at all,
 //! so the caller can draw it another way or show its source.
 
+use super::math_render::MAX_NESTING;
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -271,38 +272,131 @@ const SUBSCRIPTS: &[(char, char)] = &[
     ('x', 'ₓ'),
 ];
 
+/// Characters that keep a fraction or root apart from what is on either
+/// side of it: operators, relations and arrows.
+const OPERATORS: &str = "+-=<>,;:≡∼≃≅∝·÷±∓∗⋆∘∙⊕⊗∈∉∋⊂⊆⊃⊇∪∩∖∧∨¬≤≥≠≈≪≫×→←↔⇒⇐⇔↦↑↓"; // debris-exempt
+
+/// Delimiters that keep a fraction or root apart from what comes before
+/// it, and after it.
+const OPENING: &str = "([{⟨⌊⌈|‖";
+const CLOSING: &str = ")]}⟩⌋⌉|‖";
+
 /// `tex` written out on one line, or None when it holds a command this
 /// does not know or does not parse. A run of whitespace is one space, as
-/// the formula is read in a sentence.
+/// the formula is read in a sentence. Callers hold `tex` to
+/// [`super::math_render`]'s caps first; this only bounds its own
+/// recursion.
 pub(crate) fn to_unicode(tex: &str) -> Option<String> {
     let mut parser = Parser {
         chars: tex.chars().peekable(),
+        depth: 0,
     };
-    let line = parser.sequence(false)?;
+    let line = parser.sequence(false)?.text;
     let line = line.trim();
     (!line.is_empty() && !line.contains(['\\', '\n'])).then(|| line.to_string())
 }
 
+/// Written-out text, and whether it is a fraction or root, which reads
+/// as part of an atom right beside it unless it is put in parentheses.
+struct Piece {
+    text: String,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Fraction,
+    Root,
+}
+
+impl Piece {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: Kind::Plain,
+        }
+    }
+
+    /// `pieces` in a row, each fraction or root in parentheses when an
+    /// atom is right beside it. A row of just one fraction or root is
+    /// one itself, so a group around it is grouped against its own
+    /// neighbours.
+    fn joined(pieces: Vec<Piece>) -> Self {
+        let filled: Vec<Piece> = pieces.into_iter().filter(|p| !p.text.is_empty()).collect();
+        let mut solid = filled.iter().filter(|p| !p.text.trim().is_empty());
+        if let (Some(only), None) = (solid.next(), solid.next())
+            && only.kind != Kind::Plain
+        {
+            return Self {
+                text: only.text.clone(),
+                kind: only.kind,
+            };
+        }
+        let mut text = String::new();
+        for (at, piece) in filled.iter().enumerate() {
+            let crowded = piece.kind != Kind::Plain
+                && (at.checked_sub(1).is_some_and(|before| {
+                    filled[before]
+                        .text
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !separates(c, OPENING))
+                }) || filled.get(at + 1).is_some_and(|after| {
+                    after
+                        .text
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !separates(c, CLOSING))
+                }));
+            if crowded {
+                text.push('(');
+                text.push_str(&piece.text);
+                text.push(')');
+            } else {
+                text.push_str(&piece.text);
+            }
+        }
+        Self::plain(text)
+    }
+}
+
+/// Whether `c` beside a fraction or root keeps it apart: whitespace, an
+/// operator, or one of `delimiters`, the ones that face it.
+fn separates(c: char, delimiters: &str) -> bool {
+    c.is_whitespace() || OPERATORS.contains(c) || delimiters.contains(c)
+}
+
 struct Parser<'a> {
     chars: Peekable<Chars<'a>>,
+    depth: usize,
 }
 
 impl Parser<'_> {
     /// The tokens up to the end of the formula, or up to and past the `}`
     /// that closes the group when `in_group`.
-    fn sequence(&mut self, in_group: bool) -> Option<String> {
-        let mut out = String::new();
+    fn sequence(&mut self, in_group: bool) -> Option<Piece> {
+        let mut pieces: Vec<Piece> = Vec::new();
         loop {
             match self.chars.peek().copied() {
-                None => return (!in_group).then_some(out),
+                None if in_group => return None,
+                None => break,
                 Some('}') => {
                     self.chars.next();
-                    return in_group.then_some(out);
+                    if !in_group {
+                        return None;
+                    }
+                    break;
                 }
                 Some(c) if c.is_whitespace() => {
                     self.skip_whitespace();
-                    if !out.ends_with(' ') {
-                        out.push(' ');
+                    let spaced = pieces
+                        .iter()
+                        .rev()
+                        .find(|p| !p.text.is_empty())
+                        .is_some_and(|p| p.text.ends_with(' '));
+                    if !spaced {
+                        pieces.push(Piece::plain(" "));
                     }
                 }
                 Some(script @ ('^' | '_')) => {
@@ -312,28 +406,43 @@ impl Parser<'_> {
                     } else {
                         SUBSCRIPTS
                     };
-                    out.push_str(&scripted(script, &self.script_argument()?, map));
+                    let argument = self.script_argument()?;
+                    pieces.push(Piece::plain(scripted(script, &argument.text, map)));
                 }
-                Some(_) => out.push_str(&self.atom()?),
+                Some(_) => pieces.push(self.atom()?),
             }
         }
+        Some(Piece::joined(pieces))
     }
 
     /// One group, command or character.
-    fn atom(&mut self) -> Option<String> {
+    fn atom(&mut self) -> Option<Piece> {
         match self.chars.next()? {
-            '{' => self.sequence(true),
-            '\\' => self.command(),
+            '{' => self.nested(|parser| parser.sequence(true)),
+            '\\' => self.nested(Self::command),
             '}' | '^' | '_' | '&' | '#' | '%' => None,
-            '~' => Some(" ".to_string()),
+            '~' => Some(Piece::plain(" ")),
             c if c.is_control() => None,
-            c => Some(c.to_string()),
+            c => Some(Piece::plain(c)),
         }
+    }
+
+    /// What `read` gives one level deeper, or None past the deepest the
+    /// caps let braces nest. Font commands nest without braces, so the
+    /// caps alone do not bound how deep this recurses.
+    fn nested(&mut self, read: impl FnOnce(&mut Self) -> Option<Piece>) -> Option<Piece> {
+        if self.depth >= MAX_NESTING {
+            return None;
+        }
+        self.depth += 1;
+        let piece = read(self);
+        self.depth -= 1;
+        piece
     }
 
     /// What a script applies to: the atom right after it. A blank there
     /// is refused, as `_` before a space is more often prose than TeX.
-    fn script_argument(&mut self) -> Option<String> {
+    fn script_argument(&mut self) -> Option<Piece> {
         if self.chars.peek().is_none_or(|c| c.is_whitespace()) {
             return None;
         }
@@ -341,7 +450,7 @@ impl Parser<'_> {
     }
 
     /// A command's argument, which TeX lets whitespace come before.
-    fn argument(&mut self) -> Option<String> {
+    fn argument(&mut self) -> Option<Piece> {
         self.skip_whitespace();
         self.atom()
     }
@@ -351,48 +460,55 @@ impl Parser<'_> {
     }
 
     /// The command after a backslash, with its arguments.
-    fn command(&mut self) -> Option<String> {
+    fn command(&mut self) -> Option<Piece> {
         let mut name = String::new();
         while let Some(letter) = self.chars.next_if(char::is_ascii_alphabetic) {
             name.push(letter);
         }
         if name.is_empty() {
             return match self.chars.next()? {
-                ',' | ':' | ';' | ' ' => Some(" ".to_string()),
-                '!' => Some(String::new()),
-                '|' => Some("‖".to_string()),
-                c @ ('{' | '}' | '_' | '%' | '$' | '&' | '#') => Some(c.to_string()),
+                ',' | ':' | ';' | ' ' => Some(Piece::plain(" ")),
+                '!' => Some(Piece::plain("")),
+                '|' => Some(Piece::plain("‖")),
+                c @ ('{' | '}' | '_' | '%' | '$' | '&' | '#') => Some(Piece::plain(c)),
                 _ => None,
             };
         }
         match name.as_str() {
             "frac" | "dfrac" | "tfrac" => {
-                let over = self.argument()?;
-                let under = self.argument()?;
-                Some(format!(
-                    "{}/{}",
-                    parenthesised(&over),
-                    parenthesised(&under)
-                ))
+                let over = self.argument()?.text;
+                let under = self.argument()?.text;
+                Some(Piece {
+                    text: format!(
+                        "{}/{}",
+                        parenthesised(&over, char::is_alphanumeric),
+                        parenthesised(&under, |c| c.is_ascii_digit())
+                    ),
+                    kind: Kind::Fraction,
+                })
             }
             "sqrt" => {
                 self.skip_whitespace();
                 if self.chars.peek() == Some(&'[') {
                     return None;
                 }
-                Some(format!("√{}", parenthesised(&self.argument()?)))
+                let argument = self.argument()?.text;
+                Some(Piece {
+                    text: format!("√{}", parenthesised(&argument, |c| c.is_ascii_digit())),
+                    kind: Kind::Root,
+                })
             }
-            "text" => self.text(),
+            "text" => self.text().map(Piece::plain),
             "mathrm" | "mathbf" | "mathit" | "operatorname" => self.argument(),
             "left" | "right" => {
                 self.skip_whitespace();
                 self.chars.next_if_eq(&'.');
-                Some(String::new())
+                Some(Piece::plain(""))
             }
             name => SYMBOLS
                 .iter()
                 .find(|(command, _)| *command == name)
-                .map(|(_, text)| text.to_string()),
+                .map(|(_, text)| Piece::plain(*text)),
         }
     }
 
@@ -418,10 +534,12 @@ impl Parser<'_> {
     }
 }
 
-/// `part` in parentheses when it is more than one letter or number, so
-/// `a+b` over `c` reads `(a+b)/c` rather than `a+b/c`.
-fn parenthesised(part: &str) -> String {
-    let compound = part.chars().count() > 1 && !part.chars().all(char::is_alphanumeric);
+/// `part` in parentheses when it is more than one character and not all
+/// of them may stand bare, so `a+b` over `c` reads `(a+b)/c` rather than
+/// `a+b/c`. A numerator of letters and numbers stays bare (`ab/c`), but a
+/// denominator or a root's argument only as a number (`1/(2x)`, `√12`).
+fn parenthesised(part: &str, bare: impl Fn(char) -> bool) -> String {
+    let compound = part.chars().count() > 1 && !part.chars().all(bare);
     if compound {
         format!("({part})")
     } else {
@@ -448,6 +566,7 @@ fn scripted(marker: char, argument: &str, map: &[(char, char)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::rich::math_render::MAX_TEX_BYTES;
 
     #[test]
     fn the_common_formulas_are_written_out() {
@@ -502,19 +621,43 @@ mod tests {
         }
     }
 
-    /// A fraction's part and a root's argument are in parentheses when
-    /// they are more than one letter or number.
+    /// A numerator is in parentheses unless it is letters and numbers, a
+    /// denominator and a root's argument unless they are one character
+    /// or a number. A fraction or root is in parentheses when an atom is
+    /// right beside it, but not beside a space, an operator or a
+    /// delimiter that faces it.
     #[test]
     fn compound_parts_are_parenthesised() {
         for (tex, line) in [
             ("\\frac{12}{n}", "12/n"),
+            ("\\frac{ab}{c}", "ab/c"),
+            ("\\frac{1}{12}", "1/12"),
             ("\\frac 1 2", "1/2"),
             ("\\frac12", "1/2"),
             ("\\frac{1}{x+1}", "1/(x+1)"),
+            ("\\frac{1}{2x}", "1/(2x)"),
+            ("\\frac{v}{2m}", "v/(2m)"),
             ("\\frac{\\alpha}{2}", "α/2"),
             ("\\sqrt{x^2+1}", "√(x²+1)"),
             ("\\sqrt x", "√x"),
+            ("\\sqrt{2x}", "√(2x)"),
             ("\\frac{\\sqrt{2}}{2}", "(√2)/2"),
+            ("\\frac{\\frac{a}{b}}{c}", "(a/b)/c"),
+            ("\\frac{1}{2}mv^2", "(1/2)mv²"),
+            ("2\\frac{1}{2}", "2(1/2)"),
+            ("\\frac{a}{b}\\frac{c}{d}", "(a/b)(c/d)"),
+            ("\\sqrt{2}x", "(√2)x"),
+            ("\\frac{a}{b}^2", "(a/b)²"),
+            ("{\\frac12}x", "(1/2)x"),
+            ("\\mathrm{\\frac12}x", "(1/2)x"),
+            ("1/\\frac{a}{b}", "1/(a/b)"),
+            ("(x)\\frac{a}{b}", "(x)(a/b)"),
+            ("\\frac{a}{b}(x)", "(a/b)(x)"),
+            ("x = \\frac{a}{b} + 1", "x = a/b + 1"),
+            ("a\\le\\frac{1}{2}", "a≤1/2"), // debris-exempt
+            ("\\frac{1}{2}\\,x", "1/2 x"),
+            ("\\left(\\frac{a}{b}\\right)", "(a/b)"),
+            ("|\\frac{a}{b}|", "|a/b|"),
         ] {
             assert_eq!(to_unicode(tex).as_deref(), Some(line), "{tex}");
         }
@@ -531,7 +674,6 @@ mod tests {
             ("\\mathrm{d}x", "dx"),
             ("\\mathbf{v}", "v"),
             ("\\operatorname{sgn} x", "sgn x"),
-            ("\\left(\\frac{a}{b}\\right)", "(a/b)"),
             ("\\left. x \\right|", "x |"),
             ("\\{ a \\}", "{ a }"),
             ("a\\qquad b", "a  b"),
@@ -579,12 +721,16 @@ mod tests {
         }
     }
 
-    /// Font commands nest without braces and are not counted by the
-    /// caps, so the most of them the size cap lets through must still be
-    /// read within a test thread's stack.
+    /// Font commands nest without braces, which the caps do not count, so
+    /// the parser stops past the deepest braces may nest rather than
+    /// overflow its stack.
     #[test]
-    fn the_longest_chain_of_font_commands_is_read() {
-        let chain = format!("{}x", "\\mathrm ".repeat(4095 / 8));
-        assert_eq!(to_unicode(&chain).as_deref(), Some("x"));
+    fn a_chain_of_font_commands_deeper_than_the_nesting_cap_is_refused() {
+        let chain = format!("{}x", "\\mathrm".repeat(MAX_TEX_BYTES / 7));
+        assert_eq!(to_unicode(&chain), None);
+        let deepest = format!("{}x", "\\mathrm ".repeat(MAX_NESTING));
+        assert_eq!(to_unicode(&deepest).as_deref(), Some("x"));
+        let deeper = format!("{}x", "\\mathrm ".repeat(MAX_NESTING + 1));
+        assert_eq!(to_unicode(&deeper), None);
     }
 }

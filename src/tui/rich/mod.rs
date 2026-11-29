@@ -6,7 +6,7 @@
 //! source with a note saying why.
 
 pub(crate) mod chart;
-pub(crate) mod inline_math;
+mod inline_math;
 pub(crate) mod math;
 pub(crate) mod math_render;
 pub(crate) mod mermaid;
