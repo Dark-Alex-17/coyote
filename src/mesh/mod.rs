@@ -386,15 +386,15 @@ fn without_verbatim_disk(path: PathBuf) -> PathBuf {
     plain.unwrap_or(path)
 }
 
-// Kept below the production code: `request/tests.rs` ends mod.rs's production text at this
-// declaration, and `schema.rs` checks that the lines above it are scanned.
+// Kept below the production code: `schema.rs` checks that the lines above it are scanned.
 #[cfg(test)]
 pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{TempDir, is_test_support_path, read_source, rust_sources};
+    use super::test_support::{TempDir, rust_sources};
     use super::*;
+    use crate::source_scan::{self, needles, production_code, production_lines};
 
     #[test]
     fn mesh_cache_dir_is_mesh_under_cache_dir() {
@@ -862,15 +862,9 @@ mod tests {
     #[test]
     fn mesh_module_never_names_the_request_ctx() {
         let sources = rust_sources();
-        // Assembled at runtime so this test's own text does not match the probes.
-        let needles = [
-            ["Request", "Context"].concat(),
-            ["request", "_context"].concat(),
-            ["crate::config::", "request", "_context"].concat(),
-        ];
         for path in &sources {
             let source = fs::read_to_string(path).unwrap();
-            for needle in &needles {
+            for needle in needles::REQUEST_CTX {
                 assert!(
                     !source.contains(needle),
                     "{} must not reference {needle}",
@@ -920,19 +914,19 @@ mod tests {
         fn card_repo_name(line: &str) -> bool {
             line.contains("\"repo\"") || line.contains("repo(") || line.contains("(\"name\"")
         }
-        // Needles assembled at runtime so this test's own text does not match them.
-        let needles: [(String, Allowed); 5] = [
-            (["COY", "M"].concat(), refused_foreign_magic),
-            (["\"coy", "ote\""].concat(), card_repo_name),
-            (["coy", "ote.mesh"].concat(), never),
-            (["coy", "ote.peer/"].concat(), never),
-            (["coy", "ote.knock/"].concat(), never),
+        let [aspect, peer_tag, knock_tag] = needles::PRE_SCOPE_NAMES;
+        let identifiers: [(&str, Allowed); 5] = [
+            (needles::PRE_SCOPE_MAGIC, refused_foreign_magic),
+            (needles::PRE_SCOPE_APP_NAME, card_repo_name),
+            (aspect, never),
+            (peer_tag, never),
+            (knock_tag, never),
         ];
         let mut hits = Vec::new();
         for path in &sources {
             for (index, line) in fs::read_to_string(path).unwrap().lines().enumerate() {
-                for (needle, allowed) in &needles {
-                    if line.contains(needle.as_str()) && !allowed(line) {
+                for (needle, allowed) in &identifiers {
+                    if line.contains(needle) && !allowed(line) {
                         hits.push(format!(
                             "{}:{}: spells {needle:?}",
                             path.display(),
@@ -961,11 +955,7 @@ mod tests {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sources: Vec<PathBuf> = rust_sources()
             .into_iter()
-            .filter(|path| {
-                !path.components().any(|c| c.as_os_str() == "conformance")
-                    && !is_test_support_path(path)
-                    && path.file_name().is_some_and(|name| name != "tests.rs")
-            })
+            .filter(|path| !source_scan::is_test_file(path))
             .collect();
         sources.push(src.join("function").join("mesh.rs"));
         sources.push(src.join("repl").join("mesh.rs"));
@@ -975,7 +965,7 @@ mod tests {
         let mut inbox_removals = Vec::new();
         let mut repl_removals = Vec::new();
         for path in &sources {
-            for (index, line) in production_code(&read_source(path)).iter().enumerate() {
+            for (index, line) in production_code(path).iter().enumerate() {
                 if !removals.iter().any(|call| line.contains(call)) {
                     continue;
                 }
@@ -1018,12 +1008,8 @@ mod tests {
     #[test]
     fn no_user_facing_mesh_string_carries_banned_vocabulary() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let words = [
-            ["Default", "Closed"].concat(),
-            ["record", "-less"].concat(),
-            ["told", " apart"].concat(),
-        ];
-        let hex_prefix = ["0", "x"].concat();
+        let words = needles::BANNED_WORDS;
+        let hex_prefix = needles::HEX_PREFIX;
         let names_a_code = |before: &str| {
             before
                 .strip_suffix(" (")
@@ -1031,15 +1017,15 @@ mod tests {
         };
         let bare_hex = |literal: &str| {
             literal
-                .match_indices(&hex_prefix)
+                .match_indices(hex_prefix)
                 .any(|(at, _)| !names_a_code(&literal[..at]))
         };
         let is_hit =
             |literal: &str| words.iter().any(|word| literal.contains(word)) || bare_hex(literal);
-        let code_in_parens = ["{name} (", hex_prefix.as_str(), "{:02x})"].concat();
+        let code_in_parens = needles::CODE_IN_PARENS.to_string();
         let flagged = [
             format!("x {} y", words[0]),
-            words[1].clone(),
+            words[1].to_string(),
             format!("not {}", words[2]),
             format!("code {hex_prefix}1f"),
         ];
@@ -1074,14 +1060,14 @@ mod tests {
             src.join("repl").join("mesh.rs"),
             src.join("function").join("mesh.rs"),
         ] {
-            scan(&path, 1, &production_code(&read_source(&path)));
+            scan(&path, 1, &production_code(&path));
         }
         let display_headers = ["impl fmt::Display for ", "impl std::fmt::Display for "];
         for path in rust_sources()
             .into_iter()
-            .filter(|path| !is_test_support_path(path))
+            .filter(|path| !source_scan::is_test_file(path))
         {
-            let lines = production_code(&read_source(&path));
+            let lines = production_code(&path);
             let mut at = 0;
             while at < lines.len() {
                 let opens_display = display_headers
@@ -1186,10 +1172,10 @@ mod tests {
     /// Files the scan reads selectively: a file listed here is scanned only at the log
     /// invocations whose string literal mentions one of its markers, so a shared file's
     /// unrelated sinks are not swept in. The REPL completion file under config hosts the
-    /// `.mesh` completion helpers among sinks the redaction rule does not govern; its name is
-    /// assembled at runtime because the mesh module must not spell it out.
+    /// `.mesh` completion helpers among sinks the redaction rule does not govern; its name
+    /// comes from `source_scan::needles` because the mesh module must not spell it out.
     fn literal_filtered_sources() -> Vec<(PathBuf, &'static [&'static str])> {
-        let completion_file = Path::new("config").join(["request", "_context.rs"].concat());
+        let completion_file = Path::new("config").join(needles::REQUEST_CTX_FILE);
         vec![(completion_file, &[".mesh", "mesh_completion"])]
     }
 
@@ -1200,18 +1186,14 @@ mod tests {
             .find_map(|(suffix, markers)| path.ends_with(&suffix).then_some(markers))
     }
 
-    /// The files the redaction rule governs: the mesh module without its test-only files
-    /// (conformance, `tests.rs` files and `test_support`), and the mesh-facing files under
-    /// config, function and repl, plus the literal-filtered files.
+    /// The files the redaction rule governs: the mesh module without the files that are
+    /// test modules as a whole (`source_scan::is_test_file`), and the mesh-facing files
+    /// under config, function and repl, plus the literal-filtered files.
     fn redaction_scan_sources() -> Vec<PathBuf> {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sources: Vec<PathBuf> = rust_sources()
             .into_iter()
-            .filter(|path| {
-                !path.components().any(|c| c.as_os_str() == "conformance")
-                    && !is_test_support_path(path)
-                    && path.file_name().is_some_and(|name| name != "tests.rs")
-            })
+            .filter(|path| !source_scan::is_test_file(path))
             .collect();
         for entry in fs::read_dir(src.join("config")).unwrap() {
             let path = entry.unwrap().path();
@@ -1241,125 +1223,6 @@ mod tests {
         split_literals(invocation)
             .iter()
             .any(|(_, literal)| markers.iter().any(|marker| literal.contains(marker)))
-    }
-
-    /// `source` line for line, so line numbers hold, with every `#[cfg(test)]`-attributed
-    /// inline module blanked and `//` comments removed, a `//` inside a string literal kept.
-    /// Raw string literals are read as plain ones first (`plain_strings`).
-    fn production_code(source: &str) -> Vec<String> {
-        let source = plain_strings(source);
-        let mut lines: Vec<String> = source
-            .lines()
-            .map(|line| strip_line_comment(line).to_string())
-            .collect();
-        let mut at = 0;
-        while at + 1 < lines.len() {
-            let opener = &lines[at + 1];
-            let opens_test_module = lines[at] == "#[cfg(test)]"
-                && opener.trim_end().ends_with('{')
-                && (opener.starts_with("mod ") || opener.starts_with("pub(crate) mod "));
-            if !opens_test_module {
-                at += 1;
-                continue;
-            }
-            let rest = lines[at + 1..].join("\n");
-            let open = rest.find('{').unwrap();
-            let close = matching_bracket(&rest, open, (b'{', b'}'))
-                .unwrap_or_else(|| panic!("line {}: no closing brace for the test module", at + 2));
-            let end = at + 1 + rest[..=close].matches('\n').count();
-            for line in &mut lines[at..=end] {
-                line.clear();
-            }
-            at = end + 1;
-        }
-        lines
-    }
-
-    /// `source` with every raw string literal (`r"..."`, `r#"..."#`, `br"..."`) rewritten as
-    /// a plain literal of the same length: the `r` and the `#`s become spaces, and inside the
-    /// body a `"` becomes `'` and a `\` becomes `/`, so the quote-and-escape scanners below
-    /// read it as one string. Line breaks are kept, so line numbers hold.
-    fn plain_strings(source: &str) -> String {
-        let bytes = source.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut in_string = false;
-        let mut at = 0;
-        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        while at < bytes.len() {
-            let b = bytes[at];
-            if in_string {
-                if b == b'\\' && at + 1 < bytes.len() {
-                    out.extend_from_slice(&bytes[at..at + 2]);
-                    at += 2;
-                    continue;
-                }
-                in_string = b != b'"';
-            } else if b == b'\''
-                && bytes.get(at + 1) == Some(&b'\\')
-                && bytes.get(at + 3) == Some(&b'\'')
-            {
-                out.extend_from_slice(&bytes[at..at + 4]);
-                at += 4;
-                continue;
-            } else if b == b'\'' && bytes.get(at + 2) == Some(&b'\'') {
-                out.extend_from_slice(&bytes[at..at + 3]);
-                at += 3;
-                continue;
-            } else if b == b'"' {
-                in_string = true;
-            } else if b == b'r'
-                && at.checked_sub(1).is_none_or(|p| {
-                    !is_ident(bytes[p])
-                        || (matches!(bytes[p], b'b' | b'c')
-                            && p.checked_sub(1).is_none_or(|q| !is_ident(bytes[q])))
-                })
-            {
-                let hashes = bytes[at + 1..].iter().take_while(|b| **b == b'#').count();
-                if bytes.get(at + 1 + hashes) == Some(&b'"') {
-                    let body = at + 2 + hashes;
-                    let mut closer = vec![b'#'; hashes];
-                    closer.insert(0, b'"');
-                    let Some(end) = (body..bytes.len()).find(|&i| bytes[i..].starts_with(&closer))
-                    else {
-                        break;
-                    };
-                    out.extend(vec![b' '; 1 + hashes]);
-                    out.push(b'"');
-                    out.extend(bytes[body..end].iter().map(|b| match b {
-                        b'"' => b'\'',
-                        b'\\' => b'/',
-                        other => *other,
-                    }));
-                    out.push(b'"');
-                    out.extend(vec![b' '; hashes]);
-                    at = end + 1 + hashes;
-                    continue;
-                }
-            }
-            out.push(b);
-            at += 1;
-        }
-        out.extend_from_slice(&bytes[at..]);
-        String::from_utf8(out).unwrap()
-    }
-
-    /// `line` up to its first `//` outside a string literal; a `'"'` char literal does not
-    /// open one.
-    fn strip_line_comment(line: &str) -> &str {
-        let bytes = line.as_bytes();
-        let mut in_string = false;
-        let mut at = 0;
-        while at < bytes.len() {
-            match bytes[at] {
-                b'\\' if in_string => at += 1,
-                b'\'' if !in_string && bytes.get(at + 2) == Some(&b'\'') => at += 2,
-                b'"' => in_string = !in_string,
-                b'/' if !in_string && bytes.get(at + 1) == Some(&b'/') => return &line[..at],
-                _ => {}
-            }
-            at += 1;
-        }
-        line
     }
 
     /// Every log macro invocation in `lines` as (1-based line, text from the macro name to
@@ -1706,7 +1569,7 @@ mod tests {
             ),
         ];
         for (text, violations) in flagged {
-            let invocations = log_invocations(&production_code(text));
+            let invocations = log_invocations(&production_lines(text));
             assert_eq!(invocations.len(), 1, "{text}");
             assert_eq!(
                 redaction_violations(&invocations[0].1),
@@ -1748,13 +1611,13 @@ mod tests {
                 "fn a() {{\n    debug!(\"x\");\n}}\n#[cfg(test)]\n{opener}\n    debug!(\"{{content}}\");\n}}\n"
             );
             assert_eq!(
-                log_invocations(&production_code(&source)).len(),
+                log_invocations(&production_lines(&source)).len(),
                 1,
                 "{opener}"
             );
         }
         let after_helpers = "#[cfg(test)]\nmod helpers {\n    fn a() {\n        let _ = '{';\n        debug!(\"{content} }}\");\n    }\n}\n\nfn b() {\n    debug!(\"{content}\");\n}\n";
-        let invocations = log_invocations(&production_code(after_helpers));
+        let invocations = log_invocations(&production_lines(after_helpers));
         assert_eq!(
             invocations
                 .iter()
@@ -1763,11 +1626,11 @@ mod tests {
             [(10, vec!["interpolates `{content}`".to_string()])]
         );
         assert_eq!(
-            production_code("debug!(\"a // b\"); // debug!(\"{content}\")"),
+            production_lines("debug!(\"a // b\"); // debug!(\"{content}\")"),
             ["debug!(\"a // b\"); "]
         );
         assert_eq!(
-            production_code("x.replace('\"', \"'\"); // debug!(\"{content}\")"),
+            production_lines("x.replace('\"', \"'\"); // debug!(\"{content}\")"),
             ["x.replace('\"', \"'\"); "]
         );
     }
@@ -1781,7 +1644,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "line 2: no closing brace for the test module")]
     fn redaction_scanner_refuses_an_unclosed_test_module() {
-        production_code("#[cfg(test)]\nmod helpers {\n    fn a() {}\n");
+        production_lines("#[cfg(test)]\nmod helpers {\n    fn a() {}\n");
     }
 
     #[test]
@@ -1801,8 +1664,8 @@ mod tests {
             "    }\n",
             "}\n",
         );
-        assert_eq!(log_invocations(&production_code(source)).len(), 1);
-        let plain = plain_strings(source);
+        assert_eq!(log_invocations(&production_lines(source)).len(), 1);
+        let plain = source_scan::plain_strings(source);
         assert_eq!(plain.lines().count(), source.lines().count());
         assert_eq!(plain.len(), source.len());
         assert!(plain.contains(" \"plans/\";"), "{plain}");
@@ -1818,7 +1681,7 @@ mod tests {
         let filtered = Path::new("src").join(filtered);
         let unfiltered = Path::new("src/mesh/node.rs");
         let source = "fn a() {\n    warn!(\"failed to compute effective role: {err}\");\n    debug!(\"knock cache unreadable while completing `.mesh`: {err:#}\");\n    debug!(\"{}\", mesh_completion_label(err));\n    debug!(\"mesh_completion list unreadable: {}\", err);\n}\n";
-        let invocations = log_invocations(&production_code(source));
+        let invocations = log_invocations(&production_lines(source));
         assert_eq!(invocations.len(), 4);
         let scanned = |path: &Path| -> Vec<(usize, Vec<String>)> {
             invocations
@@ -1856,8 +1719,7 @@ mod tests {
         let mut repl_invocations = 0;
         let mut completion_file_invocations = 0;
         for path in &sources {
-            let source = fs::read_to_string(path).unwrap();
-            let invocations: Vec<(usize, String)> = log_invocations(&production_code(&source))
+            let invocations: Vec<(usize, String)> = log_invocations(&production_code(path))
                 .into_iter()
                 .filter(|(_, invocation)| in_scan(path, invocation))
                 .collect();

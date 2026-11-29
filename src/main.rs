@@ -18,6 +18,8 @@ mod mcp;
 mod mesh;
 mod parsers;
 mod sandbox;
+#[cfg(test)]
+mod source_scan;
 mod supervisor;
 #[cfg(test)]
 mod testing;

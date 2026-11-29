@@ -1,0 +1,1412 @@
+//! One token-aware reader of the crate's own source for the fitness tests that scan it:
+//! production code with comments and test modules removed, the comment and prose lines of
+//! a file, the planning-vocabulary and ASCII matchers, a Rust file walker and a function
+//! finder.
+//!
+//! A test module is found syntactically: an in-line `mod x { .. }` whose attributes gate it
+//! on `test`, and a whole file whose declaring parent gates its `mod x;` on `test`, which
+//! makes every module below it test code as well.
+//!
+//! The strings the scanners look for live in `needles`, and the vocabulary matchers spell
+//! theirs as plain literals. No needle scan reads them back: this file sits outside
+//! `src/mesh` and `rust_files` skips it by path. The comment scans do read this file, so
+//! a needle stays inside a string literal and never appears in a comment.
+
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+
+/// The file holding the needles, skipped by `rust_files` wherever a walk starts.
+const SCANNER_FILE: &str = "src/source_scan.rs";
+
+/// What the source scans search for, spelled once here so the scanning tests themselves
+/// never contain them.
+pub(crate) mod needles {
+    /// The REPL request context type, its module and its path: the mesh module names none.
+    pub(crate) const REQUEST_CTX: [&str; 3] = [
+        "RequestContext",
+        "request_context",
+        "crate::config::request_context",
+    ];
+    /// The REPL completion file under `src/config` that hosts the `.mesh` completion helpers.
+    pub(crate) const REQUEST_CTX_FILE: &str = "request_context.rs";
+    /// The announce magic from before the SCOPE rename.
+    pub(crate) const PRE_SCOPE_MAGIC: &str = "COYM";
+    /// The program name as a quoted string, as the old destination application spelled it.
+    pub(crate) const PRE_SCOPE_APP_NAME: &str = "\"coyote\"";
+    /// The old destination aspect and LXMF type tag prefixes.
+    pub(crate) const PRE_SCOPE_NAMES: [&str; 3] = ["coyote.mesh", "coyote.peer/", "coyote.knock/"];
+    /// Code-side coinages a user-facing mesh string must not carry.
+    pub(crate) const BANNED_WORDS: [&str; 3] = ["DefaultClosed", "record-less", "told apart"];
+    /// The prefix of a hex byte in a user-facing string.
+    pub(crate) const HEX_PREFIX: &str = "0x";
+    /// The request errors' refusal code format: a hex byte in parentheses after its name.
+    pub(crate) const CODE_IN_PARENS: &str = "{name} (0x{:02x})";
+    /// The access refusal code.
+    pub(crate) const NO_ACCESS: &str = "RefusalCode::NoAccess";
+    /// A refused request carrying the access refusal code.
+    pub(crate) const NO_ACCESS_REFUSED: &str = "RequestError::Refused(RefusalCode::NoAccess)";
+    /// Platform gates and skipped tests, none of which the fuzz harness may use.
+    pub(crate) const PLATFORM_GATES: [&str; 5] = [
+        "cfg(unix)",
+        "cfg(windows)",
+        "target_os",
+        "std::os::",
+        "#[ignore",
+    ];
+}
+
+/// A function definition `functions_named` found: its file, the 1-based line of its `fn`,
+/// and its text from the start of that line through the closing brace.
+#[derive(Debug)]
+pub(crate) struct Function {
+    pub(crate) path: PathBuf,
+    pub(crate) line: usize,
+    pub(crate) text: String,
+}
+
+/// The production code of the file at `path`, line for line: `production_lines` of its
+/// source, or every line empty when the file is itself a test module (`is_test_file`).
+pub(crate) fn production_code(path: &Path) -> Vec<String> {
+    let source = read(path);
+    if is_test_file(path) {
+        return vec![String::new(); source.lines().count()];
+    }
+    production_from(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// `source` line for line, so line numbers hold, with comments removed, raw strings read
+/// as plain ones (`plain_strings`) and every test module blanked, from the line of its
+/// gating attribute through the line of its closing brace or `;`. A test module whose
+/// closing brace is missing is a scanner fault, so it panics rather than scanning a guess.
+pub(crate) fn production_lines(source: &str) -> Vec<String> {
+    production_from(source).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn production_from(source: &str) -> Result<Vec<String>, String> {
+    let code = rewrite(source, Comments::Drop);
+    let mut lines: Vec<String> = code.lines().map(str::to_string).collect();
+    for module in test_modules(&code)? {
+        for line in &mut lines[module.lines] {
+            line.clear();
+        }
+    }
+    Ok(lines)
+}
+
+/// `source` with every raw string literal (`r"..."`, `r#"..."#`, `br"..."`) rewritten as a
+/// plain literal of the same length: the `r` and the `#`s become spaces, and inside the
+/// body a `"` becomes `'` and a `\` becomes `/`, so a quote-and-escape scanner reads it as
+/// one string. Comments and line breaks are kept.
+pub(crate) fn plain_strings(source: &str) -> String {
+    rewrite(source, Comments::Keep)
+}
+
+/// Whether the file at `path` is a test module as a whole: its declaring parent (the
+/// sibling `mod.rs`, the directory's `<dir>.rs`, or `main.rs`/`lib.rs`) gates its `mod`
+/// declaration on `test`, or the parent is itself a test file. `#[path]` is not followed.
+pub(crate) fn is_test_file(path: &Path) -> bool {
+    let Some((parent, name)) = declaring_file(path) else {
+        return false;
+    };
+    let code = rewrite(&read(&parent), Comments::Drop);
+    let modules = test_modules(&code).unwrap_or_else(|e| panic!("{}: {e}", parent.display()));
+    modules
+        .iter()
+        .any(|module| module.out_of_line && module.name == name)
+        || is_test_file(&parent)
+}
+
+/// Every `.rs` file under `roots`, each a file or a directory, in path order, without the
+/// needle file.
+pub(crate) fn rust_files(roots: &[&Path]) -> Vec<PathBuf> {
+    fn walk(path: &Path, out: &mut Vec<PathBuf>) {
+        if path.is_dir() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+                .map(|entry| entry.expect("dir entry").path())
+                .collect();
+            entries.sort();
+            for entry in entries {
+                walk(&entry, out);
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with(SCANNER_FILE) {
+            out.push(path.to_path_buf());
+        }
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        assert!(root.exists(), "{} does not exist", root.display());
+        walk(root, &mut out);
+    }
+    out
+}
+
+/// The one `fn name` with a body in the production code under `roots`. A name defined in
+/// several places is an error listing every candidate as `path:line`, so the caller
+/// narrows `roots` rather than scanning the wrong definition.
+pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, String> {
+    let mut found = Vec::new();
+    for path in rust_files(roots) {
+        let code = production_code(&path).join("\n");
+        for (line, text) in function_definitions(&code, name) {
+            found.push(Function {
+                path: path.clone(),
+                line,
+                text,
+            });
+        }
+    }
+    let shown_roots = || {
+        roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match found.len() {
+        0 => Err(format!(
+            "no `fn {name}` in the production code under {}",
+            shown_roots()
+        )),
+        1 => Ok(found.remove(0)),
+        count => Err(format!(
+            "`fn {name}` is defined {count} times under {}: {}",
+            shown_roots(),
+            found
+                .iter()
+                .map(|function| format!("{}:{}", function.path.display(), function.line))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The file declaring the module `path` holds, and that module's name. A crate root
+/// declares nothing above it.
+fn declaring_file(path: &Path) -> Option<(PathBuf, String)> {
+    let file = path.file_name()?.to_str()?;
+    let dir = path.parent()?;
+    let (module_dir, name) = match file {
+        "main.rs" | "lib.rs" => return None,
+        "mod.rs" => (dir.parent()?, dir.file_name()?.to_str()?),
+        _ => (dir, file.strip_suffix(".rs")?),
+    };
+    [
+        module_dir.join("mod.rs"),
+        module_dir.with_extension("rs"),
+        module_dir.join("main.rs"),
+        module_dir.join("lib.rs"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.as_path() != path && candidate.is_file())
+    .map(|parent| (parent, name.to_string()))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Comments {
+    Keep,
+    Drop,
+}
+
+/// `source` with raw strings made plain (see `plain_strings`) and, under `Comments::Drop`,
+/// every comment removed but its line breaks. String and char literals are tracked across
+/// lines so a `//` or `/*` inside one is not a comment.
+fn rewrite(source: &str, comments: Comments) -> String {
+    enum State {
+        Code,
+        Str,
+        RawStr(usize),
+        Block(usize),
+    }
+    let keep = comments == Comments::Keep;
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut state = State::Code;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match state {
+            State::Code => {
+                let rest = &bytes[at..];
+                if rest.starts_with(b"//") {
+                    let end = at + rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+                    if keep {
+                        out.extend_from_slice(&bytes[at..end]);
+                    }
+                    at = end;
+                } else if rest.starts_with(b"/*") {
+                    if keep {
+                        out.extend_from_slice(b"/*");
+                    }
+                    state = State::Block(1);
+                    at += 2;
+                } else if byte == b'"' {
+                    out.push(byte);
+                    state = State::Str;
+                    at += 1;
+                } else if let Some((opener, hashes)) = raw_string_opener(bytes, at) {
+                    let prefix = opener - hashes - 2;
+                    out.extend_from_slice(&bytes[at..at + prefix]);
+                    out.extend(std::iter::repeat_n(b' ', 1 + hashes));
+                    out.push(b'"');
+                    state = State::RawStr(hashes);
+                    at += opener;
+                } else if byte == b'\'' {
+                    let len = char_or_lifetime_len(source, at);
+                    out.extend_from_slice(&bytes[at..at + len]);
+                    at += len;
+                } else {
+                    out.push(byte);
+                    at += 1;
+                }
+            }
+            State::Str => {
+                let len = if byte == b'\\' && at + 1 < bytes.len() {
+                    2
+                } else {
+                    1
+                };
+                out.extend_from_slice(&bytes[at..at + len]);
+                if byte == b'"' {
+                    state = State::Code;
+                }
+                at += len;
+            }
+            State::RawStr(hashes) => {
+                if byte == b'"'
+                    && bytes[at + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
+                {
+                    out.push(b'"');
+                    out.extend(std::iter::repeat_n(b' ', hashes));
+                    state = State::Code;
+                    at += 1 + hashes;
+                } else {
+                    out.push(match byte {
+                        b'"' => b'\'',
+                        b'\\' => b'/',
+                        other => other,
+                    });
+                    at += 1;
+                }
+            }
+            State::Block(depth) => {
+                let rest = &bytes[at..];
+                let step = if rest.starts_with(b"/*") {
+                    state = State::Block(depth + 1);
+                    2
+                } else if rest.starts_with(b"*/") {
+                    state = if depth == 1 {
+                        State::Code
+                    } else {
+                        State::Block(depth - 1)
+                    };
+                    2
+                } else {
+                    1
+                };
+                if keep {
+                    out.extend_from_slice(&bytes[at..at + step]);
+                } else if byte == b'\n' {
+                    out.push(byte);
+                }
+                at += step;
+            }
+        }
+    }
+    String::from_utf8(out).expect("only ASCII bytes are rewritten or dropped whole")
+}
+
+/// Where `bytes[at]` opens a raw string (`r"`, `r#"`, `br"`, `cr##"`), the length of the
+/// opener and its hash count. A preceding identifier byte means `r` is part of a name.
+fn raw_string_opener(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    let identifier_before = at
+        .checked_sub(1)
+        .and_then(|before| bytes.get(before))
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if identifier_before {
+        return None;
+    }
+    let mut end = at;
+    if matches!(bytes[end], b'b' | b'c') {
+        end += 1;
+    }
+    if bytes.get(end) != Some(&b'r') {
+        return None;
+    }
+    end += 1;
+    let hashes = bytes[end..].iter().take_while(|b| **b == b'#').count();
+    end += hashes;
+    (bytes.get(end) == Some(&b'"')).then_some((end + 1 - at, hashes))
+}
+
+/// The length of the char literal or lifetime opened by the `'` at `at`: an escape runs
+/// to the next `'`, a single char closed by `'` is a literal, anything else is a lifetime.
+fn char_or_lifetime_len(source: &str, at: usize) -> usize {
+    let rest = &source[at + 1..];
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some('\\') => {
+            chars.next();
+            let consumed = rest.len() - chars.as_str().len();
+            match chars.as_str().find('\'') {
+                Some(close) => 1 + consumed + close + 1,
+                None => 1,
+            }
+        }
+        Some(c) if c != '\'' && chars.next() == Some('\'') => 1 + c.len_utf8() + 1,
+        _ => 1,
+    }
+}
+
+/// Which bytes of comment-free `code` belong to a string or char literal, quotes included.
+/// Raw strings must already be plain.
+fn literal_mask(code: &str) -> Vec<bool> {
+    let bytes = code.as_bytes();
+    let mut mask = vec![false; bytes.len()];
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                let start = at;
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at = (at + 1).min(bytes.len());
+                mask[start..at].fill(true);
+            }
+            b'\'' => {
+                let len = char_or_lifetime_len(code, at);
+                if len > 1 {
+                    mask[at..at + len].fill(true);
+                }
+                at += len;
+            }
+            _ => at += 1,
+        }
+    }
+    mask
+}
+
+/// The index of the `pair.1` closing the `pair.0` at `open`, outside literals.
+fn closing(bytes: &[u8], literal: &[bool], open: usize, pair: (u8, u8)) -> Option<usize> {
+    let mut depth = 0usize;
+    for at in open..bytes.len() {
+        if literal[at] {
+            continue;
+        }
+        if bytes[at] == pair.0 {
+            depth += 1;
+        } else if bytes[at] == pair.1 {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+fn skip_whitespace(code: &str, at: usize) -> usize {
+    code.len() - code[at..].trim_start().len()
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Whether `code[at..]` starts with the keyword `word`, not a longer identifier.
+fn keyword_at(code: &str, at: usize, word: &str) -> bool {
+    code[at..].starts_with(word)
+        && !code
+            .as_bytes()
+            .get(at + word.len())
+            .copied()
+            .is_some_and(is_identifier_byte)
+}
+
+/// An attribute body (between `#[` and `]`) that gates on `test`: `cfg(test)`, or an
+/// `all(..)` with `test` among its top-level predicates.
+fn is_test_cfg(attribute: &str) -> bool {
+    let compact: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(predicate) = compact
+        .strip_prefix("cfg(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    predicate == "test"
+        || predicate
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|list| list.split(',').any(|part| part == "test"))
+}
+
+/// A module gated on `test`: its name, whether it is a `mod x;` declaration, and the
+/// 0-based lines from its gating attribute through its closing brace or `;`.
+struct TestModule {
+    name: String,
+    out_of_line: bool,
+    lines: RangeInclusive<usize>,
+}
+
+/// Every module in comment-free `code` whose attributes gate it on `test`, at any
+/// indentation, with other attributes, a visibility and blank lines allowed between the
+/// gate and `mod`. A gate on any other item is not a test module.
+fn test_modules(code: &str) -> Result<Vec<TestModule>, String> {
+    let bytes = code.as_bytes();
+    let literal = literal_mask(code);
+    let line_of = |at: usize| bytes[..at].iter().filter(|b| **b == b'\n').count();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = code[from..].find("#[") {
+        let start = from + offset;
+        if literal[start] {
+            from = start + 1;
+            continue;
+        }
+        let Some(close) = closing(bytes, &literal, start + 1, (b'[', b']')) else {
+            break;
+        };
+        from = close + 1;
+        if !is_test_cfg(&code[start + 2..close]) {
+            continue;
+        }
+        let mut at = skip_whitespace(code, close + 1);
+        while code[at..].starts_with("#[") {
+            let Some(end) = closing(bytes, &literal, at + 1, (b'[', b']')) else {
+                break;
+            };
+            at = skip_whitespace(code, end + 1);
+        }
+        if keyword_at(code, at, "pub") {
+            at = skip_whitespace(code, at + "pub".len());
+            if bytes.get(at) == Some(&b'(') {
+                let Some(end) = closing(bytes, &literal, at, (b'(', b')')) else {
+                    continue;
+                };
+                at = skip_whitespace(code, end + 1);
+            }
+        }
+        if !keyword_at(code, at, "mod") {
+            continue;
+        }
+        let name_at = skip_whitespace(code, at + "mod".len());
+        let name_len = bytes[name_at..]
+            .iter()
+            .take_while(|b| is_identifier_byte(**b))
+            .count();
+        let after_name = skip_whitespace(code, name_at + name_len);
+        let end = match bytes.get(after_name) {
+            Some(b';') => after_name,
+            Some(b'{') => closing(bytes, &literal, after_name, (b'{', b'}')).ok_or_else(|| {
+                format!(
+                    "line {}: no closing brace for the test module",
+                    line_of(after_name) + 1
+                )
+            })?,
+            _ => continue,
+        };
+        found.push(TestModule {
+            name: code[name_at..name_at + name_len].to_string(),
+            out_of_line: bytes[end] == b';',
+            lines: line_of(start)..=line_of(end),
+        });
+        from = end + 1;
+    }
+    Ok(found)
+}
+
+/// (1-based line, text) of each `fn name` with a body in `code`, the text running from the
+/// start of the `fn` line through the closing brace. A bodiless declaration ends in `;`
+/// outside the signature's parentheses and brackets and is skipped.
+fn function_definitions(code: &str, name: &str) -> Vec<(usize, String)> {
+    let bytes = code.as_bytes();
+    let literal = literal_mask(code);
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("fn ") {
+        let word_start = at
+            .checked_sub(1)
+            .is_none_or(|before| !is_identifier_byte(bytes[before]));
+        if literal[at] || !word_start {
+            continue;
+        }
+        let name_at = skip_whitespace(code, at + 2);
+        if !code[name_at..].starts_with(name) {
+            continue;
+        }
+        let after_name = skip_whitespace(code, name_at + name.len());
+        if !matches!(bytes.get(after_name), Some(b'(' | b'<')) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let body = (after_name..bytes.len()).find(|&index| {
+            if literal[index] {
+                return false;
+            }
+            match bytes[index] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'{' | b';' => return depth == 0,
+                _ => {}
+            }
+            false
+        });
+        let Some(open) = body.filter(|open| bytes[*open] == b'{') else {
+            continue;
+        };
+        let Some(close) = closing(bytes, &literal, open, (b'{', b'}')) else {
+            continue;
+        };
+        let line_start = code[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let line = code[..at].matches('\n').count() + 1;
+        out.push((line, code[line_start..=close].to_string()));
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Flavour {
+    Plain,
+    Python,
+    PowerShell,
+}
+
+enum Class {
+    Rust,
+    Hash(Flavour),
+    Markdown,
+    Opaque,
+}
+
+fn class_of(path: &str) -> Class {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name == "Dockerfile" {
+        return Class::Hash(Flavour::Plain);
+    }
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("rs") => Class::Rust,
+        Some("py") => Class::Hash(Flavour::Python),
+        Some("ps1") => Class::Hash(Flavour::PowerShell),
+        Some("sh" | "yaml" | "yml" | "toml" | "tmpl" | "config") => Class::Hash(Flavour::Plain),
+        Some("md") => Class::Markdown,
+        _ => Class::Opaque,
+    }
+}
+
+/// The comment text of `source`, keyed by 1-based line, for the file class `path` names:
+/// Rust line and block comments, `#` comments of shell, YAML, TOML, Python and PowerShell
+/// files, and the prose of a markdown file. Other files have none.
+pub(crate) fn comment_lines(path: &str, source: &str) -> Vec<(usize, String)> {
+    match class_of(path) {
+        Class::Rust => rust_comment_lines(source),
+        Class::Hash(flavour) => hash_comment_lines(source, flavour),
+        Class::Markdown => prose_lines(source),
+        Class::Opaque => Vec::new(),
+    }
+}
+
+fn push_text(out: &mut Vec<(usize, String)>, line: usize, text: &str) {
+    let text = text.trim();
+    if !text.is_empty() {
+        out.push((line, text.to_string()));
+    }
+}
+
+/// Comments come without the `//`, `///`, `//!`, `/*`, `*/` markers. String, raw string
+/// and char literals are tracked across lines so a `//` or `/*` inside one is not a
+/// comment; `#[doc = "..."]` is a string.
+fn rust_comment_lines(source: &str) -> Vec<(usize, String)> {
+    enum State {
+        Code,
+        Str,
+        RawStr(usize),
+        Block(usize),
+    }
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut state = State::Code;
+    let mut line = 1;
+    let mut block_start = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'\n' {
+            if let State::Block(_) = state {
+                push_text(&mut out, line, &source[block_start..at]);
+                block_start = at + 1;
+            }
+            line += 1;
+            at += 1;
+            continue;
+        }
+        match state {
+            State::Code => {
+                let rest = &bytes[at..];
+                if rest.starts_with(b"//") {
+                    let end = at + rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+                    let text = source[at + 2..end].trim_start_matches('/');
+                    push_text(&mut out, line, text.strip_prefix('!').unwrap_or(text));
+                    at = end;
+                } else if rest.starts_with(b"/*") {
+                    state = State::Block(1);
+                    at += 2;
+                    block_start = at;
+                } else if byte == b'"' {
+                    state = State::Str;
+                    at += 1;
+                } else if let Some((opener, hashes)) = raw_string_opener(bytes, at) {
+                    state = State::RawStr(hashes);
+                    at += opener;
+                } else if byte == b'\'' {
+                    at += char_or_lifetime_len(source, at);
+                } else {
+                    at += 1;
+                }
+            }
+            State::Str => match byte {
+                b'\\' if bytes.get(at + 1) != Some(&b'\n') => at += 2,
+                b'"' => {
+                    state = State::Code;
+                    at += 1;
+                }
+                _ => at += 1,
+            },
+            State::RawStr(hashes) => {
+                if byte == b'"'
+                    && bytes[at + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
+                {
+                    state = State::Code;
+                    at += 1 + hashes;
+                } else {
+                    at += 1;
+                }
+            }
+            State::Block(depth) => {
+                let rest = &bytes[at..];
+                if rest.starts_with(b"/*") {
+                    state = State::Block(depth + 1);
+                    at += 2;
+                } else if rest.starts_with(b"*/") {
+                    if depth == 1 {
+                        push_text(&mut out, line, &source[block_start..at]);
+                        state = State::Code;
+                    } else {
+                        state = State::Block(depth - 1);
+                    }
+                    at += 2;
+                } else {
+                    at += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bytes consumed by a quoted string after its opening `quote`, closing quote included;
+/// an unclosed string runs to the end of the line.
+fn quoted_len(rest: &[u8], quote: u8, escape: Option<u8>) -> usize {
+    let mut at = 0;
+    while at < rest.len() {
+        if Some(rest[at]) == escape {
+            at += 2;
+        } else if rest[at] == quote {
+            return at + 1;
+        } else {
+            at += 1;
+        }
+    }
+    rest.len()
+}
+
+/// Text after a `#` that stands at line start or after whitespace, outside quotes, so
+/// `$#`, `${#x}` and `url#frag` are code. Python adds triple-quoted strings; PowerShell
+/// adds `<# ... #>` block comments (every line inside is comment text) and here-strings.
+fn hash_comment_lines(source: &str, flavour: Flavour) -> Vec<(usize, String)> {
+    enum State {
+        Code,
+        Triple(&'static str),
+        Block,
+        HereString(u8),
+    }
+    let escape = |quote: u8| match (flavour, quote) {
+        (Flavour::Python, _) | (Flavour::Plain, b'"') => Some(b'\\'),
+        (Flavour::PowerShell, b'"') => Some(b'`'),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut state = State::Code;
+    for (index, raw) in source.lines().enumerate() {
+        let number = index + 1;
+        let mut line = raw;
+        loop {
+            match state {
+                State::Triple(delimiter) => match line.find(delimiter) {
+                    Some(close) => {
+                        line = &line[close + delimiter.len()..];
+                        state = State::Code;
+                    }
+                    None => break,
+                },
+                State::HereString(quote) => {
+                    if raw.as_bytes().first() == Some(&quote)
+                        && raw.as_bytes().get(1) == Some(&b'@')
+                    {
+                        line = &raw[2..];
+                        state = State::Code;
+                    } else {
+                        break;
+                    }
+                }
+                State::Block => match line.find("#>") {
+                    Some(close) => {
+                        push_text(&mut out, number, &line[..close]);
+                        line = &line[close + 2..];
+                        state = State::Code;
+                    }
+                    None => {
+                        push_text(&mut out, number, line);
+                        break;
+                    }
+                },
+                State::Code => {
+                    let bytes = line.as_bytes();
+                    let mut at = 0;
+                    let mut next = None;
+                    while at < bytes.len() && next.is_none() {
+                        if !line.is_char_boundary(at) {
+                            at += 1;
+                            continue;
+                        }
+                        let byte = bytes[at];
+                        let rest = &line[at..];
+                        let triple = ["\"\"\"", "'''"].into_iter().find(|delimiter| {
+                            flavour == Flavour::Python && rest.starts_with(delimiter)
+                        });
+                        if let Some(delimiter) = triple {
+                            match rest[3..].find(delimiter) {
+                                Some(close) => at += 3 + close + 3,
+                                None => next = Some(State::Triple(delimiter)),
+                            }
+                        } else if flavour == Flavour::PowerShell && rest.starts_with("<#") {
+                            match rest[2..].find("#>") {
+                                Some(close) => {
+                                    push_text(&mut out, number, &rest[2..2 + close]);
+                                    at += 2 + close + 2;
+                                }
+                                None => {
+                                    push_text(&mut out, number, &rest[2..]);
+                                    next = Some(State::Block);
+                                }
+                            }
+                        } else if flavour == Flavour::PowerShell
+                            && (rest.starts_with("@\"") || rest.starts_with("@'"))
+                            && rest[2..].trim().is_empty()
+                        {
+                            next = Some(State::HereString(bytes[at + 1]));
+                        } else if byte == b'\'' || byte == b'"' {
+                            at += 1 + quoted_len(&bytes[at + 1..], byte, escape(byte));
+                        } else if byte == b'#' && (at == 0 || bytes[at - 1].is_ascii_whitespace()) {
+                            push_text(&mut out, number, &rest[1..]);
+                            at = bytes.len();
+                        } else {
+                            at += 1;
+                        }
+                    }
+                    match next {
+                        Some(entered) => {
+                            state = entered;
+                            line = "";
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Markdown prose lines outside ``` and ~~~ fences, keyed by 1-based line, with inline
+/// code spans replaced by a space.
+pub(crate) fn prose_lines(source: &str) -> Vec<(usize, String)> {
+    let mut fence: Option<&str> = None;
+    let mut out = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        match fence {
+            Some(marker) => {
+                if trimmed.starts_with(marker) {
+                    fence = None;
+                }
+            }
+            None => match ["```", "~~~"]
+                .into_iter()
+                .find(|marker| trimmed.starts_with(marker))
+            {
+                Some(marker) => fence = Some(marker),
+                None => push_text(&mut out, index + 1, &strip_spans(line)),
+            },
+        }
+    }
+    out
+}
+
+/// Splits `line` into (prose, code span) pairs; the last pair's span is empty.
+fn split_spans(line: &str) -> Vec<(&str, &str)> {
+    let mut parts = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('`') {
+        let Some(close) = rest[open + 1..].find('`') else {
+            break;
+        };
+        parts.push((&rest[..open], &rest[open + 1..open + 1 + close]));
+        rest = &rest[open + close + 2..];
+    }
+    parts.push((rest, ""));
+    parts
+}
+
+fn strip_spans(line: &str) -> String {
+    let parts = split_spans(line);
+    let mut out = String::with_capacity(line.len());
+    for (index, (prose, _)) in parts.iter().enumerate() {
+        out.push_str(prose);
+        if index + 1 < parts.len() {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// `line` without its code spans and double-quoted segments: a label or character quoted
+/// inside a comment is being named, not used.
+fn without_quoted(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = strip_spans(line);
+    while let Some(open) = rest.find('"') {
+        let Some(close) = rest[open + 1..].find('"') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push(' ');
+        rest = rest[open + close + 2..].to_string();
+    }
+    out.push_str(&rest);
+    out
+}
+
+fn is_word_boundary(byte: Option<&u8>) -> bool {
+    byte.is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+}
+
+fn follows(line: &str, needle: &str, accept: impl Fn(&[u8]) -> bool) -> bool {
+    line.match_indices(needle)
+        .any(|(at, _)| accept(&line.as_bytes()[at + needle.len()..]))
+}
+
+/// `follows`, with the needle starting a word.
+fn follows_word(line: &str, needle: &str, accept: impl Fn(&[u8]) -> bool) -> bool {
+    let bytes = line.as_bytes();
+    line.match_indices(needle).any(|(at, _)| {
+        is_word_boundary(at.checked_sub(1).and_then(|before| bytes.get(before)))
+            && accept(&bytes[at + needle.len()..])
+    })
+}
+
+fn contains_word(line: &str, word: &str) -> bool {
+    follows_word(line, word, |rest| is_word_boundary(rest.first()))
+}
+
+/// Whether an uppercase `letter` stands as a word with one to `max_digits` digits whose
+/// value lies in `values`, so `RequestClient` and a hex run ending in a letter and a digit
+/// are not citations.
+fn letter_number(text: &str, letter: u8, max_digits: usize, values: RangeInclusive<u32>) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(at, byte)| {
+        if *byte != letter
+            || !is_word_boundary(at.checked_sub(1).and_then(|before| bytes.get(before)))
+        {
+            return false;
+        }
+        let digits = bytes[at + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let end = at + 1 + digits;
+        (1..=max_digits).contains(&digits)
+            && is_word_boundary(bytes.get(end))
+            && text[at + 1..end]
+                .parse::<u32>()
+                .is_ok_and(|value| values.contains(&value))
+    })
+}
+
+/// A spec draft id, a wire-spec id or the plan docs directory: citations even when
+/// quoted or inside a code span, so `text` is the raw comment line.
+fn cites_spec_or_docs(text: &str) -> bool {
+    let draft_id_tail = |rest: &[u8]| {
+        let letters = rest.iter().take_while(|b| b.is_ascii_uppercase()).count();
+        letters > 0 && rest.get(letters) == Some(&b'-') && {
+            let digits = rest[letters + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            digits == 3 && is_word_boundary(rest.get(letters + 1 + digits))
+        }
+    };
+    follows_word(text, "SCOPE-", |rest| {
+        rest.first().is_some_and(u8::is_ascii_uppercase)
+    }) || follows_word(text, "MESH-", draft_id_tail)
+        || text.contains("docs/mesh/")
+}
+
+/// A comment that cites planning vocabulary instead of behaviour: the plan prefix, a task
+/// id, a review decision or its number, a numbered phase, a letter-dash-number or
+/// letter-number plan label, the planning write-up, the comparison exercise, a numbered
+/// review pass, or a review-lane term: the lane's ordering rule, its table, its
+/// help-reading pass, that pass's verdict, or an appeal to the spec. The spaced form of a
+/// numbered pass is also how the propagation protocol counts its fetches, so it only
+/// counts beside a word naming the review itself; the dashed form always counts. `text`
+/// has already had its quoted segments removed.
+fn cites_plan_vocabulary(text: &str) -> bool {
+    let starts_with_digit = |rest: &[u8]| rest.first().is_some_and(u8::is_ascii_digit);
+    let anything = |_: &[u8]| true;
+    let lower = text.to_ascii_lowercase();
+    let qualified_rulings = ["user ruling", "plan ruling"];
+    let dashed = ["t-", "g-", "b-"];
+    let bake_off = ["bake-off", "bake off"];
+    let review_words = [
+        "review",
+        "reviewer",
+        "probe",
+        "gauntlet",
+        "adversary",
+        "finding",
+        "findings",
+    ];
+    let review_lane = [
+        "spec-first",
+        "spec first",
+        "plan table",
+        "usage probe",
+        "usage-probe",
+        "probe verdict",
+    ];
+    let spec_appeals = ["the spec says", "per the spec"];
+    follows_word(text, "PLAN-", |rest| {
+        rest.first().is_some_and(u8::is_ascii_alphanumeric)
+    }) || follows_word(text, "T-", |rest| {
+        rest.first().is_some_and(|b| (b'a'..=b'k').contains(b)) && is_word_boundary(rest.get(1))
+    }) || letter_number(text, b'T', 1, 1..=9)
+        || letter_number(text, b'R', 2, 1..=99)
+        || letter_number(text, b'G', 2, 1..=99)
+        || letter_number(text, b'D', 2, 1..=20)
+        || follows(&lower, "task-", starts_with_digit)
+        || follows(&lower, "ruling ", starts_with_digit)
+        || contains_word(&lower, "rulings")
+        || qualified_rulings
+            .iter()
+            .any(|needle| contains_word(&lower, needle))
+        || follows_word(&lower, "phase ", starts_with_digit)
+        || dashed
+            .iter()
+            .any(|needle| follows_word(&lower, needle, starts_with_digit))
+        || follows_word(&lower, "design doc", anything)
+        || bake_off
+            .iter()
+            .any(|needle| follows_word(&lower, needle, anything))
+        || follows_word(&lower, "round-", starts_with_digit)
+        || (follows_word(&lower, "round ", starts_with_digit)
+            && review_words.iter().any(|word| contains_word(&lower, word)))
+        || review_lane
+            .iter()
+            .any(|needle| contains_word(&lower, needle))
+        || spec_appeals
+            .iter()
+            .any(|needle| contains_word(&lower, needle))
+}
+
+/// Whether a comment line cites planning vocabulary or a spec id rather than behaviour.
+pub(crate) fn vocabulary_hit(text: &str) -> bool {
+    cites_spec_or_docs(text) || cites_plan_vocabulary(&without_quoted(text))
+}
+
+/// The first non-ASCII char outside a code span; a quoted character still counts.
+pub(crate) fn ascii_hit(text: &str) -> Option<char> {
+    strip_spans(text).chars().find(|c| !c.is_ascii())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::test_support::TempDir;
+
+    fn lines(fixture: &[&str]) -> String {
+        fixture.join("\n")
+    }
+
+    fn crate_path(relative: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
+    }
+
+    /// Writes each (path, contents) pair under `root`.
+    fn tree(root: &Path, files: &[(&str, &str)]) {
+        for (file, contents) in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().expect("fixture paths have a parent"))
+                .expect("mkdir");
+            std::fs::write(path, contents).expect("write");
+        }
+    }
+
+    #[test]
+    fn production_lines_drop_comments_but_not_comment_markers_inside_literals() {
+        let source = lines(&[
+            "// plain",
+            "/// doc",
+            "let s = \"not // a comment\"; // gone",
+            "let t = \"spans",
+            "  // two lines\"; // gone",
+            "let q = '\"'; // after a char literal",
+            "fn f<'a>(x: &'a str) -> char { '/' } // after a lifetime",
+            "/* block */ let y = 1;",
+            "/* multi",
+            "   line */ let z = 2;",
+            "/* outer /* nested */ still */ let w = 3;",
+            "let e = '\\''; // after an escaped quote",
+        ]);
+        assert_eq!(
+            production_lines(&source),
+            [
+                "",
+                "",
+                "let s = \"not // a comment\"; ",
+                "let t = \"spans",
+                "  // two lines\"; ",
+                "let q = '\"'; ",
+                "fn f<'a>(x: &'a str) -> char { '/' } ",
+                " let y = 1;",
+                "",
+                " let z = 2;",
+                " let w = 3;",
+                "let e = '\\''; ",
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_strings_read_as_plain_ones_and_keep_their_length() {
+        let source = lines(&[
+            "let a = r\"c:\\dir\"; // kept",
+            "let b = r#\"say \"hi\" // not a comment\"#;",
+            "let c = br\"x\";",
+            "let d = \"a plain r\\\" stays\";",
+            "let letter = 'r'; let ptr = r\"\";",
+        ]);
+        let plain = plain_strings(&source);
+        assert_eq!(plain.len(), source.len());
+        assert_eq!(
+            plain.lines().collect::<Vec<_>>(),
+            [
+                "let a =  \"c:/dir\"; // kept",
+                "let b =   \"say 'hi' // not a comment\" ;",
+                "let c = b \"x\";",
+                "let d = \"a plain r\\\" stays\";",
+                "let letter = 'r'; let ptr =  \"\";",
+            ]
+        );
+        assert_eq!(production_lines(&source)[1], plain.lines().nth(1).unwrap());
+    }
+
+    #[test]
+    fn an_indented_test_module_is_blanked_through_its_attributes_and_doc_comments() {
+        let source = lines(&[
+            "fn a() {}",
+            "    #[cfg(test)]",
+            "    /// Helpers.",
+            "    #[doc(hidden)]",
+            "",
+            "    pub(crate) mod helpers {",
+            "        fn b() { let _ = '}'; let _ = \"}\"; }",
+            "    }",
+            "fn c() {}",
+            "#[cfg(test)] mod inline { fn d() {} } ",
+            "fn e() {}",
+        ]);
+        let mut expected = vec![String::new(); 11];
+        expected[0] = "fn a() {}".to_string();
+        expected[8] = "fn c() {}".to_string();
+        expected[10] = "fn e() {}".to_string();
+        assert_eq!(production_lines(&source), expected);
+    }
+
+    #[test]
+    fn only_a_module_gated_on_test_is_blanked() {
+        let source = lines(&[
+            "#[cfg(all(unix, test))]",
+            "mod unix_tests {",
+            "}",
+            "#[cfg(not(test))]",
+            "mod live {",
+            "}",
+            "#[cfg(unix)]",
+            "mod unix {",
+            "}",
+            "#[cfg(test)]",
+            "fn helper() {}",
+            "#[cfg(all(test, unix))]",
+            "mod declared;",
+            "let s = \"#[cfg(test)] mod quoted { }\";",
+        ]);
+        let kept: Vec<String> = production_lines(&source)
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "#[cfg(not(test))]",
+                "mod live {",
+                "}",
+                "#[cfg(unix)]",
+                "mod unix {",
+                "}",
+                "#[cfg(test)]",
+                "fn helper() {}",
+                "let s = \"#[cfg(test)] mod quoted { }\";",
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "line 3: no closing brace for the test module")]
+    fn an_unclosed_test_module_is_a_scanner_fault() {
+        production_lines("fn a() {}\n#[cfg(test)]\nmod helpers {\n    fn b() {}\n");
+    }
+
+    #[test]
+    fn a_file_declared_under_a_test_gate_is_test_code_with_everything_below_it() {
+        let tmp = TempDir::new("source-scan-test-files");
+        let root = tmp.path.as_path();
+        tree(
+            root,
+            &[
+                (
+                    "src/main.rs",
+                    "mod app;\n#[cfg(all(test, unix))]\nmod scans;\n",
+                ),
+                (
+                    "src/app.rs",
+                    "mod live;\n// #[cfg(test)]\nmod commented;\n#[cfg(test)]\n#[doc(hidden)]\npub(crate) mod checks;\nfn run() {}\n",
+                ),
+                ("src/app/live.rs", "fn live() {}\n"),
+                ("src/app/commented.rs", "fn shown() {}\n"),
+                ("src/app/checks.rs", "mod deep;\nfn check() {}\n"),
+                ("src/app/checks/deep.rs", "fn deep() {}\n"),
+                ("src/scans/mod.rs", "mod leaf;\n"),
+                ("src/scans/leaf.rs", "fn leaf() {}\n// two\n"),
+                ("src/scans/nested/mod.rs", "fn nested() {}\n"),
+            ],
+        );
+        for (file, test) in [
+            ("src/main.rs", false),
+            ("src/app.rs", false),
+            ("src/app/live.rs", false),
+            ("src/app/commented.rs", false),
+            ("src/app/checks.rs", true),
+            ("src/app/checks/deep.rs", true),
+            ("src/scans/mod.rs", true),
+            ("src/scans/leaf.rs", true),
+            ("src/scans/nested/mod.rs", true),
+        ] {
+            assert_eq!(is_test_file(&root.join(file)), test, "{file}");
+        }
+        assert_eq!(production_code(&root.join("src/scans/leaf.rs")), ["", ""]);
+        assert_eq!(
+            production_code(&root.join("src/app.rs")),
+            ["mod live;", "", "mod commented;", "", "", "", "fn run() {}"]
+        );
+    }
+
+    #[test]
+    fn the_test_only_mesh_files_are_test_files_and_the_production_ones_are_not() {
+        for file in [
+            "src/mesh/wire_golden/mod.rs",
+            "src/mesh/test_support/mod.rs",
+            "src/mesh/fuzz/mod.rs",
+            "src/mesh/fuzz/oracles.rs",
+            "src/mesh/conformance/mod.rs",
+            "src/mesh/conformance/interop.rs",
+            "src/mesh/request/tests.rs",
+            "src/mesh/pins.rs",
+            "src/source_scan.rs",
+            "src/hygiene_pins.rs",
+        ] {
+            assert!(is_test_file(&crate_path(file)), "{file}");
+            assert!(
+                production_code(&crate_path(file))
+                    .iter()
+                    .all(String::is_empty),
+                "{file}"
+            );
+        }
+        for file in [
+            "src/main.rs",
+            "src/mesh/mod.rs",
+            "src/mesh/node.rs",
+            "src/mesh/request/mod.rs",
+            "src/mesh/request/dispatch.rs",
+        ] {
+            assert!(!is_test_file(&crate_path(file)), "{file}");
+        }
+    }
+
+    #[test]
+    fn rust_files_walks_roots_in_order_and_skips_the_needle_file() {
+        let tmp = TempDir::new("source-scan-walk");
+        let root = tmp.path.as_path();
+        tree(
+            root,
+            &[
+                ("src/source_scan.rs", ""),
+                ("src/main.rs", ""),
+                ("src/b/a.rs", ""),
+                ("src/a.md", ""),
+                ("tests/t.rs", ""),
+            ],
+        );
+        let src = root.join("src");
+        let t = root.join("tests/t.rs");
+        assert_eq!(
+            rust_files(&[&src, &t]),
+            [src.join("b/a.rs"), src.join("main.rs"), t]
+        );
+        let real = rust_files(&[&crate_path("src")]);
+        assert!(real.contains(&crate_path("src/main.rs")));
+        assert!(!real.contains(&crate_path(SCANNER_FILE)));
+    }
+
+    #[test]
+    fn functions_named_finds_one_definition_and_names_every_candidate_otherwise() {
+        let tmp = TempDir::new("source-scan-functions");
+        let root = tmp.path.as_path();
+        tree(
+            root,
+            &[
+                (
+                    "src/main.rs",
+                    "mod one;\nmod two;\ntrait T {\n    fn declared(&self) -> [u8; 2];\n}\n\npub(crate) fn unique<'a>(x: &'a str) -> [u8; 1] {\n    if x == \"}\" { [0] } else { [1] }\n}\nconst S: &str = \"fn hidden() {}\";\n#[cfg(test)]\nmod tests {\n    fn hidden() {}\n}\n",
+                ),
+                ("src/one.rs", "fn twice() {}\nfn twice_more() {}\n"),
+                ("src/two.rs", "\nfn twice() {\n}\n"),
+            ],
+        );
+        let src = root.join("src");
+        let found = functions_named("unique", &[&src]).expect("one definition");
+        assert_eq!(
+            (found.path, found.line, found.text),
+            (
+                src.join("main.rs"),
+                7,
+                "pub(crate) fn unique<'a>(x: &'a str) -> [u8; 1] {\n    if x == \"}\" { [0] } else { [1] }\n}"
+                    .to_string()
+            )
+        );
+        let ambiguous = functions_named("twice", &[&src]).unwrap_err();
+        assert!(ambiguous.contains("defined 2 times"), "{ambiguous}");
+        for candidate in ["one.rs:1", "two.rs:2"] {
+            assert!(ambiguous.contains(candidate), "{ambiguous}");
+        }
+        let narrowed = functions_named("twice", &[&src.join("two.rs")]).expect("narrowed");
+        assert_eq!(
+            (narrowed.line, narrowed.text.as_str()),
+            (2, "fn twice() {\n}")
+        );
+        for missing in ["hidden", "declared", "absent"] {
+            let error = functions_named(missing, &[&src]).unwrap_err();
+            assert!(error.starts_with("no `fn "), "{error}");
+        }
+        let real = functions_named("without_verbatim_disk", &[&crate_path("src/mesh")])
+            .expect("defined once under src/mesh");
+        assert!(real.path.ends_with("src/mesh/mod.rs"), "{real:?}");
+    }
+
+    #[test]
+    fn comment_lines_read_each_file_class() {
+        let rust = lines(&[
+            "// plain",
+            "//! inner",
+            "let s = \"not // a comment\"; // trailing",
+            "let r = r#\"raw // text\"#;",
+            "/* outer /* nested */ still */",
+        ]);
+        let pairs = |entries: &[(usize, &str)]| -> Vec<(usize, String)> {
+            entries
+                .iter()
+                .map(|(line, text)| (*line, text.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            comment_lines("src/f.rs", &rust),
+            pairs(&[
+                (1, "plain"),
+                (2, "inner"),
+                (3, "trailing"),
+                (5, "outer /* nested */ still")
+            ])
+        );
+        assert_eq!(
+            comment_lines("scripts/f.sh", "echo \"#\" ${#x} # real\n  # indented"),
+            pairs(&[(1, "real"), (2, "indented")])
+        );
+        assert_eq!(
+            comment_lines("f.py", "\"\"\"doc # not\"\"\"\nx = 1  # yes"),
+            pairs(&[(2, "yes")])
+        );
+        assert_eq!(
+            comment_lines(
+                "f.ps1",
+                "<# block\n  inside #>\n$x = @\"\n# here\n\"@ # after"
+            ),
+            pairs(&[(1, "block"), (2, "inside"), (5, "after")])
+        );
+        let markdown = "Prose with `code # span` kept\n```\n# fenced\n```\nafter";
+        assert_eq!(
+            comment_lines("README.md", markdown),
+            pairs(&[(1, "Prose with   kept"), (5, "after")])
+        );
+        assert_eq!(comment_lines("README.md", markdown), prose_lines(markdown));
+        assert!(comment_lines("fixture.json", "// not").is_empty());
+    }
+
+    #[test]
+    fn vocabulary_and_ascii_matchers_flag_citations_and_non_ascii_prose() {
+        for hit in [
+            "see TASK-118",
+            "PLAN-mesh lands it",
+            "phase 2 adds it",
+            "fixed in review round 2",
+            "SCOPE-MSG-041",
+            "see `docs/mesh/spec.md`",
+        ] {
+            assert!(vocabulary_hit(hit), "{hit:?}");
+        }
+        for miss in [
+            "the round 1 reply was not a list of ids",
+            "see `TASK-12` quoted",
+            "the probe writes a file under the root",
+        ] {
+            assert!(!vocabulary_hit(miss), "{miss:?}");
+        }
+        assert_eq!(ascii_hit("a \u{2014} dash"), Some('\u{2014}'));
+        assert_eq!(ascii_hit("a `\u{2014}` span"), None);
+        assert_eq!(ascii_hit("a \"\u{2014}\" quote"), Some('\u{2014}'));
+        assert_eq!(ascii_hit("plain ascii"), None);
+    }
+}

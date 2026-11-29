@@ -199,10 +199,9 @@ fn dispatch_errors_round_trip_as_maps_and_never_read_as_refusal_codes() {
 }
 
 /// Every refusal must be built at one site so the bytes cannot drift between rules. The
-/// needle and the test-module markers are assembled at runtime so this test's own text
-/// never matches them. Only the trailing test module is stripped: a `#[cfg(test)]` on an
-/// import or a helper method must not end the scan early. `src/mesh/test_support` is
-/// fixture code and is skipped by path.
+/// scan reads production code only (`source_scan::production_code`): comments and test
+/// modules are dropped wherever they sit, and files that are test modules as a whole,
+/// such as `src/mesh/test_support` and this file, are skipped.
 ///
 /// The propagation fetch and the knock are the client half: they read a refusal a peer
 /// sent us, so they may name the code only inside an `RequestError::Refused(..)` pattern and
@@ -214,38 +213,26 @@ fn dispatch_errors_round_trip_as_maps_and_never_read_as_refusal_codes() {
 /// `Throttled`, the two `Reply::Code`s it may build.
 #[test]
 fn no_access_is_named_at_exactly_one_site_outside_the_error_module() {
-    let needle = ["RefusalCode::", "NoAccess"].concat();
-    let refused = ["RequestError::Refused(", &needle, ")"].concat();
-    let arms = [[&refused, " =>"].concat(), [&refused, ") =>"].concat()];
-    let constructed = [&refused, ");"].concat();
-    let markers = [
-        ["#[cfg(test)]", "\nmod tests"].concat(),
-        ["#[cfg(test)]", "\nmod no_answer_tests"].concat(),
-        ["#[cfg(test)]", "\npub(crate) mod test_support"].concat(),
-    ];
+    use crate::source_scan::{self, needles};
+
+    let needle = needles::NO_ACCESS;
+    let refused = needles::NO_ACCESS_REFUSED;
+    let arms = [format!("{refused} =>"), format!("{refused}) =>")];
+    let constructed = format!("{refused});");
     let mut sites = Vec::new();
     for path in crate::mesh::test_support::rust_sources() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name == "error.rs"
-            || path.ends_with("request/tests.rs")
-            || crate::mesh::test_support::is_test_support_path(&path)
-        {
+        if name == "error.rs" || source_scan::is_test_file(&path) {
             continue;
         }
-        let source = crate::mesh::test_support::read_source(&path);
-        let end = markers
-            .iter()
-            .filter_map(|marker| source.find(marker))
-            .min()
-            .unwrap_or(source.len());
-        let production = &source[..end];
+        let production = &source_scan::production_code(&path).join("\n");
         if name == "handler.rs" {
             assert!(production.contains("code.to_wire()"));
         }
         if name == "node.rs" {
             assert!(production.contains("impl MeshRuntime"));
         }
-        let count = production.matches(&needle).count();
+        let count = production.matches(needle).count();
         assert!(
             !production.contains(&constructed),
             "{name} must never build a refusal outside the dispatcher"
