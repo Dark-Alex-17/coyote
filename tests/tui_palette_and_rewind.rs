@@ -3723,7 +3723,8 @@ mod sent_line_failed_macro_and_sigterm {
         if flat.contains("\u{258E}after-w3m") {
             misses.push(format!("the chosen exchange was not popped:\n{frame}"));
         }
-        if !flat.contains("\u{258E}inside-w3m") || !flat.contains("\u{258E}before-w3m") {
+        // A macro step is echoed as `>> <step>`, not as one of the user's lines.
+        if !flat.contains(">>inside-w3m") || !flat.contains("\u{258E}before-w3m") {
             misses.push(format!(
                 "the rewind went past the failed macro's barrier:\n{frame}"
             ));
