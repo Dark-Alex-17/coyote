@@ -15,11 +15,11 @@
 //!
 //! There is no lib target, so the code side of each check is read from the repo's text:
 //! the REPL `COMMANDS` table, `interface_warnings` and `interface_row` in `src/repl/mesh.rs`,
-//! the failure texts and `InterfaceState` rows in `src/mesh/node.rs`, the limits and the
-//! empty-`interfaces` bail in `src/config/mesh_config.rs`, the yaml twins
-//! (`assets/config-template.yaml`, `config.example.yaml`), `scripts/mesh-relay.{sh,ps1}`,
-//! the `Dockerfile`, the README and the propagation node's README. The assertions that
-//! read only the repo run on every `cargo test`, ahead of each test's wiki gate.
+//! the failure texts in `src/mesh/node.rs`, the empty-`interfaces` and `propagation_nodes`
+//! bails in `src/config/mesh_config.rs`, the yaml twins (`assets/config-template.yaml`,
+//! `config.example.yaml`), `scripts/mesh-relay.{sh,ps1}`, the `Dockerfile`, the README and
+//! the propagation node's README. The assertions that read only the repo run on every
+//! `cargo test`, ahead of each test's wiki gate.
 //! Two rules read the mesh documentation's prose on its own, fenced code and code spans
 //! set aside: every prose line is ASCII, and none spells planning vocabulary.
 
@@ -400,9 +400,8 @@ fn mesh_pages(wiki: &Path) -> Vec<PathBuf> {
 /// of the same root, is not the full lowercase 32-hex destination hash: the
 /// `<peer-dest32>` placeholder and other non-hex names pass; a literal that starts with a
 /// hex digit but is not exactly 32 lowercase hex digits (shortened, truncated with an
-/// ellipsis, or upper-cased) does not, and neither does a retired 8-hex placeholder
-/// (`<peer-dest8>`, `<dest8>`, `<peer8>`). A segment ends at a path separator, a
-/// backtick, a space or sentence punctuation, so prose around an example is not judged.
+/// ellipsis, or upper-cased) does not. A segment ends at a path separator, a backtick, a
+/// space or sentence punctuation, so prose around an example is not judged.
 fn short_peer_directory_hits(label: &str, text: &str) -> Vec<String> {
     let markers = [
         "inbox/<instance id>/",
@@ -410,7 +409,6 @@ fn short_peer_directory_hits(label: &str, text: &str) -> Vec<String> {
         "<inbox_dir>/<instance id>/",
         "<inbox_dir>/<instance_id>/",
     ];
-    let retired = ["<peer-dest8>", "<dest8>", "<peer8>"];
     let mut hits = Vec::new();
     for (index, line) in text.lines().enumerate() {
         for marker in markers {
@@ -428,7 +426,7 @@ fn short_peer_directory_hits(label: &str, text: &str) -> Vec<String> {
                     && segment
                         .bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-                if (looks_literal && !full_lowercase_hash) || retired.contains(&segment) {
+                if looks_literal && !full_lowercase_hash {
                     hits.push(format!(
                         "{label}:{}: peer directory `{segment}` is not a full lowercase 32-hex destination",
                         index + 1
@@ -447,15 +445,14 @@ fn every_staged_path_example_names_the_peer_directory_by_the_full_destination_ha
         "inbox/<instance id>/5e6f7a8b/ci.log\n\
          inbox/<instance id>/5e6f7a8b\u{2026}/ci.log\n\
          <inbox_dir>/<instance_id>/5e6f7a8b)\n\
-         inbox/<instance_id>/{}/x\n\
-         inbox/<instance_id>/<peer-dest8>/x\n",
+         inbox/<instance_id>/{}/x\n",
         "5E6F7A8B".repeat(4)
     );
     let control = short_peer_directory_hits("fixture", &short);
     assert_eq!(
         control.len(),
-        5,
-        "the scan does not go red on each short, truncated, upper-cased or retired peer directory: {control:?}"
+        4,
+        "the scan does not go red on each short, truncated or upper-cased peer directory: {control:?}"
     );
     let full = format!(
         "inbox/<instance id>/{}/ci.log\ninbox/<instance_id>/<peer-dest32>/<path>\n",
@@ -613,9 +610,9 @@ fn the_mesh_page_and_the_readme_mesh_section_lead_with_the_scope_expansion() {
 /// `inbox/<instance_id>/` and the two `<inbox_dir>/...` forms) is judged alike: the peer
 /// segment ends at `/`, a backtick, a space, `)`, `,`, `;` or the line end, so a shortened
 /// hash followed by sentence punctuation is quoted WITHOUT that punctuation in the hit; the
-/// full lowercase hash in the same positions is never a hit; and each retired placeholder
-/// is named in its own hit. The wiki itself exercises the `<inbox_dir>` spelling (the
-/// `Mesh-Configuration.md` `inbox_dir` paragraph), so that marker is not a dead branch.
+/// full lowercase hash in the same positions is never a hit; and a placeholder is never a
+/// hit. The wiki itself exercises the `<inbox_dir>` spelling (the `Mesh-Configuration.md`
+/// `inbox_dir` paragraph), so that marker is not a dead branch.
 #[test]
 fn every_root_spelling_and_segment_terminator_judges_the_peer_segment_alike() {
     let Some(wiki) = wiki_dir() else { return };
@@ -663,18 +660,6 @@ fn every_root_spelling_and_segment_terminator_judges_the_peer_segment_alike() {
                 "root {root:?}"
             );
         }
-        // Each retired placeholder is a hit naming itself; the current one and prose
-        // placeholders are not.
-        for retired in ["<peer-dest8>", "<dest8>", "<peer8>"] {
-            let hits = short_peer_directory_hits("page", &format!("{root}{retired}/x\n"));
-            assert_eq!(
-                hits,
-                vec![format!(
-                    "page:1: peer directory `{retired}` is not a full lowercase 32-hex destination"
-                )],
-                "root {root:?}"
-            );
-        }
         for placeholder in [
             "<peer-dest32>",
             "<peer's full destination hash, lowercase>",
@@ -691,7 +676,7 @@ fn every_root_spelling_and_segment_terminator_judges_the_peer_segment_alike() {
     // Two short examples on one line under different root spellings are two hits with the
     // same line number; a full hash between them is not.
     let mixed = format!(
-        "a\n`inbox/<instance id>/5e6f7a8b/x` or `<inbox_dir>/<instance_id>/{full}/y` or <inbox_dir>/<instance id>/<dest8>/z\n"
+        "a\n`inbox/<instance id>/5e6f7a8b/x` or `<inbox_dir>/<instance_id>/{full}/y` or <inbox_dir>/<instance id>/9c0d1e2f/z\n"
     );
     let mut hits = short_peer_directory_hits("page", &mixed);
     hits.sort();
@@ -700,7 +685,7 @@ fn every_root_spelling_and_segment_terminator_judges_the_peer_segment_alike() {
         vec![
             "page:2: peer directory `5e6f7a8b` is not a full lowercase 32-hex destination"
                 .to_string(),
-            "page:2: peer directory `<dest8>` is not a full lowercase 32-hex destination"
+            "page:2: peer directory `9c0d1e2f` is not a full lowercase 32-hex destination"
                 .to_string(),
         ]
     );
@@ -770,8 +755,7 @@ fn the_docs_name_the_recipe_and_every_page_family_the_lint_reads() {
 /// the setting's section there and the user-tier Note on `Mesh-Trust-Model.md` each
 /// name what sets the presence case apart (nothing marked, the refusal remembered from the
 /// refusal itself, the key first heard never refused, trust of the new session and
-/// block clearing the memory); and the Note quotes the two presence lines with the wording
-/// `presence_collision_text` emits.
+/// block clearing the memory).
 #[test]
 fn the_collision_protection_prose_in_the_wiki_matches_the_template_and_names_the_presence_case() {
     let Some(wiki) = wiki_dir() else { return };
@@ -820,61 +804,6 @@ fn the_collision_protection_prose_in_the_wiki_matches_the_template_and_names_the
             assert!(
                 text.contains(needle),
                 "{label} does not say {needle:?}:\n{text}"
-            );
-        }
-    }
-
-    let source = read(repo_root().join("src/mesh/trust.rs"));
-    let body = source
-        .split("\nfn presence_collision_text(")
-        .nth(1)
-        .expect("src/mesh/trust.rs defines presence_collision_text")
-        .split("\n}\n")
-        .next()
-        .unwrap();
-    // The format strings continue over `\`-ended lines; join them as the compiler does.
-    let mut emitted = String::new();
-    let mut rest = body;
-    while let Some(at) = rest.find("\\\n") {
-        emitted.push_str(&rest[..at]);
-        rest = rest[at + 2..].trim_start();
-    }
-    emitted.push_str(rest);
-    let quoted = |lead: &str| -> String {
-        note.lines()
-            .find(|line| line.starts_with(lead))
-            .unwrap_or_else(|| panic!("the user-tier Note quotes no {lead:?} line:\n{note}"))
-            .to_string()
-    };
-    let shared = [
-        "was heard under the key of user",
-        "is now presented under the key of user",
-        "no record carries the session, so nothing is marked",
-        "otherwise .mesh access block",
-    ];
-    let served = ["is served while it asks because collision_protection is off"];
-    let refused = ["is refused when it asks", "run .mesh access trust"];
-    for fragment in shared.iter().chain(&served).chain(&refused) {
-        assert!(
-            emitted.contains(fragment),
-            "presence_collision_text no longer says {fragment:?}; update the wiki and this test"
-        );
-    }
-    for (lead, own, absent) in [
-        ("> warning: session ", &served[..], &refused[..]),
-        ("> error: session ", &refused[..], &served[..]),
-    ] {
-        let line = quoted(lead);
-        for fragment in shared.iter().chain(own) {
-            assert!(
-                line.contains(fragment),
-                "the quoted {lead:?} line does not say {fragment:?}: {line}"
-            );
-        }
-        for fragment in absent {
-            assert!(
-                !line.contains(fragment),
-                "the quoted {lead:?} line says {fragment:?}, which the emitted one does not: {line}"
             );
         }
     }
@@ -927,13 +856,11 @@ fn the_conversation_memory_section_names_the_wipe_verb_the_isolation_and_every_b
 /// `ttl_hours` counts from the thread's last *written* exchange: a load that finds a
 /// thread does not renew it. Every surface an operator reads the key on says so in the
 /// same words: the template and example comments, the README and Configuration table
-/// rows, the Configuration page's yaml line and the field's own rustdoc; none of them
-/// says "after its last message".
+/// rows and the Configuration page's yaml line.
 #[test]
 fn every_ttl_hours_twin_counts_from_the_last_written_exchange() {
     let Some(wiki) = wiki_dir() else { return };
     const WORDING: &str = "after its last written exchange";
-    const STALE: &str = "after its last message";
 
     let yaml_line = |label: &str, text: &str| -> String {
         text.lines()
@@ -946,21 +873,6 @@ fn every_ttl_hours_twin_counts_from_the_last_written_exchange() {
             .find(|line| line.starts_with(head))
             .unwrap_or_else(|| panic!("{label} has no `{head}` row"))
             .to_string()
-    };
-    let config_source = read(repo_root().join("src/config/mesh_config.rs"));
-    let rustdoc = {
-        let lines: Vec<&str> = config_source.lines().collect();
-        let field = lines
-            .iter()
-            .position(|line| line.trim_start().starts_with("pub ttl_hours:"))
-            .expect("EnvoyMemoryConfig has a `pub ttl_hours` field");
-        lines[..field]
-            .iter()
-            .rev()
-            .take_while(|line| line.trim_start().starts_with("///"))
-            .map(|line| line.trim())
-            .collect::<Vec<_>>()
-            .join(" ")
     };
 
     let twins = [
@@ -1001,16 +913,11 @@ fn every_ttl_hours_twin_counts_from_the_last_written_exchange() {
                 "| `mesh.envoy_memory.ttl_hours`",
             ),
         ),
-        ("EnvoyMemoryConfig::ttl_hours rustdoc", rustdoc),
     ];
     for (label, text) in &twins {
         assert!(
             text.contains(WORDING),
             "{label} does not say `{WORDING}`: {text}"
-        );
-        assert!(
-            !text.contains(STALE),
-            "{label} still says `{STALE}`: {text}"
         );
     }
 }
@@ -1065,28 +972,12 @@ fn the_user_tier_note_quotes_the_presence_lines_with_the_session_as_dest8() {
             "a record-collision line names the session: {line}"
         );
     }
-
-    let source = read(repo_root().join("src/mesh/trust.rs"));
-    let body = source
-        .split("\nfn presence_collision_text(")
-        .nth(1)
-        .expect("src/mesh/trust.rs defines presence_collision_text")
-        .split("\n}\n")
-        .next()
-        .unwrap();
-    assert!(
-        body.contains("let who = namer.who(Some(old_identity), old_destination);")
-            && body.contains("let dest8 = dest8_after(&who, old_destination);"),
-        "presence_collision_text no longer names the session `<user> / <session> (<dest8>)`; re-read the wiki"
-    );
 }
 
-/// The `.mesh people list` section on `Mesh-Commands.md` lists the trust labels `trust_label`
-/// prints and reads `blocked (session)` as the grant's standing, not as how the node
-/// answered the row: nothing there ties a label to `collision_protection` or to a served
-/// verdict.
+/// The `.mesh people list` section on `Mesh-Commands.md` reads each trust label as the
+/// grant's standing, `blocked (session)` included, in one sentence.
 #[test]
-fn the_mesh_peers_section_labels_rows_by_the_grant_and_says_nothing_of_a_served_verdict() {
+fn the_mesh_peers_section_labels_rows_by_the_grant() {
     let Some(wiki) = wiki_dir() else { return };
     let commands = read(wiki.join("Mesh-Commands.md"));
     let heading = "\n### `.mesh people list`\n";
@@ -1109,31 +1000,6 @@ fn the_mesh_peers_section_labels_rows_by_the_grant_and_says_nothing_of_a_served_
     assert_eq!(
         sentence,
         "Trust is one of `trusted`, `known`, `untrusted`, `blocked (session)`, `blocked (user)`; `trusted` is a session you trust, `known` a session of a user you know (you trusted them, or another session of theirs, and have not forgotten them) that is not trusted itself and not covered by trust in every session of the user, `untrusted` one you know nothing of, `blocked (session)` one `.mesh access block session <who>` refused, whatever its user's standing, and `blocked (user)` one whose user `.mesh access block user <who>` refused"
-    );
-    for phrase in [
-        "collision_protection",
-        "by the verdict",
-        "serves it under",
-        "reads as refused",
-        "how the node answers",
-    ] {
-        assert!(
-            !section.contains(phrase),
-            "the `.mesh people list` section ties a trust label to the verdict ({phrase:?}):\n{section}"
-        );
-    }
-
-    let mut labels = trust_labels();
-    labels.sort();
-    let (listed, _) = sentence[lead.len()..].split_once(';').unwrap();
-    let mut named: Vec<String> = listed
-        .split(", ")
-        .map(|label| unbacktick(label, "trust label").to_string())
-        .collect();
-    named.sort();
-    assert_eq!(
-        named, labels,
-        "the wiki's trust labels are not trust_label's"
     );
 }
 
@@ -1580,19 +1446,10 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
 
 /// The `.mesh people list` sample names your running and your ended session and a named
 /// user's named session the way the code does (`you` and the session name, ` (ended)`
-/// after an ended one, `<user> / <session>` everywhere else a peer is named), and the
-/// "Names instead of hashes" bullet quotes the `Did you mean` ending `unknown_name` prints.
+/// after an ended one), and the "Names instead of hashes" bullet quotes the `Did you
+/// mean` ending `unknown_name` prints.
 #[test]
 fn the_mesh_pages_name_sessions_and_labels_as_the_code_formats_them() {
-    let people = read(repo_root().join("src/mesh/people.rs"));
-    assert!(
-        people.contains("pub(crate) const YOU: &str = \"you\";"),
-        "the user part of your own sessions is no longer `you`"
-    );
-    assert!(
-        people.contains("write!(f, \"{} / {}\", self.user, self.session)"),
-        "Who no longer reads `<user> / <session>`"
-    );
     assert_eq!(
         string_literals(&fn_body("src/repl/mesh.rs", "own_session_name")),
         Vec::<String>::new(),
@@ -1655,95 +1512,6 @@ fn prose_outside_fences(text: &str) -> String {
     text.split("```").step_by(2).collect::<Vec<_>>().join(" ")
 }
 
-/// The heartbeat period is stated on the pages in words that follow `HEARTBEAT_SECS`:
-/// Hooks.md quotes the `mesh.peer.discovered` throttle as `every {HEARTBEAT_SECS} s`, the
-/// pages that count a wait in heartbeats say `an hour`, and none of them keeps a spelling
-/// of the 15-minute heartbeat the constant was before. The stale spellings looked for are
-/// the ones that named the heartbeat, so the lend and grant `15 minutes` and lxmd's `30
-/// minutes`, other periods, can be reworded freely. The pages that explain the ticker's
-/// `a minute of slack` follow `HEARTBEAT_SLACK_SECS`.
-#[test]
-fn the_pages_state_the_heartbeat_period_as_the_constant_sets_it() {
-    let heartbeat = const_u64("src/mesh/announce.rs", "HEARTBEAT_SECS");
-    assert_eq!(
-        heartbeat, 3600,
-        "the pages say `an hour`; reword them and this pin with the heartbeat"
-    );
-    assert_eq!(
-        const_u64("src/mesh/announce.rs", "HEARTBEAT_SLACK_SECS"),
-        60,
-        "the pages say `a minute of slack`; reword them and this pin with the slack"
-    );
-    assert_eq!(
-        const_u64("src/mesh/announce.rs", "HEARTBEAT_PERIOD_SECS") / 60,
-        61,
-        "the Commands page says the heartbeat `ticks every 61 minutes`; reword it and this pin with the period"
-    );
-    let Some(wiki) = wiki_dir() else { return };
-
-    let hooks = flat(&read(wiki.join("Hooks.md")));
-    let throttle = format!("or every {heartbeat} s");
-    assert!(
-        hooks.contains(&throttle),
-        "Hooks.md does not say {throttle:?} of the mesh.peer.discovered throttle"
-    );
-
-    for (page, needle) in [
-        ("Mesh-Commands.md", "an hour (one peer heartbeat)"),
-        ("Mesh-Commands.md", "ticks every 61 minutes"),
-        ("Mesh.md", "one peer heartbeat (an hour)"),
-        ("Mesh-Deployment.md", "No peers after an hour"),
-        ("Mesh-Commands.md", "a minute of slack"),
-        ("Mesh-Platform-Support.md", "a minute of slack"),
-        ("Mesh-Deployment.md", "a minute of slack"),
-    ] {
-        assert!(
-            flat(&read(wiki.join(page))).contains(needle),
-            "{page} does not say {needle:?}"
-        );
-    }
-
-    let mut pages = mesh_pages(&wiki);
-    pages.push(wiki.join("Hooks.md"));
-    for path in pages {
-        let text = flat(&read(&path));
-        for stale in [
-            "every 900 s",
-            "15 minutes (one peer heartbeat)",
-            "No peers after 15 minutes",
-            "every 15 minutes",
-        ] {
-            assert!(
-                !text.contains(stale),
-                "{} still says {stale:?} of the heartbeat; it is {heartbeat} s",
-                path.display()
-            );
-        }
-    }
-}
-
-/// The Mesh and Deployment pages tell a new joiner what to expect of the peer table in the
-/// same words: a session never heard before shows up within one heartbeat, and a session
-/// already in the table answers without waiting for one. `an hour` is the heartbeat.
-#[test]
-fn the_mesh_and_deployment_pages_promise_peers_within_a_heartbeat_in_the_same_words() {
-    let heartbeat = const_u64("src/mesh/announce.rs", "HEARTBEAT_SECS");
-    assert_eq!(
-        heartbeat, 3600,
-        "the pages say `within an hour`; reword them and this pin with the heartbeat"
-    );
-    let Some(wiki) = wiki_dir() else { return };
-    for page in ["Mesh.md", "Mesh-Deployment.md"] {
-        let text = flat(&read(wiki.join(page)));
-        for needle in [
-            "Brand-new sessions appear within an hour",
-            "known sessions are reachable at once",
-        ] {
-            assert!(text.contains(needle), "{page} does not say {needle:?}");
-        }
-    }
-}
-
 /// The `from_secs(N)` of the one `const NAME: Duration` line in `path`; `N` is a literal
 /// or a `*` product of literals.
 fn const_secs(path: &str, name: &str) -> u64 {
@@ -1803,12 +1571,10 @@ fn hours_text(secs: u64) -> String {
 
 /// Mesh-Configuration.md promises the budget and timer semantics the code enforces. The
 /// three `peer_max_*` budgets say `0 = unlimited` on every surface that documents them
-/// (wiki, template, example, README) and none says "must be 1 or more", which
-/// `knock_retention_hours` keeps on all four; the two refusal rows for the timers quote
-/// the sentence `validate` emits, floor and cap and all; the floors, the cap, `/status`'s
-/// 30 s, `/fetch`'s 120 s and the status sweep's 5 s the Timers section cites are the
-/// constants in the code; and the timers are shown as `null` in every documented
-/// default.
+/// (wiki, template, example, README), and `knock_retention_hours` says "must be 1 or
+/// more" on all four; the status sweep's 5 s the Timers section cites is the constant in
+/// the code; and the timers are shown as `null` in every documented default, with
+/// comments that say they never lower a deadline.
 #[test]
 fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enforces() {
     let Some(wiki) = wiki_dir() else { return };
@@ -1856,10 +1622,6 @@ fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enfor
                 line.ends_with("0 = unlimited)"),
                 "{label}'s `{key}` comment does not end with `0 = unlimited)`: {line}"
             );
-            assert!(
-                !comment_text(&line).contains("must be 1 or more"),
-                "{label}'s `{key}` comment still says must be 1 or more: {line}"
-            );
         }
         for (label, row) in [
             ("README.md", readme_row(key)),
@@ -1868,10 +1630,6 @@ fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enfor
             assert!(
                 row.contains("`0` = unlimited"),
                 "{label}'s `{key}` row does not say `0` = unlimited: {row}"
-            );
-            assert!(
-                !row.contains("must be `1` or more"),
-                "{label}'s `{key}` row still says must be `1` or more: {row}"
             );
         }
     }
@@ -1897,60 +1655,8 @@ fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enfor
         wiki_row("knock_retention_hours")
     );
 
-    let request_floor = const_secs("src/mesh/message.rs", "PEER_REQUEST_TIMEOUT");
-    let link_floor = const_secs("src/mesh/request/link.rs", "DEFAULT_LINK_TIMEOUT");
-    let status = const_secs("src/mesh/request/link.rs", "DEFAULT_REQUEST_TIMEOUT");
-    let fetch = const_secs("src/mesh/fetch.rs", "FILE_FETCH_REQUEST_TIMEOUT");
     let sweep = const_secs("src/function/mesh.rs", "STATUS_REQUEST_TIMEOUT");
-    let cap = const_u64("src/config/mesh_config.rs", "MAX_TIMEOUT_SECS");
-
-    let config_source = read(repo_root().join("src/config/mesh_config.rs"));
-    let validate_body = config_source
-        .split("\n    pub fn validate(")
-        .nth(1)
-        .expect("src/config/mesh_config.rs defines MeshConfig::validate")
-        .split("\n    }\n")
-        .next()
-        .unwrap();
-    let sentence = string_literals(validate_body)
-        .into_iter()
-        .find(|literal| {
-            literal.starts_with("mesh.{name} is {value}, which is out of range; use {floor} (")
-        })
-        .expect("src/config/mesh_config.rs emits the timer-floor sentence");
-    let refusal_row = |key: &str| -> String {
-        page.lines()
-            .find(|line| line.starts_with(&format!("| `{key}` under ")))
-            .unwrap_or_else(|| panic!("Mesh-Configuration.md has no refusal row for `{key}`"))
-            .to_string()
-    };
-    for (key, floor) in [
-        ("request_timeout_secs", request_floor),
-        ("link_timeout_secs", link_floor),
-    ] {
-        let row = refusal_row(key);
-        let cells = table_cells(&row);
-        assert_eq!(cells.len(), 2, "{row}");
-        assert_eq!(
-            cells[0],
-            format!("`{key}` under {floor} or over {cap}"),
-            "{row}"
-        );
-        let expected = sentence
-            .replace("{name}", key)
-            .replace("{value}", "<value>")
-            .replace("{floor}", &floor.to_string())
-            .replace("{MAX_TIMEOUT_SECS}", &cap.to_string());
-        assert_eq!(
-            unbacktick(&cells[1], "refusal"),
-            expected,
-            "Mesh-Configuration.md's `{key}` refusal row is not validate's sentence"
-        );
-        assert!(
-            wiki_row(key).contains(&format!("| {floor} to {cap} when enabled |")),
-            "{}",
-            wiki_row(key)
-        );
+    for key in ["request_timeout_secs", "link_timeout_secs"] {
         for (label, line) in [
             (
                 "Mesh-Configuration.md",
@@ -1967,14 +1673,6 @@ fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enfor
                 line.trim_start().starts_with(&format!("{key}: null ")),
                 "{label} does not document `{key}: null`: {line}"
             );
-            assert!(
-                comment.contains(&format!("under {floor} is refused")),
-                "{label}'s `{key}` comment does not name the floor {floor}: {line}"
-            );
-            assert!(
-                line.ends_with(&format!("; {floor} to {cap})")),
-                "{label}'s `{key}` comment does not end with the range: {line}"
-            );
             assert!(comment.contains("never lowers"), "{label}: {line}");
         }
         assert!(readme_row(key).contains("| `null`"), "{}", readme_row(key));
@@ -1986,14 +1684,7 @@ fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enfor
         .expect("Mesh-Configuration.md has a Timers section")..];
     let timers = timers[1..].split("\n## ").next().unwrap();
     for needle in [
-        format!(
-            "{request_floor} s / {link_floor} s on `/message`, `/knock`, `/list` and `/access`"
-        ),
-        format!("{status} s / {link_floor} s on `/status`"),
-        format!("{fetch} s / {link_floor} s on `/fetch`"),
-        format!("({request_floor} for the request, {link_floor} for the link)"),
         format!("`with_status: true` ({sweep} s / {sweep} s)"),
-        format!("over one year ({cap})"),
         "neither ever lowers one".to_string(),
         "`.mesh config show`".to_string(),
         "`null` while unset".to_string(),
@@ -2007,13 +1698,12 @@ fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enfor
 
 /// The `envoy_memory:` block is documented wherever the other mesh keys are: the template,
 /// the example, the README table and the Configuration page's yaml block and Keys table
-/// each carry all seven keys; every documented default is the `DEFAULT_ENVOY_MEMORY_*`
-/// constant (and `enabled` the `false` of the `Default` impl, `prune_unused_after_days`
-/// its `None`); the template, example and wiki yaml lines are byte-equal; and `enabled`'s
-/// README and wiki rows say the memory is off by default. `prune_unused_after_days`
-/// applies whether or not the memory is enabled, so its wiki condition says when set.
+/// each carry all seven keys; the template, example and wiki yaml lines are byte-equal;
+/// and `enabled`'s README and wiki rows say the memory is off by default.
+/// `prune_unused_after_days` applies whether or not the memory is enabled, so its wiki
+/// condition says when set.
 #[test]
-fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_code_uses() {
+fn every_envoy_memory_key_is_documented_on_every_surface() {
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Configuration.md"));
     let template = read(repo_root().join("assets/config-template.yaml"));
@@ -2064,37 +1754,17 @@ fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_co
             .to_string()
     };
 
-    let config_source = read(repo_root().join("src/config/mesh_config.rs"));
-    let default_impl = config_source
-        .split("\nimpl Default for EnvoyMemoryConfig {")
-        .nth(1)
-        .expect("src/config/mesh_config.rs implements Default for EnvoyMemoryConfig")
-        .split("\n}\n")
-        .next()
-        .unwrap();
-    assert!(
-        default_impl.contains("enabled: false,"),
-        "EnvoyMemoryConfig::default no longer turns the memory off:\n{default_impl}"
-    );
-    assert!(
-        default_impl.contains("prune_unused_after_days: None,"),
-        "EnvoyMemoryConfig::default no longer leaves prune_unused_after_days unset:\n{default_impl}"
-    );
-    let bound = |name: &str| const_u64("src/config/mesh_config.rs", name).to_string();
     let keys = [
-        ("enabled", "false".to_string()),
-        ("max_sessions", bound("DEFAULT_ENVOY_MEMORY_MAX_SESSIONS")),
-        (
-            "max_per_identity",
-            bound("DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY"),
-        ),
-        ("max_turns", bound("DEFAULT_ENVOY_MEMORY_MAX_TURNS")),
-        ("max_bytes", bound("DEFAULT_ENVOY_MEMORY_MAX_BYTES")),
-        ("ttl_hours", bound("DEFAULT_ENVOY_MEMORY_TTL_HOURS")),
-        ("prune_unused_after_days", "null".to_string()),
+        "enabled",
+        "max_sessions",
+        "max_per_identity",
+        "max_turns",
+        "max_bytes",
+        "ttl_hours",
+        "prune_unused_after_days",
     ];
 
-    for (key, default) in &keys {
+    for key in keys {
         let template_line = yaml_line("assets/config-template.yaml", &template_block, key);
         assert_eq!(
             yaml_line("config.example.yaml", &example_block, key),
@@ -2106,28 +1776,7 @@ fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_co
             template_line,
             "Mesh-Configuration.md's `envoy_memory.{key}` line differs from the template"
         );
-        assert!(
-            template_line
-                .trim_start()
-                .starts_with(&format!("{key}: {default} ")),
-            "the template's `envoy_memory.{key}` value is not {default}: {template_line}"
-        );
-        assert!(
-            template_line.contains(&format!("(default: {default}")),
-            "the template's `envoy_memory.{key}` comment does not name the default {default}: {template_line}"
-        );
-        for (label, row) in [
-            ("README.md", readme_row(key)),
-            ("Mesh-Configuration.md", wiki_row(key)),
-        ] {
-            assert!(
-                table_cells(&row)
-                    .iter()
-                    .any(|cell| cell == &format!("`{default}`")),
-                "{label}'s `envoy_memory.{key}` row does not carry the default `{default}`: {row}"
-            );
-        }
-        if *key == "enabled" {
+        if key == "enabled" {
             for (label, row) in [
                 ("README.md", readme_row(key)),
                 ("Mesh-Configuration.md", wiki_row(key)),
@@ -2149,7 +1798,7 @@ fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_co
             );
             assert_eq!(
                 table_cells(&wiki_row(key)).last().map(String::as_str),
-                Some(if *key == "prune_unused_after_days" {
+                Some(if key == "prune_unused_after_days" {
                     ">= 1 when set"
                 } else {
                     ">= 1 when enabled"
@@ -2421,23 +2070,10 @@ fn the_interfaces_block_is_byte_identical_across_the_template_the_example_and_th
 /// `mesh.fetch.max_bytes` is the one bound on a served file, on every surface that
 /// documents it: the template, the example and the Configuration page's yaml carry the same
 /// `max_bytes:` comment, that comment and the README and Keys-table rows state the setting's
-/// range and nothing under it, and no Mesh page keeps a clause about a lower served limit,
-/// a one-segment cap, a transport workaround or the number such a cap used to be. The
-/// template/example/README half runs on every run; the pages only with `COYOTE_WIKI_DIR`.
+/// range. The template/example/README half runs on every run; the pages only with
+/// `COYOTE_WIKI_DIR`.
 #[test]
 fn the_max_bytes_twins_name_the_setting_as_the_only_bound_on_a_served_file() {
-    // The retired per-file ceiling was one Resource segment less the reply framing; spelled
-    // from its parts so the number itself never reappears in this tree as a literal.
-    let retired_ceiling = (1024 * 1024 - 1 - 128).to_string();
-    const RETIRED: [&str; 7] = [
-        "min(max_bytes",
-        "per-file ceiling",
-        "segment ceiling",
-        "transport workaround",
-        "capped near",
-        "This build carries",
-        "max_bytes` applies alone",
-    ];
     let fetch_max_line = |label: &str, text: &str| -> String {
         commented_entry(
             label,
@@ -2445,15 +2081,6 @@ fn the_max_bytes_twins_name_the_setting_as_the_only_bound_on_a_served_file() {
             "commented `max_bytes:` line under `fetch:`",
             |line| line.trim_start().starts_with("max_bytes: 4194304") && line.contains('#'),
         )
-    };
-    let clean = |label: &str, text: &str| {
-        let flat = flat(text);
-        for stale in RETIRED.iter().copied().chain([retired_ceiling.as_str()]) {
-            assert!(
-                !flat.contains(stale),
-                "{label} still carries the retired clause {stale:?}:\n{text}"
-            );
-        }
     };
 
     let template = read(repo_root().join("assets/config-template.yaml"));
@@ -2469,10 +2096,6 @@ fn the_max_bytes_twins_name_the_setting_as_the_only_bound_on_a_served_file() {
         comment.ends_with("(default: 4194304; must be 1 to 4194304, 4 MiB)"),
         "the template's `max_bytes` comment does not end on the setting's own range: {comment:?}"
     );
-    clean(
-        "assets/config-template.yaml `max_bytes` entry",
-        &template_entry,
-    );
 
     let readme_row = read(repo_root().join("README.md"))
         .lines()
@@ -2484,7 +2107,6 @@ fn the_max_bytes_twins_name_the_setting_as_the_only_bound_on_a_served_file() {
             && readme_row.contains("refused with `too_large` and the limit applied"),
         "the README row does not state the range and the refusal shape: {readme_row}"
     );
-    clean("README.md `mesh.fetch.max_bytes` row", &readme_row);
 
     let Some(wiki) = wiki_dir() else { return };
     let configuration = read(wiki.join("Mesh-Configuration.md"));
@@ -2500,72 +2122,6 @@ fn the_max_bytes_twins_name_the_setting_as_the_only_bound_on_a_served_file() {
     let cells = table_cells(row);
     assert_eq!(cells[2], "`4194304`", "{row}");
     assert_eq!(cells[4], "1 to 4194304 when enabled", "{row}");
-    assert!(
-        !cells[3].contains("See [fetch]"),
-        "the Keys row still points at a section for a limit under the setting: {row}"
-    );
-    for page in [
-        "Mesh-Configuration.md",
-        "Mesh-File-Sharing.md",
-        "Mesh.md",
-        "Mesh-Commands.md",
-    ] {
-        clean(page, &read(wiki.join(page)));
-    }
-}
-
-/// `label: spells <needle>` for every needle `text` spells, whitespace runs collapsed to
-/// one space and case ignored, so a phrase wrapped across lines is caught.
-fn local_routing_hits(label: &str, text: &str, needles: &[&str]) -> Vec<String> {
-    let flat = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    needles
-        .iter()
-        .filter(|needle| flat.contains(&needle.to_lowercase()))
-        .map(|needle| format!("{label}: spells {needle}"))
-        .collect()
-}
-
-/// Sessions on one host reach each other through the host's rnsd; neither a Mesh page nor
-/// the in-repo READMEs route them through a relay or point at the retired two-instance
-/// recipe. The READMEs are scanned on every run; the wiki pages only when `COYOTE_WIKI_DIR`
-/// is set.
-#[test]
-fn no_mesh_page_or_the_propagation_node_readme_routes_local_sessions_through_the_relay() {
-    let needles = [
-        "second instance on the same machine reaches the mesh through this relay",
-        "doubles as the `private` relay",
-        "two instances on one machine therefore go through a relay",
-        "two-instance recipe",
-    ];
-    let wrapped = "so a second instance on the same machine reaches the mesh\n  through this relay with `type: private`.\n";
-    let control = local_routing_hits("fixture", wrapped, &needles);
-    assert_eq!(
-        control.len(),
-        1,
-        "the scan does not go red on a phrase wrapped across lines: {control:?}"
-    );
-    let control = local_routing_hits("fixture", "a team relay in rnsd's config\n", &needles);
-    assert!(
-        control.is_empty(),
-        "the team relay in rnsd's config is not local routing: {control:?}"
-    );
-
-    let mut pages = vec![
-        repo_root().join("README.md"),
-        repo_root().join("deployment/propagation-node/README.md"),
-    ];
-    if let Some(wiki) = wiki_dir() {
-        pages.extend(mesh_pages(&wiki));
-    }
-    let hits: Vec<String> = pages
-        .iter()
-        .flat_map(|path| local_routing_hits(&path.display().to_string(), &read(path), &needles))
-        .collect();
-    assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
 /// The text of a `format!` literal outside its `{...}` placeholders, each piece trimmed;
@@ -2658,13 +2214,11 @@ fn method_body(path: &str, name: &str) -> String {
 /// did not come up as the code formats it: the eight `WARNING:` lines (seven for an
 /// interface that did not come up, one for a lost rnsd), the `Mesh relay` and
 /// `Local rnsd` failure texts, the hint appended when every configured interface is a
-/// loopback relay, the `lan` bind failure and the six `InterfaceState` rows of
-/// `.mesh config show`.
+/// loopback relay and the `lan` bind failure.
 /// Every piece of text around a placeholder is on both pages byte for byte. The code side
 /// is checked on every run.
 #[test]
-fn the_commands_and_deployment_pages_quote_the_interface_warnings_and_states_as_the_code_prints_them()
- {
+fn the_commands_and_deployment_pages_quote_the_interface_warnings_as_the_code_prints_them() {
     assert_eq!(
         format_fragments("WARNING: {label} is unreachable ({reason}); tail here."),
         ["WARNING:", "is unreachable (", "); tail here."],
@@ -2710,27 +2264,6 @@ fn the_commands_and_deployment_pages_quote_the_interface_warnings_and_states_as_
         1,
         "lan_bind_failure_message in src/mesh/node.rs does not format exactly one literal: {lan_failures:?}"
     );
-    let node_source = read(repo_root().join("src/mesh/node.rs"));
-    let display = node_source
-        .split("\nimpl fmt::Display for InterfaceState {")
-        .nth(1)
-        .expect("src/mesh/node.rs implements Display for InterfaceState")
-        .split("\n}\n")
-        .next()
-        .unwrap();
-    let states = string_literals(display);
-    assert_eq!(
-        states,
-        [
-            "connected",
-            "unreachable, retrying: {reason}",
-            "unreachable: {reason}",
-            "connecting",
-            "connecting, retrying: {reason}",
-            "lost, retrying: {reason}"
-        ],
-        "InterfaceState's Display pieces moved; update the wiki and this test"
-    );
 
     let Some(wiki) = wiki_dir() else { return };
     for page_name in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
@@ -2741,7 +2274,6 @@ fn the_commands_and_deployment_pages_quote_the_interface_warnings_and_states_as_
             .chain(&local_failures)
             .chain(&hints)
             .chain(&lan_failures)
-            .chain(&states)
         {
             for fragment in format_fragments(literal) {
                 assert!(
@@ -2750,74 +2282,6 @@ fn the_commands_and_deployment_pages_quote_the_interface_warnings_and_states_as_
                 );
             }
         }
-        for needle in [
-            "unreachable, retrying: <reason>",
-            "connected",
-            "connecting, retrying: <reason>",
-            "lost, retrying: <reason>",
-        ] {
-            assert!(
-                page.contains(needle),
-                "{page_name} does not show the `.mesh config show` interface state {needle:?}"
-            );
-        }
-    }
-}
-
-/// No `Mesh*.md` page and not the Sandboxes page names `127.0.0.1:4242` as the default: the
-/// shipped `interfaces` entry is `{type: local}`, the local rnsd at `127.0.0.1:37428` (the
-/// abstract socket `@rns/default` on Linux and Android). A relay at 4242 may still appear
-/// as an example, so only a line that also says `default` fails.
-#[test]
-fn no_mesh_page_or_the_sandboxes_page_calls_the_4242_relay_the_default() {
-    let Some(wiki) = wiki_dir() else { return };
-    let mut pages = mesh_pages(&wiki);
-    pages.push(wiki.join("Sandboxes.md"));
-    for path in pages {
-        let page_name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let page = read(&path);
-        for (index, line) in page.lines().enumerate() {
-            assert!(
-                !(line.contains("default") && line.contains("127.0.0.1:4242")),
-                "{page_name}:{} names 127.0.0.1:4242 as the default; the shipped default is the local rnsd at 127.0.0.1:37428:\n{line}",
-                index + 1
-            );
-        }
-    }
-}
-
-/// The Configuration page's validation table quotes the three `local` refusals as the code
-/// bails: a `host` on a `local` entry, a blank `instance`, and a second `local` entry. The
-/// bails' shape is checked on every run.
-#[test]
-fn the_configuration_page_quotes_the_local_refusals_as_the_code_bails() {
-    let source = read(repo_root().join("src/config/mesh_config.rs"));
-    let refusals = [
-        "type 'local' takes no host; use port and instance to pick the local rnsd",
-        "type 'local' requires a non-empty instance when one is given",
-        "mesh.interfaces lists local more than once; only one shared-instance client can be attached per process",
-    ];
-    for literal in refusals {
-        let start = source
-            .find(&format!("\"{literal}\""))
-            .unwrap_or_else(|| panic!("src/config/mesh_config.rs has no literal {literal:?}"));
-        let bail = source[..start]
-            .rfind("bail!(")
-            .unwrap_or_else(|| panic!("{literal:?} is not raised with bail!"));
-        assert!(
-            source[bail + "bail!(".len()..start].trim().is_empty(),
-            "{literal:?} is not the bail!'s first argument"
-        );
-    }
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Configuration.md"));
-    let validation = section("Mesh-Configuration.md", &page, "## Validation");
-    for literal in refusals {
-        assert!(
-            validation.contains(literal),
-            "Mesh-Configuration.md's Validation section does not quote the local refusal as the code bails:\n{literal}"
-        );
     }
 }
 

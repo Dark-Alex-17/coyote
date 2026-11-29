@@ -4131,6 +4131,25 @@ mod key_change_prefix_tests {
     }
 }
 
+/// Both presence-collision lines: the session's old key.
+pub(crate) const PRESENCE_HEARD_UNDER: &str = "was heard under the key of user";
+/// Both presence-collision lines: the key the session now presents.
+pub(crate) const PRESENCE_NOW_PRESENTED: &str = "is now presented under the key of user";
+/// Both presence-collision lines: why no record changes.
+pub(crate) const PRESENCE_NOTHING_MARKED: &str =
+    "no record carries the session, so nothing is marked";
+/// Both presence-collision lines: the hint to block the new key, with the unrendered `.`
+/// command prefix that rendering respells.
+pub(crate) const PRESENCE_BLOCK_HINT: &str = "otherwise .mesh access block";
+/// The served presence-collision warning: why the session is still served.
+pub(crate) const PRESENCE_SERVED: &str =
+    "is served while it asks because collision_protection is off";
+/// The refused presence-collision error: the session's outcome.
+pub(crate) const PRESENCE_REFUSED: &str = "is refused when it asks";
+/// The refused presence-collision error: the hint to trust the new session, with the
+/// unrendered `.` command prefix that rendering respells.
+pub(crate) const PRESENCE_TRUST_HINT: &str = "run .mesh access trust";
+
 /// The line a collision found only in the peer table earns. No record carries the
 /// session, so nothing is marked and the line says so; the warning names
 /// `mesh.collision_protection`, since the presenter is served only while it is off. The
@@ -4149,23 +4168,22 @@ fn presence_collision_text(
         KeyChangeOutcome::Served => (
             "warning: session ",
             format!(
-                "{dest8} was heard under the key of user {old_identity}, whom you trust for every \
-                 session, and is now presented under the key of user {seen_identity}, also \
-                 trusted for every session, and is served while it asks because \
-                 collision_protection is off; no record carries the session, so nothing is \
-                 marked. If they changed their key, confirm with its holder out of band; \
-                 otherwise .mesh access block user {seen_identity}"
+                "{dest8} {PRESENCE_HEARD_UNDER} {old_identity}, whom you trust for every \
+                 session, and {PRESENCE_NOW_PRESENTED} {seen_identity}, also trusted for every \
+                 session, and {PRESENCE_SERVED}; {PRESENCE_NOTHING_MARKED}. If they changed \
+                 their key, confirm with its holder out of band; {PRESENCE_BLOCK_HINT} user \
+                 {seen_identity}"
             ),
         ),
         KeyChangeOutcome::Refused => (
             "error: session ",
             format!(
-                "{dest8} was heard under the key of user {old_identity}, whom you trust for every \
-                 session, and is now presented under the key of user {seen_identity}, which is \
-                 refused when it asks; no record carries the session, so nothing is marked. \
-                 Confirm with the key's holder out of band before granting anything: if they \
-                 changed their key, run .mesh access trust session {new_destination}; otherwise \
-                 .mesh access block user {seen_identity}"
+                "{dest8} {PRESENCE_HEARD_UNDER} {old_identity}, whom you trust for every \
+                 session, and {PRESENCE_NOW_PRESENTED} {seen_identity}, which \
+                 {PRESENCE_REFUSED}; {PRESENCE_NOTHING_MARKED}. Confirm with the key's holder \
+                 out of band before granting anything: if they changed their key, \
+                 {PRESENCE_TRUST_HINT} session {new_destination}; {PRESENCE_BLOCK_HINT} user \
+                 {seen_identity}"
             ),
         ),
     };
