@@ -1873,11 +1873,27 @@ pub fn picker_frame(pty: &mut Pty, picker_at: usize, cols: u16) -> String {
     }
 }
 
-/// Runs a dry-run exchange and waits for its user cell.
+/// Runs a dry-run exchange and waits for its user cell, led by the bar
+/// or, under `NO_COLOR`, by `> `.
 pub fn dry_run_exchange(pty: &mut Pty, prompt: &str) {
     let at = pty.raw().len();
     pty.send(format!("{prompt}\r").as_bytes()).unwrap();
-    wait_for_squeezed_after(pty, &format!("\u{258E} {prompt}"), at, "the exchange");
+    let cells = [
+        squeezed(&format!("\u{258E} {prompt}")),
+        squeezed(&format!("> {prompt}")),
+    ];
+    let deadline = std::time::Instant::now() + PTY_DEADLINE;
+    loop {
+        pty.read_for(Duration::from_millis(200));
+        let text = squeezed(&since(pty, at));
+        if cells.iter().any(|cell| text.contains(cell)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exchange's user cell for {prompt:?} never appeared:\n{text}"
+        );
+    }
     pty.read_for(Duration::from_millis(2500));
 }
 

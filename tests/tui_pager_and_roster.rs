@@ -328,10 +328,10 @@ mod transcript {
     }
 
     // ---------------------------------------------------------------------
-    // Inside a session, `.undo` takes the second exchange (its `> ` user cell
+    // Inside a session, `.undo` takes the second exchange (its barred user cell
     // and its reply) out of the transcript and leaves the first. The undone
     // prompt comes back as composer prefill, the REPL's long-standing `.undo`
-    // semantics, so only the `> `-prefixed cell is asserted gone. A dry-run
+    // semantics, so only the barred cell is asserted gone. A dry-run
     // turn is never saved to the session (`record_chat_completion` skips
     // it), so the scripted endpoint answers.
     // ---------------------------------------------------------------------

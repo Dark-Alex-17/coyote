@@ -3034,6 +3034,132 @@ mod prompt_look_math_and_placeholders {
         assert_eq!(sent[y][0].ch, BAR, "{}", dump(&sent));
         quit_and_check(&mut pty);
     }
+
+    /// Restored history takes the prompt look too: a session entered with
+    /// `.session <name>` draws each saved user line with a coloured bar on
+    /// a full-width tint at normal brightness, and its replies off it.
+    #[test]
+    #[serial]
+    fn restored_history_draws_saved_user_lines_with_the_bar_and_tint() {
+        let dir = fresh_config_dir("probe-look-restored");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text("unused-r2t".to_string())]);
+        write_fake_llm_config(&dir, &fake);
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("kept-r2t.yaml"),
+            "model: fake:fake-model\nmessages:\n\
+             - role: user\n  content: 'asked-0-r2t'\n\
+             - role: assistant\n  content: 'replied-0-r2t'\n\
+             - role: user\n  content: 'asked-1-r2t'\n\
+             - role: assistant\n  content: 'replied-1-r2t'\n",
+        )
+        .unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        let at = pty.raw().len();
+        pty.send(b".session kept-r2t\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "replied-1-r2t", at, "the restored history");
+        pty.read_for(Duration::from_millis(800));
+        let grid = frame(&mut pty, 24, 80, &["replied-1-r2t"]);
+        let shown = dump(&grid);
+        let mut tints = Vec::new();
+        for n in 0..2 {
+            let rows = rows_starting(&grid, &format!("{BAR} asked-{n}-r2t"));
+            assert_eq!(rows.len(), 1, "saved line {n} has no bar:\n{shown}");
+            let y = rows[0];
+            let tint = grid[y][0].bg.clone();
+            assert!(tint.is_some(), "saved line {n} has no tint:\n{shown}");
+            assert!(
+                grid[y][0].fg.is_some(),
+                "saved line {n}: bar uncoloured:\n{shown}"
+            );
+            assert!(!grid[y][2].dim, "saved line {n} is dimmed:\n{shown}");
+            for (x, cell) in grid[y].iter().enumerate() {
+                assert_eq!(cell.bg, tint, "({x}, {y}) off the tint:\n{shown}");
+            }
+            let reply = rows_starting(&grid, &format!("replied-{n}-r2t"));
+            assert_eq!(reply.len(), 1, "{shown}");
+            assert_ne!(
+                grid[reply[0]][0].bg, tint,
+                "reply {n} on the tint:\n{shown}"
+            );
+            tints.push(tint);
+        }
+        assert_eq!(tints[0], tints[1], "the two saved lines differ:\n{shown}");
+        quit_and_check(&mut pty);
+    }
+
+    const MATH_EDGES: &str = "k8v sum \\(\\sum_{i=1}^n x_i\\) euler $e^{i\\pi}+1=0$ \
+                              pow $x^{q+1}$ lim $n \\to \\infty$ txt $\\text{max}(a,b) \\times 2$ \
+                              bold $\\mathbf{v} \\cdot \\mathrm{d}$ ne $a \\neq b \\pm c$ fin.\n\n\
+                              k8v path $PATH/bin and \\$x^2\\$ stays.\n\n\
+                              $$\n\\frac{xy}{z}\n$$\n\n\
+                              k8v done.";
+
+    /// The spec's further inline cases on a real terminal: `\(..\)`
+    /// delimiters, a sum with limits, a power with no superscript form
+    /// written as `^(..)`, symbols, `\text`/`\mathbf`/`\mathrm` as plain
+    /// content; `$PATH` and escaped dollars stay text; display math is
+    /// still laid out over several rows.
+    #[test]
+    #[serial]
+    fn inline_math_edge_cases_and_display_math_keep_their_spec_shapes() {
+        let dir = fresh_config_dir("probe-inline-math-edges");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text(MATH_EDGES.to_string())]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        fake_exchange(&mut pty, "math edges k8v", "done.");
+        let grid = frame(&mut pty, 40, 120, &["fin.", "done."]);
+        let shown = dump(&grid);
+        let flat = squeezed(&shown);
+        for (want, what) in [
+            (
+                "sum\u{2211}\u{1d62}\u{208c}\u{2081}\u{207f}x\u{1d62}euler",
+                "\\sum_{i=1}^n x_i in \\(..\\)",
+            ),
+            ("e^(i\u{3c0})+1=0", "e^{i\\pi} with no superscript pi"),
+            ("powx^(q+1)lim", "x^{q+1} readable fallback"),
+            ("n\u{2192}\u{221e}", "\\to and \\infty"),
+            ("max(a,b)\u{d7}2", "\\text and \\times"),
+            ("a\u{2260}b\u{b1}c", "\\neq and \\pm"),
+            ("path$PATH/binand", "a shell variable"),
+        ] {
+            assert!(flat.contains(want), "{what}: {want:?} not shown:\n{shown}");
+        }
+        assert!(
+            flat.contains("boldv\u{22c5}dne") || flat.contains("boldv\u{b7}dne"),
+            "\\mathbf, \\cdot and \\mathrm not written out:\n{shown}"
+        );
+        let escaped = shown
+            .lines()
+            .find(|l| l.contains("stays."))
+            .unwrap_or_else(|| panic!("no escaped-dollar line:\n{shown}"));
+        assert!(
+            escaped.contains("x^2") && !escaped.contains('\u{b2}'),
+            "escaped dollars were read as math: {escaped}"
+        );
+        assert!(
+            !flat.contains("$$") && !flat.contains("xy/z"),
+            "display math was not laid out by the multi-row backend:\n{shown}"
+        );
+        let xy = grid
+            .iter()
+            .position(|r| row_text(r).trim() == "xy")
+            .unwrap_or_else(|| panic!("no numerator row:\n{shown}"));
+        assert!(
+            grid.iter()
+                .skip(xy + 1)
+                .take(2)
+                .any(|r| row_text(r).trim() == "z"),
+            "the denominator is not below the numerator:\n{shown}"
+        );
+        quit_and_check(&mut pty);
+    }
 }
 
 mod first_run_command_prefix {
@@ -3099,17 +3225,19 @@ mod first_run_command_prefix {
         pty.send(b"\r").unwrap();
         let config = dir.join("config.yaml");
         let deadline = Instant::now() + PTY_DEADLINE;
-        while !config.exists() {
+        loop {
+            let written = fs::read_to_string(&config).unwrap_or_default();
+            if written.lines().any(|l| l.starts_with("command_prefix:")) {
+                drop(pty);
+                return written;
+            }
             assert!(
                 Instant::now() < deadline,
-                "no config written:\n{}",
+                "no config with a `command_prefix:` line written:\n{}",
                 since(&pty, 0)
             );
             pty.read_for(Duration::from_millis(200));
         }
-        pty.read_for(Duration::from_millis(500));
-        drop(pty);
-        fs::read_to_string(config).unwrap()
     }
 
     fn assert_prefix_line(written: &str, value: &str) {

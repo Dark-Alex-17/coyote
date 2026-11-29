@@ -2400,9 +2400,10 @@ mod hidden_verbs_history_and_barriers {
 
 mod mid_turn_barriers_typeahead_and_queue_swap {
     //! Black-box pins for the bottom pane's queue and rewind edges: a line
-    //! the model read mid-turn is a dim transcript cell that is neither a rewind
-    //! row nor a barrier; a rewind barrier is decided when the command cell
-    //! is committed, so `.macro disable` after a macro ran does not move it
+    //! the model read mid-turn is a prompt cell with a faded `(sent mid-turn)`
+    //! marker that is neither a rewind row nor a barrier; a rewind barrier
+    //! is decided when the command cell is committed, so `.macro disable`
+    //! after a macro ran does not move it
     //! and a disabled macro typed later never made a macro turn; typeahead
     //! Space as a checkbox modal appears ticks nothing; Alt+Up over a draft
     //! swaps it with the newest queued line instead of wiping it; Ctrl+D
@@ -3432,8 +3433,9 @@ mod sent_line_failed_macro_and_sigterm {
     /// Tool A sleeps: `sent-one`, `sent-two` are queued (`pending: 2`).
     /// Releasing A hands both to the model at the tool-round boundary; while
     /// tool B sleeps in the SAME turn the strip is gone and both lines are
-    /// dim `(sent mid-turn)` cells. Alt+Up on the empty composer brings
-    /// nothing back. A later `late-three` is queued, Alt+Up pulls THAT line
+    /// prompt cells with a faded `(sent mid-turn)` marker. Alt+Up on the
+    /// empty composer brings nothing back. A later `late-three` is queued,
+    /// Alt+Up pulls THAT line
     /// (not a sent one) into the composer, Enter re-queues it, and releasing
     /// B sends it; three requests in all.
     #[test]
