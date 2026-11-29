@@ -9241,6 +9241,13 @@ mod tests {
     const PEER_IDENTITY: [u8; 16] = [0xcd; 16];
     const PEER_INSTANCE: [u8; 16] = [0xab; 16];
 
+    #[test]
+    fn the_shared_peer_message_comes_from_the_peer_these_tests_name() {
+        let message = peer_message(PeerKind::Message, "m-1", None);
+        assert_eq!(message.source_identity, hex_lower(&PEER_IDENTITY));
+        assert_eq!(message.source_destination, hex_lower(&PEER_INSTANCE));
+    }
+
     fn pending(id: &str) -> PendingRecord {
         let now = SystemTime::now();
         PendingRecord {
@@ -11985,7 +11992,7 @@ mod tests {
             notes[0].next_action,
             "the human declined via `.mesh envoy dismiss`; nothing to do"
         );
-        let idle_lines: Vec<String> = idle.notes().iter().map(|note| note.text.plain()).collect();
+        let idle_lines: Vec<String> = idle.texts();
         assert_eq!(
             idle_lines,
             [format!("you declined the question from {who}")]
@@ -20158,19 +20165,10 @@ mod tests {
         .await;
     }
 
-    /// Every `[mesh]` line the sink was handed, flattened.
-    #[cfg(unix)]
-    fn mesh_lines(sink: &RecordingSink) -> Vec<String> {
-        sink.received()
-            .iter()
-            .flat_map(|rendered| rendered.lines().to_vec())
-            .collect()
-    }
-
     /// How many `[mesh]` lines the sink was handed that end with `text`.
     #[cfg(unix)]
     fn lines_ending_with(sink: &RecordingSink, text: &str) -> usize {
-        mesh_lines(sink)
+        sink.lines()
             .iter()
             .filter(|line| line.ends_with(text))
             .count()
@@ -20201,11 +20199,13 @@ mod tests {
                 "a drop alone flips no interface state"
             );
             assert!(
-                !mesh_lines(&node.notifier)
+                !node
+                    .notifier
+                    .lines()
                     .iter()
                     .any(|line| line.contains("reconnected")),
                 "nothing is said until the client is back: {:?}",
-                mesh_lines(&node.notifier)
+                node.notifier.lines()
             );
         }
 
@@ -20243,7 +20243,7 @@ mod tests {
                 lines_ending_with(&node.notifier, &announced),
                 RECONNECT_GREETINGS_PER_HOUR,
                 "four greeted reconnect lines from {name}: {:?}",
-                mesh_lines(&node.notifier)
+                node.notifier.lines()
             );
             assert_eq!(
                 node.floor_reference().await,
@@ -20426,11 +20426,12 @@ mod tests {
             "the restart announces once more"
         );
         assert!(
-            !mesh_lines(&notifier)
+            !notifier
+                .lines()
                 .iter()
                 .any(|line| line.contains(&format!("{} reconnected", private_label(relay_a.port)))),
             "the relay that never went away is not reported: {:?}",
-            mesh_lines(&notifier)
+            notifier.lines()
         );
         assert!(all_connected(&runtime));
 
@@ -20495,7 +20496,7 @@ mod tests {
 
         assert_eq!(announces_since(before, &hash8), 0);
         assert!(runtime.destination.lock().await.last_announce.is_none());
-        let lines = mesh_lines(&notifier);
+        let lines = notifier.lines();
         assert!(
             !lines
                 .iter()
@@ -20653,14 +20654,13 @@ mod tests {
                 let line = "This host's network changed; announced so other sessions can find this one again";
                 if announce {
                     wait_until("the one greeting line", || {
-                        mesh_lines(&notifier)
-                            .iter()
-                            .any(|text| text.ends_with(line))
+                        notifier.lines().iter().any(|text| text.ends_with(line))
                     })
                     .await;
                 }
                 sleep(Duration::from_millis(300)).await;
-                let told: Vec<String> = mesh_lines(&notifier)
+                let told: Vec<String> = notifier
+                    .lines()
                     .into_iter()
                     .filter(|text| text.contains("[mesh:relay]"))
                     .collect();
@@ -20717,7 +20717,8 @@ mod tests {
             let moved_line =
                 "This host's network changed; announced so other sessions can find this one again";
             wait_until("every move line", || {
-                mesh_lines(&notifier)
+                notifier
+                    .lines()
                     .iter()
                     .filter(|text| text.ends_with(moved_line))
                     .count()
@@ -20725,7 +20726,7 @@ mod tests {
             })
             .await;
             wait_until("the two lines past each cap", || {
-                let lines = mesh_lines(&notifier);
+                let lines = notifier.lines();
                 lines.iter().any(|text| {
                     text.contains("reconnected upstream; this session already sent its 4 greetings")
                 }) && lines.iter().any(|text| {
@@ -20736,13 +20737,14 @@ mod tests {
             })
             .await;
             assert_eq!(
-                mesh_lines(&notifier)
+                notifier
+                    .lines()
                     .iter()
                     .filter(|text| text.contains("already sent"))
                     .count(),
                 2,
                 "{:?}",
-                mesh_lines(&notifier)
+                notifier.lines()
             );
             assert!(slot.stop().await.unwrap());
         }
@@ -21266,11 +21268,12 @@ mod tests {
             "a drop alone flips no TCP row"
         );
         assert!(
-            !mesh_lines(&notifier)
+            !notifier
+                .lines()
                 .iter()
                 .any(|line| line.contains("reconnected")),
             "nothing is said about a drop: {:?}",
-            mesh_lines(&notifier)
+            notifier.lines()
         );
         let dropped = format!("Mesh interface {label} dropped its connection (");
         assert!(
@@ -21410,7 +21413,7 @@ mod tests {
         TransportRelay::heard_from(&mut heard_a, &hash).await;
         TransportRelay::heard_from(&mut heard_b, &hash).await;
         sleep(WATCH_SETTLE * 3).await;
-        let lines = mesh_lines(&notifier);
+        let lines = notifier.lines();
         for label in [&label_a, &label_b] {
             assert_eq!(
                 lines
@@ -21440,7 +21443,7 @@ mod tests {
         wait_for_mesh_line(&notifier, &format!("{label_b} reconnected; announced")).await;
         TransportRelay::heard_from(&mut heard_b, &hash).await;
         sleep(WATCH_SETTLE * 3).await;
-        let lines = mesh_lines(&notifier);
+        let lines = notifier.lines();
         assert_eq!(
             lines
                 .iter()
@@ -24452,10 +24455,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_eq!(
-            idle.notes()
-                .iter()
-                .map(|note| note.text.plain())
-                .collect::<Vec<_>>(),
+            idle.texts(),
             [format!(
                 "question stale-q from {id8} / {dest8} expired unanswered"
             )]
@@ -25393,10 +25393,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_eq!(
-            idle.notes()
-                .iter()
-                .map(|note| note.text.plain())
-                .collect::<Vec<_>>(),
+            idle.texts(),
             [
                 format!("question stale-q from {id8} / {dest8} expired unanswered"),
                 format!("question fresh from {id8} / {dest8} expired unanswered"),

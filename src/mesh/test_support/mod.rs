@@ -1766,7 +1766,8 @@ impl Handler for ScriptedAccess {
 
 /// Serves `/fetch` on a stub, keeping every request body it heard. By default it answers
 /// each request with the next queued reply, and not at all once none is left; one built
-/// with `serving` answers as the serving half does for a single shared file.
+/// with `serving` answers as the serving half does for a single shared file, ignoring
+/// anything queued.
 #[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct ScriptedFetch {
