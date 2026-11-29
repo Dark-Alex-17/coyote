@@ -1766,28 +1766,48 @@ impl Handler for ScriptedAccess {
 
 /// Serves `/fetch` on a stub, keeping every request body it heard. By default it answers
 /// each request with the next queued reply, and not at all once none is left; one built
-/// with `serving` answers as the serving half does for a single shared file, ignoring
-/// anything queued.
+/// with `serving` answers as the serving half does for a single shared file and has no
+/// queue to add to.
 #[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct ScriptedFetch {
-    replies: Mutex<VecDeque<Value>>,
+    script: FetchScript,
     heard: Mutex<Vec<Value>>,
-    shared: Option<(String, Vec<u8>)>,
+}
+
+#[cfg(unix)]
+enum FetchScript {
+    Queued(Mutex<VecDeque<Value>>),
+    Serving { path: String, bytes: Vec<u8> },
+}
+
+#[cfg(unix)]
+impl Default for FetchScript {
+    fn default() -> Self {
+        Self::Queued(Mutex::default())
+    }
 }
 
 #[cfg(unix)]
 impl ScriptedFetch {
     /// Answers `path` with `bytes` and every other path `not_shared`.
-    pub(crate) fn serving(path: &str, bytes: &[u8]) -> Self {
-        Self {
-            shared: Some((path.to_string(), bytes.to_vec())),
-            ..Self::default()
-        }
+    pub(crate) fn serving(path: &str, bytes: &[u8]) -> Arc<Self> {
+        Arc::new(Self {
+            script: FetchScript::Serving {
+                path: path.to_string(),
+                bytes: bytes.to_vec(),
+            },
+            heard: Mutex::default(),
+        })
     }
 
     pub(crate) fn queue(&self, reply: Value) {
-        self.replies.lock().push_back(reply);
+        match &self.script {
+            FetchScript::Queued(replies) => replies.lock().push_back(reply),
+            FetchScript::Serving { .. } => {
+                panic!("a serving ScriptedFetch answers from its shared file, never from a queue")
+            }
+        }
     }
 
     pub(crate) fn heard(&self) -> Vec<Value> {
@@ -1799,18 +1819,17 @@ impl ScriptedFetch {
 #[async_trait]
 impl Handler for ScriptedFetch {
     async fn handle(&self, request: AdmittedRequest) -> Reply {
-        let served = self
-            .shared
-            .as_ref()
-            .map(|(path, bytes)| shared_file_reply(&request.body, path, bytes));
-        self.heard.lock().push(request.body);
-        match served {
-            Some(reply) => Reply::Value(reply),
-            None => match self.replies.lock().pop_front() {
+        let reply = match &self.script {
+            FetchScript::Serving { path, bytes } => {
+                Reply::Value(shared_file_reply(&request.body, path, bytes))
+            }
+            FetchScript::Queued(replies) => match replies.lock().pop_front() {
                 Some(value) => Reply::Value(value),
                 None => Reply::Silent,
             },
-        }
+        };
+        self.heard.lock().push(request.body);
+        reply
     }
 }
 

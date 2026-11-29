@@ -9246,6 +9246,7 @@ mod tests {
         let message = peer_message(PeerKind::Message, "m-1", None);
         assert_eq!(message.source_identity, hex_lower(&PEER_IDENTITY));
         assert_eq!(message.source_destination, hex_lower(&PEER_INSTANCE));
+        assert_eq!(message.content, "words of m-1");
     }
 
     fn pending(id: &str) -> PendingRecord {
