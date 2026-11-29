@@ -12,6 +12,8 @@ use super::fetch::{field, versioned_map};
 use super::hex_lower;
 use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
+use super::lan_count::RnsdLanReader;
+#[cfg(unix)]
 use super::message::{PeerBody, from_request_body, is_farewell, received_reply};
 use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
@@ -57,11 +59,15 @@ pub(crate) use super::request::{
     AdmittedRequest, Handler, MESSAGE_PATH, NAME_HASH_LEN, OriginName, PathHash, RefusalCode,
     Reply, RequestId,
 };
+#[cfg(unix)]
+use super::routes::{RouteBook, Routes};
 use super::session_destination_name;
 use super::snapshot::{BriefState, MeshSnapshot, TurnState};
 #[cfg(unix)]
 use super::trust::TrustOptions;
 use super::trust::{KnockProof, LiveMesh, TrustStore};
+#[cfg(unix)]
+use super::upstream::InterfaceTransitions;
 use super::{mesh_config_dir, rfc3339_utc};
 use crate::config::MeshConfig;
 #[cfg(unix)]
@@ -1690,6 +1696,121 @@ async fn started_runtime_as(
         session,
         relay_handle,
         tmp,
+    }
+}
+
+/// A node a test starts the way the REPL does, under a fresh `TempDir` laid out by
+/// `mesh_paths`, with function calling on. `new` begins from `MeshConfig::default()`
+/// with no interfaces; `private` and `local` append to them in call order.
+#[cfg(unix)]
+pub(crate) struct TestNode {
+    tag: String,
+    config: MeshConfig,
+    options: NodeOptions,
+    install: bool,
+}
+
+/// A started `TestNode`. Unless the builder was told `no_slot`, `slot` holds `runtime`
+/// and hands its lines to `notifier`.
+#[cfg(unix)]
+pub(crate) struct TestNodeHandle {
+    pub(crate) tmp: TempDir,
+    pub(crate) session: Session,
+    pub(crate) runtime: Arc<MeshRuntime>,
+    pub(crate) slot: Arc<MeshSlot>,
+    pub(crate) notifier: Arc<RecordingSink>,
+}
+
+#[cfg(unix)]
+impl TestNode {
+    pub(crate) fn new(tag: &str) -> Self {
+        Self {
+            tag: tag.to_string(),
+            config: MeshConfig {
+                interfaces: Vec::new(),
+                ..MeshConfig::default()
+            },
+            options: NodeOptions::default(),
+            install: true,
+        }
+    }
+
+    /// Appends a `private` relay on `127.0.0.1:port`.
+    pub(crate) fn private(mut self, port: u16) -> Self {
+        self.config.interfaces.push(MeshInterface::Private {
+            host: "127.0.0.1".to_string(),
+            port,
+        });
+        self
+    }
+
+    /// Appends `entry`, a `local` rnsd interface.
+    pub(crate) fn local(mut self, entry: MeshInterface) -> Self {
+        self.config.interfaces.push(entry);
+        self
+    }
+
+    /// Changes the config after the interfaces given so far.
+    pub(crate) fn adjust(mut self, adjust: impl FnOnce(&mut MeshConfig)) -> Self {
+        adjust(&mut self.config);
+        self
+    }
+
+    pub(crate) fn options(mut self, options: NodeOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Leaves the handle's slot empty and without a notifier, for a test that inspects
+    /// the node before installing it or wires the slot its own way.
+    pub(crate) fn no_slot(mut self) -> Self {
+        self.install = false;
+        self
+    }
+
+    pub(crate) async fn start(self) -> TestNodeHandle {
+        let tmp = TempDir::new(&self.tag);
+        let mut session = Session::default();
+        let runtime = MeshRuntime::start(
+            &self.config,
+            true,
+            &mut session,
+            mesh_paths(&tmp),
+            self.options,
+        )
+        .await
+        .unwrap();
+        let slot = Arc::new(MeshSlot::default());
+        let notifier = Arc::new(RecordingSink::default());
+        if self.install {
+            slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+            slot.install(runtime.clone()).unwrap();
+        }
+        TestNodeHandle {
+            tmp,
+            session,
+            runtime,
+            slot,
+            notifier,
+        }
+    }
+}
+
+/// The `Routes` a route check reads, built from each of its parts.
+#[cfg(unix)]
+pub(crate) fn routes_over<'a>(
+    transport: &'a Transport,
+    rnsd: Option<&'a RnsdLanReader>,
+    transitions: &'a InterfaceTransitions,
+    book: &'a RouteBook,
+    own_via_rnsd: bool,
+) -> Routes<'a> {
+    Routes {
+        transport,
+        rnsd,
+        transitions,
+        book,
+        own_via_rnsd,
     }
 }
 
