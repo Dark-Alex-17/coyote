@@ -2619,7 +2619,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
                 .expect("the raw output has the opener cell the stripped frame shows");
             if ends_dim(&sgr_since(raw, repaint_at, opener_at)) {
                 misses.push(format!(
-                    "the opener cell is dim too, so dim is not the mid-turn distinction:\n{frame}"
+                    "the opener cell is dim, but a sent prompt is drawn at normal brightness:\n{frame}"
                 ));
             }
         }

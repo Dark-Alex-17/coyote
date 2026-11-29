@@ -1227,8 +1227,8 @@ fn a_line_sent_mid_turn_is_committed_as_a_scrubbed_cell() {
 }
 
 /// A user line, a reply, the line sent mid-turn, the next reply. The
-/// mid-turn cell carries its marker in the text itself and is drawn
-/// dim, so it reads as sent-by-the-queue with or without colour.
+/// mid-turn cell takes the prompt look with its marker after the text,
+/// so it reads as sent-by-the-queue with or without colour.
 fn mid_turn_transcript(harness: &mut Harness) -> String {
     harness.app.begin_turn("explain", false);
     harness
@@ -4389,6 +4389,7 @@ fn the_transcript_view_draws_a_user_line_as_the_main_view_does() {
     for (width, height, rows) in [(80, 24, 1), (40, 20, 2)] {
         let (mut harness, _) = prompt_frame(width, height, false);
         harness.app.handle_key(ctrl(KeyCode::Char('t')));
+        assert!(harness.app.pager().is_some());
         let frame = harness.draw();
         let prompt = assert_user_prompt_rows(&harness, "explain", &frame);
         assert_eq!(prompt.len(), rows, "{frame}");

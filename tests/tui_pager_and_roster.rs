@@ -2427,7 +2427,7 @@ mod transcript {
             "Shift+G while scrolled on an empty composer did not follow the bottom:\n{frame}"
         );
         assert!(
-            !frame.contains(">G"),
+            !frame.contains("\u{258E}G"),
             "Shift+G both jumped and typed its letter:\n{frame}"
         );
 
@@ -2438,6 +2438,10 @@ mod transcript {
         assert!(
             frame.contains("Gx7"),
             "Shift+G right after a jump was swallowed instead of typed:\n{frame}"
+        );
+        assert!(
+            !frame.contains("GGx7"),
+            "the composer kept the G pressed to jump:\n{frame}"
         );
 
         pty.send(CTRL_C).unwrap();

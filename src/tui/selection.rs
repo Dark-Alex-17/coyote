@@ -128,21 +128,29 @@ pub(super) fn mark_regions(rows: &mut [Row], regions: &[CopyRegion]) {
 /// The columns the fold arrow, the body indent and a user line's bar take
 /// at the start of `line`; each is a span of its own, and a wrap mark may
 /// sit among them.
+/// A user line's bar is the whole gutter, and only as the first span: the
+/// line's own text may start with spans that read the same as the indent
+/// or the ASCII bar.
 /// Everything in front of a wrap mark is gutter too: a markdown row puts
 /// the mark after the hanging indent or quote bar it repeats.
 fn gutter_width(line: &Line) -> usize {
-    let leading: usize = line
-        .spans
-        .iter()
-        .take_while(|span| {
-            is_wrap_mark(span)
-                || matches!(
-                    span.content.as_ref(),
-                    BODY_INDENT | COLLAPSED_ARROW | EXPANDED_ARROW | PROMPT_BAR | PLAIN_PROMPT_BAR
-                )
-        })
-        .map(|span| span.content.width())
-        .sum();
+    let leading: usize = match line.spans.first() {
+        Some(bar) if matches!(bar.content.as_ref(), PROMPT_BAR | PLAIN_PROMPT_BAR) => {
+            bar.content.width()
+        }
+        _ => line
+            .spans
+            .iter()
+            .take_while(|span| {
+                is_wrap_mark(span)
+                    || matches!(
+                        span.content.as_ref(),
+                        BODY_INDENT | COLLAPSED_ARROW | EXPANDED_ARROW
+                    )
+            })
+            .map(|span| span.content.width())
+            .sum(),
+    };
     let before_mark = line.spans.iter().position(is_wrap_mark).map_or(0, |at| {
         line.spans[..at]
             .iter()
@@ -549,6 +557,23 @@ mod tests {
         assert_eq!(
             extract(&rows, Pos::new(0, 0, 0), Pos::new(0, 1, usize::MAX)),
             "let value = compute(first, second);\nvalue"
+        );
+    }
+
+    /// Only the user line's leading bar is gutter: text after it that
+    /// reads like an indent or an ASCII bar is the user's own and copies,
+    /// and a wrapped row joins on without its bar.
+    #[test]
+    fn a_user_line_loses_its_bar_and_keeps_its_own_leading_text() {
+        let rows = laid_out(&[
+            (0, line(&[PROMPT_BAR, BODY_INDENT, "[Image #1]"])),
+            (1, line(&[PLAIN_PROMPT_BAR, PLAIN_PROMPT_BAR, "quoted"])),
+            (2, line(&[PROMPT_BAR, "  two spaces and"])),
+            (2, wrapped(&[PROMPT_BAR], true, "more")),
+        ]);
+        assert_eq!(
+            extract(&rows, Pos::new(0, 0, 0), Pos::new(2, 3, usize::MAX)),
+            "  [Image #1]\n> quoted\n  two spaces and more"
         );
     }
 

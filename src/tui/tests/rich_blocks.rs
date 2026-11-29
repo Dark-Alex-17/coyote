@@ -536,6 +536,7 @@ const INLINE_UNICODE: &str = "Euler: $e^{i\\pi}+1=0$, area $\\pi r^2$, half $\\f
 #[test]
 fn inline_math_is_written_out_in_unicode() {
     let mut harness = Harness::standalone(80, 24);
+    harness.app.set_no_color(true);
     let frame = replied(&mut harness, INLINE_UNICODE);
     assert!(
         frame.contains("Euler: e^(iπ)+1=0, area π r², half 1/2, root √(x²+1) and ∑ᵢ₌₁ⁿ αᵢ."),

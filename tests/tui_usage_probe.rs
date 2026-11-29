@@ -2848,11 +2848,11 @@ mod prompt_look_math_and_placeholders {
                 grid[y][0].fg.is_some(),
                 "row {y}: the bar has no colour:\n{shown}"
             );
-            for x in 0..cols {
+            for (x, cell) in grid[y].iter().enumerate().take(cols) {
                 assert_eq!(
-                    grid[y][x].bg, tint,
+                    cell.bg, tint,
                     "({x}, {y}) {:?} is off the tint:\n{shown}",
-                    grid[y][x].ch
+                    cell.ch
                 );
             }
             assert!(
@@ -2925,9 +2925,9 @@ mod prompt_look_math_and_placeholders {
             );
             let first = rows_starting(&grid, "> probe-tint-q4w");
             assert_eq!(first.len(), 1, "no `> ` prompt row:\n{shown}");
-            for y in first[0]..first[0] + expected {
-                assert!(row_text(&grid[y]).starts_with("> "), "row {y}:\n{shown}");
-                for (x, cell) in grid[y].iter().enumerate() {
+            for (y, row) in grid.iter().enumerate().skip(first[0]).take(expected) {
+                assert!(row_text(row).starts_with("> "), "row {y}:\n{shown}");
+                for (x, cell) in row.iter().enumerate() {
                     assert_eq!(
                         (cell.fg.as_deref(), cell.bg.as_deref()),
                         (None, None),
