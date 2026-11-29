@@ -1,17 +1,20 @@
 //! Structural checks on `.github/workflows/ci.yaml` and `release.yaml`, read as YAML
 //! rather than as text: which jobs gate a merge, the order and conditions of the steps
 //! that set up and tear down privileged state, the libtest flags CI passes, where the
-//! relay smoke installs to, the commands the scripts job and the image smokes run, and
-//! the image smoke that gates the Docker Hub push. Comments and step names are free to
-//! change: steps are found by what they run and set, and each command check reads only
-//! the one step that must carry it. The one display name checked is the `Mesh Interop`
-//! job's, which the interop record cites.
+//! relay smoke installs to, the commands the scripts job and the image smokes run, the
+//! image smoke that gates the Docker Hub push, and in the `all` job the checkout depth
+//! the hygiene diff needs and the bash the relay scenario table runs under on macOS.
+//! Comments and step names are free to change: steps are found by what they run and set,
+//! and each command check reads only the one step that must carry it. The one display
+//! name checked is the `Mesh Interop` job's, which the interop record cites.
 
 mod support;
 
 use std::collections::BTreeSet;
 
 use serde_yaml::{Mapping, Value};
+
+use support::relay_cases::{CASES, Ps1Flags};
 
 /// Jobs that run on every PR but sit outside branch protection.
 const INFORMATIONAL_JOBS: [&str; 2] = ["mesh-interop", "image-smoke"];
@@ -730,6 +733,93 @@ fn the_merge_gate_error_links_a_contributing_heading_that_exists() {
     );
 }
 
+fn all_matrix_runs_on(ci: &Value, runner: &str) -> bool {
+    job(ci, "ci.yaml", "all")["strategy"]["matrix"]["os"]
+        .as_sequence()
+        .expect("the all job has a `strategy.matrix.os` list")
+        .iter()
+        .any(|entry| entry.as_str() == Some(runner))
+}
+
+fn all_test_step(steps: &[Value]) -> usize {
+    only_position(steps, "running `cargo test --all`", |step| {
+        run(step).trim() == "cargo test --all"
+    })
+}
+
+/// The relay scenario table in `cargo test --all` carries the relay scenarios the Scripts
+/// job no longer runs inline, so on the macOS leg it runs under /bin/bash 3.2, the bash
+/// the README one-liner lands in on a Mac. An empty value elsewhere means the PATH bash.
+#[test]
+fn the_macos_test_leg_runs_the_relay_table_under_bin_bash() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    assert!(
+        all_matrix_runs_on(&ci, "macos-latest"),
+        "the all matrix lacks macos-latest, the leg that runs the relay table under /bin/bash"
+    );
+    let steps = steps(job(&ci, "ci.yaml", "all"));
+    let test = &steps[all_test_step(steps)];
+    assert_eq!(
+        test["env"]["COYOTE_TEST_BASH"].as_str(),
+        Some("${{ matrix.os == 'macos-latest' && '/bin/bash' || '' }}"),
+        "the step {:?} must run the relay scenario table under the macOS /bin/bash 3.2; \
+         the Scripts job no longer carries those scenarios inline",
+        step_name(test)
+    );
+}
+
+/// src/hygiene_pins.rs diffs origin/main...HEAD, which needs the full history and the
+/// origin/main ref, so the ubuntu leg checks out at depth 0. The `'0'` is quoted because a
+/// bare 0 is falsy in a GitHub expression, which would turn `&& 0 || '1'` into a depth of 1.
+/// Those checks skip rather than fail without origin/main, so a step between the checkout
+/// and the tests fails the leg when the ref is missing.
+#[test]
+fn the_linux_all_leg_fetches_the_history_the_hygiene_diff_needs() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    assert!(
+        all_matrix_runs_on(&ci, "ubuntu-latest"),
+        "the all matrix lacks ubuntu-latest, the leg that fetches the full history"
+    );
+    let steps = steps(job(&ci, "ci.yaml", "all"));
+    let checkout = only_position(steps, "using actions/checkout", |step| {
+        step["uses"]
+            .as_str()
+            .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+    });
+    let depth = steps[checkout]["with"]["fetch-depth"]
+        .as_str()
+        .expect("the `all` checkout sets `with.fetch-depth` as an expression string");
+    assert_eq!(
+        depth, "${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}",
+        "the ubuntu leg must fetch the full history for src/hygiene_pins.rs's origin/main...HEAD diff; \
+         a bare 0 is falsy in a GitHub expression, so `&& 0 ||` always yields the fallback"
+    );
+    let probe = only_position(steps, "running `git merge-base origin/main HEAD`", |step| {
+        run(step).contains("git merge-base origin/main HEAD")
+    });
+    assert_eq!(
+        field(&steps[probe], "if").trim(),
+        "matrix.os == 'ubuntu-latest'",
+        "the origin/main probe {:?} runs on the leg that fetches the full history",
+        step_name(&steps[probe])
+    );
+    assert_runs(
+        &steps[probe],
+        "::error::",
+        "a missing origin/main must say why the leg failed",
+    );
+    let test = all_test_step(steps);
+    assert!(
+        checkout < probe && probe < test,
+        "the origin/main probe runs after the checkout and before `cargo test --all`, or a \
+         missing ref lets the hygiene checks skip silently"
+    );
+}
+
 /// The relay smoke runs on every runner family the relay supports.
 #[test]
 fn the_scripts_job_runs_on_every_runner_family() {
@@ -1120,11 +1210,14 @@ fn the_venv_fallback_runs_without_uv_pipx_or_config_variables() {
     }
 }
 
-/// The Unix and the Windows smoke check the same results of the relay: the dry run
-/// changes nothing, the installed rnsd runs, a re-run leaves its own config alone and
-/// prints no stanzas, a foreign config stays byte-identical while the stanzas to merge
-/// are printed, and root is refused. Each check is looked for in the smoke step that
-/// must make it.
+/// The Unix and the Windows smoke check the same results of a real run: the installed
+/// rnsd runs, a re-run leaves its own config alone and prints no stanzas, the relay flag
+/// writes one stanza and the same relay again changes nothing, an existing config that
+/// cannot serve Coyote is left byte-identical with the stanzas printed, and root is
+/// refused. The relay scenario table checks the dry run in row `dry-run`; foreign configs
+/// in `relay-foreign-linux` and `relay-foreign-darwin` and stale public-node configs in
+/// the `stale-config-*` rows, on bash only, so the Windows smoke checks those inline.
+/// Each check is looked for in the smoke step that must make it.
 #[test]
 fn both_relay_smokes_check_the_same_results() {
     let Some(ci) = workflow("ci.yaml") else {
@@ -1138,11 +1231,6 @@ fn both_relay_smokes_check_the_same_results() {
             "dry run",
             "--no-service --dry-run",
             "'-NoService', '-DryRun'",
-        ),
-        (
-            "dry run changes nothing",
-            "[ ! -e \"$HOME/.reticulum\" ]",
-            "dry run created .reticulum",
         ),
         (
             "install + rnsd --version",
@@ -1165,6 +1253,16 @@ fn both_relay_smokes_check_the_same_results() {
             ".Contains('Make sure it carries these settings')",
         ),
         (
+            "one stanza from the relay flag",
+            "grep -c '^  \\[\\[Team Relay\\]\\]$'",
+            "does not hold one [[Team Relay]] stanza",
+        ),
+        (
+            "the same relay again leaves the config",
+            "[ \"$(shasum -a 256 \"$cfg\")\" = \"$relayed\" ]",
+            "the same -Relay again changed the config",
+        ),
+        (
             "pre-existing config byte-identical",
             "cmp \"$RUNNER_TEMP/expected-config\"",
             "an existing config was modified",
@@ -1182,6 +1280,107 @@ fn both_relay_smokes_check_the_same_results() {
     ] {
         assert_runs(unix, unix_needle, what);
         assert_runs(windows, windows_needle, what);
+    }
+}
+
+/// Checks only the Windows smoke makes. The foreign and stale-config rows are
+/// `NotSupported` for the ps1. No mapped row checks the Error line, `-Bogus` (the binder
+/// rejects it before the script runs) or the Administrator refusal, which is pinned with
+/// the shared checks above. The relative -BinDir check also proves nothing is created
+/// under the cwd, which the `bin-dir-relative` row does not (its entries cover HOME
+/// only). The public-nodes Note check runs a two-node stale config to exit 2, while the
+/// mapped `public-dials` rows cover a config that serves Coyote and exits 0.
+#[test]
+fn the_windows_smoke_keeps_the_checks_its_rows_do_not_make() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    let steps = steps(job(&ci, "ci.yaml", "scripts"));
+    let windows = &steps[windows_smoke(steps)];
+    for (needle, why) in [
+        (
+            "BIN_DIR is not rooted at the cwd",
+            "a relative -BinDir resolves against the cwd",
+        ),
+        (
+            "throw 'the [[Team Relay]] stanza lacks target_host = relay.example'",
+            "-Relay writes the stanza for the relay it was given",
+        ),
+        (
+            "throw 'stanzas lack target_host = relay.example'",
+            "the refusal prints the stanza for the relay it was given",
+        ),
+        (
+            "has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off",
+            "the exit 2 is explained",
+        ),
+        (
+            "throw 'the public-nodes Note is missing'",
+            "a config that dials public nodes says so",
+        ),
+        (
+            "Next: add the [[Team Relay]] stanza above to",
+            "a foreign config is told where the stanza goes",
+        ),
+        (
+            "throw 'a foreign config was modified'",
+            "a foreign config is left byte-identical",
+        ),
+        ("Invoke-Relay 1 @('-Bogus')", "an unknown switch exits 1"),
+    ] {
+        assert_runs(windows, needle, why);
+    }
+}
+
+/// What the relay scenario table must do for a row the Scripts job no longer runs inline
+/// under PowerShell.
+enum Ps1Expectation {
+    /// The Windows smoke dropped the scenario because the ps1 executor runs the row.
+    Mapped,
+    /// The Windows smoke keeps the scenario inline because the ps1 executor skips the row.
+    NotSupported,
+    /// The scenario is Unix-only or was never in the Windows smoke.
+    Unchecked,
+}
+
+/// The Scripts job no longer runs these relay scenarios inline; the relay scenario table
+/// does, so each row must exist and keep the PowerShell coverage the Windows smoke relies on.
+#[test]
+fn the_scenarios_the_scripts_job_delegated_have_table_rows() {
+    for (name, ps1) in [
+        ("dry-run", Ps1Expectation::Mapped),
+        ("systemd", Ps1Expectation::Unchecked),
+        ("stale-config-linux", Ps1Expectation::NotSupported),
+        ("stale-config-darwin", Ps1Expectation::NotSupported),
+        ("relay-foreign-linux", Ps1Expectation::NotSupported),
+        ("relay-foreign-darwin", Ps1Expectation::NotSupported),
+        ("xdg-config", Ps1Expectation::Mapped),
+        ("usage-bogus", Ps1Expectation::Unchecked),
+        ("usage-relay-nonsense", Ps1Expectation::Mapped),
+        ("usage-help", Ps1Expectation::Mapped),
+    ] {
+        let row = CASES
+            .iter()
+            .find(|case| case.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the relay scenario table has no `{name}` row; the Scripts job no longer runs \
+                 it inline, so renaming or dropping the row drops its CI coverage"
+                )
+            });
+        match ps1 {
+            Ps1Expectation::Mapped => assert!(
+                matches!(row.flags_ps1, Ps1Flags::Mapped(_)),
+                "the `{name}` row must stay mapped for PowerShell; the Windows smoke dropped \
+                 the scenario because the ps1 executor runs it"
+            ),
+            Ps1Expectation::NotSupported => assert!(
+                matches!(row.flags_ps1, Ps1Flags::NotSupported { .. }),
+                "the `{name}` row is expected NotSupported for PowerShell, which is why the \
+                 Windows smoke runs the scenario inline; mapping it means revisiting that step"
+            ),
+            Ps1Expectation::Unchecked => {}
+        }
     }
 }
 
