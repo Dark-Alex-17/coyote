@@ -1411,14 +1411,80 @@ fn edited_texts(wiki: &Path) -> Vec<(String, String)> {
     texts
 }
 
-/// Non-ASCII characters, task or plan ids and planning vocabulary in `text`,
-/// each as one line naming `label`.
+/// `text` with the contents of fenced code blocks and inline code spans of
+/// any backtick length blanked out, one output line per input line so line
+/// numbers still match.
+fn prose_outside_code(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            out.push(String::new());
+            continue;
+        }
+        if fenced {
+            out.push(String::new());
+            continue;
+        }
+        let mut prose = String::new();
+        let mut rest = line;
+        while let Some(start) = rest.find('`') {
+            prose.push_str(&rest[..start]);
+            let ticks = rest[start..].len() - rest[start..].trim_start_matches('`').len();
+            let after = &rest[start + ticks..];
+            match closing_ticks(after, ticks) {
+                Some(end) => rest = &after[end + ticks..],
+                None => {
+                    prose.push_str(&rest[start..start + ticks]);
+                    rest = after;
+                }
+            }
+        }
+        prose.push_str(rest);
+        out.push(prose);
+    }
+    out.join("\n")
+}
+
+/// Byte offset in `text` of the first run of exactly `ticks` backticks.
+fn closing_ticks(text: &str, ticks: usize) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = text[from..].find('`') {
+        let start = from + i;
+        let run = text[start..].len() - text[start..].trim_start_matches('`').len();
+        if run == ticks {
+            return Some(start);
+        }
+        from = start + run;
+    }
+    None
+}
+
+#[test]
+fn prose_outside_code_keeps_only_prose() {
+    let ascii = |text: &str| prose_outside_code(text).is_ascii();
+    assert!(ascii("`x^2` shows as `x\u{b2}`"));
+    assert!(!ascii("x^2 shows as x\u{b2}"));
+    assert!(!ascii("drawn \u{2014} on one line"));
+    assert!(ascii("``a `b` x\u{b2}`` then text"));
+    assert!(!ascii("``x\u{b2}`` then x\u{b2}"));
+    assert!(ascii("before\n```\nx\u{b2} \u{2014}\n```\nafter"));
+    assert!(!ascii("```\nx\u{b2}\n```\nafter \u{2014}"));
+    assert!(!ascii("an open ` tick then x\u{b2}"));
+    assert_eq!(prose_outside_code("a\n```\nb\n```\nc"), "a\n\n\n\nc");
+}
+
+/// Non-ASCII characters in prose outside code, task or plan ids and planning
+/// vocabulary in `text`, each as one line naming `label`.
 fn planning_hits(label: &str, text: &str) -> Vec<String> {
     let mut hits = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in prose_outside_code(text).lines().enumerate() {
         if let Some(c) = line.chars().find(|c| !c.is_ascii()) {
             hits.push(format!("{label} line {}: U+{:04X}", i + 1, c as u32));
         }
+    }
+    for (i, line) in text.lines().enumerate() {
         for id in ["TASK-", "PLAN-"] {
             if line.contains(id) {
                 hits.push(format!("{label} line {}: {id}", i + 1));
