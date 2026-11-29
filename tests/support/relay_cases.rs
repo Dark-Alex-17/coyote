@@ -172,6 +172,9 @@ pub struct RelayCase {
     /// Seed a stand-in `rnsd` in the HOME's `bin`, so the script reuses it.
     pub seed_rnsd: bool,
     pub tools: ToolPath,
+    /// Host tools linked into the HOME's `tools` by name; the run fails when one is not
+    /// on the test process's PATH. For a row that builds its own PATH through `env`.
+    pub host_tool_links: &'static [&'static str],
     /// HOME-relative dirs put on PATH after the `ToolPath::Only` tools.
     pub path_after_tools: &'static [&'static str],
     /// Set for the run, after the HOME, XDG and BIN_DIR variables.
@@ -179,6 +182,11 @@ pub struct RelayCase {
     pub env_remove: &'static [&'static str],
     /// Earlier runs in the same HOME, each of which must exit 0.
     pub before: &'static [&'static [&'static str]],
+    /// An earlier run may instead exit 3 the way `readiness_may_time_out` allows.
+    pub before_may_time_out: bool,
+    /// Pieces every earlier run's stdout must hold. They describe the earlier runs, so
+    /// they do not count as an expectation of the row's own run.
+    pub before_stdout_substrings: &'static [&'static str],
     pub flags_sh: &'static [&'static str],
     /// The PowerShell spelling of `flags_sh`; nothing reads it yet.
     pub flags_ps1: Ps1Flags,
@@ -337,10 +345,13 @@ pub const BLANK: RelayCase = RelayCase {
     seed_links: &[],
     seed_rnsd: false,
     tools: ToolPath::Inherited,
+    host_tool_links: &[],
     path_after_tools: &[],
     env: &[],
     env_remove: &[],
     before: &[],
+    before_may_time_out: false,
+    before_stdout_substrings: &[],
     flags_sh: &[],
     flags_ps1: Ps1Flags::Mapped(&[]),
     allow_root_when_root: true,
@@ -401,6 +412,8 @@ const RNS_VENV: &str = ".config/coyote/mesh/rns-venv";
 const RC_FILES: &[&str] = &[".bashrc", ".profile", ".zshrc", ".bash_profile"];
 const READY_WITHIN_1S: &[(&str, &str)] = &[("COYOTE_MESH_READY_TIMEOUT", "1")];
 const OLDER_RNSD: &str = "#!/bin/sh\necho 'rnsd 1.3.5'\n";
+/// A python whose version probe fails the way a 3.8 interpreter does.
+const PYTHON_TOO_OLD: &str = "#!/bin/sh\ncase \"$*\" in *version_info*) exit 1;; esac\nexit 0\n";
 const NOT_FOR_PS1_STAND_INS: Ps1Flags = Ps1Flags::NotSupported {
     reason: SH_STAND_INS,
 };
@@ -513,6 +526,8 @@ const RELAY_LANDS: &str =
     "a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around";
 const BIN_DIR: &str =
     "the_bin_dir_flag_beats_the_environment_and_relative_dirs_resolve_against_the_cwd";
+const NO_PYTHON: &str =
+    "without_uv_pipx_or_a_new_enough_python_it_exits_2_before_touching_the_home";
 const LAUNCHD_DRY: &str =
     "a_darwin_dry_run_plans_a_launch_agent_logging_to_the_library_and_writes_nothing";
 const ROOT: &str = "root_is_a_usage_error_unless_allowed";
@@ -549,6 +564,8 @@ const STALE_UNLOADED: &str =
     "a_darwin_stale_plist_whose_agent_is_not_loaded_is_bootstrapped_without_a_bootout";
 const BOOTOUT_IN_PROGRESS: &str =
     "a_darwin_bootout_that_reports_the_unload_still_in_progress_does_not_abort_the_reload";
+const LAUNCHD_DRY_UNCHANGED: &str =
+    "a_darwin_dry_run_over_a_loaded_agent_with_an_unchanged_plist_plans_no_reload";
 const SPACE: &str =
     "a_home_with_a_space_reloads_the_changed_plist_as_one_argument_and_quotes_it_in_the_plan";
 const UV_UPGRADE: &str = "an_older_rnsd_owned_by_uv_is_upgraded_through_uv_and_keep_rnsd_skips_it";
@@ -1335,6 +1352,31 @@ pub const CASES: &[RelayCase] = &[
         ..BIN_DIR_ROW
     },
     RelayCase {
+        test: NO_PYTHON,
+        name: "no-python",
+        seed_scripts: &[
+            ("tools/python3", PYTHON_TOO_OLD),
+            ("tools/python", PYTHON_TOO_OLD),
+        ],
+        host_tool_links: &["uname", "id", "mktemp", "sh"],
+        env: &[("PATH", "{tools}")],
+        flags_sh: NO_SERVICE,
+        flags_ps1: NOT_FOR_PS1_STAND_INS,
+        exit: 2,
+        stderr_substrings: &["python3 >= 3.9"],
+        absent_paths: &[".reticulum", ".config"],
+        entries: Entries::Exactly(&[
+            "tools",
+            "tools/id",
+            "tools/mktemp",
+            "tools/python",
+            "tools/python3",
+            "tools/sh",
+            "tools/uname",
+        ]),
+        ..BLANK
+    },
+    RelayCase {
         test: LAUNCHD_DRY,
         name: "launchd",
         tools: ToolPath::Shimmed { os: "Darwin" },
@@ -1913,6 +1955,35 @@ pub const CASES: &[RelayCase] = &[
         ],
         stderr_substrings: &["Boot-out failed: 36: Operation now in progress"],
         stderr_absent: &["within 5 s", "Bootstrap failed"],
+        ..BLANK
+    },
+    RelayCase {
+        test: LAUNCHD_DRY_UNCHANGED,
+        name: "launchd-dry-unchanged",
+        seed_rnsd: true,
+        tools: ToolPath::Only {
+            os: Some("Darwin"),
+            fakes: LAUNCHD_LIKE_FAKES,
+        },
+        env: READY_WITHIN_1S,
+        before: &[&[]],
+        before_may_time_out: true,
+        before_stdout_substrings: &["Bootstrapped com.coyote.rnsd"],
+        flags_sh: &["--dry-run"],
+        flags_ps1: NOT_ON_WINDOWS,
+        stdout_substrings: &[
+            "Service: {home}/Library/LaunchAgents/com.coyote.rnsd.plist already present with this content",
+            "com.coyote.rnsd is already loaded; nothing to do",
+        ],
+        stdout_absent: &[
+            "Would run: launchctl bootout",
+            "Would wait for launchd to unload",
+            "Would run: launchctl bootstrap",
+            "Would write {home}/Library/LaunchAgents/com.coyote.rnsd.plist",
+            "Restarting the rnsd agent",
+        ],
+        unchanged_files: &[PLIST],
+        entries: Entries::Unchanged,
         ..BLANK
     },
     RelayCase {

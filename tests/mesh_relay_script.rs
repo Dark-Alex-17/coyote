@@ -278,6 +278,11 @@ fn relay_rows(test: &str) -> Vec<Outcome> {
         .collect()
 }
 
+/// Whether a run gave up on the readiness wait a 1 s `COYOTE_MESH_READY_TIMEOUT` allows.
+fn readiness_timed_out(code: i32, stderr: &str) -> bool {
+    code == 3 && stderr.contains("did not open 127.0.0.1:4242 within 1s")
+}
+
 fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     let name = case.name;
     assert!(
@@ -312,6 +317,14 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
         let link = home.path().join(relative);
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(fill(target), link).unwrap();
+    }
+    if !case.host_tool_links.is_empty() {
+        let tools = home.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        for tool in case.host_tool_links {
+            let real = on_path(tool).unwrap_or_else(|| panic!("{name}: no {tool} on PATH"));
+            symlink(real, tools.join(tool)).unwrap();
+        }
     }
     assert!(
         case.path_after_tools.is_empty() || matches!(case.tools, ToolPath::Only { .. }),
@@ -361,10 +374,20 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
 
     for flags in case.before {
         let (code, out, err) = run(&mut command(flags));
-        assert_eq!(
-            code, 0,
-            "{name}: the earlier run {flags:?}: stdout:\n{out}\nstderr:\n{err}"
+        assert!(
+            code == 0 || (case.before_may_time_out && readiness_timed_out(code, &err)),
+            "{name}: the earlier run {flags:?} exited {code}: stdout:\n{out}\nstderr:\n{err}"
         );
+        for needle in case
+            .before_stdout_substrings
+            .iter()
+            .map(|needle| fill(needle))
+        {
+            assert!(
+                out.contains(&needle),
+                "{name}: the earlier run {flags:?}: stdout lacks {needle:?}:\n{out}"
+            );
+        }
     }
     if matches!(case.tools, ToolPath::Only { fakes, .. } if !fakes.is_empty()) {
         fs::write(home.path().join("calls.log"), "").unwrap();
@@ -385,11 +408,8 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
     let (code, stdout, stderr) = run(&mut command(case.flags_sh));
     let elapsed = started.elapsed();
 
-    let timed_out = case.readiness_may_time_out
-        && code == 3
-        && stderr.contains("did not open 127.0.0.1:4242 within 1s");
     assert!(
-        code == case.exit || timed_out,
+        code == case.exit || (case.readiness_may_time_out && readiness_timed_out(code, &stderr)),
         "{name}: exit {code}, expected {}: stdout:\n{stdout}\nstderr:\n{stderr}",
         case.exit
     );
@@ -1047,52 +1067,12 @@ fn the_bin_dir_flag_beats_the_environment_and_relative_dirs_resolve_against_the_
     relay_rows("the_bin_dir_flag_beats_the_environment_and_relative_dirs_resolve_against_the_cwd");
 }
 
+/// A PATH holding only what the script needs to reach its install decision, plus a
+/// python whose version probe fails the way a 3.8 interpreter does: the run names the
+/// python floor and leaves no config and no venv directory behind.
 #[test]
 fn without_uv_pipx_or_a_new_enough_python_it_exits_2_before_touching_the_home() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("no-python");
-
-    // A PATH holding only what the script needs to reach its install decision, plus a
-    // python whose version probe fails the way a 3.8 interpreter does.
-    let tools = home.path().join("tools");
-    fs::create_dir_all(&tools).unwrap();
-    for name in ["uname", "id", "mktemp", "sh"] {
-        let real = on_path(name).unwrap_or_else(|| panic!("{name} on PATH"));
-        symlink(real, tools.join(name)).unwrap();
-    }
-    for name in ["python3", "python"] {
-        let fake = tools.join(name);
-        fs::write(
-            &fake,
-            "#!/bin/sh\ncase \"$*\" in *version_info*) exit 1;; esac\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let home_dir = home.path().to_path_buf();
-    let (code, out, err) = run(home.relay(&bash, &["--no-service"]).env("PATH", &tools));
-    assert_eq!(code, 2, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        err.contains("python3 >= 3.9"),
-        "the remedy names the python floor:\n{err}"
-    );
-    assert!(
-        !home_dir.join(".reticulum").exists(),
-        "no config is written when rnsd cannot be installed"
-    );
-    assert!(!home.config_home().exists(), "no venv directory is started");
-    assert_eq!(
-        home.entries(),
-        vec![
-            "tools".to_string(),
-            "tools/id".to_string(),
-            "tools/mktemp".to_string(),
-            "tools/python".to_string(),
-            "tools/python3".to_string(),
-            "tools/sh".to_string(),
-            "tools/uname".to_string()
-        ]
-    );
+    relay_rows("without_uv_pipx_or_a_new_enough_python_it_exits_2_before_touching_the_home");
 }
 
 #[cfg(target_os = "linux")]
@@ -2051,66 +2031,24 @@ fn a_darwin_bootout_that_reports_the_unload_still_in_progress_does_not_abort_the
 /// stand-in, so the comparison is the script's own text, not a hand copy.
 #[test]
 fn a_darwin_dry_run_over_a_loaded_agent_with_an_unchanged_plist_plans_no_reload() {
-    let bash = pinned_bash_or_skip!();
-    let home = Home::new("launchd-dry-unchanged");
-    home.seed_rnsd();
-    let log = home.path().join("calls.log");
-    let tools = Tools::new(&home);
-    tools
-        .uname_answering("Darwin")
-        .fake("launchctl", &log, LAUNCHCTL_LIKE_LAUNCHD);
-    let plist = home
-        .path()
-        .join("Library/LaunchAgents/com.coyote.rnsd.plist");
     let uid = current_uid();
-
-    let (code, out, err) = run(home
-        .relay(&bash, &[])
-        .env("PATH", tools.path())
-        .env("COYOTE_MESH_READY_TIMEOUT", "1"));
-    assert!(
-        code == 0 || (code == 3 && err.contains("did not open 127.0.0.1:4242 within 1s")),
-        "only the readiness wait may fail here, code {code}:\nstdout:\n{out}\nstderr:\n{err}"
-    );
-    assert!(out.contains("Bootstrapped com.coyote.rnsd"), "{out}");
-    let written = fs::read_to_string(&plist).unwrap();
-    assert!(home.path().join("launchd.loaded").is_file(), "{out}");
-    fs::write(&log, "").unwrap();
-    let before = home.entries();
-
-    let (code, out, err) = run(home.relay(&bash, &["--dry-run"]).env("PATH", tools.path()));
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    for needle in [
-        &format!(
-            "Service: {} already present with this content",
-            plist.display()
-        ),
-        "com.coyote.rnsd is already loaded; nothing to do",
-    ] {
-        assert!(out.contains(needle), "{needle:?} missing:\n{out}");
-    }
-    for absent in [
-        "Would run: launchctl bootout",
-        "Would wait for launchd to unload",
-        "Would run: launchctl bootstrap",
-        &format!("Would write {}", plist.display()),
-        "Restarting the rnsd agent",
-    ] {
+    for outcome in
+        relay_rows("a_darwin_dry_run_over_a_loaded_agent_with_an_unchanged_plist_plans_no_reload")
+    {
         assert!(
-            !out.contains(absent),
-            "an unchanged plist plans no reload, yet {absent:?} appears:\n{out}"
+            outcome.home.path().join("launchd.loaded").is_file(),
+            "the earlier run left no agent loaded:\n{}",
+            outcome.stdout
+        );
+        let calls = outcome.calls();
+        assert!(
+            !calls.is_empty()
+                && calls
+                    .lines()
+                    .all(|line| line == format!("launchctl print gui/{uid}/com.coyote.rnsd")),
+            "a dry run over a loaded agent only probes launchctl:\n{calls}"
         );
     }
-    assert_eq!(home.entries(), before, "the dry run changed the home");
-    assert_eq!(fs::read_to_string(&plist).unwrap(), written);
-    let calls = recorded(&log);
-    assert!(
-        !calls.is_empty()
-            && calls
-                .lines()
-                .all(|line| line == format!("launchctl print gui/{uid}/com.coyote.rnsd")),
-        "a dry run over a loaded agent only probes launchctl:\n{calls}"
-    );
 }
 
 /// A HOME with a space in it: the plist path reaches `launchctl bootstrap` as one
