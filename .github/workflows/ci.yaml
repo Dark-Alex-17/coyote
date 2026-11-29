@@ -65,6 +65,11 @@ jobs:
       with:
         fetch-depth: ${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}
 
+    # The hygiene checks skip rather than fail without origin/main, so this leg fails here.
+    - name: The Hygiene Diff Has Its Base
+      if: matrix.os == 'ubuntu-latest'
+      run: git merge-base origin/main HEAD
+
     - name: Install Rust Toolchain Components
       uses: dtolnay/rust-toolchain@stable
 
@@ -177,7 +182,9 @@ jobs:
   # Administrator), the launchd plist under plutil on macOS, the Windows-only scenarios,
   # the venv rung under the Roaming profile and Windows PowerShell 5.1. The other relay
   # scenarios run as the relay scenario table inside `cargo test --all`
-  # (tests/mesh_relay_script.rs, tests/mesh_relay_ps1_script.rs).
+  # (tests/mesh_relay_script.rs, tests/mesh_relay_ps1_script.rs). The Windows smoke keeps
+  # the config scenarios inline because the ps1 executor skips those rows or runs them
+  # without these checks.
   # Service installation is NOT exercised here: GitHub runners have no user session
   # manager (no `systemctl --user` bus, no logged-in launchd GUI domain, no interactive
   # logon for a Scheduled Task), so that path is checked by hand on a VM.
