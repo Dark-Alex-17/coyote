@@ -1658,15 +1658,17 @@ fn trust_label_list_hits(label: &str, section: &str) -> Vec<String> {
 /// `label: ...` unless a row of the first text sample in `section` names its user as the
 /// people list names your own sessions.
 fn own_session_row_hits(label: &str, section: &str) -> Vec<String> {
-    let sample = section
+    let Some(sample) = section
         .split("```text\n")
         .nth(1)
         .and_then(|block| block.split("\n```").next())
-        .unwrap_or_default();
+    else {
+        return vec![format!("{label}: the section has no text sample")];
+    };
     let named = sample
         .lines()
         .filter_map(|line| line.strip_prefix('│'))
-        .filter_map(|row| row.split('┆').next())
+        .map(|row| row.split('┆').next().unwrap_or(row))
         .any(|user| user.trim() == YOU);
     if named {
         Vec::new()

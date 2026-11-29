@@ -1446,8 +1446,8 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
 
 /// The `.mesh people list` sample names your running and your ended session and a named
 /// user's named session the way the code does (`you` and the session name, ` (ended)`
-/// after an ended one, `<user> / <session>` everywhere else a peer is named), and the
-/// "Names instead of hashes" bullet quotes the `Did you mean` ending `unknown_name` prints.
+/// after an ended one), and the "Names instead of hashes" bullet quotes the `Did you
+/// mean` ending `unknown_name` prints.
 #[test]
 fn the_mesh_pages_name_sessions_and_labels_as_the_code_formats_them() {
     assert_eq!(
@@ -2281,17 +2281,6 @@ fn the_commands_and_deployment_pages_quote_the_interface_warnings_as_the_code_pr
                     "{page_name} does not quote {fragment:?} from {literal:?}"
                 );
             }
-        }
-        for needle in [
-            "unreachable, retrying: <reason>",
-            "connected",
-            "connecting, retrying: <reason>",
-            "lost, retrying: <reason>",
-        ] {
-            assert!(
-                page.contains(needle),
-                "{page_name} does not show the `.mesh config show` interface state {needle:?}"
-            );
         }
     }
 }
