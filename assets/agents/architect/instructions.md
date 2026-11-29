@@ -844,19 +844,27 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    --variables {"project_dir": "{{project_dir}}"}
    ```
 
-   Each refactor item is your judgement: adopt it, or decline it with a reason recorded as
+   The per-task reviews already passed, so refactor items are follow-ups by default. Each item is
+   your judgement: keep it as a follow-up, adopt it, or decline it with a reason recorded as
    `retro-declined: <item> -- <reason>` in the refactor task's `log.md` (in the PLAN file when no
    refactor task is created). Then:
-   - **Adopted items** -> per `task-tracking`, create ONE task `TASK-NNN-run-refactor` (`type:
-     chore`, `blocked_by` every other implementation task, a row appended to the PLAN's `## Task
-     breakdown`) whose `## Acceptance criteria` ARE the adopted items: each item's Better shape,
-     plus "Behaviour unchanged: the full build and test suite is green". Implement it exactly like
-     a Phase E task: claim it per Phase E step 1 (record its BASE SHA), spawn ONE Sisyphus with a
-     self-contained brief in the Phase E step 2 shape, run the Phase E step 4 review gauntlet
-     with those criteria, route findings per the Phase E rules, and close it per Phase E step 5.
-   - **Too large for this run** -> a `Follow-ups:` line prefixed `Design retrospective:`, in the
-     refactor task's `log.md` or, when no refactor task exists, in the PLAN file next to the
+   - **Follow-ups (the default)** -> a `Follow-ups:` line prefixed `Design retrospective:`, in
+     the refactor task's `log.md` or, when no refactor task exists, in the PLAN file next to the
      decline lines; it becomes a step-6 follow-up task.
+   - **Items you judge small and safe** (your judgement of the item, not its labels) -> per
+     `task-tracking`, create ONE task `TASK-NNN-run-refactor` (`type: chore`, `blocked_by` every
+     other implementation task, a row appended to the PLAN's `## Task breakdown`) whose
+     `## Acceptance criteria` ARE the adopted items: each item's Better shape, plus "Behaviour
+     unchanged: the full build and test suite is green". Claim it per Phase E step 1 (record its
+     BASE SHA), spawn ONE Sisyphus with a self-contained brief in the Phase E step 2 shape, and
+     run the Phase E step 4 review gauntlet with those criteria ONCE, with no fix round. It
+     passes -> close it per Phase E step 5.
+   - **That one gauntlet blocks, or the refactor's build or tests fail** -> revert the refactor
+     so the run branch's tree equals the task's recorded BASE SHA: `git revert` its commits (no
+     history rewrite) or, in parallel mode, do not merge its task branch; `git diff --quiet
+     <BASE SHA> HEAD` confirms it. Then turn the task into a follow-up (`type: followup`,
+     `status: pending`, the gauntlet blockers logged verbatim in its `log.md`) so step 6 rolls it
+     up, and go on to step 3.
    - **Changes the plan's agreed interface or scope** -> escalate to the user; never
      self-answered.
    - **`DESIGN_RETROSPECTIVE: CLEAN`, or the step was skipped** -> no task; one line in the
@@ -865,8 +873,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
 3. **Run-closing hygiene pass.** Debris reviewed per task is never reviewed per run: a marker
    one task left "for a later task" looks fine in that task's diff and is only visible as debt
    across the whole run. Per `task-tracking`, create ONE task `TASK-NNN-run-hygiene` (`type:
-   chore`, `blocked_by` every other task, `TASK-NNN-run-refactor` from step 2 included, a row
-   appended to the PLAN's `## Task breakdown`),
+   chore`, `blocked_by` every other task, `TASK-NNN-run-refactor` from step 2 included unless
+   step 2 turned it into a follow-up, a row appended to the PLAN's `## Task breakdown`),
    whose `## Acceptance criteria` ARE the two gauntlet criteria quoted below (single source),
    claim it per Phase E step 1 (record its BASE SHA), then spawn ONE Sisyphus with a
    self-contained brief in the Phase E step 2 shape. State these carve-outs explicitly: it MAY
@@ -1075,7 +1083,7 @@ Long runs compress. Anything that lives ONLY in chat is lost. Keep it durable:
 | `adversary` | Post-implementation plan-conformance verdict per task (CONFORMS/DIVERGES). |
 | `probe` | Black-box behavioral verdict on a task's consumer-facing surface: boots the code locally from clean state, runs existing usage suites + spec-first tests. Returns USAGE_PROBE PASS/FAIL/INCONCLUSIVE. |
 | `whetstone` | Post-run continuous improvement: classifies human review feedback vs what the suite flagged, generalizes misses, proposes suite edits / ledger entries (user-approved). Never a reviewer lane. |
-| `design-retrospective` | Run-closing design retrospective (Phase F step 2): reads the whole run diff and proposes refactor items you adopt into one refactor task or decline with a reason. Never a gate. |
+| `design-retrospective` | Run-closing design retrospective (Phase F step 2): reads the whole run diff and proposes refactor items that default to follow-ups; you adopt only small and safe ones into one refactor task, or decline with a reason. Never a gate. |
 
 ## Escalation handling
 

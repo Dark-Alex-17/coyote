@@ -120,8 +120,9 @@ history does not.
   the PR's `## Hygiene pass` section. The same task reads every comment the run added and cuts
   comments that restate the code or narrate the plan.
 - **Run-closing design retrospective** -- before the hygiene pass, a run the architect judges to be
-  a large body of work gets one higher-level design review of the whole run diff; adopted refactor items
-  become one refactor task run like any other, each decline is logged with a reason, and the
+  a large body of work gets one higher-level design review of the whole run diff; refactor items
+  default to follow-ups, small and safe ones become one refactor task with a single review
+  gauntlet (reverted to a follow-up if it blocks), each decline is logged with a reason, and the
   outcome lands in the PR's `## Design retrospective` section. It never blocks the run.
 
 ## Usage
@@ -249,7 +250,7 @@ draft PR:
 | [`librarian`](../librarian/README.md) | External docs / OSS examples for unfamiliar libraries. |
 | [`whetstone`](../whetstone/README.md) | Continuous improvement — spawned once before the final report when the run addressed PR review feedback from outside its own lanes; converts review misses into user-approved suite edits / ledger entries. Never blocks the run. |
 | [`review-gauntlet`](../review-gauntlet/README.md) | Preferred per-task conformance gate — one spawn running adversary (+ probe for consumer-facing tasks) with a machine-parsed GAUNTLET: PASS/BLOCKED verdict; a `GAUNTLET_REVIEW_INCOMPLETE:` line is an infrastructure fault escalated to the user (retry / accept NEEDS-HUMAN / abort), never a divergence; direct adversary/probe spawns remain the fallback. |
-| [`design-retrospective`](../design-retrospective/README.md) | Run-closing design retrospective -- spawned once in Phase F, before the hygiene pass, when the run is a large body of work. Adopted refactor items become one refactor task implemented like any other task; declined items are logged with a reason. Never a gate. |
+| [`design-retrospective`](../design-retrospective/README.md) | Run-closing design retrospective -- spawned once in Phase F, before the hygiene pass, when the run is a large body of work. Refactor items default to follow-ups; small and safe ones become one refactor task reviewed once and reverted if it blocks; declined items are logged with a reason. Never a gate. |
 
 ## Related skills
 
