@@ -8,8 +8,9 @@
 //! makes every module below it test code as well.
 //!
 //! The strings the scanners look for live in `needles`, and the vocabulary matchers spell
-//! theirs as plain literals. No scan reads them back: this file sits outside `src/mesh`
-//! and `rust_files` skips it by path.
+//! theirs as plain literals. No needle scan reads them back: this file sits outside
+//! `src/mesh` and `rust_files` skips it by path. The comment scans do read this file, so
+//! a needle stays inside a string literal and never appears in a comment.
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -1041,6 +1042,7 @@ pub(crate) fn ascii_hit(text: &str) -> Option<char> {
     strip_spans(text).chars().find(|c| !c.is_ascii())
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
