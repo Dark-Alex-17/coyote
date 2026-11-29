@@ -1183,7 +1183,11 @@ fn pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits
                 calls.contains("uv tool install --python 3.12 rns==1.5.2"),
                 "{calls}"
             ),
-            "pipx-dry" | "uv-fails-dry" => {}
+            "pipx-dry" => assert!(
+                !calls.contains("ensurepath"),
+                "pipx ensurepath edits rc files and must only be suggested:\n{calls}"
+            ),
+            "uv-fails-dry" => {}
             other => panic!("{other}: no residual check is written for this row"),
         }
     }
@@ -1285,25 +1289,30 @@ print(json.dumps(d, sort_keys=True))"#,
 /// printed around in silence, one with it earns the warning.
 #[test]
 fn an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs() {
-    let outcomes = relay_rows("an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs");
-    let Some(outcome) = row(&outcomes, "rnsd-on-path") else {
-        return;
-    };
-    let shim = outcome.home.bin_dir().join("rnsd");
-    assert!(
-        shim.symlink_metadata().unwrap().file_type().is_symlink(),
-        "an rnsd that lives elsewhere is linked, not copied, into BIN_DIR"
-    );
-    assert_eq!(
-        fs::read_link(&shim).unwrap(),
-        outcome.home.path().join("tools/rnsd"),
-        "the link must point at the PATH rnsd"
-    );
-    let calls = outcome.calls();
-    assert!(
-        !calls.contains("uv "),
-        "uv must not be invoked when a working rnsd is already on PATH:\n{calls}"
-    );
+    for outcome in relay_rows("an_rnsd_on_path_is_linked_into_bin_dir_and_no_installer_runs") {
+        match outcome.case.name {
+            "rnsd-on-path-dry" => {}
+            "rnsd-on-path" => {
+                let shim = outcome.home.bin_dir().join("rnsd");
+                assert!(
+                    shim.symlink_metadata().unwrap().file_type().is_symlink(),
+                    "an rnsd that lives elsewhere is linked, not copied, into BIN_DIR"
+                );
+                assert_eq!(
+                    fs::read_link(&shim).unwrap(),
+                    outcome.home.path().join("tools/rnsd"),
+                    "the link must point at the PATH rnsd"
+                );
+            }
+            "rnsd-on-path-foreign-config" | "rnsd-on-path-foreign-autointerface" => continue,
+            other => panic!("{other}: no residual check is written for this row"),
+        }
+        let calls = outcome.calls();
+        assert!(
+            !calls.contains("uv "),
+            "uv must not be invoked when a working rnsd is already on PATH:\n{calls}"
+        );
+    }
 }
 
 #[test]
