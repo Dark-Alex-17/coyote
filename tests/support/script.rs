@@ -52,6 +52,44 @@ pub fn running_as_root() -> bool {
     current_uid() == "0"
 }
 
+/// The file name PATH lookup finds for a stand-in command `name`: `name.cmd` on Windows,
+/// where PATHEXT decides what runs, and `name` elsewhere.
+pub fn stand_in_file_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.cmd")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Writes a command at `path` that prints each of `lines` and exits 0: a `#!/bin/sh`
+/// script made executable on Unix, a batch file on Windows (where `path` must end in
+/// `.cmd`). The lines are words and spaces only, so neither shell needs them quoted.
+pub fn write_echo_command(path: &std::path::Path, lines: &[&str]) {
+    for line in lines {
+        assert!(
+            !line.is_empty()
+                && line
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " .-_".contains(c)),
+            "{line:?} would need quoting in a shell"
+        );
+    }
+    let text = if cfg!(windows) {
+        let echoes: String = lines
+            .iter()
+            .map(|line| format!("echo {line}\r\n"))
+            .collect();
+        format!("@echo off\r\n{echoes}exit /b 0\r\n")
+    } else {
+        let echoes: String = lines.iter().map(|line| format!("echo {line}\n")).collect();
+        format!("#!/bin/sh\n{echoes}exit 0\n")
+    };
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 pub fn run(cmd: &mut Command) -> (i32, String, String) {
     let Output {
         status,

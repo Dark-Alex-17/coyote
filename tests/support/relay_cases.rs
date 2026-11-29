@@ -1,8 +1,9 @@
 //! The relay script's scenarios as plain data: what a throwaway HOME holds before the
 //! run, which flags the run gets, and what it must exit with, print and leave on disk.
 //! The bash executor in `tests/mesh_relay_script.rs` turns a row into one run of
-//! `scripts/mesh-relay.sh`. `flags_ps1` records the PowerShell spelling of the flags for
-//! a future executor over `scripts/mesh-relay.ps1`; nothing reads it yet.
+//! `scripts/mesh-relay.sh`. The pwsh executor in `tests/mesh_relay_ps1_script.rs` runs
+//! the rows whose `flags_ps1` is mapped against `scripts/mesh-relay.ps1`, holding them
+//! to the same expectations except where the row's `ps1` says the ps1 differs.
 //!
 //! Flags, env values, seeded file contents and link targets, stand-in bodies, expected
 //! output may carry tokens the executor fills in for the run: `{home}` the throwaway
@@ -150,6 +151,9 @@ const TRANSPORT_OFF: &str = concat!(
 
 const UNIX_OS: &str = "answers `uname -s` with a Unix OS; the ps1 runs on Windows only";
 const SH_STAND_INS: &str = "puts POSIX sh stand-ins on PATH";
+const SH_SEEDS: &str = "seeds POSIX sh scripts as the rnsd and the venv python the run calls";
+const UNIT_OR_PLIST: &str =
+    "checks the systemd unit or launchd plist; the ps1 registers a Scheduled Task instead";
 const BINDER: &str = "PowerShell's parameter binder rejects this before the script runs";
 
 /// One scenario. Every field is plain data with no Unix-only type, so the table builds
@@ -191,8 +195,11 @@ pub struct RelayCase {
     /// they do not count as an expectation of the row's own run.
     pub before_stdout_substrings: &'static [&'static str],
     pub flags_sh: &'static [&'static str],
-    /// The PowerShell spelling of `flags_sh`; nothing reads it yet.
+    /// The PowerShell spelling of `flags_sh`.
     pub flags_ps1: Ps1Flags,
+    /// Where the ps1 run's outcome differs from the expectations below; `None` holds it
+    /// to them as they stand.
+    pub ps1: Option<Ps1Expect>,
     /// When the tests run as root, pass the flag that allows it.
     pub allow_root_when_root: bool,
     pub exit: i32,
@@ -326,6 +333,21 @@ pub enum Ps1Flags {
     NotSupported { reason: &'static str },
 }
 
+/// What the ps1 says where the bash script says something else. A swap `(bash, ps1)`
+/// replaces every expected piece equal to `bash` with `ps1`; the pwsh executor panics on
+/// a swap whose `bash` piece the row does not expect, so a drifted swap cannot pass.
+/// `before_stdout_substrings` takes no swaps, so its needles use wording both scripts
+/// print.
+#[derive(Clone, Copy)]
+pub struct Ps1Expect {
+    /// The ps1's exit code, where it is not `exit`.
+    pub exit: Option<i32>,
+    /// Swaps in the stdout pieces: substrings, absent, counted and tail.
+    pub stdout_swaps: &'static [(&'static str, &'static str)],
+    /// Swaps in the stderr pieces: substrings, absent and the whole of `stderr_equals`.
+    pub stderr_swaps: &'static [(&'static str, &'static str)],
+}
+
 /// What the HOME holds after the run.
 #[derive(Clone, Copy)]
 pub enum Entries {
@@ -357,6 +379,7 @@ pub const BLANK: RelayCase = RelayCase {
     before_stdout_substrings: &[],
     flags_sh: &[],
     flags_ps1: Ps1Flags::Mapped(&[]),
+    ps1: None,
     allow_root_when_root: true,
     exit: 0,
     readiness_may_time_out: false,
@@ -691,7 +714,9 @@ const XDG_CONFIG_ROW: RelayCase = RelayCase {
     seed_config: Some(SERVES),
     seed_at: ConfigAt::UserConfig,
     flags_sh: &["--dry-run"],
-    flags_ps1: NOT_ON_WINDOWS,
+    flags_ps1: Ps1Flags::NotSupported {
+        reason: UNIT_OR_PLIST,
+    },
     absent_paths: &[".reticulum"],
     ..BLANK
 };
@@ -853,7 +878,7 @@ const VENV_OWNED: RelayCase = RelayCase {
         os: None,
         fakes: &[],
     },
-    flags_ps1: NOT_FOR_PS1_STAND_INS,
+    flags_ps1: Ps1Flags::NotSupported { reason: SH_SEEDS },
     ..BLANK
 };
 
@@ -869,6 +894,14 @@ pub const CASES: &[RelayCase] = &[
         name: "dry-run",
         flags_sh: &["--no-service", "--dry-run"],
         flags_ps1: Ps1Flags::Mapped(&["-NoService", "-DryRun"]),
+        ps1: Some(Ps1Expect {
+            exit: None,
+            stdout_swaps: &[(
+                "Service: skipped (--no-service)",
+                "Service: skipped (-NoService)",
+            )],
+            stderr_swaps: &[],
+        }),
         stderr_empty: true,
         stdout_substrings: &[
             "[reticulum]",
@@ -1408,7 +1441,7 @@ pub const CASES: &[RelayCase] = &[
         name: "root",
         flags_sh: &["--no-service", "--dry-run"],
         flags_ps1: Ps1Flags::NotSupported {
-            reason: "needs the tests to run as root, which has no Windows counterpart here",
+            reason: "needs the tests to run elevated and expects the bash `--allow-root` wording; off Windows the pwsh executor answers the ps1's Administrator check as non-admin, and on Windows the ps1 names `-AllowRoot` instead",
         },
         allow_root_when_root: false,
         exit: 1,
@@ -1460,7 +1493,6 @@ pub const CASES: &[RelayCase] = &[
             fakes: PYTHON3_OK,
         },
         env_remove: &["XDG_CONFIG_HOME"],
-        flags_ps1: NOT_ON_WINDOWS,
         stdout_substrings: &[
             "Install: {tools}/python3 -m venv \"{home}/.config/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
         ],
@@ -1473,7 +1505,6 @@ pub const CASES: &[RelayCase] = &[
             fakes: PYTHON3_OK,
         },
         env_remove: &["XDG_CONFIG_HOME"],
-        flags_ps1: NOT_ON_WINDOWS,
         stdout_substrings: &[
             "Install: {tools}/python3 -m venv \"{home}/Library/Application Support/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
         ],
