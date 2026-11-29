@@ -730,13 +730,14 @@ impl Transcript {
         let last = last.min(self.cells.len().saturating_sub(1));
         let mut rows = Vec::new();
         for (index, cell) in self.cells.iter_mut().enumerate().take(last + 1).skip(first) {
+            let prompt = matches!(cell, Cell::User { .. });
             let regions = cell.copy_regions(width, renderer);
             let cell_lines = cell.cached_lines(width, None, renderer);
             let mut cell_rows = selection::rows(
                 cell_lines
                     .iter()
                     .enumerate()
-                    .map(|(row, line)| (Pos::new(index, row, 0), line)),
+                    .map(|(row, line)| (Pos::new(index, row, 0), line, prompt)),
             );
             selection::mark_regions(&mut cell_rows, &regions);
             rows.extend(cell_rows);

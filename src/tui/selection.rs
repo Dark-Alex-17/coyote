@@ -77,13 +77,13 @@ impl Row {
     }
 }
 
-/// The rows of `lines`, each with its position. A row led by a wrap mark
-/// joins the row above the way the mark says; any other row starts a
-/// line of its own.
-pub(super) fn rows<'a>(lines: impl IntoIterator<Item = (Pos, &'a Line<'a>)>) -> Vec<Row> {
+/// The rows of `lines`, each with its position and whether it belongs to
+/// a user's prompt. A row led by a wrap mark joins the row above the way
+/// the mark says; any other row starts a line of its own.
+pub(super) fn rows<'a>(lines: impl IntoIterator<Item = (Pos, &'a Line<'a>, bool)>) -> Vec<Row> {
     lines
         .into_iter()
-        .map(|(pos, line)| Row {
+        .map(|(pos, line, prompt)| Row {
             cell: pos.cell,
             row: pos.row,
             text: line
@@ -91,7 +91,7 @@ pub(super) fn rows<'a>(lines: impl IntoIterator<Item = (Pos, &'a Line<'a>)>) -> 
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect(),
-            gutter: gutter_width(line),
+            gutter: gutter_width(line, prompt),
             before: wrap_join(line).unwrap_or("\n"),
             block: None,
             inline: Vec::new(),
@@ -125,17 +125,18 @@ pub(super) fn mark_regions(rows: &mut [Row], regions: &[CopyRegion]) {
     }
 }
 
-/// The columns the fold arrow, the body indent and a user line's bar take
+/// The columns the fold arrow, the body indent and a prompt row's bar take
 /// at the start of `line`; each is a span of its own, and a wrap mark may
 /// sit among them.
-/// A user line's bar is the whole gutter, and only as the first span: the
-/// line's own text may start with spans that read the same as the indent
-/// or the ASCII bar.
+/// On a prompt row the bar is the whole gutter, and only as the first
+/// span: the line's own text may start with spans that read the same as
+/// the indent or the ASCII bar. Any other row may start with a `> ` of its
+/// own, so the bar rule is not tried there.
 /// Everything in front of a wrap mark is gutter too: a markdown row puts
 /// the mark after the hanging indent or quote bar it repeats.
-fn gutter_width(line: &Line) -> usize {
+fn gutter_width(line: &Line, prompt: bool) -> usize {
     let leading: usize = match line.spans.first() {
-        Some(bar) if matches!(bar.content.as_ref(), PROMPT_BAR | PLAIN_PROMPT_BAR) => {
+        Some(bar) if prompt && matches!(bar.content.as_ref(), PROMPT_BAR | PLAIN_PROMPT_BAR) => {
             bar.content.width()
         }
         _ => line
@@ -484,11 +485,15 @@ mod tests {
     }
 
     fn laid_out(lines: &[(usize, Line<'static>)]) -> Vec<Row> {
+        laid_out_as(false, lines)
+    }
+
+    fn laid_out_as(prompt: bool, lines: &[(usize, Line<'static>)]) -> Vec<Row> {
         rows(
             lines
                 .iter()
                 .enumerate()
-                .map(|(i, (cell, line))| (Pos::new(*cell, i, 0), line)),
+                .map(|(i, (cell, line))| (Pos::new(*cell, i, 0), line, prompt)),
         )
     }
 
@@ -565,15 +570,40 @@ mod tests {
     /// and a wrapped row joins on without its bar.
     #[test]
     fn a_user_line_loses_its_bar_and_keeps_its_own_leading_text() {
-        let rows = laid_out(&[
-            (0, line(&[PROMPT_BAR, BODY_INDENT, "[Image #1]"])),
-            (1, line(&[PLAIN_PROMPT_BAR, PLAIN_PROMPT_BAR, "quoted"])),
-            (2, line(&[PROMPT_BAR, "  two spaces and"])),
-            (2, wrapped(&[PROMPT_BAR], true, "more")),
-        ]);
+        let rows = laid_out_as(
+            true,
+            &[
+                (0, line(&[PROMPT_BAR, BODY_INDENT, "[Image #1]"])),
+                (1, line(&[PLAIN_PROMPT_BAR, PLAIN_PROMPT_BAR, "quoted"])),
+                (2, line(&[PROMPT_BAR, "  two spaces and"])),
+                (2, wrapped(&[PROMPT_BAR], true, "more")),
+            ],
+        );
         assert_eq!(
             extract(&rows, Pos::new(0, 0, 0), Pos::new(2, 3, usize::MAX)),
             "  [Image #1]\n> quoted\n  two spaces and more"
+        );
+    }
+
+    /// A row that is not a prompt keeps a leading span reading like the
+    /// bar, while a prompt row drops either bar.
+    #[test]
+    fn only_a_prompt_row_loses_a_leading_bar() {
+        let plain = laid_out(&[(0, line(&[PLAIN_PROMPT_BAR, "x"]))]);
+        assert_eq!(
+            extract(&plain, Pos::new(0, 0, 0), Pos::new(0, 0, usize::MAX)),
+            "> x"
+        );
+        let prompts = laid_out_as(
+            true,
+            &[
+                (0, line(&[PROMPT_BAR, "x"])),
+                (1, line(&[PLAIN_PROMPT_BAR, "y"])),
+            ],
+        );
+        assert_eq!(
+            extract(&prompts, Pos::new(0, 0, 0), Pos::new(1, 1, usize::MAX)),
+            "x\ny"
         );
     }
 

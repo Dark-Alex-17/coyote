@@ -111,6 +111,10 @@ fn a_sent_lines_image_placeholder_is_coloured_in_the_transcript_and_the_pager() 
 
     harness.app.handle_key(ctrl(KeyCode::Char('t')));
     let frame = harness.draw();
+    assert!(
+        harness.app.pager().is_some(),
+        "Ctrl+T opened no pager:\n{frame}"
+    );
     let row = screen_row(&harness, "\u{258E} see [Image #1] and [Image #9]");
     assert_placeholders_on_row(&harness, row, true, &frame);
 }

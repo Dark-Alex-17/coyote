@@ -1255,7 +1255,11 @@ fn the_mid_turn_cell_takes_the_prompt_look_with_a_faded_marker() {
     let tint = harness.app.theme.user_prompt_tint.bg.unwrap();
     let bar = harness.app.theme.user_prompt_bar.fg.unwrap();
     let buffer = harness.terminal.backend().buffer();
-    assert_eq!((buffer[(0, row)].fg, buffer[(0, row)].bg), (bar, tint));
+    assert_eq!(
+        (buffer[(0, row)].fg, buffer[(0, row)].bg),
+        (bar, tint),
+        "{frame}"
+    );
     let text = &buffer[(2, row)];
     assert_eq!((text.fg, text.bg), (Color::Reset, tint), "{frame}");
     assert!(text.modifier.contains(Modifier::BOLD), "{frame}");

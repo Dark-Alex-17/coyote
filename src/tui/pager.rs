@@ -887,8 +887,13 @@ impl Pager {
         };
         let empty = Line::default();
         selection::rows(
-            (first..=last.min(text.len().saturating_sub(1)))
-                .map(|index| (Pos::new(0, index, 0), text.line(index).unwrap_or(&empty))),
+            (first..=last.min(text.len().saturating_sub(1))).map(|index| {
+                (
+                    Pos::new(0, index, 0),
+                    text.line(index).unwrap_or(&empty),
+                    text.is_prompt(index),
+                )
+            }),
         )
     }
 
