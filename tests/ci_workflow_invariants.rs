@@ -1,11 +1,12 @@
 //! Structural checks on `.github/workflows/ci.yaml` and `release.yaml`, read as YAML
 //! rather than as text: which jobs gate a merge, the order and conditions of the steps
 //! that set up and tear down privileged state, the libtest flags CI passes, where the
-//! relay smoke installs to, the commands the scripts job and the image smokes run, and
-//! the image smoke that gates the Docker Hub push. Comments and step names are free to
-//! change: steps are found by what they run and set, and each command check reads only
-//! the one step that must carry it. The one display name checked is the `Mesh Interop`
-//! job's, which the interop record cites.
+//! relay smoke installs to, the commands the scripts job and the image smokes run, the
+//! image smoke that gates the Docker Hub push, and in the `all` job the checkout depth
+//! the hygiene diff needs and the bash the relay scenario table runs under on macOS.
+//! Comments and step names are free to change: steps are found by what they run and set,
+//! and each command check reads only the one step that must carry it. The one display
+//! name checked is the `Mesh Interop` job's, which the interop record cites.
 
 mod support;
 
@@ -730,6 +731,70 @@ fn the_merge_gate_error_links_a_contributing_heading_that_exists() {
     );
 }
 
+fn all_matrix_runs_on(ci: &Value, runner: &str) -> bool {
+    job(ci, "ci.yaml", "all")["strategy"]["matrix"]["os"]
+        .as_sequence()
+        .expect("the all job has a `strategy.matrix.os` list")
+        .iter()
+        .any(|entry| entry.as_str() == Some(runner))
+}
+
+/// The relay scenario table in `cargo test --all` carries the relay scenarios the Scripts
+/// job no longer runs inline, so on the macOS leg it runs under /bin/bash 3.2, the bash
+/// the README one-liner lands in on a Mac. An empty value elsewhere means the PATH bash.
+#[test]
+fn the_macos_test_leg_runs_the_relay_table_under_bin_bash() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    assert!(
+        all_matrix_runs_on(&ci, "macos-latest"),
+        "the all matrix lacks macos-latest, the leg that runs the relay table under /bin/bash"
+    );
+    let steps = steps(job(&ci, "ci.yaml", "all"));
+    let test = only_step(steps, "running `cargo test --all`", |step| {
+        run(step).trim() == "cargo test --all"
+    });
+    assert_eq!(
+        test["env"]["COYOTE_TEST_BASH"].as_str(),
+        Some("${{ matrix.os == 'macos-latest' && '/bin/bash' || '' }}"),
+        "the step {:?} must run the relay scenario table under the macOS /bin/bash 3.2; \
+         the Scripts job no longer carries those scenarios inline",
+        step_name(test)
+    );
+}
+
+/// src/hygiene_pins.rs diffs origin/main...HEAD, which needs the full history and the
+/// origin/main ref, so the ubuntu leg checks out at depth 0. The `'0'` is quoted because a
+/// bare 0 is falsy in a GitHub expression, which would turn `&& 0 || '1'` into a depth of 1.
+#[test]
+fn the_linux_all_leg_fetches_the_history_the_hygiene_diff_needs() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    assert!(
+        all_matrix_runs_on(&ci, "ubuntu-latest"),
+        "the all matrix lacks ubuntu-latest, the leg that fetches the full history"
+    );
+    let steps = steps(job(&ci, "ci.yaml", "all"));
+    let checkout = only_step(steps, "using actions/checkout", |step| {
+        step["uses"]
+            .as_str()
+            .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+    });
+    let depth = checkout["with"]["fetch-depth"]
+        .as_str()
+        .expect("the `all` checkout sets `with.fetch-depth` as an expression string");
+    assert!(
+        !depth.contains("&& 0 ||"),
+        "a bare 0 is falsy in a GitHub expression, so `&& 0 ||` always yields the fallback: {depth:?}"
+    );
+    assert_eq!(
+        depth, "${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}",
+        "the ubuntu leg must fetch the full history for src/hygiene_pins.rs's origin/main...HEAD diff"
+    );
+}
+
 /// The relay smoke runs on every runner family the relay supports.
 #[test]
 fn the_scripts_job_runs_on_every_runner_family() {
@@ -1120,11 +1185,11 @@ fn the_venv_fallback_runs_without_uv_pipx_or_config_variables() {
     }
 }
 
-/// The Unix and the Windows smoke check the same results of the relay: the dry run
-/// changes nothing, the installed rnsd runs, a re-run leaves its own config alone and
-/// prints no stanzas, a foreign config stays byte-identical while the stanzas to merge
-/// are printed, and root is refused. Each check is looked for in the smoke step that
-/// must make it.
+/// The Unix and the Windows smoke check the same results of a real run: the installed
+/// rnsd runs, a re-run leaves its own config alone and prints no stanzas, and root is
+/// refused. The dry-run and foreign-config outcomes are checked by the relay scenario
+/// table (rows `dry-run`, `relay-existing`) under both shells. Each check is looked for
+/// in the smoke step that must make it.
 #[test]
 fn both_relay_smokes_check_the_same_results() {
     let Some(ci) = workflow("ci.yaml") else {
@@ -1138,11 +1203,6 @@ fn both_relay_smokes_check_the_same_results() {
             "dry run",
             "--no-service --dry-run",
             "'-NoService', '-DryRun'",
-        ),
-        (
-            "dry run changes nothing",
-            "[ ! -e \"$HOME/.reticulum\" ]",
-            "dry run created .reticulum",
         ),
         (
             "install + rnsd --version",
@@ -1163,16 +1223,6 @@ fn both_relay_smokes_check_the_same_results() {
             "re-run on the script's own config prints no stanzas",
             "grep -qF 'Make sure it carries these settings'",
             ".Contains('Make sure it carries these settings')",
-        ),
-        (
-            "pre-existing config byte-identical",
-            "cmp \"$RUNNER_TEMP/expected-config\"",
-            "an existing config was modified",
-        ),
-        (
-            "stanzas printed",
-            "grep -q '\\[\\[Team Relay\\]\\]'",
-            "stanzas lack [[Team Relay]]",
         ),
         (
             "root refusal",
