@@ -2,9 +2,11 @@
 //! `tests/mesh_relay_script.rs` runs them against `scripts/mesh-relay.sh`: a child `pwsh`
 //! under a throwaway profile, judged by exit code, output and what lands on disk. A row
 //! runs with its `flags_ps1` and is held to the row's expectations, with the row's `ps1`
-//! swaps applied where the ps1 words a line differently. A stand-in `uv` on PATH gives
-//! the install ladder something to plan with, and a row that seeds rnsd gets a stand-in
-//! `rnsd.cmd` in `BIN_DIR`, so nothing is installed and no Scheduled Task is touched.
+//! swaps applied where the ps1 words a line differently. Stand-ins for `uv`, `pipx` and
+//! `py` on PATH give the install ladder something to plan with, and a row that seeds
+//! rnsd gets a stand-in `rnsd.cmd` in `BIN_DIR`. `assert_cannot_install_or_register`
+//! keeps every run off `Install-Rnsd` and `Install-Service`, so nothing is installed and
+//! no Scheduled Task is touched, even on a Windows runner that runs the real script.
 //!
 //! On Windows the script runs as it is. Elsewhere it stops with exit 2 before doing
 //! anything, so `RELAY_DRIVER` runs its text with the two Windows probes answered and
@@ -293,8 +295,58 @@ fn swapped(piece: &'static str, swaps: &[(&'static str, &'static str)]) -> &'sta
         .map_or(piece, |(_, ps1)| ps1)
 }
 
+/// Fails unless every run of the row, earlier runs included, stops short of installing
+/// rnsd and of registering the Scheduled Task. The ps1's top level runs `-Help`, then
+/// every exit 1, then `Install-Rnsd` unless `-DryRun`, then `Write-Config`, whose
+/// Assert-ConfigServesCoyote gap exits 2, then `Install-Service` unless `-NoService`.
+/// Any other run must therefore find the seeded `rnsd.cmd` in the default `BIN_DIR`, so
+/// the rung is `present`, and must skip the service or stop at that gap.
+fn assert_cannot_install_or_register(case: &RelayCase) {
+    let name = case.name;
+    let Ps1Flags::Mapped(flags) = case.flags_ps1 else {
+        panic!("{name}: the row has no ps1 flags");
+    };
+    let (exit, stderr_swaps) = match case.ps1 {
+        Some(ps1) => (ps1.exit.unwrap_or(case.exit), ps1.stderr_swaps),
+        None => (case.exit, &[][..]),
+    };
+    let stops_at_the_config_gap = exit == 2
+        && case
+            .stderr_substrings
+            .iter()
+            .copied()
+            .chain(case.stderr_equals)
+            .any(|piece| swapped(piece, stderr_swaps).contains("would not serve Coyote"));
+    let befores: Vec<Vec<&str>> = case
+        .before
+        .iter()
+        .map(|before| before.iter().map(|flag| ps1_spelling(flag)).collect())
+        .collect();
+    let runs = befores
+        .iter()
+        .map(|flags| ("the earlier run", flags.as_slice(), false))
+        .chain([("the run", flags, true)]);
+    for (which, flags, main) in runs {
+        if flags.contains(&"-Help") || flags.contains(&"-DryRun") || (main && exit == 1) {
+            continue;
+        }
+        let finds_the_seeded_rnsd = case.seed_rnsd
+            && !flags.contains(&"-BinDir")
+            && !case.env.iter().any(|(key, _)| *key == "BIN_DIR");
+        assert!(
+            finds_the_seeded_rnsd,
+            "{name}: {which} {flags:?} would install rnsd; pass -DryRun, or seed rnsd in the default BIN_DIR"
+        );
+        assert!(
+            flags.contains(&"-NoService") || (main && stops_at_the_config_gap),
+            "{name}: {which} {flags:?} would register a Scheduled Task; pass -NoService or -DryRun"
+        );
+    }
+}
+
 fn run_case(pwsh: &Path, case: &'static RelayCase) {
     let name = case.name;
+    assert_cannot_install_or_register(case);
     let Ps1Flags::Mapped(flags) = case.flags_ps1 else {
         panic!("{name}: the row has no ps1 flags");
     };
@@ -369,10 +421,14 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
     for (relative, text) in case.seed_files {
         write_with_parents(&under(&home, relative), &fill(text));
     }
-    // No row run here calls uv: with it on PATH, a run without an rnsd plans its install
-    // as a host with uv would, instead of stopping for want of an installer.
+    // No row run here calls these: with them on PATH, a run without an rnsd plans its
+    // install as a host with an installer would, instead of stopping for want of one.
+    // Resolve-InstallRung takes uv before pipx and py, so the rung is uv and py is never
+    // probed; were it, its silent exit 0 would read as a Python 3.9 or later.
     fs::create_dir_all(profile.stand_ins()).unwrap();
-    write_echo_command(&profile.stand_ins().join(stand_in_file_name("uv")), &[]);
+    for tool in ["uv", "pipx", "py"] {
+        write_echo_command(&profile.stand_ins().join(stand_in_file_name(tool)), &[]);
+    }
     let mut path = vec![profile.stand_ins()];
     if cfg!(windows) {
         // cmd.exe runs the `.cmd` stand-ins.
@@ -565,7 +621,8 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) {
 
 /// Every mapped row is accounted for: a deferred one is a mapped row of `CASES` listed
 /// once with a reason, and every other one is run by the test it names, in this file,
-/// through `ps1_rows`. `runs_here` keeps the two apart.
+/// through `ps1_rows`, and can neither install nor register. `runs_here` keeps the two
+/// apart.
 #[test]
 fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
     for (name, reason) in DEFERRED {
@@ -586,6 +643,7 @@ fn every_mapped_row_runs_here_or_is_deferred_with_a_reason() {
     }
     let source = include_str!("mesh_relay_ps1_script.rs");
     for case in CASES.iter().filter(|case| runs_here(case)) {
+        assert_cannot_install_or_register(case);
         let header = format!("\nfn {}() {{\n", case.test);
         let start = source.find(&header).unwrap_or_else(|| {
             panic!(
