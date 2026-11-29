@@ -340,7 +340,10 @@ nodes:
       (.shared/base_suite.py cancel, reported at the top of format_output),
       then format BEFORE evidence collection (FORMAT_CMD override or per-type
       heuristic), then lint (LINT_CMD, when configured). Lint failure routes
-      to the fix loop.
+      to the fix loop. A format or lint run that is still an infra failure
+      after one retry (exit 75 or 255 with a `<wrapper>: infra-failure`
+      line from the build_lock wrapper) is not a red run: it sets gate_error
+      and routes to end_failure.
     script: scripts/verify_format_lint.sh
     timeout: 300
     fallback: fix_loop_gate
@@ -348,7 +351,7 @@ nodes:
   verify_build:
     id: verify_build
     type: script
-    description: Step-level build/typecheck evidence, collected AFTER formatting.
+    description: Step-level build/typecheck evidence, collected AFTER formatting. An infra failure that one retry does not clear (see verify_format_lint) sets gate_error and routes to end_failure.
     script: scripts/verify_build.sh
     timeout: 600
     fallback: fix_loop_gate
@@ -356,7 +359,7 @@ nodes:
   verify_tests:
     id: verify_tests
     type: script
-    description: FULL test suite - regressions in untouched code fail the step too. A green finalize record for the worktree tree (.shared/verify_record.py) is reused instead of running the suite again; a green run writes one, with the build and lint gates that preceded it.
+    description: FULL test suite - regressions in untouched code fail the step too. A green finalize record for the worktree tree (.shared/verify_record.py) is reused instead of running the suite again; a green run writes one, with the build and lint gates that preceded it. An infra failure that one retry does not clear (see verify_format_lint) sets gate_error and routes to end_failure.
     script: scripts/verify_tests.sh
     timeout: 1200
     fallback: fix_loop_gate

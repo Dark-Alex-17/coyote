@@ -9,6 +9,8 @@
 # full_suite_record {status: green|red|unavailable|missing, tree, detail},
 # where tree is the tree the record is for; verdict_gate.py compares it with
 # the recorded one.
+# A gate whose steps the build_lock wrapper could not run (infra_failure)
+# wrote no record and is reported unavailable, never red: nothing was judged.
 # The gate restores every file its fmt step rewrites; a gate that still
 # leaves a tree other than the recorded one is reported red with the changed
 # paths, since the lanes would then review files the author did not submit.
@@ -75,5 +77,8 @@ if [[ -n "$review_tree" && -n "$tree" && "$tree" != "$review_tree" ]]; then
     paste -sd ' ' -) || changed=''
   changed=${changed:0:600}
   emit red "$tree" "$detail; the gate rewrote the reviewed tree $review_tree: ${changed:-paths unknown}; format the change and review again"
+fi
+if [[ "$status" == infra_failure ]]; then
+  emit unavailable "$tree" "$detail; this is not a red run, so no record was written"
 fi
 emit "$status" "$tree" "$detail"

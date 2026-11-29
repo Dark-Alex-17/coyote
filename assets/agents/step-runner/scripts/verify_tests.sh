@@ -59,6 +59,11 @@ fi
 started=$SECONDS
 exit_code=0
 output=$(cd "$project_dir" && run_gate "$cmd" 2>&1) || exit_code=$?
+if gate_infra_failure "$exit_code" <<<"$output"; then
+  exit_code=0
+  output=$(cd "$project_dir" && run_gate "$cmd" 2>&1) || exit_code=$?
+fi
+infra_line=$(gate_infra_failure_line "$exit_code" <<<"$output") || infra_line=''
 test_cmd=$cmd
 cmd=$(gate_ran "$cmd")
 
@@ -83,7 +88,18 @@ write_record() {
 # Transcript goes to jq on stdin, not as an argument — a single argv string is
 # capped at 128 KiB on Linux (MAX_ARG_STRLEN) and a green `cargo test --all`
 # run exceeds it. See the coder's verify_tests.sh for the failure mode.
-if (( exit_code == 0 )); then
+# A suite the build_lock wrapper could not run twice in a row is no red
+# suite, so it ends the step instead of spending a fix attempt.
+if [[ -n "$infra_line" ]]; then
+  trim_output "$output" | GATE_INFRA_LINE=$infra_line jq -Rsc \
+    --arg cmd "$cmd" \
+    '{
+      "tests_ok": false,
+      "tests_output": ("Ran: " + $cmd + "\nINFRA FAILURE: " + env.GATE_INFRA_LINE + "\n\n" + .),
+      "gate_error": ("verify_tests INFRA FAILURE: " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
+      "_next": "end_failure"
+    }'
+elif (( exit_code == 0 )); then
   [[ -n "$tree" ]] && write_record
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \

@@ -53,15 +53,15 @@ fi
 out_file=$(mktemp)
 trap 'rm -f "$out_file"' EXIT
 exit_code=0
-run_gate_until "$project_dir" "$cmd" "$deadline" "$out_file" || exit_code=$?
+run_gate_until_retrying "$project_dir" "$cmd" "$deadline" "$out_file" || exit_code=$?
 output=$(cat "$out_file")
 cmd=$(gate_ran "$cmd")
-export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline"
+export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline" GATE_INFRA_LINE
 
 # Transcript goes to jq on stdin, not as an argument — a single argv string is
 # capped at 128 KiB on Linux (MAX_ARG_STRLEN) and a verbose build exceeds it.
 # See verify_tests.sh for the failure mode this prevents, and for why a
-# timed-out gate ends the run instead of entering the fix loop.
+# timed-out or infra-failed gate ends the run instead of entering the fix loop.
 if (( GATE_TIMED_OUT == 1 )); then
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \
@@ -70,6 +70,16 @@ if (( GATE_TIMED_OUT == 1 )); then
       "build_output": ("Ran: " + $cmd + "\nRan in: " + env.GATE_DIR + "\nTIMED OUT after " + env.GATE_DEADLINE + " s (build_timeout); the build was killed before it finished.\n\n" + .),
       "build_verdict": ("TIMED OUT after " + env.GATE_DEADLINE + " s"),
       "gate_error": ("verify_build TIMED OUT after " + env.GATE_DEADLINE + " s (build_timeout) before the build finished. This is not a red run: raise build_timeout."),
+      "_next": "end_failure"
+    }'
+elif [[ -n "$GATE_INFRA_LINE" ]]; then
+  trim_output "$output" | jq -Rsc \
+    --arg cmd "$cmd" \
+    '{
+      "build_ok": false,
+      "build_output": ("Ran: " + $cmd + "\nRan in: " + env.GATE_DIR + "\nINFRA FAILURE: " + env.GATE_INFRA_LINE + "\nThe gate wrapper could not run the build, so it produced no verdict.\n\n" + .),
+      "build_verdict": ("INFRA FAILURE: " + env.GATE_INFRA_LINE),
+      "gate_error": ("verify_build INFRA FAILURE: " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
       "_next": "end_failure"
     }'
 elif (( exit_code == 0 )); then

@@ -415,6 +415,31 @@ run_gate() {
   )
 }
 
+# gate_infra_failure_line prints the line a build_lock wrapper writes when it
+# could not run the gate at all, such as `<wrapper>: infra-failure <why>`: a
+# line matching `^[a-z0-9_-]+: infra-failure ` (the space is required) in gate
+# output `file` (stdin when omitted), taken only when exit code `rc` is 75 (no
+# capacity within the wrapper's wait) or 255 (a remote run lost after it
+# started). It fails when the run is not such an infra failure, which then
+# never produced a verdict and must not be judged red.
+# Usage: line=$(gate_infra_failure_line "$rc" "$out_file") || line=''
+gate_infra_failure_line() {
+  local rc=$1 line pattern='^[a-z0-9_-]+: infra-failure '
+  [[ "$rc" == 75 || "$rc" == 255 ]] || return 1
+  if (( $# > 1 )); then
+    line=$(grep -E -m 1 "$pattern" "$2" 2>/dev/null) || return 1
+  else
+    line=$(grep -E -m 1 "$pattern" 2>/dev/null) || return 1
+  fi
+  printf '%s' "${line%$'\r'}"
+}
+
+# gate_infra_failure succeeds when gate_infra_failure_line finds a line.
+# Usage: if gate_infra_failure "$rc" "$out_file"; then ...
+gate_infra_failure() {
+  gate_infra_failure_line "$@" >/dev/null
+}
+
 # trim_output bounds a command transcript before it is embedded in graph
 # state (and from there into LLM prompts). Keeps the head and the tail —
 # test runners put failures and `test result:` summaries at the end — and

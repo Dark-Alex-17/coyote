@@ -19,12 +19,16 @@
 # path; one outside the change is only noted. Without FLOOR the change cannot
 # be measured, so any rewrite makes the fmt result unavailable.
 #
-# Prints {status: green|red|unavailable, tree, items}; `unavailable` means
-# nothing new failed but the suite could not be shown green: there is no test
-# command, or a red suite had no base to be compared with. Writes the
-# finalize verification record for the worktree tree, with the floor it ran
-# with, except when the status is `unavailable` or a step timed out: such a
-# record would decide nothing.
+# A step the build_lock wrapper could not run (gate_infra_failure) is run once
+# more; still failing that way, its verdict is `infra_failure`, and with
+# nothing else red the status is `infra_failure` too.
+#
+# Prints {status: green|red|unavailable|infra_failure, tree, items};
+# `unavailable` means nothing new failed but the suite could not be shown
+# green: there is no test command, or a red suite had no base to be compared
+# with. Writes the finalize verification record for the worktree tree, with
+# the floor it ran with, except when the status is `unavailable` or a step
+# timed out or hit an infra failure: such a record would decide nothing.
 set -uo pipefail
 
 shared=$(cd "$(dirname "$0")" && pwd)
@@ -81,14 +85,17 @@ add_result() {
     >>"$results_file"
 }
 
-# run_step runs command $1 and sets STEP_RC, STEP_SECS and STEP_TIMED_OUT.
+# run_step runs command $1 and sets STEP_RC, STEP_SECS, STEP_TIMED_OUT and
+# STEP_INFRA_LINE.
 run_step() {
   local t0=$SECONDS
   : >"$out_file"
   STEP_RC=0
-  run_gate_until "$dir" "$1" "$deadline" "$out_file" || STEP_RC=$?
+  run_gate_until_retrying "$dir" "$1" "$deadline" "$out_file" || STEP_RC=$?
   STEP_SECS=$((SECONDS - t0))
   STEP_TIMED_OUT=$GATE_TIMED_OUT
+  STEP_INFRA_LINE=$GATE_INFRA_LINE
+  STEP_INFRA_NOTE="INFRA FAILURE: $GATE_INFRA_LINE; the gate wrapper could not run it"
 }
 
 # dirty_paths prints the repository-relative paths git status lists, one per
@@ -187,6 +194,8 @@ else
   note=${note:0:1500}
   if (( STEP_TIMED_OUT == 1 )); then
     add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s${note:+; $note}"
+  elif [[ -n "$STEP_INFRA_LINE" ]]; then
+    add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE${note:+; $note}"
   elif (( STEP_RC == 0 )) && [[ -z "$floor_sha" ]] && (( ${#REWRITTEN[@]} > 0 )); then
     add_result fmt "$fmt_cmd" 0 "$STEP_SECS" unavailable "$note"
   elif (( STEP_RC == 0 && ${#in_change[@]} == 0 )); then
@@ -211,6 +220,8 @@ for role in check lint; do
   run_step "$c"
   if (( STEP_TIMED_OUT == 1 )); then
     add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s"
+  elif [[ -n "$STEP_INFRA_LINE" ]]; then
+    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE"
   elif (( STEP_RC == 0 )); then
     add_result "$role" "$c" 0 "$STEP_SECS" green ""
   elif [[ "$role" == lint && "$STEP_RC" == 127 ]]; then
@@ -279,6 +290,8 @@ else
   run_step "$test_cmd"
   if (( STEP_TIMED_OUT == 1 )); then
     add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s (TEST_TIMEOUT)"
+  elif [[ -n "$STEP_INFRA_LINE" ]]; then
+    add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE"
   elif (( STEP_RC == 0 )); then
     add_result test "$test_cmd" 0 "$STEP_SECS" green ""
   else
@@ -310,10 +323,13 @@ fi
 summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --slurpfile items "$results_file" '
   (env.FINALIZE_UNAVAILABLE) as $unavailable
   | ($items | map(select(.role != "test")) | all(.verdict == "green" or .verdict == "pre-existing" or .verdict == "not_run")) as $others_ok
+  | ($items | any(.verdict == "infra_failure")
+      and all(.verdict == "green" or .verdict == "pre-existing" or .verdict == "not_run" or .verdict == "infra_failure")) as $infra
   | ($items | map(select(.role == "test")) | .[0]) as $test
   | {
       status: (
         if $others_ok and ($test.verdict == "green" or $test.verdict == "pre-existing") then "green"
+        elif $infra then "infra_failure"
         elif $others_ok and $unavailable != "" then "unavailable"
         else "red"
         end),
@@ -321,8 +337,8 @@ summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --slurpfil
       items: $items
     }')
 
-if jq -e '.status == "unavailable" or any(.items[]; .verdict == "timed_out")' >/dev/null <<<"$summary"; then
-  echo "finalize_gate.sh: no record was written: a step timed out or the suite could not be judged" >&2
+if jq -e '.status == "unavailable" or any(.items[]; .verdict == "timed_out" or .verdict == "infra_failure")' >/dev/null <<<"$summary"; then
+  echo "finalize_gate.sh: no record was written: a step timed out or hit an infra failure, or the suite could not be judged" >&2
 elif [[ -n "$tree" ]]; then
   python3 "$shared/verify_record.py" write --root "$dir" --tier finalize --writer "$writer" \
     --tree "$tree" --floor "$floor_sha" --baseline-mode "$BASE_MODE${BASE_SHA:+ at $BASE_SHA}" \

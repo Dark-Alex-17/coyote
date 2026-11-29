@@ -43,6 +43,7 @@ import calendar
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -62,6 +63,20 @@ LIVE = ("claimed", "running")
 KILLED_ERROR = "the job process is gone and left no record"
 NO_GROUPS_ERROR = "this platform has no process groups, so the base suite cannot run as a background job"
 AGENT_VAR_PREFIX = "LLM_AGENT_VAR_"
+INFRA_FAILURE_EXITS = (75, 255)
+INFRA_FAILURE_RE = re.compile(r"^[a-z0-9_-]+: infra-failure .*$", re.M)
+
+
+def infra_failure_line(rc, text):
+    """The line a build_lock wrapper prints when it could not run the command at all
+    (`<wrapper>: infra-failure <why>`), when exit code `rc` is one it uses for that, else "".
+
+    The same convention as gate_infra_failure_line in utils.sh: such a run never
+    produced a verdict, so it is neither green nor red."""
+    if rc not in INFRA_FAILURE_EXITS:
+        return ""
+    match = INFRA_FAILURE_RE.search(text)
+    return match.group(0).rstrip("\r") if match else ""
 
 
 def bash_program():
@@ -533,7 +548,7 @@ def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, on_spawn=None
                 on_worktree=None, still_ours=None):
     """Runs `cmd` at `base` in a temporary detached worktree and stores its record.
 
-    Returns {"record": path} or {"error": reason, "state": failed|timed_out|cancelled}.
+    Returns {"record": path} or {"error": reason, "state": failed|timed_out|infra_failure|cancelled}.
     `still_ours`, when given, is asked before the record is stored; False
     means another process took the run over and nothing is stored.
     """
@@ -556,6 +571,11 @@ def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, on_spawn=None
         rc, timed_out = run_command(cwd, cmd, timeout, output, lock_prefix, on_spawn, on_tick)
         if timed_out:
             return {"state": "timed_out", "error": f"the base suite was killed after {timeout} s (test_timeout)"}
+        with open(output, encoding="utf-8", errors="replace") as f:
+            infra = infra_failure_line(rc, f.read())
+        if infra:
+            return {"state": "infra_failure",
+                    "error": f"the gate wrapper could not run the base suite ({infra}), so no record was stored"}
         if not os.path.isdir(cwd) or not os.path.exists(os.path.join(worktree, ".git")):
             return {"state": "failed", "error": f"the base worktree {worktree} vanished during the run, so no record was stored"}
         if still_ours and not still_ours():

@@ -67,9 +67,17 @@ the same exit code, the current run was not killed by a signal, and either
 every currently failing test id already failed on the base, or neither run
 named a test id and the failure output hashes alike. The red record gains
 `baseline`: {"status": "pre-existing" | "regression" | "not-run" |
-"tree-state", "exit", "note"}. not-run means no comparison happened (no diff
-base, deadline spent, worktree or helper failure, base run timed out); it
-blocks like a regression, so a missing comparison never passes.
+"tree-state" | "infra-failure", "exit", "note"}. not-run means no comparison
+happened (no diff base, deadline spent, worktree or helper failure, base run
+timed out or hit an infra failure); it blocks like a regression, so a missing
+comparison never passes.
+Infra failure: a run that exits 75 or 255 with a line matching
+`^[a-z0-9_-]+: infra-failure ` in its output, such as
+`<wrapper>: infra-failure <why>` (base_suite.infra_failure_line),
+was never run by its build_lock wrapper. Its record gains `infra_failure`
+(that line) and an "infra-failure" baseline without a base run; verdict.py
+blocks on it as a pipeline fault, never as a regression. A base run that
+fails that way is not saved.
 Tree state: after the review-stack lock and before the first declared command
 runs, `git status --porcelain` is read. When it lists anything, a snapshot
 commit of that pre-run tree is built: HEAD plus every tracked and untracked
@@ -413,13 +421,25 @@ def run_one(cmd, proj, budget, prefix="", out_path=None):
             **under,
         }
     combined = write_output(out_path, out_s, err_s)
+    infra = infra_failure_line(p.returncode, combined)
     return {
         "cmd": cmd,
         "exit": p.returncode,
         "duration_s": round(time.monotonic() - start, 1),
         "tail": tail_of(combined),
         **under,
+        **({"infra_failure": infra} if infra else {}),
     }
+
+
+def infra_failure_line(rc, text):
+    """The line a build_lock wrapper printed because it could not run the command at all
+    (base_suite.infra_failure_line), or ""."""
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    import base_suite
+
+    return base_suite.infra_failure_line(rc, text)
 
 
 def write_output(out_path, out_s, err_s):
@@ -515,6 +535,14 @@ def classify(cur, cur_path, base, base_path, deadline):
 
 def not_run(note):
     return {"status": "not-run", "exit": None, "note": note}
+
+
+def infra_failed(line):
+    return {
+        "status": "infra-failure",
+        "exit": None,
+        "note": f"{line}: the gate wrapper could not run the command, so it produced no verdict",
+    }
 
 
 def left(deadline):
@@ -751,7 +779,9 @@ def attach_baselines(results, outputs, state, proj, prefix, deadline, work, befo
     for i in reds:
         if results[i]["exit"] == -1:
             results[i]["baseline"] = not_run("the command timed out here, so no comparison applies")
-    reds = [i for i in reds if results[i]["exit"] != -1]
+        elif results[i].get("infra_failure"):
+            results[i]["baseline"] = infra_failed(results[i]["infra_failure"])
+    reds = [i for i in reds if "baseline" not in results[i]]
     if not reds:
         return
     commit, suffix = tree_outcome(before, work, deadline)
@@ -849,6 +879,11 @@ def compare_with_base(results, outputs, reds, diff_base, top, subdir, prefix, de
         base = run_one(results[i]["cmd"], base_proj, min(PER_COMMAND_TIMEOUT_SECS, remaining), prefix, base_path)
         if base["exit"] == -1:
             results[i]["baseline"] = not_run("the command timed out on the diff base")
+            continue
+        if base.get("infra_failure"):
+            results[i]["baseline"] = not_run(
+                f"the gate wrapper could not run the command on the diff base ({base['infra_failure']})"
+            )
             continue
         save_base_run(saved_runs, results[i]["cmd"], base, base_path, deadline)
         compare(i, base, base_path)

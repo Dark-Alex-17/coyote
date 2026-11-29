@@ -33,11 +33,27 @@ fi
 
 exit_code=0
 output=$(cd "$project_dir" && run_gate "$cmd" 2>&1) || exit_code=$?
+if gate_infra_failure "$exit_code" <<<"$output"; then
+  exit_code=0
+  output=$(cd "$project_dir" && run_gate "$cmd" 2>&1) || exit_code=$?
+fi
+infra_line=$(gate_infra_failure_line "$exit_code" <<<"$output") || infra_line=''
 cmd=$(gate_ran "$cmd")
 
 # Transcript goes to jq on stdin, not as an argument — a single argv string is
 # capped at 128 KiB on Linux (MAX_ARG_STRLEN) and a verbose build exceeds it.
-if (( exit_code == 0 )); then
+# A build the build_lock wrapper could not run twice in a row is no red
+# build, so it ends the step instead of spending a fix attempt.
+if [[ -n "$infra_line" ]]; then
+  trim_output "$output" | GATE_INFRA_LINE=$infra_line jq -Rsc \
+    --arg cmd "$cmd" \
+    '{
+      "build_ok": false,
+      "build_output": ("Ran: " + $cmd + "\nINFRA FAILURE: " + env.GATE_INFRA_LINE + "\n\n" + .),
+      "gate_error": ("verify_build INFRA FAILURE: " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
+      "_next": "end_failure"
+    }'
+elif (( exit_code == 0 )); then
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \
     '{

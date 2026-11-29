@@ -614,6 +614,294 @@ fn verify_scripts_under_build_lock_keep_exit_status_and_pipefail() {
     }
 }
 
+const INFRA_LINE: &str = "gatewrap: infra-failure no capacity within 600s";
+
+/// A gate command that counts its runs in `counter` and, for its first
+/// `infra_runs` runs, prints INFRA_LINE on stderr and exits `rc`, standing in
+/// for a build_lock wrapper that could not run the gate. Later runs echo
+/// `built` and exit 0.
+fn infra_cmd(counter: &Path, rc: i32, infra_runs: usize) -> String {
+    let c = counter.display();
+    format!(
+        "touch '{c}'; n=$(($(wc -l < '{c}'))); echo run >> '{c}'; \
+         if [ \"$n\" -lt {infra_runs} ]; then echo '{INFRA_LINE}' >&2; exit {rc}; fi; echo built"
+    )
+}
+
+fn runs(counter: &Path) -> usize {
+    let count = fs::read_to_string(counter).map_or(0, |text| text.lines().count());
+    let _ = fs::remove_file(counter);
+    count
+}
+
+fn assert_infra_failure(label: &str, out: &Value, ok_key: &str, counter: &Path) {
+    assert_eq!(out[ok_key], Value::Bool(false), "{label}: {out}");
+    assert_eq!(str_field(out, "_next"), "end_failure", "{label}: {out}");
+    let gate_error = str_field(out, "gate_error");
+    assert!(
+        gate_error.contains(&format!("INFRA FAILURE: {INFRA_LINE}"))
+            || gate_error.contains(&format!("INFRA FAILURE (format): {INFRA_LINE}"))
+            || gate_error.contains(&format!("INFRA FAILURE (lint): {INFRA_LINE}")),
+        "{label}: {gate_error}"
+    );
+    assert!(
+        gate_error.contains("This is not a red run; the gate wrapper could not run it"),
+        "{label}: {gate_error}"
+    );
+    assert_eq!(
+        runs(counter),
+        2,
+        "{label}: the gate must run exactly once more"
+    );
+}
+
+/// A gate whose build_lock wrapper could not run it (exit 75 or 255 with an
+/// `<wrapper>: infra-failure` line) produced no verdict: the gate runs it once
+/// more and, still failing that way, ends the run with an INFRA FAILURE
+/// gate_error instead of spending a fix attempt.
+#[test]
+fn verify_scripts_end_the_run_on_an_infra_failure_retried_once() {
+    if tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("verify-infra");
+    let state = project_state(&dir.0);
+    let counter = dir.0.join("runs.txt");
+    for rc in [75, 255] {
+        let cmd = infra_cmd(&counter, rc, 99);
+        for script in &VERIFY_SCRIPTS {
+            let out = run_script_json(script.rel, &dir.0, &state, &[(script.cmd_env, &cmd)]);
+            let label = format!("{} at exit {rc}", script.rel);
+            assert_infra_failure(&label, &out, script.ok_key, &counter);
+            assert!(
+                str_field(&out, script.output_key)
+                    .contains(&format!("INFRA FAILURE: {INFRA_LINE}")),
+                "{label}: {out}"
+            );
+            if script.rel.starts_with("coder/") {
+                let verdict_key = script.ok_key.replace("_ok", "_verdict");
+                assert_eq!(
+                    str_field(&out, &verdict_key),
+                    format!("INFRA FAILURE: {INFRA_LINE}"),
+                    "{label}"
+                );
+            }
+        }
+        let out = run_script_json(
+            "step-runner/scripts/verify_format_lint.sh",
+            &dir.0,
+            &state,
+            &[("LINT_CMD", &cmd)],
+        );
+        assert_infra_failure("verify_format_lint", &out, "lint_ok", &counter);
+        let lint_marker = dir.0.join("lint-ran.txt");
+        let lint_cmd = format!("echo lint >> '{}'", lint_marker.display());
+        let out = run_script_json(
+            "step-runner/scripts/verify_format_lint.sh",
+            &dir.0,
+            &state,
+            &[("FORMAT_CMD", &cmd), ("LINT_CMD", &lint_cmd)],
+        );
+        assert_infra_failure("verify_format_lint format step", &out, "lint_ok", &counter);
+        assert!(
+            str_field(&out, "gate_error").contains("INFRA FAILURE (format)"),
+            "{out}"
+        );
+        assert!(
+            !lint_marker.exists(),
+            "lint must not run after a format infra failure"
+        );
+    }
+}
+
+/// An infra failure that the one retry clears leaves the retry's own verdict.
+#[test]
+fn verify_scripts_take_the_retry_verdict_after_one_infra_failure() {
+    if tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("verify-infra-retry");
+    let state = project_state(&dir.0);
+    let counter = dir.0.join("runs.txt");
+    let cmd = infra_cmd(&counter, 75, 1);
+    for script in &VERIFY_SCRIPTS {
+        let out = run_script_json(script.rel, &dir.0, &state, &[(script.cmd_env, &cmd)]);
+        assert_eq!(
+            out[script.ok_key],
+            Value::Bool(true),
+            "{}: {out}",
+            script.rel
+        );
+        assert_eq!(
+            str_field(&out, "_next"),
+            script.success_next,
+            "{}",
+            script.rel
+        );
+        assert!(out.get("gate_error").is_none(), "{}: {out}", script.rel);
+        assert_eq!(runs(&counter), 2, "{}", script.rel);
+    }
+    let out = run_script_json(
+        "step-runner/scripts/verify_format_lint.sh",
+        &dir.0,
+        &state,
+        &[("LINT_CMD", &cmd)],
+    );
+    assert_eq!(out["lint_ok"], Value::Bool(true), "{out}");
+    assert_eq!(runs(&counter), 2);
+
+    let lint_marker = dir.0.join("lint-ran.txt");
+    let lint_cmd = format!("echo lint >> '{}'", lint_marker.display());
+    let out = run_script_json(
+        "step-runner/scripts/verify_format_lint.sh",
+        &dir.0,
+        &state,
+        &[("FORMAT_CMD", &cmd), ("LINT_CMD", &lint_cmd)],
+    );
+    assert_eq!(out["lint_ok"], Value::Bool(true), "{out}");
+    assert_eq!(str_field(&out, "_next"), "verify_build", "{out}");
+    assert!(out.get("gate_error").is_none(), "{out}");
+    assert!(
+        str_field(&out, "format_output").contains("Exit code: 0"),
+        "{out}"
+    );
+    assert!(
+        lint_marker.exists(),
+        "lint must run once the format retry clears"
+    );
+    assert_eq!(runs(&counter), 2);
+}
+
+/// Only exit 75 or 255 together with the infra-failure line is an infra
+/// failure. A red run, exit 75 or 255 alone, the line under another exit
+/// code, or a bare `<wrapper>: infra-failure` line with nothing after it goes
+/// to the fix loop as before, run once.
+#[test]
+fn verify_scripts_keep_red_runs_that_are_not_infra_failures() {
+    if tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("verify-infra-red");
+    let state = project_state(&dir.0);
+    let counter = dir.0.join("runs.txt");
+    let c = counter.display();
+    let legs = [
+        (
+            format!("echo run >> '{c}'; echo 'test x ... FAILED'; exit 101"),
+            101,
+        ),
+        (
+            format!("echo run >> '{c}'; echo 'no capacity'; exit 75"),
+            75,
+        ),
+        (format!("echo run >> '{c}'; exit 255"), 255),
+        (
+            format!("echo run >> '{c}'; echo '{INFRA_LINE}' >&2; exit 101"),
+            101,
+        ),
+        (
+            format!("echo run >> '{c}'; echo 'gatewrap: infra-failure' >&2; exit 75"),
+            75,
+        ),
+    ];
+    for (cmd, rc) in &legs {
+        for script in &VERIFY_SCRIPTS {
+            let out = run_script_json(script.rel, &dir.0, &state, &[(script.cmd_env, cmd)]);
+            assert_eq!(
+                out[script.ok_key],
+                Value::Bool(false),
+                "{}: {out}",
+                script.rel
+            );
+            assert_eq!(
+                str_field(&out, "_next"),
+                "fix_loop_gate",
+                "{}: {out}",
+                script.rel
+            );
+            assert!(out.get("gate_error").is_none(), "{}: {out}", script.rel);
+            assert!(
+                str_field(&out, script.output_key).contains(&format!("Exit code: {rc}")),
+                "{}: {out}",
+                script.rel
+            );
+            assert_eq!(runs(&counter), 1, "{} running {cmd}", script.rel);
+        }
+        let out = run_script_json(
+            "step-runner/scripts/verify_format_lint.sh",
+            &dir.0,
+            &state,
+            &[("LINT_CMD", cmd)],
+        );
+        assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+        assert_eq!(runs(&counter), 1, "verify_format_lint running {cmd}");
+    }
+}
+
+/// The retry of an infra failure gets only what is left of the deadline. A
+/// first run that spends most of build_timeout / test_timeout before failing
+/// leaves a retry that is killed at the original deadline (or skipped), so
+/// the gate ends inside that deadline instead of waiting out a second full
+/// window or the retry's own 30 s sleep.
+#[cfg(unix)]
+#[test]
+fn coder_verify_retry_after_an_infra_failure_stays_inside_the_deadline() {
+    if tools_missing() {
+        return;
+    }
+    const TIMEOUT_SECS: u64 = 4;
+    const SLACK_SECS: u64 = 3;
+    let dir = fixture_dir("verify-infra-deadline");
+    let state = project_state(&dir.0);
+    let counter = dir.0.join("runs.txt");
+    let c = counter.display();
+    let cmd = format!(
+        "touch '{c}'; n=$(($(wc -l < '{c}'))); echo run >> '{c}'; \
+         if [ \"$n\" -eq 0 ]; then sleep 3; echo '{INFRA_LINE}' >&2; exit 75; fi; sleep 30"
+    );
+    let timeout = TIMEOUT_SECS.to_string();
+    for (rel, cmd_env, timeout_env, ok_key, verdict_key) in [
+        (
+            "coder/scripts/verify_build.sh",
+            "BUILD_CMD",
+            "LLM_AGENT_VAR_BUILD_TIMEOUT",
+            "build_ok",
+            "build_verdict",
+        ),
+        (
+            "coder/scripts/verify_tests.sh",
+            "TEST_CMD",
+            "LLM_AGENT_VAR_TEST_TIMEOUT",
+            "tests_ok",
+            "tests_verdict",
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let out = run_script_json(
+            rel,
+            &dir.0,
+            &state,
+            &[(cmd_env, &cmd), (timeout_env, &timeout)],
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(TIMEOUT_SECS + SLACK_SECS),
+            "{rel}: took {elapsed:?} against a {TIMEOUT_SECS} s deadline: {out}"
+        );
+        assert_eq!(str_field(&out, "_next"), "end_failure", "{rel}: {out}");
+        assert_eq!(out[ok_key], Value::Bool(false), "{rel}: {out}");
+        let verdict = str_field(&out, verdict_key);
+        assert!(
+            verdict.starts_with("INFRA FAILURE: ") || verdict.contains("TIMED OUT"),
+            "{rel}: {verdict}"
+        );
+        assert!(
+            runs(&counter) <= 2,
+            "{rel}: the gate may retry at most once"
+        );
+    }
+}
+
 /// Every graph that forwards or consumes `build_lock` declares it with an
 /// empty default, so an unset variable renders as `''` and the gate runs bare.
 /// The Sisyphus gauntlet template must ask for bare lane names in `Settled

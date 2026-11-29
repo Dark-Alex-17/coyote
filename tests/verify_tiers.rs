@@ -2440,6 +2440,141 @@ fn finalize_gate_writes_no_record_that_decides_nothing() {
     assert_eq!(lines(&runs).len(), 1, "the undecided record was trusted");
 }
 
+const INFRA_LINE: &str = "gatewrap: infra-failure no capacity within 600s";
+
+/// A command that appends to `counter` on every run and, for its first
+/// `infra_runs` runs, prints INFRA_LINE on stderr and exits 75, standing in
+/// for a build_lock wrapper that could not run it.
+fn infra_cmd(counter: &Path, infra_runs: usize) -> String {
+    let c = counter.display();
+    format!(
+        "touch '{c}'; n=$(($(wc -l < '{c}'))); echo run >> '{c}'; \
+         if [ \"$n\" -lt {infra_runs} ]; then echo '{INFRA_LINE}' >&2; exit 75; fi; echo ok"
+    )
+}
+
+/// A suite the build_lock wrapper could not run, even once retried, leaves
+/// the finalize gate at `infra_failure` with no record written, and the
+/// review-gauntlet's finalize check reports it unavailable, not red. A retry
+/// that runs is judged as usual.
+#[test]
+fn finalize_gate_writes_no_record_for_an_infra_failure() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-infra");
+    let dir = committed(&root.0);
+    let counter = root.0.join("runs.txt");
+    let cmd = infra_cmd(&counter, 99);
+    let out = finalize(&dir, &[("TEST_CMD", &cmd)]);
+    assert_eq!(str_field(&out, "status"), "infra_failure", "{out}");
+    let test = item(&out, "test");
+    assert_eq!(str_field(test, "verdict"), "infra_failure", "{out}");
+    assert!(
+        str_field(test, "note").starts_with(&format!("INFRA FAILURE: {INFRA_LINE}")),
+        "{out}"
+    );
+    assert_eq!(
+        lines(&counter).len(),
+        2,
+        "the suite must run exactly once more"
+    );
+    assert_eq!(stored_records(&dir), 0, "an infra failure wrote a record");
+    assert_eq!(str_field(&finalize_lookup(&dir), "status"), "missing");
+
+    let state = json!({"project_dir": path_str(&dir), "review_tree_before": worktree_tree(&dir)});
+    let checked = run_script(FINALIZE_CHECK, &dir, &state, &[("TEST_CMD", &cmd)]);
+    let record = &checked["full_suite_record"];
+    assert_eq!(str_field(record, "status"), "unavailable", "{checked}");
+    assert!(
+        str_field(record, "detail").contains("this is not a red run"),
+        "{checked}"
+    );
+    assert_eq!(stored_records(&dir), 0, "an infra failure wrote a record");
+
+    fs::remove_file(&counter).unwrap();
+    let out = finalize(&dir, &[("TEST_CMD", &infra_cmd(&counter, 1))]);
+    assert_eq!(str_field(&out, "status"), "green", "{out}");
+    assert_eq!(lines(&counter).len(), 2);
+    assert_eq!(stored_records(&dir), 1, "the green retry wrote no record");
+}
+
+/// In the round tier a selected command the build_lock wrapper could not
+/// run, even once retried, ends the run with an INFRA FAILURE gate_error;
+/// the commands after it are not run and no fix attempt is spent.
+#[test]
+fn round_infra_failure_ends_the_run_instead_of_the_fix_loop() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("round-infra");
+    let dir = committed(&root.0);
+    let envs = round("true");
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    await_base(&dir, str_field(&base, "baseline_key"));
+    let counter = root.0.join("runs.txt");
+    let cmd = infra_cmd(&counter, 99);
+    let state = lap_state(&dir, &base, &[&cmd], &["touch impacted.txt"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+    assert_eq!(
+        str_field(&out, "tests_verdict"),
+        format!("INFRA FAILURE: {INFRA_LINE}"),
+        "{out}"
+    );
+    assert_eq!(str_field(&out, "_next"), "end_failure", "{out}");
+    assert!(
+        str_field(&out, "gate_error")
+            .contains("This is not a red run; the gate wrapper could not run it"),
+        "{out}"
+    );
+    assert_eq!(
+        lines(&counter).len(),
+        2,
+        "the command must run exactly once more"
+    );
+    assert!(
+        !dir.join("impacted.txt").exists(),
+        "an impacted command ran"
+    );
+}
+
+/// A base suite run the build_lock wrapper could not run stores no record.
+#[test]
+fn base_run_stores_nothing_from_an_infra_failure() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("base-infra");
+    let dir = committed(&root.0);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    let cmd = format!("echo '{INFRA_LINE}' >&2; exit 255");
+    let (code, out) = shared_py(
+        "base_suite.py",
+        &[
+            "run",
+            "--root",
+            path_str(&dir),
+            "--base",
+            &head,
+            "--cmd",
+            &cmd,
+        ],
+    );
+    assert_eq!(code, Some(3), "{out}");
+    assert_eq!(str_field(&out, "state"), "infra_failure", "{out}");
+    assert!(str_field(&out, "error").contains(INFRA_LINE), "{out}");
+    let stored = fs::read_dir(store(&dir))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("tests-"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(stored, 0, "{out}");
+}
+
 /// How many verification records the store of `dir`'s repository holds.
 fn stored_records(dir: &Path) -> usize {
     let common = git(

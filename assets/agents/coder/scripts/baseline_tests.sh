@@ -290,6 +290,13 @@ if (( GATE_TIMED_OUT == 1 )); then
   exit 0
 fi
 
+if infra_line=$(gate_infra_failure_line "$exit_code" "$out_file"); then
+  BASELINE_STATUS=infra_failure
+  BASELINE_NOTE="The baseline test run hit an infra failure ($infra_line): the gate wrapper could not run it, so no baseline was recorded."
+  printf '' | emit_baseline
+  exit 0
+fi
+
 if (( exit_code == 0 )); then
   BASELINE_STATUS=green
   BASELINE_NOTE="All tests passed before you changed anything."

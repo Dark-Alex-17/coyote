@@ -202,6 +202,8 @@ if [[ "$tier" == "round" ]]; then
   fail_rc=0
   accepted_rc=''
   timed_cmd=''
+  infra_cmd=''
+  infra_line=''
   targeted_labels=()
   impacted_labels=()
   report_lines=()
@@ -239,13 +241,19 @@ if [[ "$tier" == "round" ]]; then
       else
         ran=1
         t0=$SECONDS
-        run_gate_until "$project_dir" "$c" "$left" "$out_file" || rc=$?
+        run_gate_until_retrying "$project_dir" "$c" "$left" "$out_file" || rc=$?
         duration=$(( SECONDS - t0 ))
         if (( GATE_TIMED_OUT == 1 )); then
           outcome=timed_out
           timed_cmd=$raw
           verdict=timed_out
           note="TIMED OUT: killed when the ${deadline} s deadline (test_timeout) ran out"
+        elif [[ -n "$GATE_INFRA_LINE" ]]; then
+          outcome=infra_failure
+          infra_cmd=$raw
+          infra_line=$GATE_INFRA_LINE
+          verdict=infra_failure
+          note="INFRA FAILURE: $GATE_INFRA_LINE; the gate wrapper could not run it, so it produced no verdict"
         elif (( rc == 0 )); then
           verdict=green
         else
@@ -300,7 +308,7 @@ if [[ "$tier" == "round" ]]; then
       mode_now=background
     fi
   fi
-  if (( deferred == 1 && job_started == 0 )) && [[ "$outcome" != timed_out ]]; then
+  if (( deferred == 1 && job_started == 0 )) && [[ "$outcome" != timed_out && "$outcome" != infra_failure ]]; then
     job_started=1
     deferred_start=$(base_start) || deferred_start='{}'
     if [[ $(jq -r '.state // ""' <<<"$deferred_start") == unsupported ]]; then
@@ -341,6 +349,7 @@ if [[ "$tier" == "round" ]]; then
   ROUND_REPORT=$(printf '\n%s' "${report_lines[@]}")
   ROUND_ACCEPTED=$(printf '%s\n' ${accepted[@]+"${accepted[@]}"})
   export ROUND_TIER ROUND_REPORT ROUND_ACCEPTED ROUND_RECORD="$record_line" ROUND_TIMED_CMD="$timed_cmd" ROUND_MODE="$mode_now"
+  export ROUND_INFRA_CMD="$infra_cmd" ROUND_INFRA_LINE="$infra_line"
   printf '%s\n' "$record_line" >>"$sections_file"
   jq -nc \
     --rawfile sections "$sections_file" \
@@ -353,6 +362,7 @@ if [[ "$tier" == "round" ]]; then
         "tests_output": $sections,
         "tests_verdict": (
           if $outcome == "timed_out" then "TIMED OUT after " + env.GATE_DEADLINE + " s"
+          elif $outcome == "infra_failure" then "INFRA FAILURE: " + env.ROUND_INFRA_LINE
           elif $outcome == "failed" then "failed (exit \($fail_rc))"
           elif ($accepted | length) > 0 then
             "red, matches the pre-run baseline (exit \($accepted_rc)); accepted pre-existing failures: " + ($accepted | join(", "))
@@ -361,10 +371,13 @@ if [[ "$tier" == "round" ]]; then
         "tests_tier": env.ROUND_TIER,
         "baseline_report": env.ROUND_REPORT,
         "baseline_mode": env.ROUND_MODE,
-        "_next": (if $outcome == "timed_out" then "end_failure" elif $outcome == "failed" then "fix_loop_gate" else "self_review" end)
+        "_next": (if $outcome == "timed_out" or $outcome == "infra_failure" then "end_failure"
+          elif $outcome == "failed" then "fix_loop_gate" else "self_review" end)
       }
     + (if $outcome == "timed_out" then
         {"gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before `" + env.ROUND_TIMED_CMD + "` finished. This is not a red run: raise test_timeout or select fewer tests.")}
+      elif $outcome == "infra_failure" then
+        {"gate_error": ("verify_tests INFRA FAILURE on `" + env.ROUND_INFRA_CMD + "`: " + env.ROUND_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it.")}
       else {} end)'
   exit 0
 fi
@@ -375,10 +388,10 @@ passing_file=$(mktemp)
 state_copy=$(mktemp)
 trap 'rm -f "$out_file" "$ids_file" "$passing_file" "$state_copy"' EXIT
 exit_code=0
-run_gate_until "$project_dir" "$cmd" "$deadline" "$out_file" || exit_code=$?
+run_gate_until_retrying "$project_dir" "$cmd" "$deadline" "$out_file" || exit_code=$?
 output=$(cat "$out_file")
 cmd=$(gate_ran "$cmd")
-export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline" GATE_FAILURE_HASH='' GATE_REASON='' GATE_SIGNAL=0
+export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline" GATE_FAILURE_HASH='' GATE_REASON='' GATE_SIGNAL=0 GATE_INFRA_LINE
 
 # The transcript reaches jq on stdin, never as an argument: Linux caps a single
 # argv string at 128 KiB (MAX_ARG_STRLEN), and a green `cargo test --all` run
@@ -387,6 +400,8 @@ export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline" GATE_FAILURE_HASH='' GA
 # true, and the loop burned every fix attempt on a suite that had passed.
 # A suite killed at its deadline did not fail: it ends the run with a
 # timed-out verdict instead of sending the implementer to fix green code.
+# Neither did a suite the build_lock wrapper could not run (an infra failure
+# that one retry did not clear), which ends the run the same way.
 if (( GATE_TIMED_OUT == 1 )); then
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \
@@ -395,6 +410,18 @@ if (( GATE_TIMED_OUT == 1 )); then
       "tests_output": ("Ran: " + $cmd + "\nRan in: " + env.GATE_DIR + "\nTIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout); the suite was killed before it finished.\n\n" + .),
       "tests_verdict": ("TIMED OUT after " + env.GATE_DEADLINE + " s"),
       "gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before the suite finished. This is not a red run: raise test_timeout or pass a narrower test_command."),
+      "_next": "end_failure"
+    }'
+  exit 0
+fi
+if [[ -n "$GATE_INFRA_LINE" ]]; then
+  trim_output "$output" | jq -Rsc \
+    --arg cmd "$cmd" \
+    '{
+      "tests_ok": false,
+      "tests_output": ("Ran: " + $cmd + "\nRan in: " + env.GATE_DIR + "\nINFRA FAILURE: " + env.GATE_INFRA_LINE + "\nThe gate wrapper could not run the suite, so it produced no verdict.\n\n" + .),
+      "tests_verdict": ("INFRA FAILURE: " + env.GATE_INFRA_LINE),
+      "gate_error": ("verify_tests INFRA FAILURE: " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
       "_next": "end_failure"
     }'
   exit 0

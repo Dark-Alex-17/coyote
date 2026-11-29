@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Helpers for the coder's baseline_tests, verify_build, verify_tests and
 # fix_loop_gate scripts; sourced, never run on its own. gate_workdir,
-# gate_test_command and run_gate_until call functions from .shared/utils.sh,
-# so a script using them sources that file first. The rest, GATE_JQ_CAP
-# included, do not: fix_loop_gate sources this file without utils.sh.
+# gate_test_command, run_gate_until and run_gate_until_retrying call functions
+# from .shared/utils.sh, so a script using them sources that file first. The
+# rest, GATE_JQ_CAP included, do not: fix_loop_gate sources this file without
+# utils.sh.
 
 # gate_posix_path prints `path` in the form bash's own file tests and dirname
 # read. A Windows drive path (C:\x or C:/x), which is what a Git Bash script
@@ -500,6 +501,31 @@ run_gate_until() {
   wait "$pid" 2>/dev/null || rc=$?
   if (( GATE_TIMED_OUT == 1 )); then
     return 124
+  fi
+  return "$rc"
+}
+
+# run_gate_until_retrying is run_gate_until, with a run that was an infra
+# failure (gate_infra_failure) run once more inside what is left of `secs`.
+# Sets GATE_INFRA_LINE to the infra-failure line when the last run still was
+# one (or no time was left to retry it), else to ''.
+# Usage: run_gate_until_retrying "$dir" "$cmd" "$secs" "$out" || rc=$?
+run_gate_until_retrying() {
+  local dir=$1 cmd=$2 secs=$3 out=$4 rc=0 started=$SECONDS left=0
+  GATE_INFRA_LINE=''
+  run_gate_until "$dir" "$cmd" "$secs" "$out" || rc=$?
+  if (( GATE_TIMED_OUT == 1 )) || ! gate_infra_failure "$rc" "$out"; then
+    return "$rc"
+  fi
+  if (( secs > 0 )); then
+    left=$(( secs - (SECONDS - started) ))
+  fi
+  if (( secs == 0 || left >= 1 )); then
+    rc=0
+    run_gate_until "$dir" "$cmd" "$left" "$out" || rc=$?
+  fi
+  if (( GATE_TIMED_OUT == 0 )); then
+    GATE_INFRA_LINE=$(gate_infra_failure_line "$rc" "$out") || GATE_INFRA_LINE=''
   fi
   return "$rc"
 }

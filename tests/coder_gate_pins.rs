@@ -1028,6 +1028,49 @@ fn baseline_tests_records_green_and_timed_out_runs_without_failures() {
     );
 }
 
+/// A baseline run the build_lock wrapper could not run (exit 75 or 255 with
+/// a `<wrapper>: infra-failure` line) is no baseline, like a timed-out one:
+/// nothing is stored and the run goes on to implement. Exit 75 without the
+/// line is an ordinary red baseline.
+#[test]
+fn baseline_tests_stores_nothing_from_an_infra_failure() {
+    if tools_missing() {
+        return;
+    }
+    let dir = temp_dir("baseline-infra");
+    committed_project(&dir.0, "here");
+    for rc in [75, 255] {
+        let out = run_transcript(
+            BASELINE,
+            &dir.0,
+            &project_state(&dir.0),
+            "gatewrap: infra-failure no capacity within 600s\n",
+            rc,
+        );
+        assert_baseline_shape(&out);
+        assert_eq!(str_field(&out, "baseline_status"), "infra_failure", "{out}");
+        assert!(baseline_ids(&out).is_empty(), "{out}");
+        assert!(
+            str_field(&out, "baseline_note")
+                .contains("(gatewrap: infra-failure no capacity within 600s)"),
+            "{out}"
+        );
+        assert!(
+            stored_records(&dir.0).is_empty(),
+            "an infra failure was stored"
+        );
+    }
+    let out = run_transcript(
+        BASELINE,
+        &dir.0,
+        &project_state(&dir.0),
+        "no capacity\n",
+        75,
+    );
+    assert_eq!(str_field(&out, "baseline_status"), "red", "{out}");
+    assert_eq!(stored_records(&dir.0).len(), 1, "{out}");
+}
+
 /// Failures that are a subset of the baseline at the baseline's exit code
 /// pass straight to self_review (no fix attempt) and are reported as
 /// pre-existing, ahead of the transcript.

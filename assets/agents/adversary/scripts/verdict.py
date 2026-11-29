@@ -17,7 +17,10 @@ when parsed criteria name it and every one of them ends MET or INSPECTED;
 both are reported as advisory red runs. A stated red run that no parsed
 criterion names blocks, and so does a red run that timed out (exit -1) or was
 killed by a signal (exit 128 or above), whatever its stated condition or
-baseline status. A red run whose record says every failure in its output is
+baseline status. A red run whose record carries `infra_failure` (its
+build_lock wrapper could not run it) blocks as a PIPELINE-FAULT complaint
+naming that line, never as a regression, whatever its stated condition.
+A red run whose record says every failure in its output is
 one the caller declared carried (`carried.all`, from run_checks.py) is
 advisory too, unless a parsed criterion naming it ends neither MET nor
 INSPECTED; a red run carrying only some of them blocks, and its complaint
@@ -402,7 +405,8 @@ def exec_run_complaints(exec_results, declared, criteria=None, request="", verdi
     says every failure is a carried one. Any other red run blocks and the
     complaint names the baseline outcome and any failures not declared
     carried. A record's `carried_note` is an advisory line. A record the deadline skipped is
-    not a run and yields nothing here. An "ENVIRONMENT: ..." runner-error
+    not a run and yields nothing here. A record with `infra_failure` is one
+    PIPELINE-FAULT complaint: its wrapper never ran it. An "ENVIRONMENT: ..." runner-error
     marker with a non-empty declaration is one complaint: the declared
     commands never ran. Other string markers ("none declared",
     "PIPELINE-FAULT...") are not runs and yield nothing.
@@ -439,6 +443,13 @@ def exec_run_complaints(exec_results, declared, criteria=None, request="", verdi
             continue
         outcome = "TIMEOUT (exit -1)" if code == -1 else f"exit {code}"
         judged = not killed_or_timed_out(code)
+        if infra := str_field(r, "infra_failure"):
+            out.append(
+                f"PIPELINE-FAULT: verification run `{cmd}` hit an infra failure ({outcome}, {infra}): "
+                "the gate wrapper could not run it, so it produced no verdict. This is not a code "
+                "regression; review again once the wrapper can run it"
+            )
+            continue
         if note := str_field(r, "carried_note"):
             advisory.append(f"- `{cmd}` -- carried failures {note}")
         if judged and condition["condition"] == STATED:
@@ -622,13 +633,15 @@ def render_exec_results(exec_results):
                 )
                 continue
             status = "PASS" if r.get("exit") == 0 else "FAIL"
+            if str_field(r, "infra_failure"):
+                status = "INFRA FAILURE"
             under = f" (under: {r['under']})" if r.get("under") else ""
             out.append(
                 f"- [{status}] `{r.get('cmd', '?')}` — exit {r.get('exit', '?')}, "
                 f"{r.get('duration_s', '?')}s"
                 + under
             )
-            if status == "FAIL":
+            if status != "PASS":
                 out.append(f"    {baseline_text(r)}")
                 if not pre_existing(r):
                     out.extend(render_tail(r))

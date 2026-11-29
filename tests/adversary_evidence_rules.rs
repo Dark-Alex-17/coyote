@@ -767,6 +767,103 @@ fn a_red_run_without_a_diff_base_has_a_not_run_baseline_and_blocks() {
     );
 }
 
+/// A run its build_lock wrapper could not run (exit 75 or 255 with an
+/// `<wrapper>: infra-failure` line) gets an `infra-failure` baseline without a
+/// base run, never `regression`, and the verdict blocks on it as a pipeline
+/// fault. Exit 75 or 255 without the line is an ordinary red run.
+#[test]
+fn an_infra_failed_run_is_recorded_as_infra_failure_not_regression() {
+    if missing(&["python3"]) {
+        return;
+    }
+    let dir = fixture_dir("infra-failure");
+    let line = "gatewrap: infra-failure remote run lost";
+    let out = script(
+        &dir.0,
+        "run_checks.py",
+        "infra",
+        &json!({
+            "project_dir": dir.0.to_string_lossy(),
+            "verification_commands": [
+                format!("echo '{line}' >&2; exit 255"),
+                "echo 'no capacity'; exit 75",
+                "echo 'gatewrap: infra-failure x' >&2; exit 75",
+                "exit 255",
+            ],
+            "diff_base": "HEAD",
+        }),
+        &[],
+    );
+    let results = out["exec_results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(results[0]["exit"], 255, "{out}");
+    assert_eq!(results[0]["infra_failure"], line, "{out}");
+    assert_eq!(results[0]["baseline"]["status"], "infra-failure", "{out}");
+    assert_eq!(results[1]["exit"], 75, "{out}");
+    assert!(results[1].get("infra_failure").is_none(), "{out}");
+    assert_ne!(results[1]["baseline"]["status"], "infra-failure", "{out}");
+    assert_eq!(results[2]["exit"], 75, "{out}");
+    assert_eq!(
+        results[2]["infra_failure"], "gatewrap: infra-failure x",
+        "{out}"
+    );
+    assert_eq!(results[2]["baseline"]["status"], "infra-failure", "{out}");
+    assert_eq!(results[3]["exit"], 255, "{out}");
+    assert!(results[3].get("infra_failure").is_none(), "{out}");
+    assert_ne!(results[3]["baseline"]["status"], "infra-failure", "{out}");
+
+    let mut state = verdict_state(json!([met("c1")]));
+    state["exec_results"] = json!([results[0]]);
+    let text = report(&dir.0, "infra", &state);
+    assert!(text.starts_with("ADVERSARIAL_REVIEW: DIVERGES"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "1. PIPELINE-FAULT: verification run `echo '{line}' >&2; exit 255` hit an infra failure"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("This is not a code regression"), "{text}");
+    assert!(
+        !text.contains("baseline on the diff base: regression"),
+        "{text}"
+    );
+}
+
+/// The infra-failure line counts only under exit 75 or 255, and only with
+/// text after `infra-failure `: the same line under exit 101, or a bare
+/// `<wrapper>: infra-failure` line under exit 75, is an ordinary red run.
+#[test]
+fn an_infra_failure_line_without_its_exit_code_or_reason_is_an_ordinary_red_run() {
+    if missing(&["python3"]) {
+        return;
+    }
+    let dir = fixture_dir("infra-failure-not");
+    let out = script(
+        &dir.0,
+        "run_checks.py",
+        "not-infra",
+        &json!({
+            "project_dir": dir.0.to_string_lossy(),
+            "verification_commands": [
+                "echo 'gatewrap: infra-failure no capacity' >&2; exit 101",
+                "echo 'gatewrap: infra-failure' >&2; exit 75",
+            ],
+            "diff_base": "HEAD",
+        }),
+        &[],
+    );
+    let results = out["exec_results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{out}"));
+    for (result, rc) in results.iter().zip([101, 75]) {
+        assert_eq!(result["exit"], rc, "{out}");
+        assert!(result.get("infra_failure").is_none(), "{out}");
+        assert!(result["baseline"]["status"].is_string(), "{out}");
+        assert_ne!(result["baseline"]["status"], "infra-failure", "{out}");
+    }
+}
+
 #[test]
 fn diff_facts_resolves_the_diff_base_of_each_spec_form() {
     if missing(&["python3", "git"]) {

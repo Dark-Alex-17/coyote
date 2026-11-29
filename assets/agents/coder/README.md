@@ -44,7 +44,7 @@ flowchart TD
     verify_build -->|pass| verify_tests
     verify_build -->|"pass, round tier"| impact_facts
     verify_build -->|fail| fix_loop_gate
-    verify_build -->|"timed out"| end_failure
+    verify_build -->|"timed out or infra failure"| end_failure
     verify_build -. "script crashed" .-> fix_loop_gate
     impact_facts{"impact_facts<br/>script"} --> select_checks
     impact_facts -. "script crashed" .-> select_fault
@@ -55,7 +55,7 @@ flowchart TD
     verify_tests{"verify_tests<br/>script"}
     verify_tests -->|pass| self_review
     verify_tests -->|fail| fix_loop_gate
-    verify_tests -->|"timed out"| end_failure
+    verify_tests -->|"timed out or infra failure"| end_failure
     verify_tests -. "script crashed" .-> fix_loop_gate
     fix_loop_gate{"fix_loop_gate<br/>script"}
     fix_loop_gate -->|"budget left"| implement
@@ -139,6 +139,16 @@ End nodes emit one of three sentinel outcomes for the caller:
   `verify_tests TIMED OUT` (killed at `build_timeout` / `test_timeout`) or
   with `TIMED OUT` (killed by the engine at the node timeout), and the run
   ends at once instead of spending fix attempts on code nothing showed broken.
+  Neither is a gate the `build_lock` wrapper could not run. A run that exits
+  75 (no capacity within the wrapper's wait) or 255 (a remote run lost after
+  it started) and prints a line matching `^[a-z0-9_-]+: infra-failure `, such
+  as `<wrapper>: infra-failure <why>`, is an infra failure: it never
+  produced a verdict. The gate runs it once more; still failing that way, its
+  verdict is `INFRA FAILURE: <that line>`, `Verification gate error:` starts
+  with `verify_build INFRA FAILURE` / `verify_tests INFRA FAILURE`, and the
+  run ends. Exit 75 or 255 without that line is an ordinary red run. A
+  baseline run that fails this way records no baseline, and the finalize gate
+  writes no record for it.
 
 A planning or implement pass that dies (iteration cap, timeout, provider
 failure) does not end the run on its own. `analyze_fault` carries on with an
@@ -284,7 +294,7 @@ Verification records are named `<tree>-<sha16(dir)>-<tier>.json`, where
 (untracked, non-ignored files included, built in a copy of the index) and
 `<tier>` is `round` or `finalize`. Each lists its results with a role
 (`targeted`, `impacted`, `fmt`, `check`, `lint`, `test`) and a verdict
-(`green`, `pre-existing`, `red`, `timed_out`, `not_run`). A record is green
+(`green`, `pre-existing`, `red`, `timed_out`, `infra_failure`, `not_run`). A record is green
 when every verdict is `green`, `pre-existing` or `not_run`; a finalize record
 also needs a `test` result that is `green` or `pre-existing`. An unreadable
 record counts as missing.
@@ -302,11 +312,13 @@ there on demand when missing); without, with the record for HEAD or the
 nearest commit on its first-parent chain (at most 50 back) when no merge and
 no commit older than the record separates it from HEAD. A running job is
 awaited until its own deadline and the full suite is re-run at the base when
-the job died. It writes the finalize record, unless a step timed out or the
-status is `unavailable` (a record that decides nothing reads as missing), and prints
-`{status: green|red|unavailable, tree, items}`; `unavailable` means nothing
+the job died. It writes the finalize record, unless a step timed out or hit
+an infra failure, or the status is `unavailable` (a record that decides
+nothing reads as missing), and prints
+`{status: green|red|unavailable|infra_failure, tree, items}`; `unavailable` means nothing
 new failed but the suite could not be shown green (no test command, or no
-base to compare a red suite with).
+base to compare a red suite with), and `infra_failure` that nothing else was
+red but a step the `build_lock` wrapper could not run, even once retried.
 
 Each base suite run gets its own 0700 worktree under
 `coyote-baselines/worktrees/` and never sees the agent's `LLM_AGENT_VAR_*`

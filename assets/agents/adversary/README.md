@@ -66,6 +66,10 @@ the `Debris:` line echoes the lint's summary as evidence that it ran.
   `pre-existing` failures are listed under `Pre-existing failures (not blocking):`; `regression`
   and `not-run` (no diff base, deadline spent, worktree or helper failure, the command timed out
   here or on the base) block, and the complaint names the outcome.
+- A red run that exits 75 or 255 and prints a line matching `^[a-z0-9_-]+: infra-failure ` (such as
+  `<wrapper>: infra-failure <why>`) was never run by its build_lock wrapper. It gets an
+  `infra-failure` baseline without a base run and blocks as a `PIPELINE-FAULT` complaint naming
+  that line, not as a regression. A base run that fails that way is `not-run` and is not saved.
 - Before the first declared command runs, the runner reads `git status --porcelain`. When it
   lists anything, a snapshot commit of that pre-run tree (HEAD plus every tracked and untracked
   file that is not ignored) is built through a temporary index, so the real index and refs are
