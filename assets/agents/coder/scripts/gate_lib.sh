@@ -454,10 +454,10 @@ gate_baseline_stores() {
 # the newline-separated directories `stores` (as gate_baseline_stores prints
 # them) that holds one, or else the path it is written to in the first.
 gate_baseline_record() {
-  local key=$1 stores=$2 store
-  while IFS= read -r store; do
-    if [[ -n "$store" && -e "$store/tests-$key.json" ]]; then
-      printf '%s' "$store/tests-$key.json"
+  local key=$1 stores=$2 dir
+  while IFS= read -r dir; do
+    if [[ -n "$dir" && -e "$dir/tests-$key.json" ]]; then
+      printf '%s' "$dir/tests-$key.json"
       return 0
     fi
   done <<<"$stores"

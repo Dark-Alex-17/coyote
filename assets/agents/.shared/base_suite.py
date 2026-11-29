@@ -23,7 +23,7 @@ Each run gets its own 0700 worktree directory (mkdtemp) under
 removed, and a run whose worktree vanished stores no record.
 The record `tests-<key>.json` keeps the format baseline_tests stores, so a
 record taken synchronously at the same commit, directory and command is
-reused, and the per-worktree `--git-path coyote-baselines` store is still
+reused, and the per-worktree `--git-path coyote-baselines` directory is still
 read (never written). An existing record is never replaced.
 
 CLI (every action prints one JSON object):
@@ -111,17 +111,17 @@ def _absolute(root, path):
     return os.path.realpath(path if os.path.isabs(path) else os.path.join(root, path))
 
 
-def store(root):
+def records_dir(root):
     return os.path.join(_absolute(root, git(root, "rev-parse", "--git-common-dir")), "coyote-baselines")
 
 
 def worktrees_dir(root):
-    return os.path.join(store(root), "worktrees")
+    return os.path.join(records_dir(root), "worktrees")
 
 
 def stores(root):
-    """The store records are written to, then the per-worktree one read as a fallback."""
-    found = [store(root)]
+    """The directory records are written to, then the per-worktree one read as a fallback."""
+    found = [records_dir(root)]
     try:
         old = _absolute(root, git(root, "rev-parse", "--git-path", "coyote-baselines"))
     except RuntimeError:
@@ -160,7 +160,7 @@ def find_record(root, key):
 
 
 def job_dir(root, key):
-    return os.path.join(store(root), "jobs", key)
+    return os.path.join(records_dir(root), "jobs", key)
 
 
 def read_status(root, key):
@@ -299,7 +299,7 @@ def sweep(root):
 
     A worktree is removed only for a job that has ended or is dead by job_alive's rule."""
     swept = []
-    jobs = os.path.join(store(root), "jobs")
+    jobs = os.path.join(records_dir(root), "jobs")
     try:
         keys = sorted(os.listdir(jobs))
     except OSError:
@@ -325,7 +325,7 @@ def cancel(root):
     """Kills every live job started from this worktree, removes its worktree and marks it cancelled."""
     top = toplevel(root)
     cancelled = []
-    jobs = os.path.join(store(root), "jobs")
+    jobs = os.path.join(records_dir(root), "jobs")
     try:
         keys = sorted(os.listdir(jobs))
     except OSError:
@@ -334,7 +334,7 @@ def cancel(root):
         status = read_status(root, key)
         if status is None or status.get("state") not in LIVE or status.get("root") != top:
             continue
-        # The job first, so it cannot store a record from a command killed
+        # The job first, so it cannot save a record from a command killed
         # under it; a job that is not alive is never signalled, since its
         # group ids may already belong to other processes.
         if job_alive(status):
@@ -501,7 +501,7 @@ def run_command(cwd, cmd, timeout, output_file, lock_prefix, on_spawn=None, on_t
 
 def store_record(root, key, record):
     """Writes `record` as tests-<key>.json unless one exists; returns the path of the record that won."""
-    directory = store(root)
+    directory = records_dir(root)
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, f"tests-{key}.json")
     fd, tmp = tempfile.mkstemp(prefix=f".tests-{key}.", dir=directory)

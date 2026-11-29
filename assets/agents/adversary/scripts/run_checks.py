@@ -1019,7 +1019,7 @@ def finalize_record_runs(state):
         try:
             _, record = verify_record.lookup_exact(proj, "finalize", review_tree)
         except (OSError, RuntimeError, subprocess.SubprocessError):
-            return missing(review_tree, "git could not locate the verification record store")
+            return missing(review_tree, "git could not locate the verification records directory")
         if record is None:
             return missing(review_tree, f"no finalize record for the reviewed tree {review_tree}")
     else:
