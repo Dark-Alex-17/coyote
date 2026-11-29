@@ -1733,7 +1733,8 @@ pub(crate) struct TestNodeAttempt {
 #[cfg(unix)]
 pub(crate) struct TestNodeHandle {
     // Fields drop in declaration order, so the handle lets go of the node before
-    // `TempDir::drop` removes its directory.
+    // `TempDir::drop` removes its directory. A destructuring `let` drops its bindings
+    // in reverse pattern order, so it names `tmp` before `runtime` for the same effect.
     pub(crate) runtime: Arc<MeshRuntime>,
     pub(crate) slot: Arc<MeshSlot>,
     pub(crate) notifier: Arc<RecordingSink>,
@@ -1774,6 +1775,12 @@ impl TestNode {
             "TestNode::local takes a local interface, not {entry:?}"
         );
         self.config.interfaces.push(entry);
+        self
+    }
+
+    /// Starts from `config` in place of everything given so far.
+    pub(crate) fn config(mut self, config: MeshConfig) -> Self {
+        self.config = config;
         self
     }
 

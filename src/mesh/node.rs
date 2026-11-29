@@ -16760,11 +16760,9 @@ mod tests {
             session,
             result,
         } = TestNode::new("node-invisible-name")
-            .adjust(|config| {
-                *config = MeshConfig {
-                    display_name: Some("Al\u{202E}ex".into()),
-                    ..MeshConfig::default()
-                }
+            .config(MeshConfig {
+                display_name: Some("Al\u{202E}ex".into()),
+                ..MeshConfig::default()
             })
             .try_start()
             .await;
@@ -16788,7 +16786,7 @@ mod tests {
             session: _session,
             result,
         } = TestNode::new("node-no-fc")
-            .adjust(|config| *config = private_config(1))
+            .config(private_config(1))
             .function_calling(false)
             .try_start()
             .await;
