@@ -1904,7 +1904,9 @@ mod tests {
     };
     use crate::mesh::notify::{NOTIFICATION_LINE_MAX_CHARS, Notification};
     use crate::mesh::request::{PathHash, RequestId};
-    use crate::mesh::test_support::{TempDir, TrustList, map, snapshot_fixture, t_epoch};
+    use crate::mesh::test_support::{
+        RecordingIdleSink, TempDir, TrustList, map, snapshot_fixture, t_epoch,
+    };
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
     use rns_transport::destination::link::LinkId;
     use rns_transport::hash::AddressHash;
@@ -1936,8 +1938,8 @@ mod tests {
     use crate::mesh::request::MESSAGE_PATH;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        INTEROP_TIMEOUT, POLL, PeerStub, derived_sighting, loopback_relay, mesh_paths,
-        private_config, wait_until,
+        AccessScript, INTEROP_TIMEOUT, POLL, PeerStub, ScriptedAccess, derived_sighting,
+        loopback_relay, mesh_paths, private_config, wait_until,
     };
     #[cfg(unix)]
     use crate::mesh::trust::TrustOptions;
@@ -2006,24 +2008,6 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct RecordingIdleSink(parking_lot::Mutex<Vec<IdleNotify>>);
-
-    impl RecordingIdleSink {
-        fn texts(&self) -> Vec<String> {
-            self.0.lock().iter().map(|note| note.text.plain()).collect()
-        }
-    }
-
-    impl IdleSink for RecordingIdleSink {
-        fn push(&self, note: IdleNotify) -> Result<(), IdleNotify> {
-            self.0.lock().push(note);
-            Ok(())
-        }
-
-        fn request_sync(&self) {}
-    }
-
     /// A slot with everything admission touches but a node: the inbound store, an idle
     /// sink, a hook sink and a snapshot whose `cwd` is `root`. With no node there is no
     /// serving state, so nothing is ever granted at once.
@@ -2078,7 +2062,7 @@ mod tests {
             fixture
                 .slot
                 .admit_access(inbound(&identity(), "a-1", &PATHS, "need it"));
-            let note = fixture.idle.0.lock().pop().expect("one access line");
+            let note = fixture.idle.notes().pop().expect("one access line");
             Notification::new(note.source, note.text)
         }
 
@@ -2147,7 +2131,7 @@ mod tests {
         fn an_expired_rows_peer_chosen_id_keeps_its_dot() {
             let fixture = bare_slot("access-prefix-expired-id");
             fixture.slot.announce_expired([question_record(".session")]);
-            let note = fixture.idle.0.lock().pop().expect("one expiry line");
+            let note = fixture.idle.notes().pop().expect("one expiry line");
             assert_eq!(
                 note.text.render(CommandPrefix::Slash),
                 format!(
@@ -2418,7 +2402,7 @@ mod tests {
             ),
             "named for the row that went, not the request that took its id"
         );
-        let pushed = fixture.idle.0.lock();
+        let pushed = fixture.idle.notes();
         assert_eq!(pushed[0].source, Source::Message);
         assert_eq!(
             pushed[0].origin,
@@ -2470,7 +2454,7 @@ mod tests {
             ),
             "the question that went, not an access request"
         );
-        let pushed = fixture.idle.0.lock();
+        let pushed = fixture.idle.notes();
         assert_eq!(
             pushed[0].origin,
             Origin::Peer(short(&other_asker).to_string()),
@@ -2918,7 +2902,7 @@ mod tests {
                     .to_string()
             ]
         );
-        let notes = fixture.idle.0.lock();
+        let notes = fixture.idle.notes();
         let note = &notes[0];
         assert_eq!(note.source, Source::Access);
         assert_eq!(note.origin, Origin::Peer("abababab".to_string()));
@@ -2958,7 +2942,7 @@ mod tests {
         let filed = access_records(&fixture.slot);
         assert_eq!(filed.len(), 1);
 
-        let notes = fixture.idle.0.lock();
+        let notes = fixture.idle.notes();
         assert!(
             notes[0].model_note.is_none(),
             "the reason is not for a model"
@@ -6136,54 +6120,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    enum Script {
-        Answer(AccessOutcome),
-        Refuse(RefusalCode),
-    }
-
-    /// Serves `/access` on a stub with whatever the script says, keeping each request
-    /// it was asked.
-    #[cfg(unix)]
-    struct ScriptedAccess {
-        script: parking_lot::Mutex<Script>,
-        asked: parking_lot::Mutex<Vec<ValidAccess>>,
-    }
-
-    #[cfg(unix)]
-    impl ScriptedAccess {
-        fn answering(outcome: AccessOutcome) -> Arc<Self> {
-            Arc::new(Self {
-                script: parking_lot::Mutex::new(Script::Answer(outcome)),
-                asked: parking_lot::Mutex::new(Vec::new()),
-            })
-        }
-
-        fn set(&self, script: Script) {
-            *self.script.lock() = script;
-        }
-
-        fn asked(&self) -> Vec<ValidAccess> {
-            self.asked.lock().clone()
-        }
-    }
-
-    #[cfg(unix)]
-    #[async_trait]
-    impl Handler for ScriptedAccess {
-        async fn handle(&self, request: AdmittedRequest) -> Reply {
-            let Ok(access) = decode_access(&request.body) else {
-                return Reply::Code(RefusalCode::InvalidData);
-            };
-            let id = access.id.clone();
-            self.asked.lock().push(access);
-            match &*self.script.lock() {
-                Script::Answer(outcome) => Reply::Value(access_reply(&id, outcome)),
-                Script::Refuse(code) => Reply::Code(*code),
-            }
-        }
-    }
-
-    #[cfg(unix)]
     fn pending_store(installed: &Installed) -> PendingStore {
         PendingStore::new(
             installed.runtime.cache_dir(),
@@ -6263,7 +6199,7 @@ mod tests {
             "the request left pending is filed so the decision reply can settle it"
         );
 
-        responder.set(Script::Answer(AccessOutcome::Granted {
+        responder.set(AccessScript::Answer(AccessOutcome::Granted {
             expires: 1_790_000_900.0,
         }));
         let granted = installed
@@ -6296,7 +6232,7 @@ mod tests {
             "a grant given at once is filed with its expiry, replacing the standing one"
         );
 
-        responder.set(Script::Answer(AccessOutcome::Refused(
+        responder.set(AccessScript::Answer(AccessOutcome::Refused(
             AccessRefusal::Duplicate,
         )));
         let refused = installed
@@ -6310,7 +6246,7 @@ mod tests {
         );
         assert!(installed.slot.correlations().get(&refused.id).is_none());
 
-        responder.set(Script::Refuse(RefusalCode::InvalidData));
+        responder.set(AccessScript::Refuse(RefusalCode::InvalidData));
         let err = installed
             .slot
             .request_access(&to, &paths, "", None)

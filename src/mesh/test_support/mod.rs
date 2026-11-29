@@ -4,10 +4,16 @@ pub(crate) const MULTI_SEGMENT_BYTES: usize =
     rns_transport::resource::MAX_EFFICIENT_SIZE + 512 * 1024;
 
 #[cfg(unix)]
+use super::access::{AccessOutcome, ValidAccess, access_reply, decode_access};
+#[cfg(unix)]
 use super::announce::AnnounceAppData;
+#[cfg(unix)]
+use super::fetch::{field, versioned_map};
 use super::hex_lower;
+use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
 use super::message::{PeerBody, from_request_body, is_farewell, received_reply};
+use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
 pub(crate) use super::node::LAN_SILENT_NOTE;
 use super::node::MeshPaths;
@@ -17,6 +23,7 @@ pub(crate) use super::node::RecordingEnvoy;
 use super::node::arm_destination_caps;
 #[cfg(unix)]
 use super::node::{MeshRuntime, MeshSlot, NodeOptions};
+use super::notify::{NotificationSink, RenderedNotification};
 use super::peers::PeerTable;
 #[cfg(unix)]
 pub(crate) use super::peers::{FarewellTime, LeftMark};
@@ -64,7 +71,7 @@ use crate::config::todo::TodoList;
 
 #[cfg(unix)]
 use async_trait::async_trait;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rmpv::Value;
 use rns_transport::destination::SingleInputDestination;
 #[cfg(unix)]
@@ -86,12 +93,16 @@ use rns_transport::rand_core::OsRng;
 #[cfg(unix)]
 use rns_transport::transport::{AnnounceEvent, Transport, TransportConfig};
 #[cfg(unix)]
+use sha2::Digest as _;
+#[cfg(unix)]
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU16;
 #[cfg(unix)]
@@ -104,6 +115,8 @@ use std::{env, fs};
 use tokio::io::AsyncReadExt;
 #[cfg(unix)]
 use tokio::net::{TcpListener, TcpSocket};
+#[cfg(unix)]
+use tokio::sync::Notify;
 #[cfg(unix)]
 use tokio::sync::broadcast;
 #[cfg(unix)]
@@ -1678,4 +1691,258 @@ async fn started_runtime_as(
         relay_handle,
         tmp,
     }
+}
+
+/// What a `ScriptedAccess` answers with; until it is told, nothing at all.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) enum AccessScript {
+    #[default]
+    Silent,
+    Answer(AccessOutcome),
+    Refuse(RefusalCode),
+}
+
+/// Serves `/access` on a stub with whatever its script says, keeping each well-formed
+/// request it was asked and refusing a malformed one `InvalidData`. A held stub answers
+/// only once released, with the script in force by then.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct ScriptedAccess {
+    script: Mutex<AccessScript>,
+    asked: Mutex<Vec<ValidAccess>>,
+    held: AtomicBool,
+    release: Notify,
+}
+
+#[cfg(unix)]
+impl ScriptedAccess {
+    pub(crate) fn answering(outcome: AccessOutcome) -> Arc<Self> {
+        let access = Arc::new(Self::default());
+        access.answer(outcome);
+        access
+    }
+
+    pub(crate) fn set(&self, script: AccessScript) {
+        *self.script.lock() = script;
+    }
+
+    pub(crate) fn answer(&self, outcome: AccessOutcome) {
+        self.set(AccessScript::Answer(outcome));
+    }
+
+    pub(crate) fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+
+    pub(crate) fn asked(&self) -> Vec<ValidAccess> {
+        self.asked.lock().clone()
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl Handler for ScriptedAccess {
+    async fn handle(&self, request: AdmittedRequest) -> Reply {
+        let Ok(access) = decode_access(&request.body) else {
+            return Reply::Code(RefusalCode::InvalidData);
+        };
+        let id = access.id.clone();
+        self.asked.lock().push(access);
+        if self.held.load(Ordering::SeqCst) {
+            self.release.notified().await;
+        }
+        match &*self.script.lock() {
+            AccessScript::Silent => Reply::Silent,
+            AccessScript::Answer(outcome) => Reply::Value(access_reply(&id, outcome)),
+            AccessScript::Refuse(code) => Reply::Code(*code),
+        }
+    }
+}
+
+/// Serves `/fetch` on a stub, keeping every request body it heard. By default it answers
+/// each request with the next queued reply, and not at all once none is left; one built
+/// with `serving` answers as the serving half does for a single shared file and has no
+/// queue to add to.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct ScriptedFetch {
+    script: FetchScript,
+    heard: Mutex<Vec<Value>>,
+}
+
+#[cfg(unix)]
+enum FetchScript {
+    Queued(Mutex<VecDeque<Value>>),
+    Serving { path: String, bytes: Vec<u8> },
+}
+
+#[cfg(unix)]
+impl Default for FetchScript {
+    fn default() -> Self {
+        Self::Queued(Mutex::default())
+    }
+}
+
+#[cfg(unix)]
+impl ScriptedFetch {
+    /// Answers `path` with `bytes` and every other path `not_shared`.
+    pub(crate) fn serving(path: &str, bytes: &[u8]) -> Arc<Self> {
+        Arc::new(Self {
+            script: FetchScript::Serving {
+                path: path.to_string(),
+                bytes: bytes.to_vec(),
+            },
+            heard: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn queue(&self, reply: Value) {
+        match &self.script {
+            FetchScript::Queued(replies) => replies.lock().push_back(reply),
+            FetchScript::Serving { .. } => {
+                panic!("a serving ScriptedFetch answers from its shared file, never from a queue")
+            }
+        }
+    }
+
+    pub(crate) fn heard(&self) -> Vec<Value> {
+        self.heard.lock().clone()
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl Handler for ScriptedFetch {
+    async fn handle(&self, request: AdmittedRequest) -> Reply {
+        let reply = match &self.script {
+            FetchScript::Serving { path, bytes } => {
+                Reply::Value(shared_file_reply(&request.body, path, bytes))
+            }
+            FetchScript::Queued(replies) => match replies.lock().pop_front() {
+                Some(value) => Reply::Value(value),
+                None => Reply::Silent,
+            },
+        };
+        self.heard.lock().push(request.body);
+        reply
+    }
+}
+
+/// The `/fetch` reply to `body` from a peer sharing only `shared_path`, whose content is
+/// `bytes`. Panics on a body without a path, which the node never sends.
+#[cfg(unix)]
+fn shared_file_reply(body: &Value, shared_path: &str, bytes: &[u8]) -> Value {
+    let entries = versioned_map(body).unwrap();
+    let path = field(entries, "path").and_then(Value::as_str).unwrap();
+    let mut reply = vec![(Value::from("v"), Value::from(1u64))];
+    if path == shared_path {
+        let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        reply.extend([
+            (Value::from("status"), Value::from("ok")),
+            (Value::from("size"), Value::from(bytes.len() as u64)),
+            (Value::from("sha256"), Value::Binary(digest.to_vec())),
+            (Value::from("bytes"), Value::Binary(bytes.to_vec())),
+        ]);
+    } else {
+        reply.push((Value::from("status"), Value::from("not_shared")));
+    }
+    Value::Map(reply)
+}
+
+/// An idle sink that keeps every note it is given, or refuses them all to stand in for
+/// a full queue.
+pub(crate) struct RecordingIdleSink {
+    accept: bool,
+    notes: Mutex<Vec<IdleNotify>>,
+}
+
+impl Default for RecordingIdleSink {
+    fn default() -> Self {
+        Self {
+            accept: true,
+            notes: Mutex::default(),
+        }
+    }
+}
+
+impl RecordingIdleSink {
+    pub(crate) fn new(accept: bool) -> Arc<Self> {
+        Arc::new(Self {
+            accept,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn notes(&self) -> MutexGuard<'_, Vec<IdleNotify>> {
+        self.notes.lock()
+    }
+
+    pub(crate) fn texts(&self) -> Vec<String> {
+        self.notes
+            .lock()
+            .iter()
+            .map(|note| note.text.plain())
+            .collect()
+    }
+}
+
+impl IdleSink for RecordingIdleSink {
+    fn push(&self, note: IdleNotify) -> Result<(), IdleNotify> {
+        if self.accept {
+            self.notes.lock().push(note);
+            Ok(())
+        } else {
+            Err(note)
+        }
+    }
+
+    fn request_sync(&self) {}
+}
+
+/// A notification sink that keeps every rendered notification it is handed.
+#[derive(Default)]
+pub(crate) struct RecordingSink(Mutex<Vec<RenderedNotification>>);
+
+impl RecordingSink {
+    pub(crate) fn received(&self) -> MutexGuard<'_, Vec<RenderedNotification>> {
+        self.0.lock()
+    }
+
+    /// The lines of every notification received, in arrival order.
+    #[cfg(unix)]
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .iter()
+            .flat_map(RenderedNotification::lines)
+            .collect()
+    }
+}
+
+impl NotificationSink for RecordingSink {
+    fn notify(&self, rendered: RenderedNotification) {
+        self.0.lock().push(rendered);
+    }
+}
+
+/// `RawPeerMessage::fixture` as message `id` of `kind`, answering `in_reply_to` when
+/// given, its words naming its id.
+pub(crate) fn raw_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> RawPeerMessage {
+    RawPeerMessage {
+        content: format!("words of {id}"),
+        message_id: id.to_string(),
+        in_reply_to: in_reply_to.map(str::to_string),
+        kind,
+        ..RawPeerMessage::fixture()
+    }
+}
+
+/// `raw_message` as it lands, through the sanitiser.
+pub(crate) fn peer_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> PeerMessage {
+    PeerMessage::new(raw_message(kind, id, in_reply_to))
 }

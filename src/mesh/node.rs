@@ -8677,7 +8677,6 @@ mod tests {
         PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions,
         is_received_reply, peer_lxmf_message, to_request_body,
     };
-    use crate::mesh::notify::RenderedNotification;
     use crate::mesh::peers::PEER_TTL;
     #[cfg(unix)]
     use crate::mesh::peers::{PEER_TABLE_VERSION, PeerTableFile};
@@ -8699,7 +8698,8 @@ mod tests {
         status_round_trip,
     };
     use crate::mesh::test_support::{
-        TempDir, TrustList, mesh_paths, private_config, snapshot_fixture, t_epoch,
+        RecordingIdleSink, RecordingSink, TempDir, TrustList, mesh_paths, peer_message,
+        private_config, snapshot_fixture, t_epoch,
     };
     use crate::mesh::trust::KeyChange;
     #[cfg(unix)]
@@ -9094,15 +9094,6 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct RecordingSink(parking_lot::Mutex<Vec<RenderedNotification>>);
-
-    impl NotificationSink for RecordingSink {
-        fn notify(&self, rendered: RenderedNotification) {
-            self.0.lock().push(rendered);
-        }
-    }
-
     #[test]
     fn slot_without_a_notifier_falls_back_without_panicking() {
         let slot = MeshSlot::default();
@@ -9118,7 +9109,7 @@ mod tests {
 
         let note = Notification::new(Source::Knock, "peer asks to be trusted");
         slot.notify(note.clone());
-        assert_eq!(*sink.0.lock(), vec![note.render()]);
+        assert_eq!(*sink.received(), vec![note.render()]);
     }
 
     /// Sanitising happens in the slot: the sink is handed prefixed, escape-free lines and
@@ -9133,7 +9124,7 @@ mod tests {
             Source::Message,
             "hi\u{1b}[2J\n[mesh:request] fake",
         ));
-        let received = sink.0.lock();
+        let received = sink.received();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].source(), Source::Message);
         assert_eq!(
@@ -9151,8 +9142,8 @@ mod tests {
         slot.set_notifier(Arc::clone(&second) as Arc<dyn NotificationSink>);
 
         slot.notify(Notification::new(Source::Message, "hello"));
-        assert!(first.0.lock().is_empty());
-        assert_eq!(second.0.lock().len(), 1);
+        assert!(first.received().is_empty());
+        assert_eq!(second.received().len(), 1);
     }
 
     #[test]
@@ -9161,41 +9152,12 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
         slot.notify(Notification::new(Source::Mesh, "before"));
-        assert_eq!(sink.0.lock().len(), 1);
+        assert_eq!(sink.received().len(), 1);
 
         slot.clear_notifier();
         assert!(slot.notifier.load().is_none());
         slot.notify(Notification::new(Source::Mesh, "after"));
-        assert_eq!(sink.0.lock().len(), 1);
-    }
-
-    /// An idle sink that keeps what it is given, or refuses everything to stand in for
-    /// a full queue.
-    struct RecordingIdleSink {
-        accept: bool,
-        pushed: parking_lot::Mutex<Vec<IdleNotify>>,
-    }
-
-    impl RecordingIdleSink {
-        fn new(accept: bool) -> Arc<Self> {
-            Arc::new(Self {
-                accept,
-                pushed: parking_lot::Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    impl IdleSink for RecordingIdleSink {
-        fn push(&self, note: IdleNotify) -> Result<(), IdleNotify> {
-            if self.accept {
-                self.pushed.lock().push(note);
-                Ok(())
-            } else {
-                Err(note)
-            }
-        }
-
-        fn request_sync(&self) {}
+        assert_eq!(sink.received().len(), 1);
     }
 
     fn idle_note(text: &str) -> IdleNotify {
@@ -9224,11 +9186,11 @@ mod tests {
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
         assert!(slot.push_idle(idle_note("hello")));
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         assert_eq!(pushed[0].text.plain(), "hello");
         assert!(pushed[0].model_note.is_some());
-        assert!(notifier.0.lock().is_empty());
+        assert!(notifier.received().is_empty());
     }
 
     #[test]
@@ -9238,7 +9200,7 @@ mod tests {
         slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
 
         assert!(slot.push_idle(idle_note("hello")));
-        let received = notifier.0.lock();
+        let received = notifier.received();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].lines(), &["[mesh:message] hello"]);
     }
@@ -9255,9 +9217,9 @@ mod tests {
             !slot.push_idle(idle_note("hello")),
             "the caller must learn the line was dropped"
         );
-        assert!(idle.pushed.lock().is_empty());
+        assert!(idle.notes().is_empty());
         assert!(
-            notifier.0.lock().is_empty(),
+            notifier.received().is_empty(),
             "a full driver queue must not become a path around the rate limiter"
         );
     }
@@ -9272,21 +9234,19 @@ mod tests {
 
         slot.clear_idle();
         slot.push_idle(idle_note("hello"));
-        assert!(idle.pushed.lock().is_empty());
-        assert_eq!(notifier.0.lock().len(), 1);
+        assert!(idle.notes().is_empty());
+        assert_eq!(notifier.received().len(), 1);
     }
 
     const PEER_IDENTITY: [u8; 16] = [0xcd; 16];
     const PEER_INSTANCE: [u8; 16] = [0xab; 16];
 
-    fn peer_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> PeerMessage {
-        PeerMessage::fixture()
-            .with_source_identity(hex_lower(&PEER_IDENTITY))
-            .with_source_destination(hex_lower(&PEER_INSTANCE))
-            .with_content(format!("words of {id}"))
-            .with_message_id(id)
-            .with_in_reply_to(in_reply_to.map(str::to_string))
-            .with_kind(kind)
+    #[test]
+    fn the_shared_peer_message_comes_from_the_peer_these_tests_name() {
+        let message = peer_message(PeerKind::Message, "m-1", None);
+        assert_eq!(message.source_identity, hex_lower(&PEER_IDENTITY));
+        assert_eq!(message.source_destination, hex_lower(&PEER_INSTANCE));
+        assert_eq!(message.content, "words of m-1");
     }
 
     fn pending(id: &str) -> PendingRecord {
@@ -9359,11 +9319,11 @@ mod tests {
             .unwrap();
 
         PeerSurface::note_return(&slot, &peer);
-        assert!(idle.pushed.lock().is_empty());
+        assert!(idle.notes().is_empty());
 
         slot.correlations().open(pending("open")).unwrap();
         PeerSurface::note_return(&slot, &peer.to_uppercase());
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let text = pushed[0].text.plain();
         assert!(
@@ -9446,7 +9406,7 @@ mod tests {
         );
         assert!(slot.take_model_notes().is_empty());
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 5);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         for note in pushed.iter() {
@@ -9534,7 +9494,7 @@ mod tests {
         let notes = slot.take_model_notes();
         let events: Vec<&str> = notes.iter().map(|note| note.event).collect();
         assert_eq!(events, ["peer_bulletin", "peer_reply", "peer_message"]);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 3);
         assert!(
             pushed
@@ -9779,7 +9739,7 @@ mod tests {
         assert_eq!(ids.iter().filter(|id| **id == "m-1").count(), 2);
         assert_eq!(peer_of(&envelopes[2]).via, PeerVia::StoreAndForward);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(
             pushed.len(),
             2,
@@ -10064,7 +10024,7 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].event, "peer_ask");
         assert_eq!(notes[0].next_action, "mesh__check_inbox");
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 2, "the summary line and one busy line");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
@@ -10106,7 +10066,7 @@ mod tests {
         assert!(envoy.job_ids().is_empty());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(peer_ids(&envelopes), ["a-0", "a-1", "a-2", "a-3", "a-4"]);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         let folded: Vec<String> = pushed
             .iter()
             .map(|note| note.text.plain())
@@ -10434,7 +10394,7 @@ mod tests {
         assert!(slot.peer_inbox().drain().0.is_empty());
         let a8 = &a.address_hash().to_hex_string()[..8];
         let a_dest8 = short(&a_destination);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         assert_eq!(
             pushed[0].text.plain(),
@@ -10515,8 +10475,7 @@ mod tests {
         assert_eq!(peer_ids(&filed), [sent[2].as_str()]);
         assert_eq!(dropped, 0);
         assert_eq!(
-            idle.pushed
-                .lock()
+            idle.notes()
                 .iter()
                 .filter(|note| note.text.plain().contains("over the hourly message limit"))
                 .count(),
@@ -10829,8 +10788,7 @@ mod tests {
             "{warned:#?}"
         );
         let texts: Vec<String> = idle
-            .pushed
-            .lock()
+            .notes()
             .iter()
             .map(|note| note.text.plain())
             .filter(|text| text.contains("hourly message limit"))
@@ -11245,7 +11203,7 @@ mod tests {
         );
         assert_eq!(notes[0].next_action, "mesh__check_inbox");
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11285,7 +11243,7 @@ mod tests {
 
         slot.record_envoy_exchange(&original, &words('r', 30));
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         // Six words and their spaces are 71 characters; the seventh would run past the
         // half budget, so each side keeps exactly those six and the pointer comes once.
         assert_eq!(
@@ -11319,7 +11277,7 @@ mod tests {
 
         slot.record_envoy_exchange(&original, &"r".repeat(300));
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(
             pushed[0].text.plain(),
             format!(
@@ -11541,7 +11499,7 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].event, "peer_message");
         assert_eq!(notes[0].next_action, "mesh__check_inbox");
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11560,7 +11518,7 @@ mod tests {
 
         slot.record_envoy_fallback(original, "envoy timed out");
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11599,7 +11557,7 @@ mod tests {
             notes[0].next_action
         );
         assert!(!notes[0].next_action.contains("check_inbox"));
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11620,7 +11578,7 @@ mod tests {
 
         slot.record_envoy_escalated(original, "a-1");
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
             pushed[0].text.plain(),
@@ -12035,12 +11993,7 @@ mod tests {
             notes[0].next_action,
             "the human declined via `.mesh envoy dismiss`; nothing to do"
         );
-        let idle_lines: Vec<String> = idle
-            .pushed
-            .lock()
-            .iter()
-            .map(|note| note.text.plain())
-            .collect();
+        let idle_lines: Vec<String> = idle.texts();
         assert_eq!(
             idle_lines,
             [format!("you declined the question from {who}")]
@@ -12072,7 +12025,7 @@ mod tests {
             "only the named one goes"
         );
         assert!(slot.peer_inbox().drain().0.is_empty(), "nothing is filed");
-        assert!(idle.pushed.lock().is_empty(), "nothing is announced");
+        assert!(idle.notes().is_empty(), "nothing is announced");
         assert!(slot.take_model_notes().is_empty());
 
         let err = slot.dismiss_inbound("a-1", true).await.unwrap_err();
@@ -13066,7 +13019,7 @@ mod tests {
             "{}",
             notes[0].next_action
         );
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let record = inbound_record("a-1");
         let who = slot.who(&record.peer_identity, &record.peer_destination);
@@ -13089,7 +13042,7 @@ mod tests {
 
         slot.record_human_reply(&inbound_record("a-1"), &answer, HumanReply::Answered);
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         let kept = (0..32)
             .map(|i| format!("w{i:03}"))
             .collect::<Vec<_>>()
@@ -13671,7 +13624,7 @@ mod tests {
         assert_eq!(notes[0].event, "peer_escalated");
         assert_eq!(notes[0].id, "q-1");
         assert_eq!(notes[0].next_action, CHECK_INBOX_NEXT_ACTION);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed[0].source, Source::Reply);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -13833,7 +13786,7 @@ mod tests {
         assert_eq!(notes[0].id, "q-1");
         assert_eq!(notes[0].next_action, "mesh__collect --id q-1");
         assert_eq!(
-            notifier.0.lock().len(),
+            notifier.received().len(),
             1,
             "the person at the keyboard gets one line"
         );
@@ -16951,11 +16904,11 @@ mod tests {
     async fn wait_for_mesh_line(sink: &RecordingSink, text: &str) {
         let expected = Notification::new(Source::Mesh, text).render();
         let deadline = tokio::time::Instant::now() + CONNECT_LATER_TIMEOUT;
-        while !sink.0.lock().contains(&expected) {
+        while !sink.received().contains(&expected) {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for the line {text:?}; saw {:?}",
-                sink.0.lock()
+                sink.received()
             );
             sleep(POLL).await;
         }
@@ -17412,8 +17365,7 @@ mod tests {
         sleep(WATCH_SETTLE * 2).await;
         assert_eq!(connects_told(), 2, "{:?}", info_snapshot());
         let told: Vec<String> = notifier
-            .0
-            .lock()
+            .received()
             .iter()
             .flat_map(|rendered| rendered.lines())
             .collect();
@@ -17497,9 +17449,9 @@ mod tests {
         sleep(WATCH_SETTLE * 2).await;
         assert_eq!(states_of(&runtime)[0].1, InterfaceState::Connected);
         assert!(
-            notifier.0.lock().is_empty(),
+            notifier.received().is_empty(),
             "a local row prints no idle line: {:?}",
-            notifier.0.lock()
+            notifier.received()
         );
         let connected_line = format!("Mesh interface {label} connected");
         assert_eq!(
@@ -17619,9 +17571,9 @@ mod tests {
             info_snapshot()
         );
         assert!(
-            notifier.0.lock().is_empty(),
+            notifier.received().is_empty(),
             "a local row prints no idle line: {:?}",
-            notifier.0.lock()
+            notifier.received()
         );
 
         assert!(slot.stop().await.unwrap());
@@ -17716,8 +17668,7 @@ mod tests {
             "[mesh:relay] Back on the local rnsd ({endpoint}); this session announced again, and routes return as other sessions announce or when you address one."
         );
         let told: Vec<String> = notifier
-            .0
-            .lock()
+            .received()
             .iter()
             .flat_map(|rendered| rendered.lines())
             .collect();
@@ -18357,12 +18308,12 @@ mod tests {
 
             assert!(pair.slot_b.stop().await.unwrap());
             wait_until("A to mark B left", || pair.left_at_on_a().is_some()).await;
-            assert!(idle.pushed.lock().is_empty(), "leaving says nothing");
+            assert!(idle.notes().is_empty(), "leaving says nothing");
 
             pair.b.restart_on(pair.relay.port).await;
             pair.slot_b.install(pair.b.runtime.clone()).unwrap();
             wait_until("A's owner to hear that B is back", || {
-                !idle.pushed.lock().is_empty()
+                !idle.notes().is_empty()
             })
             .await;
             let name = pair.slot_a.who_at(&to_b);
@@ -18371,7 +18322,7 @@ mod tests {
                 format!("{} / {}", short(&pair.b.runtime.fingerprint), short(&to_b))
             );
             {
-                let pushed = idle.pushed.lock();
+                let pushed = idle.notes();
                 assert_eq!(pushed.len(), 1);
                 assert_eq!(pushed[0].source, Source::Reply);
                 let text = pushed[0].text.plain();
@@ -18397,7 +18348,7 @@ mod tests {
                     .expect("B announces again");
                 tokio::time::sleep(Duration::from_millis(1500)).await;
             }
-            assert_eq!(idle.pushed.lock().len(), 1, "the line comes once");
+            assert_eq!(idle.notes().len(), 1, "the line comes once");
 
             assert!(pair.slot_a.stop().await.unwrap());
             assert!(pair.slot_b.stop().await.unwrap());
@@ -18417,8 +18368,7 @@ mod tests {
 
         /// The idle lines A's owner heard that say a peer is back.
         fn back_lines(idle: &RecordingIdleSink) -> Vec<String> {
-            idle.pushed
-                .lock()
+            idle.notes()
                 .iter()
                 .map(|note| note.text.plain())
                 .filter(|text| text.contains(" is back; "))
@@ -18646,7 +18596,7 @@ mod tests {
             );
             assert_eq!(pair.slot_a.peer_inbox().len(), 0, "a farewell is not filed");
             assert!(envoy.job_ids().is_empty(), "a farewell is not the envoy's");
-            assert!(idle.pushed.lock().is_empty(), "a farewell says nothing");
+            assert!(idle.notes().is_empty(), "a farewell says nothing");
 
             assert!(pair.slot_a.stop().await.unwrap());
             assert!(pair.slot_b.stop().await.unwrap());
@@ -18987,14 +18937,13 @@ mod tests {
             Notification::new(Source::Mesh, format!("{} connected", private_label(held))).render();
         assert_eq!(
             notifier
-                .0
-                .lock()
+                .received()
                 .iter()
                 .filter(|seen| **seen == line)
                 .count(),
             1,
             "{:?}",
-            notifier.0.lock()
+            notifier.received()
         );
         assert!(slot.stop().await.unwrap());
         relay_handle.abort();
@@ -19170,12 +19119,11 @@ mod tests {
         let expected_line =
             Notification::new(Source::Mesh, format!("{held_label} connected")).render();
         let lines_told = notifier
-            .0
-            .lock()
+            .received()
             .iter()
             .filter(|line| **line == expected_line)
             .count();
-        assert_eq!(lines_told, 1, "{:?}", notifier.0.lock());
+        assert_eq!(lines_told, 1, "{:?}", notifier.received());
         // Other nodes in the suite warn about announces of their own, so only this
         // interface's announce failure would count.
         assert!(
@@ -20218,20 +20166,10 @@ mod tests {
         .await;
     }
 
-    /// Every `[mesh]` line the sink was handed, flattened.
-    #[cfg(unix)]
-    fn mesh_lines(sink: &RecordingSink) -> Vec<String> {
-        sink.0
-            .lock()
-            .iter()
-            .flat_map(|rendered| rendered.lines().to_vec())
-            .collect()
-    }
-
     /// How many `[mesh]` lines the sink was handed that end with `text`.
     #[cfg(unix)]
     fn lines_ending_with(sink: &RecordingSink, text: &str) -> usize {
-        mesh_lines(sink)
+        sink.lines()
             .iter()
             .filter(|line| line.ends_with(text))
             .count()
@@ -20262,11 +20200,13 @@ mod tests {
                 "a drop alone flips no interface state"
             );
             assert!(
-                !mesh_lines(&node.notifier)
+                !node
+                    .notifier
+                    .lines()
                     .iter()
                     .any(|line| line.contains("reconnected")),
                 "nothing is said until the client is back: {:?}",
-                mesh_lines(&node.notifier)
+                node.notifier.lines()
             );
         }
 
@@ -20304,7 +20244,7 @@ mod tests {
                 lines_ending_with(&node.notifier, &announced),
                 RECONNECT_GREETINGS_PER_HOUR,
                 "four greeted reconnect lines from {name}: {:?}",
-                mesh_lines(&node.notifier)
+                node.notifier.lines()
             );
             assert_eq!(
                 node.floor_reference().await,
@@ -20487,11 +20427,12 @@ mod tests {
             "the restart announces once more"
         );
         assert!(
-            !mesh_lines(&notifier)
+            !notifier
+                .lines()
                 .iter()
                 .any(|line| line.contains(&format!("{} reconnected", private_label(relay_a.port)))),
             "the relay that never went away is not reported: {:?}",
-            mesh_lines(&notifier)
+            notifier.lines()
         );
         assert!(all_connected(&runtime));
 
@@ -20556,7 +20497,7 @@ mod tests {
 
         assert_eq!(announces_since(before, &hash8), 0);
         assert!(runtime.destination.lock().await.last_announce.is_none());
-        let lines = mesh_lines(&notifier);
+        let lines = notifier.lines();
         assert!(
             !lines
                 .iter()
@@ -20714,14 +20655,13 @@ mod tests {
                 let line = "This host's network changed; announced so other sessions can find this one again";
                 if announce {
                     wait_until("the one greeting line", || {
-                        mesh_lines(&notifier)
-                            .iter()
-                            .any(|text| text.ends_with(line))
+                        notifier.lines().iter().any(|text| text.ends_with(line))
                     })
                     .await;
                 }
                 sleep(Duration::from_millis(300)).await;
-                let told: Vec<String> = mesh_lines(&notifier)
+                let told: Vec<String> = notifier
+                    .lines()
                     .into_iter()
                     .filter(|text| text.contains("[mesh:relay]"))
                     .collect();
@@ -20778,7 +20718,8 @@ mod tests {
             let moved_line =
                 "This host's network changed; announced so other sessions can find this one again";
             wait_until("every move line", || {
-                mesh_lines(&notifier)
+                notifier
+                    .lines()
                     .iter()
                     .filter(|text| text.ends_with(moved_line))
                     .count()
@@ -20786,7 +20727,7 @@ mod tests {
             })
             .await;
             wait_until("the two lines past each cap", || {
-                let lines = mesh_lines(&notifier);
+                let lines = notifier.lines();
                 lines.iter().any(|text| {
                     text.contains("reconnected upstream; this session already sent its 4 greetings")
                 }) && lines.iter().any(|text| {
@@ -20797,13 +20738,14 @@ mod tests {
             })
             .await;
             assert_eq!(
-                mesh_lines(&notifier)
+                notifier
+                    .lines()
                     .iter()
                     .filter(|text| text.contains("already sent"))
                     .count(),
                 2,
                 "{:?}",
-                mesh_lines(&notifier)
+                notifier.lines()
             );
             assert!(slot.stop().await.unwrap());
         }
@@ -21327,11 +21269,12 @@ mod tests {
             "a drop alone flips no TCP row"
         );
         assert!(
-            !mesh_lines(&notifier)
+            !notifier
+                .lines()
                 .iter()
                 .any(|line| line.contains("reconnected")),
             "nothing is said about a drop: {:?}",
-            mesh_lines(&notifier)
+            notifier.lines()
         );
         let dropped = format!("Mesh interface {label} dropped its connection (");
         assert!(
@@ -21471,7 +21414,7 @@ mod tests {
         TransportRelay::heard_from(&mut heard_a, &hash).await;
         TransportRelay::heard_from(&mut heard_b, &hash).await;
         sleep(WATCH_SETTLE * 3).await;
-        let lines = mesh_lines(&notifier);
+        let lines = notifier.lines();
         for label in [&label_a, &label_b] {
             assert_eq!(
                 lines
@@ -21501,7 +21444,7 @@ mod tests {
         wait_for_mesh_line(&notifier, &format!("{label_b} reconnected; announced")).await;
         TransportRelay::heard_from(&mut heard_b, &hash).await;
         sleep(WATCH_SETTLE * 3).await;
-        let lines = mesh_lines(&notifier);
+        let lines = notifier.lines();
         assert_eq!(
             lines
                 .iter()
@@ -24429,7 +24372,7 @@ mod tests {
         };
         settle().await;
         assert!(
-            idle.pushed.lock().is_empty(),
+            idle.notes().is_empty(),
             "the immediate first tick is skipped"
         );
         assert!(store.get("stale-q").unwrap().is_some());
@@ -24440,7 +24383,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         {
-            let pushed = idle.pushed.lock();
+            let pushed = idle.notes();
             assert_eq!(
                 pushed
                     .iter()
@@ -24513,11 +24456,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_eq!(
-            idle.pushed
-                .lock()
-                .iter()
-                .map(|note| note.text.plain())
-                .collect::<Vec<_>>(),
+            idle.texts(),
             [format!(
                 "question stale-q from {id8} / {dest8} expired unanswered"
             )]
@@ -24559,7 +24498,7 @@ mod tests {
         assert_eq!(err.to_string(), already_closed("stale-q").to_string());
 
         assert_eq!(store.get("stale-q").unwrap(), Some(stale));
-        assert!(idle.pushed.lock().is_empty(), "nothing is announced here");
+        assert!(idle.notes().is_empty(), "nothing is announced here");
         assert!(slot.peer_inbox().drain().0.is_empty(), "nothing is filed");
     }
 
@@ -25356,7 +25295,7 @@ mod tests {
         );
 
         assert_eq!(marked.len(), 1);
-        let received = notifier.0.lock().clone();
+        let received = notifier.received().clone();
         assert_eq!(received.len(), 1, "{received:#?}");
         let line = &received[0].lines()[0];
         assert!(line.contains("presented under"), "{line}");
@@ -25455,11 +25394,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_eq!(
-            idle.pushed
-                .lock()
-                .iter()
-                .map(|note| note.text.plain())
-                .collect::<Vec<_>>(),
+            idle.texts(),
             [
                 format!("question stale-q from {id8} / {dest8} expired unanswered"),
                 format!("question fresh from {id8} / {dest8} expired unanswered"),
