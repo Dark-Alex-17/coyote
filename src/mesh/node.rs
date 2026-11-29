@@ -8692,14 +8692,14 @@ mod tests {
     use crate::mesh::rfc3339_utc;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        PeerStub, StartedRuntime, TestNode, TestNodeHandle, TransportRelay, closed_port, held_port,
-        loopback_relay, serve_as_daemon, serve_as_sink, started_runtime, started_runtime_on,
-        started_runtime_on_with, started_runtime_with, started_runtime_with_options,
-        status_round_trip,
+        PeerStub, StartedRuntime, TestNodeHandle, TransportRelay, closed_port, held_port,
+        loopback_relay, notified_slot, serve_as_daemon, serve_as_sink, started_runtime,
+        started_runtime_on, started_runtime_on_with, started_runtime_with,
+        started_runtime_with_options, status_round_trip,
     };
     use crate::mesh::test_support::{
-        RecordingIdleSink, RecordingSink, TempDir, TrustList, mesh_paths, peer_message,
-        private_config, snapshot_fixture, t_epoch,
+        RecordingIdleSink, RecordingSink, TempDir, TestNode, TestNodeAttempt, TrustList,
+        mesh_paths, peer_message, private_config, snapshot_fixture, t_epoch,
     };
     use crate::mesh::trust::KeyChange;
     #[cfg(unix)]
@@ -16645,7 +16645,6 @@ mod tests {
         } = TestNode::new("node-private-loopback-reader")
             .private(relay.port)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         assert!(runtime.rnsd_reader().is_some());
@@ -16736,17 +16735,14 @@ mod tests {
 
     #[tokio::test]
     async fn start_refuses_invalid_config_before_touching_disk() {
-        let tmp = TempDir::new("node-invalid");
-        let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
-        let config = MeshConfig {
-            interfaces: vec![],
-            ..MeshConfig::default()
-        };
-        let mut session = Session::default();
+        let TestNodeAttempt {
+            tmp,
+            session,
+            result,
+        } = TestNode::new("node-invalid").try_start().await;
+        let identity_path = mesh_paths(&tmp).identity_path;
 
-        let err = MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-            .await
+        let err = result
             .err()
             .expect("an empty interface list must be refused")
             .to_string();
@@ -16759,17 +16755,22 @@ mod tests {
 
     #[tokio::test]
     async fn start_refuses_invisible_display_name_before_touching_disk() {
-        let tmp = TempDir::new("node-invisible-name");
-        let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
-        let config = MeshConfig {
-            display_name: Some("Al\u{202E}ex".into()),
-            ..MeshConfig::default()
-        };
-        let mut session = Session::default();
+        let TestNodeAttempt {
+            tmp,
+            session,
+            result,
+        } = TestNode::new("node-invisible-name")
+            .adjust(|config| {
+                *config = MeshConfig {
+                    display_name: Some("Al\u{202E}ex".into()),
+                    ..MeshConfig::default()
+                }
+            })
+            .try_start()
+            .await;
+        let identity_path = mesh_paths(&tmp).identity_path;
 
-        let err = MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-            .await
+        let err = result
             .err()
             .expect("a display name with a bidi override must be refused")
             .to_string();
@@ -16782,22 +16783,21 @@ mod tests {
 
     #[tokio::test]
     async fn start_with_function_calling_disabled_is_refused() {
-        let tmp = TempDir::new("node-no-fc");
-        let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
-        let mut session = Session::default();
+        let TestNodeAttempt {
+            tmp,
+            session: _session,
+            result,
+        } = TestNode::new("node-no-fc")
+            .adjust(|config| *config = private_config(1))
+            .function_calling(false)
+            .try_start()
+            .await;
+        let identity_path = mesh_paths(&tmp).identity_path;
 
-        let err = MeshRuntime::start(
-            &private_config(1),
-            false,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        .err()
-        .expect("a node without function calling must be refused")
-        .to_string();
+        let err = result
+            .err()
+            .expect("a node without function calling must be refused")
+            .to_string();
 
         assert!(err.contains("function_calling_support"), "{err}");
         assert!(!tmp.path.join("cache").exists());
@@ -17020,7 +17020,6 @@ mod tests {
             ..
         } = TestNode::new("node-partial-peer")
             .private(relay.port)
-            .no_slot()
             .start()
             .await;
         let peer_slot = Arc::new(MeshSlot::default());
@@ -17048,7 +17047,6 @@ mod tests {
             .private(relay.port())
             .private(held)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let states = states_of(&runtime);
@@ -17058,9 +17056,7 @@ mod tests {
         );
         assert_eq!(states[1].0, private_label(held));
         assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
 
         let listener = socket.listen(16).unwrap();
@@ -17304,7 +17300,6 @@ mod tests {
             .private(relay.port())
             .local(local_entry(port))
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let states = states_of(&runtime);
@@ -17314,9 +17309,7 @@ mod tests {
             "{states:?}"
         );
         assert_eq!(runtime.interface_kinds(), vec!["private"]);
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
 
         let stub = restart_local_stub(&endpoint).await;
@@ -17407,7 +17400,6 @@ mod tests {
         } = TestNode::new("node-local-present")
             .local(local_entry(port))
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
 
@@ -17482,7 +17474,6 @@ mod tests {
             .private(relay.port())
             .local(local_entry(port))
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let InterfaceState::Connecting {
@@ -17495,9 +17486,7 @@ mod tests {
         assert!(names_nothing_listening(&reason, &endpoint), "{reason}");
         assert_eq!(failure.advice, DialAdvice::StartRnsd);
         let dial_line = format!("Mesh interface {label} could not dial rnsd: {reason}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
 
         let transport = runtime.transport_handle().await.unwrap();
@@ -17598,7 +17587,6 @@ mod tests {
         } = TestNode::new("node-local-drop-at-once")
             .local(local_entry(port))
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         assert_eq!(
@@ -17607,9 +17595,7 @@ mod tests {
         );
         assert_eq!(connects_told(), 1, "{:?}", info_snapshot());
         stub.await.unwrap();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
 
         wait_for_state(&runtime, 0, "the local row to report the drop", |state| {
@@ -17749,7 +17735,6 @@ mod tests {
         } = TestNode::new("node-local-reset")
             .local(local_entry(port))
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         assert_eq!(states_of(&runtime)[0].1, InterfaceState::Connected);
@@ -18034,7 +18019,6 @@ mod tests {
             .private(relay_a.port)
             .private(late_port)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let states = states_of(&runtime);
@@ -18043,9 +18027,7 @@ mod tests {
             (private_label(relay_a.port), InterfaceState::Connected)
         );
         assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime).unwrap();
 
         let relay_b = TransportRelay::start_on(late_port).await;
@@ -18061,7 +18043,6 @@ mod tests {
             ..
         } = TestNode::new("node-late-traffic-peer")
             .private(late_port)
-            .no_slot()
             .start()
             .await;
         let peer_slot = Arc::new(MeshSlot::default());
@@ -18742,7 +18723,6 @@ mod tests {
             .private(relay.port())
             .private(closed)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         assert!(is_retrying(&states_of(&runtime)[1].1));
@@ -18884,7 +18864,6 @@ mod tests {
             .private(relay.port())
             .private(held)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         assert_eq!(runtime.interface_kinds(), vec!["private"]);
@@ -19062,13 +19041,10 @@ mod tests {
             .private(relay.port())
             .private(held)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         assert!(is_retrying(&states_of(&runtime)[1].1));
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let info_before = crate::testing::info_snapshot().len();
         let warn_before = warn_snapshot().len();
@@ -19154,7 +19130,6 @@ mod tests {
             .private(relay.port())
             .private(held)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let (started_at, hash8) = {
@@ -19165,9 +19140,7 @@ mod tests {
             )
         };
         assert!(started_at.is_some(), "the start announce sets the floor");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let before = crate::testing::debug_snapshot().len();
 
@@ -19409,13 +19382,10 @@ mod tests {
             .private(relay.port())
             .private(held)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let hash8 = short(&runtime.destination_hash().await).to_string();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let before = crate::testing::debug_snapshot().len();
 
@@ -19815,9 +19785,7 @@ mod tests {
                     .await
                     .unwrap();
             let hash = runtime.destination_hash().await;
-            let slot = Arc::new(MeshSlot::default());
-            let notifier = Arc::new(RecordingSink::default());
-            slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+            let (slot, notifier) = notified_slot();
             if watched {
                 slot.install(runtime.clone()).unwrap();
             }
@@ -20366,16 +20334,13 @@ mod tests {
             .private(relay_a.port)
             .private(late_port)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         assert!(is_retrying(&states_of(&runtime)[1].1));
         let hash = runtime.destination_hash().await;
         let hash8 = short(&hash).to_string();
         let late_label = private_label(late_port);
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let before = debug_snapshot().len();
         // Let the client fail a few attempts first: attempts that fail before the first
@@ -20444,13 +20409,10 @@ mod tests {
         } = TestNode::new("node-relay-restart-silent")
             .private(port)
             .adjust(|config| config.announce = false)
-            .no_slot()
             .start()
             .await;
         let hash8 = short(&runtime.destination_hash().await).to_string();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let before = debug_snapshot().len();
         sleep(Duration::from_millis(2500)).await;
@@ -20609,9 +20571,7 @@ mod tests {
             ] {
                 let started = started_runtime_with(tag, |config| config.announce = announce).await;
                 let runtime = started.runtime.clone();
-                let slot = Arc::new(MeshSlot::default());
-                let notifier = Arc::new(RecordingSink::default());
-                slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+                let (slot, notifier) = notified_slot();
                 slot.install(runtime.clone()).unwrap();
                 let hash8 = short(&runtime.current_destination_hash()).to_string();
                 let before = debug_snapshot().len();
@@ -20659,9 +20619,7 @@ mod tests {
             install_log_collector();
             let started = started_runtime("node-upstream-move-budget").await;
             let runtime = started.runtime.clone();
-            let slot = Arc::new(MeshSlot::default());
-            let notifier = Arc::new(RecordingSink::default());
-            slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+            let (slot, notifier) = notified_slot();
             slot.install(runtime.clone()).unwrap();
             let hash8 = short(&runtime.current_destination_hash()).to_string();
             let mut reconnects = GreetingBudget::default();
@@ -20790,6 +20748,7 @@ mod tests {
             } = TestNode::new("node-reconnect-line-silent")
                 .private(port)
                 .adjust(|config| config.announce = false)
+                .installed()
                 .start()
                 .await;
             sleep(Duration::from_millis(2500)).await;
@@ -21201,7 +21160,6 @@ mod tests {
             .private(port)
             .private(late_port)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let cache_dir = mesh_paths(&tmp).cache_dir;
@@ -21211,9 +21169,7 @@ mod tests {
         let states = states_of(&runtime);
         assert_eq!(states[0], (label.clone(), InterfaceState::Connected));
         assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let WatchedInterface::Tcp { status, .. } = &runtime.watched_interfaces()[0] else {
             panic!("the first relay is a TCP client");
@@ -21313,9 +21269,7 @@ mod tests {
         let states = states_of(&runtime);
         assert_eq!(states[0], (label.clone(), InterfaceState::Connected));
         assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let before = debug_snapshot().len();
 
@@ -21359,7 +21313,6 @@ mod tests {
             .private(late_a)
             .private(late_b)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let states = states_of(&runtime);
@@ -21370,9 +21323,7 @@ mod tests {
         let hash8 = short(&hash).to_string();
         let label_a = private_label(late_a);
         let label_b = private_label(late_b);
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let before = debug_snapshot().len();
         sleep(WATCH_SETTLE * 2).await;
@@ -21470,7 +21421,6 @@ mod tests {
             .private(held)
             .adjust(|config| config.announce = false)
             .options(short_connect())
-            .no_slot()
             .start()
             .await;
         let hash8 = {
@@ -21478,9 +21428,7 @@ mod tests {
             assert!(state.last_announce.is_none());
             short(&state.hash.to_hex_string()).to_string()
         };
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
         let before = crate::testing::debug_snapshot().len();
 
@@ -21524,6 +21472,7 @@ mod tests {
             .private(relay.port())
             .private(held)
             .options(short_connect())
+            .installed()
             .start()
             .await;
         let warn_before = warn_snapshot().len();
@@ -21578,7 +21527,6 @@ mod tests {
             ..
         } = TestNode::new("node-join")
             .private(addr.port())
-            .no_slot()
             .start()
             .await;
 
@@ -21610,7 +21558,6 @@ mod tests {
             ..
         } = TestNode::new("node-persist-peers")
             .private(addr.port())
-            .no_slot()
             .start()
             .await;
         let peers_path = mesh_cache_dir(&mesh_paths(&tmp).cache_dir).join("peers.json");
@@ -21660,7 +21607,6 @@ mod tests {
             ..
         } = TestNode::new("node-persist-peers-off-worker")
             .private(addr.port())
-            .no_slot()
             .start()
             .await;
         let peers_path = mesh_cache_dir(&mesh_paths(&tmp).cache_dir).join("peers.json");
@@ -22837,7 +22783,6 @@ mod tests {
         } = TestNode::new("node-install-limits")
             .private(addr.port())
             .adjust(|config| config.peer_max_messages_per_hour = 3)
-            .no_slot()
             .start()
             .await;
         assert_eq!(runtime.peer_limits().messages_per_hour, 3);
@@ -22898,7 +22843,6 @@ mod tests {
             ..
         } = TestNode::new("node-teardown")
             .private(addr.port())
-            .no_slot()
             .start()
             .await;
         let cache_dir = mesh_paths(&tmp).cache_dir;
@@ -22938,7 +22882,6 @@ mod tests {
             ..
         } = TestNode::new("node-identity-lock")
             .private(addr.port())
-            .no_slot()
             .start()
             .await;
         let identity_path = mesh_paths(&tmp).identity_path;
@@ -25213,9 +25156,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_change_noted_after_install_reaches_the_slots_sink() {
         let started = started_runtime("node-install-key-change").await;
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(started.runtime.clone()).unwrap();
         let now = SystemTime::now();
         let origin = [9u8; NAME_HASH_LEN];
@@ -26728,7 +26669,6 @@ mod tests {
         } = TestNode::new("node-interop")
             .private(port)
             .adjust(|config| config.display_name = Some("Alex".to_string()))
-            .no_slot()
             .start()
             .await;
         let a_hash = node_a.destination_hash().await;

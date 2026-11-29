@@ -19,12 +19,13 @@ use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
 pub(crate) use super::node::LAN_SILENT_NOTE;
 use super::node::MeshPaths;
+#[cfg(unix)]
+use super::node::MeshSlot;
 #[cfg(all(test, unix))]
 pub(crate) use super::node::RecordingEnvoy;
 #[cfg(unix)]
 use super::node::arm_destination_caps;
-#[cfg(unix)]
-use super::node::{MeshRuntime, MeshSlot, NodeOptions};
+use super::node::{MeshRuntime, NodeOptions};
 use super::notify::{NotificationSink, RenderedNotification};
 use super::peers::PeerTable;
 #[cfg(unix)]
@@ -70,7 +71,6 @@ use super::trust::{KnockProof, LiveMesh, TrustStore};
 use super::upstream::InterfaceTransitions;
 use super::{mesh_config_dir, rfc3339_utc};
 use crate::config::MeshConfig;
-#[cfg(unix)]
 use crate::config::Session;
 use crate::config::mesh_config::{MeshBrief, MeshInterface};
 use crate::config::todo::TodoList;
@@ -1699,29 +1699,48 @@ async fn started_runtime_as(
     }
 }
 
-/// A node a test starts the way the REPL does, under a fresh `TempDir` laid out by
-/// `mesh_paths`, with function calling on. `new` begins from `MeshConfig::default()`
-/// with no interfaces; `private` and `local` append to them in call order.
+/// A slot that hands its lines to the returned sink and holds no runtime yet.
 #[cfg(unix)]
+pub(crate) fn notified_slot() -> (Arc<MeshSlot>, Arc<RecordingSink>) {
+    let slot = Arc::new(MeshSlot::default());
+    let notifier = Arc::new(RecordingSink::default());
+    slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+    (slot, notifier)
+}
+
+/// A node a test starts under a fresh `TempDir` laid out by `mesh_paths`, with function
+/// calling on unless told otherwise. `new` begins from `MeshConfig::default()` with no
+/// interfaces; `private` and `local` append to them in call order.
 pub(crate) struct TestNode {
     tag: String,
     config: MeshConfig,
+    function_calling: bool,
     options: NodeOptions,
-    install: bool,
+    #[cfg(unix)]
+    installed: bool,
 }
 
-/// A started `TestNode`. Unless the builder was told `no_slot`, `slot` holds `runtime`
-/// and hands its lines to `notifier`.
+/// What `TestNode::try_start` leaves: the outcome of the start and the session and
+/// `TempDir` it ran against.
+pub(crate) struct TestNodeAttempt {
+    pub(crate) result: anyhow::Result<Arc<MeshRuntime>>,
+    pub(crate) session: Session,
+    pub(crate) tmp: TempDir,
+}
+
+/// A started `TestNode`. `slot` hands its lines to `notifier`, and holds `runtime` only
+/// when the builder was told `installed`.
 #[cfg(unix)]
 pub(crate) struct TestNodeHandle {
-    pub(crate) tmp: TempDir,
-    pub(crate) session: Session,
+    // Fields drop in declaration order, so the handle lets go of the node before
+    // `TempDir::drop` removes its directory.
     pub(crate) runtime: Arc<MeshRuntime>,
     pub(crate) slot: Arc<MeshSlot>,
     pub(crate) notifier: Arc<RecordingSink>,
+    pub(crate) session: Session,
+    pub(crate) tmp: TempDir,
 }
 
-#[cfg(unix)]
 impl TestNode {
     pub(crate) fn new(tag: &str) -> Self {
         Self {
@@ -1730,12 +1749,15 @@ impl TestNode {
                 interfaces: Vec::new(),
                 ..MeshConfig::default()
             },
+            function_calling: true,
             options: NodeOptions::default(),
-            install: true,
+            #[cfg(unix)]
+            installed: false,
         }
     }
 
     /// Appends a `private` relay on `127.0.0.1:port`.
+    #[cfg(unix)]
     pub(crate) fn private(mut self, port: u16) -> Self {
         self.config.interfaces.push(MeshInterface::Private {
             host: "127.0.0.1".to_string(),
@@ -1745,7 +1767,12 @@ impl TestNode {
     }
 
     /// Appends `entry`, a `local` rnsd interface.
+    #[cfg(unix)]
     pub(crate) fn local(mut self, entry: MeshInterface) -> Self {
+        assert!(
+            matches!(entry, MeshInterface::Local { .. }),
+            "TestNode::local takes a local interface, not {entry:?}"
+        );
         self.config.interfaces.push(entry);
         self
     }
@@ -1756,42 +1783,61 @@ impl TestNode {
         self
     }
 
+    #[cfg(unix)]
     pub(crate) fn options(mut self, options: NodeOptions) -> Self {
         self.options = options;
         self
     }
 
-    /// Leaves the handle's slot empty and without a notifier, for a test that inspects
-    /// the node before installing it or wires the slot its own way.
-    pub(crate) fn no_slot(mut self) -> Self {
-        self.install = false;
+    pub(crate) fn function_calling(mut self, support: bool) -> Self {
+        self.function_calling = support;
         self
     }
 
-    pub(crate) async fn start(self) -> TestNodeHandle {
+    /// Installs the started node in the handle's slot.
+    #[cfg(unix)]
+    pub(crate) fn installed(mut self) -> Self {
+        self.installed = true;
+        self
+    }
+
+    pub(crate) async fn try_start(self) -> TestNodeAttempt {
         let tmp = TempDir::new(&self.tag);
         let mut session = Session::default();
-        let runtime = MeshRuntime::start(
+        let result = MeshRuntime::start(
             &self.config,
-            true,
+            self.function_calling,
             &mut session,
             mesh_paths(&tmp),
             self.options,
         )
-        .await
-        .unwrap();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        if self.install {
-            slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        .await;
+        TestNodeAttempt {
+            result,
+            session,
+            tmp,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn start(self) -> TestNodeHandle {
+        let installed = self.installed;
+        let TestNodeAttempt {
+            result,
+            session,
+            tmp,
+        } = self.try_start().await;
+        let runtime = result.unwrap();
+        let (slot, notifier) = notified_slot();
+        if installed {
             slot.install(runtime.clone()).unwrap();
         }
         TestNodeHandle {
-            tmp,
-            session,
             runtime,
             slot,
             notifier,
+            session,
+            tmp,
         }
     }
 }
