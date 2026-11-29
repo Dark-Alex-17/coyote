@@ -1454,51 +1454,49 @@ fn yaml_memory_default_hits(label: &str, text: &str, expected: &[(&str, String)]
 /// The `envoy_memory:` block of a config yaml as key to (line, value as a code span,
 /// comment with the comment-only lines wrapped under it).
 fn envoy_memory_yaml(label: &str, text: &str) -> BTreeMap<String, (usize, String, String)> {
-    let lines: Vec<(usize, &str)> = text.lines().enumerate().map(|(i, l)| (i + 1, l)).collect();
+    let lines: Vec<&str> = text.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
     let start = lines
         .iter()
-        .position(|(_, line)| line.trim_start().starts_with("envoy_memory:"))
+        .position(|line| line.trim_start().starts_with("envoy_memory:"))
         .unwrap_or_else(|| panic!("{label} has no `envoy_memory:` block"));
-    let head = indent(lines[start].1);
+    let head = indent(lines[start]);
     let mut entries: BTreeMap<String, (usize, String, String)> = BTreeMap::new();
-    let mut last: Option<String> = None;
-    for (number, line) in lines[start + 1..]
-        .iter()
-        .take_while(|(_, line)| indent(line) > head)
-    {
-        if let Some(wrapped) = line.trim_start().strip_prefix('#') {
-            if let Some(entry) = last.as_ref().and_then(|key| entries.get_mut(key)) {
-                entry.2.push(' ');
-                entry.2.push_str(wrapped.trim());
-            }
+    for at in (start + 1..lines.len()).take_while(|&at| indent(lines[at]) > head) {
+        let line = lines[at];
+        if line.trim_start().starts_with('#') {
             continue;
         }
         let Some((key, rest)) = line.trim().split_once(':') else {
             continue;
         };
-        let (value, comment) = rest.split_once('#').unwrap_or((rest, ""));
+        let value = rest.split_once('#').map_or(rest, |(value, _)| value);
         entries.insert(
             key.to_string(),
             (
-                *number,
+                at + 1,
                 format!("`{}`", value.trim()),
-                comment.trim().to_string(),
+                wrapped_comment(&lines, at).unwrap_or_default(),
             ),
         );
-        last = Some(key.to_string());
     }
     entries
 }
 
 /// The comment on the first `key:` line of a config yaml that has one, the comment-only
-/// lines wrapped under it (`#` in the same column) joined on, with its 1-based line.
+/// lines wrapped under it joined on, with its 1-based line.
 fn yaml_comment(text: &str, key: &str) -> Option<(usize, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let prefix = format!("{key}:");
     let at = lines
         .iter()
         .position(|line| line.trim_start().starts_with(&prefix) && line.contains('#'))?;
+    Some((at + 1, wrapped_comment(&lines, at)?))
+}
+
+/// The comment on `lines[at]` with the comment-only lines wrapped under it (`#` in the
+/// same column) joined on, or `None` when the line carries no comment.
+fn wrapped_comment(lines: &[&str], at: usize) -> Option<String> {
     let column = lines[at].find('#')?;
     let wrapped = lines[at + 1..].iter().take_while(|line| {
         line.find('#')
@@ -1509,18 +1507,31 @@ fn yaml_comment(text: &str, key: &str) -> Option<(usize, String)> {
         .map(|line| line[column + 1..].trim())
         .collect::<Vec<_>>()
         .join(" ");
-    Some((at + 1, comment))
+    Some(comment)
 }
 
-/// The two timer keys as (key, floor, refusal): the floor is the shortest built-in
-/// deadline the key raises, and the refusal is what `MeshConfig::validate` says of a value
-/// under it, the value spelt `<value>` as the Configuration page quotes it.
+/// The two timer keys with their floor, the shortest built-in deadline the key raises.
+fn timer_floors() -> [(&'static str, u64); 2] {
+    [
+        ("request_timeout_secs", PEER_REQUEST_TIMEOUT.as_secs()),
+        ("link_timeout_secs", DEFAULT_LINK_TIMEOUT.as_secs()),
+    ]
+}
+
+/// The two timer keys as (key, floor, refusal), the refusal being what
+/// `MeshConfig::validate` says of a value under the floor, the value spelt `<value>` as
+/// the Configuration page quotes it.
 fn timer_refusals() -> [(&'static str, u64, String); 2] {
-    let enabled = MeshConfig {
-        enabled: true,
-        ..Default::default()
-    };
-    let refusal = |key: &str, config: MeshConfig| {
+    timer_floors().map(|(key, floor)| {
+        let mut config = MeshConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        match key {
+            "request_timeout_secs" => config.request_timeout_secs = Some(0),
+            "link_timeout_secs" => config.link_timeout_secs = Some(0),
+            other => panic!("{other} is not a timer key"),
+        }
         let error = config
             .validate(true)
             .expect_err("a timer of 0 is under its floor")
@@ -1528,32 +1539,8 @@ fn timer_refusals() -> [(&'static str, u64, String); 2] {
         let rest = error
             .strip_prefix(&format!("mesh.{key} is 0, "))
             .unwrap_or_else(|| panic!("validate refuses {key}: 0 in other words: {error}"));
-        format!("mesh.{key} is <value>, {rest}")
-    };
-    [
-        (
-            "request_timeout_secs",
-            PEER_REQUEST_TIMEOUT.as_secs(),
-            refusal(
-                "request_timeout_secs",
-                MeshConfig {
-                    request_timeout_secs: Some(0),
-                    ..enabled.clone()
-                },
-            ),
-        ),
-        (
-            "link_timeout_secs",
-            DEFAULT_LINK_TIMEOUT.as_secs(),
-            refusal(
-                "link_timeout_secs",
-                MeshConfig {
-                    link_timeout_secs: Some(0),
-                    ..enabled
-                },
-            ),
-        ),
-    ]
+        (key, floor, format!("mesh.{key} is <value>, {rest}"))
+    })
 }
 
 /// `label:line: ...` for each timer key whose Keys row in `page` does not end on the range
@@ -1564,7 +1551,7 @@ fn timer_range_hits(label: &str, page: &str) -> Vec<String> {
         .flat_map(|table| table.rows)
         .collect();
     let mut hits = Vec::new();
-    for (key, floor, _) in timer_refusals() {
+    for (key, floor) in timer_floors() {
         let name = format!("`{key}`");
         let range = format!("{floor} to {MAX_TIMEOUT_SECS} when enabled");
         match rows.iter().find(|(_, cells)| cells.first() == Some(&name)) {
@@ -1582,7 +1569,7 @@ fn timer_range_hits(label: &str, page: &str) -> Vec<String> {
 /// floor as refused and end on the range `validate` accepts.
 fn timer_comment_hits(label: &str, text: &str) -> Vec<String> {
     let mut hits = Vec::new();
-    for (key, floor, _) in timer_refusals() {
+    for (key, floor) in timer_floors() {
         let Some((line, comment)) = yaml_comment(text, key) else {
             hits.push(format!("{label}: no commented `{key}:` line"));
             continue;
@@ -1642,32 +1629,31 @@ fn presence_line_hits(label: &str, note: &str) -> Vec<String> {
     hits
 }
 
-/// `label: ...` unless the `Trust is one of` sentence of `section` lists exactly the
-/// `TRUST_LABELS`.
+/// `label: ...` unless the `Trust is one of` sentence of `section` lists each of the
+/// `TRUST_LABELS` exactly once and nothing else.
 fn trust_label_list_hits(label: &str, section: &str) -> Vec<String> {
     let lead = "Trust is one of ";
     let flat = flat(section);
     let Some((_, rest)) = flat.split_once(lead) else {
         return vec![format!("{label}: does not say {lead:?}")];
     };
-    let listed: BTreeSet<&str> = rest
+    let mut listed: Vec<&str> = rest
         .split(';')
         .next()
         .unwrap_or_default()
         .split(", ")
         .map(|cell| unbacktick(cell).unwrap_or(cell))
         .collect();
-    let labels: BTreeSet<&str> = TRUST_LABELS.into_iter().collect();
-    let mut hits = Vec::new();
-    for missing in labels.difference(&listed) {
-        hits.push(format!("{label}: the trust labels leave out `{missing}`"));
+    listed.sort_unstable();
+    let mut labels = TRUST_LABELS.to_vec();
+    labels.sort_unstable();
+    if listed == labels {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{label}: the trust labels are {listed:?}, but trust_label prints {labels:?}"
+        )]
     }
-    for extra in listed.difference(&labels) {
-        hits.push(format!(
-            "{label}: the trust labels name `{extra}`, which trust_label never prints"
-        ));
-    }
-    hits
 }
 
 /// `label: ...` unless a row of the first text sample in `section` names its user as the
@@ -1713,7 +1699,20 @@ fn interface_states() -> Vec<String> {
         InterfaceState::Disconnected { reason: reason() },
     ]
     .iter()
-    .map(ToString::to_string)
+    .map(|state| match state {
+        // Every row spelt out with no `_` arm, so a new variant stops this compiling until
+        // the list above builds it too.
+        InterfaceState::Connected
+        | InterfaceState::Unreachable { retrying: true, .. }
+        | InterfaceState::Unreachable {
+            retrying: false, ..
+        }
+        | InterfaceState::Connecting { dial_failure: None }
+        | InterfaceState::Connecting {
+            dial_failure: Some(_),
+        }
+        | InterfaceState::Disconnected { .. } => state.to_string(),
+    })
     .collect()
 }
 
@@ -2676,10 +2675,20 @@ fn the_people_list_section_names_every_trust_label_the_code_prints() {
         trust_label_list_hits("fixture", &sentence),
         Vec::<String>::new()
     );
-    let last = TRUST_LABELS[TRUST_LABELS.len() - 1];
+    let mut labels = TRUST_LABELS.to_vec();
+    labels.sort_unstable();
+    let first = TRUST_LABELS[0];
+    let mut doubled = labels.clone();
+    doubled.push(first);
+    doubled.sort_unstable();
     assert_eq!(
-        trust_label_list_hits("fixture", &sentence.replace(&format!(", `{last}`"), "")),
-        [format!("fixture: the trust labels leave out `{last}`")]
+        trust_label_list_hits(
+            "fixture",
+            &sentence.replacen(&format!("`{first}`"), &format!("`{first}`, `{first}`"), 1)
+        ),
+        [format!(
+            "fixture: the trust labels are {doubled:?}, but trust_label prints {labels:?}"
+        )]
     );
 
     let Some(wiki) = wiki_dir() else { return };
@@ -2729,10 +2738,8 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
         "the pages say `a minute of slack`; reword them and this pin with the slack"
     );
     let slack = "a minute of slack".to_string();
-    let within = [
-        "Brand-new sessions appear within an hour".to_string(),
-        "known sessions are reachable at once".to_string(),
-    ];
+    let new_sessions = "Brand-new sessions appear within an hour".to_string();
+    let known_sessions = "known sessions are reachable at once".to_string();
     let pages = [
         ("Hooks.md", vec![format!("or every {HEARTBEAT_SECS} s")]),
         (
@@ -2745,19 +2752,20 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
         ),
         (
             "Mesh.md",
-            [
-                vec!["one peer heartbeat (an hour)".to_string()],
-                within.to_vec(),
-            ]
-            .concat(),
+            vec![
+                "one peer heartbeat (an hour)".to_string(),
+                new_sessions.clone(),
+                known_sessions.clone(),
+            ],
         ),
         (
             "Mesh-Deployment.md",
-            [
-                vec!["No peers after an hour".to_string(), slack.clone()],
-                within.to_vec(),
-            ]
-            .concat(),
+            vec![
+                "No peers after an hour".to_string(),
+                slack.clone(),
+                new_sessions,
+                known_sessions,
+            ],
         ),
         ("Mesh-Platform-Support.md", vec![slack]),
     ];
@@ -2803,7 +2811,7 @@ fn the_configuration_page_quotes_the_timer_refusals_ranges_and_deadlines_the_cod
     assert_phrase_fixture(&refusals);
     assert_phrase_fixture(&deadlines);
     let mut keys = String::from("| Key | Valid |\n|---|---|\n");
-    for (key, floor, _) in timer_refusals() {
+    for (key, floor) in timer_floors() {
         keys.push_str(&format!(
             "| `{key}` | {floor} to {MAX_TIMEOUT_SECS} when enabled |\n"
         ));
@@ -2834,9 +2842,9 @@ fn the_configuration_page_quotes_the_timer_refusals_ranges_and_deadlines_the_cod
 
 #[test]
 fn the_timer_comments_name_the_floor_and_range_the_code_enforces() {
-    let fixture: String = timer_refusals()
+    let fixture: String = timer_floors()
         .iter()
-        .map(|(key, floor, _)| {
+        .map(|(key, floor)| {
             format!(
                 "  {key}: null  # never lowers the deadline, so under {floor} is refused (default: null; {floor} to {MAX_TIMEOUT_SECS})\n"
             )
@@ -2877,11 +2885,19 @@ fn the_commands_and_deployment_pages_quote_the_interface_states_config_show_prin
     let states = interface_states();
     let page = states.join("\n\n");
     assert_eq!(phrase_hits("fixture", &page, &states), Vec::<String>::new());
-    let lost = &states[states.len() - 1];
-    assert_eq!(
-        phrase_hits("fixture", &page.replace(lost, "gone"), &states),
-        [format!("fixture: does not say {lost:?}")]
-    );
+    // `connected` and `connecting` begin other rows, so dropping either alone leaves it
+    // said.
+    let begins_another = |state: &str| {
+        states
+            .iter()
+            .any(|other| other != state && other.starts_with(state))
+    };
+    for state in states.iter().filter(|state| !begins_another(state)) {
+        assert_eq!(
+            phrase_hits("fixture", &page.replace(state, "gone"), &states),
+            [format!("fixture: does not say {state:?}")]
+        );
+    }
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();

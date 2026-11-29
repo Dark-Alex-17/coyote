@@ -15,11 +15,11 @@
 //!
 //! There is no lib target, so the code side of each check is read from the repo's text:
 //! the REPL `COMMANDS` table, `interface_warnings` and `interface_row` in `src/repl/mesh.rs`,
-//! the failure texts in `src/mesh/node.rs`, the empty-`interfaces` and
-//! `propagation_nodes` bails in `src/config/mesh_config.rs`, the yaml twins
-//! (`assets/config-template.yaml`, `config.example.yaml`), `scripts/mesh-relay.{sh,ps1}`,
-//! the `Dockerfile`, the README and the propagation node's README. The assertions that
-//! read only the repo run on every `cargo test`, ahead of each test's wiki gate.
+//! the failure texts in `src/mesh/node.rs`, the empty-`interfaces` and `propagation_nodes`
+//! bails in `src/config/mesh_config.rs`, the yaml twins (`assets/config-template.yaml`,
+//! `config.example.yaml`), `scripts/mesh-relay.{sh,ps1}`, the `Dockerfile`, the README and
+//! the propagation node's README. The assertions that read only the repo run on every
+//! `cargo test`, ahead of each test's wiki gate.
 //! Two rules read the mesh documentation's prose on its own, fenced code and code spans
 //! set aside: every prose line is ASCII, and none spells planning vocabulary.
 
@@ -611,8 +611,8 @@ fn the_mesh_page_and_the_readme_mesh_section_lead_with_the_scope_expansion() {
 /// segment ends at `/`, a backtick, a space, `)`, `,`, `;` or the line end, so a shortened
 /// hash followed by sentence punctuation is quoted WITHOUT that punctuation in the hit; the
 /// full lowercase hash in the same positions is never a hit; and a placeholder is never a
-/// hit. The wiki itself exercises the `<inbox_dir>` spelling (the
-/// `Mesh-Configuration.md` `inbox_dir` paragraph), so that marker is not a dead branch.
+/// hit. The wiki itself exercises the `<inbox_dir>` spelling (the `Mesh-Configuration.md`
+/// `inbox_dir` paragraph), so that marker is not a dead branch.
 #[test]
 fn every_root_spelling_and_segment_terminator_judges_the_peer_segment_alike() {
     let Some(wiki) = wiki_dir() else { return };

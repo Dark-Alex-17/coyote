@@ -364,7 +364,7 @@ impl MeshConfig {
             .filter(|interface| matches!(interface, MeshInterface::Local { .. }))
             .count();
         if local_count > 1 {
-            bail!("{LOCAL_LISTED_TWICE}");
+            bail!(LOCAL_LISTED_TWICE);
         }
         if let Some(about) = &self.about {
             let n = about.chars().count();
@@ -561,14 +561,14 @@ impl TryFrom<RawMeshInterface> for MeshInterface {
             }
             "local" => {
                 if host.is_some() {
-                    bail!("{LOCAL_TAKES_NO_HOST}");
+                    bail!(LOCAL_TAKES_NO_HOST);
                 }
                 if port == Some(0) {
                     bail!("port 0 is out of range; use 1-65535");
                 }
                 let instance = instance.map(|name| name.trim().to_owned());
                 if instance.as_deref().is_some_and(str::is_empty) {
-                    bail!("{LOCAL_EMPTY_INSTANCE}");
+                    bail!(LOCAL_EMPTY_INSTANCE);
                 }
                 Ok(Self::Local { port, instance })
             }
