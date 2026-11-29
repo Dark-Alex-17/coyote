@@ -8,6 +8,10 @@
 //!
 //! Unix only, like the script. Without `bash` on PATH the tests print `skipping:`;
 //! `COYOTE_TEST_BASH` names another interpreter to run them under.
+//!
+//! Most scenarios are rows of `CASES`. A row cannot hold the 127.0.0.1:4242 lock with a
+//! live listener across its runs, nor change the HOME between runs; the tests that need
+//! either stay hand-written.
 #![cfg(unix)]
 
 mod support;
@@ -801,6 +805,8 @@ fn a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials() {
 /// atomically and owner-only, and restarts the running service so it dials it; a second
 /// relay replaces the stanza, leaving the file as a fresh run with that relay writes it;
 /// the same relay again changes nothing and restarts nothing.
+/// Not a row: it holds the 4242 lock and its own listener across all four runs, and
+/// compares the file with one a second, fresh HOME writes.
 #[test]
 fn relay_on_the_scripts_own_config_replaces_the_stanza_and_restarts_the_linux_service() {
     let bash = pinned_bash_or_skip!();
@@ -907,6 +913,7 @@ fn relay_on_the_scripts_own_config_replaces_the_stanza_and_restarts_the_linux_se
 /// The macOS twin: the loaded agent whose plist did not change is restarted in place with
 /// `launchctl kickstart -k`; with `--no-service` the stanza is still added and the run says
 /// how to restart instead.
+/// Not a row: it holds the 4242 lock and its own listener across all three runs.
 #[test]
 fn relay_on_the_scripts_own_config_kickstarts_the_agent_or_says_how_to_restart() {
     let bash = pinned_bash_or_skip!();
@@ -1354,6 +1361,8 @@ fn the_venv_follows_coyote_config_dir_then_xdg_then_the_per_os_default() {
 /// script gives up after the (overridden) timeout with exit 3, names the port and the
 /// journal command, prints the config dir the unit passes and the journal tail, and
 /// leaves the unit it wrote in place.
+/// Not a row: it holds the 4242 lock for the whole run so nothing else can open the
+/// port while it waits for the listener that never comes.
 #[cfg(target_os = "linux")]
 #[test]
 fn exit_3_names_the_port_and_the_journal_when_the_listener_never_comes_up() {
@@ -1426,6 +1435,8 @@ fn exit_3_names_the_port_and_the_journal_when_the_listener_never_comes_up() {
 /// port is open anyway the operator is warned that something else holds it; on the
 /// next run the now-active service is left alone; an active service whose unit text
 /// just changed is restarted after the daemon-reload so the new unit takes effect.
+/// Not a row: it holds the 4242 lock and its own listener across all three runs, and
+/// changes the HOME between them (a new `systemctl` stand-in, a stale unit).
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unchanged_service_is_left_alone_a_changed_unit_is_restarted_and_a_squatter_warned_about() {
@@ -1624,6 +1635,8 @@ fn a_darwin_dry_run_over_a_stale_plist_and_a_loaded_agent_announces_the_reload()
 /// launchd cannot reload it in place, the agent is booted out, the script waits until
 /// `launchctl print` no longer finds it, and the new plist is bootstrapped. The firewall
 /// pointer follows the first bootstrap and no other run.
+/// Not a row: it holds the 4242 lock and its own listener across all three runs, and
+/// changes the HOME before the last one (a second rnsd under `bin2`).
 #[test]
 fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_unloads_it() {
     let bash = pinned_bash_or_skip!();
@@ -1923,6 +1936,8 @@ fn a_darwin_stale_plist_whose_agent_is_not_loaded_is_bootstrapped_without_a_boot
 /// The unload poll is twenty 0.25 s steps, so the 21st `launchctl print` after `bootout`
 /// is the last one allowed to still find the agent gone: an unload seen there is
 /// bootstrapped (five seconds in), one probe later the script gives up with exit 3.
+/// Not a row: it changes the HOME between runs (rewrites the plist and `unload.after`)
+/// and bounds the first run's elapsed time, which a row only records for its last run.
 #[test]
 fn the_unload_poll_bootstraps_on_its_last_allowed_probe_and_gives_up_one_later() {
     let bash = pinned_bash_or_skip!();
@@ -2327,6 +2342,8 @@ fn an_older_rnsd_of_unknown_owner_is_kept_with_a_warning_and_a_newer_one_earns_o
 /// The agent is bootstrapped and nothing listens: before exit 3 the run says which
 /// config the agent passes, prints the last 10 lines of the launchd log and the
 /// daemon's own `Configuration loaded from` line when the log has one.
+/// Not a row: it holds the 4242 lock for the whole run so nothing else can open the
+/// port while it waits for the listener that never comes.
 #[test]
 fn the_readiness_failure_names_the_config_dir_and_the_log_tail() {
     let bash = pinned_bash_or_skip!();
@@ -2456,6 +2473,8 @@ fn wiki_section(page: &str, heading: &str) -> String {
 /// is the bare `type: local` entry with no `private`/`host`/`port` left in it. With
 /// `--relay HOST:PORT` the only added lines are the page's second fenced block. The
 /// script-side checks run on every run; the page comparison needs `COYOTE_WIKI_DIR`.
+/// Not a row: it compares the plan with the wiki page named by `COYOTE_WIKI_DIR` and
+/// the relay plan's config lines with the plain plan's.
 #[test]
 fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line() {
     let bash = pinned_bash_or_skip!();
