@@ -1483,11 +1483,19 @@ fn prose_outside_code_refuses_an_unclosed_fence() {
     prose_outside_code("before\n```\nx\u{b2} \u{2014}\nafter");
 }
 
-/// Non-ASCII characters in prose outside code, task or plan ids and planning
-/// vocabulary in `text`, each as one line naming `label`.
-fn planning_hits(label: &str, text: &str) -> Vec<String> {
+/// Non-ASCII characters, task or plan ids and planning vocabulary in
+/// `text`, each as one line naming `label`. With `skip_code` the ASCII scan
+/// reads only the prose outside markdown code; source and YAML comments
+/// are not markdown, so their callers pass false and every character
+/// counts.
+fn planning_hits(label: &str, text: &str, skip_code: bool) -> Vec<String> {
     let mut hits = Vec::new();
-    for (i, line) in prose_outside_code(text).lines().enumerate() {
+    let scanned = if skip_code {
+        prose_outside_code(text)
+    } else {
+        text.to_string()
+    };
+    for (i, line) in scanned.lines().enumerate() {
         if let Some(c) = line.chars().find(|c| !c.is_ascii()) {
             hits.push(format!("{label} line {}: U+{:04X}", i + 1, c as u32));
         }
@@ -1509,7 +1517,7 @@ fn planning_hits(label: &str, text: &str) -> Vec<String> {
 
 /// [`planning_hits`] plus release narration in `text`.
 fn voice_hits(label: &str, text: &str) -> Vec<String> {
-    let mut hits = planning_hits(label, text);
+    let mut hits = planning_hits(label, text, true);
     for word in words(text) {
         if CHANGELOG_WORDS.contains(&word.as_str()) {
             hits.push(format!("{label}: the word {word:?}"));
@@ -1571,6 +1579,7 @@ fn comments_carry_no_planning_vocabulary() {
         hits.extend(planning_hits(
             &format!("tests/{file} comments"),
             &comments.join("\n"),
+            false,
         ));
     }
     for (label, yaml) in [
@@ -1588,9 +1597,27 @@ fn comments_carry_no_planning_vocabulary() {
             comments.lines().count() > SETTINGS.len(),
             "{label} comments the UI settings: {comments}"
         );
-        hits.extend(planning_hits(&format!("{label} comments"), &comments));
+        hits.extend(planning_hits(
+            &format!("{label} comments"),
+            &comments,
+            false,
+        ));
     }
     assert!(hits.is_empty(), "{}", hits.join("\n"));
-    assert!(!planning_hits("probe", "the next wave").is_empty());
-    assert!(planning_hits("probe", "now a new setting").is_empty());
+    assert!(!planning_hits("probe", "the next wave", false).is_empty());
+    assert!(planning_hits("probe", "now a new setting", false).is_empty());
+}
+
+#[test]
+fn only_wiki_prose_skips_code_in_the_ascii_scan() {
+    let spanned = "shows as `x\u{b2}`";
+    assert!(planning_hits("probe", spanned, true).is_empty());
+    assert_eq!(
+        planning_hits("probe", spanned, false),
+        ["probe line 1: U+00B2"]
+    );
+    assert_eq!(
+        planning_hits("probe", "drawn \u{2014} here", true),
+        ["probe line 1: U+2014"]
+    );
 }

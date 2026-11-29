@@ -2427,7 +2427,7 @@ mod transcript {
             "Shift+G while scrolled on an empty composer did not follow the bottom:\n{frame}"
         );
         assert!(
-            !frame.contains("\u{258E}G"),
+            shows_placeholder(&frame),
             "Shift+G both jumped and typed its letter:\n{frame}"
         );
 

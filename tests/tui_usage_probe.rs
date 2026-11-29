@@ -2828,6 +2828,7 @@ mod prompt_look_math_and_placeholders {
     }
 
     const PROMPT: &str = "probe-tint-q4w the line I typed wraps once it is past forty columns";
+    const PAGER_HEADER: &str = "Thread: root thread";
 
     /// Each row of the sent line leads with the bar in a colour, the whole
     /// row (every column) sits on one tint, the text is not dimmed, and the
@@ -2901,7 +2902,12 @@ mod prompt_look_math_and_placeholders {
         pty.read_for(Duration::from_millis(300));
         pty.send(b"\x14").unwrap();
         pty.read_for(Duration::from_millis(800));
-        let paged = frame(&mut pty, 24, 80, &["probe-reply-q4w"]);
+        let paged = frame(&mut pty, 24, 80, &["probe-reply-q4w", PAGER_HEADER]);
+        assert!(
+            dump(&paged).contains(PAGER_HEADER),
+            "Ctrl+T did not open the transcript view:\n{}",
+            dump(&paged)
+        );
         assert_eq!(
             assert_prompt_look(&paged, 80, 1),
             tint,
@@ -2909,6 +2915,11 @@ mod prompt_look_math_and_placeholders {
         );
         pty.send(b"q").unwrap();
         pty.read_for(Duration::from_millis(500));
+        let back = dump(&frame(&mut pty, 24, 80, &["probe-reply-q4w"]));
+        assert!(
+            !back.contains(PAGER_HEADER),
+            "q left the transcript view up:\n{back}"
+        );
         quit_and_check(&mut pty);
     }
 
@@ -2957,10 +2968,13 @@ mod prompt_look_math_and_placeholders {
         let shown = dump(&grid);
         let flat = squeezed(&shown);
         for (want, what) in [
-            ("massE=mc²,", "x^2 as a superscript"),
+            ("massE=mc\u{b2},", "x^2 as a superscript"),
             ("half(a+b)/2,", "a compound fraction with parentheses"),
-            ("αᵢ≤β,", "Greek, a subscript and \\le"),
-            ("root√2", "a square root"),
+            (
+                "\u{3b1}\u{1d62}\u{2264}\u{3b2},",
+                "Greek, a subscript and \\le",
+            ),
+            ("root\u{221a}2", "a square root"),
             ("$\\foo{x}$end.", "an unknown command kept as source"),
             (
                 "itcosts$5and$10at$HOMEand$y^2$today.",
@@ -3037,39 +3051,47 @@ mod first_run_command_prefix {
 
     const TEMPLATE: &str = include_str!("../assets/config-template.yaml");
 
+    /// The sandbox wizard's questions before the command-prefix pick, in
+    /// order, for the first (default) provider: the labels in
+    /// src/config/mod.rs and src/client/common.rs.
+    const QUESTIONS: [&str; 4] = [
+        "create a new one?",
+        "API Provider (required):",
+        "Use OAuth authentication instead?",
+        "Default Model (required):",
+    ];
+
     /// Answers the sandbox flavour of the wizard (no vault step) with each
     /// prompt's default until the command-prefix pick, then presses Down
     /// `downs` times and Enter, and returns the written config.yaml.
     fn run_wizard(mut pty: Pty, dir: &Path, downs: usize) -> String {
-        pty.wait_for("create a new one?", PTY_DEADLINE)
-            .expect("the first run did not ask to create a config file");
-        pty.read_for(Duration::from_millis(300));
-        pty.send(b"\r").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut last = pty.raw().len();
-        loop {
-            assert!(
-                Instant::now() < deadline,
-                "never asked for the command prefix:\n{}",
-                since(&pty, 0)
-            );
-            pty.read_for(Duration::from_millis(800));
-            if since(&pty, 0).contains("Command prefix") {
-                break;
-            }
-            if pty.raw().len() > last {
-                last = pty.raw().len();
-                pty.send(b"\r").unwrap();
-            }
+        let mut from = 0;
+        for question in QUESTIONS {
+            pty.wait_for_after(question, from, PTY_DEADLINE)
+                .unwrap_or_else(|e| panic!("never asked {question:?} ({e}):\n{}", since(&pty, 0)));
+            pty.read_for(Duration::from_millis(300));
+            from = pty.raw().len();
+            pty.send(b"\r").unwrap();
         }
+        pty.wait_for_after("Command prefix:", from, PTY_DEADLINE)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "never asked for the command prefix ({e}):\n{}",
+                    since(&pty, 0)
+                )
+            });
         pty.read_for(Duration::from_millis(500));
-        let asked = since(&pty, 0);
+        let asked = since(&pty, from);
         for label in [". (the default", "/ (/info)", "both"] {
             assert!(
                 asked.contains(label),
                 "choice {label:?} not offered:\n{asked}"
             );
         }
+        assert!(
+            !asked.contains("Command prefix: . (the default"),
+            "the command prefix was answered before the pick:\n{asked}"
+        );
         for _ in 0..downs {
             pty.send(b"\x1b[B").unwrap();
             pty.read_for(Duration::from_millis(300));

@@ -1134,9 +1134,10 @@ mod rewind_macros_and_queue_drain {
     }
 
     /// A line queued during a tool round rides the next request and, at
-    /// that moment, is committed to the transcript as a dim cell with its
-    /// marker, so what the model read is on record once the strip's preview
-    /// is gone. Under NO_COLOR the marker is the only distinction left.
+    /// that moment, is committed to the transcript as a prompt cell with a
+    /// faded `(sent mid-turn)` marker, so what the model read is on record
+    /// once the strip's preview is gone. Under NO_COLOR the marker is the
+    /// only distinction left.
     #[test]
     #[serial]
     fn a_line_sent_mid_turn_is_committed_to_the_transcript_when_the_model_reads_it() {
