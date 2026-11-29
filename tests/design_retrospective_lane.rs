@@ -272,6 +272,110 @@ fn architect_runs_the_retrospective_before_the_hygiene_pass() {
     );
 }
 
+/// A run that already passed review finishes with that change: refactor items
+/// default to follow-ups and a blocked re-review reverts instead of looping.
+#[test]
+fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
+    let text = agent_file("sisyphus/instructions.md");
+    let retro = section(
+        &text,
+        "### Design retrospective (after a large body of work)",
+        "### Continuous improvement (whetstone)",
+    );
+    for anchor in [
+        "FOLLOW-UPS by default",
+        "you judge small and safe",
+        "`git add -A && git write-tree && git reset -q`",
+        "ONE bounded re-review",
+        "no fix rounds",
+        "--no-edit` any commits it made",
+        "`git add -A && git read-tree -u --reset <passing tree> && git reset -q`",
+        "record the adopted items as FOLLOW-UPS",
+    ] {
+        assert!(
+            retro.contains(anchor),
+            "sisyphus design retrospective section lacks anchor {anchor:?}"
+        );
+    }
+    for stale in [
+        "is IMPLEMENTED in this run",
+        "**Size**",
+        "`git rev-parse HEAD`",
+    ] {
+        assert!(
+            !retro.contains(stale),
+            "sisyphus design retrospective section still says {stale:?}"
+        );
+    }
+}
+
+/// The run-closing retrospective defaults items to follow-ups and gives an
+/// adopted refactor task one gauntlet pass, reverted to its BASE SHA on a block.
+#[test]
+fn architect_never_loops_a_passing_run_on_retrospective_items() {
+    let text = agent_file("architect/instructions.md");
+    let retro = section(
+        &text,
+        "2. **Run-closing design retrospective.**",
+        "3. **Run-closing hygiene pass.**",
+    );
+    for anchor in [
+        "follow-ups by default",
+        "you judge small and safe",
+        "ONCE, with no fix round",
+        "`git revert`",
+        "recorded BASE SHA",
+        "`type: followup`",
+    ] {
+        assert!(
+            retro.contains(anchor),
+            "architect design retrospective step lacks anchor {anchor:?}"
+        );
+    }
+    let hygiene = section(
+        &text,
+        "3. **Run-closing hygiene pass.**",
+        "4. **Roll up follow-ups",
+    );
+    assert!(
+        hygiene.contains("step 2 turned it into a follow-up"),
+        "a refactor task reverted to a follow-up must not keep the hygiene task blocked"
+    );
+    for stale in [
+        "exactly like",
+        "route findings per the Phase E rules",
+        "**Size**",
+    ] {
+        assert!(
+            !retro.contains(stale),
+            "architect design retrospective step still says {stale:?}"
+        );
+    }
+}
+
+/// The agent README describes the same follow-ups-first rule its callers apply.
+#[test]
+fn design_retrospective_readme_describes_follow_ups_first() {
+    let text = agent_file("design-retrospective/README.md");
+    let callers = section(&text, "## When callers spawn it", "## Output contract");
+    for anchor in [
+        "follow-ups by default",
+        "small and safe",
+        "one bounded re-review",
+        "reverted to the passing tree",
+        "never loops a passing run",
+    ] {
+        assert!(
+            callers.contains(anchor),
+            "design-retrospective README lacks anchor {anchor:?}"
+        );
+    }
+    assert!(
+        !callers.contains("implemented like any other task"),
+        "design-retrospective README still says adopted items are implemented like any other task"
+    );
+}
+
 #[test]
 fn architect_phase_f_steps_are_numbered_one_to_nine() {
     let text = agent_file("architect/instructions.md");

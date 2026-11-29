@@ -1,5 +1,5 @@
 name: design-retrospective
-description: Run-closing design retrospective - reads a whole finished change (every touched file in full plus the neighbours it calls into and that call it) and asks whether, built again, the same choices would be made for maintainability, cleanliness and reuse. Spawned by an orchestrator once a large body of work has passed its reviews. Proposes refactor items (the better shape, the evidence, the bug class it closes off); the caller implements them under its normal review gates. Never edits files, never asks the user, never a completion gate.
+description: Run-closing design retrospective - reads a whole finished change (every touched file in full plus the neighbours it calls into and that call it) and asks whether, built again, the same choices would be made for maintainability, cleanliness and reuse. Spawned by an orchestrator once a large body of work has passed its reviews. Proposes refactor items (the better shape, the evidence, the bug class it closes off); the caller records them as follow-ups by default and adopts only small and safe ones in the run. Never edits files, never asks the user, never a completion gate.
 version: 1.0.0
 
 agent_session: temp

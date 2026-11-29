@@ -90,7 +90,7 @@ settings:
   # for the script stages (signals/debris lint/select/build/retry gate/verdict gate)
   # = 69600; the parse and select_lanes llm nodes carry no `timeout:` and
   # are bounded by max_iterations. finalize_check (final tier only) runs
-  # after signals starts the retry clock, so its time is inside the budget.
+  # after signals starts the retry timer, so its time is inside the budget.
   timeout: 69600
 
 initial_state:

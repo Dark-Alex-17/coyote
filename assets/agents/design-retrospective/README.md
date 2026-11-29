@@ -13,8 +13,7 @@ Three things it is deliberately **not**:
    finished change once and returns refactor items, never a verdict; nothing waits on it.
 2. **Not an implementer.** It never edits files: its tools are the read-only file tools plus
    three fixed git views (`get_changed_files`, `get_diff`, `get_log`), and it has no shell. The
-   caller adopts or declines each item and implements the adopted ones itself, under its normal
-   review gates.
+   caller adopts or declines each item and implements the adopted ones itself (see below).
 3. **Not interactive.** It never asks the user and never stops for a pick.
 
 ## When callers spawn it
@@ -24,8 +23,14 @@ Three things it is deliberately **not**:
   together, a new abstraction other code will build on). Under `review_cadence: batch` the
   parent orchestrator runs it instead, over the whole batch.
 - [`architect`](../architect/README.md) runs it once at run close (Phase F), over the run diff,
-  before the hygiene pass. Adopted items become one refactor task implemented like any other
-  task, and the hygiene pass then sweeps that task's debris too.
+  before the hygiene pass. Adopted items become one refactor task, and the hygiene pass then
+  sweeps that task's debris too.
+
+Both run it after the change has passed review, so its items are follow-ups by default and the
+run finishes with the change that passed. Only items the caller judges small and safe are
+adopted in the run, with one bounded re-review: a single fresh review gauntlet and no fix
+rounds. If that blocks, the refactor is reverted to the passing tree and its items are recorded
+as follow-ups, so the retrospective never loops a passing run.
 
 The caller passes the project, the diff range, what the work set out to do, and optionally the
 plans dir (read as bookkeeping, never reviewed as code).

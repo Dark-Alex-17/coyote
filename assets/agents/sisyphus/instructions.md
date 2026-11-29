@@ -713,13 +713,24 @@ as `<base>..HEAD`: a bare base is diffed against the working tree, so committed 
 work both show. Intent-add new files first (`git add -N <new files>`), as debt_scan does.
 
 Handling the result:
-- **Each refactor item is your call.** Adopt it, or decline it with a reason.
-- **Adopted** -> it becomes a todo item and is IMPLEMENTED in this run: resume the SAME coder
-  session with the adopted items pasted verbatim (a fresh coder only when its budget is spent),
-  then run a FRESH review gauntlet over the refactor changes (the same Diff form) under the normal gates.
+- **The change already passed review, so items are FOLLOW-UPS by default.** One FOLLOW-UPS line
+  per item; the run finishes with the change that passed.
+- **Adopt in this run only what you judge small and safe.** That is your judgement of the item
+  itself, not a reading of its labels. Before adopting, snapshot the tree that passed, committed
+  or not: `git add -A && git write-tree && git reset -q` prints the passing tree id and leaves
+  nothing staged; keep it in the todo item. Then resume the SAME coder session with the adopted
+  items pasted verbatim (a fresh coder only when its budget is spent).
+- **ONE bounded re-review.** Run one FRESH review gauntlet over the refactor changes (the same
+  Diff form), with no fix rounds after it. It does not enter the normal fix loop: a BLOCKED there
+  never sends "Fix:" to the coder.
+- **It blocks, or the refactor's build or tests fail** -> revert the refactor: `git revert
+  --no-edit` any commits it made (no history rewrite), then
+  `git add -A && git read-tree -u --reset <passing tree> && git reset -q` restores the passing
+  tree, new files included, and leaves nothing staged, so no untracked local file is ever
+  committed. The snapshot command printing that same id confirms it.
+  Then record the adopted items as FOLLOW-UPS lines and finish.
 - **Declined** -> one line `retro-declined: <item> -- <reason>` in your final report. No bare
   declines.
-- **Too large for this run** -> a FOLLOW-UPS line.
 - **Would restructure code outside the task's scope** -> put it to the user as a
   `Design question:` (the same hard trigger as a coder's Tier 3 question), never self-answered.
 - **`DESIGN_RETROSPECTIVE: CLEAN`** -> note it under the heading and finish.
