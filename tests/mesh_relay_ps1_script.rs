@@ -332,7 +332,8 @@ fn assert_cannot_install_or_register(case: &RelayCase) {
         }
         let finds_the_seeded_rnsd = case.seed_rnsd
             && !flags.contains(&"-BinDir")
-            && !case.env.iter().any(|(key, _)| *key == "BIN_DIR");
+            && !case.env.iter().any(|(key, _)| *key == "BIN_DIR")
+            && !case.env_remove.contains(&"BIN_DIR");
         assert!(
             finds_the_seeded_rnsd,
             "{name}: {which} {flags:?} would install rnsd; pass -DryRun, or seed rnsd in the default BIN_DIR"
