@@ -21,7 +21,6 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
 use std::{env, process};
 
 use support::bin::{Dirs, DryRunConfig, coyote_command};
@@ -808,7 +807,7 @@ fn list_agents_shows_the_builtin_envoy_once_over_a_shadow_without_materializing(
 #[cfg(unix)]
 #[test]
 fn agent_envoy_first_materialization_sweeps_only_stale_dead_owner_dirs() {
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     let probe = Probe::new("sweep");
     let crate_prefix = "coyote";

@@ -510,6 +510,7 @@ impl PeerMessage {
         self
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_via(mut self, via: PeerVia) -> Self {
         self.via = via;
         self
@@ -520,6 +521,7 @@ impl PeerMessage {
         self
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_disposition(mut self, disposition: Option<Disposition>) -> Self {
         self.disposition = disposition;
         self
