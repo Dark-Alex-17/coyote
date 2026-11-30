@@ -28,6 +28,8 @@ theme: null                      # null = ask the terminal for its background an
                                  # the terminal does not answer); `light` or `dark` picks one. COYOTE_THEME is used while theme is null.
 tui_chart_height: 12             # Rows a ```chart block in a reply takes in the TUI, from 6 to 30. A chart's own `height`
                                  # overrides it, within the same range
+tui_chart_hint: false            # When true, the TUI tells the model it can draw charts with a ```chart block (one short
+                                 # line added to your conversation with the model). The REPL and one-shot runs never send it
 
 # ---- Miscellaneous ----
 user_agent: null                 # Set User-Agent HTTP header, use `auto` for coyote/<current-version>

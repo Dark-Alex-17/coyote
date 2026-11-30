@@ -118,7 +118,7 @@ use fancy_regex::Regex;
 use gman::providers::SupportedProvider;
 use indexmap::IndexMap;
 use indoc::formatdoc;
-use inquire::{Confirm, Select, Text};
+use inquire::{Confirm, InquireError, Select, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -348,6 +348,7 @@ pub struct Config {
     pub raw_markdown: bool,
     pub theme: Option<String>,
     pub tui_chart_height: u16,
+    pub tui_chart_hint: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -445,6 +446,7 @@ impl Default for Config {
             raw_markdown: false,
             theme: None,
             tui_chart_height: 12,
+            tui_chart_hint: false,
             left_prompt: None,
             right_prompt: None,
 
@@ -1120,7 +1122,10 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
         }
     };
 
-    let config_data = render_config_template(&model, Some(&secrets), &clients_config)?;
+    let command_prefix = prompt_command_prefix()?;
+
+    let config_data =
+        render_config_template(&model, Some(&secrets), &clients_config, command_prefix)?;
     write_config_file(config_path, &config_data)
 }
 
@@ -1168,16 +1173,61 @@ async fn create_config_file_sandbox(config_path: &Path) -> Result<()> {
 
     let model = set_client_models_config(&mut client_config, client).await?;
 
-    let config_data = render_config_template(&model, None, &json!([client_config]))?;
+    let command_prefix = prompt_command_prefix()?;
+
+    let config_data =
+        render_config_template(&model, None, &json!([client_config]), command_prefix)?;
     write_config_file(config_path, &config_data)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixChoice(CommandPrefix);
+
+impl PrefixChoice {
+    const ALL: [Self; 3] = [
+        Self(CommandPrefix::Dot),
+        Self(CommandPrefix::Slash),
+        Self(CommandPrefix::Both),
+    ];
+}
+
+impl std::fmt::Display for PrefixChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            CommandPrefix::Dot => ". (the default: .info)",
+            CommandPrefix::Slash => "/ (/info)",
+            CommandPrefix::Both => "both (. or /)",
+        })
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "first-run config wizard; runs before any UI starts"
+)]
+fn prompt_command_prefix() -> Result<CommandPrefix> {
+    command_prefix_from_answer(Select::new("Command prefix:", PrefixChoice::ALL.to_vec()).prompt())
+}
+
+/// Esc on this last question keeps the default instead of throwing away the
+/// setup already done; Ctrl+C still aborts the wizard.
+fn command_prefix_from_answer(
+    answer: std::result::Result<PrefixChoice, InquireError>,
+) -> Result<CommandPrefix> {
+    match answer {
+        Ok(choice) => Ok(choice.0),
+        Err(InquireError::OperationCanceled) => Ok(CommandPrefix::Dot),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn render_config_template(
     model: &str,
     secrets: Option<&serde_json::Value>,
     clients: &serde_json::Value,
+    command_prefix: CommandPrefix,
 ) -> Result<String> {
-    render_config_template_from(CONFIG_TEMPLATE, model, secrets, clients)
+    render_config_template_from(CONFIG_TEMPLATE, model, secrets, clients, command_prefix)
 }
 
 fn render_config_template_from(
@@ -1185,6 +1235,7 @@ fn render_config_template_from(
     model: &str,
     secrets: Option<&serde_json::Value>,
     clients: &serde_json::Value,
+    command_prefix: CommandPrefix,
 ) -> Result<String> {
     let to_yaml = |value: &serde_json::Value| {
         serde_yaml::to_string(value).with_context(|| "Failed to create config")
@@ -1199,11 +1250,37 @@ fn render_config_template_from(
     };
     let clients_block = to_yaml(&json!({ CLIENTS_FIELD: clients }))?;
 
-    Ok(template
+    let config = template
         .replace("\r\n", "\n")
         .replacen("__MODEL_BLOCK__\n", &model_block, 1)
         .replacen("__SECRETS_BLOCK__\n", &secrets_block, 1)
-        .replacen("__CLIENTS_BLOCK__\n", &clients_block, 1))
+        .replacen("__CLIENTS_BLOCK__\n", &clients_block, 1);
+    set_command_prefix_line(config, command_prefix)
+}
+
+/// Rewrites the value on the template's `command_prefix:` line and pads it
+/// so the trailing comment keeps its column, or sits one space after a
+/// value that reaches it.
+///
+/// The template must hold exactly one line starting with `command_prefix: `
+/// and that line must end in a `#` comment. `Dot` leaves the template
+/// byte-identical. A missing line or comment is an error.
+fn set_command_prefix_line(mut config: String, command_prefix: CommandPrefix) -> Result<String> {
+    let start = config
+        .find("\ncommand_prefix: ")
+        .ok_or_else(|| anyhow!("the config template has no `command_prefix:` line"))?
+        + 1;
+    let end = config[start..]
+        .find('\n')
+        .map_or(config.len(), |offset| start + offset);
+    let comment_column = config[start..end].find('#').ok_or_else(|| {
+        anyhow!("the config template's `command_prefix:` line has no trailing comment")
+    })?;
+    let head = format!("command_prefix: {command_prefix}");
+    let width = comment_column.max(head.len() + 1);
+    let line = format!("{head:<width$}{}", &config[start + comment_column..end]);
+    config.replace_range(start..end, &line);
+    Ok(config)
 }
 
 fn write_config_file(config_path: &Path, config_data: &str) -> Result<()> {
@@ -1495,7 +1572,13 @@ clients:
         let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered = render_config_template("openai:gpt-4o", Some(&secrets), &clients).unwrap();
+        let rendered = render_config_template(
+            "openai:gpt-4o",
+            Some(&secrets),
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__MODEL_BLOCK__"));
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
@@ -1525,8 +1608,13 @@ clients:
     fn config_template_renders_parseable_sandbox_config() {
         let clients = json!([{ "type": "claude" }]);
 
-        let rendered =
-            render_config_template("claude:claude-sonnet-4-20250514", None, &clients).unwrap();
+        let rendered = render_config_template(
+            "claude:claude-sonnet-4-20250514",
+            None,
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
 
@@ -1548,9 +1636,14 @@ clients:
         let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered =
-            render_config_template_from(&crlf_template, "openai:gpt-4o", Some(&secrets), &clients)
-                .unwrap();
+        let rendered = render_config_template_from(
+            &crlf_template,
+            "openai:gpt-4o",
+            Some(&secrets),
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__MODEL_BLOCK__"));
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
@@ -1560,6 +1653,165 @@ clients:
         let cfg = Config::load_from_str(&rendered).unwrap();
         assert_eq!(cfg.model_id, "openai:gpt-4o");
         assert_eq!(cfg.clients.len(), 1);
+    }
+
+    #[test]
+    fn config_template_renders_the_chosen_command_prefix() {
+        let template_line = CONFIG_TEMPLATE
+            .lines()
+            .find(|line| line.starts_with("command_prefix: "))
+            .unwrap();
+        let comment_column = template_line.find('#').unwrap();
+        let comment = &template_line[comment_column..];
+        let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+
+        for prefix in [
+            CommandPrefix::Dot,
+            CommandPrefix::Slash,
+            CommandPrefix::Both,
+        ] {
+            for secrets in [Some(&secrets), None] {
+                let rendered =
+                    render_config_template("openai:gpt-4o", secrets, &clients, prefix).unwrap();
+
+                let lines: Vec<&str> = rendered
+                    .lines()
+                    .filter(|line| line.starts_with("command_prefix:"))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{prefix}: {lines:?}");
+                let line = lines[0];
+                assert!(line.starts_with(&format!("command_prefix: {prefix} ")));
+                assert_eq!(line.find('#'), Some(comment_column), "{line}");
+                assert_eq!(&line[comment_column..], comment);
+
+                let cfg = Config::load_from_str(&rendered).unwrap();
+                assert_eq!(cfg.command_prefix, prefix);
+            }
+        }
+    }
+
+    #[test]
+    fn config_template_render_with_dot_leaves_the_command_prefix_line_untouched() {
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
+        let template_line = CONFIG_TEMPLATE
+            .lines()
+            .find(|line| line.starts_with("command_prefix: "))
+            .unwrap();
+
+        assert!(rendered.lines().any(|line| line == template_line));
+    }
+
+    #[test]
+    fn config_template_render_fails_without_a_command_prefix_line() {
+        let template = CONFIG_TEMPLATE.replace("command_prefix: ", "prefix: ");
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+
+        assert!(
+            render_config_template_from(
+                &template,
+                "openai:gpt-4o",
+                None,
+                &clients,
+                CommandPrefix::Dot
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn set_command_prefix_line_fails_without_the_line() {
+        let err = set_command_prefix_line(
+            "model: x\nkeybindings: emacs\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "the config template has no `command_prefix:` line"
+        );
+    }
+
+    #[test]
+    fn set_command_prefix_line_fails_without_a_trailing_comment() {
+        let err = set_command_prefix_line(
+            "model: x\ncommand_prefix: dot\nkeybindings: emacs\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "the config template's `command_prefix:` line has no trailing comment"
+        );
+    }
+
+    #[test]
+    fn set_command_prefix_line_keeps_a_space_before_a_near_comment() {
+        let config = set_command_prefix_line(
+            "model: x\ncommand_prefix: dot # prefix\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap();
+
+        assert_eq!(config, "model: x\ncommand_prefix: slash # prefix\n");
+    }
+
+    #[test]
+    fn prefix_choices_cover_every_command_prefix_once() {
+        let names: Vec<String> = PrefixChoice::ALL
+            .iter()
+            .map(|choice| choice.0.to_string())
+            .collect();
+
+        assert_eq!(names, CommandPrefix::NAMES);
+        for name in CommandPrefix::NAMES {
+            let prefix: CommandPrefix = serde_yaml::from_str(name).unwrap();
+            assert_eq!(
+                PrefixChoice::ALL
+                    .iter()
+                    .filter(|choice| choice.0 == prefix)
+                    .count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_choice_labels_match_the_wizard_options() {
+        assert_eq!(
+            PrefixChoice::ALL.map(|choice| choice.to_string()),
+            [". (the default: .info)", "/ (/info)", "both (. or /)"]
+        );
+    }
+
+    #[test]
+    fn each_command_prefix_answer_maps_to_its_prefix() {
+        for choice in PrefixChoice::ALL {
+            assert_eq!(command_prefix_from_answer(Ok(choice)).unwrap(), choice.0);
+        }
+    }
+
+    #[test]
+    fn esc_on_the_command_prefix_question_keeps_the_dot_default() {
+        assert_eq!(
+            command_prefix_from_answer(Err(InquireError::OperationCanceled)).unwrap(),
+            CommandPrefix::Dot
+        );
+    }
+
+    #[test]
+    fn ctrl_c_on_the_command_prefix_question_aborts_the_wizard() {
+        let err = command_prefix_from_answer(Err(InquireError::OperationInterrupted)).unwrap_err();
+
+        assert!(matches!(
+            err.downcast_ref::<InquireError>(),
+            Some(InquireError::OperationInterrupted)
+        ));
     }
 
     #[test]
@@ -1601,6 +1853,21 @@ clients:
         let cfg = Config::load_from_str("tui_chart_height: 20\n").unwrap();
         let app = AppConfig::from_config_lenient(cfg).unwrap();
         assert_eq!(app.tui_chart_height, 20);
+    }
+
+    #[test]
+    fn config_template_documents_tui_chart_hint() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_chart_hint: false "));
+            assert!(text.contains("The REPL and one-shot runs never send it"));
+        }
+        assert!(!Config::default().tui_chart_hint);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(!cfg.tui_chart_hint);
+        let cfg = Config::load_from_str("tui_chart_hint: true\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(app.tui_chart_hint);
     }
 
     #[test]
@@ -1861,7 +2128,8 @@ clients:
     fn config_template_renders_with_empty_hooks() {
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered = render_config_template("openai:gpt-4o", None, &clients).unwrap();
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
 
         assert!(rendered.contains("\nhooks:"));
         assert!(!rendered.contains("global_hooks"));

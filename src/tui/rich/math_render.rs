@@ -3,7 +3,10 @@
 //! caps the input and its nesting, turns away what the backend is known to
 //! draw wrongly, survives a panic, scrubs the output and refuses a drawing
 //! that still holds a command the backend did not know or is too wide.
+//! An inline formula is first written out in Unicode by
+//! [`super::inline_math`], under the same caps.
 
+use super::inline_math;
 use crate::tui::render::plain_text;
 use crate::tui::terminal::catch_quietly_at;
 use std::iter::Peekable;
@@ -13,12 +16,12 @@ use unicode_width::UnicodeWidthStr;
 /// The most TeX a formula may have before it is shown as source without
 /// trying to draw it. The backend's parser recurses, and a stack overflow
 /// cannot be caught the way a panic can.
-const MAX_TEX_BYTES: usize = 4096;
+pub(super) const MAX_TEX_BYTES: usize = 4096;
 
 /// The deepest braces may nest before a formula is shown as source. The
 /// backend's layout time grows steeply with depth (a thousand nested
 /// superscripts take seconds), and it runs on the draw path.
-const MAX_NESTING: usize = 32;
+pub(super) const MAX_NESTING: usize = 32;
 
 /// The most constructs that nest what follows them a formula may have:
 /// fractions, roots, `^`, `_`, `(` and `{`. Without braces the backend
@@ -116,6 +119,18 @@ pub(crate) fn one_row(backend: &dyn MathRenderer, tex: &str, max_width: u16) -> 
         .and_then(|mut rows| rows.pop())
 }
 
+/// The one line inline formula `tex` is drawn as in `max_width` columns:
+/// written out in Unicode when that knows every part of it and fits,
+/// else the backend's drawing when it takes one row and fits.
+pub(crate) fn one_line(backend: &dyn MathRenderer, tex: &str, max_width: u16) -> Option<String> {
+    check_tex(tex).ok()?;
+    let available = usize::from(max_width.saturating_sub(MARGIN));
+    inline_math::to_unicode(tex)
+        .map(|line| plain_text(&line))
+        .filter(|line| line.width() <= available)
+        .or_else(|| one_row(backend, tex, max_width))
+}
+
 /// What `tex` nests: how deep its braces go, how many constructs nest
 /// what follows them, and how many of those are fractions. A character
 /// after a backslash that is not a letter is a literal one and does not
@@ -193,23 +208,30 @@ pub(crate) fn math_rows(
     rows_logging_at(log::Level::Warn, backend, tex, max_width)
 }
 
+/// Whether `tex` is small and plain enough to be drawn at all: within the
+/// caps and free of the constructs the backend is known to draw wrongly.
+fn check_tex(tex: &str) -> Result<(), MathError> {
+    if tex.len() > MAX_TEX_BYTES {
+        return Err(MathError::TooLarge);
+    }
+    check_nesting(tex)?;
+    let squeezed: String = tex.chars().filter(|c| !c.is_whitespace()).collect();
+    match UNSUPPORTED
+        .iter()
+        .find(|construct| squeezed.contains(*construct))
+    {
+        Some(construct) => Err(MathError::Unsupported(construct)),
+        None => Ok(()),
+    }
+}
+
 fn rows_logging_at(
     level: log::Level,
     backend: &dyn MathRenderer,
     tex: &str,
     max_width: u16,
 ) -> Result<Vec<String>, MathError> {
-    if tex.len() > MAX_TEX_BYTES {
-        return Err(MathError::TooLarge);
-    }
-    check_nesting(tex)?;
-    let squeezed: String = tex.chars().filter(|c| !c.is_whitespace()).collect();
-    if let Some(construct) = UNSUPPORTED
-        .iter()
-        .find(|construct| squeezed.contains(*construct))
-    {
-        return Err(MathError::Unsupported(construct));
-    }
+    check_tex(tex)?;
     let tex = tex.replace('\t', " ");
     let drawn = catch_quietly_at(level, || backend.render(&tex)).map_err(MathError::Panicked)?;
     let mut rows: Vec<String> = plain_text(&drawn)
@@ -519,6 +541,35 @@ mod tests {
         assert_eq!(one_row(&backend, "\\frac{a}{c}", 80), None);
         assert_eq!(one_row(&answers("x²"), "x^2", 80), Some("x²".to_string()));
         assert_eq!(one_row(&answers("x²"), "x^2", 3), None);
+    }
+
+    /// An inline formula written out in Unicode is not handed to the
+    /// backend; one that is not, or does not fit, is, and the caps hold
+    /// for both.
+    #[test]
+    fn one_line_writes_out_what_it_can_and_asks_the_backend_otherwise() {
+        let backend = answers("drawn");
+        assert_eq!(
+            one_line(&backend, "\\frac{1}{2}", 80),
+            Some("1/2".to_string())
+        );
+        assert_eq!(backend.calls(), 0);
+        assert_eq!(
+            one_line(&backend, "\\binom{n}{k}", 80),
+            Some("drawn".to_string())
+        );
+        let wide = "x^2 + y^2 + z^2";
+        assert_eq!(one_line(&backend, wide, 10), Some("drawn".to_string()));
+        assert_eq!(one_line(&backend, wide, 8), None);
+        assert_eq!(backend.calls(), 3);
+        for tex in [
+            "x".repeat(MAX_TEX_BYTES + 1),
+            nested(MAX_NESTING + 1),
+            "\\sqrt[3]{x}".to_string(),
+        ] {
+            assert_eq!(one_line(&backend, &tex, 80), None, "{tex}");
+        }
+        assert_eq!(backend.calls(), 3);
     }
 
     #[test]

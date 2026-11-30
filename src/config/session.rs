@@ -519,7 +519,7 @@ impl Session {
     }
 
     pub fn new_from_ctx(ctx: &RequestContext, app: &AppConfig, name: &str) -> Result<Self> {
-        let role = ctx.extract_role(app)?;
+        let role = ctx.base_role(app);
         let mut session = Self {
             name: name.to_string(),
             save_session: app.save_session,
@@ -4031,6 +4031,40 @@ last_run:
             session.dirty(),
             "carried-in todo state must mark the session dirty, or a create-then-exit skips the only save of it"
         );
+    }
+
+    /// The prompt additions are layered on per request, so a new session
+    /// must store the plain role prompt or its first request carries them
+    /// twice.
+    #[test]
+    #[serial]
+    fn a_new_session_sends_the_prompt_additions_once() {
+        let _guard = crate::testing::TestConfigDirGuard::new("session-additions");
+        let app = Arc::new(AppConfig {
+            function_calling_support: true,
+            auto_continue: true,
+            inject_todo_instructions: true,
+            workspace_instructions: Some(false),
+            memory: Some(false),
+            ..AppConfig::default()
+        });
+        let mut ctx = RequestContext::new(
+            Arc::new(AppState {
+                config: app.clone(),
+                ..AppState::test_default()
+            }),
+            WorkingMode::Cmd,
+        );
+        let session = Session::new_from_ctx(&ctx, &app, "named").unwrap();
+        assert!(!session.role_prompt.contains("## Task Tracking"));
+        ctx.session = Some(session);
+
+        let input = Input::from_str(&ctx, "hello", None).unwrap();
+        let messages = input.build_messages().unwrap();
+        let system = messages[0].content.to_text();
+
+        assert!(messages[0].role.is_system());
+        assert_eq!(system.matches("## Task Tracking").count(), 1, "{system}");
     }
 
     #[test]

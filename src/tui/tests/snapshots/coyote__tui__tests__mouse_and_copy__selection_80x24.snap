@@ -2,7 +2,7 @@
 source: src/tui/tests/mouse_and_copy.rs
 expression: frame
 ---
-"> look                                                                          "
+"▎ look                                                                          "
 "                                                                                "
 "▾ fs_read({})  1s  ok                                                           "
 "  Call fs_read {}                                                               "

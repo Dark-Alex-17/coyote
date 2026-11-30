@@ -320,6 +320,7 @@ impl Transcript {
                     text,
                     opened: true,
                     mid_turn: false,
+                    images: 0,
                     cache: LineCache::default(),
                 },
                 ChildEntry::Assistant(text) => Cell::assistant(text, true),
@@ -729,13 +730,14 @@ impl Transcript {
         let last = last.min(self.cells.len().saturating_sub(1));
         let mut rows = Vec::new();
         for (index, cell) in self.cells.iter_mut().enumerate().take(last + 1).skip(first) {
+            let prompt = matches!(cell, Cell::User { .. });
             let regions = cell.copy_regions(width, renderer);
             let cell_lines = cell.cached_lines(width, None, renderer);
             let mut cell_rows = selection::rows(
                 cell_lines
                     .iter()
                     .enumerate()
-                    .map(|(row, line)| (Pos::new(index, row, 0), line)),
+                    .map(|(row, line)| (Pos::new(index, row, 0), line, prompt)),
             );
             selection::mark_regions(&mut cell_rows, &regions);
             rows.extend(cell_rows);
@@ -753,6 +755,23 @@ impl Transcript {
                     let key = (span.cell, span.from + usize::from(inside));
                     selection::paint_row(buf, area, y, key, range, style);
                 }
+            }
+        }
+    }
+
+    /// Paints `style` across the whole width of the rows of the last
+    /// frame that a user's line took.
+    pub(super) fn paint_user_prompts(&self, buf: &mut Buffer, style: Style) {
+        let area = self.last_area.intersection(*buf.area());
+        for span in &self.last_layout {
+            if matches!(self.cells[span.cell], Cell::User { .. }) {
+                let rows = Rect::new(
+                    area.x,
+                    self.last_area.y + span.first_row,
+                    area.width,
+                    span.rows,
+                );
+                buf.set_style(rows.intersection(area), style);
             }
         }
     }
@@ -1440,7 +1459,9 @@ mod tests {
             highlight: false,
             ..Default::default()
         };
-        let renderer = Renderer::new(config.render_options().unwrap()).unwrap();
+        let mut renderer = Renderer::new(config.render_options().unwrap()).unwrap();
+        // The default reads whether stdout is a terminal.
+        renderer.no_color = true;
         let mut transcript = Transcript::new();
         transcript.clear_welcome();
         (transcript, renderer)

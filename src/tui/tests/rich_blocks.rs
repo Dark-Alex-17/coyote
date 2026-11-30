@@ -504,18 +504,18 @@ fn an_inline_formula_shown_as_source_keeps_its_stars_and_copies_as_written() {
     );
 }
 
-/// An inline formula is drawn once per width however many frames its
-/// streaming tail takes, and so is one whose drawing failed.
+/// An inline formula the backend draws is drawn once per width however
+/// many frames its streaming tail takes, and so is one whose drawing
+/// failed.
 #[test]
 fn an_inline_formula_in_a_streaming_reply_is_drawn_once() {
-    for (drawn, shown) in [("DRAWN", "so DRAWN still"), ("a\nb", "so $x^2$ still")] {
+    let reply = "so $\\binom{n}{k}$ still";
+    for (drawn, shown) in [("DRAWN", "so DRAWN still"), ("a\nb", reply)] {
         let mut harness = Harness::standalone(80, 24);
         let fake = Arc::new(FakeMath::new(move |_| drawn.to_string()));
         harness.app.renderer.set_math_backend(fake.clone());
         harness.app.begin_turn("draw it", false);
-        harness
-            .app
-            .handle_msg(UiMsg::TextDelta("so $x^2$ still".to_string()));
+        harness.app.handle_msg(UiMsg::TextDelta(reply.to_string()));
         let frame = harness.draw();
         assert!(frame.contains(shown), "{frame}");
         harness
@@ -525,6 +525,33 @@ fn an_inline_formula_in_a_streaming_reply_is_drawn_once() {
         assert!(frame.contains("still going"), "{frame}");
         assert_eq!(fake.calls(), 1, "{drawn:?}");
     }
+}
+
+const INLINE_UNICODE: &str = "Euler: $e^{i\\pi}+1=0$, area $\\pi r^2$, half $\\frac{1}{2}$, \
+                              root $\\sqrt{x^2+1}$ and $\\sum_{i=1}^n \\alpha_i$.";
+
+/// Superscripts, subscripts, fractions, roots and Greek letters in a
+/// sentence are written out on one line, and the sentence copies as
+/// written.
+#[test]
+fn inline_math_is_written_out_in_unicode() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.set_no_color(true);
+    let frame = replied(&mut harness, INLINE_UNICODE);
+    assert!(
+        frame.contains("Euler: e^(iπ)+1=0, area π r², half 1/2, root √(x²+1) and ∑ᵢ₌₁ⁿ αᵢ."),
+        "{frame}"
+    );
+    insta::assert_snapshot!("math_inline_unicode_80x24", frame);
+    let row = row_with(&harness, "Euler:");
+    assert_eq!(
+        left_drag(&mut harness, (0, row), (79, row)),
+        Some(Command::Copy {
+            text: INLINE_UNICODE.to_string(),
+            from: "the selection".to_string(),
+            dropped: 0,
+        })
+    );
 }
 
 /// Alt+M shows display and inline math as source, the transcript view

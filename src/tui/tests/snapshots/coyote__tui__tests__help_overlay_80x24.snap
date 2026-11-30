@@ -3,7 +3,7 @@ source: src/tui/tests/mod.rs
 expression: frame
 ---
 "                                                                                "
-" ┌Keys────────────────────────────────────────────────────────────────1-11/180┐ "
+" ┌Keys────────────────────────────────────────────────────────────────1-11/195┐ "
 " │                                                                            │ "
 " │Anywhere                                                                    │ "
 " │  Ctrl+Z                                  Suspend to the shell              │ "
@@ -13,9 +13,9 @@ expression: frame
 " │                                                                            │ "
 " │Transcript, also under a question                                           │ "
 " │  Ctrl+X                                  Show or hide the todo panel       │ "
-" │  PgUp / PgDn                             Scroll the transcript a page      │ "
-" │  Alt+PgUp / Alt+PgDn                     Scroll the todo panel a page,     │ "
-" │                                          while it is open                  │ "
+" │  PgUp / PgDn                             Scroll the transcript a page,     │ "
+" │                                          unless a question too tall for the│ "
+" │                                          screen is up                      │ "
 " └j/k scroll  PgUp/Dn page  Esc close─────────────────────────────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"

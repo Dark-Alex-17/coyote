@@ -458,8 +458,14 @@ fn config_rows_match_the_template() {
 
     let Some(wiki) = wiki else { return };
     let tui = read(wiki.join(PAGE));
-    let row = table_row(PAGE, &tui, "`ui`");
-    assert_eq!(row[1], format!("`{}`", template_value("ui")), "{PAGE} `ui`");
+    for key in ["ui", "tui_chart_height", "tui_chart_hint"] {
+        let row = table_row(PAGE, &tui, &format!("`{key}`"));
+        assert_eq!(
+            row[1],
+            format!("`{}`", template_value(key)),
+            "{PAGE} `{key}`"
+        );
+    }
     for page in wiki_pages(&wiki) {
         let text = read(&page);
         assert!(
@@ -743,8 +749,8 @@ fn environment_page_documents_the_ui_and_reply_variables() {
 }
 
 /// The chart section of the TUI page names every chart type and spec
-/// field the parser reads, the setting that sizes a chart and the key
-/// that shows it as source.
+/// field the parser reads, the setting that sizes a chart, the setting
+/// that tells the model about charts and the key that shows it as source.
 #[test]
 fn tui_page_documents_every_chart_spec_name() {
     let chart = src(&["tui", "rich", "chart.rs"]);
@@ -753,13 +759,15 @@ fn tui_page_documents_every_chart_spec_name() {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
     }
     assert_eq!(template_value("tui_chart_height"), "12");
+    assert_eq!(template_value("tui_chart_hint"), "false");
 
     let Some(wiki) = wiki_dir() else { return };
     let charts = flat(&section(PAGE, &read(wiki.join(PAGE)), CHARTS_HEADING));
-    let needles = names
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .chain(["`tui_chart_height`".to_string(), "`Alt+M`".to_string()]);
+    let needles = names.iter().map(|name| format!("`{name}`")).chain([
+        "`tui_chart_height`".to_string(),
+        "`tui_chart_hint: true`".to_string(),
+        "`Alt+M`".to_string(),
+    ]);
     for needle in needles {
         assert!(
             charts.contains(&needle),
@@ -867,6 +875,7 @@ fn tui_page_quotes_the_code() {
     let editor = fn_body(&src(&["config", "app_config.rs"]), "pub fn editor(&self)");
     assert!(editor.contains("env::var(\"VISUAL\")") && editor.contains("env::var(\"EDITOR\")"));
     assert!(src(&["utils", "mod.rs"]).contains("env::var(\"NO_COLOR\")"));
+    assert!(src(&["tui", "modal.rs"]).contains("\"lines {}-{} of {total}\""));
 
     let Some(wiki) = wiki_dir() else { return };
     let page = flat(&read(wiki.join(PAGE)));
@@ -900,6 +909,7 @@ fn tui_page_quotes_the_code() {
         "`setsid`".to_string(),
         "`/dev/tty`".to_string(),
         "use the REPL".to_string(),
+        "`lines 1-9 of 60`".to_string(),
     ];
     needles.extend(footer.iter().map(|text| format!("`{text}`")));
     needles.extend(
@@ -1401,14 +1411,96 @@ fn edited_texts(wiki: &Path) -> Vec<(String, String)> {
     texts
 }
 
-/// Non-ASCII characters, task or plan ids and planning vocabulary in `text`,
-/// each as one line naming `label`.
-fn planning_hits(label: &str, text: &str) -> Vec<String> {
+/// `text` with the contents of fenced code blocks and inline code spans of
+/// any backtick length blanked out, one output line per input line so line
+/// numbers still match. An unclosed fence panics, as it would otherwise
+/// blank out the rest of the page and let it pass unchecked.
+fn prose_outside_code(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            out.push(String::new());
+            continue;
+        }
+        if fenced {
+            out.push(String::new());
+            continue;
+        }
+        let mut prose = String::new();
+        let mut rest = line;
+        while let Some(start) = rest.find('`') {
+            prose.push_str(&rest[..start]);
+            let ticks = rest[start..].len() - rest[start..].trim_start_matches('`').len();
+            let after = &rest[start + ticks..];
+            match closing_ticks(after, ticks) {
+                Some(end) => rest = &after[end + ticks..],
+                None => {
+                    prose.push_str(&rest[start..start + ticks]);
+                    rest = after;
+                }
+            }
+        }
+        prose.push_str(rest);
+        out.push(prose);
+    }
+    assert!(!fenced, "a code fence is not closed in:\n{text}");
+    out.join("\n")
+}
+
+/// Byte offset in `text` of the first run of exactly `ticks` backticks.
+fn closing_ticks(text: &str, ticks: usize) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = text[from..].find('`') {
+        let start = from + i;
+        let run = text[start..].len() - text[start..].trim_start_matches('`').len();
+        if run == ticks {
+            return Some(start);
+        }
+        from = start + run;
+    }
+    None
+}
+
+#[test]
+fn prose_outside_code_keeps_only_prose() {
+    let ascii = |text: &str| prose_outside_code(text).is_ascii();
+    assert!(ascii("`x^2` shows as `x\u{b2}`"));
+    assert!(!ascii("x^2 shows as x\u{b2}"));
+    assert!(!ascii("drawn \u{2014} on one line"));
+    assert!(ascii("``a `b` x\u{b2}`` then text"));
+    assert!(!ascii("``x\u{b2}`` then x\u{b2}"));
+    assert!(ascii("before\n```\nx\u{b2} \u{2014}\n```\nafter"));
+    assert!(!ascii("```\nx\u{b2}\n```\nafter \u{2014}"));
+    assert!(!ascii("an open ` tick then x\u{b2}"));
+    assert_eq!(prose_outside_code("a\n```\nb\n```\nc"), "a\n\n\n\nc");
+}
+
+#[test]
+#[should_panic(expected = "a code fence is not closed")]
+fn prose_outside_code_refuses_an_unclosed_fence() {
+    prose_outside_code("before\n```\nx\u{b2} \u{2014}\nafter");
+}
+
+/// Non-ASCII characters, task or plan ids and planning vocabulary in
+/// `text`, each as one line naming `label`. With `skip_code` the ASCII scan
+/// reads only the prose outside markdown code; source and YAML comments
+/// are not markdown, so their callers pass false and every character
+/// counts.
+fn planning_hits(label: &str, text: &str, skip_code: bool) -> Vec<String> {
     let mut hits = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    let scanned = if skip_code {
+        prose_outside_code(text)
+    } else {
+        text.to_string()
+    };
+    for (i, line) in scanned.lines().enumerate() {
         if let Some(c) = line.chars().find(|c| !c.is_ascii()) {
             hits.push(format!("{label} line {}: U+{:04X}", i + 1, c as u32));
         }
+    }
+    for (i, line) in text.lines().enumerate() {
         for id in ["TASK-", "PLAN-"] {
             if line.contains(id) {
                 hits.push(format!("{label} line {}: {id}", i + 1));
@@ -1425,7 +1517,7 @@ fn planning_hits(label: &str, text: &str) -> Vec<String> {
 
 /// [`planning_hits`] plus release narration in `text`.
 fn voice_hits(label: &str, text: &str) -> Vec<String> {
-    let mut hits = planning_hits(label, text);
+    let mut hits = planning_hits(label, text, true);
     for word in words(text) {
         if CHANGELOG_WORDS.contains(&word.as_str()) {
             hits.push(format!("{label}: the word {word:?}"));
@@ -1487,6 +1579,7 @@ fn comments_carry_no_planning_vocabulary() {
         hits.extend(planning_hits(
             &format!("tests/{file} comments"),
             &comments.join("\n"),
+            false,
         ));
     }
     for (label, yaml) in [
@@ -1504,9 +1597,27 @@ fn comments_carry_no_planning_vocabulary() {
             comments.lines().count() > SETTINGS.len(),
             "{label} comments the UI settings: {comments}"
         );
-        hits.extend(planning_hits(&format!("{label} comments"), &comments));
+        hits.extend(planning_hits(
+            &format!("{label} comments"),
+            &comments,
+            false,
+        ));
     }
     assert!(hits.is_empty(), "{}", hits.join("\n"));
-    assert!(!planning_hits("probe", "the next wave").is_empty());
-    assert!(planning_hits("probe", "now a new setting").is_empty());
+    assert!(!planning_hits("probe", "the next wave", false).is_empty());
+    assert!(planning_hits("probe", "now a new setting", false).is_empty());
+}
+
+#[test]
+fn only_wiki_prose_skips_code_in_the_ascii_scan() {
+    let spanned = "shows as `x\u{b2}`";
+    assert!(planning_hits("probe", spanned, true).is_empty());
+    assert_eq!(
+        planning_hits("probe", spanned, false),
+        ["probe line 1: U+00B2"]
+    );
+    assert_eq!(
+        planning_hits("probe", "drawn \u{2014} here", true),
+        ["probe line 1: U+2014"]
+    );
 }

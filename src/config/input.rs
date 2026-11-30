@@ -26,6 +26,14 @@ const EXTENDED_PROMPT_CACHE_TTL: &str = "1h";
 pub const TOOL_LOOP_CHECKPOINT_TEXT: &str = "[Context checkpoint: the tool activity above was committed to session history mid-turn so it can be compressed. The task is not finished; it continues in the next turn.]";
 pub const TOOL_LOOP_CONTINUE_TEXT: &str = "Continue exactly where you left off. This is an automatic context checkpoint, not a new instruction: the original request and your progress so far are in the history above. Do not restart or re-summarize; proceed with the next step.";
 
+/// The system-prompt line `tui_chart_hint` adds under the TUI. Its field
+/// names follow the chart spec in src/tui/rich/chart.rs.
+pub(crate) const TUI_CHART_HINT: &str = "Charts: reply with a ```chart block of YAML: type line|scatter|bar|sparkline, title, series[{name,data:[[x,y]...]}], bars[{label,value}] or data[n...] (sparkline).";
+
+/// Every turn pays for the hint, so it stays one short line.
+#[cfg(test)]
+const TUI_CHART_HINT_BUDGET: usize = 220;
+
 #[derive(Debug, Clone)]
 pub struct Input {
     app_config: Arc<AppConfig>,
@@ -48,6 +56,7 @@ pub struct Input {
     with_session: bool,
     with_agent: bool,
     long_lived: bool,
+    chart_hint: bool,
 }
 
 impl Input {
@@ -55,6 +64,7 @@ impl Input {
     /// stripped, so a typed or loaded one cannot place an image.
     pub fn from_str(ctx: &RequestContext, text: &str, role: Option<Role>) -> Result<Self> {
         let text = strip_image_slots(text);
+        let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
         let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
@@ -79,6 +89,7 @@ impl Input {
             with_session,
             with_agent,
             long_lived,
+            chart_hint,
         })
     }
 
@@ -115,6 +126,7 @@ impl Input {
             with_session,
             with_agent: ctx.agent.is_some(),
             long_lived: is_long_lived(ctx, with_session),
+            chart_hint: chart_hint(ctx),
         })
     }
 
@@ -154,6 +166,7 @@ impl Input {
             with_session: false,
             with_agent: false,
             long_lived: false,
+            chart_hint: false,
         }
     }
 
@@ -227,6 +240,7 @@ impl Input {
                 ));
             }
         }
+        let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
         let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
@@ -251,6 +265,7 @@ impl Input {
             with_session,
             with_agent,
             long_lived,
+            chart_hint,
         })
     }
 
@@ -543,6 +558,8 @@ impl Input {
     pub fn without_structured_output(&self) -> Input {
         let mut input = self.clone();
         input.role.set_structured_output(None);
+        // The schema moves into the prompt, which still asks for JSON only.
+        input.chart_hint = false;
         input
     }
 
@@ -557,6 +574,9 @@ impl Input {
                 MessageRole::Assistant,
                 MessageContent::ToolCalls(tool_calls.clone()),
             ))
+        }
+        if self.chart_hint && self.role().structured_output().is_none() {
+            append_chart_hint(&mut messages);
         }
         Ok(messages)
     }
@@ -743,6 +763,37 @@ fn resolve_role(ctx: &RequestContext, role: Option<Role>) -> Result<(Role, bool,
 /// one-shots run back to back and keep the provider's default cache TTL.
 fn is_long_lived(ctx: &RequestContext, with_session: bool) -> bool {
     ctx.self_agent_id.is_none() && with_session
+}
+
+/// Only the root conversation, whose replies the transcript draws, gets the
+/// hint. Spawned agents run under a `self_agent_id`, and internal one-shots
+/// (summaries, titles, graph nodes) pass their own role to `from_str`, so
+/// both are left out. `attached_with_role` builds a turn of the conversation
+/// itself (the graph session turn), so it keeps the hint.
+fn chart_hint(ctx: &RequestContext) -> bool {
+    ctx.app.config.tui_chart_hint && ctx.self_agent_id.is_none() && ctx.ui_kind() == UiKind::Tui
+}
+
+/// The hint goes on the request only, never into the session, so a session
+/// resumed outside the TUI does not carry it. Every turn appends the same
+/// bytes, so a cached system prompt still hits.
+fn append_chart_hint(messages: &mut Vec<Message>) {
+    match messages.first_mut() {
+        Some(Message {
+            role: MessageRole::System,
+            content: MessageContent::Text(text),
+        }) => {
+            text.push_str("\n\n");
+            text.push_str(TUI_CHART_HINT);
+        }
+        _ => messages.insert(
+            0,
+            Message::new(
+                MessageRole::System,
+                MessageContent::Text(TUI_CHART_HINT.to_string()),
+            ),
+        ),
+    }
 }
 
 struct CapturedInputConfig {
@@ -3104,5 +3155,191 @@ mod tests {
         assert_eq!(result.output["result"], json!("read"));
         assert!(result.output["images_omitted"].is_string());
         assert_eq!(serde_json::to_value(&input.tool_calls).unwrap(), stored);
+    }
+
+    mod chart_hint {
+        use super::*;
+        use crate::config::UiMode;
+        use crate::testing::AtomicFlagGuard;
+        use crate::utils::{ACP_SERVER, HEADLESS};
+        use serial_test::serial;
+
+        fn chart_ctx(mode: WorkingMode, ui: UiMode, hint: bool) -> RequestContext {
+            let app = AppState {
+                config: Arc::new(AppConfig {
+                    ui: Some(ui),
+                    tui_chart_hint: hint,
+                    ..AppConfig::default()
+                }),
+                ..AppState::test_default()
+            };
+            RequestContext::new(Arc::new(app), mode)
+        }
+
+        fn hints(messages: &[Message]) -> usize {
+            messages
+                .iter()
+                .map(|m| m.content.to_text().matches(TUI_CHART_HINT).count())
+                .sum()
+        }
+
+        #[test]
+        fn the_hint_is_one_short_pinned_line() {
+            assert_eq!(
+                TUI_CHART_HINT,
+                "Charts: reply with a ```chart block of YAML: type line|scatter|bar|sparkline, title, series[{name,data:[[x,y]...]}], bars[{label,value}] or data[n...] (sparkline)."
+            );
+            assert!(TUI_CHART_HINT.len() <= TUI_CHART_HINT_BUDGET);
+            assert!(TUI_CHART_HINT.is_ascii());
+            assert!(!TUI_CHART_HINT.contains('\n'));
+        }
+
+        /// Every request of a TUI session carries the hint once, with the
+        /// same system bytes each turn, while the session stores none.
+        #[test]
+        #[serial]
+        fn a_tui_session_sends_the_hint_once_per_request_and_never_stores_it() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let mut ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut session = Session::default();
+            session.set_role(Role::new("", "be brief"));
+            ctx.session = Some(session);
+
+            let first = Input::from_str(&ctx, "one", None).unwrap();
+            let first_messages = first.build_messages().unwrap();
+            assert_eq!(hints(&first_messages), 1);
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&first, "reply one")
+                .unwrap();
+
+            let second = Input::from_str(&ctx, "two", None).unwrap();
+            let second_messages = second.build_messages().unwrap();
+            assert_eq!(hints(&second_messages), 1);
+            assert_eq!(second_messages[0].role, MessageRole::System);
+            assert_eq!(
+                second_messages[0].content.to_text(),
+                first_messages[0].content.to_text()
+            );
+
+            let session = ctx.session.as_ref().unwrap();
+            assert_eq!(hints(session.messages()), 0);
+            assert!(!serde_yaml::to_string(session).unwrap().contains("```chart"));
+        }
+
+        #[test]
+        #[serial]
+        fn a_request_without_a_system_prompt_gets_one_holding_the_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::default();
+            role.set_model(ctx.current_model().clone());
+
+            let messages = Input::attached_with_role(&ctx, "hi", role, None)
+                .unwrap()
+                .build_messages()
+                .unwrap();
+
+            assert_eq!(messages[0].role, MessageRole::System);
+            assert_eq!(messages[0].content.to_text(), TUI_CHART_HINT);
+            assert_eq!(messages[1].content.to_text(), "hi");
+        }
+
+        #[test]
+        #[serial]
+        fn the_hint_follows_the_role_prompt() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::new("", "be brief");
+            role.set_model(ctx.current_model().clone());
+
+            let messages = Input::attached_with_role(&ctx, "hi", role, None)
+                .unwrap()
+                .build_messages()
+                .unwrap();
+
+            let system = messages[0].content.to_text();
+            assert!(system.starts_with("be brief"), "{system}");
+            assert!(system.ends_with(TUI_CHART_HINT), "{system}");
+        }
+
+        #[test]
+        #[serial]
+        fn a_spawned_agent_under_the_tui_gets_no_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+            let parent = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let child = RequestContext::new_for_child(
+                Arc::clone(&parent.app),
+                &parent,
+                1,
+                Arc::new(crate::supervisor::mailbox::Inbox::new()),
+                "agent_test_1".to_string(),
+            );
+
+            let root = Input::from_str(&parent, "hi", None).unwrap();
+            assert_eq!(hints(&root.build_messages().unwrap()), 1);
+            let spawned = Input::from_str(&child, "hi", None).unwrap();
+            assert_eq!(hints(&spawned.build_messages().unwrap()), 0);
+        }
+
+        /// The JSON extractor and graph nodes with an output schema must
+        /// reply with JSON only, so a chart hint would contradict them.
+        #[test]
+        #[serial]
+        fn a_structured_output_role_gets_no_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::new("", "answer in JSON");
+            role.set_model(ctx.current_model().clone());
+            role.set_structured_output(Some(structured_spec()));
+
+            let input = Input::attached_with_role(&ctx, "hi", role, None).unwrap();
+            assert_eq!(hints(&input.build_messages().unwrap()), 0);
+            let prompt_carried = input.without_structured_output();
+            assert_eq!(hints(&prompt_carried.build_messages().unwrap()), 0);
+        }
+
+        /// The summarizer, the session autonamer and graph nodes pass their
+        /// own role, unlike a turn of the conversation itself.
+        #[test]
+        #[serial]
+        fn an_explicit_role_helper_request_gets_no_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::new("summarizer", "summarize");
+            role.set_model(ctx.current_model().clone());
+
+            let turn = Input::from_str(&ctx, "hi", None).unwrap();
+            assert_eq!(hints(&turn.build_messages().unwrap()), 1);
+            let helper = Input::from_str(&ctx, "hi", Some(role)).unwrap();
+            assert_eq!(hints(&helper.build_messages().unwrap()), 0);
+        }
+
+        /// The REPL and one-shot runs draw no charts, and the key is off by
+        /// default.
+        #[test]
+        #[serial]
+        fn the_hint_is_absent_outside_the_tui_and_when_the_key_is_off() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            for (mode, ui, hint) in [
+                (WorkingMode::Cmd, UiMode::Tui, true),
+                (WorkingMode::Repl, UiMode::Repl, true),
+                (WorkingMode::Repl, UiMode::Tui, false),
+            ] {
+                let mut ctx = chart_ctx(mode, ui, hint);
+                ctx.session = Some(Session::default());
+                let input = Input::from_str(&ctx, "one", None).unwrap();
+                assert_eq!(hints(&input.build_messages().unwrap()), 0, "{ui:?} {hint}");
+            }
+        }
     }
 }

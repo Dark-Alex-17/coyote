@@ -833,13 +833,18 @@ mod palette_and_rewind {
 
         let first_at = pty.raw().len();
         pty.send(b"hello one r3w\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "> hello one r3w", first_at, "the first exchange");
+        wait_for_squeezed_after(
+            &mut pty,
+            "\u{258E} hello one r3w",
+            first_at,
+            "the first exchange",
+        );
         pty.read_for(Duration::from_millis(2500));
         let second_at = pty.raw().len();
         pty.send(b"hello two r3w\r").unwrap();
         wait_for_squeezed_after(
             &mut pty,
-            "> hello two r3w",
+            "\u{258E} hello two r3w",
             second_at,
             "the second exchange",
         );
@@ -867,7 +872,7 @@ mod palette_and_rewind {
             since(&pty, repaint_at)
         );
         assert!(
-            !frame.contains(">hellotwor3w") && !frame.contains(">hellooner3w"),
+            !frame.contains("\u{258E}hellotwor3w") && !frame.contains("\u{258E}hellooner3w"),
             "rewinding two exchanges left one in the transcript:\n{}",
             since(&pty, repaint_at)
         );
@@ -889,7 +894,7 @@ mod palette_and_rewind {
 
         let first_at = pty.raw().len();
         pty.send(b"hello one p4f\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "> hello one p4f", first_at, "the exchange");
+        wait_for_squeezed_after(&mut pty, "\u{258E} hello one p4f", first_at, "the exchange");
         pty.read_for(Duration::from_millis(2500));
 
         let picker_at = pty.raw().len();
@@ -905,7 +910,7 @@ mod palette_and_rewind {
         let frame = repainted_frame_after_resize(&mut pty, 40, 101);
         let flat = squeezed(&frame);
         assert!(
-            !flat.contains(">helloonep4f"),
+            !flat.contains("\u{258E}helloonep4f"),
             "the chosen exchange was not popped:\n{frame}"
         );
         assert!(
@@ -1129,9 +1134,10 @@ mod rewind_macros_and_queue_drain {
     }
 
     /// A line queued during a tool round rides the next request and, at
-    /// that moment, is committed to the transcript as a dim cell with its
-    /// marker, so what the model read is on record once the strip's preview
-    /// is gone. Under NO_COLOR the marker is the only distinction left.
+    /// that moment, is committed to the transcript as a prompt cell with a
+    /// faded `(sent mid-turn)` marker, so what the model read is on record
+    /// once the strip's preview is gone. Under NO_COLOR the marker is the
+    /// only distinction left.
     #[test]
     #[serial]
     fn a_line_sent_mid_turn_is_committed_to_the_transcript_when_the_model_reads_it() {
@@ -1228,7 +1234,12 @@ mod rewind_macros_and_queue_drain {
             pty.read_for(Duration::from_millis(2500));
             let after_at = pty.raw().len();
             pty.send(b"after-macro\r").unwrap();
-            wait_for_squeezed_after(&mut pty, "> after-macro", after_at, "the plain exchange");
+            wait_for_squeezed_after(
+                &mut pty,
+                "\u{258E} after-macro",
+                after_at,
+                "the plain exchange",
+            );
             pty.read_for(Duration::from_millis(2500));
 
             let picker_at = open_rewind_picker(&mut pty);
@@ -1268,7 +1279,7 @@ mod rewind_macros_and_queue_drain {
                     "`{invocation}`: the picker is still up after Enter:\n{frame}"
                 ));
             }
-            if flat.contains(">after-macro") {
+            if flat.contains("\u{258E}after-macro") {
                 misses.push(format!(
                     "`{invocation}`: the chosen exchange was not popped:\n{frame}"
                 ));
@@ -1291,7 +1302,7 @@ mod rewind_macros_and_queue_drain {
             pty.send(b"still-alive\r").unwrap();
             wait_for_squeezed_after(
                 &mut pty,
-                "> still-alive",
+                "\u{258E} still-alive",
                 alive_at,
                 "the exchange after the rewind",
             );
@@ -1640,7 +1651,7 @@ mod rewind_macros_and_queue_drain {
         let deadline = Instant::now() + PTY_DEADLINE;
         loop {
             pty.read_for(Duration::from_millis(200));
-            if squeezed(&since(&pty, submit_at)).contains(">hellow!oZQ") {
+            if squeezed(&since(&pty, submit_at)).contains("\u{258E}hellow!oZQ") {
                 break;
             }
             if Instant::now() >= deadline {
@@ -1819,7 +1830,12 @@ mod hidden_verbs_history_and_barriers {
 
         let turn_at = pty.raw().len();
         pty.send(b"warm-up-q8w\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "> warm-up-q8w", turn_at, "the dry-run exchange");
+        wait_for_squeezed_after(
+            &mut pty,
+            "\u{258E} warm-up-q8w",
+            turn_at,
+            "the dry-run exchange",
+        );
         pty.read_for(Duration::from_millis(2000));
         missing.extend(formerly_hidden_verbs_missing(
             &mut pty,
@@ -2080,7 +2096,7 @@ mod hidden_verbs_history_and_barriers {
 
         let at = pty.raw().len();
         pty.send(b"before-q8w\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "> before-q8w", at, "the first exchange");
+        wait_for_squeezed_after(&mut pty, "\u{258E} before-q8w", at, "the first exchange");
         pty.read_for(Duration::from_millis(2500));
         let at = pty.raw().len();
         pty.send(b".macro enable two-step\r").unwrap();
@@ -2092,7 +2108,7 @@ mod hidden_verbs_history_and_barriers {
         );
         let at = pty.raw().len();
         pty.send(b"after-q8w\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "> after-q8w", at, "the second exchange");
+        wait_for_squeezed_after(&mut pty, "\u{258E} after-q8w", at, "the second exchange");
         pty.read_for(Duration::from_millis(2500));
 
         let picker_at = open_rewind_picker(&mut pty);
@@ -2121,7 +2137,7 @@ mod hidden_verbs_history_and_barriers {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if flat.contains(">after-q8w") || flat.contains(">before-q8w") {
+        if flat.contains("\u{258E}after-q8w") || flat.contains("\u{258E}before-q8w") {
             misses.push(format!(
                 "choosing the older row did not pop both exchanges:\n{frame}"
             ));
@@ -2137,7 +2153,7 @@ mod hidden_verbs_history_and_barriers {
         pty.send(b"still-alive-q8w\r").unwrap();
         wait_for_squeezed_after(
             &mut pty,
-            "> still-alive-q8w",
+            "\u{258E} still-alive-q8w",
             alive_at,
             "the exchange after",
         );
@@ -2384,9 +2400,10 @@ mod hidden_verbs_history_and_barriers {
 
 mod mid_turn_barriers_typeahead_and_queue_swap {
     //! Black-box pins for the bottom pane's queue and rewind edges: a line
-    //! the model read mid-turn is a dim transcript cell that is neither a rewind
-    //! row nor a barrier; a rewind barrier is decided when the command cell
-    //! is committed, so `.macro disable` after a macro ran does not move it
+    //! the model read mid-turn is a prompt cell with a faded `(sent mid-turn)`
+    //! marker that is neither a rewind row nor a barrier; a rewind barrier
+    //! is decided when the command cell is committed, so `.macro disable`
+    //! after a macro ran does not move it
     //! and a disabled macro typed later never made a macro turn; typeahead
     //! Space as a checkbox modal appears ticks nothing; Alt+Up over a draft
     //! swaps it with the newest queued line instead of wiping it; Ctrl+D
@@ -2510,20 +2527,20 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     }
 
     // ---------------------------------------------------------------------
-    // The mid-turn cell: faded in colour, a rewind non-entity.
+    // The mid-turn cell: a faded marker, a rewind non-entity.
     // ---------------------------------------------------------------------
 
     /// After a plain exchange, a tool turn gets a line while its tool sleeps;
     /// once the model read it the transcript carries the line as a cell
-    /// painted faded (a foreground colour, not DIM) with its
-    /// `(sent mid-turn)` marker. Esc Esc then offers
+    /// drawn as any prompt is, its `(sent mid-turn)` marker painted faded
+    /// (a foreground colour, not DIM). Esc Esc then offers
     /// the tool turn's opener and the older prompt, never the mid-turn line,
     /// and no macro-stop notice; choosing the opener pops the tool turn with
     /// its mid-turn cell and reply, keeps the older exchange, and prefills
     /// the opener.
     #[test]
     #[serial]
-    fn a_mid_turn_cell_is_faded_and_neither_a_rewind_row_nor_a_barrier() {
+    fn a_mid_turn_cell_has_a_faded_marker_and_is_neither_a_rewind_row_nor_a_barrier() {
         let dir = fresh_config_dir("mid-turn-rewind");
         let _guard = TempDirGuard(dir.clone());
         let tool_a = dir.join("tool-a");
@@ -2573,21 +2590,30 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         );
 
         let mut misses: Vec<String> = Vec::new();
-        // The committed cell: marker + faded.
+        // The committed cell: the prompt look with a faded marker.
         let repaint_at = repaint(&mut pty, 40, 100);
         let frame = since(&pty, repaint_at);
-        if !squeezed(&frame).contains(&squeezed(&format!("> ghost-k7m {MID_TURN_MARKER}"))) {
+        if !squeezed(&frame).contains(&squeezed(&format!("\u{258E} ghost-k7m {MID_TURN_MARKER}"))) {
             misses.push(format!(
-                "the transcript has no `> ghost-k7m {MID_TURN_MARKER}` cell:\n{frame}"
+                "the transcript has no `ghost-k7m {MID_TURN_MARKER}` prompt cell:\n{frame}"
             ));
         } else {
             let raw = pty.raw();
             let ghost_at = find(raw, b"ghost-k7m", repaint_at)
                 .expect("the raw output has the mid-turn cell the stripped frame shows");
             let params = sgr_since(raw, repaint_at, ghost_at);
+            if ends_coloured(&params) || ends_dim(&params) {
+                misses.push(format!(
+                    "the mid-turn line is not at normal brightness (SGR state before it: {:?}):\n{frame}",
+                    params.last()
+                ));
+            }
+            let marker_at = find(raw, MID_TURN_MARKER.as_bytes(), ghost_at)
+                .expect("the raw output has the marker the stripped frame shows");
+            let params = sgr_since(raw, repaint_at, marker_at);
             if !ends_coloured(&params) || ends_dim(&params) {
                 misses.push(format!(
-                    "the mid-turn cell is not painted faded, a foreground colour without DIM (SGR state before it: {:?}):\n{frame}",
+                    "the mid-turn marker is not painted faded, a foreground colour without DIM (SGR state before it: {:?}):\n{frame}",
                     params.last()
                 ));
             }
@@ -2595,7 +2621,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
                 .expect("the raw output has the opener cell the stripped frame shows");
             if ends_dim(&sgr_since(raw, repaint_at, opener_at)) {
                 misses.push(format!(
-                    "the opener cell is dim too, so dim is not the mid-turn distinction:\n{frame}"
+                    "the opener cell is dim, but a sent prompt is drawn at normal brightness:\n{frame}"
                 ));
             }
         }
@@ -2631,7 +2657,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if flat.contains(">opener-k7m") || flat.contains("tool-reply-k7m") {
+        if flat.contains("\u{258E}opener-k7m") || flat.contains("tool-reply-k7m") {
             misses.push(format!(
                 "choosing the opener did not pop the tool turn:\n{frame}"
             ));
@@ -2641,7 +2667,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
                 "the mid-turn cell outlived the exchange it was sent in:\n{frame}"
             ));
         }
-        if !flat.contains(">older-k7m") || !flat.contains("older-reply-k7m") {
+        if !flat.contains("\u{258E}older-k7m") || !flat.contains("older-reply-k7m") {
             misses.push(format!("the older exchange was popped too:\n{frame}"));
         }
         let row = composer_row_with_footer(&frame, "fake:fake-model");
@@ -2733,7 +2759,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
             screen_after(pty.raw(), 0, rows, cols).join("\n")
         };
         let before = screen(&pty);
-        for shown in [">opener-s4u", "fixture_sleep(", "tool-reply-s4u"] {
+        for shown in ["\u{258E}opener-s4u", "fixture_sleep(", "tool-reply-s4u"] {
             assert!(
                 squeezed(&before).contains(shown),
                 "{shown} before /undo:\n{before}"
@@ -2765,10 +2791,10 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let (draft, above, frame) = &drawn[0];
         assert_eq!(draft, "midline-s4u", "the first undo's prefill:\n{frame}");
         assert!(
-            above.contains(">opener-s4u"),
+            above.contains("\u{258E}opener-s4u"),
             "the first undo took the prompt:\n{frame}"
         );
-        for gone in ["tool-reply-s4u", ">midline-s4u", ">/undo"] {
+        for gone in ["tool-reply-s4u", "\u{258E}midline-s4u", ">/undo"] {
             assert!(
                 !above.contains(gone),
                 "the first undo left {gone} drawn:\n{frame}"
@@ -2777,10 +2803,10 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let (draft, above, frame) = &drawn[1];
         assert_eq!(draft, "opener-s4u", "the second undo's prefill:\n{frame}");
         for gone in [
-            ">opener-s4u",
+            "\u{258E}opener-s4u",
             "fixture_sleep(",
             "tool-reply-s4u",
-            ">midline-s4u",
+            "\u{258E}midline-s4u",
             ">/undo",
         ] {
             assert!(
@@ -2851,7 +2877,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let (draft, above) = &seen[0];
         assert_eq!(draft, "midline-u6n", "the first undo's prefill: {seen:?}");
         assert!(
-            above.contains(">opener-u6n"),
+            above.contains("\u{258E}opener-u6n"),
             "the first undo took the prompt: {above}"
         );
         assert!(
@@ -2865,7 +2891,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let (draft, above) = &seen[1];
         assert_eq!(draft, "opener-u6n", "the second undo's prefill: {seen:?}");
         assert!(
-            !above.contains(">opener-u6n"),
+            !above.contains("\u{258E}opener-u6n"),
             "the second undo kept the prompt: {above}"
         );
     }
@@ -2942,12 +2968,12 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if flat.contains(">after-one-k7b") || flat.contains(">after-two-k7b") {
+        if flat.contains("\u{258E}after-one-k7b") || flat.contains("\u{258E}after-two-k7b") {
             misses.push(format!(
                 "choosing `after-one` did not pop both exchanges above it:\n{frame}"
             ));
         }
-        if !flat.contains(">before-k7b") || !flat.contains("macro-prompt-two") {
+        if !flat.contains("\u{258E}before-k7b") || !flat.contains("macro-prompt-two") {
             misses.push(format!("the rewind went past the macro turn:\n{frame}"));
         }
         let row = composer_row_with_footer(&frame, "dryrun:dry-model");
@@ -3030,7 +3056,9 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if misses.is_empty() && (flat.contains(">after-k7d") || flat.contains(">before-k7d")) {
+        if misses.is_empty()
+            && (flat.contains("\u{258E}after-k7d") || flat.contains("\u{258E}before-k7d"))
+        {
             misses.push(format!(
                 "choosing `before` did not pop both exchanges:\n{frame}"
             ));
@@ -3405,8 +3433,9 @@ mod sent_line_failed_macro_and_sigterm {
     /// Tool A sleeps: `sent-one`, `sent-two` are queued (`pending: 2`).
     /// Releasing A hands both to the model at the tool-round boundary; while
     /// tool B sleeps in the SAME turn the strip is gone and both lines are
-    /// dim `(sent mid-turn)` cells. Alt+Up on the empty composer brings
-    /// nothing back. A later `late-three` is queued, Alt+Up pulls THAT line
+    /// prompt cells with a faded `(sent mid-turn)` marker. Alt+Up on the
+    /// empty composer brings nothing back. A later `late-three` is queued,
+    /// Alt+Up pulls THAT line
     /// (not a sent one) into the composer, Enter re-queues it, and releasing
     /// B sends it; three requests in all.
     #[test]
@@ -3462,7 +3491,7 @@ mod sent_line_failed_macro_and_sigterm {
         let flat = squeezed(&frame);
         let marker = squeezed(MID_TURN_MARKER);
         for line in ["sent-one-w3", "sent-two-w3"] {
-            if !flat.contains(&format!(">{line}{marker}")) {
+            if !flat.contains(&format!("\u{258E}{line}{marker}")) {
                 misses.push(format!(
                     "`{line}` was handed to the model but has no `(sent mid-turn)` cell while the \
                  turn still runs:\n{frame}"
@@ -3588,7 +3617,7 @@ mod sent_line_failed_macro_and_sigterm {
         }
         let frame = next_frame(&mut pty, &mut toggle);
         let flat = squeezed(&frame);
-        if !flat.contains(&format!(">late-three-w3{marker}")) {
+        if !flat.contains(&format!("\u{258E}late-three-w3{marker}")) {
             misses.push(format!(
                 "the re-queued line has no `(sent mid-turn)` cell after the turn:\n{frame}"
             ));
@@ -3694,10 +3723,11 @@ mod sent_line_failed_macro_and_sigterm {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if flat.contains(">after-w3m") {
+        if flat.contains("\u{258E}after-w3m") {
             misses.push(format!("the chosen exchange was not popped:\n{frame}"));
         }
-        if !flat.contains(">inside-w3m") || !flat.contains(">before-w3m") {
+        // A macro step is echoed as `>> <step>`, not as one of the user's lines.
+        if !flat.contains(">>inside-w3m") || !flat.contains("\u{258E}before-w3m") {
             misses.push(format!(
                 "the rewind went past the failed macro's barrier:\n{frame}"
             ));
@@ -4013,12 +4043,12 @@ mod success_gated_barriers_band_close_and_headless_create {
         if flat.contains("Rewindstopped") {
             misses.push(format!("the rewind stopped short:\n{frame}"));
         }
-        if flat.contains(">after-m8s") || flat.contains(">before-m8s") {
+        if flat.contains("\u{258E}after-m8s") || flat.contains("\u{258E}before-m8s") {
             misses.push(format!(
                 "choosing `before` did not pop both exchanges above the failed `.session`:\n{frame}"
             ));
         }
-        if !flat.contains(">zero-m8s") {
+        if !flat.contains("\u{258E}zero-m8s") {
             misses.push(format!(
                 "the rewind went past the successful `.session`:\n{frame}"
             ));
@@ -4135,10 +4165,10 @@ mod success_gated_barriers_band_close_and_headless_create {
         if flat.contains("Rewindstopped") {
             misses.push(format!("the rewind stopped short:\n{frame}"));
         }
-        if flat.contains(">after-m8e") || flat.contains("reply-after-m8e") {
+        if flat.contains("\u{258E}after-m8e") || flat.contains("reply-after-m8e") {
             misses.push(format!("choosing `after` did not pop it:\n{frame}"));
         }
-        if !flat.contains(">before-m8e") {
+        if !flat.contains("\u{258E}before-m8e") {
             misses.push(format!("the rewind went past `.edit session`:\n{frame}"));
         }
         let row = composer_row_with_footer(&frame, "fake:fake-model");
@@ -4232,7 +4262,7 @@ mod success_gated_barriers_band_close_and_headless_create {
         pty.read_for(Duration::from_millis(1500));
         let frame = repainted_frame_after_resize(&mut pty, 60, 100);
         let flat = squeezed(&frame);
-        if flat.contains(">before-m8f") || flat.contains(">after-m8f") {
+        if flat.contains("\u{258E}before-m8f") || flat.contains("\u{258E}after-m8f") {
             misses.push(format!(
                 "choosing `before` did not pop both exchanges:\n{frame}"
             ));
@@ -4334,7 +4364,7 @@ mod success_gated_barriers_band_close_and_headless_create {
             baseline
         ));
         }
-        if !squeezed(&closed).contains(">row-m8b") {
+        if !squeezed(&closed).contains("\u{258E}row-m8b") {
             misses.push(format!(
                 "[{what}] {key_name} on the band popped the exchange:\n{closed}"
             ));
@@ -4914,7 +4944,7 @@ mod zombie_hold_editor_parity_and_creation_barriers {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if flat.contains(">after-create") || flat.contains(">before-create") {
+        if flat.contains("\u{258E}after-create") || flat.contains("\u{258E}before-create") {
             misses.push(format!(
                 "choosing the older row did not pop both exchanges:\n{frame}"
             ));

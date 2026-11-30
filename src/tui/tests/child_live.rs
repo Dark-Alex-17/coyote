@@ -1994,6 +1994,23 @@ fn a_node_row_a_find_opened_still_folds_by_the_rule() {
     });
 }
 
+/// The prompt a child was sent is drawn in its thread as the user's own
+/// lines are in the main view.
+#[test]
+#[serial]
+fn the_prompt_sent_to_a_child_takes_the_user_line_look_in_its_thread() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-thread-user-prompt");
+        let mut harness = thread_harness(44);
+        harness.app.set_no_color(false);
+        long_call(&mut harness, AGENT, None, false);
+        open_saved(&mut harness, "sess_5d6e", "planner");
+        let frame = harness.draw();
+        let prompt = assert_user_prompt_rows(&harness, "build it", &frame);
+        assert_eq!(prompt.len(), 1, "{frame}");
+    });
+}
+
 /// A grandchild's thread, titled with its path, with its call open.
 #[test]
 #[serial]

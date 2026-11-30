@@ -2,7 +2,7 @@
 source: src/tui/tests/rich_blocks.rs
 expression: frame
 ---
-"> draw it                                                                       "
+"▎ draw it                                                                       "
 "                                                                                "
 "Here it is:                                                                     "
 "Languages                                                                       "

@@ -4,9 +4,10 @@
 //! again each time the child writes it, merged with the tool and node
 //! rows the child's hooks report as they happen, shown read-only. A find
 //! field takes the key legend's row, and the threads pop-up can be opened
-//! over the text.
+//! over the text. The pager also reads out a question too tall for the
+//! prompt modal, every line of it.
 
-use super::cells::{Cell, without_think_spans};
+use super::cells::{Cell, user_prompt_lines, without_think_spans};
 use super::child_live::{ChildLive, ChildThread, call_summary};
 use super::keys::PagerMode;
 use super::render::{self, Renderer};
@@ -149,7 +150,7 @@ pub(super) fn session_entries(compressed: &[Message], active: &[Message]) -> Vec
 fn entry_lines(entry: &ChildEntry, width: u16, renderer: &mut Renderer) -> Vec<Line<'static>> {
     match entry {
         ChildEntry::Compressed => render::plain_lines(COMPRESSED_DIVIDER, width, DIM),
-        ChildEntry::User(text) => render::plain_lines(&format!("> {text}"), width, BOLD),
+        ChildEntry::User(text) => user_prompt_lines(text, 0, None, width, renderer),
         ChildEntry::Assistant(text) => {
             renderer.markdown_source(without_think_spans(text, true), width)
         }
@@ -415,6 +416,13 @@ fn live_rows<'a>(live: &'a ChildLive, session_id: &str) -> &'a [Cell] {
 enum Thread {
     Root,
     Child(Box<ChildView>),
+    /// A question's text and its help paragraph, as plain text, with
+    /// the id of the prompt that asked it.
+    Question {
+        id: u64,
+        question: String,
+        help: String,
+    },
 }
 
 /// Where the view lands at the next frame, once the lines it is made of
@@ -438,6 +446,8 @@ struct Piece {
     cell: Option<usize>,
     start: usize,
     lines: Arc<[Line<'static>]>,
+    /// Whether the lines are a user's, which the view tints.
+    prompt: bool,
 }
 
 /// The text of a thread laid out at one width. Root cells are kept as
@@ -456,6 +466,7 @@ impl PagerText {
                 cell: None,
                 start: 0,
                 lines: lines.into(),
+                prompt: false,
             }],
         }
     }
@@ -473,6 +484,19 @@ impl PagerText {
             .checked_sub(1)?;
         let piece = &self.pieces[at];
         piece.lines.get(index - piece.start)
+    }
+
+    /// Whether line `index` is one of a user's lines.
+    fn is_prompt(&self, index: usize) -> bool {
+        let Some(at) = self
+            .pieces
+            .partition_point(|piece| piece.start <= index)
+            .checked_sub(1)
+        else {
+            return false;
+        };
+        let piece = &self.pieces[at];
+        piece.prompt && index - piece.start < piece.lines.len()
     }
 
     fn cell_start(&self, cell: usize) -> Option<usize> {
@@ -518,6 +542,9 @@ pub(super) struct Pager {
     /// The user scrolled since the last frame; whether that reached the
     /// end decides `follow`.
     scrolled: bool,
+    /// The last line has been on a drawn frame. A question pager counts
+    /// its question as read only then.
+    reached_end: bool,
     /// The find field while it is open.
     field: Option<String>,
     query: String,
@@ -551,6 +578,7 @@ impl Pager {
             jump: Some(jump),
             follow: false,
             scrolled: false,
+            reached_end: false,
             field: None,
             query: String::new(),
             matched: None,
@@ -589,6 +617,12 @@ impl Pager {
     /// The root thread from the row of transcript cell `cell`.
     pub(super) fn root_at(cell: usize) -> Self {
         Self::new(Thread::Root, Jump::Cell(cell))
+    }
+
+    /// Prompt `id`'s question from its first line, with the help under
+    /// it.
+    pub(super) fn question(id: u64, question: String, help: String) -> Self {
+        Self::new(Thread::Question { id, question, help }, Jump::Top)
     }
 
     /// A child's thread, empty until its first read comes back.
@@ -633,10 +667,22 @@ impl Pager {
         matches!(self.thread, Thread::Root)
     }
 
+    /// The id of the prompt whose question is on show.
+    pub(super) fn question_id(&self) -> Option<u64> {
+        match self.thread {
+            Thread::Question { id, .. } => Some(id),
+            Thread::Root | Thread::Child(_) => None,
+        }
+    }
+
+    pub(super) fn reached_end(&self) -> bool {
+        self.reached_end
+    }
+
     pub(super) fn child_session(&self) -> Option<&str> {
         match &self.thread {
-            Thread::Root => None,
             Thread::Child(view) => Some(&view.session_id),
+            Thread::Root | Thread::Question { .. } => None,
         }
     }
 
@@ -841,8 +887,13 @@ impl Pager {
         };
         let empty = Line::default();
         selection::rows(
-            (first..=last.min(text.len().saturating_sub(1)))
-                .map(|index| (Pos::new(0, index, 0), text.line(index).unwrap_or(&empty))),
+            (first..=last.min(text.len().saturating_sub(1))).map(|index| {
+                (
+                    Pos::new(0, index, 0),
+                    text.line(index).unwrap_or(&empty),
+                    text.is_prompt(index),
+                )
+            }),
         )
     }
 
@@ -979,7 +1030,7 @@ impl Pager {
     ) -> Arc<PagerText> {
         let generation = match self.thread {
             Thread::Root => generation,
-            Thread::Child(_) => 0,
+            Thread::Child(_) | Thread::Question { .. } => 0,
         };
         if let Some((laid_width, laid_generation, text)) = &self.laid_out
             && *laid_width == width
@@ -1080,6 +1131,13 @@ impl Pager {
     ) -> PagerText {
         match &mut self.thread {
             Thread::Root => self.lay_out_root(cells, revisions, width, renderer),
+            Thread::Question { question, help, .. } => {
+                let mut lines = render::plain_lines(question, width, Style::new());
+                if !help.is_empty() {
+                    lines.extend(render::plain_lines(help, width, DIM));
+                }
+                PagerText::single(lines)
+            }
             Thread::Child(view) => {
                 let mut head = Vec::new();
                 let no_color = renderer.no_color;
@@ -1106,8 +1164,16 @@ impl Pager {
                     cell: None,
                     start: 0,
                     lines: head.into(),
+                    prompt: false,
                 }];
                 for (index, &row) in view.rows.iter().enumerate() {
+                    let prompt = match row {
+                        ChildRow::Live(at) => matches!(live[at], Cell::User { .. }),
+                        ChildRow::Disk(at) => {
+                            view.recorded[at].is_none()
+                                && matches!(entries[at], ChildEntry::User(_))
+                        }
+                    };
                     let mut lines = match row {
                         ChildRow::Live(at) => live[at].thread_lines(width, renderer),
                         ChildRow::Disk(at) => match view.recorded[at].as_mut() {
@@ -1146,6 +1212,7 @@ impl Pager {
                         cell: Some(index),
                         start: total,
                         lines: lines.into(),
+                        prompt,
                     });
                     total += rows;
                 }
@@ -1193,6 +1260,7 @@ impl Pager {
                 cell: Some(index),
                 start: total,
                 lines: Arc::clone(&lines),
+                prompt: matches!(cell, Cell::User { .. }),
             });
             total += lines.len();
             kept.insert(revision, lines);
@@ -1250,6 +1318,9 @@ impl Pager {
         if std::mem::take(&mut self.scrolled) {
             self.follow = self.top == last_top;
         }
+        if self.top + rows >= total {
+            self.reached_end = true;
+        }
     }
 
     /// The line of the next match after the current one (or before it),
@@ -1294,6 +1365,7 @@ impl Pager {
     fn title(&self, width: usize) -> String {
         match &self.thread {
             Thread::Root => format!("Thread: {ROOT_THREAD}"),
+            Thread::Question { .. } => "Question".to_string(),
             Thread::Child(view) => {
                 let id = render::plain_text(&view.session_id);
                 let names: Vec<String> = view
@@ -1428,6 +1500,14 @@ impl Widget for PagerView<'_> {
             .map(|index| text.line(index).cloned().unwrap_or_default())
             .collect();
         Paragraph::new(visible).render(body, buf);
+        for (y, index) in (body.y..body.bottom()).zip(start..end) {
+            if text.is_prompt(index) {
+                buf.set_style(
+                    Rect::new(body.x, y, body.width, 1),
+                    self.theme.user_prompt_tint,
+                );
+            }
+        }
         if let Some(line) = pager.matched
             && (start..end).contains(&line)
         {
@@ -1475,7 +1555,10 @@ mod tests {
             highlight: false,
             ..Default::default()
         };
-        Renderer::new(config.render_options().unwrap()).unwrap()
+        let mut renderer = Renderer::new(config.render_options().unwrap()).unwrap();
+        // The default reads whether stdout is a terminal.
+        renderer.no_color = true;
+        renderer
     }
 
     /// A finished `execute_command` row that printed `lines` numbered

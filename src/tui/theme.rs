@@ -323,6 +323,14 @@ pub(super) struct Theme {
     pub(super) surface_chrome: Style,
     /// Text that steps back from what is around it; dim under `NO_COLOR`.
     pub(super) faded: Style,
+    /// The background across every row of a user's line, the composer's
+    /// own, so the line reads as typed there.
+    pub(super) user_prompt_tint: Style,
+    /// The bar at the left of each of those rows, in the your-turn colour.
+    pub(super) user_prompt_bar: Style,
+    /// An `[Image #N]` that names a pasted image, in the your-turn colour
+    /// so it reads apart from typed text.
+    pub(super) image_placeholder: Style,
     /// A sub-session's name and state in the thread pop-up, by state; a
     /// cancelled or crashed one is drawn as failed.
     pub(super) thread_running: Style,
@@ -395,6 +403,9 @@ impl Theme {
             surface_raised: surface(palette.raised),
             surface_chrome: surface(palette.chrome),
             faded,
+            user_prompt_tint: surface(palette.raised),
+            user_prompt_bar: thread(your_turn.accent),
+            image_placeholder: paint(Style::new(), rgb(your_turn.accent)),
             thread_running: thread(threads.running),
             thread_completed: thread(threads.completed),
             thread_failed: thread(threads.failed),
@@ -480,12 +491,14 @@ mod tests {
             assert_eq!(theme.surface_chrome, Style::new().bg(rgb(palette.chrome)));
             assert_eq!(theme.faded, Style::new().fg(rgb(palette.faded)));
             assert_eq!(theme.selection, Style::new().bg(rgb(palette.selection)));
+            assert_eq!(theme.user_prompt_tint, theme.surface_raised);
             let plain = renderer(false);
             let theme = Theme::new(plain.markdown_render(), false, light);
             for style in [
                 theme.surface_base,
                 theme.surface_raised,
                 theme.surface_chrome,
+                theme.user_prompt_tint,
             ] {
                 assert!(matches!(style.bg, Some(Color::Indexed(_))), "{style:?}");
             }
@@ -552,6 +565,38 @@ mod tests {
         }
     }
 
+    /// The bar at the left of a user's line stands out from the tinted
+    /// row it is drawn on at the WCAG ratio for graphics.
+    #[test]
+    fn the_user_prompt_bar_meets_the_graphics_contrast_on_its_tint() {
+        for (palette, your_turn) in [
+            (&DARK_PALETTE, &DARK_YOUR_TURN),
+            (&LIGHT_PALETTE, &LIGHT_YOUR_TURN),
+        ] {
+            let ratio = contrast(your_turn.accent, palette.raised);
+            assert!(ratio >= 3.0, "{:?}: {ratio:.2}", your_turn.accent);
+        }
+    }
+
+    /// A pasted image's placeholder is body text in the your-turn colour,
+    /// so it holds the AA ratio on the surfaces a line is drawn on.
+    #[test]
+    fn the_image_placeholder_meets_the_aa_contrast_on_the_base_and_the_raised_surface() {
+        for (palette, your_turn) in [
+            (&DARK_PALETTE, &DARK_YOUR_TURN),
+            (&LIGHT_PALETTE, &LIGHT_YOUR_TURN),
+        ] {
+            for surface in [palette.base, palette.raised] {
+                let ratio = contrast(your_turn.accent, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{:?} on {surface:?}: {ratio:.2}",
+                    your_turn.accent
+                );
+            }
+        }
+    }
+
     /// With no markdown theme loaded the chrome still has colours, and
     /// `NO_COLOR` takes every one of them while the attributes stay.
     #[test]
@@ -579,6 +624,9 @@ mod tests {
             (coloured.option_highlight, plain.option_highlight),
             (coloured.known_command, plain.known_command),
             (coloured.unknown_command, plain.unknown_command),
+            (coloured.user_prompt_tint, plain.user_prompt_tint),
+            (coloured.user_prompt_bar, plain.user_prompt_bar),
+            (coloured.image_placeholder, plain.image_placeholder),
         ];
         for (coloured, plain) in pairs {
             assert_eq!((plain.fg, plain.bg), (None, None), "{plain:?}");
@@ -608,6 +656,12 @@ mod tests {
         assert_eq!(plain.accent, Gradient::PLAIN);
         assert_eq!(plain.your_turn, plain.rule);
         assert_eq!(plain.your_turn_soft, plain.rule);
+        assert!(coloured.user_prompt_tint.bg.is_some());
+        assert!(coloured.user_prompt_bar.fg.is_some());
+        assert_eq!(plain.user_prompt_tint, Style::new());
+        assert_eq!(plain.user_prompt_bar, Style::new());
+        assert!(coloured.image_placeholder.fg.is_some());
+        assert_eq!(plain.image_placeholder, Style::new());
     }
 
     /// The box waits on the user whenever no turn runs or a question is
@@ -664,6 +718,11 @@ mod tests {
             let theme = Theme::new(truecolor.markdown_render(), false, light);
             assert_eq!(theme.your_turn, BOLD.fg(rgb(palette.accent)));
             assert_eq!(theme.your_turn_soft, BOLD.fg(rgb(palette.soft)));
+            assert_eq!(theme.user_prompt_bar, Style::new().fg(rgb(palette.accent)));
+            assert_eq!(
+                theme.image_placeholder,
+                Style::new().fg(rgb(palette.accent))
+            );
         }
     }
 

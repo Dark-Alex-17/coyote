@@ -2,11 +2,11 @@
 source: src/tui/tests/mod.rs
 expression: "&frame"
 ---
-"> explain                                                                       "
+"▎ explain                                                                       "
 "                                                                                "
 "first reply                                                                     "
 "                                                                                "
-"> follow-up k4e-m (sent mid-turn)                                               "
+"▎ follow-up k4e-m (sent mid-turn)                                               "
 "                                                                                "
 "second reply                                                                    "
 "                                                                                "

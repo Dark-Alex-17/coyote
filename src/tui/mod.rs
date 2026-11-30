@@ -80,7 +80,7 @@ use pager::{Pager, PagerView, text_area};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
@@ -428,6 +428,31 @@ fn escalation_kind(question: &str) -> (Option<PromptAction>, &str) {
     .unwrap_or((None, question))
 }
 
+/// Whether `prompt`'s question fits both the cap a frame of `frame`
+/// allows and the `question` rows a draw gave it; true with no frame.
+fn question_fits(prompt: &PendingPrompt, frame: Option<Rect>, question: Option<Rect>) -> bool {
+    frame.is_none_or(|area| {
+        prompt.question_fits_cap(area.width, area.height)
+            && question.is_none_or(|given| prompt.question_fits_rows(given.width, given.height))
+    })
+}
+
+/// Whether `prompt` may be answered after a draw that gave its question
+/// and origin the rows `question` and `origin` of a `frame`. The cap says
+/// what the frame should allow; the rows given say what it got. A frame
+/// too short for the layout squeezes the question below its cap, or
+/// drops the origin row that says a tool is asking, and either locks
+/// it. A question scrolled to its end here or in the pager stays read.
+fn question_fully_shown(
+    prompt: &PendingPrompt,
+    frame: Option<Rect>,
+    question: Option<Rect>,
+    origin: Option<Rect>,
+) -> bool {
+    (prompt.seen_all() || question_fits(prompt, frame, question))
+        && origin.is_none_or(|given| given.height >= prompt.origin_rows())
+}
+
 fn new_textarea() -> TextArea<'static> {
     let mut textarea = TextArea::default();
     textarea.set_cursor_line_style(Style::new());
@@ -460,6 +485,7 @@ pub(crate) struct App {
     /// what the model did not get, one per turn, once it ends.
     queued: Vec<QueuedLine>,
     prompts: VecDeque<PendingPrompt>,
+    next_prompt_id: u64,
     /// Work waiting for the terminal to be released to it; the loop runs
     /// each after the step that queued it.
     lend_requests: Vec<LendJob>,
@@ -608,6 +634,8 @@ impl App {
             config.light_theme(),
         );
         renderer.faded = theme.faded;
+        renderer.user_prompt_bar = theme.user_prompt_bar;
+        renderer.image_placeholder = theme.image_placeholder;
         renderer.accent = theme.accent;
         let mut composer = Composer::new(config.command_prefix);
         composer.set_placeholder_style(theme.faded);
@@ -620,6 +648,7 @@ impl App {
             stashed_pasted_images: Vec::new(),
             queued: Vec::new(),
             prompts: VecDeque::new(),
+            next_prompt_id: 0,
             lend_requests: Vec::new(),
             copy_requests: Vec::new(),
             turn: None,
@@ -705,6 +734,8 @@ impl App {
     /// every laid-out line.
     fn set_theme(&mut self, theme: Theme) {
         self.renderer.faded = theme.faded;
+        self.renderer.user_prompt_bar = theme.user_prompt_bar;
+        self.renderer.image_placeholder = theme.image_placeholder;
         self.renderer.accent = theme.accent;
         self.renderer.forget_rich_blocks();
         self.composer.set_placeholder_style(theme.faded);
@@ -928,21 +959,14 @@ impl App {
         let field_settled = self
             .front_since
             .is_some_and(|at| now.duration_since(at) >= HOTKEY_IDLE);
-        // The cap says what the frame should allow; the rows the last
-        // draw actually gave the question say what it got. A frame too
-        // short for the layout squeezes the question below its cap, or
-        // drops the origin row that says a tool is asking.
-        let question_fully_shown = match (self.prompts.front(), self.frame_area) {
-            (Some(prompt), Some(area)) => {
-                prompt.question_fits_cap(area.width, area.height)
-                    && self
-                        .question_area
-                        .is_none_or(|given| prompt.question_fits_rows(given.width, given.height))
-                    && self
-                        .origin_area
-                        .is_none_or(|given| given.height >= prompt.origin_rows())
-            }
-            _ => true,
+        let question_fully_shown = match self.prompts.front() {
+            Some(prompt) => question_fully_shown(
+                prompt,
+                self.frame_area,
+                self.question_area,
+                self.origin_area,
+            ),
+            None => true,
         };
         KeyContext {
             turn_running: self.turn.is_some() || self.exiting,
@@ -953,12 +977,32 @@ impl App {
             idle_ok,
             field_settled,
             question_fully_shown,
+            question_overflows: !self.front_question_fits(),
             scrolled: self.transcript.scrolled(),
             focused: self.transcript.focused(),
             popup: self.popup(),
             vi: self.vi_mode,
             overlay: self.overlay.as_ref().map(Overlay::kind),
-            child_thread: self.pager().is_some_and(|pager| !pager.shows_root()),
+            child_thread: self
+                .pager()
+                .is_some_and(|pager| pager.child_session().is_some()),
+            question_pager: self
+                .pager()
+                .is_some_and(|pager| pager.question_id().is_some()),
+        }
+    }
+
+    /// Whether the front question fits both the cap the frame allows and
+    /// the rows the last draw gave it; true with no question or frame.
+    fn front_question_fits(&self) -> bool {
+        self.prompts
+            .front()
+            .is_none_or(|prompt| question_fits(prompt, self.frame_area, self.question_area))
+    }
+
+    fn scroll_question(&mut self, scroll: impl FnOnce(&mut PendingPrompt, Rect)) {
+        if let (Some(prompt), Some(given)) = (self.prompts.front_mut(), self.question_area) {
+            scroll(prompt, given);
         }
     }
 
@@ -1187,7 +1231,7 @@ impl App {
         self.transcript.push_notice(
             self.notice_merge_from(),
             NoticeKind::ToolWarning,
-            "A line with images waits for the turn to end; press Enter then".to_string(),
+            "To send a line with images, wait for the turn to end".to_string(),
         );
         true
     }
@@ -1278,7 +1322,7 @@ impl App {
     /// clipboard, or a notice saying why there is none. Over a child's
     /// thread the target is that thread's focused row.
     fn copy_tool_output(&mut self) -> Option<Command> {
-        let copied = match self.pager().filter(|pager| !pager.shows_root()) {
+        let copied = match self.pager().filter(|pager| pager.child_session().is_some()) {
             Some(pager) => pager.focused_child_cell(&self.child_live),
             None => {
                 let floor = self.transcript.view_floor();
@@ -1584,6 +1628,22 @@ impl App {
                             && self.todo.title_contains(mouse.column, mouse.row) =>
                     {
                         self.push_overlay(Overlay::Todo(TodoPopup::default()));
+                    }
+                    Layer::Modal(_)
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        ) && !self.front_question_fits()
+                            && self.question_area.is_some_and(|given| {
+                                given.contains(Position::new(mouse.column, mouse.row))
+                            }) =>
+                    {
+                        let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                            -WHEEL_LINES
+                        } else {
+                            WHEEL_LINES
+                        };
+                        self.scroll_question(|prompt, given| prompt.scroll_question(delta, given));
                     }
                     Layer::Modal(_) | Layer::Band(_) | Layer::Composer => match mouse.kind {
                         MouseEventKind::ScrollUp if self.todo.contains(mouse.column, mouse.row) => {
@@ -1988,6 +2048,22 @@ impl App {
                 self.close_pager();
                 None
             }
+            Action::QuestionScroll(delta) => {
+                self.scroll_question(|prompt, given| prompt.scroll_question(delta, given));
+                None
+            }
+            Action::QuestionPage(direction) => {
+                self.scroll_question(|prompt, given| prompt.page_question(direction, given));
+                None
+            }
+            Action::OpenQuestionPager => {
+                if let Some(prompt) = self.prompts.front() {
+                    let pager =
+                        Pager::question(prompt.id, prompt.question_source(), prompt.help_text());
+                    self.open_pager(pager);
+                }
+                None
+            }
             Action::ThreadPickerChoose => {
                 self.choose_thread();
                 None
@@ -2137,13 +2213,21 @@ impl App {
     }
 
     /// Closes the pager, giving back what it was opened from, and frees
-    /// the lines it laid out.
+    /// the lines it laid out. Closing a pager opened on the front
+    /// question counts that question as read once the pager has shown
+    /// its last line.
     fn close_pager(&mut self) {
-        if !matches!(self.overlay, Some(Overlay::Pager(_))) {
+        let Some(Overlay::Pager(pager)) = &self.overlay else {
             return;
-        }
+        };
+        let question = pager.question_id().filter(|_| pager.reached_end());
         self.pop_overlay();
         self.release_pager_lines();
+        if let Some(prompt) = self.prompts.front_mut()
+            && question == Some(prompt.id)
+        {
+            prompt.mark_seen();
+        }
     }
 
     fn release_pager_lines(&mut self) {
@@ -2167,7 +2251,7 @@ impl App {
             Some(Overlay::Pager(previous)) => {
                 // A child's thread giving way to another thread, or to
                 // the root, frees what its rows laid out.
-                if !previous.shows_root() {
+                if previous.child_session().is_some() {
                     self.child_live.release_full_output_caches();
                 }
             }
@@ -2177,7 +2261,7 @@ impl App {
                     self.pop_overlay();
                     return;
                 }
-                Some(Overlay::Pager(origin)) if !origin.shows_root() => {
+                Some(Overlay::Pager(origin)) if origin.child_session().is_some() => {
                     self.overlay_stack.pop();
                     self.child_live.release_full_output_caches();
                     if pager.shows_root()
@@ -2731,6 +2815,8 @@ impl App {
             .view(transcript, &mut self.renderer)
             .centred_in(self.resting_transcript_rows(area));
         frame.render_widget(view, transcript);
+        self.transcript
+            .paint_user_prompts(frame.buffer_mut(), self.theme.user_prompt_tint);
         if let Some(selection) = self.selection.shown()
             && selection.region == Region::Transcript
         {
@@ -2789,14 +2875,18 @@ impl App {
         );
         frame.render_widget(StatusStrip(self.status_text(status.width)), status);
 
-        let modal_areas = match self.prompts.front() {
+        let modal_areas = match self.prompts.front_mut() {
             Some(prompt) => {
                 let [_, origin, question, ..] = prompt.areas(bottom.intersection(area), area);
+                prompt.settle_question(question);
+                let locked =
+                    !question_fully_shown(prompt, Some(area), Some(question), Some(origin));
                 frame.render_widget(
                     PromptModal {
                         prompt,
                         theme: &self.theme,
                         context: self.context_label.as_deref(),
+                        locked,
                     },
                     bottom,
                 );
@@ -2834,14 +2924,16 @@ impl App {
                     self.composer.is_empty(),
                 );
                 frame.render_widget(
-                    self.composer.view(
-                        self.config.command_prefix,
-                        &macro_names,
-                        &self.theme,
-                        self.vi_mode == Some(ViMode::Normal),
-                        state,
-                        self.context_label.as_deref(),
-                    ),
+                    self.composer
+                        .view(
+                            self.config.command_prefix,
+                            &macro_names,
+                            &self.theme,
+                            self.vi_mode == Some(ViMode::Normal),
+                            state,
+                            self.context_label.as_deref(),
+                        )
+                        .pasted_images(self.pasted_images.len()),
                     field,
                 );
                 None

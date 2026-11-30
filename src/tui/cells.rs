@@ -15,6 +15,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -514,6 +515,9 @@ pub(super) enum Cell {
         /// line through a failed or interrupted request, so the cell is
         /// still the record of what the model receives.
         mid_turn: bool,
+        /// How many images were pasted into the line; its `[Image #N]`
+        /// placeholders that name one of them are drawn apart.
+        images: usize,
         cache: LineCache,
     },
     Assistant {
@@ -631,6 +635,109 @@ pub(super) const EXPANDED_ARROW: &str = "\u{25BE} ";
 /// header.
 pub(super) const BODY_INDENT: &str = "  ";
 
+/// What leads every row of a user's line: a bar in the your-turn colour,
+/// or an ASCII `> ` where there is no colour.
+pub(super) const PROMPT_BAR: &str = "\u{258E} ";
+pub(super) const PLAIN_PROMPT_BAR: &str = "> ";
+
+/// What follows a line the model was handed during a turn.
+const MID_TURN_MARKER: &str = "(sent mid-turn)";
+
+/// A user's line in bold at normal brightness, the placeholders of its
+/// `images` pasted images in their own colour, `marker` after it in its
+/// own style, and every row led by the prompt bar, ahead of any wrap
+/// mark so a copy leaves the bar out. The views tint these rows across
+/// their whole width.
+pub(super) fn user_prompt_lines(
+    text: &str,
+    images: usize,
+    marker: Option<(&'static str, Style)>,
+    width: u16,
+    renderer: &Renderer,
+) -> Vec<Line<'static>> {
+    let bar = if renderer.no_color {
+        PLAIN_PROMPT_BAR
+    } else {
+        PROMPT_BAR
+    };
+    let body_width = width.saturating_sub(bar.width() as u16).max(1);
+    let mut lines =
+        render::plain_lines(text, body_width, Style::new().add_modifier(Modifier::BOLD));
+    paint_placeholders(
+        &mut lines,
+        &render::plain_text(text),
+        images,
+        renderer.image_placeholder,
+    );
+    if let Some((marker, style)) = marker {
+        let room = usize::from(body_width);
+        match lines.last_mut() {
+            Some(last) if last.width() + 1 + marker.width() <= room => {
+                last.spans.push(Span::styled(format!(" {marker}"), style));
+            }
+            Some(_) => lines.push(Line::from(vec![
+                render::wrap_mark(true),
+                Span::styled(marker, style),
+            ])),
+            None => lines.push(Line::from(Span::styled(marker, style))),
+        }
+        lines = render::hard_wrap(lines, body_width);
+    }
+    for line in &mut lines {
+        line.spans
+            .insert(0, Span::styled(bar, renderer.user_prompt_bar));
+    }
+    lines
+}
+
+/// Patches `style` over the `[Image #N]` placeholders of `text` that name
+/// one of its `images`, wherever the wrap put them in `lines`. Each row's
+/// text is found in `text` after the row above, since the wrap only drops
+/// the whitespace it breaks at.
+fn paint_placeholders(lines: &mut [Line<'static>], text: &str, images: usize, style: Style) {
+    let placeholders: Vec<Range<usize>> = crate::repl::recorded_placeholder_indices(text, images)
+        .map(|(span, _)| span)
+        .collect();
+    if placeholders.is_empty() {
+        return;
+    }
+    let mut cursor = 0;
+    for line in lines {
+        let mut spans = Vec::with_capacity(line.spans.len());
+        for span in std::mem::take(&mut line.spans) {
+            let found = (!span.content.is_empty())
+                .then(|| text[cursor..].find(span.content.as_ref()))
+                .flatten();
+            let Some(offset) = found else {
+                spans.push(span);
+                continue;
+            };
+            let start = cursor + offset;
+            let end = start + span.content.len();
+            cursor = end;
+            let mut at = start;
+            for placeholder in &placeholders {
+                let (from, to) = (placeholder.start.max(start), placeholder.end.min(end));
+                if from >= to {
+                    continue;
+                }
+                if at < from {
+                    spans.push(Span::styled(text[at..from].to_string(), span.style));
+                }
+                spans.push(Span::styled(
+                    text[from..to].to_string(),
+                    span.style.patch(style),
+                ));
+                at = to;
+            }
+            if at < end {
+                spans.push(Span::styled(text[at..end].to_string(), span.style));
+            }
+        }
+        line.spans = spans;
+    }
+}
+
 /// The fewest argument characters a header keeps when the row is too
 /// narrow for `SHORT_ARGS_BUDGET`, the `...` included.
 const MIN_ARGS_BUDGET: usize = 6;
@@ -677,11 +784,17 @@ fn cut_to(text: &str, budget: usize) -> String {
 }
 
 impl Cell {
+    #[cfg(test)]
     pub(super) fn user(text: &str) -> Self {
+        Self::user_with_images(text, 0)
+    }
+
+    pub(super) fn user_with_images(text: &str, images: usize) -> Self {
         Self::User {
             text: text.to_string(),
             opened: false,
             mid_turn: false,
+            images,
             cache: LineCache::default(),
         }
     }
@@ -691,6 +804,7 @@ impl Cell {
             text,
             opened: false,
             mid_turn: true,
+            images: 0,
             cache: LineCache::default(),
         }
     }
@@ -1142,17 +1256,14 @@ impl Cell {
             Cell::User {
                 text,
                 mid_turn: false,
+                images,
                 cache,
                 ..
             } => cache.get(width, || {
-                render::plain_lines(
-                    &format!("> {text}"),
-                    width,
-                    Style::new().add_modifier(Modifier::BOLD),
-                )
+                user_prompt_lines(text, *images, None, width, renderer)
             }),
             Cell::User { text, cache, .. } => cache.get(width, || {
-                render::plain_lines(&format!("> {text} (sent mid-turn)"), width, faded)
+                user_prompt_lines(text, 0, Some((MID_TURN_MARKER, faded)), width, renderer)
             }),
             Cell::Assistant {
                 source,
@@ -2174,7 +2285,10 @@ mod tests {
             highlight: false,
             ..Default::default()
         };
-        Renderer::new(config.render_options().unwrap()).unwrap()
+        let mut renderer = Renderer::new(config.render_options().unwrap()).unwrap();
+        // The default reads whether stdout is a terminal.
+        renderer.no_color = true;
+        renderer
     }
 
     /// A running row as a `Call name args` narration opens it.
@@ -2187,6 +2301,38 @@ mod tests {
     fn recorded(call_id: &str, name: &str, args: &str, output: &str) -> Cell {
         let summary = format!("{name} {args}");
         Cell::recorded_tool(call_id.to_string(), name, args, summary, output)
+    }
+
+    /// A placeholder naming a pasted image keeps the line's bold under its
+    /// colour on each row the wrap puts it on; a number with no image
+    /// stays plain.
+    #[test]
+    fn a_pasted_images_placeholder_is_painted_across_the_wrap() {
+        let mut renderer = renderer();
+        renderer.image_placeholder = Style::new().fg(ratatui::style::Color::Blue);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let painted = bold.fg(ratatui::style::Color::Blue);
+        let lines = user_prompt_lines("see [Image #1] [Image #2]", 1, None, 12, &renderer);
+        let styled: Vec<Vec<(String, Style)>> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .skip(1)
+                    .filter(|span| !render::is_wrap_mark(span))
+                    .map(|span| (span.content.to_string(), span.style))
+                    .collect()
+            })
+            .collect();
+        let span = |text: &str, style: Style| (text.to_string(), style);
+        assert_eq!(
+            styled,
+            [
+                vec![span("see ", bold), span("[Image", painted)],
+                vec![span("#1]", painted), span(" [Image", bold)],
+                vec![span("#2]", bold)],
+            ]
+        );
     }
 
     /// Past the cap the oldest bytes go, on a char boundary, and the

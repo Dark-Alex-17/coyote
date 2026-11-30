@@ -2502,15 +2502,12 @@ impl RequestContext {
         Ok(role)
     }
 
-    /// Builds the effective role and, when `inject_memory` is set, the split
-    /// of its system prompt. The split is not stored and the share warning is
-    /// not printed; memory injection may still log its own notices.
-    fn extract_role_impl(
-        &self,
-        app: &AppConfig,
-        inject_memory: bool,
-    ) -> Result<(Role, Option<SystemPromptSplit>)> {
-        let mut role = if let Some(session) = self.session.as_ref() {
+    /// The role a request starts from: the session's, else the agent's, else
+    /// the active role, else a default one, with the model and knob overlays
+    /// but none of the prompt additions `extract_role` layers on per request.
+    /// A new session stores this, so the additions are not sent twice.
+    pub(crate) fn base_role(&self, app: &AppConfig) -> Role {
+        if let Some(session) = self.session.as_ref() {
             let mut role = session.to_role();
             // A swapped-in delegate answers with its own knobs; they overlay
             // the request only and are never written into the session.
@@ -2550,7 +2547,18 @@ impl RequestContext {
             );
 
             role
-        };
+        }
+    }
+
+    /// Builds the effective role and, when `inject_memory` is set, the split
+    /// of its system prompt. The split is not stored and the share warning is
+    /// not printed; memory injection may still log its own notices.
+    fn extract_role_impl(
+        &self,
+        app: &AppConfig,
+        inject_memory: bool,
+    ) -> Result<(Role, Option<SystemPromptSplit>)> {
+        let mut role = self.base_role(app);
 
         if self.agent.is_none() && self.app.config.function_calling_support {
             let config = self.auto_continue_config();
@@ -3553,6 +3561,7 @@ impl RequestContext {
             ("raw_markdown", app.raw_markdown.to_string()),
             ("theme", super::format_option_value(&app.theme)),
             ("tui_chart_height", app.tui_chart_height.to_string()),
+            ("tui_chart_hint", app.tui_chart_hint.to_string()),
             ("config_dir", display_path(&paths::config_dir())),
             ("config_file", display_path(&paths::config_file())),
             ("env_file", display_path(&paths::env_file())),
@@ -9743,6 +9752,30 @@ mod tests {
         let extracted = ctx.extract_role(&app).unwrap();
 
         assert_eq!(extracted.reasoning_effort(), Some("low".to_string()));
+    }
+
+    /// A session stores its System row from the extracted role, so the hint
+    /// stays out of it and `Input::build_messages` adds it per request.
+    #[test]
+    #[serial]
+    fn the_role_prompt_never_carries_the_chart_hint() {
+        let _guard = HelperConfigDirGuard::new();
+        let _headless = AtomicFlagGuard::set(&utils::HEADLESS, false);
+        let _acp = AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Repl);
+        ctx.update_app_config(|app| {
+            app.ui = Some(UiMode::Tui);
+            app.tui_chart_hint = true;
+        });
+        assert_eq!(ctx.ui_kind(), UiKind::Tui);
+
+        let app = ctx.app.config.clone();
+        assert!(
+            !ctx.extract_role(&app)
+                .unwrap()
+                .prompt()
+                .contains(crate::config::input::TUI_CHART_HINT)
+        );
     }
 
     #[test]

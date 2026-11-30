@@ -433,6 +433,61 @@ fn copying_a_wrapped_quote_leaves_out_the_repeated_bar() {
     );
 }
 
+/// A wrapped prompt copies back as the line typed, in the main view and
+/// the transcript view, with or without colour: the bar or the `> ` in
+/// front of each row is left out.
+#[test]
+fn copying_a_wrapped_prompt_leaves_out_its_bar() {
+    for no_color in [false, true] {
+        let mut harness = Harness::standalone(40, 24);
+        harness.app.set_no_color(no_color);
+        harness.app.begin_turn(PARAGRAPH, false);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        for pager in [false, true] {
+            if pager {
+                harness.app.handle_key(ctrl(KeyCode::Char('t')));
+                assert!(harness.app.pager().is_some());
+            }
+            harness.draw();
+            let first = row_with(&harness, "The quick brown");
+            let last = row_with(&harness, "hills.");
+            assert!(last > first + 1, "the prompt did not wrap");
+            let copied = left_drag(&mut harness, (0, first), (39, last));
+            assert_eq!(
+                copied,
+                selected(PARAGRAPH),
+                "no_color {no_color}, pager {pager}"
+            );
+        }
+    }
+}
+
+/// A prompt whose own text starts like the gutter, with spaces, with a
+/// placeholder after them or with `> `, copies back verbatim with or
+/// without colour: only the bar in front of it is left out.
+#[test]
+fn copying_a_prompt_keeps_its_own_leading_spaces_and_angle() {
+    for no_color in [false, true] {
+        for (line, images, needle) in [
+            ("  [Image #1]", 1, "[Image #1]"),
+            ("> quoted", 0, "quoted"),
+            ("  two spaces", 0, "two spaces"),
+        ] {
+            let mut harness = Harness::standalone(40, 24);
+            harness.app.set_no_color(no_color);
+            harness.app.begin_turn_with_images(line, false, images);
+            harness.app.end_turn(false, &TurnOutcome::default());
+            harness.draw();
+            let row = row_with(&harness, needle);
+            assert_eq!(
+                left_drag(&mut harness, (0, row), (39, row)),
+                selected(line),
+                "no_color {no_color}"
+            );
+        }
+    }
+}
+
 /// Under `NO_COLOR` the selection is reversed instead.
 #[test]
 fn under_no_color_a_selection_is_reversed() {
