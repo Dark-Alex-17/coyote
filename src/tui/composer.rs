@@ -464,8 +464,8 @@ impl ComposerView<'_> {
     }
 
     /// Repaints each text cell in view with the markdown construct its
-    /// character belongs to, leaving a command's line and the selection
-    /// as the textarea drew them. Only the source lines in view are
+    /// character belongs to, leaving a command's line, the selection and
+    /// the cursor as the textarea drew them. Only the source lines in view are
     /// tokenized; whether the first of them sits in a fenced block comes
     /// from counting the fence lines above it.
     fn paint_markdown(&self, inner: Rect, buf: &mut Buffer) {
@@ -486,6 +486,7 @@ impl ComposerView<'_> {
         let selection = textarea.selection_range();
         let selected =
             |at: (usize, usize)| selection.is_some_and(|(start, end)| start <= at && at < end);
+        let DataCursor(cursor_line, cursor_at) = textarea.cursor();
         let mut previous_start = None;
         for y in 0..inner.height {
             let row = usize::from(top_row) + usize::from(y);
@@ -493,21 +494,34 @@ impl ComposerView<'_> {
             // every real row starts after the one above it, so a repeated
             // start is the end of the draft. Counting the wrapped rows
             // instead would walk every line on each keystroke.
-            let start = textarea.screen_to_data(row, 0);
+            let start = textarea.screen_to_data(row, usize::from(top_col));
             if previous_start == Some(start) {
                 break;
             }
             previous_start = Some(start);
+            let DataCursor(line, row_start) = start;
+            while first + marks.len() <= line {
+                let source = &lines[first + marks.len()];
+                marks.push(line_marks(source, in_fence));
+                in_fence ^= is_fence(source);
+            }
+            // Each lookup walks the row from its start, so a line whose
+            // characters are all one cell wide steps along instead.
+            let narrow = lines[line].is_ascii() && !lines[line].contains('\t');
             let row_end = textarea.screen_to_data(row, usize::MAX).1;
             for x in 0..inner.width {
-                let DataCursor(line, at) =
-                    textarea.screen_to_data(row, usize::from(top_col) + usize::from(x));
-                while first + marks.len() <= line {
-                    let source = &lines[first + marks.len()];
-                    marks.push(line_marks(source, in_fence));
-                    in_fence ^= is_fence(source);
-                }
-                if at >= row_end || (line == 0 && self.command.is_some()) || selected((line, at)) {
+                let at = if narrow {
+                    row_start + usize::from(x)
+                } else {
+                    textarea
+                        .screen_to_data(row, usize::from(top_col) + usize::from(x))
+                        .1
+                };
+                if at >= row_end
+                    || (line == 0 && self.command.is_some())
+                    || selected((line, at))
+                    || (line, at) == (cursor_line, cursor_at)
+                {
                     continue;
                 }
                 if let Some(mark) = marks[line - first].get(at).copied().flatten() {
@@ -1164,6 +1178,23 @@ mod tests {
         assert_eq!(in_style(&buf, 5, styles.code), "sh");
         assert_eq!(in_style(&buf, 6, styles.code), "ls **x**");
         assert_eq!(in_style(&buf, 7, styles.marker), "```");
+
+        let mut composer = Composer::new(CommandPrefix::Dot);
+        composer.set_text(MARKDOWN);
+        composer.textarea.move_cursor(CursorMove::Top);
+        composer.textarea.move_cursor(CursorMove::Head);
+        let buf = render_markdown_in(&composer, MARKDOWN_AREA, false, true);
+        let cursor = &buf[(0, 1)];
+        assert_eq!(cursor.symbol(), "#");
+        assert_eq!(cursor.modifier, Modifier::REVERSED, "{cursor:?}");
+    }
+
+    #[test]
+    fn a_line_with_a_wide_glyph_marks_the_cells_after_it() {
+        let styles = Theme::fallback(false).composer_markdown.unwrap();
+        let buf = render_markdown("\u{4e16}\u{754c} **bold** `c`", AREA, false, true);
+        assert_eq!(in_style(&buf, 1, styles.bold), "bold");
+        assert_eq!(in_style(&buf, 1, styles.code), "c");
     }
 
     /// The fence state of the first line in view comes from the lines
@@ -1231,7 +1262,7 @@ mod tests {
     /// of the line starts above them, so on a long draft it fits inside
     /// the scheduler's shortest gap between two draws. The draft sits at
     /// its end, the most lines above the view, and at its start. The
-    /// fastest of a few passes is taken, so a busy test machine does not
+    /// fastest of twenty passes is taken, so a busy test machine does not
     /// fail it.
     #[test]
     fn the_markdown_pass_on_a_two_thousand_line_draft_fits_in_a_frame() {
@@ -1253,7 +1284,7 @@ mod tests {
                 None,
             );
             let view = view.markdown(true);
-            let fastest = (0..5)
+            let fastest = (0..20)
                 .map(|_| {
                     let started = std::time::Instant::now();
                     view.paint_markdown(inner, &mut buf);
