@@ -4443,7 +4443,11 @@ mod tests {
                 let compares = subjects.iter().any(|s| joined.contains(s))
                     && operators.iter().any(|op| joined.contains(op));
                 if compares || shapes.iter().any(|shape| joined.contains(shape)) {
-                    hits.push(format!("{}:{}: {line}", path.display(), index + 1));
+                    hits.push(format!(
+                        "{}:{}: {line}",
+                        path.strip_prefix(&mesh).unwrap_or(&path).display(),
+                        index + 1
+                    ));
                 }
             }
         }

@@ -9934,11 +9934,15 @@ mod tests {
     }
 
     /// The window lives in the slot alone: `BodyDedup` derives nothing that could write
-    /// it to disk, and nothing but the delivery path reads or records through it. The
-    /// field is private to this module, so the module's production code is the whole
-    /// reach; comments are not read, so the field's rustdoc is not counted.
+    /// it to disk, in any attribute above it, and nothing but the delivery path reads or
+    /// records through it. The field is private to this module, so the module's
+    /// production code is the whole reach; comments are not read, so the field's rustdoc
+    /// is not counted.
     #[test]
     fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         let files = node_module_files();
         let code: Vec<(&PathBuf, Vec<String>)> = files
             .iter()
@@ -9946,28 +9950,37 @@ mod tests {
             .collect();
 
         let mut blocks = Vec::new();
-        for (_, lines) in &code {
-            let source = lines.join("\n") + "\n";
-            for (declared, _) in source.match_indices("struct BodyDedup {") {
-                let block_start = source[..declared]
-                    .rfind("\n\n")
-                    .expect("a blank line precedes the declaration");
+        for (path, lines) in &code {
+            let shown = path.strip_prefix(&mesh).unwrap_or(path).display();
+            let source = lines.join("\n");
+            let declaration = "struct BodyDedup {";
+            for (declared, _) in source.match_indices(declaration) {
+                let block_start = source_scan::attributes_start(&source, declared);
                 let block_end = declared
                     + source[declared..]
-                        .find("\n}\n")
-                        .expect("the declaration closes");
-                blocks.push(source[block_start..block_end].to_string());
+                        .find("\n}")
+                        .unwrap_or_else(|| panic!("{shown}: the window's declaration closes"))
+                    + "\n}".len();
+                let block = &source[block_start..block_end];
+                blocks.push((shown.to_string(), block.to_string()));
             }
         }
-        assert_eq!(blocks.len(), 1, "the window is declared once in the node");
-        let block = &blocks[0];
+        assert_eq!(
+            blocks.len(),
+            1,
+            "the window is declared once in the node: {:?}",
+            blocks.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+        let (path, block) = &blocks[0];
         assert!(
             block.contains("#[derive("),
-            "the derives sit in the scanned block"
+            "{path}: the derives sit in the scanned block"
         );
         assert!(
-            !block.contains("Serialize") && !block.contains("Deserialize"),
-            "the window is never written to disk:\n{block}"
+            ["Serialize", "Deserialize", "serde"]
+                .iter()
+                .all(|word| !block.contains(word)),
+            "{path}: the window is never written to disk:\n{block}"
         );
 
         let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
@@ -9987,7 +10000,12 @@ mod tests {
                 } else if **path == delivery.path && delivery_span.contains(&(index + 1)) {
                     delivery_lines += 1;
                 } else {
-                    strays.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+                    strays.push(format!(
+                        "{}:{}: {}",
+                        path.strip_prefix(&mesh).unwrap_or(path).display(),
+                        index + 1,
+                        line.trim()
+                    ));
                 }
             }
         }

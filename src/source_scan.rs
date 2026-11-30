@@ -144,17 +144,24 @@ pub(crate) fn rust_files(roots: &[&Path]) -> Vec<PathBuf> {
 /// The files of the module `name` declared in `dir`: `<dir>/<name>.rs` and every `.rs`
 /// file under `<dir>/<name>/`, without the needle file as in `rust_files`, so a scan keyed
 /// by the module still reads code moved into a child file. A module with neither is a
-/// wrong key, so it panics.
+/// wrong key, so it panics, as do a missing `dir` and a module that is only the needle
+/// file.
 pub(crate) fn module_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    assert!(dir.is_dir(), "{} does not exist", dir.display());
     let file = dir.join(format!("{name}.rs"));
     let children = dir.join(name);
     let mut files = Vec::new();
     if file.is_file() && !file.ends_with(SCANNER_FILE) {
-        files.push(file);
+        files.push(file.clone());
     }
     if children.is_dir() {
         files.extend(rust_files(&[&children]));
     }
+    assert!(
+        !(files.is_empty() && file.is_file()),
+        "module `{name}` in {} is the needle file, which no scan reads",
+        dir.display()
+    );
     assert!(!files.is_empty(), "no module `{name}` in {}", dir.display());
     files
 }
@@ -205,6 +212,30 @@ pub(crate) fn function_definitions_named(name: &str, roots: &[&Path]) -> Vec<Fun
         }
     }
     found
+}
+
+/// Where the attributes of the item at `item_at` in comment-free `code` begin: every
+/// `#[..]` and `#![..]` between the previous item and `item_at`, across blank lines and
+/// the lines a dropped doc comment leaves empty. An item without attributes begins at
+/// `item_at`.
+pub(crate) fn attributes_start(code: &str, item_at: usize) -> usize {
+    let bytes = code.as_bytes();
+    let literal = literal_mask(code);
+    let mut start = item_at;
+    loop {
+        let end = code[..start].trim_end().len();
+        if end == 0 || bytes[end - 1] != b']' || literal[end - 1] {
+            return start;
+        }
+        let Some(open) = opening(bytes, &literal, end - 1, (b'[', b']')) else {
+            return start;
+        };
+        start = match (open.checked_sub(2), open.checked_sub(1)) {
+            (Some(hash), Some(bang)) if bytes[bang] == b'!' && bytes[hash] == b'#' => hash,
+            (_, Some(hash)) if bytes[hash] == b'#' => hash,
+            _ => return start,
+        };
+    }
 }
 
 fn read(path: &Path) -> String {
@@ -428,6 +459,25 @@ fn closing(bytes: &[u8], literal: &[bool], open: usize, pair: (u8, u8)) -> Optio
         if bytes[at] == pair.0 {
             depth += 1;
         } else if bytes[at] == pair.1 {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// The index of the `pair.0` opening the `pair.1` at `close`, outside literals.
+fn opening(bytes: &[u8], literal: &[bool], close: usize, pair: (u8, u8)) -> Option<usize> {
+    let mut depth = 0usize;
+    for at in (0..=close).rev() {
+        if literal[at] {
+            continue;
+        }
+        if bytes[at] == pair.1 {
+            depth += 1;
+        } else if bytes[at] == pair.0 {
             depth -= 1;
             if depth == 0 {
                 return Some(at);
@@ -1410,6 +1460,57 @@ mod tests {
     fn a_module_with_no_files_is_a_wrong_key() {
         let tmp = TempDir::new("source-scan-module-absent");
         module_files(&tmp.path, "absent");
+    }
+
+    #[test]
+    #[should_panic(expected = "does not exist")]
+    fn a_missing_module_directory_is_a_wrong_key() {
+        let tmp = TempDir::new("source-scan-module-dir-absent");
+        module_files(&tmp.path.join("absent"), "m");
+    }
+
+    #[test]
+    #[should_panic(expected = "is the needle file, which no scan reads")]
+    fn a_module_that_is_only_the_needle_file_is_a_wrong_key() {
+        let tmp = TempDir::new("source-scan-module-needle");
+        tree(&tmp.path, &[(SCANNER_FILE, "")]);
+        module_files(&tmp.path.join("src"), "source_scan");
+    }
+
+    /// The attributes of an item reach back past doc comments and blank lines to the end
+    /// of the previous item, a multi-line attribute and a `]` inside a literal included.
+    #[test]
+    fn attributes_start_takes_every_attribute_back_to_the_previous_item() {
+        let source = lines(&[
+            "fn before() {",
+            "    let _ = [0u8; 1];",
+            "}",
+            "const LIMIT: [u8; 1] = [1];",
+            "#[serde(rename = \"]\")]",
+            "",
+            "/// The item.",
+            "",
+            "#[derive(",
+            "    Default,",
+            "    serde::Serialize,",
+            ")]",
+            "struct Item {",
+            "    field: u8,",
+            "}",
+        ]);
+        let code = production_lines(&source).join("\n");
+        let item = code.find("struct Item {").expect("the item");
+        assert_eq!(
+            &code[attributes_start(&code, item)..item],
+            "#[serde(rename = \"]\")]\n\n\n\n#[derive(\n    Default,\n    serde::Serialize,\n)]\n"
+        );
+        let constant = code.find("const LIMIT").expect("the constant");
+        assert_eq!(attributes_start(&code, constant), constant);
+        let inner = "#![no_std]\nstruct Bare;";
+        assert_eq!(
+            attributes_start(inner, inner.find("struct").expect("item")),
+            0
+        );
     }
 
     #[test]
