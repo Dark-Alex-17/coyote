@@ -36,7 +36,7 @@ use support::relay_cases::{HEARTBEAT, RELAY_LANDS, rows_bash};
 use support::script::{stand_in_file_name, write_echo_command};
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    long_form(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
 
 fn script() -> PathBuf {
@@ -102,7 +102,8 @@ impl Profile {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = long_temp_dir().join(format!("coyote-mesh-relay-ps1-{label}-{unique}"));
+        let root =
+            long_form(env::temp_dir()).join(format!("coyote-mesh-relay-ps1-{label}-{unique}"));
         fs::create_dir_all(root.join("home")).unwrap();
         Profile { root }
     }
@@ -182,16 +183,17 @@ impl Drop for Profile {
     }
 }
 
-/// The temp dir in its long form. On Windows `env::temp_dir()` may be an 8.3 short path,
-/// which the ps1 expands where it resolves `BIN_DIR` but not in the paths it joins onto
-/// `USERPROFILE`, so the rows' paths are built from the long form throughout.
-fn long_temp_dir() -> PathBuf {
-    let temp = env::temp_dir();
+/// `path` in its long form. On Windows the temp dir or the checkout may sit under an 8.3
+/// short path, which the ps1 expands where it resolves `BIN_DIR` but not in the paths it
+/// joins onto `USERPROFILE`, so the rows' paths are built from the long form throughout.
+/// A canonical form not on a drive letter, such as UNC, panics rather than being
+/// compared in the wrong form. Off Windows `path` comes back unchanged.
+fn long_form(path: PathBuf) -> PathBuf {
     if !cfg!(windows) {
-        return temp;
+        return path;
     }
     let canonical =
-        fs::canonicalize(&temp).unwrap_or_else(|e| panic!("canonicalize {}: {e}", temp.display()));
+        fs::canonicalize(&path).unwrap_or_else(|e| panic!("canonicalize {}: {e}", path.display()));
     let long = canonical
         .to_str()
         .and_then(|path| path.strip_prefix(r"\\?\"))
@@ -199,19 +201,25 @@ fn long_temp_dir() -> PathBuf {
     PathBuf::from(long.unwrap_or_else(|| {
         panic!(
             "{} canonicalizes to {}, which is not a \\\\?\\ path on a drive letter",
-            temp.display(),
+            path.display(),
             canonical.display()
         )
     }))
 }
 
-/// `entries` less pwsh's startup profile cache: `AppData/Local/Microsoft/PowerShell`,
-/// everything under it, and each of its ancestors with nothing else under it. pwsh keeps
-/// that cache under the local app data known folder, which follows `USERPROFILE`, and
-/// the script reads `USERPROFILE`, so the cache cannot be moved out of the HOME.
+/// Where pwsh on Windows keeps its startup profile cache, relative to the HOME.
+const PWSH_CACHE: &str = "AppData/Local/Microsoft/PowerShell";
+
+/// `entries` less pwsh's startup profile cache: [`PWSH_CACHE`], everything under it,
+/// and, when the cache is there, each of its ancestors with nothing else under it. pwsh
+/// keeps that cache under the local app data known folder, which follows `USERPROFILE`,
+/// and the script reads `USERPROFILE`, so the cache cannot be moved out of the HOME.
 fn without_pwsh_cache(entries: Vec<String>) -> Vec<String> {
-    const CACHE: &str = "AppData/Local/Microsoft/PowerShell";
-    const ANCESTORS: [&str; 3] = ["AppData/Local/Microsoft", "AppData/Local", "AppData"];
+    let has_cache = entries.iter().any(|entry| entry == PWSH_CACHE);
+    let ancestors: Vec<&str> = PWSH_CACHE
+        .match_indices('/')
+        .map(|(at, _)| &PWSH_CACHE[..at])
+        .collect();
     let lies_under = |entry: &str, dir: &str| {
         entry
             .strip_prefix(dir)
@@ -219,16 +227,16 @@ fn without_pwsh_cache(entries: Vec<String>) -> Vec<String> {
     };
     let outside_cache: Vec<String> = entries
         .into_iter()
-        .filter(|entry| entry != CACHE && !lies_under(entry, CACHE))
+        .filter(|entry| entry != PWSH_CACHE && !lies_under(entry, PWSH_CACHE))
         .collect();
     let holds_more = |dir: &str| {
         outside_cache
             .iter()
-            .any(|entry| lies_under(entry, dir) && !ANCESTORS.contains(&entry.as_str()))
+            .any(|entry| lies_under(entry, dir) && !ancestors.contains(&entry.as_str()))
     };
     outside_cache
         .iter()
-        .filter(|entry| !ANCESTORS.contains(&entry.as_str()) || holds_more(entry))
+        .filter(|entry| !has_cache || !ancestors.contains(&entry.as_str()) || holds_more(entry))
         .cloned()
         .collect()
 }
@@ -836,7 +844,10 @@ fn the_fn_locator_skips_a_test_in_a_block_comment() {
     let code = without_comments(live);
     let (start, body) = fn_body(&code, "t", "live").expect("the live test is found");
     assert!(is_test_at(&code, start), "the live test is not a #[test]");
-    assert!(runs_its_rows(body, "ps1_rows", "t"));
+    assert!(
+        runs_its_rows(body, "ps1_rows", "t"),
+        "the live test does not run its rows"
+    );
 
     let commented = format!("\n/*{live}*/\n");
     assert_eq!(
@@ -877,16 +888,16 @@ fn an_unclosed_char_escape_panics_the_comment_scan() {
 }
 
 /// The pwsh cache filter drops pwsh's own subtree and the ancestors it alone fills, and
-/// keeps anything else under `AppData` with all its ancestors.
+/// keeps anything else under `AppData` with all its ancestors, and every ancestor when
+/// there is no cache.
 #[test]
 fn the_pwsh_cache_filter_drops_only_the_cache() {
-    let cache = [
-        "AppData",
-        "AppData/Local",
-        "AppData/Local/Microsoft",
-        "AppData/Local/Microsoft/PowerShell",
-        "AppData/Local/Microsoft/PowerShell/StartupProfileData-NonInteractive",
-    ];
+    let cache_file = format!("{PWSH_CACHE}/StartupProfileData-NonInteractive");
+    let cache: Vec<&str> = PWSH_CACHE
+        .match_indices('/')
+        .map(|(at, _)| &PWSH_CACHE[..at])
+        .chain([PWSH_CACHE, &cache_file])
+        .collect();
     let owned = |entries: &[&str]| -> Vec<String> {
         let mut entries: Vec<String> = entries.iter().map(|entry| entry.to_string()).collect();
         entries.sort();
@@ -917,6 +928,13 @@ fn the_pwsh_cache_filter_drops_only_the_cache() {
             without_pwsh_cache(owned(&[&cache[..], extra].concat())),
             owned(kept),
             "the filter misjudges the cache beside {extra:?}"
+        );
+    }
+    for entries in [&["AppData"][..], &["AppData", "AppData/Local"][..]] {
+        assert_eq!(
+            without_pwsh_cache(owned(entries)),
+            owned(entries),
+            "the filter drops {entries:?} with no cache there"
         );
     }
 }
@@ -971,6 +989,10 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
         "    for outcome in relay_rows(\"t\") {}",
         "relay_rows"
     ));
+    assert!(
+        runs_its_rows("    for outcome in relay_rows(\"t\") {}", "relay_rows", "t"),
+        "runs_its_rows misses a relay_rows run"
+    );
     let take_a_row =
         "    let Some(outcome) = row(&outcomes, \"r\") else {\n        return;\n    };\n";
     for (body, checks) in [

@@ -2514,7 +2514,8 @@ pub fn assert_the_listener_predicate_judges_its_table() {
 
 /// Where `fn test()` starts in `code`, a test file's text with its comments removed by
 /// [`without_comments`], and its body: the text after the opening line up to the first
-/// `}` that starts a line. `None` when `code` has no such fn; `row` names the row
+/// `}` that starts a line. Call it on `without_comments` output, not raw source, or a
+/// commented-out fn is found. `None` when `code` has no such fn; `row` names the row
 /// asking, in the panic for a fn with no closing brace.
 pub fn fn_body<'a>(code: &'a str, test: &str, row: &str) -> Option<(usize, &'a str)> {
     let header = format!("\nfn {test}() {{\n");
@@ -2660,6 +2661,7 @@ fn raw_string_end(chars: &[char], text: usize, hashes: usize) -> Option<usize> {
         .map(|offset| text + offset + closing.len())
 }
 
+/// Whether `c` can appear in a Rust identifier.
 pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
