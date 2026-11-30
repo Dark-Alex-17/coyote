@@ -1023,6 +1023,7 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
     );
     assert!(!text.contains("[[Team Relay]]"), "{text}");
     assert_matches_the_template(&text, "", "", "written config");
+    assert_heartbeat_block_matches_the_template(&text, "written config");
     let siblings: Vec<_> = fs::read_dir(config.parent().unwrap())
         .unwrap()
         .flatten()

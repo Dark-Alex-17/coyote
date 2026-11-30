@@ -1197,6 +1197,10 @@ fn installers_pin_https_tls12_and_gate_the_prompt_on_a_tty() {
     );
 }
 
+/// Both relay scripts run rnsd with `PYTHONUNBUFFERED=1` in its service environment
+/// (the launchd plist too), wait 30 s for the listener unless the test harness sets
+/// `COYOTE_MESH_READY_TIMEOUT`, and exit 3 when no listener comes up.
+///
 /// The relay config needles live elsewhere: the script sources in
 /// `relay_scripts_are_config_twins_and_copy_the_propagation_node_comment`, including the
 /// `share_instance = No` negative; the template in

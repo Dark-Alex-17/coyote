@@ -23,8 +23,6 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
-use support::relay_cases::rows_bash;
 use support::relay_cases::{
     BLANK, CASES, Entries, Ps1Flags, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
     assert_heartbeat_block_matches_the_template, assert_matches_the_template,
@@ -32,6 +30,8 @@ use support::relay_cases::{
     assert_the_listener_predicate_judges_its_table, config_keys, misadvertises_the_listener,
     render_template, reticulum_template, sessions_comment,
 };
+#[cfg(unix)]
+use support::relay_cases::{HEARTBEAT, RELAY_LANDS, rows_bash};
 use support::script::{stand_in_file_name, write_echo_command};
 
 fn repo_root() -> PathBuf {
@@ -710,30 +710,92 @@ fn checks_its_outcomes(body: &str, runner: &str) -> bool {
     loops || binds_a_row
 }
 
-/// `body` with each `//` comment cut to the end of its line. A `//` inside a string
-/// literal is kept; char literals and raw strings are not recognised, so a `'"'` in the
-/// body throws the string tracking off.
+/// `body` with each `//` comment cut to the end of its line. Strings, raw strings with
+/// any number of `#` and char literals are read as Rust reads them, so a `//` or a `"`
+/// inside one is kept, and a `'` with no closing quote two characters on starts a
+/// lifetime. A literal that never closes panics: guessing where it ends could hide or
+/// invent an assert.
 fn without_line_comments(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let unclosed = |at: usize| -> usize {
+        let rest: String = chars[at..].iter().take(40).collect();
+        panic!("a literal that never closes at {rest:?} in:\n{body}")
+    };
     let mut code = String::with_capacity(body.len());
-    let mut in_string = false;
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if in_string => {
-                code.push(c);
-                code.extend(chars.next());
+    let mut at = 0;
+    while at < chars.len() {
+        let end = match chars[at] {
+            '/' if chars.get(at + 1) == Some(&'/') => {
+                at = chars[at..]
+                    .iter()
+                    .position(|&c| c == '\n')
+                    .map_or(chars.len(), |len| at + len);
+                continue;
             }
-            '"' => {
-                in_string = !in_string;
-                code.push(c);
+            '"' => string_end(&chars, at + 1).unwrap_or_else(|| unclosed(at)),
+            '\'' => char_end(&chars, at).unwrap_or_else(|| unclosed(at)),
+            c if is_word_char(c) => {
+                let word_end = chars[at..]
+                    .iter()
+                    .position(|&c| !is_word_char(c))
+                    .map_or(chars.len(), |len| at + len);
+                let word: String = chars[at..word_end].iter().collect();
+                let hashes = chars[word_end..].iter().take_while(|&&c| c == '#').count();
+                if matches!(word.as_str(), "r" | "br" | "cr")
+                    && chars.get(word_end + hashes) == Some(&'"')
+                {
+                    raw_string_end(&chars, word_end + hashes + 1, hashes)
+                        .unwrap_or_else(|| unclosed(at))
+                } else {
+                    word_end
+                }
             }
-            '/' if !in_string && chars.peek() == Some(&'/') => {
-                while chars.next_if(|&next| next != '\n').is_some() {}
-            }
-            _ => code.push(c),
-        }
+            _ => at + 1,
+        };
+        code.extend(&chars[at..end]);
+        at = end;
     }
     code
+}
+
+/// Where the string whose text starts at `from` ends, past its closing `"`.
+fn string_end(chars: &[char], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at < chars.len() {
+        match chars[at] {
+            '\\' => at += 2,
+            '"' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the char literal at the `'` at `quote` ends, past its closing `'`; `quote + 1`
+/// for a lifetime or label, whose `'` has no closing quote right after one character.
+/// `None` for an escape with no closing quote.
+fn char_end(chars: &[char], quote: usize) -> Option<usize> {
+    if chars.get(quote + 1) == Some(&'\\') {
+        let close = chars.get(quote + 3..)?.iter().position(|&c| c == '\'')?;
+        return Some(quote + 3 + close + 1);
+    }
+    if chars.get(quote + 2) == Some(&'\'') {
+        Some(quote + 3)
+    } else {
+        Some(quote + 1)
+    }
+}
+
+/// Where the raw string opened with `hashes` `#`s, whose text starts at `text`, ends,
+/// past its closing `"` and as many `#`s.
+fn raw_string_end(chars: &[char], text: usize, hashes: usize) -> Option<usize> {
+    let closing: Vec<char> = std::iter::once('"')
+        .chain(std::iter::repeat_n('#', hashes))
+        .collect();
+    chars[text..]
+        .windows(closing.len())
+        .position(|window| window == closing.as_slice())
+        .map(|offset| text + offset + closing.len())
 }
 
 /// Whether a statement of `code` that starts with `assert` names `name`, or a name a
@@ -929,6 +991,30 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
         (
             format!(
                 "    let outcomes: Vec<Outcome> = relay_rows(\"t\");\n{take_a_row}    assert!(outcome.stdout.is_empty());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let m = r#\"x\"//\"#; assert!(outcome.stdout.contains(m));"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let m = r##\"a 6\" screen\"##;\n    // assert!(outcome.stdout.contains(m));"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let quote = '\"';\n    // assert!(outcome.stdout.contains(quote));"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let tick = '\\''; let label: &'static str = \"//\";\n    assert!(outcome.stdout.contains(label));"
             ),
             true,
         ),
@@ -1373,22 +1459,23 @@ fn the_ps1_writes_the_config_the_sh_writes_but_for_the_first_line() {
     let Some(bash) = rows_bash() else {
         return;
     };
-    let plain = ps1_rows(
-        "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone",
-    );
-    let relayed =
-        ps1_rows("a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around");
-    if plain.is_empty() || relayed.is_empty() {
+    if support::script::pwsh().is_none() {
+        eprintln!("skipping: no pwsh on PATH");
         return;
     }
-    for (outcomes, name, host, port) in [
-        (&plain, "heartbeat-comment", "", ""),
-        (&relayed, "relay", "relay.example", "4242"),
+    for (test, name, host, port) in [
+        (HEARTBEAT, "heartbeat-comment", "", ""),
+        (RELAY_LANDS, "relay", "relay.example", "4242"),
     ] {
+        let outcomes = ps1_rows(test);
+        assert!(
+            !outcomes.is_empty(),
+            "pwsh is on PATH, yet {test} ran no rows"
+        );
         let outcome = outcomes
             .iter()
             .find(|outcome| outcome.case.name == name)
-            .unwrap_or_else(|| panic!("no row {name}"));
+            .unwrap_or_else(|| panic!("{test} ran no row named {name}"));
         let ps1 = fs::read_to_string(outcome.config()).unwrap();
         let sh = sh_config_text(&bash, host, port);
         assert_eq!(
@@ -1535,6 +1622,7 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
                 }
                 assert!(!text.contains("[[Team Relay]]"), "{text}");
                 assert_matches_the_template(&text, "", "", "written config");
+                assert_heartbeat_block_matches_the_template(&text, "written config");
                 let siblings: Vec<String> = fs::read_dir(config.parent().unwrap())
                     .unwrap()
                     .flatten()

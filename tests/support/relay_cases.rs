@@ -555,7 +555,7 @@ const NEWER_RNSD_FAKES: &[Fake] = &[
 ];
 
 const DRY_RUN_PLAN: &str = "the_dry_run_prints_the_whole_plan_and_creates_nothing";
-const HEARTBEAT: &str =
+pub const HEARTBEAT: &str =
     "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone";
 const EXISTING: &str =
     "an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener";
@@ -570,7 +570,7 @@ const RELAY_FOREIGN: &str =
     "relay_on_a_foreign_config_writes_nothing_and_names_the_path_and_the_restart";
 const USAGE: &str = "usage_errors_exit_1_on_stderr_and_touch_nothing_while_help_exits_0";
 const REUSE: &str = "a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only";
-const RELAY_LANDS: &str =
+pub const RELAY_LANDS: &str =
     "a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around";
 const BIN_DIR: &str =
     "the_bin_dir_flag_beats_the_environment_and_relative_dirs_resolve_against_the_cwd";
@@ -2285,12 +2285,12 @@ pub fn reticulum_template() -> String {
 }
 
 /// `template` rendered as the awk program in `render_config` in
-/// `scripts/docker-entrypoint.sh` (lines 105-111) renders it: one trailing CR stripped
-/// from each line; a line that is exactly `#@if lan` or `#@if relay` starts skipping
-/// unless that switch is on, and `#@end` stops it, the marker lines never printed;
-/// `@RELAY_HOST@` then `@RELAY_PORT@` are replaced in every printed line, and each
-/// printed line ends with `\n` as awk's `print` ends it. As in the entrypoint, the relay
-/// switch is on when `relay_host` is not empty.
+/// `scripts/docker-entrypoint.sh`, the one that starts `awk -v lan=`, renders it: one
+/// trailing CR stripped from each line; a line that is exactly `#@if lan` or
+/// `#@if relay` starts skipping unless that switch is on, and `#@end` stops it, the
+/// marker lines never printed; `@RELAY_HOST@` then `@RELAY_PORT@` are replaced in every
+/// printed line, and each printed line ends with `\n` as awk's `print` ends it. As in the
+/// entrypoint, the relay switch is on when `relay_host` is not empty.
 pub fn render_template(template: &str, lan: bool, relay_host: &str, relay_port: &str) -> String {
     for value in [relay_host, relay_port] {
         assert!(
@@ -2385,7 +2385,7 @@ pub fn heartbeat_block(text: &str) -> &str {
         .collect();
     match (block.first(), block.last()) {
         (Some((first, _)), Some((last, line))) => &text[*first..last + line.len()],
-        _ => "",
+        _ => panic!("no comment run after `enable_transport = True` in:\n{text}"),
     }
 }
 
