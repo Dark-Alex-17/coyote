@@ -1838,8 +1838,9 @@ impl TestNode {
         self
     }
 
-    /// Writes into the node's dirs once they exist and before its `Session` is made,
-    /// for a test that starts on files left by an earlier run.
+    /// Writes into the node's dirs just before it starts, for a test that starts on files
+    /// left by an earlier run. `mesh_paths` only names the dirs, so a closure creates any
+    /// it writes into. `try_start` runs it before making the `Session`.
     #[cfg(unix)]
     pub(crate) fn prepare(mut self, prepare: impl FnOnce(&MeshPaths) + Send + 'static) -> Self {
         self.prepare = Some(Box::new(prepare));
