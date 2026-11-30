@@ -8,3 +8,5 @@ pub mod pty;
 pub mod source_scan;
 #[allow(dead_code)]
 pub mod tui_harness;
+#[allow(dead_code)]
+pub mod wiki_prose;

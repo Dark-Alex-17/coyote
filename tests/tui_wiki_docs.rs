@@ -34,6 +34,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::source_scan::{const_str, fn_body, read, repo_root, src, string_literals};
+use common::wiki_prose::{prose_chars, prose_lines};
 
 const WIKI_DIR: &str = "COYOTE_WIKI_DIR";
 const RECIPE: &str = "`COYOTE_WIKI_DIR=../coyote.wiki cargo test --test tui_wiki_docs`";
@@ -1416,51 +1417,18 @@ fn edited_texts(wiki: &Path) -> Vec<(String, String)> {
 /// numbers still match. An unclosed fence panics, as it would otherwise
 /// blank out the rest of the page and let it pass unchecked.
 fn prose_outside_code(text: &str) -> String {
-    let mut out = Vec::new();
-    let mut fenced = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            out.push(String::new());
-            continue;
-        }
-        if fenced {
-            out.push(String::new());
-            continue;
-        }
-        let mut prose = String::new();
-        let mut rest = line;
-        while let Some(start) = rest.find('`') {
-            prose.push_str(&rest[..start]);
-            let ticks = rest[start..].len() - rest[start..].trim_start_matches('`').len();
-            let after = &rest[start + ticks..];
-            match closing_ticks(after, ticks) {
-                Some(end) => rest = &after[end + ticks..],
-                None => {
-                    prose.push_str(&rest[start..start + ticks]);
-                    rest = after;
-                }
-            }
-        }
-        prose.push_str(rest);
-        out.push(prose);
+    let (lines, unclosed) = prose_lines(text);
+    if let Some(line) = unclosed {
+        panic!("a code fence is not closed, opened at line {line} of:\n{text}");
     }
-    assert!(!fenced, "a code fence is not closed in:\n{text}");
-    out.join("\n")
-}
-
-/// Byte offset in `text` of the first run of exactly `ticks` backticks.
-fn closing_ticks(text: &str, ticks: usize) -> Option<usize> {
-    let mut from = 0;
-    while let Some(i) = text[from..].find('`') {
-        let start = from + i;
-        let run = text[start..].len() - text[start..].trim_start_matches('`').len();
-        if run == ticks {
-            return Some(start);
-        }
-        from = start + run;
-    }
-    None
+    lines
+        .iter()
+        .map(|line| {
+            line.map(|line| prose_chars(line).into_iter().map(|(_, c)| c).collect())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
 }
 
 #[test]
@@ -1481,6 +1449,32 @@ fn prose_outside_code_keeps_only_prose() {
 #[should_panic(expected = "a code fence is not closed")]
 fn prose_outside_code_refuses_an_unclosed_fence() {
     prose_outside_code("before\n```\nx\u{b2} \u{2014}\nafter");
+}
+
+#[test]
+fn prose_outside_code_blanks_a_tilde_fence() {
+    assert_eq!(prose_outside_code("a\n~~~\nx\u{b2}\n~~~\nc"), "a\n\n\n\nc");
+}
+
+#[test]
+fn prose_outside_code_blanks_a_blockquoted_fence() {
+    assert_eq!(
+        prose_outside_code("> a\n> ```\n> x\u{b2}\n> ```\n> c"),
+        "> a\n\n\n\n> c"
+    );
+}
+
+#[test]
+fn prose_outside_code_keeps_an_outer_fence_open_past_a_shorter_run() {
+    assert_eq!(
+        prose_outside_code("````md\n```\nx\u{b2}\n```\n````\nc"),
+        "\n\n\n\n\nc"
+    );
+}
+
+#[test]
+fn prose_outside_code_scans_a_backtick_run_with_a_backtick_in_its_info_string() {
+    assert!(!prose_outside_code("```json`` is the format \u{2014}").is_ascii());
 }
 
 /// Non-ASCII characters, task or plan ids and planning vocabulary in
