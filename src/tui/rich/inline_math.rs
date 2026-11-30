@@ -276,6 +276,10 @@ const SUBSCRIPTS: &[(char, char)] = &[
 /// side of it: operators, relations and arrows.
 const OPERATORS: &str = "+-=<>,;:≡∼≃≅∝·÷±∓∗⋆∘∙⊕⊗∈∉∋⊂⊆⊃⊇∪∩∖∧∨¬≤≥≠≈≪≫×→←↔⇒⇐⇔↦↑↓"; // debris-exempt
 
+/// The one operator that does not keep a fraction apart: it binds as
+/// tightly as the slash the fraction is written with.
+const DIVISION: char = '÷'; // debris-exempt
+
 /// Delimiters that keep a fraction or root apart from what comes before
 /// it, and after it.
 const OPENING: &str = "([{⟨⌊⌈|‖";
@@ -375,14 +379,14 @@ impl Piece {
                     .text
                     .chars()
                     .next_back()
-                    .is_some_and(|c| !separates(c, OPENING))
+                    .is_some_and(|c| !separates(c, OPENING, piece.head.kind))
             });
             let right = filled.get(at + 1).is_some_and(|after| {
                 after
                     .text
                     .chars()
                     .next()
-                    .is_some_and(|c| !separates(c, CLOSING))
+                    .is_some_and(|c| !separates(c, CLOSING, piece.tail.kind))
             });
             let whole = piece.is_compound();
             let wrap_head = piece.head.kind != Kind::Plain && (left || whole && right);
@@ -414,9 +418,13 @@ fn push_wrapped(text: &mut String, part: &str, wrap: bool) {
     }
 }
 
-/// Whether `c` beside a fraction or root keeps it apart: whitespace, an
-/// operator, or one of `delimiters`, the ones that face it.
-fn separates(c: char, delimiters: &str) -> bool {
+/// Whether `c` beside a fraction or root of `kind` keeps it apart:
+/// whitespace, an operator other than `DIVISION` beside a fraction, or
+/// one of `delimiters`, the ones that face it.
+fn separates(c: char, delimiters: &str, kind: Kind) -> bool {
+    if c == DIVISION && kind == Kind::Fraction {
+        return false;
+    }
     c.is_whitespace() || OPERATORS.contains(c) || delimiters.contains(c)
 }
 
@@ -709,7 +717,9 @@ mod tests {
             ("(x)\\frac{a}{b}", "(x)(a/b)"),
             ("\\frac{a}{b}(x)", "(a/b)(x)"),
             ("x = \\frac{a}{b} + 1", "x = a/b + 1"),
-            ("a\\le\\frac{1}{2}", "a≤1/2"), // debris-exempt
+            ("a\\le\\frac{1}{2}", "a≤1/2"),      // debris-exempt
+            ("a\\div\\frac{1}{2}", "a÷(1/2)"),   // debris-exempt
+            ("\\frac{1}{2}\\div a", "(1/2)÷ a"), // debris-exempt
             ("\\frac{1}{2}\\,x", "1/2 x"),
             ("\\left(\\frac{a}{b}\\right)", "(a/b)"),
             ("|\\frac{a}{b}|", "|a/b|"),
