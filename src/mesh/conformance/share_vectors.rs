@@ -46,6 +46,7 @@ use crate::mesh::wire_path::{
     RULES, WIRE_PATH_MAX_BYTES, WIRE_PATH_MAX_SEGMENTS, WirePath, is_rule_id,
 };
 use crate::mesh::{hex_lower, mesh_config_dir, rfc3339_utc};
+use crate::source_scan;
 use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
 use rmpv::Value;
@@ -1137,14 +1138,17 @@ fn the_case_probe_answers_and_leaves_no_file_behind() -> Result<(), String> {
 }
 
 fn the_module_never_reads_the_current_directory() -> Result<(), String> {
-    let source = include_str!("../shares.rs").replace("\r\n", "\n");
-    let tests_start = source
-        .find("\n#[cfg(test)]\nmod tests")
-        .ok_or("shares.rs has no test module to anchor the production slice on")?;
-    let production = &source[..tests_start];
+    let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("mesh");
+    let production = source_scan::module_files(&mesh, "shares")
+        .iter()
+        .flat_map(|path| source_scan::production_code(path))
+        .collect::<Vec<_>>()
+        .join("\n");
     ensure(
         production.contains("impl ShareSet"),
-        "the production slice stops before the ShareSet implementation",
+        "the scan does not reach the ShareSet implementation",
     )?;
     for needle in [
         ["current", "_dir"].concat(),
@@ -1779,15 +1783,27 @@ fn the_share_list_and_grant_store_refuse_in_the_common_wording() -> Result<(), S
 }
 
 fn the_version_pin_names_the_share_and_grant_constants() -> Result<(), String> {
-    let source = include_str!("../schema.rs");
-    let pin = source
-        .find("fn every_on_disk_store_version_is_pinned")
+    let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("mesh");
+    let header = "fn every_on_disk_store_version_is_pinned";
+    let files: Vec<String> = source_scan::module_files(&mesh, "schema")
+        .iter()
+        .map(|path| source_scan::code(path).join("\n"))
+        .collect();
+    let count: usize = files.iter().map(|code| code.matches(header).count()).sum();
+    ensure(
+        count == 1,
+        format!("the schema module defines the pin test {count} times"),
+    )?;
+    let (file, pin) = files
+        .iter()
+        .find_map(|code| code.find(header).map(|pin| (code, pin)))
         .ok_or("the pin test is gone")?;
+    let open = pin + file[pin..].find('{').ok_or("the pin test has no body")?;
+    let body = source_scan::braced_body(file, open).ok_or("the pin test's body never closes")?;
     for name in ["SHARES_FILE_VERSION", "GRANT_RECORD_VERSION"] {
-        ensure(
-            source[pin..].contains(name),
-            format!("the pin does not name {name}"),
-        )?;
+        ensure(body.contains(name), format!("the pin does not name {name}"))?;
     }
     Ok(())
 }

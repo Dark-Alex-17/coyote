@@ -11379,6 +11379,7 @@ mod help_output_tests {
     //! borders), and blank lines are dropped (`blocks_are_separated_by_one_blank_line`
     //! pins where they go).
     use super::*;
+    use crate::source_scan;
 
     fn flat(text: &str) -> Vec<String> {
         text.lines()
@@ -11969,9 +11970,31 @@ mod help_output_tests {
             .collect()
     }
 
+    /// The production code of each file of the module `name` declared in `src/<dir>`, as
+    /// `(path, code)`, so a scan keyed by the module still reads code moved into a child
+    /// file.
+    fn module_production(dir: &[&str], name: &str) -> Vec<(String, String)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = dir
+            .iter()
+            .fold(root.join("src"), |path, segment| path.join(segment));
+        source_scan::module_files(&dir, name)
+            .into_iter()
+            .map(|path| {
+                let shown = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (shown, source_scan::production_code(&path).join("\n"))
+            })
+            .collect()
+    }
+
     /// The help's rule holds for every line the REPL prints: no result, refusal or
-    /// question in this file says this node, identity, destination, instance or knock.
-    /// The scan reads this file's own literals, so a line that slips back fails here.
+    /// question in the REPL mesh module says this node, identity, destination, instance or
+    /// knock. The scan reads the module's own literals, so a line that slips back fails
+    /// here.
     #[test]
     fn no_shown_literal_says_this_node_identity_destination_instance_or_knock() {
         let fixture = r##"
@@ -11999,13 +12022,23 @@ mod tests {
             "the scan misreads its fixture"
         );
 
-        let source = include_str!("mesh.rs");
-        let read = shown_literals(source).len();
+        let sources = module_production(&["repl"], "mesh");
+        let read: usize = sources
+            .iter()
+            .map(|(_, code)| shown_literals(code).len())
+            .sum();
         assert!(read > 1000, "the scan read only {read} literals");
-        let hits = protocol_word_hits(source);
+        let hits: Vec<String> = sources
+            .iter()
+            .flat_map(|(path, code)| {
+                protocol_word_hits(code)
+                    .into_iter()
+                    .map(move |hit| format!("{path}:{hit}"))
+            })
+            .collect();
         assert!(
             hits.is_empty(),
-            "src/repl/mesh.rs prints protocol words a user should not read:\n{}",
+            "the REPL mesh module prints protocol words a user should not read:\n{}",
             hits.join("\n")
         );
     }
@@ -12126,9 +12159,9 @@ mod tests {
     }
 
     /// Every help, result and tool line speaks of users, sessions and envoys: no literal
-    /// a user or a model reads in this file, in src/mesh, in the mesh tools or in the
-    /// untrusted-content fence markers says peer, owner, person or node outside a group's
-    /// "Under the hood" paragraph.
+    /// a user or a model reads in the REPL mesh module, in src/mesh, in the mesh tools or
+    /// in the untrusted-content fence markers says peer, owner, person or node outside a
+    /// group's "Under the hood" paragraph.
     #[test]
     fn no_shown_literal_says_peer_owner_person_or_node() {
         let fixture = r##"
@@ -12195,23 +12228,26 @@ const OTHER_LABEL: &str = "this node";
                 .any(|(path, _)| path.contains("conformance") || path.ends_with("pins.rs")),
             "the scan read a test-only module"
         );
-        let sources = [
-            (
-                "src/repl/mesh.rs".to_string(),
-                include_str!("mesh.rs").to_string(),
-            ),
-            (
-                "src/function/mesh.rs".to_string(),
-                include_str!("../function/mesh.rs").to_string(),
-            ),
-            (
-                "src/utils/untrusted_content.rs".to_string(),
-                include_str!("../utils/untrusted_content.rs").to_string(),
-            ),
-        ]
-        .into_iter()
-        .chain(mesh_sources);
+        let mut sources = Vec::new();
+        for (dir, name) in [
+            ("repl", "mesh"),
+            ("function", "mesh"),
+            ("utils", "untrusted_content"),
+        ] {
+            let module = module_production(&[dir], name);
+            let shown: usize = module
+                .iter()
+                .map(|(_, code)| shown_literals(code).len())
+                .sum();
+            assert!(
+                !module.is_empty() && shown >= 5,
+                "the scan does not reach the shown literals of src/{dir}/{name}"
+            );
+            sources.extend(module);
+        }
+        sources.extend(mesh_sources);
         let hits: Vec<String> = sources
+            .into_iter()
             .flat_map(|(path, source)| {
                 user_model_word_hits(&source)
                     .into_iter()
@@ -15035,6 +15071,7 @@ mod tests {
     };
     use crate::mesh::request::RemoteRefusal;
     use crate::mesh::test_support::{Compatibility, PropagationNode};
+    use crate::source_scan;
     use rns_transport::destination::{DestinationName, SingleOutputDestination};
     use rns_transport::identity::PrivateIdentity as TransportIdentity;
     use rns_transport::rand_core::OsRng;
@@ -20788,11 +20825,16 @@ mod tests {
 
     #[test]
     fn results_go_to_stdout_and_warnings_to_stderr() {
-        let source = include_str!("mesh.rs");
-        let println = format!("{}!(", "println");
-        let eprintln = format!("e{println}");
-        let eprintln_count = source.matches(&eprintln).count();
-        let println_count = source.matches(&println).count() - eprintln_count;
+        let repl = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl");
+        let production = source_scan::module_files(&repl, "mesh")
+            .iter()
+            .flat_map(|path| source_scan::production_code(path))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let eprintln_count = production.matches("eprintln!(").count();
+        let println_count = production.matches("println!(").count() - eprintln_count;
         assert_eq!(println_count, 1, "stdout is written by out_text alone");
         assert_eq!(eprintln_count, 2, "stderr is written by err_text alone");
     }

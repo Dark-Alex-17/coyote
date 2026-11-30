@@ -1,7 +1,7 @@
 //! One token-aware reader of the crate's own source for the fitness tests that scan it:
-//! production code with comments and test modules removed, the comment and prose lines of
-//! a file, the planning-vocabulary and ASCII matchers, a Rust file walker and a function
-//! finder.
+//! production code with comments and test modules removed, code with its test modules
+//! kept, the comment and prose lines of a file, the planning-vocabulary and ASCII
+//! matchers, a Rust file walker and a function finder.
 //!
 //! A test module is found syntactically: an in-line `mod x { .. }` whose attributes gate it
 //! on `test`, and a whole file whose declaring parent gates its `mod x;` on `test`, which
@@ -91,6 +91,23 @@ fn production_from(source: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(lines)
+}
+
+/// The code of the file at `path`, line for line, with comments removed and raw strings
+/// read as plain ones as in `production_lines`, but with its in-line test modules kept,
+/// for a scan that pins test code. A file that is test code as a whole keeps every line
+/// too, since `is_test_file` is never consulted. It panics on the needle file, which no
+/// scan reads.
+pub(crate) fn code(path: &Path) -> Vec<String> {
+    assert!(
+        !path.ends_with(SCANNER_FILE),
+        "{} is the needle file, which no scan reads",
+        path.display()
+    );
+    rewrite(&read(path), Comments::Drop)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// `source` with every raw string literal (`r"..."`, `r#"..."#`, `br"..."`) rewritten as a
@@ -240,6 +257,18 @@ pub(crate) fn attributes_start(code: &str, item_at: usize) -> usize {
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The text of comment-free `code` from the `{` at `open` through its closing `}`,
+/// skipping braces inside string and char literals. Raw strings must already be plain, as
+/// the `code` reader and `production_lines` leave them. `None` when `open` is not a `{` or
+/// the brace never closes.
+pub(crate) fn braced_body(code: &str, open: usize) -> Option<&str> {
+    if code.as_bytes().get(open) != Some(&b'{') {
+        return None;
+    }
+    let close = closing(code.as_bytes(), &literal_mask(code), open, (b'{', b'}'))?;
+    Some(&code[open..=close])
 }
 
 /// The file declaring the module `path` holds, and that module's name. A crate root
@@ -1267,6 +1296,49 @@ mod tests {
     }
 
     #[test]
+    fn code_drops_comments_and_keeps_test_modules() {
+        let tmp = TempDir::new("source-scan-code");
+        tree(
+            &tmp.path,
+            &[(
+                "m.rs",
+                "fn a() {} // gone\n#[cfg(test)]\nmod tests {\n    /// gone\n    const R: &str = r#\"\"q\"\"#;\n}\n",
+            )],
+        );
+        let path = tmp.path.join("m.rs");
+        assert_eq!(
+            code(&path),
+            [
+                "fn a() {} ",
+                "#[cfg(test)]",
+                "mod tests {",
+                "    ",
+                "    const R: &str =   \"'q'\" ;",
+                "}",
+            ]
+        );
+        assert!(production_code(&path).iter().skip(1).all(String::is_empty));
+    }
+
+    #[test]
+    #[should_panic(expected = "needle file")]
+    fn code_refuses_the_needle_file() {
+        code(&crate_path(SCANNER_FILE));
+    }
+
+    #[test]
+    fn braced_body_runs_to_the_matching_brace_past_braces_in_literals() {
+        let source = "fn a() { if x { '}' } else { \"}{\" } }\nfn b() {}";
+        let open = source.find('{').expect("the fixture has a brace");
+        assert_eq!(
+            braced_body(source, open),
+            Some("{ if x { '}' } else { \"}{\" } }")
+        );
+        assert_eq!(braced_body(source, 0), None);
+        assert_eq!(braced_body("fn c() {", 7), None);
+    }
+
+    #[test]
     fn a_file_declared_under_a_test_gate_is_test_code_with_everything_below_it() {
         let tmp = TempDir::new("source-scan-test-files");
         let root = tmp.path.as_path();
@@ -1304,6 +1376,7 @@ mod tests {
             assert_eq!(is_test_file(&root.join(file)), test, "{file}");
         }
         assert_eq!(production_code(&root.join("src/scans/leaf.rs")), ["", ""]);
+        assert_eq!(code(&root.join("src/scans/leaf.rs")), ["fn leaf() {}", ""]);
         assert_eq!(
             production_code(&root.join("src/app.rs")),
             ["mod live;", "", "mod commented;", "", "", "", "fn run() {}"]
