@@ -4536,8 +4536,8 @@ mod tests {
     }
 
     /// Ctrl+D and Ctrl+U move half a page in the views that scroll or
-    /// hold a list, where Ctrl+D no longer closes; the composer and a
-    /// text field keep their readline meanings.
+    /// hold a list, where Ctrl+D scrolls rather than closes; the composer
+    /// and a text field keep their readline meanings.
     #[test]
     fn ctrl_d_and_ctrl_u_move_half_a_page_outside_a_text_field() {
         let cases = [
