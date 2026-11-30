@@ -4400,7 +4400,8 @@ mod tests {
     /// and the membership scans over the user's own records bound to an identity
     /// (`knows_identity`, the sweeps an untrust or a block runs) are not a timing boundary
     /// and stay ordinary compares, which is why the bare `identity` operand of
-    /// `entry.identity == identity` is not a subject.
+    /// `entry.identity == identity` is not a subject. The scan reads production code only,
+    /// so this test module's own probe literals are not matched.
     #[test]
     fn production_code_never_compares_hashes_with_the_equality_operators() {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4429,9 +4430,6 @@ mod tests {
             let production = source_scan::production_code(&path);
             let lines: Vec<&str> = production.iter().map(|line| line.trim()).collect();
             for (index, line) in lines.iter().enumerate() {
-                if line.starts_with("//") {
-                    continue;
-                }
                 // A compare rustfmt split leaves its operator at one line's edge; probe it
                 // joined with its other half.
                 let neighbour = |offset: usize| lines.get(offset).copied().unwrap_or("");

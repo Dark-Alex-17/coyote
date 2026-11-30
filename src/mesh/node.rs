@@ -9944,23 +9944,23 @@ mod tests {
             .iter()
             .map(|path| (path, source_scan::production_code(path)))
             .collect();
-        let production = code
-            .iter()
-            .flat_map(|(_, lines)| lines.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("\n");
 
-        let declared = production
-            .find("struct BodyDedup {")
-            .expect("the window is declared");
-        let block_start = production[..declared]
-            .rfind("\n\n")
-            .expect("a blank line precedes the declaration");
-        let block_end = declared
-            + production[declared..]
-                .find("\n}\n")
-                .expect("the declaration closes");
-        let block = &production[block_start..block_end];
+        let mut blocks = Vec::new();
+        for (_, lines) in &code {
+            let source = lines.join("\n") + "\n";
+            for (declared, _) in source.match_indices("struct BodyDedup {") {
+                let block_start = source[..declared]
+                    .rfind("\n\n")
+                    .expect("a blank line precedes the declaration");
+                let block_end = declared
+                    + source[declared..]
+                        .find("\n}\n")
+                        .expect("the declaration closes");
+                blocks.push(source[block_start..block_end].to_string());
+            }
+        }
+        assert_eq!(blocks.len(), 1, "the window is declared once in the node");
+        let block = &blocks[0];
         assert!(
             block.contains("#[derive("),
             "the derives sit in the scanned block"
@@ -16314,7 +16314,8 @@ mod tests {
 
     /// Once `start` has built the request handler, every `abandon_start` below it hands
     /// the handler over, so an unwinding start drains it like `stop` does; only the
-    /// failure before the handler exists passes `None`.
+    /// failure before the handler exists passes `None`. The scan reads production code
+    /// only, so this test module's own spelling of the construction is not a match.
     #[test]
     fn every_abandon_after_the_handler_exists_drains_it() {
         let files = node_module_files();
@@ -16326,7 +16327,17 @@ mod tests {
             .map(|line| line.matches(handler).count())
             .sum();
         assert_eq!(constructions, 1, "one handler construction in the node");
-        let start = source_scan::functions_named("start", &roots).expect("one production start");
+        let mut starts: Vec<source_scan::Function> =
+            source_scan::function_definitions_named("start", &roots)
+                .into_iter()
+                .filter(|start| start.text.contains(handler))
+                .collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "exactly one `start` in the node constructs the request handler"
+        );
+        let start = starts.remove(0);
         let (before, after) = start
             .text
             .split_once(handler)
@@ -25190,10 +25201,17 @@ mod tests {
     fn the_rekey_sweeps_and_carries_on_one_reading_of_the_clock() {
         let files = node_module_files();
         let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
-        let rekey = source_scan::function_definitions_named("rekey", &roots)
-            .into_iter()
-            .find(|rekey| rekey.text.contains("adopt_from("))
-            .expect("the slot's re-key carries the inbound rows");
+        let mut carrying: Vec<source_scan::Function> =
+            source_scan::function_definitions_named("rekey", &roots)
+                .into_iter()
+                .filter(|rekey| rekey.text.contains("adopt_from("))
+                .collect();
+        assert_eq!(
+            carrying.len(),
+            1,
+            "exactly one `rekey` in the node carries the inbound rows"
+        );
+        let rekey = carrying.remove(0);
         let body = rekey.text.as_str();
         let before_grants = &body[..body
             .find("rebind_grants(")

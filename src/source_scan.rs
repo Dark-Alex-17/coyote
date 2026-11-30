@@ -55,8 +55,8 @@ pub(crate) mod needles {
     ];
 }
 
-/// A function definition `functions_named` found: its file, the 1-based line of its `fn`,
-/// and its text from the start of that line through the closing brace.
+/// A function definition the function finders return: its file, the 1-based line of its
+/// `fn`, and its text from the start of that line through the closing brace.
 #[derive(Debug)]
 pub(crate) struct Function {
     pub(crate) path: PathBuf,
@@ -142,13 +142,14 @@ pub(crate) fn rust_files(roots: &[&Path]) -> Vec<PathBuf> {
 }
 
 /// The files of the module `name` declared in `dir`: `<dir>/<name>.rs` and every `.rs`
-/// file under `<dir>/<name>/`, so a scan keyed by the module still reads code moved into
-/// a child file. A module with neither is a wrong key, so it panics.
+/// file under `<dir>/<name>/`, without the needle file as in `rust_files`, so a scan keyed
+/// by the module still reads code moved into a child file. A module with neither is a
+/// wrong key, so it panics.
 pub(crate) fn module_files(dir: &Path, name: &str) -> Vec<PathBuf> {
     let file = dir.join(format!("{name}.rs"));
     let children = dir.join(name);
     let mut files = Vec::new();
-    if file.is_file() {
+    if file.is_file() && !file.ends_with(SCANNER_FILE) {
         files.push(file);
     }
     if children.is_dir() {
@@ -188,8 +189,9 @@ pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, S
     }
 }
 
-/// Every `fn name` with a body in the production code under `roots`, in path order, for
-/// a name with several definitions that the caller tells apart by their text.
+/// Every `fn name` with a body in the production code under `roots`, in the order
+/// `rust_files` walks `roots`, for a name with several definitions that the caller tells
+/// apart by their text.
 pub(crate) fn function_definitions_named(name: &str, roots: &[&Path]) -> Vec<Function> {
     let mut found = Vec::new();
     for path in rust_files(roots) {
@@ -1390,6 +1392,15 @@ mod tests {
             [src.join("d").join("inner.rs"), src.join("d").join("mod.rs")]
         );
         assert_eq!(module_files(&src, "mother"), [src.join("mother.rs")]);
+        tree(
+            &tmp.path,
+            &[(SCANNER_FILE, ""), ("src/source_scan/inner.rs", "")],
+        );
+        assert_eq!(
+            module_files(&src, "source_scan"),
+            [src.join("source_scan").join("inner.rs")],
+            "the needle file is skipped as the module file too"
+        );
         let real = module_files(&crate_path("src").join("mesh"), "node");
         assert!(real.contains(&crate_path("src").join("mesh").join("node.rs")));
     }
@@ -1402,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn function_definitions_named_returns_every_production_definition_in_path_order() {
+    fn function_definitions_named_returns_every_production_definition_in_walk_order() {
         let tmp = TempDir::new("source-scan-definitions");
         let src = tmp.path.join("src");
         tree(
@@ -1428,6 +1439,24 @@ mod tests {
             ]
         );
         assert!(function_definitions_named("absent", &[&src]).is_empty());
+    }
+
+    /// Dropped comments and a blanked in-line test module keep their lines, so a
+    /// definition below them reports the line it has in the file.
+    #[test]
+    fn function_definitions_named_reports_the_file_line_below_comments_and_a_test_module() {
+        let tmp = TempDir::new("source-scan-definition-line");
+        let src = tmp.path.join("src");
+        let source = "/* a block\n   comment over\n   three lines */\n// a line comment\n#[cfg(test)] mod tests { fn found() {} }\nfn found() { here() }\n";
+        tree(&src, &[("main.rs", source)]);
+        let found: Vec<(PathBuf, usize, String)> = function_definitions_named("found", &[&src])
+            .into_iter()
+            .map(|function| (function.path, function.line, function.text))
+            .collect();
+        assert_eq!(
+            found,
+            [(src.join("main.rs"), 6, "fn found() { here() }".to_string())]
+        );
     }
 
     /// A scan keyed by module gives the same answer when a function moves from the module
