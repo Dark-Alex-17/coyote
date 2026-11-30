@@ -120,23 +120,23 @@ fn literal_with(source: &str, needle: &str) -> String {
 
 /// The text under `heading`, a heading line of `page`, up to the next
 /// heading of the same or a higher level. Lines inside fenced code blocks are
-/// never taken for headings.
+/// never taken for headings, so the section always holds whole fences.
 fn section(label: &str, page: &str, heading: &str) -> String {
     let level = heading.bytes().take_while(|b| *b == b'#').count();
     let closes = |line: &str| {
         let depth = line.bytes().take_while(|b| *b == b'#').count();
         (1..=level).contains(&depth) && line[depth..].starts_with(' ')
     };
-    let mut fenced = false;
     let mut body: Option<Vec<&str>> = None;
-    for line in page.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        } else if !fenced && body.is_none() && line == heading {
-            body = Some(Vec::new());
-            continue;
-        } else if !fenced && body.is_some() && closes(line) {
-            break;
+    for (line, prose) in page.lines().zip(prose_lines(page).0) {
+        if let Some(prose) = prose {
+            if body.is_none() && prose == heading {
+                body = Some(Vec::new());
+                continue;
+            }
+            if body.is_some() && closes(prose) {
+                break;
+            }
         }
         if let Some(lines) = body.as_mut() {
             lines.push(line);
@@ -1475,6 +1475,29 @@ fn prose_outside_code_keeps_an_outer_fence_open_past_a_shorter_run() {
 #[test]
 fn prose_outside_code_scans_a_backtick_run_with_a_backtick_in_its_info_string() {
     assert!(!prose_outside_code("```json`` is the format \u{2014}").is_ascii());
+}
+
+fn assert_section_keeps_the_fence(page: &str) {
+    let body = section("probe", page, "## A");
+    assert!(body.contains("## B"), "{body}");
+    assert!(body.contains("after"), "{body}");
+    assert!(!body.contains("## C"), "{body}");
+    prose_outside_code(&body);
+}
+
+#[test]
+fn section_keeps_a_heading_inside_a_tilde_fence() {
+    assert_section_keeps_the_fence("## A\n~~~\n## B\n~~~\nafter\n## C\nz");
+}
+
+#[test]
+fn section_keeps_a_heading_inside_a_longer_backtick_fence() {
+    assert_section_keeps_the_fence("## A\n````md\n```\n## B\n```\n````\nafter\n## C\nz");
+}
+
+#[test]
+fn section_keeps_a_heading_inside_a_blockquoted_fence() {
+    assert_section_keeps_the_fence("## A\n> ```\n## B\n> ```\nafter\n## C\nz");
 }
 
 /// Non-ASCII characters, task or plan ids and planning vocabulary in
