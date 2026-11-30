@@ -3470,10 +3470,11 @@ async fn join_interface(
 
 /// Appended to the refusal when every configured relay is on loopback and none answered.
 fn loopback_hint(endpoint: &str) -> String {
-    format!(
-        " Nothing is listening on {endpoint}. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
-    )
+    format!("{LOOPBACK_HINT_LEAD}{endpoint}{LOOPBACK_HINT_TAIL}")
 }
+
+pub(crate) const LOOPBACK_HINT_LEAD: &str = " Nothing is listening on ";
+pub(crate) const LOOPBACK_HINT_TAIL: &str = ". The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment.";
 
 async fn join_lan(transport: &Transport) -> Joined {
     let plan = match AutoRuntimePlan::from_system(
@@ -3523,10 +3524,11 @@ async fn join_lan(transport: &Transport) -> Joined {
 }
 
 fn lan_bind_failure_message(err: &dyn fmt::Display) -> String {
-    format!(
-        "Failed to bind the mesh lan interface: {err}. Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment."
-    )
+    format!("{LAN_BIND_FAILURE_LEAD}{err}{LAN_BIND_FAILURE_TAIL}")
 }
+
+pub(crate) const LAN_BIND_FAILURE_LEAD: &str = "Failed to bind the mesh lan interface: ";
+pub(crate) const LAN_BIND_FAILURE_TAIL: &str = ". Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment.";
 
 /// Attaches the transport to rnsd's shared instance at `endpoint` as a shared-instance
 /// client and waits up to `connect_timeout` for that client's first `Connected`. The
@@ -3546,7 +3548,7 @@ async fn join_local(
 ) -> Joined {
     let not_reachable = |reason: &str| {
         format!(
-            "Local rnsd at {endpoint} (type: local) is not reachable: {reason}. This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.interfaces."
+            "{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}"
         )
     };
     let not_reached = |reason: String| Joined::NotReached {
@@ -3584,6 +3586,10 @@ async fn join_local(
         reason,
     }
 }
+
+pub(crate) const LOCAL_JOIN_FAILURE_LEAD: &str = "Local rnsd at ";
+pub(crate) const LOCAL_JOIN_FAILURE_REASON: &str = " (type: local) is not reachable: ";
+pub(crate) const LOCAL_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.interfaces.";
 
 /// How a `local` client's start wait ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -3722,7 +3728,7 @@ async fn join_tcp(
         }
     };
     let message = format!(
-        "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. This session cannot join the mesh until that relay is reachable; fix mesh.interfaces or the relay."
+        "{RELAY_JOIN_FAILURE_LEAD}{endpoint}{RELAY_JOIN_FAILURE_KIND}{kind}{RELAY_JOIN_FAILURE_REASON}{reason}{RELAY_JOIN_FAILURE_TAIL}"
     );
     Joined::Pending {
         iface: JoinedInterface::Tcp {
@@ -3735,6 +3741,11 @@ async fn join_tcp(
         message,
     }
 }
+
+pub(crate) const RELAY_JOIN_FAILURE_LEAD: &str = "Mesh relay ";
+pub(crate) const RELAY_JOIN_FAILURE_KIND: &str = " (type: ";
+pub(crate) const RELAY_JOIN_FAILURE_REASON: &str = ") is unreachable: ";
+pub(crate) const RELAY_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until that relay is reachable; fix mesh.interfaces or the relay.";
 
 /// Detaches the interface at `iface` from the transport, giving up at `deadline`; `false`
 /// when it did not go.
@@ -4965,7 +4976,7 @@ async fn watch_interfaces(
                     info!("Mesh interface {label} connected");
                     slot.push_idle(IdleNotify {
                         source: Source::Mesh,
-                        text: format!("{label} connected").into(),
+                        text: format!("{label}{CONNECTED_IDLE_TAIL}").into(),
                         origin: Origin::Local,
                         model_note: None,
                     });
@@ -5012,6 +5023,8 @@ async fn watch_interfaces(
         }
     }
 }
+
+pub(crate) const CONNECTED_IDLE_TAIL: &str = " connected";
 
 /// Whether a TCP client's reconnect at `now` is part of a move this host made at
 /// `last_move`: within `SETTLE_CAP` of it, the time one roam takes to settle.
@@ -5109,18 +5122,20 @@ fn upstream_line(change: &UpstreamChange, greeting: &ReconnectGreeting) -> Optio
 /// A failure is told in plain words only; its cause goes to the log.
 fn reconnect_line(label: &str, greeting: &ReconnectGreeting) -> String {
     match greeting {
-        ReconnectGreeting::Announced => format!("{label} reconnected; announced"),
+        ReconnectGreeting::Announced => format!("{label}{RECONNECT_ANNOUNCED_TAIL}"),
         ReconnectGreeting::PastCap => format!(
-            "{label} reconnected again (more than {RECONNECT_GREETINGS_PER_HOUR} times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
+            "{label}{RECONNECT_PAST_CAP_LEAD}{RECONNECT_GREETINGS_PER_HOUR}{RECONNECT_PAST_CAP_TAIL}"
         ),
-        ReconnectGreeting::Failed(_) => format!(
-            "{label} reconnected, but announcing over it failed; the next heartbeat will announce this session (details in the log)."
-        ),
-        ReconnectGreeting::NodeDoesNotAnnounce => format!(
-            "{label} reconnected; this session does not announce, so nothing was sent over it. To announce, set `mesh.announce` to true in the config and restart Coyote."
-        ),
+        ReconnectGreeting::Failed(_) => format!("{label}{RECONNECT_FAILED_TAIL}"),
+        ReconnectGreeting::NodeDoesNotAnnounce => format!("{label}{RECONNECT_UNANNOUNCED_TAIL}"),
     }
 }
+
+pub(crate) const RECONNECT_ANNOUNCED_TAIL: &str = " reconnected; announced";
+pub(crate) const RECONNECT_PAST_CAP_LEAD: &str = " reconnected again (more than ";
+pub(crate) const RECONNECT_PAST_CAP_TAIL: &str = " times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
+pub(crate) const RECONNECT_FAILED_TAIL: &str = " reconnected, but announcing over it failed; the next heartbeat will announce this session (details in the log).";
+pub(crate) const RECONNECT_UNANNOUNCED_TAIL: &str = " reconnected; this session does not announce, so nothing was sent over it. To announce, set `mesh.announce` to true in the config and restart Coyote.";
 
 /// What the local rnsd's latest reading says for the silent-LAN note: whether a relay is
 /// online and whether it has a LAN. `None`, no read having reached rnsd, reads as no relay

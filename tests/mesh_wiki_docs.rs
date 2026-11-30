@@ -1879,13 +1879,10 @@ fn method_body(path: &str, name: &str) -> String {
     source[start..end].to_string()
 }
 
-/// The Commands and Deployment pages quote the failure texts the node formats as it
-/// joins: the `Mesh relay` and `Local rnsd` failure texts, the hint appended when every
-/// configured interface is a loopback relay and the `lan` bind failure.
-/// Every piece of text around a placeholder is on both pages byte for byte. The code side
-/// is checked on every run.
+/// `format_fragments` keeps the trimmed text around each placeholder and drops the
+/// pieces too short to tell a quote from prose.
 #[test]
-fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats_them() {
+fn format_fragments_splits_a_literal_on_its_placeholders() {
     assert_eq!(
         format_fragments(
             "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. tail here."
@@ -1893,54 +1890,35 @@ fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats
         ["Mesh relay", ") is unreachable:", ". tail here."],
         "format_fragments does not split a literal on its placeholders"
     );
+}
 
-    let failures: Vec<String> = string_literals(&fn_body("src/mesh/node.rs", "join_tcp"))
-        .into_iter()
-        .filter(|literal| literal.starts_with("Mesh relay "))
-        .collect();
-    assert_eq!(
-        failures.len(),
-        1,
-        "join_tcp in src/mesh/node.rs does not format exactly one `Mesh relay` failure: {failures:?}"
-    );
-    let local_failures: Vec<String> = string_literals(&fn_body("src/mesh/node.rs", "join_local"))
-        .into_iter()
-        .filter(|literal| literal.starts_with("Local rnsd at "))
-        .collect();
-    assert_eq!(
-        local_failures.len(),
-        1,
-        "join_local in src/mesh/node.rs does not format exactly one `Local rnsd at` failure: {local_failures:?}"
-    );
-    let hints = string_literals(&fn_body("src/mesh/node.rs", "loopback_hint"));
-    assert_eq!(
-        hints.len(),
-        1,
-        "loopback_hint in src/mesh/node.rs does not format exactly one literal: {hints:?}"
-    );
-    let lan_failures = string_literals(&fn_body("src/mesh/node.rs", "lan_bind_failure_message"));
-    assert_eq!(
-        lan_failures.len(),
-        1,
-        "lan_bind_failure_message in src/mesh/node.rs does not format exactly one literal: {lan_failures:?}"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    for page_name in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
-        let page = read(wiki.join(page_name));
-        for literal in failures
-            .iter()
-            .chain(&local_failures)
-            .chain(&hints)
-            .chain(&lan_failures)
-        {
-            for fragment in format_fragments(literal) {
-                assert!(
-                    page.contains(&fragment),
-                    "{page_name} does not quote {fragment:?} from {literal:?}"
-                );
-            }
-        }
+/// The join failures, the loopback hint and the `lan` bind failure are built from the
+/// pieces `src/doc_drift.rs` holds the Commands and Deployment pages to. The producers
+/// are private, so their format strings are read here.
+#[test]
+fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
+    for (producer, format) in [
+        (
+            "join_tcp",
+            "\"{RELAY_JOIN_FAILURE_LEAD}{endpoint}{RELAY_JOIN_FAILURE_KIND}{kind}{RELAY_JOIN_FAILURE_REASON}{reason}{RELAY_JOIN_FAILURE_TAIL}\"",
+        ),
+        (
+            "join_local",
+            "\"{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}\"",
+        ),
+        (
+            "loopback_hint",
+            "\"{LOOPBACK_HINT_LEAD}{endpoint}{LOOPBACK_HINT_TAIL}\"",
+        ),
+        (
+            "lan_bind_failure_message",
+            "\"{LAN_BIND_FAILURE_LEAD}{err}{LAN_BIND_FAILURE_TAIL}\"",
+        ),
+    ] {
+        assert!(
+            fn_body("src/mesh/node.rs", producer).contains(format),
+            "src/mesh/node.rs's {producer} no longer formats {format}, the pieces src/doc_drift.rs holds the pages to"
+        );
     }
 }
 
@@ -2057,9 +2035,8 @@ fn decision_tree(label: &str, page: &str) -> String {
 
 /// The Mesh page's lead carries the three setups of the decision tree, the trust sentence
 /// and the one-command daemon setup; its Pages row for Mesh Deployment names the daemon;
-/// the interfaces list spells `local` as the default ahead of `private` and `lan`; the
-/// Quick start points at the daemon setup; and the inbox section quotes the idle line a
-/// late relay prints.
+/// the interfaces list spells `local` as the default ahead of `private` and `lan`; and the
+/// Quick start points at the daemon setup.
 #[test]
 fn the_mesh_page_lead_carries_the_three_setups_and_the_pages_row_names_the_daemon() {
     let Some(wiki) = wiki_dir() else { return };
@@ -2125,76 +2102,32 @@ fn the_mesh_page_lead_carries_the_three_setups_and_the_pages_row_names_the_daemo
         quick_start.contains("the per-host daemon setup is on"),
         "Mesh.md's Quick start does not point at the daemon setup:\n{quick_start}"
     );
-    let inbox = section("Mesh.md", &page, "## Notifications and the inbox");
-    assert!(
-        inbox.contains("[mesh] <label> connected"),
-        "Mesh.md's inbox section does not quote the `[mesh] <label> connected` idle line:\n{inbox}"
-    );
 }
 
-/// The two idle lines a relay restart prints, in the node's wording, are quoted in the
-/// Deployment page's Relay gotchas, with the example line and the word that the greeting
-/// goes out inside the floor too; the Mesh and Commands pages carry the same two lines.
+/// The reconnect and connect idle lines are spliced in the order `src/doc_drift.rs`
+/// splices them in, the `4` doc_drift spells in the past-cap line follows
+/// `RECONNECT_GREETINGS_PER_HOUR` and the `five minutes` the pages give for the floor
+/// follows `REANNOUNCE_FLOOR_SECS`. The producers and the announce module are private,
+/// so their source is read here.
 #[test]
-fn the_relay_restart_idle_lines_are_quoted_on_the_wiki() {
-    let Some(wiki) = wiki_dir() else { return };
-    let announced = "[mesh] <label> reconnected; announced";
-    let past_cap = "[mesh] <label> reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
-    let gotchas = flat(&section(
-        "Mesh-Deployment.md",
-        &read(wiki.join("Mesh-Deployment.md")),
-        "## Relay gotchas",
-    ));
-    for needle in [
-        announced,
-        past_cap,
-        "[mesh] private relay.example.com:4242 reconnected; announced",
-        "forgets every path it held through the closed sockets",
-        "answers path requests only from its own table",
-        "no `.mesh off`/`.mesh on` is needed",
-        "even when the node announced less than five minutes earlier",
-    ] {
-        assert!(
-            gotchas.contains(needle),
-            "Mesh-Deployment.md's Relay gotchas do not carry {needle:?}:\n{gotchas}"
-        );
-    }
-    let inbox = flat(&section(
-        "Mesh.md",
-        &read(wiki.join("Mesh.md")),
-        "## Notifications and the inbox",
-    ));
-    let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-    for (label, text) in [
-        ("Mesh.md's inbox section", &inbox),
-        ("Mesh-Commands.md", &commands),
-    ] {
-        for needle in [announced, past_cap] {
-            assert!(
-                text.contains(needle),
-                "{label} does not quote the idle line {needle:?}"
-            );
-        }
-    }
-}
-
-/// The relay-restart idle lines the wiki quotes are the node's own format strings, the
-/// `4` in the past-cap line follows `RECONNECT_GREETINGS_PER_HOUR` and the `five minutes`
-/// the pages give for the floor follows `REANNOUNCE_FLOOR_SECS`. Each page quotes the
-/// past-cap line next to the cap it stands for and says the greeting goes out inside the
-/// floor too. Runs without the wiki: the code half holds on its own.
-#[test]
-fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an_hour() {
-    let node = read(repo_root().join("src/mesh/node.rs"));
+fn the_idle_lines_splice_in_doc_drifts_order_and_the_cap_is_four_an_hour() {
+    let reconnect = fn_body("src/mesh/node.rs", "reconnect_line");
     for format in [
-        "\"{label} reconnected; announced\"",
-        "\"{label} reconnected again (more than {RECONNECT_GREETINGS_PER_HOUR} times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now\"",
+        "\"{label}{RECONNECT_ANNOUNCED_TAIL}\"",
+        "\"{label}{RECONNECT_PAST_CAP_LEAD}{RECONNECT_GREETINGS_PER_HOUR}{RECONNECT_PAST_CAP_TAIL}\"",
+        "\"{label}{RECONNECT_FAILED_TAIL}\"",
+        "\"{label}{RECONNECT_UNANNOUNCED_TAIL}\"",
     ] {
         assert!(
-            node.contains(format),
-            "src/mesh/node.rs no longer builds the idle line {format}; reword the wiki quotes and this pin with it"
+            reconnect.contains(format),
+            "src/mesh/node.rs's reconnect_line no longer formats {format}, the order src/doc_drift.rs splices the label and its parts in"
         );
     }
+    let connected = "\"{label}{CONNECTED_IDLE_TAIL}\"";
+    assert!(
+        fn_body("src/mesh/node.rs", "watch_interfaces").contains(connected),
+        "src/mesh/node.rs's watch_interfaces no longer formats {connected}, the order src/doc_drift.rs splices the connect idle line in"
+    );
     assert_eq!(
         const_u64("src/mesh/announce.rs", "RECONNECT_GREETINGS_PER_HOUR"),
         4,
@@ -2205,33 +2138,6 @@ fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an
         5,
         "the pages say `five minutes` of the announce floor; reword them and this pin with it"
     );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let past_cap = "`[mesh] <label> reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now`";
-    for page in ["Mesh.md", "Mesh-Commands.md", "Mesh-Deployment.md"] {
-        let text = flat(&read(wiki.join(page)));
-        assert!(
-            text.contains("even when the node announced less than five minutes earlier"),
-            "{page} does not say the reconnect greeting goes out inside the floor too"
-        );
-        let at = text
-            .find(past_cap)
-            .unwrap_or_else(|| panic!("{page} does not quote the past-cap line"));
-        // The qualifier sits in the same sentence, before or after the quote.
-        let mut start = at.saturating_sub(160);
-        let mut end = (at + past_cap.len() + 160).min(text.len());
-        while !text.is_char_boundary(start) {
-            start -= 1;
-        }
-        while !text.is_char_boundary(end) {
-            end += 1;
-        }
-        let around = &text[start..end];
-        assert!(
-            around.contains("more than four reconnects within an hour"),
-            "{page} quotes the past-cap line without saying it is for a relay that reconnected more than four times within an hour: {around}"
-        );
-    }
 }
 
 /// `FETCH_REQUEST_TIMEOUT` is 60 s, the wait doc_drift spells in the unanswered-list line
@@ -2246,31 +2152,73 @@ fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
     );
 }
 
+/// `src/doc_drift.rs` rebuilds these REPL lines from their `pub(crate)` parts in its own
+/// `format!`, so each producer here still has to put the parts, and its arguments, in
+/// that order. Whitespace is dropped on both sides, so a reflow of the source passes.
+#[test]
+fn doc_drift_splices_follow_the_producers_order() {
+    let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+    for (producer, splicer, text) in [
+        (
+            "people_concepts",
+            "stale_legend",
+            "\"{STALE_LEGEND_LEAD}{}+ {}{STALE_LEGEND_DROPPED}{}.\", PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS, heartbeat_cadence(), period_text(PEER_TTL)",
+        ),
+        (
+            "fetch",
+            "fetch_progress_line",
+            "\"{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}\", FILE_FETCH_REQUEST_TIMEOUT.as_secs()",
+        ),
+        (
+            "send_request",
+            "the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it",
+            "\"{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}\", short(destination), valid.paths.len()",
+        ),
+        (
+            "knock",
+            "the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it",
+            ".frame(ASKING_LEAD).peer(name.as_str()).frame(KNOCK_PROGRESS_TAIL)",
+        ),
+        (
+            "heard_or_asked",
+            "first_contact_lines",
+            "\"{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}\", short(destination)",
+        ),
+        (
+            "turn_off_line",
+            "the_pages_quote_the_off_lines_and_the_session_exit_line_as_the_code_prints_them",
+            "\"{OFF_LINE_LEAD}{state}{OFF_LINE_SCOPE}{stays_off}{OFF_LINE_TAIL}\"",
+        ),
+        (
+            "unknown_command_error",
+            "the_commands_page_quotes_the_unknown_command_error",
+            "\"{UNKNOWN_COMMAND_LEAD}{typed}{UNKNOWN_COMMAND_TAIL}\"",
+        ),
+        (
+            "unknown_name",
+            "the_names_bullet_quotes_the_did_you_mean_ending_an_unknown_name_gets",
+            ".frame(DID_YOU_MEAN_LEAD).peer(closest).frame(DID_YOU_MEAN_TAIL)",
+        ),
+        (
+            "interface_row",
+            "the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopback_reach",
+            "\"{}{INTERFACE_ROW_GAP}{}\", status.label, status.state",
+        ),
+        (
+            "render_on_preview",
+            "the_on_preview_names_the_local_rnsd_audience",
+            "\"{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}\", audience(interface)",
+        ),
+    ] {
+        assert!(
+            squeezed(&fn_body("src/repl/mesh.rs", producer)).contains(&squeezed(text)),
+            "src/repl/mesh.rs's {producer} no longer formats {text}, the order {splicer} in src/doc_drift.rs splices its parts in"
+        );
+    }
+}
+
 mod first_contact_wiki_pins {
     use super::*;
-
-    /// The one literal in `body` that contains `needle`, as the source spells it.
-    fn literal_with(label: &str, body: &str, needle: &str) -> String {
-        string_literals(body)
-            .into_iter()
-            .find(|literal| literal.contains(needle))
-            .unwrap_or_else(|| panic!("{label} has no string literal containing {needle:?}"))
-    }
-
-    /// The two reconnect idle lines for a failed announce and for a session that does not
-    /// announce, as `reconnect_line` builds them, with the `[mesh]` prefix the idle line
-    /// is printed under.
-    fn unannounced_reconnect_lines() -> [String; 2] {
-        let body = fn_body("src/mesh/node.rs", "reconnect_line");
-        [
-            "announcing over it failed",
-            "this session does not announce",
-        ]
-        .map(|needle| {
-            literal_with("src/mesh/node.rs reconnect_line", &body, needle)
-                .replace("{label}", "[mesh] <label>")
-        })
-    }
 
     #[test]
     fn the_mesh_page_says_either_side_may_join_first_and_names_the_verbs_that_ask() {
@@ -2293,22 +2241,6 @@ mod first_contact_wiki_pins {
                 paragraph.contains(verb),
                 "Mesh.md's first-contact paragraph does not name {verb}:\n{paragraph}"
             );
-        }
-    }
-
-    #[test]
-    fn the_unannounced_reconnect_lines_are_quoted_as_the_node_builds_them() {
-        let lines = unannounced_reconnect_lines();
-
-        let Some(wiki) = wiki_dir() else { return };
-        for page in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
-            let text = flat(&read(wiki.join(page)));
-            for line in &lines {
-                assert!(
-                    text.contains(line.as_str()),
-                    "{page} does not quote the reconnect line {line:?}"
-                );
-            }
         }
     }
 }
@@ -2754,21 +2686,6 @@ fn the_config_show_section_quotes_the_node_off_line_and_the_deployment_page_the_
                 "while any of them is filed Coyote posts to and fetches from pinned nodes only, asking each of them once per sync interval; other filed nodes are used only when no pinned node is filed"
             ),
         "Mesh-Deployment.md's Propagation nodes section does not state the selection rule"
-    );
-}
-
-/// The `.mesh on` section quotes the idle line a late relay prints. That line is
-/// `src/mesh/node.rs` text, which this check deliberately leaves where it is for now, so
-/// the test reads only the wiki and passes without one.
-#[test]
-fn the_commands_page_on_section_quotes_the_connect_idle_line() {
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Commands.md"));
-    let on = section("Mesh-Commands.md", &page, "### `.mesh on`");
-    let needle = "`[mesh] <label> connected`";
-    assert!(
-        on.contains(needle),
-        "Mesh-Commands.md's `.mesh on` section does not carry {needle:?}"
     );
 }
 

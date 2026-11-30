@@ -63,6 +63,14 @@ pub(crate) use node::{
     InterfaceStatus, LocalEndpoint, MESH_ALREADY_ON, MeshPaths, MeshRuntime, MeshSlot, NameTarget,
     NodeOptions, already_closed, loopback_endpoint, peer_session_name, refusal_reply,
 };
+#[cfg(test)]
+pub(crate) use node::{
+    CONNECTED_IDLE_TAIL, LAN_BIND_FAILURE_LEAD, LAN_BIND_FAILURE_TAIL, LOCAL_JOIN_FAILURE_LEAD,
+    LOCAL_JOIN_FAILURE_REASON, LOCAL_JOIN_FAILURE_TAIL, LOOPBACK_HINT_LEAD, LOOPBACK_HINT_TAIL,
+    RECONNECT_ANNOUNCED_TAIL, RECONNECT_FAILED_TAIL, RECONNECT_PAST_CAP_LEAD,
+    RECONNECT_PAST_CAP_TAIL, RECONNECT_UNANNOUNCED_TAIL, RELAY_JOIN_FAILURE_KIND,
+    RELAY_JOIN_FAILURE_LEAD, RELAY_JOIN_FAILURE_REASON, RELAY_JOIN_FAILURE_TAIL,
+};
 pub(crate) use peers::{PEER_STALE_AFTER, PEER_TTL, PeerRecord};
 pub(crate) use propagation_fetch::{
     FetchError, FetchReport, LoggingInboundSink, MAX_WANTS_PER_FETCH,
