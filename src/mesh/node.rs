@@ -3470,10 +3470,12 @@ async fn join_interface(
 
 /// Appended to the refusal when every configured relay is on loopback and none answered.
 fn loopback_hint(endpoint: &str) -> String {
-    format!(
-        " Nothing is listening on {endpoint}. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
-    )
+    format!("{LOOPBACK_HINT_LEAD}{endpoint}{LOOPBACK_HINT_TAIL}")
 }
+
+/// The text `loopback_hint` puts around the endpoint nothing listens on.
+pub(crate) const LOOPBACK_HINT_LEAD: &str = " Nothing is listening on ";
+pub(crate) const LOOPBACK_HINT_TAIL: &str = ". The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment.";
 
 async fn join_lan(transport: &Transport) -> Joined {
     let plan = match AutoRuntimePlan::from_system(
@@ -3523,10 +3525,12 @@ async fn join_lan(transport: &Transport) -> Joined {
 }
 
 fn lan_bind_failure_message(err: &dyn fmt::Display) -> String {
-    format!(
-        "Failed to bind the mesh lan interface: {err}. Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment."
-    )
+    format!("{LAN_BIND_FAILURE_LEAD}{err}{LAN_BIND_FAILURE_TAIL}")
 }
+
+/// The text `lan_bind_failure_message` puts around the bind error.
+pub(crate) const LAN_BIND_FAILURE_LEAD: &str = "Failed to bind the mesh lan interface: ";
+pub(crate) const LAN_BIND_FAILURE_TAIL: &str = ". Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment.";
 
 /// Attaches the transport to rnsd's shared instance at `endpoint` as a shared-instance
 /// client and waits up to `connect_timeout` for that client's first `Connected`. The
@@ -3546,7 +3550,7 @@ async fn join_local(
 ) -> Joined {
     let not_reachable = |reason: &str| {
         format!(
-            "Local rnsd at {endpoint} (type: local) is not reachable: {reason}. This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.interfaces."
+            "{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}"
         )
     };
     let not_reached = |reason: String| Joined::NotReached {
@@ -3584,6 +3588,11 @@ async fn join_local(
         reason,
     }
 }
+
+/// The text `join_local` puts around the endpoint and the reason rnsd did not answer.
+pub(crate) const LOCAL_JOIN_FAILURE_LEAD: &str = "Local rnsd at ";
+pub(crate) const LOCAL_JOIN_FAILURE_REASON: &str = " (type: local) is not reachable: ";
+pub(crate) const LOCAL_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.interfaces.";
 
 /// How a `local` client's start wait ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -3722,7 +3731,7 @@ async fn join_tcp(
         }
     };
     let message = format!(
-        "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. This session cannot join the mesh until that relay is reachable; fix mesh.interfaces or the relay."
+        "{RELAY_JOIN_FAILURE_LEAD}{endpoint}{RELAY_JOIN_FAILURE_KIND}{kind}{RELAY_JOIN_FAILURE_REASON}{reason}{RELAY_JOIN_FAILURE_TAIL}"
     );
     Joined::Pending {
         iface: JoinedInterface::Tcp {
@@ -3735,6 +3744,12 @@ async fn join_tcp(
         message,
     }
 }
+
+/// The text `join_tcp` puts around the endpoint, its type and the reason it failed.
+pub(crate) const RELAY_JOIN_FAILURE_LEAD: &str = "Mesh relay ";
+pub(crate) const RELAY_JOIN_FAILURE_KIND: &str = " (type: ";
+pub(crate) const RELAY_JOIN_FAILURE_REASON: &str = ") is unreachable: ";
+pub(crate) const RELAY_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until that relay is reachable; fix mesh.interfaces or the relay.";
 
 /// Detaches the interface at `iface` from the transport, giving up at `deadline`; `false`
 /// when it did not go.
@@ -4965,7 +4980,7 @@ async fn watch_interfaces(
                     info!("Mesh interface {label} connected");
                     slot.push_idle(IdleNotify {
                         source: Source::Mesh,
-                        text: format!("{label} connected").into(),
+                        text: format!("{label}{CONNECTED_IDLE_TAIL}").into(),
                         origin: Origin::Local,
                         model_note: None,
                     });
@@ -5012,6 +5027,9 @@ async fn watch_interfaces(
         }
     }
 }
+
+/// What `watch_interfaces` appends to the label of a relay once it connects.
+pub(crate) const CONNECTED_IDLE_TAIL: &str = " connected";
 
 /// Whether a TCP client's reconnect at `now` is part of a move this host made at
 /// `last_move`: within `SETTLE_CAP` of it, the time one roam takes to settle.
@@ -5109,18 +5127,21 @@ fn upstream_line(change: &UpstreamChange, greeting: &ReconnectGreeting) -> Optio
 /// A failure is told in plain words only; its cause goes to the log.
 fn reconnect_line(label: &str, greeting: &ReconnectGreeting) -> String {
     match greeting {
-        ReconnectGreeting::Announced => format!("{label} reconnected; announced"),
+        ReconnectGreeting::Announced => format!("{label}{RECONNECT_ANNOUNCED_TAIL}"),
         ReconnectGreeting::PastCap => format!(
-            "{label} reconnected again (more than {RECONNECT_GREETINGS_PER_HOUR} times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
+            "{label}{RECONNECT_PAST_CAP_LEAD}{RECONNECT_GREETINGS_PER_HOUR}{RECONNECT_PAST_CAP_TAIL}"
         ),
-        ReconnectGreeting::Failed(_) => format!(
-            "{label} reconnected, but announcing over it failed; the next heartbeat will announce this session (details in the log)."
-        ),
-        ReconnectGreeting::NodeDoesNotAnnounce => format!(
-            "{label} reconnected; this session does not announce, so nothing was sent over it. To announce, set `mesh.announce` to true in the config and restart Coyote."
-        ),
+        ReconnectGreeting::Failed(_) => format!("{label}{RECONNECT_FAILED_TAIL}"),
+        ReconnectGreeting::NodeDoesNotAnnounce => format!("{label}{RECONNECT_UNANNOUNCED_TAIL}"),
     }
 }
+
+/// What `reconnect_line` appends to the label of a relay that reconnected, per greeting.
+pub(crate) const RECONNECT_ANNOUNCED_TAIL: &str = " reconnected; announced";
+pub(crate) const RECONNECT_PAST_CAP_LEAD: &str = " reconnected again (more than ";
+pub(crate) const RECONNECT_PAST_CAP_TAIL: &str = " times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
+pub(crate) const RECONNECT_FAILED_TAIL: &str = " reconnected, but announcing over it failed; the next heartbeat will announce this session (details in the log).";
+pub(crate) const RECONNECT_UNANNOUNCED_TAIL: &str = " reconnected; this session does not announce, so nothing was sent over it. To announce, set `mesh.announce` to true in the config and restart Coyote.";
 
 /// What the local rnsd's latest reading says for the silent-LAN note: whether a relay is
 /// online and whether it has a LAN. `None`, no read having reached rnsd, reads as no relay
@@ -6687,18 +6708,18 @@ impl MeshSlot {
         for record in expired {
             let id8 = short(&record.id);
             let name = self.who(&record.peer_identity, &record.peer_destination);
-            let (what, outcome) = match record.kind {
-                InboundKind::Question => ("question", "expired unanswered"),
-                InboundKind::Access => ("access request", "expired"),
+            let (lead, tail) = match record.kind {
+                InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),
+                InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),
             };
             self.push_idle(IdleNotify {
                 source: Source::Message,
                 text: NoticeText::default()
-                    .frame(format!("{what} "))
+                    .frame(lead)
                     .peer(id8)
-                    .frame(" from ")
+                    .frame(EXPIRED_FROM)
                     .peer(name)
-                    .frame(format!(" {outcome}")),
+                    .frame(tail),
                 origin: Origin::Peer(short(&record.peer_identity).to_string()),
                 model_note: None,
             });
@@ -7844,6 +7865,13 @@ impl MeshSlot {
     }
 }
 
+/// The text `announce_expired` frames the short id and the peer's name with, per kind.
+pub(crate) const EXPIRED_QUESTION_LEAD: &str = "question ";
+pub(crate) const EXPIRED_QUESTION_TAIL: &str = " expired unanswered";
+pub(crate) const EXPIRED_ACCESS_LEAD: &str = "access request ";
+pub(crate) const EXPIRED_ACCESS_TAIL: &str = " expired";
+pub(crate) const EXPIRED_FROM: &str = " from ";
+
 /// The correlated reply that closes a peer's message `id` with a typed refusal:
 /// `budget_exhausted` whatever the budget, `retry_after` how long to wait, and `fields`
 /// naming the reason and repeating the wait for readers of the old shape. A loop-guard
@@ -7923,19 +7951,20 @@ fn answer_held_by_envoy(id: &str) -> anyhow::Error {
 /// quoted as they stand, since a peer chose them, and so are the parts `err` quotes.
 fn decline_not_told(name: &str, id: &str, err: &anyhow::Error) -> anyhow::Error {
     QuotingError::wrap(
-        NoticeText::from_template(
-            "Could not tell {name} that you declined (",
-            &[],
-            &[("name", name)],
-        )
-        .then(error_notice(err))
-        .then(NoticeText::from_template(
-            "); {short} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent.",
-            &[],
-            &[("short", short(id)), ("id", id)],
-        )),
+        NoticeText::from_template(DECLINE_NOT_TOLD_LEAD, &[], &[("name", name)])
+            .then(error_notice(err))
+            .then(NoticeText::from_template(
+                DECLINE_NOT_TOLD_TAIL,
+                &[],
+                &[("short", short(id)), ("id", id)],
+            )),
     )
 }
+
+/// `NoticeText::from_template` templates, not printable text: `decline_not_told` fills
+/// their `{name}`, `{short}` and `{id}` there.
+pub(crate) const DECLINE_NOT_TOLD_LEAD: &str = "Could not tell {name} that you declined (";
+pub(crate) const DECLINE_NOT_TOLD_TAIL: &str = "); {short} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent.";
 
 /// A dismiss refused while the envoy holds `id`; the id is quoted as it stands, since a
 /// peer chose it.
@@ -8251,18 +8280,27 @@ fn return_line(name: &str, open: &[PendingRecord], now: SystemTime) -> Option<No
         .filter_map(|record| parse_rfc3339(&record.sent_at))
         .min();
     let from = match oldest {
-        Some(sent) => format!("from {}", age_text(now, sent)),
-        None => "from an unknown time".to_string(),
+        Some(sent) => format!("{RETURN_LINE_FROM}{}", age_text(now, sent)),
+        None => format!("{RETURN_LINE_FROM}an unknown time"),
     };
     let tail = match open.len() {
         0 => return None,
-        1 => format!(" is back; your question {from} is still open; .mesh messaging sent lists it"),
+        1 => format!("{RETURN_LINE_LEAD}{RETURN_LINE_ONE}{from}{RETURN_LINE_ONE_TAIL}"),
         n => format!(
-            " is back; your {n} questions, the oldest {from}, are still open; .mesh messaging sent lists them"
+            "{RETURN_LINE_LEAD}{RETURN_LINE_MANY}{n}{RETURN_LINE_MANY_OLDEST}{from}{RETURN_LINE_MANY_TAIL}"
         ),
     };
     Some(NoticeText::default().peer(name).frame(tail))
 }
+
+/// The pieces `return_line` builds a returning peer's open-questions line from.
+pub(crate) const RETURN_LINE_LEAD: &str = " is back; ";
+pub(crate) const RETURN_LINE_ONE: &str = "your question ";
+pub(crate) const RETURN_LINE_ONE_TAIL: &str = " is still open; .mesh messaging sent lists it";
+pub(crate) const RETURN_LINE_MANY: &str = "your ";
+pub(crate) const RETURN_LINE_MANY_OLDEST: &str = " questions, the oldest ";
+pub(crate) const RETURN_LINE_MANY_TAIL: &str = ", are still open; .mesh messaging sent lists them";
+pub(crate) const RETURN_LINE_FROM: &str = "from ";
 
 impl PeerSurface for MeshSlot {
     /// A reply to a question this Coyote asked, or to a message it sent, is admitted

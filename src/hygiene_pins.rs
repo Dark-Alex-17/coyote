@@ -1537,8 +1537,6 @@ const UNDISPATCHED_MESH_PATHS: &[(&str, &str)] = &[
     ("tests/mesh_autostart_repl.rs", "access knocks"),
     ("tests/mesh_autostart_repl.rs", "access untrust"),
     ("tests/mesh_autostart_repl.rs", "reply"),
-    ("tests/mesh_wiki_docs.rs", "reply"),
-    ("tests/mesh_wiki_docs.rs", "replying"),
     ("tests/propagation_node_image.rs", "fetch"),
     ("tests/propagation_node_image.rs", "knock"),
     ("tests/propagation_node_image.rs", "sync"),

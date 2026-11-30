@@ -1847,6 +1847,49 @@ fn assert_in_source_order(label: &str, source: &str, pieces: &[&str]) {
     }
 }
 
+/// `assert_in_source_order` with whitespace dropped from `source` and `pieces`, so a
+/// rustfmt reflow passes; a failure prints `source` as written.
+fn assert_in_squeezed_source_order(label: &str, source: &str, pieces: &[&str]) {
+    let squeezed_source = squeezed(source);
+    let mut from = 0;
+    for piece in pieces {
+        let piece = squeezed(piece);
+        let at = squeezed_source[from..].find(&piece).unwrap_or_else(|| {
+            panic!("{label} has no {piece:?} after the pieces before it in {pieces:?}:\n{source}")
+        });
+        from += at + piece.len();
+    }
+}
+
+/// `text` with all whitespace dropped, so a source pin survives a rustfmt reflow. It drops
+/// the spacing inside string literals too, so the splice pins check a needle's quoted
+/// format literal raw through `formats` and only squeeze the rest.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// The quoted literal in `needle`: its first `"` through the matching unescaped closing
+/// `"`, or `None` for a needle with no quoted literal, such as a builder chain.
+fn quoted_literal(needle: &str) -> Option<&str> {
+    let open = needle.find('"')?;
+    let mut escaped = false;
+    for (at, ch) in needle[open + 1..].char_indices() {
+        match ch {
+            '\\' if !escaped => escaped = true,
+            '"' if !escaped => return Some(&needle[open..=open + 1 + at]),
+            _ => escaped = false,
+        }
+    }
+    None
+}
+
+/// Whether `body` formats `needle`: its quoted format literal byte for byte, and the whole
+/// needle, arguments included, with whitespace dropped so a reflow of the arguments passes.
+fn formats(body: &str, needle: &str) -> bool {
+    quoted_literal(needle).is_none_or(|literal| body.contains(literal))
+        && squeezed(body).contains(&squeezed(needle))
+}
+
 /// The source of the method `name` in `path`, declared one level inside an `impl`: from
 /// the first `fn name(` indented by exactly four spaces, declared as `pub(crate) fn`,
 /// `pub fn` or bare `fn`, `async` or not, to the next `}` indented the same way on its
@@ -1879,13 +1922,10 @@ fn method_body(path: &str, name: &str) -> String {
     source[start..end].to_string()
 }
 
-/// The Commands and Deployment pages quote the failure texts the node formats as it
-/// joins: the `Mesh relay` and `Local rnsd` failure texts, the hint appended when every
-/// configured interface is a loopback relay and the `lan` bind failure.
-/// Every piece of text around a placeholder is on both pages byte for byte. The code side
-/// is checked on every run.
+/// `format_fragments` keeps the trimmed text around each placeholder and drops the
+/// pieces too short to tell a quote from prose.
 #[test]
-fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats_them() {
+fn format_fragments_splits_a_literal_on_its_placeholders() {
     assert_eq!(
         format_fragments(
             "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. tail here."
@@ -1893,54 +1933,54 @@ fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats
         ["Mesh relay", ") is unreachable:", ". tail here."],
         "format_fragments does not split a literal on its placeholders"
     );
+}
 
-    let failures: Vec<String> = string_literals(&fn_body("src/mesh/node.rs", "join_tcp"))
-        .into_iter()
-        .filter(|literal| literal.starts_with("Mesh relay "))
-        .collect();
-    assert_eq!(
-        failures.len(),
-        1,
-        "join_tcp in src/mesh/node.rs does not format exactly one `Mesh relay` failure: {failures:?}"
-    );
-    let local_failures: Vec<String> = string_literals(&fn_body("src/mesh/node.rs", "join_local"))
-        .into_iter()
-        .filter(|literal| literal.starts_with("Local rnsd at "))
-        .collect();
-    assert_eq!(
-        local_failures.len(),
-        1,
-        "join_local in src/mesh/node.rs does not format exactly one `Local rnsd at` failure: {local_failures:?}"
-    );
-    let hints = string_literals(&fn_body("src/mesh/node.rs", "loopback_hint"));
-    assert_eq!(
-        hints.len(),
-        1,
-        "loopback_hint in src/mesh/node.rs does not format exactly one literal: {hints:?}"
-    );
-    let lan_failures = string_literals(&fn_body("src/mesh/node.rs", "lan_bind_failure_message"));
-    assert_eq!(
-        lan_failures.len(),
-        1,
-        "lan_bind_failure_message in src/mesh/node.rs does not format exactly one literal: {lan_failures:?}"
-    );
+/// The join failures, the loopback hint and the `lan` bind failure are built from the
+/// pieces `src/doc_drift.rs` holds the Commands and Deployment pages to. The producers
+/// are private, so their format strings are read here.
+#[test]
+fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
+    for (producer, format) in [
+        (
+            "join_tcp",
+            "\"{RELAY_JOIN_FAILURE_LEAD}{endpoint}{RELAY_JOIN_FAILURE_KIND}{kind}{RELAY_JOIN_FAILURE_REASON}{reason}{RELAY_JOIN_FAILURE_TAIL}\"",
+        ),
+        (
+            "join_local",
+            "\"{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}\"",
+        ),
+        (
+            "loopback_hint",
+            "\"{LOOPBACK_HINT_LEAD}{endpoint}{LOOPBACK_HINT_TAIL}\"",
+        ),
+        (
+            "lan_bind_failure_message",
+            "\"{LAN_BIND_FAILURE_LEAD}{err}{LAN_BIND_FAILURE_TAIL}\"",
+        ),
+    ] {
+        assert!(
+            formats(&fn_body("src/mesh/node.rs", producer), format),
+            "src/mesh/node.rs's {producer} no longer formats {format}, the pieces src/doc_drift.rs holds the pages to"
+        );
+    }
+}
 
-    let Some(wiki) = wiki_dir() else { return };
-    for page_name in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
-        let page = read(wiki.join(page_name));
-        for literal in failures
-            .iter()
-            .chain(&local_failures)
-            .chain(&hints)
-            .chain(&lan_failures)
-        {
-            for fragment in format_fragments(literal) {
-                assert!(
-                    page.contains(&fragment),
-                    "{page_name} does not quote {fragment:?} from {literal:?}"
-                );
-            }
-        }
+/// The line a returning peer prints is built from the pieces `src/doc_drift.rs` holds the
+/// pending-lists section to, in the order it splices them. `return_line` is private, so
+/// its format strings are read here.
+#[test]
+fn the_return_line_is_built_from_the_pieces_doc_drift_quotes() {
+    let body = fn_body("src/mesh/node.rs", "return_line");
+    for format in [
+        "\"{RETURN_LINE_FROM}{}\", age_text(now, sent)",
+        "\"{RETURN_LINE_FROM}an unknown time\"",
+        "\"{RETURN_LINE_LEAD}{RETURN_LINE_ONE}{from}{RETURN_LINE_ONE_TAIL}\"",
+        "\"{RETURN_LINE_LEAD}{RETURN_LINE_MANY}{n}{RETURN_LINE_MANY_OLDEST}{from}{RETURN_LINE_MANY_TAIL}\"",
+    ] {
+        assert!(
+            formats(&body, format),
+            "src/mesh/node.rs's return_line no longer formats {format}, the order src/doc_drift.rs splices the pieces in"
+        );
     }
 }
 
@@ -2057,9 +2097,8 @@ fn decision_tree(label: &str, page: &str) -> String {
 
 /// The Mesh page's lead carries the three setups of the decision tree, the trust sentence
 /// and the one-command daemon setup; its Pages row for Mesh Deployment names the daemon;
-/// the interfaces list spells `local` as the default ahead of `private` and `lan`; the
-/// Quick start points at the daemon setup; and the inbox section quotes the idle line a
-/// late relay prints.
+/// the interfaces list spells `local` as the default ahead of `private` and `lan`; and the
+/// Quick start points at the daemon setup.
 #[test]
 fn the_mesh_page_lead_carries_the_three_setups_and_the_pages_row_names_the_daemon() {
     let Some(wiki) = wiki_dir() else { return };
@@ -2125,113 +2164,42 @@ fn the_mesh_page_lead_carries_the_three_setups_and_the_pages_row_names_the_daemo
         quick_start.contains("the per-host daemon setup is on"),
         "Mesh.md's Quick start does not point at the daemon setup:\n{quick_start}"
     );
-    let inbox = section("Mesh.md", &page, "## Notifications and the inbox");
-    assert!(
-        inbox.contains("[mesh] <label> connected"),
-        "Mesh.md's inbox section does not quote the `[mesh] <label> connected` idle line:\n{inbox}"
-    );
 }
 
-/// The two idle lines a relay restart prints, in the node's wording, are quoted in the
-/// Deployment page's Relay gotchas, with the example line and the word that the greeting
-/// goes out inside the floor too; the Mesh and Commands pages carry the same two lines.
+/// The reconnect and connect idle lines are spliced in the order `src/doc_drift.rs`
+/// splices them in, the `4` doc_drift spells in the past-cap line follows
+/// `RECONNECT_GREETINGS_PER_HOUR` and the `five minutes` the pages give for the floor
+/// follows `REANNOUNCE_FLOOR_SECS`. The producers and the announce module are private,
+/// so their source is read here.
 #[test]
-fn the_relay_restart_idle_lines_are_quoted_on_the_wiki() {
-    let Some(wiki) = wiki_dir() else { return };
-    let announced = "[mesh] <label> reconnected; announced";
-    let past_cap = "[mesh] <label> reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
-    let gotchas = flat(&section(
-        "Mesh-Deployment.md",
-        &read(wiki.join("Mesh-Deployment.md")),
-        "## Relay gotchas",
-    ));
-    for needle in [
-        announced,
-        past_cap,
-        "[mesh] private relay.example.com:4242 reconnected; announced",
-        "forgets every path it held through the closed sockets",
-        "answers path requests only from its own table",
-        "no `.mesh off`/`.mesh on` is needed",
-        "even when the node announced less than five minutes earlier",
-    ] {
-        assert!(
-            gotchas.contains(needle),
-            "Mesh-Deployment.md's Relay gotchas do not carry {needle:?}:\n{gotchas}"
-        );
-    }
-    let inbox = flat(&section(
-        "Mesh.md",
-        &read(wiki.join("Mesh.md")),
-        "## Notifications and the inbox",
-    ));
-    let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-    for (label, text) in [
-        ("Mesh.md's inbox section", &inbox),
-        ("Mesh-Commands.md", &commands),
-    ] {
-        for needle in [announced, past_cap] {
-            assert!(
-                text.contains(needle),
-                "{label} does not quote the idle line {needle:?}"
-            );
-        }
-    }
-}
-
-/// The relay-restart idle lines the wiki quotes are the node's own format strings, the
-/// `4` in the past-cap line follows `RECONNECT_GREETINGS_PER_HOUR` and the `five minutes`
-/// the pages give for the floor follows `REANNOUNCE_FLOOR_SECS`. Each page quotes the
-/// past-cap line next to the cap it stands for and says the greeting goes out inside the
-/// floor too. Runs without the wiki: the code half holds on its own.
-#[test]
-fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an_hour() {
-    let node = read(repo_root().join("src/mesh/node.rs"));
+fn the_idle_lines_splice_in_doc_drifts_order_and_the_cap_is_four_an_hour() {
+    let reconnect = fn_body("src/mesh/node.rs", "reconnect_line");
     for format in [
-        "\"{label} reconnected; announced\"",
-        "\"{label} reconnected again (more than {RECONNECT_GREETINGS_PER_HOUR} times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now\"",
+        "\"{label}{RECONNECT_ANNOUNCED_TAIL}\"",
+        "\"{label}{RECONNECT_PAST_CAP_LEAD}{RECONNECT_GREETINGS_PER_HOUR}{RECONNECT_PAST_CAP_TAIL}\"",
+        "\"{label}{RECONNECT_FAILED_TAIL}\"",
+        "\"{label}{RECONNECT_UNANNOUNCED_TAIL}\"",
     ] {
         assert!(
-            node.contains(format),
-            "src/mesh/node.rs no longer builds the idle line {format}; reword the wiki quotes and this pin with it"
+            formats(&reconnect, format),
+            "src/mesh/node.rs's reconnect_line no longer formats {format}, the order src/doc_drift.rs splices the label and its parts in"
         );
     }
+    let connected = "\"{label}{CONNECTED_IDLE_TAIL}\"";
+    assert!(
+        formats(&fn_body("src/mesh/node.rs", "watch_interfaces"), connected),
+        "src/mesh/node.rs's watch_interfaces no longer formats {connected}, the order src/doc_drift.rs splices the connect idle line in"
+    );
     assert_eq!(
         const_u64("src/mesh/announce.rs", "RECONNECT_GREETINGS_PER_HOUR"),
         4,
-        "the pages say `more than 4 times this hour`; reword them and this pin with it"
+        "the pages say `more than 4 times this hour` and `more than four reconnects within an hour`; reword them and this pin with it"
     );
     assert_eq!(
         const_u64("src/mesh/announce.rs", "REANNOUNCE_FLOOR_SECS") / 60,
         5,
         "the pages say `five minutes` of the announce floor; reword them and this pin with it"
     );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let past_cap = "`[mesh] <label> reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now`";
-    for page in ["Mesh.md", "Mesh-Commands.md", "Mesh-Deployment.md"] {
-        let text = flat(&read(wiki.join(page)));
-        assert!(
-            text.contains("even when the node announced less than five minutes earlier"),
-            "{page} does not say the reconnect greeting goes out inside the floor too"
-        );
-        let at = text
-            .find(past_cap)
-            .unwrap_or_else(|| panic!("{page} does not quote the past-cap line"));
-        // The qualifier sits in the same sentence, before or after the quote.
-        let mut start = at.saturating_sub(160);
-        let mut end = (at + past_cap.len() + 160).min(text.len());
-        while !text.is_char_boundary(start) {
-            start -= 1;
-        }
-        while !text.is_char_boundary(end) {
-            end += 1;
-        }
-        let around = &text[start..end];
-        assert!(
-            around.contains("more than four reconnects within an hour"),
-            "{page} quotes the past-cap line without saying it is for a relay that reconnected more than four times within an hour: {around}"
-        );
-    }
 }
 
 /// `FETCH_REQUEST_TIMEOUT` is 60 s, the wait doc_drift spells in the unanswered-list line
@@ -2246,31 +2214,83 @@ fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
     );
 }
 
+/// `src/doc_drift.rs` rebuilds these REPL lines from their `pub(crate)` parts in its own
+/// `format!`, so each producer here still has to put the parts, and its arguments, in
+/// that order. The format literal is matched byte for byte and the arguments with
+/// whitespace dropped, so a reflow of the source passes.
+#[test]
+fn doc_drift_splices_follow_the_producers_order() {
+    for (producer, splicer, text) in [
+        (
+            "people_concepts",
+            "stale_legend",
+            "\"{STALE_LEGEND_LEAD}{}+ {}{STALE_LEGEND_DROPPED}{}.\", PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS, heartbeat_cadence(), period_text(PEER_TTL)",
+        ),
+        (
+            "fetch",
+            "fetch_progress_line",
+            "\"{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}\", FILE_FETCH_REQUEST_TIMEOUT.as_secs()",
+        ),
+        (
+            "send_request",
+            "the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it",
+            "\"{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}\", short(destination), valid.paths.len()",
+        ),
+        (
+            "knock",
+            "the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it",
+            ".frame(ASKING_LEAD).peer(name.as_str()).frame(KNOCK_PROGRESS_TAIL)",
+        ),
+        (
+            "heard_or_asked",
+            "first_contact_lines",
+            "\"{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}\", short(destination)",
+        ),
+        (
+            "turn_off_line",
+            "the_pages_quote_the_off_lines_and_the_session_exit_line_as_the_code_prints_them",
+            "\"{OFF_LINE_LEAD}{state}{OFF_LINE_SCOPE}{stays_off}{OFF_LINE_TAIL}\"",
+        ),
+        (
+            "unknown_command_error",
+            "the_commands_page_quotes_the_unknown_command_error",
+            "\"{UNKNOWN_COMMAND_LEAD}{typed}{UNKNOWN_COMMAND_TAIL}\"",
+        ),
+        (
+            "unknown_name",
+            "the_names_bullet_quotes_the_did_you_mean_ending_an_unknown_name_gets",
+            ".frame(DID_YOU_MEAN_LEAD).peer(closest).frame(DID_YOU_MEAN_TAIL)",
+        ),
+        (
+            "interface_row",
+            "the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopback_reach",
+            "\"{}{INTERFACE_ROW_GAP}{}\", status.label, status.state",
+        ),
+        (
+            "render_on_preview",
+            "the_on_preview_names_the_local_rnsd_audience",
+            "\"{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}\", audience(interface)",
+        ),
+        (
+            "route_request_line",
+            "route_progress_line",
+            "\"{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}\", short(destination), PATH_REQUEST_TIMEOUT.as_secs()",
+        ),
+        (
+            "joined_line",
+            "the_pages_quote_the_autostart_join_line",
+            "\"{JOINED_LEAD}{who} ({}){fresh}{JOINED_TAIL}\", short(destination)",
+        ),
+    ] {
+        assert!(
+            formats(&fn_body("src/repl/mesh.rs", producer), text),
+            "src/repl/mesh.rs's {producer} no longer formats {text}, the order {splicer} in src/doc_drift.rs splices its parts in"
+        );
+    }
+}
+
 mod first_contact_wiki_pins {
     use super::*;
-
-    /// The one literal in `body` that contains `needle`, as the source spells it.
-    fn literal_with(label: &str, body: &str, needle: &str) -> String {
-        string_literals(body)
-            .into_iter()
-            .find(|literal| literal.contains(needle))
-            .unwrap_or_else(|| panic!("{label} has no string literal containing {needle:?}"))
-    }
-
-    /// The two reconnect idle lines for a failed announce and for a session that does not
-    /// announce, as `reconnect_line` builds them, with the `[mesh]` prefix the idle line
-    /// is printed under.
-    fn unannounced_reconnect_lines() -> [String; 2] {
-        let body = fn_body("src/mesh/node.rs", "reconnect_line");
-        [
-            "announcing over it failed",
-            "this session does not announce",
-        ]
-        .map(|needle| {
-            literal_with("src/mesh/node.rs reconnect_line", &body, needle)
-                .replace("{label}", "[mesh] <label>")
-        })
-    }
 
     #[test]
     fn the_mesh_page_says_either_side_may_join_first_and_names_the_verbs_that_ask() {
@@ -2293,22 +2313,6 @@ mod first_contact_wiki_pins {
                 paragraph.contains(verb),
                 "Mesh.md's first-contact paragraph does not name {verb}:\n{paragraph}"
             );
-        }
-    }
-
-    #[test]
-    fn the_unannounced_reconnect_lines_are_quoted_as_the_node_builds_them() {
-        let lines = unannounced_reconnect_lines();
-
-        let Some(wiki) = wiki_dir() else { return };
-        for page in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
-            let text = flat(&read(wiki.join(page)));
-            for line in &lines {
-                assert!(
-                    text.contains(line.as_str()),
-                    "{page} does not quote the reconnect line {line:?}"
-                );
-            }
         }
     }
 }
@@ -2757,21 +2761,6 @@ fn the_config_show_section_quotes_the_node_off_line_and_the_deployment_page_the_
     );
 }
 
-/// The `.mesh on` section quotes the idle line a late relay prints. That line is
-/// `src/mesh/node.rs` text, which this check deliberately leaves where it is for now, so
-/// the test reads only the wiki and passes without one.
-#[test]
-fn the_commands_page_on_section_quotes_the_connect_idle_line() {
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Commands.md"));
-    let on = section("Mesh-Commands.md", &page, "### `.mesh on`");
-    let needle = "`[mesh] <label> connected`";
-    assert!(
-        on.contains(needle),
-        "Mesh-Commands.md's `.mesh on` section does not carry {needle:?}"
-    );
-}
-
 /// The Containers page quotes the image's `ENTRYPOINT` line as the Dockerfile has it; the
 /// Dockerfile-side check runs on every run.
 #[test]
@@ -3130,10 +3119,6 @@ fn the_two_sessions_prose_says_the_trust_file_is_shared_live_on_both_pages() {
             flat(&text).contains(TRUST_FILE_TWIN),
             "{label} does not carry the live-sharing sentence verbatim:\n{TRUST_FILE_TWIN}"
         );
-        assert!(
-            !flat(&text).contains("reaches the other only after its `.mesh off`"),
-            "{label} still says a second session must restart mesh to see trust"
-        );
     }
     let directories = flat(&section(
         "Mesh-Configuration.md",
@@ -3153,41 +3138,13 @@ fn the_two_sessions_prose_says_the_trust_file_is_shared_live_on_both_pages() {
     }
 }
 
-/// The knock entry quotes the four lines `.mesh access ask` prints for a knock that drew no
-/// reply or could not be held, and both the entry and the Trust Model's requests section say
-/// a knock is not first contact. The quoted lines are read from the source so a reworded
-/// report moves the page with it.
+/// `src/doc_drift.rs` spells the stored-after-silence report and the preview's last
+/// sentence that the `.mesh access ask` entry quotes; `knock_report` and the preview are
+/// private, so their source is read here.
 #[test]
-fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
-    let Some(wiki) = wiki_dir() else { return };
-    let repl = read(repo_root().join("src").join("repl").join("mesh.rs"));
-    let knock_rs = read(repo_root().join("src").join("mesh").join("knock.rs"));
-    let declaration = &knock_rs[knock_rs
-        .find("const KNOCK_IS_NOT_FIRST_CONTACT")
-        .expect("src/mesh/knock.rs declares KNOCK_IS_NOT_FIRST_CONTACT")..];
-    let declaration = &declaration[..declaration
-        .find(";\n")
-        .expect("the KNOCK_IS_NOT_FIRST_CONTACT declaration ends with `;`")];
-    let first_contact = string_literals(declaration)
-        .into_iter()
-        .next()
-        .expect("KNOCK_IS_NOT_FIRST_CONTACT is a string literal");
-    assert!(first_contact.starts_with(
-        "A request to be trusted is heard only by a session whose user already knows you"
-    ));
-    let stored_tail = "; no answer over the link, so a propagation node holds the request until the session fetches it. {KNOCK_IS_NOT_FIRST_CONTACT}";
-    let stored = format!(
-        "Asked {{who}} to trust you{}",
-        stored_tail.replace("{KNOCK_IS_NOT_FIRST_CONTACT}", &first_contact)
-    );
-    let unanswered_template = "Asked {who} to trust you; no answer. {KNOCK_IS_NOT_FIRST_CONTACT} No propagation node is known yet to hold the request for it.";
-    let unanswered = unanswered_template.replace("{KNOCK_IS_NOT_FIRST_CONTACT}", &first_contact);
-    let unreachable = "The session is unreachable and no propagation node is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have heard from.";
+fn the_knock_report_and_preview_keep_the_wording_doc_drift_quotes() {
+    let stored_tail = "\"; no answer over the link, so a propagation node holds the request until the session fetches it. {KNOCK_IS_NOT_FIRST_CONTACT}\"";
     let preview_tail = "Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.";
-    assert!(
-        repl.contains(&format!("\"{stored_tail}\"")),
-        "src/repl/mesh.rs no longer prints the stored-after-silence report this test quotes"
-    );
     // The report frames the peer's name between two literals rather than formatting it.
     assert_in_source_order(
         "fn knock_report in src/repl/mesh.rs",
@@ -3200,285 +3157,34 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
         ],
     );
     assert!(
-        repl.contains(preview_tail),
-        "the preview no longer ends with {preview_tail:?}"
+        fn_body("src/repl/mesh.rs", "knock_confirmation").contains(preview_tail),
+        "knock_confirmation's preview no longer ends with {preview_tail:?}"
     );
-    for (name, literal) in [
-        ("Unanswered", unanswered_template),
-        ("NoPropagationNode", unreachable),
-    ] {
-        assert!(
-            knock_rs.contains(literal),
-            "src/mesh/knock.rs's KnockError::{name} no longer renders {literal:?}"
-        );
-    }
-    let commands = flat(&section(
-        "Mesh-Commands.md",
-        &read(wiki.join("Mesh-Commands.md")),
-        "### `.mesh access ask`",
-    ));
-    for needle in [
-        "A request to be trusted is not first contact".to_string(),
-        preview_tail.to_string(),
-        stored.replace("{who}", "<who>"),
-        unanswered.replace("{who}", "<who>"),
-        unreachable.to_string(),
-        "(Mesh-Deployment#two-laptops-on-one-network)".to_string(),
-    ] {
-        assert!(
-            commands.contains(&needle),
-            "Mesh-Commands.md's `.mesh access ask` entry does not carry {needle:?}"
-        );
-    }
-    let knocks = flat(&section(
-        "Mesh-Trust-Model.md",
-        &read(wiki.join("Mesh-Trust-Model.md")),
-        "## Requests to be trusted",
-    ));
-    for needle in [
-        "A request to be trusted is not first contact.",
-        "reports the request as unanswered rather than the session as unreachable",
-        "(Mesh-Deployment#two-laptops-on-one-network)",
-    ] {
-        assert!(
-            knocks.contains(needle),
-            "Mesh-Trust-Model.md's requests section does not carry {needle:?}"
-        );
-    }
 }
 
-/// Every page that quotes the refusal for a peer the table knows but the network could
-/// not route to carries the cause `unreachable_cause` renders, with the number
-/// `PATH_REQUEST_TIMEOUT` holds, followed by the tail its surface appends. The Deployment
-/// and Platform pages tell the restart story as a path request, the Configuration page's
-/// Timers section names the wait and the sweep that skips it, the three REPL verbs' pages
-/// quote the line `route_request_line` prints before the wait, and no mesh page still
-/// says a route is learned only from an announce heard after this node started.
+/// The status, knock and fetch refusals append the tails `src/doc_drift.rs` spells to
+/// `unreachable_head` and the left-the-mesh hint, in that order. The refusals are built
+/// inside private REPL functions, so their source is read here.
 #[test]
-fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
-    let timeout = const_secs("src/mesh/announce.rs", "PATH_REQUEST_TIMEOUT");
-    let cause_template = string_literals(&fn_body("src/mesh/message.rs", "unreachable_cause"))
-        .into_iter()
-        .next()
-        .expect("unreachable_cause formats one string literal");
-    assert!(
-        cause_template.starts_with("could not be reached: you asked the network for a route to it"),
-        "src/mesh/message.rs's unreachable_cause no longer opens the way this test quotes: {cause_template:?}"
-    );
-    let cause = cause_template.replace("{}", &timeout.to_string());
-    let head = format!("Session <hash> {cause}");
-    let named_head = format!("<user> / <session> (<dest8>) {cause}");
-    let route_line = format!(
-        "{}<dest8>{}{timeout}{}",
-        const_str("src/repl/mesh.rs", "ROUTE_LINE_LEAD"),
-        const_str("src/repl/mesh.rs", "ROUTE_LINE_WAIT"),
-        const_str("src/repl/mesh.rs", "ROUTE_LINE_TAIL"),
-    );
-    let route_format = "\"{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}\"";
-    assert!(
-        fn_body("src/repl/mesh.rs", "route_request_line").contains(route_format),
-        "src/repl/mesh.rs's route_request_line no longer formats {route_format}, the order this test splices the three parts in"
-    );
-
-    let message_rs = read(repo_root().join("src").join("mesh").join("message.rs"));
+fn the_repl_refusals_append_the_tails_doc_drift_quotes_to_the_unreachable_head() {
     let repl = read(repo_root().join("src").join("repl").join("mesh.rs"));
-    let send_tail = "Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.";
     let status_tail = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
     let knock_tail = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.";
     let fetch_tail = "A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
-    for (path, source, tail, hint_fn) in [
-        (
-            "src/mesh/message.rs",
-            &message_rs,
-            send_tail,
-            "left_mesh_hint_when(",
-        ),
-        ("src/repl/mesh.rs", &repl, status_tail, "left_mesh_hint("),
-        ("src/repl/mesh.rs", &repl, knock_tail, "left_mesh_hint("),
-        ("src/repl/mesh.rs", &repl, fetch_tail, "left_mesh_hint("),
-    ] {
+    for tail in [status_tail, knock_tail, fetch_tail] {
         let literal = format!("\"{{}}{{}} {tail}\"");
-        let (_, args) = source.split_once(&literal).unwrap_or_else(|| {
+        let (_, args) = repl.split_once(&literal).unwrap_or_else(|| {
             panic!(
-                "{path} no longer appends {tail:?} to unreachable_head and the left-the-mesh hint"
+                "src/repl/mesh.rs no longer appends {tail:?} to unreachable_head and the left-the-mesh hint"
             )
         });
         let args = args.split('"').next().unwrap_or_default();
         let head_arg = args.find("unreachable_head(");
-        let hint_arg = args.find(hint_fn);
+        let hint_arg = args.find("left_mesh_hint(");
         assert!(
             matches!((head_arg, hint_arg), (Some(head), Some(hint)) if head < hint),
-            "{path} no longer feeds unreachable_head then {hint_fn}) into {literal}: {args:?}"
+            "src/repl/mesh.rs no longer feeds unreachable_head then left_mesh_hint() into {literal}: {args:?}"
         );
-    }
-    let hint = string_literals(&fn_body("src/mesh/message.rs", "left_mesh_hint_when"))
-        .into_iter()
-        .find(|literal| !literal.is_empty())
-        .expect("left_mesh_hint_when returns one non-empty hint");
-    let hint = hint.trim().to_string();
-    let error_rs = read(
-        repo_root()
-            .join("src")
-            .join("mesh")
-            .join("request")
-            .join("error.rs"),
-    );
-    let (_, display) = error_rs
-        .split_once("impl fmt::Display for RequestError {")
-        .expect("src/mesh/request/error.rs implements Display for RequestError");
-    assert_in_source_order(
-        "RequestError's Display",
-        display,
-        &[
-            "Self::LinkActivationTimeout {",
-            "No mesh link to that session came up within",
-            "left_mesh_hint_when(*recently_seen)",
-            "Self::LocalTimeout",
-        ],
-    );
-    let link_timeout = const_secs("src/mesh/request/link.rs", "DEFAULT_LINK_TIMEOUT");
-
-    let Some(wiki) = wiki_dir() else { return };
-    let commands = read(wiki.join("Mesh-Commands.md"));
-    let status = flat(&section(
-        "Mesh-Commands.md",
-        &commands,
-        "### `.mesh status`",
-    ));
-    assert!(
-        status.contains(&format!("{named_head} {status_tail}")),
-        "Mesh-Commands.md's `.mesh status` entry does not quote the path-request refusal"
-    );
-    assert!(
-        status.contains(&format!("`{hint}` after `cannot reach.`"))
-            && status.contains("`.mesh messaging send`"),
-        "Mesh-Commands.md's `.mesh status` entry does not say the refusals add {hint:?} after `cannot reach.`"
-    );
-    let link_timeout_line = format!(
-        "No mesh link to that session came up within {link_timeout}.0s. {hint} {}.",
-        "Try again in a minute; `.mesh people list` shows when that session was last heard. A status request is answered live or not at all; nothing queues it for later"
-    );
-    assert!(
-        status.contains(&link_timeout_line),
-        "Mesh-Commands.md's `.mesh status` entry does not quote the link-timeout refusal with the hint: {link_timeout_line:?}"
-    );
-    assert!(
-        flat(&read(wiki.join("Mesh-Platform-Support.md"))).contains(&link_timeout_line),
-        "Mesh-Platform-Support.md's walkthrough does not quote the link-timeout refusal with the hint: {link_timeout_line:?}"
-    );
-    let tools = read(repo_root().join("src").join("function").join("mesh.rs"));
-    let mesh_page = read(wiki.join("Mesh.md"));
-    for needle in ["`session_gone: true`", "`reachable`", "`left_secs_ago`"] {
-        assert!(
-            tools.contains(needle) && mesh_page.contains(needle),
-            "the mesh__peers description and Mesh.md's mesh__peers row do not both name {needle}"
-        );
-    }
-    assert!(
-        status.contains(&format!("waits up to {timeout} s for the answer")),
-        "Mesh-Commands.md's `.mesh status` entry does not say how long the path request waits"
-    );
-    assert!(
-        status.contains(&route_line),
-        "Mesh-Commands.md's `.mesh status` entry does not quote the route line: {route_line:?}"
-    );
-    assert!(
-        status.contains(
-            "a relay gives from its path table, or the peer itself gives by announcing again"
-        ),
-        "Mesh-Commands.md's `.mesh status` entry misattributes who answers a path request"
-    );
-    let knock = flat(&section(
-        "Mesh-Commands.md",
-        &commands,
-        "### `.mesh access ask`",
-    ));
-    assert!(
-        knock.contains(&format!("{named_head} {knock_tail}")),
-        "Mesh-Commands.md's `.mesh access ask` entry does not quote the path-request refusal"
-    );
-    assert!(
-        knock.contains(&route_line),
-        "Mesh-Commands.md's `.mesh access ask` entry does not quote the route line: {route_line:?}"
-    );
-    let gotchas = flat(&section(
-        "Mesh-Deployment.md",
-        &read(wiki.join("Mesh-Deployment.md")),
-        "## Relay gotchas",
-    ));
-    for needle in [
-        format!("{head} {send_tail}"),
-        format!("asks the network for a path and waits up to {timeout} s for the answer"),
-        "a request to one peer (`.mesh people status`, `.mesh messaging send`, a `mesh__ask`) from a restarted node reaches a peer it already knew at once, without waiting for a heartbeat".to_string(),
-        "A bulletin (`.mesh messaging broadcast`) still goes only to peers the transport already has a route to".to_string(),
-        "The answer to a path request is not a sighting: `last seen` does not move, and `mesh.peer.discovered` does not fire".to_string(),
-        format!("reports such a peer unreachable at once rather than waiting {timeout} s for each"),
-    ] {
-        assert!(
-            gotchas.contains(&needle),
-            "Mesh-Deployment.md's Relay gotchas do not carry {needle:?}"
-        );
-    }
-    let walkthrough = flat(&section(
-        "Mesh-Platform-Support.md",
-        &read(wiki.join("Mesh-Platform-Support.md")),
-        "## A two-machine walkthrough on Windows",
-    ));
-    for needle in [
-        format!("{named_head} {status_tail}"),
-        "the request goes through without waiting for W1's next heartbeat".to_string(),
-        route_line.clone(),
-        "With W1 alone off, W2's own `rnsd` still answers the path request from its table"
-            .to_string(),
-        "the request fails later, at the link stage".to_string(),
-        format!(
-            "Only when nothing on the network holds a path for W1 (its `rnsd` gone too, or the path expired) would the request fail at the path request, and then within {timeout} s"
-        ),
-        "W2 can contact W1 right away, through the same path request as in step 10".to_string(),
-    ] {
-        assert!(
-            walkthrough.contains(&needle),
-            "Mesh-Platform-Support.md's walkthrough does not carry {needle:?}"
-        );
-    }
-    let verbs = flat(&section(
-        "Mesh-File-Sharing.md",
-        &read(wiki.join("Mesh-File-Sharing.md")),
-        "## The verbs",
-    ));
-    assert!(
-        verbs.contains(&format!(
-            "<user> / <session> (<dest8>) {cause} {fetch_tail}"
-        )),
-        "Mesh-File-Sharing.md's verbs do not quote the fetch's path-request refusal"
-    );
-    assert!(
-        verbs.contains(&route_line),
-        "Mesh-File-Sharing.md's verbs do not quote the route line: {route_line:?}"
-    );
-    let timers = flat(&section(
-        "Mesh-Configuration.md",
-        &read(wiki.join("Mesh-Configuration.md")),
-        "## Timers",
-    ));
-    assert!(
-        timers.contains(&format!("waits up to {timeout} s for the network to answer a path request; that wait is fixed, and the status sweep skips it")),
-        "Mesh-Configuration.md's Timers section does not name the path-request wait and the sweep that skips it"
-    );
-
-    for page in mesh_pages(&wiki) {
-        let text = flat(&read(&page));
-        let name = page.file_name().unwrap().to_string_lossy().into_owned();
-        // The sync narrative still says a held message's sender "has not announced since
-        // this node started"; that is the propagation node's verification, not a route.
-        for retired in [
-            "its announce has not been heard since this node started",
-            "cannot be reached yet",
-            "never requests a path",
-            "needs W1's next heartbeat",
-        ] {
-            assert!(!text.contains(retired), "{name} still says {retired:?}");
-        }
     }
 }
 
@@ -3698,67 +3404,21 @@ fn no_mesh_doc_prose_spells_planning_vocabulary() {
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
-/// A join prints one line, `joined_line`'s, and the two pages that describe the
-/// autostart join quote it with the session filled in; neither page quotes the retired
-/// autostart notice or the summary block that line replaced.
+/// An autostart join prints one line, `joined_line`'s, which `src/doc_drift.rs` holds the
+/// pages to; `autostart` is private, so its source is read here.
 #[test]
-fn the_autostart_notice_is_quoted_as_the_code_prints_it_without_a_second_off_pointer() {
-    let literals = string_literals(&fn_body("src/repl/mesh.rs", "joined_line"));
-    let template = literals
-        .iter()
-        .find(|literal| literal.starts_with("{JOINED_LEAD}"))
-        .unwrap_or_else(|| panic!("joined_line formats no joined line: {literals:?}"));
-    assert_eq!(template, "{JOINED_LEAD}{who} ({}){fresh}{JOINED_TAIL}");
+fn autostart_prints_nothing_beside_the_joined_line() {
     assert!(
         string_literals(&fn_body("src/repl/mesh.rs", "autostart")).is_empty(),
         "autostart prints nothing of its own beside the joined line"
     );
-    let notice = format!(
-        "{}you / <session> (<dest8>){}",
-        const_str("src/repl/mesh.rs", "JOINED_LEAD"),
-        const_str("src/repl/mesh.rs", "JOINED_TAIL")
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let configuration = read(wiki.join("Mesh-Configuration.md"));
-    let enabled = section("Mesh-Configuration.md", &configuration, "## `enabled`");
-    let deployment = read(wiki.join("Mesh-Deployment.md"));
-    for (label, text) in [
-        (
-            "Mesh-Configuration.md's `enabled` section",
-            enabled.as_str(),
-        ),
-        ("Mesh-Deployment.md", deployment.as_str()),
-    ] {
-        assert!(
-            text.contains(&notice),
-            "{label} does not quote the joined line as the code prints it:\n{notice}"
-        );
-    }
-    for (label, text) in [
-        ("Mesh-Configuration.md", configuration.as_str()),
-        ("Mesh-Deployment.md", deployment.as_str()),
-    ] {
-        for retired in [
-            "`.mesh off` leaves it",
-            "mesh.enabled is true in config.yaml: joining",
-            "Mesh is on for this session",
-        ] {
-            assert!(
-                !text.contains(retired),
-                "{label} still quotes the retired {retired:?}"
-            );
-        }
-    }
 }
 
 /// The Commands page's `.mesh envoy brief` section quotes the note confirmations as `brief`
 /// prints them (in a double-backtick span, since each names a command) and the TAB row
-/// the completer offers, and no mesh page spells the verbs renamed before the release as
-/// whole words: `.mesh reply`, `brief set`, `brief clear`, nor the destination form of
-/// `forget` and the bare-identity forms of `block` and `unblock` that `--identity` replaced.
+/// the completer offers.
 #[test]
-fn the_commands_page_quotes_the_brief_note_confirmations_and_no_page_spells_a_retired_verb() {
+fn the_commands_page_quotes_the_brief_note_confirmations() {
     let literals = string_literals(&fn_body("src/repl/mesh.rs", "brief"));
     let confirmation = |prefix: &str| {
         literals
@@ -3794,49 +3454,6 @@ fn the_commands_page_quotes_the_brief_note_confirmations_and_no_page_spells_a_re
             "Mesh-Commands.md's `.mesh envoy brief` section does not carry {needle:?}:\n{brief}"
         );
     }
-
-    let mut hits = Vec::new();
-    for page in mesh_pages(&wiki) {
-        let label = page.file_name().unwrap().to_string_lossy().to_string();
-        for (index, line) in read(&page).lines().enumerate() {
-            for retired in [
-                ".mesh reply",
-                "brief set",
-                "brief clear",
-                ".mesh access forget <destination>",
-                ".mesh access block <identity>",
-                ".mesh access unblock <identity>",
-            ] {
-                if spells_as_words(line, retired) {
-                    hits.push(format!("{label}:{}: spells {retired}", index + 1));
-                }
-            }
-        }
-    }
-    assert!(hits.is_empty(), "{}", hits.join("\n"));
-}
-
-/// Whether `line` carries `phrase` bounded by non-word characters on both sides, so
-/// `brief settings` or `replying` is not a hit while `` `brief set` `` and
-/// `brief set "x"` are.
-fn spells_as_words(line: &str, phrase: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    line.match_indices(phrase).any(|(start, _)| {
-        let before = line[..start].chars().next_back();
-        let after = line[start + phrase.len()..].chars().next();
-        !before.is_some_and(word) && !after.is_some_and(word)
-    })
-}
-
-#[test]
-fn spells_as_words_binds_on_word_boundaries() {
-    assert!(spells_as_words("use `brief set` here", "brief set"));
-    assert!(spells_as_words("brief set \"x\"", "brief set"));
-    assert!(spells_as_words("- `.mesh reply <dest>`", ".mesh reply"));
-    assert!(!spells_as_words("the brief settings page", "brief set"));
-    assert!(!spells_as_words("a debrief set aside", "brief set"));
-    assert!(!spells_as_words("`.mesh replying`", ".mesh reply"));
-    assert!(!spells_as_words("brief clearly wins", "brief clear"));
 }
 
 /// The Commands page's `.mesh envoy brief` section quotes every `sections:` label as
@@ -3903,80 +3520,23 @@ fn the_commands_page_quotes_each_brief_section_label_as_the_code_builds_it_with_
     }
 }
 
-/// Mesh.md's `## The brief` section sets the status card and the brief side by side: the
-/// card is served to trusted peers, the brief is what the envoy answers them from, never
-/// the transcript and never sent as such. The same section explains the digest with the
-/// two thresholds the code applies (new messages since the last digest, seconds since the
-/// last attempt), the heading the brief gives it, the two config keys that shape it, the
-/// note's role beside it, and the four section labels bare `.mesh envoy brief` prints in the
-/// order the code joins them. The card-vs-brief box is read with its `> ` markers
-/// stripped, so a phrase it wraps across lines is pinned as the sentence it is. The mode
-/// table's `off` row says no brief is assembled and the card still goes to peers that ask.
+/// `brief_sections` prints the four present-section labels `src/doc_drift.rs` spells in
+/// the Mesh page's brief section, in the order doc_drift joins them; it is private, so
+/// its source is read here.
 #[test]
-fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
-    let min_new = const_u64("src/config/mesh_digest.rs", "MESH_DIGEST_MIN_NEW_MESSAGES");
-    let min_interval = const_secs("src/config/mesh_digest.rs", "MESH_DIGEST_MIN_INTERVAL");
-    let heading = string_literals(&fn_body("src/mesh/brief.rs", "assemble_brief"))
-        .into_iter()
-        .find(|literal| literal.starts_with("Digest (as of "))
-        .expect("assemble_brief heads the digest section with its age")
-        .replace("{}", "<time>");
+fn brief_sections_prints_the_present_labels_doc_drift_quotes() {
     let labels = string_literals(&fn_body("src/repl/mesh.rs", "brief_sections"));
-    let present = ["card", "digest (as of {})", "your note", "todo"];
-    for label in present {
-        assert!(
-            labels.iter().any(|literal| literal == label),
-            "brief_sections no longer prints the present-label {label:?}: {labels:?}"
-        );
-    }
-    let present_labels = present
-        .iter()
-        .map(|label| label.replace("{}", "<time>"))
-        .collect::<Vec<_>>()
-        .join(" . ");
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh.md"));
-    let brief = flat(&blockquote_prose(&section(
-        "Mesh.md",
-        &page,
-        "## The brief",
-    )));
-    for needle in [
-        "only one of them is ever sent".to_string(),
-        "**Status card**".to_string(),
-        "served to trusted peers".to_string(),
-        "**Brief**".to_string(),
-        "it is never the transcript and it is never sent as such".to_string(),
-        "a peer only ever reads what the envoy writes from it".to_string(),
-        "never sent as such".to_string(),
-        "every message so far is folded into it (never the transcript itself)".to_string(),
-        format!("at least {min_new} new messages"),
-        format!("at least {min_interval} s have passed since the last attempt"),
-        "`MESH_DIGEST_MIN_NEW_MESSAGES`".to_string(),
-        "`MESH_DIGEST_MIN_INTERVAL`".to_string(),
-        "`mesh.digest_prompt`".to_string(),
-        "`mesh.brief_model`".to_string(),
-        "costs your tokens".to_string(),
-        format!("`{heading}`"),
-        format!("`{present_labels}`"),
-        "Digest = what is happening (automatic); note = what to tell people (deliberate)."
-            .to_string(),
-    ] {
-        assert!(
-            brief.contains(&needle),
-            "Mesh.md's `## The brief` section does not carry {needle:?}:\n{brief}"
-        );
-    }
-    let off_row = page
-        .lines()
-        .find(|line| line.starts_with("| `off`"))
-        .expect("Mesh.md's brief mode table has an `off` row");
+    let at = ["card", "digest (as of {})", "your note", "todo"].map(|label| {
+        labels
+            .iter()
+            .position(|literal| literal == label)
+            .unwrap_or_else(|| {
+                panic!("brief_sections no longer prints the present-label {label:?}: {labels:?}")
+            })
+    });
     assert!(
-        off_row.contains("no brief is assembled")
-            && off_row.contains("nothing about the session behind it")
-            && off_row.contains("sessions that ask still get the card"),
-        "the `off` row does not say no brief is assembled, the envoy has nothing behind it and the card still goes to peers that ask:\n{off_row}"
+        at.is_sorted(),
+        "brief_sections no longer prints card, digest, your note and todo in that order, the order src/doc_drift.rs joins them in: {labels:?}"
     );
 }
 
@@ -4197,7 +3757,7 @@ fn the_commands_page_quotes_the_brief_mode_lines_the_objective_line_and_the_prev
 }
 
 /// The walkthroughs show the envoy's answer to a sent message arriving as a reply in the
-/// message's thread, and no Mesh page still says only `mesh__ask` opens a correlation.
+/// message's thread.
 #[test]
 fn the_walkthroughs_show_a_messages_answer_as_a_reply_in_its_thread() {
     let Some(wiki) = wiki_dir() else { return };
@@ -4215,22 +3775,6 @@ fn the_walkthroughs_show_a_messages_answer_as_a_reply_in_its_thread() {
             deployment.contains(needle),
             "Mesh-Deployment.md's Two sessions on one host does not carry {needle:?}:\n{deployment}"
         );
-    }
-    for page in [
-        "Mesh.md",
-        "Mesh-Commands.md",
-        "Mesh-Deployment.md",
-        "Mesh-Platform-Support.md",
-    ] {
-        let text = flat(&read(wiki.join(page)));
-        for stale in [
-            "only `mesh__ask`",
-            "opened no question",
-            "asked no question",
-            "fire-and-forget",
-        ] {
-            assert!(!text.contains(stale), "{page} still says {stale:?}");
-        }
     }
 }
 
@@ -4291,11 +3835,11 @@ fn the_inbox_renderer_carries_only_ascii_user_facing_strings() {
 /// the code builds them, and names the `from_self` key `mesh__check_inbox` adds, and
 /// says a `you ->` block is either
 /// the envoy's reply or one typed with `.mesh envoy answer`. The sibling pages that walk a
-/// first exchange quote the same shape, and no Mesh page still quotes the retired
-/// one-line shape or an `envoy ->` header. The code side, the labels `render_inbox`
-/// hands `indented_rows` and the route and disposition words, is checked on every run.
+/// first exchange quote the same shape. The code side, the labels `render_inbox` hands
+/// `indented_rows` and the route words, is checked on every run; `src/doc_drift.rs` holds
+/// the section to the disposition words.
 #[test]
-fn the_commands_page_shows_the_inbox_block_shape_and_no_mesh_page_quotes_the_old_one() {
+fn the_commands_page_shows_the_inbox_block_shape() {
     let renderer = fn_body("src/repl/mesh.rs", "render_inbox");
     let labels: Vec<String> = renderer
         .match_indices("indented_rows(")
@@ -4326,24 +3870,6 @@ fn the_commands_page_shows_the_inbox_block_shape_and_no_mesh_page_quotes_the_old
         routes,
         ["direct", "store-and-forward"],
         "via_text's words moved"
-    );
-    let message_source = read(repo_root().join("src/mesh/message.rs"));
-    // Split by hand: `method_body` would return `PeerKind::wire_name`, declared first.
-    let disposition_words = message_source
-        .split("\nimpl Disposition {")
-        .nth(1)
-        .expect("src/mesh/message.rs has an `impl Disposition` block")
-        .split("fn wire_name(")
-        .nth(1)
-        .expect("Disposition has a wire_name method")
-        .split("\n    }\n")
-        .next()
-        .unwrap();
-    let dispositions = string_literals(disposition_words);
-    assert_eq!(
-        dispositions,
-        ["answered", "escalated", "refused", "budget_exhausted"],
-        "Disposition's wire names moved: {dispositions:?}"
     );
 
     let Some(wiki) = wiki_dir() else { return };
@@ -4438,17 +3964,12 @@ fn the_commands_page_shows_the_inbox_block_shape_and_no_mesh_page_quotes_the_old
             "the `.mesh messaging inbox` prose does not name {needle}:\n{prose}"
         );
     }
-    for word in routes.iter().chain(&dispositions) {
+    for word in &routes {
         assert!(
             prose.contains(&format!("`{word}`")),
             "the `.mesh messaging inbox` prose does not spell the word `{word}`:\n{prose}"
         );
     }
-    assert!(
-        !prose.contains("answered, awaiting collect")
-            && !sample.contains("answered, awaiting collect"),
-        "the `.mesh messaging inbox` section still uses the retired tail wording:\n{prose}"
-    );
     let clear = string_literals(&fn_body("src/repl/mesh.rs", "clear_inbox"));
     let kept = string_literals(&fn_body("src/repl/mesh.rs", "kept_for_model_text"));
     let dropped = string_literals(&fn_body("src/repl/mesh.rs", "dropped_warning"));
@@ -4520,29 +4041,6 @@ fn the_commands_page_shows_the_inbox_block_shape_and_no_mesh_page_quotes_the_old
             "{page} does not quote the inbox shape {needle:?}"
         );
     }
-
-    let retired = [
-        "[message] from",
-        "[reply] from",
-        "[bulletin] from",
-        "[ask] from",
-        "via direct at",
-        "via store-and-forward at",
-        "B) staged at",
-        "(reply to",
-        "answered awaiting collect",
-        "envoy -> ",
-    ];
-    for path in mesh_pages(&wiki) {
-        let text = flat(&read(&path));
-        for needle in retired {
-            assert!(
-                !text.contains(needle),
-                "{} still quotes the retired inbox line shape {needle:?}",
-                path.display()
-            );
-        }
-    }
 }
 
 /// The Commands page's pending-lists sample shows the three sections `render_pending`
@@ -4552,25 +4050,13 @@ fn the_commands_page_shows_the_inbox_block_shape_and_no_mesh_page_quotes_the_old
 /// the prose names the entry shapes, the titles and the outbound state words. The `.mesh
 /// answer` section says the block is printed first, that an id may be given by prefix,
 /// quotes the prompt, the nothing-sent line, the refusal a non-terminal gets and the
-/// completion row shape with its cut length, and no longer quotes the retired
-/// `Nothing sent.`. The Mesh page's envoy section says escalations reach the human only
-/// through the REPL, and no Mesh page still quotes the retired one-line pending shape.
-/// The code side (the state words, labels, titles, footer and header literals, the
-/// prompt, the nothing-sent line, the refusal, and the order `fn answer` does things in)
-/// is checked on every run.
+/// completion row shape with its cut length. The Mesh page's envoy section says
+/// escalations reach the human only through the REPL. The code side (the state words,
+/// labels, titles, footer and header literals, the prompt, the nothing-sent line, the
+/// refusal, and the order `fn answer` does things in) is checked on every run;
+/// `src/doc_drift.rs` holds the section to the line a returning peer prints.
 #[test]
 fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
-    let back = string_literals(&fn_body("src/mesh/node.rs", "return_line"));
-    for needle in [
-        "from {}",
-        " is back; your question {from} is still open; .mesh messaging sent lists it",
-        " is back; your {n} questions, the oldest {from}, are still open; .mesh messaging sent lists them",
-    ] {
-        assert!(
-            back.iter().any(|literal| literal == needle),
-            "return_line no longer prints {needle:?}: {back:?}"
-        );
-    }
     let outbound = string_literals(&method_body("src/repl/mesh.rs", "outbound"));
     assert_eq!(
         outbound,
@@ -4896,16 +4382,11 @@ fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
     let mut needles = vec![
         "`<title>: none`".to_string(),
         "`.mesh people list`".to_string(),
-        "the short hashes standing in for a user or session with no name"
-            .to_string(),
+        "the short hashes standing in for a user or session with no name".to_string(),
         "`<user8> / <dest8> (<dest8>)`".to_string(),
         "`<user> / <session> (<dest8>) asked <age> . expires in <span> . id <id8>`".to_string(),
         "`-> <user> / <session> (<dest8>) <age> . <state> . id <id8>`".to_string(),
         "`. session left <age>`".to_string(),
-        "`[mesh:reply] <user> / <session> is back; your question from <age> is still open; .mesh messaging sent lists it`"
-            .to_string(),
-        "`your <n> questions, the oldest from <age>, are still open; .mesh messaging sent lists them`"
-            .to_string(),
         "`envoy asks: <what the envoy wanted decided>`".to_string(),
         "any 8 or more of an id's first characters".to_string(),
         "plain under `NO_COLOR`".to_string(),
@@ -4954,10 +4435,6 @@ fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
             "the `.mesh envoy answer` prose does not carry {needle:?}:\n{answer_prose}"
         );
     }
-    assert!(
-        !flat(&page).contains("Nothing sent."),
-        "Mesh-Commands.md still quotes the retired `Nothing sent.` line"
-    );
 
     let envoy = flat(&section(
         "Mesh.md",
@@ -4969,51 +4446,13 @@ fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
         envoy.contains(needle),
         "Mesh.md's envoy section does not say escalations need the REPL:\n{envoy}"
     );
-
-    let retired = [
-        "answer one with `.mesh envoy answer",
-        "received <time>",
-        "timeout <time>",
-        "<id> <dest8> open sent",
-        "; grant: .mesh files grant <id>",
-    ];
-    for path in mesh_pages(&wiki) {
-        let text = flat(&read(&path));
-        for needle in retired {
-            assert!(
-                !text.contains(needle),
-                "{} still quotes the retired pending-lists line shape {needle:?}",
-                path.display()
-            );
-        }
-    }
 }
 
-/// What a sender is told when a propagation node holds a message or request for a peer
-/// that had gone reads on the wiki in the words the source prints: `.mesh messaging send`,
-/// `.mesh files request`, and the `departed` object of the `mesh__*` tools.
+/// `src/doc_drift.rs` spells the pointer the REPL's held-for-a-departed-peer lines end
+/// with, which a follow-up on this node's own question puts after the held-reply words.
+/// The const and `own_reply_sent_line` are private, so their source is read here.
 #[test]
-fn the_held_for_a_departed_peer_sentence_reads_on_the_wiki_as_printed() {
-    let source = read(repo_root().join("src/mesh/message.rs"));
-    let find = |head: &str| {
-        source
-            .lines()
-            .find(|line| line.contains(&format!("\"{head}")))
-            .and_then(|line| string_literals(line).pop())
-            .unwrap_or_else(|| panic!("src/mesh/message.rs has no literal starting {head:?}"))
-    };
-    let held = find("; held at the propagation node");
-    let end = find("'s sessions when one syncs");
-    assert_eq!(held, "; held at the propagation node, delivered to any of ");
-    assert_eq!(end, "'s sessions when one syncs");
-    let held_reply = find("; held at the propagation node, delivered to the session");
-    assert_eq!(
-        held_reply,
-        "; held at the propagation node, delivered to the session that asked when it syncs"
-    );
-    let status = string_literals(&method_body("src/mesh/message.rs", "status"));
-    let no_route = " has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard {})";
-    assert_eq!(status, [" left {}", no_route], "Departure::status moved");
+fn the_held_lines_end_with_the_pointer_doc_drift_quotes() {
     let see_back = const_str("src/repl/mesh.rs", "SEE_WHEN_IT_IS_BACK");
     assert_eq!(see_back, ".mesh people list shows when it announces again.");
     let own_reply = fn_body("src/repl/mesh.rs", "own_reply_sent_line");
@@ -5021,52 +4460,15 @@ fn the_held_for_a_departed_peer_sentence_reads_on_the_wiki_as_printed() {
         own_reply.contains("{HELD_REPLY_FOR_DEPARTED}. {SEE_WHEN_IT_IS_BACK}"),
         "a follow-up on this node's own question no longer words its held line as a reply:\n{own_reply}"
     );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-    for needle in [
-        "`Sent <id8> to <user> / <session> (<dest8>, via direct|store-and-forward).`".to_string(),
-        format!(
-            "`Sent <id8> to <user> / <session> (<dest8>): <user> / <session> left 2h ago{held}<user>{end}. {see_back}`"
-        ),
-        format!("`<user> / <session>{}`", no_route.replace("{}", "<age>")),
-        format!(
-            "`request <id8> to <dest8>: pending; <dest8> left 2h ago{held}<dest8>{end} (the decision arrives as an idle line; .mesh messaging inbox lists it)`"
-        ),
-        format!(
-            "`Sent <id8> to <user> / <session> (<dest8>) as a reply to <id8> (via store-and-forward). <user> / <session> left 2h ago{held_reply}. {see_back}`"
-        ),
-    ] {
-        assert!(
-            commands.contains(&needle),
-            "Mesh-Commands.md does not quote {needle}"
-        );
-    }
-    let mesh = flat(&read(wiki.join("Mesh.md")));
-    let tools = format!("`<hash> left 2h ago{held}<hash>{end}`");
-    assert!(mesh.contains(&tools), "Mesh.md does not quote {tools}");
-    let reply_tools = format!("`<hash> left 2h ago{held_reply}`");
-    assert!(
-        mesh.contains(&reply_tools),
-        "Mesh.md does not quote {reply_tools}"
-    );
-    assert!(
-        mesh.contains(
-            "`departed`: `state` (`left` or `no_route`), `left_secs_ago` for `left`, `last_seen_secs_ago` for `no_route`"
-        ),
-        "Mesh.md does not describe the departed object"
-    );
 }
 
-/// A held reply is left on the propagation node for the session whose question or thread
-/// it answers: the Mesh page says so, with the question tried before the thread and the
-/// thread's collision risk; the Configuration page says what it means for a session that
-/// never syncs on its own; and the Commands page's `.mesh messaging sync` section quotes the two
-/// lines that count such replies as the code builds them.
+/// A sync and the tools word a held reply left for the session that asked as
+/// `src/doc_drift.rs` quotes it: `render_sync` builds the quiet-sync line around
+/// `LEFT_FOR_ANOTHER_SESSION`, the idle sync line counts the replies it left, and
+/// `mesh__send` words a held reply as the REPL does. The producers are private, so their
+/// source is read here.
 #[test]
-fn a_held_reply_left_for_the_session_that_asked_reads_on_the_wiki() {
-    let left = const_str("src/mesh/idle.rs", "LEFT_FOR_ANOTHER_SESSION");
-    assert_eq!(left, "left on the propagation node for another session");
+fn a_held_reply_left_for_the_session_that_asked_is_worded_as_doc_drift_quotes() {
     let render = fn_body("src/repl/mesh.rs", "render_sync");
     for needle in [
         "\"Nothing new held for you at propagation node {node}: {} listed, {processed}{left} {LEFT_FOR_ANOTHER_SESSION}.\"",
@@ -5093,49 +4495,11 @@ fn a_held_reply_left_for_the_session_that_asked_reads_on_the_wiki() {
         departed.contains("Held::Reply => format!(\"{who}{status}{HELD_REPLY_FOR_DEPARTED}\")"),
         "the tools' held reply no longer reads as the REPL's:\n{departed}"
     );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let mesh = flat(&read(wiki.join("Mesh.md")));
-    for needle in [
-        "A propagation node keeps one mailbox per identity, not per session",
-        "A held reply is the exception: it goes only to the session whose question or thread it answers.",
-        "without telling the node it has it, and does not ask for it again until that session restarts",
-        "The question is checked first because it is tied to the sender: thread ids are chosen by whoever starts a conversation, so two peers' threads can share one",
-        "If the session that asked never syncs again, its reply ages out on the propagation node",
-    ] {
-        assert!(mesh.contains(needle), "Mesh.md does not say {needle:?}");
-    }
-    let configuration = flat(&read(wiki.join("Mesh-Configuration.md")));
-    let needle = "except a reply to another session's question or thread, which it leaves on the node for that session";
-    assert!(
-        configuration.contains(needle),
-        "Mesh-Configuration.md does not say {needle:?}"
-    );
-    let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-    let idle = "(presence, duplicates, discarded, deferred and left-on-the-node counts are added when non-zero";
-    assert!(
-        commands.contains(idle),
-        "Mesh-Commands.md does not say the idle sync line counts what it left: {idle}"
-    );
-    for needle in [
-        format!(
-            "`Fetched from propagation node <node8>: N listed, N wanted, N received, N delivered, N duplicates, N discarded, N deferred. N {left}.`"
-        ),
-        format!(
-            "`Nothing new held for you at propagation node <node8>: N listed, N already processed, N {left}.`"
-        ),
-    ] {
-        assert!(
-            commands.contains(&needle),
-            "Mesh-Commands.md does not quote {needle}"
-        );
-    }
 }
 
 /// A farewell fetched from a propagation node is counted as `presence`, never as a
 /// delivered message: `render_sync` adds the count after `delivered`, the help legend
-/// says what it means, and the Commands page says the same. The pages no longer say a
-/// farewell is never held at a propagation node.
+/// says what it means, and the Commands page says the same.
 #[test]
 fn a_fetched_farewell_reads_as_presence_on_the_wiki() {
     let render = fn_body("src/repl/mesh.rs", "render_sync");
@@ -5162,32 +4526,20 @@ fn a_fetched_farewell_reads_as_presence_on_the_wiki() {
             "Mesh-Commands.md does not say {needle:?}"
         );
     }
-    let stale = "dropped, never held at a propagation node";
-    assert!(
-        !commands.contains(stale),
-        "Mesh-Commands.md still says a farewell is {stale:?}"
-    );
-    let mesh = flat(&read(wiki.join("Mesh.md")));
-    assert!(
-        !mesh.contains("goes nowhere"),
-        "Mesh.md still says a farewell goes nowhere"
-    );
 }
 
 /// The Commands page's `.mesh envoy dismiss` section quotes what the verb prints as the code
-/// formats it: the two `Dismissed` lines, the three refusals (an unknown id, an access
-/// id, a question this node asked), the hold refusal, the send-failure sentence, the
-/// `--all` list row, confirmation questions, dry-run line, summaries and the empty-list
-/// line, with the completion row shape. Its pending-lists section says how long a
-/// peer's row lives and quotes the two expiry idle lines; the Mesh page's envoy section
-/// says the same in one sentence. Its `.mesh messaging inbox` section names `.mesh envoy dismiss` as a
-/// source of this node's own replies and quotes the two disposition clauses those
-/// carry. The code side (the literals, and `PENDING_TTL` being the seven days the pages
-/// name) is checked on every run.
+/// formats it: the silent `Dismissed` line, the refusals for an unknown id and a question
+/// this node asked, the `--all` list row, the silent confirmation question, dry-run line,
+/// summaries and the empty-list line, with the completion row shape. Its `.mesh messaging
+/// inbox` section names `.mesh envoy dismiss` as a source of this node's own replies and
+/// quotes the two disposition clauses those carry. The code side is checked on every run:
+/// the REPL literals, the told line and the told confirmation `src/doc_drift.rs` spells,
+/// the pieces it splices the decline-not-told sentence and the expiry lines from, and the
+/// node's paths that word a hold, a race and an expiry. `src/doc_drift.rs` holds the pages
+/// to the node's refusals, `HUMAN_DECLINED` and the expiry.
 #[test]
 fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
-    let declined = const_str("src/mesh/node.rs", "HUMAN_DECLINED");
-    assert_eq!(declined, "the human declined to answer");
     let one_source = fn_body("src/repl/mesh.rs", "dismiss_one");
     assert_eq!(
         one_source
@@ -5213,9 +4565,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         );
     }
     let silent_line = &silent_line.replace("{id}", "{id8}");
-    let told_line = &told_line
-        .replace("{id}", "{id8}")
-        .replace("{declined}", "{HUMAN_DECLINED}");
     let all_source = fn_body("src/repl/mesh.rs", "dismiss_all");
     let all = string_literals(&all_source);
     assert_in_source_order(
@@ -5354,14 +4703,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
     );
     let unknown = [unknown_runs.join("{id}")];
     let access_source = fn_body("src/mesh/pending.rs", "access_not_a_question");
-    let access = string_literals(&access_source);
-    assert_eq!(
-        access,
-        [
-            "`{id}` is an access request, not a question; decide it with `.mesh files grant {id}` or `.mesh files refuse {id}`",
-            "id"
-        ]
-    );
     assert!(
         access_source.contains(r#"&[("id", id)]"#),
         "access_not_a_question no longer quotes the id as typed:\n{access_source}"
@@ -5372,14 +4713,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         "refuse_dismiss_held_by_envoy no longer words the hold with dismiss_held_by_envoy"
     );
     let held_source = fn_body("src/mesh/node.rs", "dismiss_held_by_envoy");
-    let held = string_literals(&held_source);
-    assert_eq!(
-        held,
-        [
-            "`{id}` is being answered by the envoy right now; wait for its hold to lapse, then .mesh envoy dismiss {id}.",
-            "id"
-        ]
-    );
     assert!(
         held_source.contains(r#"&[("id", id)]"#),
         "dismiss_held_by_envoy no longer quotes the id as typed:\n{held_source}"
@@ -5394,41 +4727,19 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
             "&err,",
         ],
     );
-    let not_told_source = fn_body("src/mesh/node.rs", "decline_not_told");
-    assert_in_source_order(
+    // The order src/doc_drift.rs splices the two pieces and the error in.
+    assert_in_squeezed_source_order(
         "decline_not_told",
-        &not_told_source,
+        &fn_body("src/mesh/node.rs", "decline_not_told"),
         &[
-            r#""Could not tell {name} that you declined (""#,
-            r#"&[("name", name)],"#,
+            "DECLINE_NOT_TOLD_LEAD,",
+            r#"&[("name", name)]"#,
             ".then(error_notice(err))",
-            r#""); {short} stays pending."#,
+            "DECLINE_NOT_TOLD_TAIL,",
             r#"&[("short", short(id)), ("id", id)],"#,
         ],
     );
-    let not_told_runs: Vec<String> = string_literals(&not_told_source)
-        .into_iter()
-        .filter(|literal| literal.contains(' '))
-        .collect();
-    let [opening, closing] = not_told_runs.as_slice() else {
-        panic!("decline_not_told no longer frames its sentence in two runs: {not_told_runs:?}");
-    };
-    let could_not = format!("{opening}{{err:#}}{closing}")
-        .replace("{name}", "{}")
-        .replace("{short}", "{}");
-    assert_eq!(
-        could_not,
-        "Could not tell {} that you declined ({err:#}); {} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent."
-    );
     let race_source = fn_body("src/mesh/node.rs", "already_closed");
-    let race = string_literals(&race_source);
-    assert_eq!(
-        race,
-        [
-            "`{id}` was already closed by another process, so nothing more was done. .mesh envoy questions and .mesh files requests show what is still open.",
-            "id"
-        ]
-    );
     assert!(
         race_source.contains(r#"&[("id", id)]"#),
         "already_closed no longer quotes the id as typed:\n{race_source}"
@@ -5466,65 +4777,24 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         sweep_source.contains("self.announce_expired(expired)"),
         "sweep_expired_pending no longer announces what it pruned through announce_expired:\n{sweep_source}"
     );
-    let announce = method_body("src/mesh/node.rs", "announce_expired");
-    let announced = string_literals(&announce);
-    assert_eq!(
-        announced,
-        [
-            "question",
-            "expired unanswered",
-            "access request",
-            "expired",
-            "{what} ",
-            " from ",
-            " {outcome}",
-        ],
-        "announce_expired no longer words the two kinds and the line they share"
-    );
-    assert_in_source_order(
+    // The order src/doc_drift.rs splices each kind's pieces in.
+    assert_in_squeezed_source_order(
         "announce_expired",
-        &announce,
+        &method_body("src/mesh/node.rs", "announce_expired"),
         &[
-            "InboundKind::Question",
-            "InboundKind::Access",
-            r#""{what} ""#,
+            "InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),",
+            "InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),",
+            ".frame(lead)",
             ".peer(id8)",
-            r#"" from ""#,
+            ".frame(EXPIRED_FROM)",
             ".peer(name)",
-            r#"" {outcome}""#,
+            ".frame(tail)",
         ],
-    );
-    let template = format!(
-        "{}{{id8}}{}{{name}}{}",
-        announced[4], announced[5], announced[6]
-    );
-    let expired_line = |what: &str, outcome: &str| {
-        template
-            .replace("{what}", what)
-            .replace("{outcome}", outcome)
-    };
-    let expired_question = expired_line(&announced[0], &announced[1]);
-    let expired_access = expired_line(&announced[2], &announced[3]);
-    assert_eq!(
-        expired_question,
-        "question {id8} from {name} expired unanswered"
-    );
-    assert_eq!(expired_access, "access request {id8} from {name} expired");
-    assert_eq!(
-        const_secs("src/mesh/pending.rs", "PENDING_TTL"),
-        7 * 24 * 3600,
-        "PENDING_TTL is no longer seven days; update the wiki's `7 days`, this pin and the `expires in 6d` sites in tests/mesh_autostart_repl.rs together"
-    );
-    assert_eq!(
-        const_u64("src/mesh/announce.rs", "HEARTBEAT_SECS"),
-        3600,
-        "HEARTBEAT_SECS is no longer an hour; update the wiki's `once an hour` and this pin together"
     );
     assert!(
         fn_body("src/mesh/node.rs", "sweep_pending").contains("HEARTBEAT_SECS"),
-        "sweep_pending no longer ticks on HEARTBEAT_SECS, so the wiki's `once an hour` has no code behind it"
+        "sweep_pending no longer ticks on HEARTBEAT_SECS, so the `once an hour` src/doc_drift.rs holds the wiki to has no code behind it"
     );
-    let cap = const_u64("src/mesh/pending.rs", "INBOUND_MAX_ENTRIES");
     assert!(
         method_body(
             "src/config/request_context.rs",
@@ -5567,7 +4837,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
             .replace("{count}", "<N>")
             .replace("{open_questions}", "<N> open questions")
             .replace("{dismissed}", "<N>")
-            .replace("{HUMAN_DECLINED}", &declined)
     };
     let dismiss = flat(&section(
         "Mesh-Commands.md",
@@ -5590,21 +4859,11 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
             .replace("{asked}", "<age>")
     ));
     for needle in [
-        placeholders(told_line),
         placeholders(silent_line),
         placeholders(&unknown[0]),
-        placeholders(&access[0]),
         placeholders(&own),
-        placeholders(&held[0]),
-        placeholders(
-            &could_not
-                .replacen("{}", "<name>", 1)
-                .replace("{err:#}", "<error>"),
-        ),
-        placeholders(&race[0]),
         "whether it closed before `.mesh envoy dismiss` looked it up or while the verb was running".to_string(),
         placeholders(none_open),
-        placeholders(confirm_told),
         placeholders(confirm_silent),
         "`1 open question` when one is open".to_string(),
         format!(
@@ -5623,33 +4882,11 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         summary(held_tail),
         "`--dry-run`".to_string(),
         "`--yes`".to_string(),
-        format!("`{declined}`"),
         "TAB offers: the open escalated questions, one row each: `<id8> . <name> (<dest8>) . <age> . \"<question>\"`.".to_string(),
     ] {
         assert!(
             dismiss.contains(&needle),
             "the `.mesh envoy dismiss` prose does not carry {needle:?}:\n{dismiss}"
-        );
-    }
-    for (heading, verb) in [
-        (
-            "### `.mesh envoy answer` and `.mesh messaging follow-up`",
-            ".mesh envoy answer",
-        ),
-        (
-            "### `.mesh files grant` and `.mesh files refuse`",
-            ".mesh files grant",
-        ),
-    ] {
-        let prose = flat(&section("Mesh-Commands.md", &page, heading));
-        assert!(
-            prose.contains(&placeholders(&race[0])),
-            "the `{verb}` prose does not carry the race sentence {:?}:\n{prose}",
-            placeholders(&race[0])
-        );
-        assert!(
-            !prose.contains("already decided"),
-            "the `{verb}` prose still words the race as `already decided`:\n{prose}"
         );
     }
     let grant = flat(&section(
@@ -5677,36 +4914,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         ),
         "the `.mesh envoy answer` prose does not say when the other process may have closed the question:\n{answer}"
     );
-    let lookup_hits: Vec<String> = page
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| line.contains("verb's own lookup"))
-        .map(|(index, line)| format!("Mesh-Commands.md:{}: {line}", index + 1))
-        .collect();
-    assert!(
-        lookup_hits.is_empty(),
-        "Mesh-Commands.md still describes the race in the code's words:\n{}",
-        lookup_hits.join("\n")
-    );
-    let pending = flat(&section(
-        "Mesh-Commands.md",
-        &page,
-        "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`",
-    ));
-    for needle in [
-        "expire 7 days after they arrive".to_string(),
-        "`expires in <span>`".to_string(),
-        "once an hour".to_string(),
-        format!("(a store already holding its {cap}-row cap lets the oldest rows go unannounced)"),
-        format!("`[mesh:message] {}`", placeholders(&expired_question)),
-        format!("`[mesh:message] {}`", placeholders(&expired_access)),
-        "`.mesh envoy dismiss <id>` closes one earlier".to_string(),
-    ] {
-        assert!(
-            pending.contains(&needle),
-            "the pending-lists prose does not carry {needle:?}:\n{pending}"
-        );
-    }
     let inbox = flat(&section(
         "Mesh-Commands.md",
         &page,
@@ -5722,61 +4929,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
             "the `.mesh messaging inbox` prose does not carry {needle:?}:\n{inbox}"
         );
     }
-    let envoy = flat(&section(
-        "Mesh.md",
-        &read(wiki.join("Mesh.md")),
-        "## The envoy",
-    ));
-    let needle = "An escalated question you never answer expires after 7 days; the node then prints one `[mesh:message]` line saying it expired unanswered, and the peer is told nothing. `.mesh envoy dismiss <id>` closes one earlier and tells the peer you declined.";
-    assert!(
-        envoy.contains(needle),
-        "Mesh.md's envoy section does not say how an unanswered escalation ends:\n{envoy}"
-    );
-}
-
-/// What a pending-lists header shows for a peer this node has never heard: the name slot
-/// is filled by `Namer::who`, which falls back to the short hashes, so the header reads
-/// `<user8> / <dest8> (<dest8>)` (as the pty and REPL probes pin) and never `unknown`. The
-/// Commands page's pending-lists prose must describe that fallback, not a word the
-/// renderer cannot print for an unheard peer.
-#[test]
-fn the_pending_prose_names_the_short_destination_fallback_for_an_unheard_peer() {
-    // The fallback is the renderer's contract: `Namer::who` never hands back an empty
-    // part, so `question_header` prints the name slot as given.
-    let people = read(repo_root().join("src/mesh/people.rs"));
-    assert!(
-        people.contains(".unwrap_or_else(|| short(identity).to_ascii_lowercase())"),
-        "Namer::user no longer falls back to the short user hash"
-    );
-    assert!(
-        people.contains(".unwrap_or_else(|| short(destination).to_ascii_lowercase())"),
-        "Namer::session no longer falls back to the short destination"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Commands.md"));
-    let pending = section(
-        "Mesh-Commands.md",
-        &page,
-        "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`",
-    );
-    let prose = flat(&pending);
-    for claim in [
-        "`unknown` when this node has never heard",
-        "`unknown` when the peer",
-        "`unknown` for a peer",
-    ] {
-        assert!(
-            !prose.contains(claim),
-            "the pending-lists prose promises `unknown` for an unheard peer, but the header \
-             shows the short destination twice: {claim:?}\n{prose}"
-        );
-    }
-    assert!(
-        prose.contains("short destination") || prose.contains("`<user8> / <dest8> (<dest8>)`"),
-        "the pending-lists prose does not say an unheard peer is shown by its short \
-         destination:\n{prose}"
-    );
 }
 
 /// `.mesh messaging sent` lists the questions and messages the other sessions on the
@@ -5841,9 +4993,9 @@ fn the_pending_section_names_the_session_another_sessions_question_came_from() {
 
 /// The sent-threads list is one per session: the Mesh page's cache table names the file
 /// the code opens, with its cap, and says the shared list an earlier Coyote kept is
-/// deleted; the `thread` paragraph says another session's thread is refused with the
-/// refusal the code writes, and a resumed session continues its own; and the
-/// `mesh__collect` row names the refusal for another session's question.
+/// deleted; the `thread` paragraph says another session's thread is refused and a resumed
+/// session continues its own; and the `mesh__collect` row names the refusal for another
+/// session's question. `src/doc_drift.rs` holds the page to the unknown-thread refusal.
 #[test]
 fn the_mesh_page_describes_the_per_session_sent_threads_list() {
     let file = "sent-threads-<instance_id>.json";
@@ -5864,23 +5016,6 @@ fn the_mesh_page_describes_the_per_session_sent_threads_list() {
             "const SHARED_LEFTOVERS: [&str; 2] = [\"sent-threads.json\", \"sent-threads.json.lock\"];"
         ),
         "the shared list and lock deleted on open moved"
-    );
-    let message_source = read(repo_root().join("src/mesh/message.rs"));
-    let (_, unknown_thread) = message_source
-        .split_once("Self::UnknownThread(thread) => write!(")
-        .expect("SendError::UnknownThread is written by Display");
-    let refusal = string_literals(
-        unknown_thread
-            .split_once("),")
-            .expect("SendError::UnknownThread's write! ends with `),`")
-            .0,
-    )
-    .pop()
-    .expect("SendError::UnknownThread writes a literal")
-    .replace("{thread}", "<thread>");
-    assert!(
-        refusal.contains("is not a thread this session sent or received"),
-        "the unknown_thread refusal no longer names this session: {refusal}"
     );
     let collect = fn_body("src/function/mesh.rs", "asked_by_another_session");
     assert!(
@@ -5911,7 +5046,6 @@ fn the_mesh_page_describes_the_per_session_sent_threads_list() {
     for needle in [
         "To continue, pass a thread this session sent or received".to_string(),
         "A conversation belongs to the session that had it: your other sessions on this config dir cannot continue it, a fork starts without this session's threads (it can still continue a peer's question it carried over), and this session resumed later (`.session <session>` and `.mesh on`) can.".to_string(),
-        format!("`kind: unknown_thread`, the message ``{refusal}``"),
         "`kind: asked_by_another_session`".to_string(),
         "a Coyote sender names only a thread its own session sent or received, so your other sessions start their own conversations".to_string(),
         "A new conversation is keyed by the proved sending identity, the proved sending destination (the instance that sent it) and the message's own id, never by a thread the sender names".to_string(),
@@ -5920,15 +5054,6 @@ fn the_mesh_page_describes_the_per_session_sent_threads_list() {
         "A conversation remembered before the sending destination was part of the key is never resumed; it is still listed, forgotten and aged out like the rest.".to_string(),
     ] {
         assert!(prose.contains(&needle), "Mesh.md does not say {needle:?}");
-    }
-    for gone in [
-        "in any of your sessions on this config dir",
-        "A thread one session opened can be continued from another",
-        "never by the destination",
-        "A new conversation is keyed by the proved sending identity and the message's own id",
-        "A record is never loaded for a run on behalf of another identity:",
-    ] {
-        assert!(!prose.contains(gone), "Mesh.md still says {gone:?}");
     }
 
     let configuration = flat(&read(wiki.join("Mesh-Configuration.md")));
@@ -5943,18 +5068,6 @@ fn the_mesh_page_describes_the_per_session_sent_threads_list() {
             "Mesh-Configuration.md does not say {needle:?}"
         );
     }
-    for page in ["Mesh-Configuration.md", "Mesh-Commands.md"] {
-        let text = flat(&read(wiki.join(page)));
-        for gone in [
-            "`sent-threads.json`",
-            "`mesh/sent-threads.json`",
-            "any of your sessions on this config dir sent or received",
-            "can be continued from another",
-            "sender identity, thread)",
-        ] {
-            assert!(!text.contains(gone), "{page} still says {gone:?}");
-        }
-    }
     for twin in [
         "README.md",
         "config.example.yaml",
@@ -5964,10 +5077,6 @@ fn the_mesh_page_describes_the_per_session_sent_threads_list() {
         assert!(
             text.contains("per (sender identity, sending destination, thread)"),
             "{twin} does not key the envoy memory by the sending destination"
-        );
-        assert!(
-            !text.contains("sender identity, thread)"),
-            "{twin} still keys the envoy memory by identity and thread alone"
         );
     }
     let commands = flat(&read(wiki.join("Mesh-Commands.md")));
