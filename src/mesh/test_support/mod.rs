@@ -19,7 +19,6 @@ use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
 pub(crate) use super::node::LAN_SILENT_NOTE;
 use super::node::MeshPaths;
-#[cfg(unix)]
 use super::node::MeshSlot;
 #[cfg(all(test, unix))]
 pub(crate) use super::node::RecordingEnvoy;
@@ -1700,7 +1699,6 @@ async fn started_runtime_as(
 }
 
 /// A slot that hands its lines to the returned sink and holds no runtime yet.
-#[cfg(unix)]
 pub(crate) fn notified_slot() -> (Arc<MeshSlot>, Arc<RecordingSink>) {
     let slot = Arc::new(MeshSlot::default());
     let notifier = Arc::new(RecordingSink::default());

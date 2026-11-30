@@ -8693,13 +8693,13 @@ mod tests {
     #[cfg(unix)]
     use crate::mesh::test_support::{
         PeerStub, StartedRuntime, TestNodeHandle, TransportRelay, closed_port, held_port,
-        loopback_relay, notified_slot, serve_as_daemon, serve_as_sink, started_runtime,
-        started_runtime_on, started_runtime_on_with, started_runtime_with,
-        started_runtime_with_options, status_round_trip,
+        loopback_relay, serve_as_daemon, serve_as_sink, started_runtime, started_runtime_on,
+        started_runtime_on_with, started_runtime_with, started_runtime_with_options,
+        status_round_trip,
     };
     use crate::mesh::test_support::{
         RecordingIdleSink, RecordingSink, TempDir, TestNode, TestNodeAttempt, TrustList,
-        mesh_paths, peer_message, private_config, snapshot_fixture, t_epoch,
+        mesh_paths, notified_slot, peer_message, private_config, snapshot_fixture, t_epoch,
     };
     use crate::mesh::trust::KeyChange;
     #[cfg(unix)]
@@ -9103,9 +9103,7 @@ mod tests {
 
     #[test]
     fn slot_notify_delivers_the_rendered_notification_to_the_installed_sink() {
-        let slot = MeshSlot::default();
-        let sink = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let (slot, sink) = notified_slot();
 
         let note = Notification::new(Source::Knock, "peer asks to be trusted");
         slot.notify(note.clone());
@@ -9116,9 +9114,7 @@ mod tests {
     /// never the text the peer sent.
     #[test]
     fn slot_notify_renders_before_the_sink_sees_the_text() {
-        let slot = MeshSlot::default();
-        let sink = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let (slot, sink) = notified_slot();
 
         slot.notify(Notification::new(
             Source::Message,
@@ -9148,9 +9144,7 @@ mod tests {
 
     #[test]
     fn slot_clear_notifier_detaches_the_sink() {
-        let slot = MeshSlot::default();
-        let sink = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let (slot, sink) = notified_slot();
         slot.notify(Notification::new(Source::Mesh, "before"));
         assert_eq!(sink.received().len(), 1);
 
@@ -9179,9 +9173,7 @@ mod tests {
 
     #[test]
     fn slot_push_idle_hands_the_whole_note_to_the_installed_idle_sink() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         let idle = RecordingIdleSink::new(true);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
@@ -9195,9 +9187,7 @@ mod tests {
 
     #[test]
     fn slot_push_idle_without_a_driver_keeps_the_human_line_and_drops_the_model_note() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
 
         assert!(slot.push_idle(idle_note("hello")));
         let received = notifier.received();
@@ -9207,9 +9197,7 @@ mod tests {
 
     #[test]
     fn slot_push_idle_drops_the_note_when_the_driver_queue_is_full() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         let idle = RecordingIdleSink::new(false);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
@@ -9226,9 +9214,7 @@ mod tests {
 
     #[test]
     fn slot_clear_idle_routes_later_pushes_to_the_notifier() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         let idle = RecordingIdleSink::new(true);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
@@ -13763,9 +13749,7 @@ mod tests {
         slot_a.correlations().open(pending("q-1")).unwrap();
         drop(slot_a);
 
-        let slot_b = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot_b.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot_b, notifier) = notified_slot();
         assert_eq!(
             slot_b
                 .correlations()
@@ -13809,8 +13793,7 @@ mod tests {
     #[test]
     fn an_uncollected_reply_survives_a_restart() {
         let tmp = TempDir::new("slot-pending-uncollected");
-        let slot_a = MeshSlot::default();
-        slot_a.set_notifier(Arc::new(RecordingSink::default()) as Arc<dyn NotificationSink>);
+        let (slot_a, _) = notified_slot();
         slot_a
             .correlations()
             .attach_store(PendingStore::new(&tmp.path, "inst"), SystemTime::now())
@@ -17390,10 +17373,8 @@ mod tests {
             "the transport is attached to the shared instance"
         );
 
-        let slot = Arc::new(MeshSlot::default());
+        let (slot, notifier) = notified_slot();
         let hooks = RecordingHookSink::attach(&slot.hooks());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
         slot.install(runtime.clone()).unwrap();
         let envs = one_fire(&hooks, HookEvent::MeshStarted);
         assert_eq!(env_value(&envs, "COYOTE_MESH_INTERFACES"), Some("local"));
@@ -18783,10 +18764,8 @@ mod tests {
             .start()
             .await;
         assert_eq!(runtime.interface_kinds(), vec!["private"]);
-        let slot = Arc::new(MeshSlot::default());
+        let (slot, notifier) = notified_slot();
         let hooks = RecordingHookSink::attach(&slot.hooks());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
         slot.install(runtime.clone()).unwrap();
 
         let envs = one_fire(&hooks, HookEvent::MeshStarted);
