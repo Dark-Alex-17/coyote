@@ -459,7 +459,12 @@ fn config_rows_match_the_template() {
 
     let Some(wiki) = wiki else { return };
     let tui = read(wiki.join(PAGE));
-    for key in ["ui", "tui_chart_height", "tui_chart_hint"] {
+    for key in [
+        "ui",
+        "tui_chart_height",
+        "tui_chart_hint",
+        "tui_composer_markdown",
+    ] {
         let row = table_row(PAGE, &tui, &format!("`{key}`"));
         assert_eq!(
             row[1],
