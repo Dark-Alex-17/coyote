@@ -374,20 +374,26 @@ impl Piece {
         let mut head = Edge::PLAIN;
         let mut tail = Edge::PLAIN;
         for (at, piece) in filled.iter().enumerate() {
+            let fraction_head = piece.head.kind == Kind::Fraction;
+            let fraction_tail = piece.tail.kind == Kind::Fraction;
             let left = at.checked_sub(1).is_some_and(|before| {
                 filled[before]
                     .text
                     .chars()
                     .next_back()
                     .is_some_and(|c| !separates(c, OPENING, piece.head.kind))
-            });
+            }) || fraction_head
+                && nearest_solid(filled[..at].iter().rev().flat_map(|p| p.text.chars().rev()))
+                    == Some(DIVISION);
             let right = filled.get(at + 1).is_some_and(|after| {
                 after
                     .text
                     .chars()
                     .next()
                     .is_some_and(|c| !separates(c, CLOSING, piece.tail.kind))
-            });
+            }) || fraction_tail
+                && nearest_solid(filled[at + 1..].iter().flat_map(|p| p.text.chars()))
+                    == Some(DIVISION);
             let whole = piece.is_compound();
             let wrap_head = piece.head.kind != Kind::Plain && (left || whole && right);
             let wrap_tail = !whole && piece.tail.kind != Kind::Plain && right;
@@ -420,12 +426,18 @@ fn push_wrapped(text: &mut String, part: &str, wrap: bool) {
 
 /// Whether `c` beside a fraction or root of `kind` keeps it apart:
 /// whitespace, an operator other than `DIVISION` beside a fraction, or
-/// one of `delimiters`, the ones that face it.
+/// one of `delimiters`, the ones that face it. `Piece::joined` also
+/// matches `DIVISION` across spaces, as spaced TeX puts each space in a
+/// piece of its own.
 fn separates(c: char, delimiters: &str, kind: Kind) -> bool {
     if c == DIVISION && kind == Kind::Fraction {
         return false;
     }
     c.is_whitespace() || OPERATORS.contains(c) || delimiters.contains(c)
+}
+
+fn nearest_solid(mut chars: impl Iterator<Item = char>) -> Option<char> {
+    chars.find(|c| !c.is_whitespace())
 }
 
 struct Parser<'a> {
@@ -717,9 +729,11 @@ mod tests {
             ("(x)\\frac{a}{b}", "(x)(a/b)"),
             ("\\frac{a}{b}(x)", "(a/b)(x)"),
             ("x = \\frac{a}{b} + 1", "x = a/b + 1"),
-            ("a\\le\\frac{1}{2}", "a≤1/2"),      // debris-exempt
-            ("a\\div\\frac{1}{2}", "a÷(1/2)"),   // debris-exempt
-            ("\\frac{1}{2}\\div a", "(1/2)÷ a"), // debris-exempt
+            ("a\\le\\frac{1}{2}", "a≤1/2"),        // debris-exempt
+            ("a\\div\\frac{1}{2}", "a÷(1/2)"),     // debris-exempt
+            ("\\frac{1}{2}\\div a", "(1/2)÷ a"),   // debris-exempt
+            ("a \\div \\frac{1}{2}", "a ÷ (1/2)"), // debris-exempt
+            ("\\frac{1}{2} \\div a", "(1/2) ÷ a"), // debris-exempt
             ("\\frac{1}{2}\\,x", "1/2 x"),
             ("\\left(\\frac{a}{b}\\right)", "(a/b)"),
             ("|\\frac{a}{b}|", "|a/b|"),
