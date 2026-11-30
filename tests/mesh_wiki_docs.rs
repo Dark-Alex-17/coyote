@@ -950,19 +950,18 @@ fn trust_labels() -> Vec<String> {
 }
 
 /// The rows of the `.mesh people list` sample on Mesh-Commands.md read as the code renders them,
-/// not only its legend: the table carries the header `render_peers` draws, the marker is
-/// the `state` cell after the age; the stale marker is the one `row_state` formats with
-/// the heartbeat count and the age-out derived from the constants; the superseded marker
-/// names, as `<dest8>`, the destination of a NEWER row in the same sample under the same
-/// user hash at another destination (both read from the `hashes` column), while the stale
-/// row has no such successor and the live rows carry no marker. A sample that showed a
-/// superseded row with no successor in view, or marked a row still announcing, would teach
-/// the rule wrong.
+/// not only its legend: the marker is the `state` cell after the age; the stale marker is
+/// the one `row_state` builds from its fragments with the heartbeat count and the age-out
+/// derived from the constants; the superseded marker names, as `<dest8>`, the destination
+/// of a NEWER row in the same sample under the same user hash at another destination (both
+/// read from the `hashes` column), while the stale row has no such successor and the live
+/// rows carry no marker. A sample that showed a superseded row with no successor in view,
+/// or marked a row still announcing, would teach the rule wrong.
 /// The no-route marker is `NO_ROUTE_STATE` as the code holds it, in place of stale on a
-/// row of any age, and a row with a successor in view is superseded instead.
-/// A key-changed row keeps its `state` cell free of the remedy: that is a plain line
-/// between the table and the `N users and M sessions` line, led by the session hash of a
-/// row in the table, and the three legend lines still close the sample.
+/// row of any age, and a row with a successor in view is superseded instead. The
+/// name-addressing line is not among the lines under the table.
+/// `NO_ROUTE_STATE` and `NAME_ADDRESSING_LINE` are private, so this half stays here; the
+/// header, the marker quotes and the key-changed lines are held in `src/doc_drift.rs`.
 #[test]
 fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
     let period = const_u64("src/mesh/announce.rs", "HEARTBEAT_PERIOD_SECS");
@@ -993,23 +992,17 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         .expect("PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT is a literal");
     let age_out = hours_text(period * missed);
 
-    let literals = string_literals(&fn_body("src/repl/mesh.rs", "row_state"));
-    let superseded_template = literals
-        .iter()
-        .find(|literal| literal.starts_with("(superseded by "))
-        .expect("row_state formats the superseded marker");
-    let stale_template = literals
-        .iter()
-        .find(|literal| literal.starts_with("(stale: "))
-        .expect("row_state formats the stale marker");
-    let stale_pieces: Vec<&str> = stale_template.split("{}").collect();
-    assert_eq!(stale_pieces.len(), 3, "{stale_template:?}");
+    let mesh = "src/repl/mesh.rs";
     let stale_marker = format!(
         "{}{stale_heartbeats}{}{age_out}{}",
-        stale_pieces[0], stale_pieces[1], stale_pieces[2]
+        const_str(mesh, "STALE_STATE_LEAD"),
+        const_str(mesh, "STALE_STATE_FORGOTTEN"),
+        const_str(mesh, "STALE_STATE_TAIL")
     );
-    let superseded_pieces: Vec<&str> = superseded_template.split("{}").collect();
-    assert_eq!(superseded_pieces.len(), 2, "{superseded_template:?}");
+    let superseded_lead = const_str(mesh, "SUPERSEDED_STATE_LEAD");
+    let superseded_tail = const_str(mesh, "SUPERSEDED_STATE_TAIL");
+    let left_lead = const_str(mesh, "LEFT_STATE_LEAD");
+    let left_tail = const_str(mesh, "LEFT_STATE_TAIL");
     let repl = read(repo_root().join("src/repl/mesh.rs"));
     let no_route_marker = repl
         .split_once("const NO_ROUTE_STATE: &str =")
@@ -1020,12 +1013,6 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         no_route_marker.starts_with("(no route: "),
         "NO_ROUTE_STATE no longer opens the way this test reads it: {no_route_marker:?}"
     );
-    let left_template = string_literals(&fn_body("src/repl/mesh.rs", "left_state"))
-        .into_iter()
-        .next()
-        .expect("left_state formats the left marker");
-    let left_pieces: Vec<&str> = left_template.split("{}").collect();
-    assert_eq!(left_pieces.len(), 2, "{left_template:?}");
 
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
@@ -1035,42 +1022,12 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         .nth(1)
         .and_then(|block| block.split("\n```").next())
         .expect("the `.mesh people list` section opens with a text sample");
-    let header = mesh_table_header("render_peers", "user", 7);
-    assert_eq!(
-        header,
-        [
-            "user",
-            "session",
-            "trust",
-            "hops",
-            "last seen",
-            "state",
-            "hashes"
-        ],
-        "render_peers heads the table differently; update the sample and this test"
-    );
     let table = boxed_table("the `.mesh people list` sample", sample);
-    assert_eq!(table[0], header, "the sample's header:\n{sample}");
-    for cells in &table[1..] {
-        assert!(
-            !cells[5].contains("key changed"),
-            "the key-changed remedy is a line under the table, not a state cell: {sample}"
-        );
-    }
     let footer: Vec<&str> = sample
         .lines()
         .skip_while(|line| !line.starts_with('└'))
         .skip(1)
         .collect();
-    let count_at = footer
-        .iter()
-        .position(|line| line.ends_with(" sessions."))
-        .unwrap_or_else(|| panic!("the sample has no `N users and M sessions` line:\n{sample}"));
-    assert_eq!(
-        footer.len() - count_at,
-        2,
-        "the count line and the help pointer close the sample:\n{sample}"
-    );
     let name_line = repl
         .split_once("const NAME_ADDRESSING_LINE: &str =")
         .and_then(|(_, rest)| rest.split_once(";\n"))
@@ -1080,47 +1037,6 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         !footer.contains(&name_line.as_str()),
         "the name-addressing line moved into the people help:\n{sample}"
     );
-    for line in &footer[..count_at] {
-        let (dest8, _) = line.split_once(" key changed: ").unwrap_or_else(|| {
-            panic!("a line between the table and the count is a key-changed line: {line:?}")
-        });
-        assert!(
-            dest8.len() == 8 && dest8.chars().all(|c| c.is_ascii_hexdigit()),
-            "a key-changed line is led by a dest8: {line:?}"
-        );
-        assert!(
-            table[1..]
-                .iter()
-                .any(|cells| cells[6].ends_with(&format!(" / {dest8}"))),
-            "the key-changed line's dest8 {dest8} is a row of the sample:\n{sample}"
-        );
-    }
-    assert!(
-        count_at > 0,
-        "the sample shows a key-changed line under the table:\n{sample}"
-    );
-    let remedy = string_literals(&fn_body("src/repl/mesh.rs", "key_change_line"))
-        .into_iter()
-        .find(|literal| literal.starts_with("key changed: "))
-        .expect("key_change_line formats the key-changed remedy");
-    let remedy_lead = remedy.split("{}").next().unwrap();
-    let fence = peers_section
-        .split("```text\n")
-        .nth(2)
-        .and_then(|block| block.split("\n```").next())
-        .expect(
-            "the `.mesh people list` section quotes the key-changed line in a second text sample",
-        );
-    assert!(
-        fence.starts_with(&format!("<dest8> {remedy_lead}<new8> <age>; ")),
-        "the quoted key-changed line is led by <dest8> and opens as key_change_line does: {fence:?}"
-    );
-    for line in &footer[..count_at] {
-        assert!(
-            line[9..].starts_with(remedy_lead),
-            "a key-changed line under the sample's table opens as key_change_line does: {line:?}"
-        );
-    }
     struct Row<'a> {
         dest: &'a str,
         identity: &'a str,
@@ -1173,12 +1089,10 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
                 && age_secs(other.age) < age_secs(row.age)
         });
         match row.marker {
-            Some(marker) if marker.starts_with("(superseded by ") => {
+            Some(marker) if marker.starts_with(&superseded_lead) => {
                 let named = format!(
-                    "{}{}{}",
-                    superseded_pieces[0],
-                    successor.map(|s| s.dest).unwrap_or("<none>"),
-                    superseded_pieces[1]
+                    "{superseded_lead}{}{superseded_tail}",
+                    successor.map(|s| s.dest).unwrap_or("<none>")
                 );
                 assert_eq!(
                     marker, named,
@@ -1195,10 +1109,10 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
                     "a no-route row with a successor in view would be superseded: {sample}"
                 );
             }
-            Some(marker) if marker.starts_with(left_pieces[0]) => {
+            Some(marker) if marker.starts_with(&left_lead) => {
                 let age = marker
-                    .strip_prefix(left_pieces[0])
-                    .and_then(|rest| rest.strip_suffix(left_pieces[1]))
+                    .strip_prefix(&left_lead)
+                    .and_then(|rest| rest.strip_suffix(&left_tail))
                     .and_then(|age| age.strip_suffix(" ago"))
                     .unwrap_or_else(|| {
                         panic!("the left marker as left_state formats it: {marker:?}")
@@ -1237,17 +1151,16 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         rows.iter().any(|row| row
             .marker
             .as_ref()
-            .is_some_and(|m| m.starts_with("(superseded by ")))
-            && rows.iter().any(|row| row
-                .marker
-                .as_ref()
-                .is_some_and(|m| m.starts_with("(stale: ")))
+            .is_some_and(|m| m.starts_with(&superseded_lead)))
+            && rows
+                .iter()
+                .any(|row| row.marker.is_some_and(|m| m == stale_marker))
             && rows
                 .iter()
                 .any(|row| row.marker.is_some_and(|m| m == no_route_marker))
             && rows
                 .iter()
-                .any(|row| row.marker.is_some_and(|m| m.starts_with(left_pieces[0]))),
+                .any(|row| row.marker.is_some_and(|m| m.starts_with(&left_lead))),
         "the sample shows one row of each marker:\n{sample}"
     );
 }
@@ -1960,9 +1873,9 @@ fn method_body(path: &str, name: &str) -> String {
 fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats_them() {
     assert_eq!(
         format_fragments(
-            "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. Fix the relay."
+            "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. tail here."
         ),
-        ["Mesh relay", ") is unreachable:", ". Fix the relay."],
+        ["Mesh relay", ") is unreachable:", ". tail here."],
         "format_fragments does not split a literal on its placeholders"
     );
 
@@ -2308,14 +2221,12 @@ fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an
 
 /// `FETCH_REQUEST_TIMEOUT` is 60 s, the wait doc_drift spells in the unanswered-list line
 /// it holds the Commands page to. The const is not re-exported from its private module,
-/// so doc_drift cannot import it and its value is read here.
+/// so doc_drift cannot import it and this test reads its `from_secs` value instead.
 #[test]
 fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
-    let fetch = read(repo_root().join("src/mesh/propagation_fetch.rs"));
-    assert!(
-        fetch.contains(
-            "pub(crate) const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);"
-        ),
+    assert_eq!(
+        const_secs("src/mesh/propagation_fetch.rs", "FETCH_REQUEST_TIMEOUT"),
+        60,
         "the page says `60 s` of the fetch request timeout; reword it, this pin and list_request_lines in src/doc_drift.rs with it"
     );
 }
@@ -2831,22 +2742,6 @@ fn the_config_show_section_quotes_the_node_off_line_and_the_deployment_page_the_
     );
 }
 
-/// The header `render` in `src/repl/mesh.rs` hands `mesh_table`: the `columns` literals
-/// from `first` on.
-fn mesh_table_header(render: &str, first: &str, columns: usize) -> Vec<String> {
-    let header: Vec<String> = string_literals(&fn_body("src/repl/mesh.rs", render))
-        .into_iter()
-        .skip_while(|literal| literal != first)
-        .take(columns)
-        .collect();
-    assert_eq!(
-        header.len(),
-        columns,
-        "{render} no longer heads its table with {first:?}; update the sample and this test"
-    );
-    header
-}
-
 /// The `.mesh on` section quotes the idle line a late relay prints.
 #[test]
 fn the_commands_page_on_section_quotes_the_connect_idle_line() {
@@ -3344,7 +3239,6 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 /// says a route is learned only from an announce heard after this node started.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
-    let Some(wiki) = wiki_dir() else { return };
     let timeout = const_secs("src/mesh/announce.rs", "PATH_REQUEST_TIMEOUT");
     let cause_template = string_literals(&fn_body("src/mesh/message.rs", "unreachable_cause"))
         .into_iter()
@@ -3362,10 +3256,6 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         const_str("src/repl/mesh.rs", "ROUTE_LINE_LEAD"),
         const_str("src/repl/mesh.rs", "ROUTE_LINE_WAIT"),
         const_str("src/repl/mesh.rs", "ROUTE_LINE_TAIL"),
-    );
-    assert!(
-        route_line.starts_with("No route to <dest8> yet; asking the network for one"),
-        "src/repl/mesh.rs's route_request_line no longer opens the way this test quotes: {route_line:?}"
     );
     let route_format = "\"{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}\"";
     assert!(
@@ -3431,6 +3321,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
     );
     let link_timeout = const_secs("src/mesh/request/link.rs", "DEFAULT_LINK_TIMEOUT");
 
+    let Some(wiki) = wiki_dir() else { return };
     let commands = read(wiki.join("Mesh-Commands.md"));
     let status = flat(&section(
         "Mesh-Commands.md",
@@ -6084,9 +5975,13 @@ fn const_str(path: &str, name: &str) -> String {
         .find("\";\n")
         .unwrap_or_else(|| panic!("{path} const {name} does not end with `\";`"));
     let line = &source[start..=start + end];
-    string_literals(line)
-        .pop()
-        .unwrap_or_else(|| panic!("{path} const {name} is not a string literal: {line:?}"))
+    let mut literals = string_literals(line);
+    assert_eq!(
+        literals.len(),
+        1,
+        "{path} const {name} is not one string literal whose declaration ends its line: {line:?}"
+    );
+    literals.pop().unwrap()
 }
 
 /// The content of every code span in `text`, in order. A double-backtick span that wraps
@@ -7807,8 +7702,9 @@ fn the_interfaces_twins_say_which_local_key_is_inert_where() {
 
 /// A first-time reader of `Mesh-Deployment.md` climbs rung 1 and the two-laptop walk
 /// as a client of the host rnsd: the rung is headed `Coyote is a client of your rnsd`,
-/// its label and `reach` row are the ones `reach_line` prints for a local rnsd, with the
-/// `@rns/default` form Linux and Android show, and it says the 4242 listener is on
+/// its `reach` row is `LOOPBACK_REACH_LEAD`, the local rnsd's address and
+/// `LOOPBACK_REACH_TAIL` in the order `reach_line` splices them, the label and row name
+/// the `@rns/default` form Linux and Android show, and it says the 4242 listener is on
 /// loopback, that sessions on this host do not need it, and that other hosts need a
 /// reachable `listen_ip`; the two-laptop walk says it is stage 1 of the mesh test plan,
 /// that both sessions attach over the shared instance with no `private` entry at 4242,
@@ -7833,8 +7729,14 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_type_local()
         .replace("({})", "(<dest8>)")
         .replace("{fresh}", "");
     let reach = format!(
-        "via rnsd at 127.0.0.1:37428{}",
+        "{}127.0.0.1:37428{}",
+        const_str("src/repl/mesh.rs", "LOOPBACK_REACH_LEAD"),
         const_str("src/repl/mesh.rs", "LOOPBACK_REACH_TAIL")
+    );
+    let reach_format = "\"{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}\"";
+    assert!(
+        fn_body("src/repl/mesh.rs", "reach_line").contains(reach_format),
+        "src/repl/mesh.rs's reach_line no longer formats {reach_format}, the order this test splices the two parts in"
     );
 
     let Some(wiki) = wiki_dir() else { return };

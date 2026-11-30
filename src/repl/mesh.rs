@@ -12788,18 +12788,18 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                 // stopped reporting before it connected (a down rnsd reads `Connecting`),
                 // and nothing retries it: whatever the fix, the node must start again.
                 InterfaceState::Unreachable { reason, .. } if status.kind == "local" => format!(
-                    "WARNING: {label} is unreachable ({reason}){LOCAL_UNREACHABLE_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}){LOCAL_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } if status.is_loopback() => {
                     format!(
-                        "WARNING: {label} is unreachable ({reason}){LOOPBACK_UNREACHABLE_WARNING_TAIL}"
+                        "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}){LOOPBACK_UNREACHABLE_WARNING_TAIL}"
                     )
                 }
                 InterfaceState::Unreachable { reason, .. } if status.kind == "lan" => format!(
-                    "WARNING: lan is unreachable ({reason}){LAN_UNREACHABLE_WARNING_TAIL}"
+                    "{WARNING_LEAD}{LAN_WARNING_LABEL}{UNREACHABLE_WARNING_LEAD}{reason}){LAN_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } => format!(
-                    "WARNING: {label} is unreachable ({reason}){RELAY_UNREACHABLE_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}){RELAY_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12808,7 +12808,7 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                             advice: DialAdvice::StartRnsd,
                         }),
                 } => format!(
-                    "WARNING: {label} is not reachable yet: {reason}{START_RNSD_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{NOT_REACHABLE_WARNING_LEAD}{reason}{START_RNSD_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12817,19 +12817,24 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                             advice: DialAdvice::Redialing,
                         }),
                 } => format!(
-                    "WARNING: {label} is not reachable yet: {reason}{REDIALING_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{NOT_REACHABLE_WARNING_LEAD}{reason}{REDIALING_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting { dial_failure: None } => format!(
-                    "WARNING: {label}{CONNECTING_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{CONNECTING_WARNING_TAIL}"
                 ),
                 InterfaceState::Disconnected { reason } => format!(
-                    "WARNING: {label} lost its connection: {reason}{DISCONNECTED_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{LOST_CONNECTION_WARNING_LEAD}{reason}{DISCONNECTED_WARNING_TAIL}"
                 ),
             })
         })
         .collect()
 }
 
+pub(crate) const WARNING_LEAD: &str = "WARNING: ";
+pub(crate) const LAN_WARNING_LABEL: &str = "lan";
+pub(crate) const UNREACHABLE_WARNING_LEAD: &str = " is unreachable (";
+pub(crate) const NOT_REACHABLE_WARNING_LEAD: &str = " is not reachable yet: ";
+pub(crate) const LOST_CONNECTION_WARNING_LEAD: &str = " lost its connection: ";
 pub(crate) const LOCAL_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.";
 pub(crate) const LOOPBACK_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.";
 pub(crate) const LAN_UNREACHABLE_WARNING_TAIL: &str =
@@ -12976,15 +12981,7 @@ fn render_peers(
             PeerRow::DenyOnly(..) | PeerRow::MarkedOnly(..) => None,
         })
         .collect();
-    let mut table = mesh_table(&[
-        "user",
-        "session",
-        "trust",
-        "hops",
-        "last seen",
-        "state",
-        "hashes",
-    ]);
+    let mut table = mesh_table(&PEERS_TABLE_HEADER);
     if let Some(hops) = table.column_mut(3) {
         hops.set_cell_alignment(comfy_table::CellAlignment::Right);
     }
@@ -13119,7 +13116,7 @@ fn render_peers(
     lines.push(format!(
         "{} and {}.",
         plural(users, "user", "users"),
-        plural(rows.len(), "session", SESSIONS_WORD)
+        plural(rows.len(), SESSION_WORD, SESSIONS_WORD)
     ));
     lines.push(PEOPLE_HELP_POINTER.to_string());
     NoticeText::default()
@@ -13127,6 +13124,17 @@ fn render_peers(
         .frame(format!("\n{}", lines.join("\n")))
 }
 
+pub(crate) const PEERS_TABLE_HEADER: [&str; 7] = [
+    "user",
+    "session",
+    "trust",
+    "hops",
+    "last seen",
+    "state",
+    "hashes",
+];
+/// The singular the people list's count line ends on for one session.
+pub(crate) const SESSION_WORD: &str = "session";
 /// The plural the people list's count line ends on, before its full stop.
 pub(crate) const SESSIONS_WORD: &str = "sessions";
 /// The sentence `help_pointer("people", "the columns, states and names")` renders;
@@ -13467,18 +13475,24 @@ mod peers_you_tests {
 fn row_state(peer: &PeerRecord, successor: Option<&PeerRecord>, now: SystemTime) -> Option<String> {
     if let Some(successor) = successor {
         return Some(format!(
-            "(superseded by {}: same user announced a new session)",
+            "{SUPERSEDED_STATE_LEAD}{}{SUPERSEDED_STATE_TAIL}",
             short(&successor.destination_hash)
         ));
     }
     peer.is_stale(now).then(|| {
         format!(
-            "(stale: no announce for {} heartbeats; forgotten after {})",
+            "{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}",
             PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS,
             period_text(PEER_TTL)
         )
     })
 }
+
+pub(crate) const SUPERSEDED_STATE_LEAD: &str = "(superseded by ";
+pub(crate) const SUPERSEDED_STATE_TAIL: &str = ": same user announced a new session)";
+pub(crate) const STALE_STATE_LEAD: &str = "(stale: no announce for ";
+pub(crate) const STALE_STATE_FORGOTTEN: &str = " heartbeats; forgotten after ";
+pub(crate) const STALE_STATE_TAIL: &str = ")";
 
 /// The `state` of a heard row with no route: the transport holds no path to it, the last
 /// link to it failed, or it is a session of yours that has gone. It outranks `stale`,
@@ -13494,10 +13508,13 @@ const NO_ROUTE_STATE: &str = "(no route: no path, its link failed or its session
 /// next announce lifts it, and so does any other request the instance makes over a link.
 fn left_state(now: SystemTime, left_at: SystemTime) -> String {
     format!(
-        "(left {}: it said it was leaving the mesh)",
+        "{LEFT_STATE_LEAD}{}{LEFT_STATE_TAIL}",
         age_text(now, left_at)
     )
 }
+
+pub(crate) const LEFT_STATE_LEAD: &str = "(left ";
+pub(crate) const LEFT_STATE_TAIL: &str = ": it said it was leaving the mesh)";
 
 /// What `.mesh people list` puts after a session of yours on this computer that has
 /// stopped or whose process has gone, while the instance registry still keeps its row.
@@ -13723,13 +13740,15 @@ fn key_change_line(
         )
     };
     format!(
-        "key changed: announced under the key of user {} {}; {standing} {}. If they changed their key, verify out of band, then {trust}; otherwise .mesh access block user {}; {old_key}",
+        "{KEY_CHANGED_LEAD}{} {}; {standing} {}. If they changed their key, verify out of band, then {trust}; otherwise .mesh access block user {}; {old_key}",
         short(&mark.change.seen_identity),
         age_text(now, mark.change.at),
         short(bound_identity),
         mark.change.seen_identity,
     )
 }
+
+pub(crate) const KEY_CHANGED_LEAD: &str = "key changed: announced under the key of user ";
 
 /// The cached requests to be trusted, each row naming the session `<user> / <session>`
 /// with the hashes last, then one line per user whose requests the rate limit dropped
