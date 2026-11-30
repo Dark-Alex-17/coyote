@@ -150,10 +150,11 @@ fn attribute_set_on(root: &Path, paths: Vec<u8>) -> BTreeSet<String> {
         "git check-attr reported {} fields for {paths_count} paths, expected {expected}",
         fields.len()
     );
-    fields
-        .chunks_exact(3)
-        .filter(|triple| triple[2] == b"set")
-        .map(|triple| String::from_utf8(triple[0].to_vec()).expect("git paths are UTF-8"))
+    let (triples, _) = fields.as_chunks::<3>();
+    triples
+        .iter()
+        .filter(|[_, _, state]| *state == b"set")
+        .map(|[path, _, _]| String::from_utf8(path.to_vec()).expect("git paths are UTF-8"))
         .collect()
 }
 
