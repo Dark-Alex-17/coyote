@@ -16,9 +16,12 @@
 //! rendered here the way the container's entrypoint renders it, through the shared
 //! checks at the end of this file.
 
+use std::env;
+use std::ffi::OsString;
 use std::fs;
+use std::path::PathBuf;
 
-use super::repo;
+use super::{repo, script};
 
 /// The end of every refusal of a config that cannot serve Coyote.
 macro_rules! would_not_serve_tail {
@@ -2238,6 +2241,42 @@ pub const CASES: &[RelayCase] = &[
     },
 ];
 
+/// The interpreter the relay rows and the sh side of the script comparisons run under:
+/// `COYOTE_TEST_BASH` when set, so a run can pin a particular bash, else the `bash` on
+/// PATH.
+pub fn rows_bash() -> Option<PathBuf> {
+    bash_from(env::var_os("COYOTE_TEST_BASH"))
+}
+
+/// The interpreter `pinned`, a value of `COYOTE_TEST_BASH`, selects: that path when it is
+/// set and not empty (it must be a file), else the `bash` on PATH. `None`, after printing
+/// `skipping:`, when it is unset or empty and there is no bash on PATH.
+pub fn bash_from(pinned: Option<OsString>) -> Option<PathBuf> {
+    match pinned.filter(|path| !path.is_empty()) {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            assert!(
+                path.is_file(),
+                "COYOTE_TEST_BASH is {}, which is {}",
+                path.display(),
+                if path.exists() {
+                    "not a file"
+                } else {
+                    "not there"
+                }
+            );
+            Some(path)
+        }
+        None => {
+            let bash = script::bash();
+            if bash.is_none() {
+                eprintln!("skipping: no `bash` on PATH");
+            }
+            bash
+        }
+    }
+}
+
 /// `scripts/reticulum.config.tmpl` as checked out, CRLF and all: [`render_template`]
 /// strips the CR as the entrypoint does.
 pub fn reticulum_template() -> String {
@@ -2245,13 +2284,13 @@ pub fn reticulum_template() -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// `template` rendered as the awk in `scripts/docker-entrypoint.sh` (lines 105-111)
-/// renders it: one trailing CR stripped from each line; a line that is exactly
-/// `#@if lan` or `#@if relay` starts skipping unless that switch is on, and `#@end`
-/// stops it, the marker lines never printed; `@RELAY_HOST@` then `@RELAY_PORT@` are
-/// replaced in every printed line, and each printed line ends with `\n` as awk's
-/// `print` ends it. As in the entrypoint, the relay switch is on when `relay_host` is
-/// not empty.
+/// `template` rendered as the awk program in `render_config` in
+/// `scripts/docker-entrypoint.sh` (lines 105-111) renders it: one trailing CR stripped
+/// from each line; a line that is exactly `#@if lan` or `#@if relay` starts skipping
+/// unless that switch is on, and `#@end` stops it, the marker lines never printed;
+/// `@RELAY_HOST@` then `@RELAY_PORT@` are replaced in every printed line, and each
+/// printed line ends with `\n` as awk's `print` ends it. As in the entrypoint, the relay
+/// switch is on when `relay_host` is not empty.
 pub fn render_template(template: &str, lan: bool, relay_host: &str, relay_port: &str) -> String {
     for value in [relay_host, relay_port] {
         assert!(

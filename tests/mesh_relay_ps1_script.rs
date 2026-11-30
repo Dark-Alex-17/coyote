@@ -23,11 +23,14 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use support::relay_cases::rows_bash;
 use support::relay_cases::{
     BLANK, CASES, Entries, Ps1Flags, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
     assert_heartbeat_block_matches_the_template, assert_matches_the_template,
-    assert_no_announce_rate_setting, assert_the_listener_predicate_judges_its_table, config_keys,
-    misadvertises_the_listener, sessions_comment,
+    assert_no_announce_rate_setting, assert_same_lines,
+    assert_the_listener_predicate_judges_its_table, config_keys, misadvertises_the_listener,
+    render_template, reticulum_template, sessions_comment,
 };
 use support::script::{stand_in_file_name, write_echo_command};
 
@@ -1227,12 +1230,99 @@ fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate
     }
 }
 
-/// The ps1 writes the config the bash script writes, byte for byte after the first line,
-/// which names the script that wrote it, with and without a relay.
+/// The template the configs are held to, rendered as the entrypoint renders it: the
+/// `#@if lan` block is the AutoInterface stanza with its comment and the blank line after
+/// it, and lan=0 renders the lan=1 text without exactly that; the Team Relay stanza
+/// appears, host and port filled in, only for a relay host; no marker or placeholder is
+/// left in a render; and a CRLF checkout renders the same text.
+#[test]
+fn the_template_renders_the_lan_and_relay_blocks_as_the_entrypoint_does() {
+    let template = reticulum_template();
+    for (host, port) in [("", ""), ("relay.example", "4242")] {
+        let lan = render_template(&template, true, host, port);
+        let no_lan = render_template(&template, false, host, port);
+        let lan_lines: Vec<&str> = lan.split_inclusive('\n').collect();
+        let no_lan_lines: Vec<&str> = no_lan.split_inclusive('\n').collect();
+        let at = lan_lines
+            .iter()
+            .zip(&no_lan_lines)
+            .take_while(|(with, without)| with == without)
+            .count();
+        let removed = lan_lines.len().saturating_sub(no_lan_lines.len());
+        let lan_only = "lan=0 must drop the AutoInterface stanza, its comment and the blank line after it, and nothing else first";
+        let (Some(dropped), Some(after)) = (
+            lan_lines.get(at..at + removed),
+            lan_lines.get(at + removed..),
+        ) else {
+            panic!(
+                "relay {host:?}: {lan_only}, but the lan=0 render parts from the lan=1 render at line {} of {}, {removed} lines short:\n{no_lan}",
+                at + 1,
+                lan_lines.len()
+            );
+        };
+        let stanza: Vec<&str> = dropped.iter().map(|line| line.trim()).collect();
+        assert!(
+            matches!(
+                stanza.as_slice(),
+                [comment, "[[Coyote Local]]", "type = AutoInterface", "enabled = Yes", ""]
+                    if comment.starts_with('#')
+            ),
+            "relay {host:?}: {lan_only}: {stanza:?}"
+        );
+        assert_same_lines(
+            &no_lan_lines,
+            &[&lan_lines[..at], after].concat(),
+            &format!(
+                "relay {host:?}: the lan=0 render against the lan=1 render minus the LAN stanza"
+            ),
+        );
+        for (render, which) in [(&lan, "lan=1"), (&no_lan, "lan=0")] {
+            assert!(
+                !render.contains("@RELAY_") && !render.contains("#@"),
+                "the {which} render for relay {host:?} keeps a placeholder or a marker line:\n{render}"
+            );
+            if host.is_empty() {
+                assert!(
+                    !render.contains("[[Team Relay]]"),
+                    "the {which} render without a relay has a Team Relay stanza:\n{render}"
+                );
+            } else {
+                for needle in [
+                    "  [[Team Relay]]\n",
+                    "    target_host = relay.example\n",
+                    "    target_port = 4242\n",
+                ] {
+                    assert!(
+                        render.contains(needle),
+                        "the {which} render for relay.example:4242 lacks {needle:?}:\n{render}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        render_template(
+            &template.replace('\n', "\r\n"),
+            true,
+            "relay.example",
+            "4242"
+        ),
+        render_template(&template, true, "relay.example", "4242"),
+        "a CRLF checkout of the template renders a different config"
+    );
+}
+
+/// The config the ps1 writes is, byte for byte after the first line (which names the
+/// script that wrote it), what `config_text` in `scripts/mesh-relay.sh` prints, with and
+/// without a relay; the sh's `write_config` writes that output verbatim
+/// (`config_text > "$TMP_FILE"`). Unix only because the sh side needs a bash; on Windows
+/// the ps1 executor still holds the real script's config to the template.
 #[cfg(unix)]
 #[test]
 fn the_ps1_writes_the_config_the_sh_writes_but_for_the_first_line() {
-    let bash = bash_or_skip!();
+    let Some(bash) = rows_bash() else {
+        return;
+    };
     let plain = ps1_rows(
         "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone",
     );
@@ -1263,7 +1353,7 @@ fn the_ps1_writes_the_config_the_sh_writes_but_for_the_first_line() {
             sh_first.replace("mesh-relay.sh", "mesh-relay.ps1"),
             "{name}: the first lines differ in more than the script's name"
         );
-        support::relay_cases::assert_same_lines(
+        assert_same_lines(
             &ps1_rest.split_inclusive('\n').collect::<Vec<_>>(),
             &sh_rest.split_inclusive('\n').collect::<Vec<_>>(),
             &format!("{name}: the ps1 config after line 1 against the sh config's"),
@@ -1447,6 +1537,12 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                         && !text.contains("relay.example"),
                     "{}\n{text}",
                     outcome.stdout
+                );
+                assert_matches_the_template(
+                    &text,
+                    "other.example",
+                    "5000",
+                    "replaced relay config",
                 );
             }
             "relay-existing" => {}

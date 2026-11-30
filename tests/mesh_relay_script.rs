@@ -33,8 +33,9 @@ use support::{
         PROPAGATION_NODE_POINTER, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
         assert_heartbeat_block_matches_the_template, assert_matches_the_template,
         assert_no_announce_rate_setting, assert_same_lines,
-        assert_the_listener_predicate_judges_its_table, config_keys, misadvertises_the_listener,
-        render_template, reticulum_template, sessions_comment,
+        assert_the_listener_predicate_judges_its_table, bash_from, config_keys,
+        misadvertises_the_listener, render_template, reticulum_template, rows_bash,
+        sessions_comment,
     },
     script::{self, current_uid, on_path, run, running_as_root},
 };
@@ -230,41 +231,6 @@ fn row<'a>(outcomes: &'a [Outcome], name: &str) -> Option<&'a Outcome> {
     }
     let found = outcomes.iter().find(|outcome| outcome.case.name == name);
     Some(found.unwrap_or_else(|| panic!("no row {name}")))
-}
-
-/// The interpreter every test in this file runs the script under: `COYOTE_TEST_BASH`
-/// when set, so a run can pin a particular bash, else the `bash` on PATH.
-fn rows_bash() -> Option<PathBuf> {
-    bash_from(env::var_os("COYOTE_TEST_BASH"))
-}
-
-/// The interpreter `pinned`, a value of `COYOTE_TEST_BASH`, selects: that path when it is
-/// set and not empty (it must be a file), else the `bash` on PATH. `None`, after printing
-/// `skipping:`, when it is unset or empty and there is no bash on PATH.
-fn bash_from(pinned: Option<OsString>) -> Option<PathBuf> {
-    match pinned.filter(|path| !path.is_empty()) {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            assert!(
-                path.is_file(),
-                "COYOTE_TEST_BASH is {}, which is {}",
-                path.display(),
-                if path.exists() {
-                    "not a file"
-                } else {
-                    "not there"
-                }
-            );
-            Some(path)
-        }
-        None => {
-            let bash = script::bash();
-            if bash.is_none() {
-                eprintln!("skipping: no `bash` on PATH");
-            }
-            bash
-        }
-    }
 }
 
 /// `rows_bash()`, or `skipping:` printed and the test returned.
@@ -676,78 +642,68 @@ fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate
     }
 }
 
-/// The template the configs are held to, rendered as the entrypoint renders it: the
-/// `#@if lan` block is the AutoInterface stanza with its comment and the blank line after
-/// it, and lan=0 renders the lan=1 text without exactly that; the Team Relay stanza
-/// appears, host and port filled in, only for a relay host; no marker or placeholder is
-/// left in a render; and a CRLF checkout renders the same text.
+/// The awk program `render_config` in `scripts/docker-entrypoint.sh` renders the
+/// template with: the single-quoted text after `awk -v lan=`, up to the `' "$template"`
+/// that closes it.
+fn entrypoint_awk_program() -> String {
+    let path = repo_root().join("scripts").join("docker-entrypoint.sh");
+    let script = fs::read_to_string(&path).unwrap();
+    let not_found = |what: &str| -> ! {
+        panic!(
+            "{}: no {what}, so the awk program render_config renders the template with cannot be cut out",
+            path.display()
+        )
+    };
+    let body = &script[script
+        .find("render_config() {")
+        .unwrap_or_else(|| not_found("`render_config() {`"))..];
+    let call = &body[body
+        .find("awk -v lan=")
+        .unwrap_or_else(|| not_found("`awk -v lan=` in render_config"))..];
+    let start = call
+        .find('\'')
+        .unwrap_or_else(|| not_found("single quote opening the awk program"))
+        + 1;
+    let len = call[start..]
+        .find("' \"$template\"")
+        .unwrap_or_else(|| not_found("`' \"$template\"` closing the awk program"));
+    call[start..start + len].to_string()
+}
+
+/// `render_template` is a port of the entrypoint's awk program, so the two must render
+/// the checked-out template to the same lines for each of lan and relay on and off.
 #[test]
-fn the_template_renders_the_lan_and_relay_blocks_as_the_entrypoint_does() {
+fn the_template_render_matches_the_entrypoint_awk_program() {
+    let program = entrypoint_awk_program();
+    let template_path = repo_root().join("scripts").join("reticulum.config.tmpl");
     let template = reticulum_template();
-    for (host, port) in [("", ""), ("relay.example", "4242")] {
-        let lan = render_template(&template, true, host, port);
-        let no_lan = render_template(&template, false, host, port);
-        let lan_lines: Vec<&str> = lan.split_inclusive('\n').collect();
-        let no_lan_lines: Vec<&str> = no_lan.split_inclusive('\n').collect();
-        let at = lan_lines
-            .iter()
-            .zip(&no_lan_lines)
-            .take_while(|(with, without)| with == without)
-            .count();
-        let removed = lan_lines.len().saturating_sub(no_lan_lines.len());
-        let stanza: Vec<&str> = lan_lines[at..at + removed]
-            .iter()
-            .map(|line| line.trim())
-            .collect();
-        assert!(
-            matches!(
-                stanza.as_slice(),
-                [comment, "[[Coyote Local]]", "type = AutoInterface", "enabled = Yes", ""]
-                    if comment.starts_with('#')
-            ),
-            "relay {host:?}: lan=0 must drop the AutoInterface stanza, its comment and the blank line after it, and nothing else first: {stanza:?}"
-        );
-        assert_same_lines(
-            &no_lan_lines,
-            &[&lan_lines[..at], &lan_lines[at + removed..]].concat(),
-            &format!(
-                "relay {host:?}: the lan=0 render against the lan=1 render minus the LAN stanza"
-            ),
-        );
-        for (render, which) in [(&lan, "lan=1"), (&no_lan, "lan=0")] {
+    for lan in [false, true] {
+        for (host, port) in [("", ""), ("relay.example", "4242")] {
+            let relay = !host.is_empty();
+            let output = Command::new("awk")
+                .args(["-v", &format!("lan={}", u8::from(lan))])
+                .args(["-v", &format!("relay={}", u8::from(relay))])
+                .args(["-v", &format!("host={host}")])
+                .args(["-v", &format!("port={port}")])
+                .arg(&program)
+                .arg(&template_path)
+                .output()
+                .expect("spawn awk");
+            let what = format!("lan={} relay={}", u8::from(lan), u8::from(relay));
             assert!(
-                !render.contains("@RELAY_") && !render.contains("#@"),
-                "the {which} render for relay {host:?} keeps a placeholder or a marker line:\n{render}"
+                output.status.success(),
+                "{what}: the entrypoint's awk program failed: {}",
+                String::from_utf8_lossy(&output.stderr)
             );
-            if host.is_empty() {
-                assert!(
-                    !render.contains("[[Team Relay]]"),
-                    "the {which} render without a relay has a Team Relay stanza:\n{render}"
-                );
-            } else {
-                for needle in [
-                    "  [[Team Relay]]\n",
-                    "    target_host = relay.example\n",
-                    "    target_port = 4242\n",
-                ] {
-                    assert!(
-                        render.contains(needle),
-                        "the {which} render for relay.example:4242 lacks {needle:?}:\n{render}"
-                    );
-                }
-            }
+            let awk = String::from_utf8(output.stdout).unwrap();
+            let rendered = render_template(&template, lan, host, port);
+            assert_same_lines(
+                &rendered.split_inclusive('\n').collect::<Vec<_>>(),
+                &awk.split_inclusive('\n').collect::<Vec<_>>(),
+                &format!("{what}: render_template against the entrypoint's awk program"),
+            );
         }
     }
-    assert_eq!(
-        render_template(
-            &template.replace('\n', "\r\n"),
-            true,
-            "relay.example",
-            "4242"
-        ),
-        render_template(&template, true, "relay.example", "4242"),
-        "a CRLF checkout of the template renders a different config"
-    );
 }
 
 /// A reader whose host already has a hand-written Reticulum config is told to merge the
@@ -1111,6 +1067,12 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                         && !text.contains("relay.example"),
                     "{}\n{text}",
                     outcome.stdout
+                );
+                assert_matches_the_template(
+                    &text,
+                    "other.example",
+                    "5000",
+                    "replaced relay config",
                 );
             }
             "relay-existing" => {}

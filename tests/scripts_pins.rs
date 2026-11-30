@@ -788,6 +788,10 @@ fn relay_scripts_are_config_twins_and_copy_the_propagation_node_comment() {
                 "{name} config text lacks {needle:?}"
             );
         }
+        assert!(
+            !script.contains("share_instance = No"),
+            "{name} must not write `share_instance = No`: rnstatus, rnpath, Sideband and NomadNet on the host attach to the shared instance"
+        );
     }
 
     // One firewall sentence, up to the per-OS tail.
