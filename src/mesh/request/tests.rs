@@ -470,7 +470,7 @@ pub(crate) mod network {
     use crate::mesh::test_support::{
         Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, POLL, TempDir, TestNode,
         TestNodeAttempt, TrustList, contains_bytes, loopback_relay, map, mesh_paths,
-        snapshot_fixture, started_runtime, t_epoch, wait_until,
+        private_config, snapshot_fixture, started_runtime, t_epoch, wait_until,
     };
     use crate::mesh::trust::{
         IdentityStanding, InstancePresence, Rule, ServedBy, TRUST_FILE_VERSION, TrustChange,
@@ -1484,18 +1484,17 @@ pub(crate) mod network {
                 Responder::listen(recorder_b.clone(), TcpServer::DEFAULT_CLIENT_MTU).await;
             let mut b_announces = responder.transport.recv_announces().await;
 
-            let trusted = trust(&responder);
-            let TestNodeAttempt {
-                tmp,
-                session: _session,
-                result,
-            } = TestNode::new(tag)
-                .private(responder.port)
-                .adjust(configure)
-                .prepare(move |paths| trusted.write(&paths.config_dir))
-                .try_start()
-                .await;
-            let node_a = result.unwrap();
+            let tmp = TempDir::new(tag);
+            let paths = mesh_paths(&tmp);
+            trust(&responder).write(&paths.config_dir);
+            let mut config = private_config(responder.port);
+            configure(&mut config);
+            let mut session = Session::default();
+            let node_a = TestNode::untagged()
+                .config(config)
+                .start_in(&tmp, &mut session)
+                .await
+                .unwrap();
             let recorder_a = Arc::new(Recorder::default());
             let a_hash = node_a.destination_hash().await;
             let a_desc = loop {

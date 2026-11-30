@@ -1708,7 +1708,6 @@ pub(crate) fn notified_slot() -> (Arc<MeshSlot>, Arc<RecordingSink>) {
     (slot, notifier)
 }
 
-#[cfg(unix)]
 type PrepareDirs = Box<dyn FnOnce(&MeshPaths) + Send>;
 
 /// A node a test starts under a fresh `TempDir` laid out by `mesh_paths`, with function
@@ -1721,7 +1720,6 @@ pub(crate) struct TestNode {
     config: MeshConfig,
     function_calling: bool,
     options: NodeOptions,
-    #[cfg(unix)]
     prepare: Option<PrepareDirs>,
     #[cfg(unix)]
     installed: bool,
@@ -1767,7 +1765,6 @@ impl TestNode {
             },
             function_calling: true,
             options: NodeOptions::default(),
-            #[cfg(unix)]
             prepare: None,
             #[cfg(unix)]
             installed: false,
@@ -1843,22 +1840,25 @@ impl TestNode {
         self
     }
 
-    /// Writes into the node's dirs just before the start, for a test that starts on
-    /// files left by an earlier run.
+    /// Writes into the node's dirs once they exist and before its `Session` is made,
+    /// for a test that starts on files left by an earlier run.
     #[cfg(unix)]
     pub(crate) fn prepare(mut self, prepare: impl FnOnce(&MeshPaths) + Send + 'static) -> Self {
         self.prepare = Some(Box::new(prepare));
         self
     }
 
-    pub(crate) async fn try_start(self) -> TestNodeAttempt {
+    pub(crate) async fn try_start(mut self) -> TestNodeAttempt {
         let tmp = TempDir::new(
             self.tag
                 .as_deref()
-                .expect("an untagged TestNode starts through start_in, not try_start"),
+                .expect("an untagged TestNode starts through start_in, not try_start or start"),
         );
+        if let Some(prepare) = self.prepare.take() {
+            prepare(&mesh_paths(&tmp));
+        }
         let mut session = Session::default();
-        let result = self.start_in(&tmp, &mut session).await;
+        let result = self.launch(&tmp, &mut session).await;
         TestNodeAttempt {
             result,
             session,
@@ -1867,16 +1867,28 @@ impl TestNode {
     }
 
     /// Starts on a `TempDir` and `Session` the test keeps, for a node that shares or
-    /// reuses them.
+    /// reuses them. A `prepare` hook runs first.
+    #[cfg(unix)]
     pub(crate) async fn start_in(
+        mut self,
+        tmp: &TempDir,
+        session: &mut Session,
+    ) -> anyhow::Result<Arc<MeshRuntime>> {
+        assert!(
+            self.tag.is_none(),
+            "a tagged TestNode starts through try_start or start, not start_in"
+        );
+        if let Some(prepare) = self.prepare.take() {
+            prepare(&mesh_paths(tmp));
+        }
+        self.launch(tmp, session).await
+    }
+
+    async fn launch(
         self,
         tmp: &TempDir,
         session: &mut Session,
     ) -> anyhow::Result<Arc<MeshRuntime>> {
-        #[cfg(unix)]
-        if let Some(prepare) = self.prepare {
-            prepare(&mesh_paths(tmp));
-        }
         MeshRuntime::start(
             &self.config,
             self.function_calling,

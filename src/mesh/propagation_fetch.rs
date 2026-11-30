@@ -6058,8 +6058,8 @@ mod tests {
             let b_id = transport_identity_of(&b);
             TrustList::default()
                 .identity(&identity_hex(&b_id), true)
-                .write(&tmp.path.join("config"));
-            persist_propagation_node(&tmp.path.join("cache"), fake.listener.desc);
+                .write(&mesh_paths(&tmp).config_dir);
+            persist_propagation_node(&mesh_paths(&tmp).cache_dir, fake.listener.desc);
             let start = || async {
                 let runtime = TestNode::untagged()
                     .private(fake.listener.port)

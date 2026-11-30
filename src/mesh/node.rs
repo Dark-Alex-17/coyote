@@ -16812,21 +16812,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_fails_naming_unreachable_private_relay() {
         let port = closed_port().await;
-        let TestNodeAttempt {
-            tmp,
-            session,
-            result,
-        } = TestNode::new("node-unreachable")
+        let tmp = TempDir::new("node-unreachable");
+        let cache_dir = mesh_paths(&tmp).cache_dir;
+        let mut session = Session::default();
+
+        let err = TestNode::untagged()
             .private(port)
             .options(NodeOptions {
                 connect_timeout: Duration::from_millis(300),
                 ..NodeOptions::default()
             })
-            .try_start()
-            .await;
-        let cache_dir = mesh_paths(&tmp).cache_dir;
-
-        let err = result
+            .start_in(&tmp, &mut session)
+            .await
             .err()
             .expect("a closed relay port must be refused")
             .to_string();
@@ -17373,8 +17370,7 @@ mod tests {
             tmp: _tmp,
             session: _session,
             runtime,
-            slot,
-            notifier,
+            ..
         } = TestNode::new("node-local-present")
             .local(local_entry(port))
             .options(short_connect())
@@ -17394,7 +17390,10 @@ mod tests {
             "the transport is attached to the shared instance"
         );
 
+        let slot = Arc::new(MeshSlot::default());
         let hooks = RecordingHookSink::attach(&slot.hooks());
+        let notifier = Arc::new(RecordingSink::default());
+        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
         slot.install(runtime.clone()).unwrap();
         let envs = one_fire(&hooks, HookEvent::MeshStarted);
         assert_eq!(env_value(&envs, "COYOTE_MESH_INTERFACES"), Some("local"));
@@ -17633,6 +17632,8 @@ mod tests {
         let endpoint = local_endpoint(port);
         let label = format!("local rnsd at {endpoint}");
         let (relay, relay_handle, _) = loopback_relay().await;
+        let tmp = TempDir::new("node-local-listens-during-start");
+        let mut session = Session::default();
         let started = tokio::time::Instant::now();
         let (stub_up, late_stub) = tokio::sync::oneshot::channel();
         {
@@ -17643,20 +17644,16 @@ mod tests {
             });
         }
 
-        let TestNodeAttempt {
-            tmp: _tmp,
-            session: _session,
-            result,
-        } = TestNode::new("node-local-listens-during-start")
+        let runtime = TestNode::untagged()
             .private(relay.port())
             .local(local_entry(port))
             .options(NodeOptions {
                 connect_timeout: Duration::from_secs(10),
                 ..NodeOptions::default()
             })
-            .try_start()
-            .await;
-        let runtime = result.unwrap();
+            .start_in(&tmp, &mut session)
+            .await
+            .unwrap();
 
         assert_eq!(
             states_of(&runtime),
@@ -17840,22 +17837,19 @@ mod tests {
 
         install_log_collector();
         let connect_timeout = Duration::from_secs(60);
+        let tmp = TempDir::new("node-local-dialing-bound");
         let port = closed_port().await;
         let endpoint = local_endpoint(port);
+        let mut session = Session::default();
         let started_at = tokio::time::Instant::now();
-        let TestNodeAttempt {
-            tmp: _tmp,
-            session: _session,
-            result,
-        } = TestNode::new("node-local-dialing-bound")
+        let err = TestNode::untagged()
             .local(local_entry(port))
             .options(NodeOptions {
                 connect_timeout,
                 ..NodeOptions::default()
             })
-            .try_start()
-            .await;
-        let err = result
+            .start_in(&tmp, &mut session)
+            .await
             .err()
             .expect("a local rnsd that refuses every dial must be refused")
             .to_string();
@@ -18781,8 +18775,7 @@ mod tests {
             tmp: _tmp,
             session: _session,
             runtime,
-            slot,
-            notifier,
+            ..
         } = TestNode::new("node-started-connected-only")
             .private(relay.port())
             .private(held)
@@ -18790,7 +18783,10 @@ mod tests {
             .start()
             .await;
         assert_eq!(runtime.interface_kinds(), vec!["private"]);
+        let slot = Arc::new(MeshSlot::default());
         let hooks = RecordingHookSink::attach(&slot.hooks());
+        let notifier = Arc::new(RecordingSink::default());
+        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
         slot.install(runtime.clone()).unwrap();
 
         let envs = one_fire(&hooks, HookEvent::MeshStarted);
@@ -18879,18 +18875,16 @@ mod tests {
         let (relay, relay_handle, _) = loopback_relay().await;
         let closed = closed_port().await;
         let refused_label = format!("private 127.0.0.3:{closed}");
+        let tmp = TempDir::new("node-degraded-warn");
+        let mut session = Session::default();
         let before = warn_snapshot().len();
-        let TestNodeAttempt {
-            tmp: _tmp,
-            session: _session,
-            result,
-        } = TestNode::new("node-degraded-warn")
+        let runtime = TestNode::untagged()
             .private(relay.port())
             .private_on("127.0.0.3", closed)
             .options(short_connect())
-            .try_start()
-            .await;
-        let runtime = result.unwrap();
+            .start_in(&tmp, &mut session)
+            .await
+            .unwrap();
         let during: Vec<String> = warn_snapshot().into_iter().skip(before).collect();
 
         let states = states_of(&runtime);
@@ -19680,18 +19674,18 @@ mod tests {
             options: NodeOptions,
             watched: bool,
         ) -> Self {
-            let TestNodeHandle {
-                runtime,
-                slot,
-                notifier,
-                session: _session,
+            let TestNodeAttempt {
                 tmp,
+                session: _session,
+                result,
             } = TestNode::new(tag)
                 .config(config)
                 .options(options)
-                .start()
+                .try_start()
                 .await;
+            let runtime = result.unwrap();
             let hash = runtime.destination_hash().await;
+            let (slot, notifier) = notified_slot();
             if watched {
                 slot.install(runtime.clone()).unwrap();
             }
@@ -22112,10 +22106,11 @@ mod tests {
             port: u16,
             configured: &[String],
         ) -> Arc<MeshRuntime> {
+            let mut config = private_config(port);
+            config.propagation_nodes = configured.to_vec();
             let mut session = Session::default();
             TestNode::untagged()
-                .private(port)
-                .adjust(|config| config.propagation_nodes = configured.to_vec())
+                .config(config)
                 .start_in(tmp, &mut session)
                 .await
                 .unwrap()
@@ -22848,7 +22843,7 @@ mod tests {
         use crate::mesh::trust::{IdentityStanding, SELF_TRUST_LABEL};
         use std::fs;
 
-        async fn start_in(tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
+        async fn start_under(tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
             TestNode::untagged()
                 .private(port)
                 .start_in(tmp, &mut Session::default())
@@ -22877,8 +22872,8 @@ mod tests {
         async fn two_sessions_on_a_fresh_config_dir_answer_each_other_with_no_trust_command() {
             let relay = TransportRelay::start().await;
             let tmp = TempDir::new("node-self-trust-fresh");
-            let a = start_in(&tmp, relay.port).await;
-            let b = start_in(&tmp, relay.port).await;
+            let a = start_under(&tmp, relay.port).await;
+            let b = start_under(&tmp, relay.port).await;
             let (slot_a, slot_b) = (installed(&a), installed(&b));
             assert_eq!(a.fingerprint(), b.fingerprint());
             assert!(!a.self_trust_seeded_on_upgrade());
@@ -22912,8 +22907,8 @@ mod tests {
         async fn blocking_one_own_instance_refuses_it_while_the_other_is_served() {
             let relay = TransportRelay::start().await;
             let tmp = TempDir::new("node-self-trust-block");
-            let a = start_in(&tmp, relay.port).await;
-            let b = start_in(&tmp, relay.port).await;
+            let a = start_under(&tmp, relay.port).await;
+            let b = start_under(&tmp, relay.port).await;
             let (slot_a, slot_b) = (installed(&a), installed(&b));
             wait_for_peer(&a, &b.current_destination_hash()).await;
             wait_for_peer(&b, &a.current_destination_hash()).await;
@@ -22949,7 +22944,7 @@ mod tests {
                 .map(|key| identity::fingerprint(&key))
                 .unwrap();
 
-            let first = start_in(&tmp, addr.port()).await;
+            let first = start_under(&tmp, addr.port()).await;
             assert!(first.self_trust_seeded_on_upgrade());
             assert_eq!(
                 first.trust().identity_standing(&identity),
@@ -22959,7 +22954,7 @@ mod tests {
             );
             first.shutdown().await.unwrap();
 
-            let second = start_in(&tmp, addr.port()).await;
+            let second = start_under(&tmp, addr.port()).await;
             assert!(!second.self_trust_seeded_on_upgrade());
             second.shutdown().await.unwrap();
             relay_handle.abort();
@@ -23369,22 +23364,21 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_refused_start_writes_no_own_grant_and_no_marker() {
             let port = closed_port().await;
-            let TestNodeAttempt {
-                tmp,
-                session: _session,
-                result,
-            } = TestNode::new("node-refused-start-no-seed")
+            let tmp = TempDir::new("node-refused-start-no-seed");
+            let trust_path =
+                crate::mesh::mesh_config_dir(&mesh_paths(&tmp).config_dir).join("trust.yaml");
+            let mut session = Session::default();
+
+            TestNode::untagged()
                 .private(port)
                 .options(NodeOptions {
                     connect_timeout: Duration::from_millis(300),
                     ..NodeOptions::default()
                 })
-                .try_start()
-                .await;
-            let trust_path =
-                crate::mesh::mesh_config_dir(&mesh_paths(&tmp).config_dir).join("trust.yaml");
-
-            result.err().expect("a closed relay port must be refused");
+                .start_in(&tmp, &mut session)
+                .await
+                .err()
+                .expect("a closed relay port must be refused");
 
             let written = std::fs::read_to_string(&trust_path).unwrap_or_default();
             assert!(!written.contains("self_trust_seeded"), "{written}");
