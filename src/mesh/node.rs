@@ -5100,28 +5100,37 @@ async fn greet_upstream_change(
 fn upstream_line(change: &UpstreamChange, greeting: &ReconnectGreeting) -> Option<String> {
     let (subject, cap) = if change.network_changed.is_empty() {
         (
-            format!("{} reconnected upstream", change.reconnected.join(" and ")),
+            format!(
+                "{}{UPSTREAM_RECONNECTED_TAIL}",
+                change.reconnected.join(" and ")
+            ),
             RECONNECT_GREETINGS_PER_HOUR,
         )
     } else {
         (
-            "This host's network changed".to_string(),
+            UPSTREAM_NETWORK_CHANGED.to_string(),
             MOVE_GREETINGS_PER_HOUR,
         )
     };
     Some(match greeting {
-        ReconnectGreeting::Announced => {
-            format!("{subject}; announced so other sessions can find this one again")
+        ReconnectGreeting::Announced => format!("{subject}{UPSTREAM_ANNOUNCED_TAIL}"),
+        ReconnectGreeting::PastCap => {
+            format!("{subject}{UPSTREAM_PAST_CAP_LEAD}{cap}{UPSTREAM_PAST_CAP_TAIL}")
         }
-        ReconnectGreeting::PastCap => format!(
-            "{subject}; this session already sent its {cap} greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
-        ),
-        ReconnectGreeting::Failed(_) => format!(
-            "{subject}, but announcing failed; the next heartbeat will announce this session (details in the log)."
-        ),
+        ReconnectGreeting::Failed(_) => format!("{subject}{UPSTREAM_FAILED_TAIL}"),
         ReconnectGreeting::NodeDoesNotAnnounce => return None,
     })
 }
+
+/// What `upstream_line` names the change by, and appends to that name per greeting.
+pub(crate) const UPSTREAM_RECONNECTED_TAIL: &str = " reconnected upstream";
+pub(crate) const UPSTREAM_NETWORK_CHANGED: &str = "This host's network changed";
+pub(crate) const UPSTREAM_ANNOUNCED_TAIL: &str =
+    "; announced so other sessions can find this one again";
+pub(crate) const UPSTREAM_PAST_CAP_LEAD: &str = "; this session already sent its ";
+pub(crate) const UPSTREAM_PAST_CAP_TAIL: &str = " greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
+pub(crate) const UPSTREAM_FAILED_TAIL: &str =
+    ", but announcing failed; the next heartbeat will announce this session (details in the log).";
 
 /// The idle line for a relay that reconnected, by what became of the announce over it.
 /// A failure is told in plain words only; its cause goes to the log.

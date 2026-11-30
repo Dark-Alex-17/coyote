@@ -1251,7 +1251,7 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 .mesh
                 .set_objective_override(Some(objective.to_string()));
             out_text(&ctx.render_hints(&format!(
-                "Objective set to \"{objective}\" for this session; sessions that ask see it in your status card; unless brief mode is off, your envoy also answers from it. `.mesh status clear` removes it."
+                "{OBJECTIVE_SET_LEAD}{objective}{OBJECTIVE_SET_TAIL}"
             )));
         }
         StatusArg::Clear => {
@@ -1262,6 +1262,9 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) const OBJECTIVE_SET_LEAD: &str = "Objective set to \"";
+pub(crate) const OBJECTIVE_SET_TAIL: &str = "\" for this session; sessions that ask see it in your status card; unless brief mode is off, your envoy also answers from it. `.mesh status clear` removes it.";
 
 /// Only a single unquoted word names a peer; anything `classify_status` reads as this
 /// node's own status prints the usage.
@@ -1299,7 +1302,7 @@ async fn peer_status(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {STATUS_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&peer), SystemTime::now())
             );
@@ -1342,6 +1345,9 @@ async fn peer_status(
 
 pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
     "Asking {who}{hash} for its status card; Ctrl-C cancels...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh people status` finds
+/// no route.
+pub(crate) const STATUS_UNREACHABLE_TAIL: &str = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
 
 fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     match classify_brief(rest) {
@@ -1354,11 +1360,9 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
                     brief.render_for_human()
                 ),
                 None if mode == MeshBrief::Off => format!(
-                    "brief mode: {mode}\nNo brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on."
+                    "brief mode: {mode}\n{BRIEF_OFF_BARE}"
                 ),
-                None => format!(
-                    "brief mode: {mode}\nNo brief is assembled yet: it is built at the first turn boundary after the mesh is on."
-                ),
+                None => format!("brief mode: {mode}\n{BRIEF_NOT_YET}"),
             };
             out_text(&ctx.render_hints(&text));
         }
@@ -1367,17 +1371,15 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
             // Under off the bare verb shows no sections, so the next command is the mode
             // that will carry the note, not `.mesh envoy brief`.
             let line = if ctx.app.config.mesh.brief != MeshBrief::Off {
-                "Note set; your envoy includes it the next time it answers another session (with the card and, in auto mode, the digest). Run `.mesh envoy brief` to see what your envoy answers from."
+                NOTE_SET_LINE
             } else {
-                "Note set, but brief mode is off, so your envoy does not include it until `.mesh envoy brief auto` or `.mesh envoy brief manual`; then it goes with the card (and, in auto mode, the digest)."
+                NOTE_HELD_LINE
             };
             out_text(&ctx.render_hints(line));
         }
         BriefArg::NoteClear => {
             ctx.app.mesh.set_user_brief(None);
-            out_text(&ctx.render_hints(
-                "Note cleared; your envoy answers other sessions without it from now on. `.mesh envoy brief note \"text\"` sets a new one.",
-            ));
+            out_text(&ctx.render_hints(NOTE_CLEARED_LINE));
         }
         BriefArg::Mode(mode) => {
             ctx.set_mesh_brief_for_session(mode);
@@ -1394,21 +1396,26 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const BRIEF_OFF_BARE: &str = "No brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on.";
+pub(crate) const BRIEF_NOT_YET: &str =
+    "No brief is assembled yet: it is built at the first turn boundary after the mesh is on.";
+pub(crate) const NOTE_SET_LINE: &str = "Note set; your envoy includes it the next time it answers another session (with the card and, in auto mode, the digest). Run `.mesh envoy brief` to see what your envoy answers from.";
+pub(crate) const NOTE_HELD_LINE: &str = "Note set, but brief mode is off, so your envoy does not include it until `.mesh envoy brief auto` or `.mesh envoy brief manual`; then it goes with the card (and, in auto mode, the digest).";
+pub(crate) const NOTE_CLEARED_LINE: &str = "Note cleared; your envoy answers other sessions without it from now on. `.mesh envoy brief note \"text\"` sets a new one.";
+
 /// The confirmation for `.mesh envoy brief auto|manual|off`: what the envoy answers peers from
 /// under the new mode, and the command that shows or reverses it.
 fn brief_mode_line(mode: MeshBrief) -> &'static str {
     match mode {
-        MeshBrief::Auto => {
-            "Brief mode is auto for this session: your envoy answers other sessions from the status card, the session digest, your note and the todo list (the digest is model-written, so it spends tokens). config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections."
-        }
-        MeshBrief::Manual => {
-            "Brief mode is manual for this session: your envoy answers other sessions from the status card, your note and the todo list; no model spend. config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections."
-        }
-        MeshBrief::Off => {
-            "Brief mode is off for this session: no brief is assembled, so your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. config.yaml is not changed; the change applies at the next turn boundary. .mesh envoy brief auto or .mesh envoy brief manual turns the brief back on."
-        }
+        MeshBrief::Auto => BRIEF_MODE_AUTO_LINE,
+        MeshBrief::Manual => BRIEF_MODE_MANUAL_LINE,
+        MeshBrief::Off => BRIEF_MODE_OFF_LINE,
     }
 }
+
+pub(crate) const BRIEF_MODE_AUTO_LINE: &str = "Brief mode is auto for this session: your envoy answers other sessions from the status card, the session digest, your note and the todo list (the digest is model-written, so it spends tokens). config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections.";
+pub(crate) const BRIEF_MODE_MANUAL_LINE: &str = "Brief mode is manual for this session: your envoy answers other sessions from the status card, your note and the todo list; no model spend. config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections.";
+pub(crate) const BRIEF_MODE_OFF_LINE: &str = "Brief mode is off for this session: no brief is assembled, so your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. config.yaml is not changed; the change applies at the next turn boundary. .mesh envoy brief auto or .mesh envoy brief manual turns the brief back on.";
 
 /// One label per section the brief is assembled from, present or not, so the user sees
 /// what the envoy answers from and what `.mesh envoy brief note` would add. `mode` is the
@@ -1416,27 +1423,44 @@ fn brief_mode_line(mode: MeshBrief) -> &'static str {
 fn brief_sections(brief: &Brief, mode: MeshBrief) -> String {
     let has = |source| brief.sources.contains(&source);
     let card = if has(BriefSource::Card) {
-        "card"
+        BRIEF_CARD_LABEL
     } else {
-        "card (empty)"
+        BRIEF_CARD_EMPTY_LABEL
     };
     let digest = match brief.digest_generated_at {
-        Some(generated_at) => format!("digest (as of {})", rfc3339_utc(generated_at)),
-        _ if mode == MeshBrief::Auto => "digest (none yet)".to_string(),
-        _ => format!("digest (not used in {mode} mode)"),
+        Some(generated_at) => format!(
+            "{BRIEF_DIGEST_AS_OF_LEAD}{}{BRIEF_DIGEST_AS_OF_TAIL}",
+            rfc3339_utc(generated_at)
+        ),
+        _ if mode == MeshBrief::Auto => BRIEF_DIGEST_NONE_YET_LABEL.to_string(),
+        _ => format!("{BRIEF_DIGEST_UNUSED_LEAD}{mode}{BRIEF_DIGEST_UNUSED_TAIL}"),
     };
     let note = if has(BriefSource::UserBrief) {
-        "your note"
+        BRIEF_NOTE_LABEL
     } else {
-        "your note (none; .mesh envoy brief note \"text\" sets it)"
+        BRIEF_NOTE_NONE_LABEL
     };
     let todo = if has(BriefSource::Todo) {
-        "todo"
+        BRIEF_TODO_LABEL
     } else {
-        "todo (empty)"
+        BRIEF_TODO_EMPTY_LABEL
     };
-    [card, &digest, note, todo].join(" . ")
+    [card, &digest, note, todo].join(BRIEF_SECTION_SEPARATOR)
 }
+
+pub(crate) const BRIEF_CARD_LABEL: &str = "card";
+pub(crate) const BRIEF_CARD_EMPTY_LABEL: &str = "card (empty)";
+pub(crate) const BRIEF_DIGEST_AS_OF_LEAD: &str = "digest (as of ";
+pub(crate) const BRIEF_DIGEST_AS_OF_TAIL: &str = ")";
+pub(crate) const BRIEF_DIGEST_NONE_YET_LABEL: &str = "digest (none yet)";
+pub(crate) const BRIEF_DIGEST_UNUSED_LEAD: &str = "digest (not used in ";
+pub(crate) const BRIEF_DIGEST_UNUSED_TAIL: &str = " mode)";
+pub(crate) const BRIEF_NOTE_LABEL: &str = "your note";
+pub(crate) const BRIEF_NOTE_NONE_LABEL: &str =
+    "your note (none; .mesh envoy brief note \"text\" sets it)";
+pub(crate) const BRIEF_TODO_LABEL: &str = "todo";
+pub(crate) const BRIEF_TODO_EMPTY_LABEL: &str = "todo (empty)";
+pub(crate) const BRIEF_SECTION_SEPARATOR: &str = " . ";
 
 fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
@@ -2286,9 +2310,9 @@ async fn dismiss_one(ctx: &RequestContext, id: &str, silent: bool) -> Result<()>
 /// they stand, since a peer chose them.
 fn dismissed_line(id: &str, name: &str, silent: bool) -> NoticeText {
     let template = if silent {
-        "Dismissed {id} without telling {name}. .mesh envoy questions shows what is still open."
+        DISMISSED_SILENT_TEMPLATE
     } else {
-        "Dismissed {id}; {name} hears that {declined}. .mesh envoy questions shows what is still open."
+        DISMISSED_TOLD_TEMPLATE
     };
     NoticeText::from_template(
         template,
@@ -2296,6 +2320,11 @@ fn dismissed_line(id: &str, name: &str, silent: bool) -> NoticeText {
         &[("id", short(id)), ("name", name)],
     )
 }
+
+pub(crate) const DISMISSED_SILENT_TEMPLATE: &str =
+    "Dismissed {id} without telling {name}. .mesh envoy questions shows what is still open.";
+pub(crate) const DISMISSED_TOLD_TEMPLATE: &str =
+    "Dismissed {id}; {name} hears that {declined}. .mesh envoy questions shows what is still open.";
 
 /// Every open escalated question is listed first, one row each, so the person sees what
 /// goes before confirming; a send that fails or a hold the envoy has on the question
@@ -2351,9 +2380,9 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     let count = questions.len();
     let open_questions = plural(count, "open question", "open questions");
     let question = if silent {
-        format!("Dismiss {open_questions} without telling the askers?")
+        format!("{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_SILENT_TAIL}")
     } else {
-        format!("Dismiss {open_questions}? Each asker hears that {HUMAN_DECLINED}.")
+        format!("{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_TOLD_TAIL}{HUMAN_DECLINED}.")
     };
     if !confirm_or_flag(&question, "--yes", yes)? {
         out_path_text(&NoticeText::from(NOTHING_CHANGED).render(live_prefix()));
@@ -2391,6 +2420,10 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     out_path_text(&dismiss_all_summary(dismissed, &held, &stayed, silent).render(live_prefix()));
     Ok(())
 }
+
+pub(crate) const DISMISS_ALL_LEAD: &str = "Dismiss ";
+pub(crate) const DISMISS_ALL_SILENT_TAIL: &str = " without telling the askers?";
+pub(crate) const DISMISS_ALL_TOLD_TAIL: &str = "? Each asker hears that ";
 
 /// One question `--all` lists before it asks, carrying the full id `.mesh envoy dismiss <id>`
 /// takes. The id and the asker's name are quoted as they stand, since a peer chose them.
@@ -4012,7 +4045,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+                "{}{} {KNOCK_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&peer), SystemTime::now())
             );
@@ -4048,6 +4081,9 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
 /// Opens the progress line of `.mesh access ask` and of `.mesh files request`.
 pub(crate) const ASKING_LEAD: &str = "Asking ";
 pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh access ask` finds no
+/// route.
+pub(crate) const KNOCK_UNREACHABLE_TAIL: &str = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.";
 
 /// The line `.mesh access ask` shows before it asks to send, naming the session as
 /// `.mesh messaging send` does. The name and the intro the human typed are quoted as they
@@ -4066,8 +4102,12 @@ fn knock_confirmation(name: &str, destination: &str, trust: &str, intro: &str) -
             short(destination)
         ))
         .then(intro_label)
-        .frame("; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.")
+        .frame(format!(
+            "; if the session is unreachable the request is held on a propagation node. {KNOCK_PREVIEW_FIRST_CONTACT}"
+        ))
 }
+
+pub(crate) const KNOCK_PREVIEW_FIRST_CONTACT: &str = "Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.";
 
 /// The line `.mesh access ask` ends with for a request that was delivered somewhere. A
 /// link that came up and drew no reply is the mark of a session whose owner does not know
@@ -4081,19 +4121,21 @@ fn knock_report(who: &str, outcome: &KnockOutcome) -> NoticeText {
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             fallback: Some(KnockFallback::Unanswered),
-        } => format!(
-            "; no answer over the link, so a propagation node holds the request until the session fetches it. {KNOCK_IS_NOT_FIRST_CONTACT}"
-        ),
+        } => format!("{KNOCK_STORED_AFTER_SILENCE}{KNOCK_IS_NOT_FIRST_CONTACT}"),
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             ..
         } => " via store-and-forward; a propagation node holds the request until the session fetches it.".to_string(),
     };
     NoticeText::default()
-        .frame("Asked ")
+        .frame(KNOCK_REPORT_LEAD)
         .peer(who)
-        .frame(format!(" to trust you{tail}"))
+        .frame(format!("{KNOCK_REPORT_TRUST}{tail}"))
 }
+
+pub(crate) const KNOCK_REPORT_LEAD: &str = "Asked ";
+pub(crate) const KNOCK_REPORT_TRUST: &str = " to trust you";
+pub(crate) const KNOCK_STORED_AFTER_SILENCE: &str = "; no answer over the link, so a propagation node holds the request until the session fetches it. ";
 
 /// The rule a request to a session you do not trust is refused by, naming the command
 /// that trusts it. A blocked user outranks a trust record for their session, so they have
@@ -4396,7 +4438,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         return Err(QuotingError::wrap(
             not_shared_refusal(&named, peer, &shown, &args.path, &reason).then(
                 NoticeText::from_template(
-                    " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.",
+                    FETCH_ANSWERED_LOCALLY_TEMPLATE,
                     &[],
                     &[("peer", &named)],
                 ),
@@ -4407,7 +4449,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {FETCH_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&record), SystemTime::now())
             );
@@ -4505,6 +4547,12 @@ pub(crate) const FETCH_PROGRESS_LEAD: &str = "Fetching `";
 pub(crate) const FETCH_PROGRESS_FROM: &str = "` from ";
 pub(crate) const FETCH_PROGRESS_WAIT: &str = " over the mesh (up to ";
 pub(crate) const FETCH_PROGRESS_TAIL: &str = " s)...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh files fetch` finds no
+/// route.
+pub(crate) const FETCH_UNREACHABLE_TAIL: &str = "A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
+/// Follows the not-shared refusal of a spent attachment `.mesh files fetch` answers
+/// without asking the session.
+pub(crate) const FETCH_ANSWERED_LOCALLY_TEMPLATE: &str = " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.";
 
 /// The fetched path is quoted as it stands in each fetch refusal, since a `.vault` is a
 /// file name there and not a command.
@@ -5058,17 +5106,17 @@ fn render_sync(report: &FetchReport) -> String {
         if left > 0 {
             let processed = report.listed.saturating_sub(left);
             let processed = if processed > 0 {
-                format!("{processed} already processed, ")
+                format!("{processed}{QUIET_SYNC_PROCESSED}")
             } else {
                 String::new()
             };
             return format!(
-                "Nothing new held for you at propagation node {node}: {} listed, {processed}{left} {LEFT_FOR_ANOTHER_SESSION}.",
+                "{QUIET_SYNC_LEAD}{node}: {}{QUIET_SYNC_LISTED}{processed}{left} {LEFT_FOR_ANOTHER_SESSION}.",
                 report.listed
             );
         }
         return format!(
-            "Nothing new held for you at propagation node {node}: {} listed, all already processed.",
+            "{QUIET_SYNC_LEAD}{node}: {}{QUIET_SYNC_LISTED}{QUIET_SYNC_ALL_PROCESSED}",
             report.listed
         );
     }
@@ -5087,7 +5135,7 @@ fn render_sync(report: &FetchReport) -> String {
         return line;
     }
     if report.received == 0 {
-        return format!("Nothing held for you at propagation node {node}.");
+        return format!("{NOTHING_HELD_LEAD}{node}.");
     }
     let presence = if report.presence > 0 {
         format!(", {} presence", report.presence)
@@ -5116,6 +5164,12 @@ fn render_sync(report: &FetchReport) -> String {
     }
     format!("{line}\n{}", help_pointer("messaging", "the sync counts"))
 }
+
+pub(crate) const QUIET_SYNC_LEAD: &str = "Nothing new held for you at propagation node ";
+pub(crate) const QUIET_SYNC_LISTED: &str = " listed, ";
+pub(crate) const QUIET_SYNC_PROCESSED: &str = " already processed, ";
+pub(crate) const QUIET_SYNC_ALL_PROCESSED: &str = "all already processed.";
+pub(crate) const NOTHING_HELD_LEAD: &str = "Nothing held for you at propagation node ";
 
 #[cfg(test)]
 mod sync_ask_line_tests {
@@ -6940,12 +6994,8 @@ async fn list_remote(
         }
     };
     out_path_text(
-        &NoticeText::from_template(
-            "Asking {named} which files it shares with you; Ctrl-C cancels...",
-            &[],
-            &[("named", &named)],
-        )
-        .render(live_prefix()),
+        &NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[("named", &named)])
+            .render(live_prefix()),
     );
     result_follows();
     let outcome = tokio::select! {
@@ -6999,6 +7049,9 @@ async fn list_remote(
     out_path_text(&listed_page(&page, &named, &spelled, prefix).render(live_prefix()));
     Ok(())
 }
+
+pub(crate) const LIST_PROGRESS_TEMPLATE: &str =
+    "Asking {named} which files it shares with you; Ctrl-C cancels...";
 
 /// The session as a command this REPL suggests spells it: as the user typed it when that
 /// was a name the command takes as one word, else the short hash, so a hash typed in full
@@ -12086,78 +12139,6 @@ mod tests {
             .collect()
     }
 
-    /// The names `#[cfg(test)]` declares as `mod name;` in `source`: the files of those
-    /// modules hold no text a user reads.
-    fn test_only_modules(source: &str) -> Vec<String> {
-        let tokens = tokens(source);
-        let punct = |at: usize, wanted: char| matches!(tokens.get(at), Some((_, Token::Punct(c))) if *c == wanted);
-        let word = |at: usize| match tokens.get(at) {
-            Some((_, Token::Word(word))) => word.as_str(),
-            _ => "",
-        };
-        let mut names = Vec::new();
-        for at in 0..tokens.len() {
-            let cfg_test = punct(at, '#')
-                && punct(at + 1, '[')
-                && word(at + 2) == "cfg"
-                && punct(at + 3, '(')
-                && word(at + 4) == "test"
-                && punct(at + 5, ')')
-                && punct(at + 6, ']');
-            if !cfg_test {
-                continue;
-            }
-            let mut item = at + 7;
-            if word(item) == "pub" {
-                item += 1;
-                if punct(item, '(') {
-                    item += 3;
-                }
-            }
-            if word(item) == "mod" && punct(item + 2, ';') {
-                names.push(word(item + 1).to_string());
-            }
-        }
-        names
-    }
-
-    /// Every `.rs` file under `dir` that the build compiles outside tests, as
-    /// `(path, source)`, sorted by path. A module `dir/mod.rs` declares under
-    /// `#[cfg(test)]` is left out with everything under it.
-    fn non_test_sources(dir: &std::path::Path) -> Vec<(String, String)> {
-        let test_only = std::fs::read_to_string(dir.join("mod.rs"))
-            .map(|parent| test_only_modules(&parent))
-            .unwrap_or_default();
-        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()))
-            .map(|entry| entry.expect("a directory entry reads").path())
-            .collect();
-        entries.sort();
-        let mut sources = Vec::new();
-        for path in entries {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if test_only.iter().any(|name| name == stem) {
-                continue;
-            }
-            if path.is_dir() {
-                sources.extend(non_test_sources(&path));
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-                let shown = path
-                    .strip_prefix(env!("CARGO_MANIFEST_DIR"))
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                sources.push((shown, source));
-            }
-        }
-        sources
-    }
-
     /// Every help, result and tool line speaks of users, sessions and envoys: no literal
     /// a user or a model reads in the REPL mesh module, in src/mesh, in the mesh tools or
     /// in the untrusted-content fence markers says peer, owner, person or node outside a
@@ -12198,16 +12179,21 @@ const OTHER_LABEL: &str = "this node";
             ],
             "the scan misreads its fixture"
         );
-        assert_eq!(
-            test_only_modules(
-                "#[cfg(test)]\npub(crate) mod conformance;\nmod fetch;\n#[cfg(test)]\nmod fuzz;\n#[cfg(test)]\nmod tests {}\n"
-            ),
-            ["conformance", "fuzz"],
-            "the scan misreads which modules are test-only"
-        );
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mesh_sources = non_test_sources(&root.join("src/mesh"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mesh_sources: Vec<(String, String)> =
+            source_scan::rust_files(&[&root.join("src").join("mesh")])
+                .into_iter()
+                .filter(|path| !source_scan::is_test_file(path))
+                .map(|path| {
+                    let shown = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    (shown, source_scan::production_code(&path).join("\n"))
+                })
+                .collect();
         for kept in [
             "request/error.rs",
             "fetch.rs",
