@@ -11,6 +11,17 @@
 //! `{tools}` the HOME's `tools`, `{repo}` the checkout the script runs from and `{uid}`
 //! the user id. The paths in `absent_paths` and `unchanged_files` are HOME-relative and
 //! carry no tokens.
+//!
+//! Both executors also hold the configs the scripts write to the image's template,
+//! rendered here the way the container's entrypoint renders it, through the shared
+//! checks at the end of this file.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+
+use super::{repo, script};
 
 /// The end of every refusal of a config that cannot serve Coyote.
 macro_rules! would_not_serve_tail {
@@ -544,7 +555,7 @@ const NEWER_RNSD_FAKES: &[Fake] = &[
 ];
 
 const DRY_RUN_PLAN: &str = "the_dry_run_prints_the_whole_plan_and_creates_nothing";
-const HEARTBEAT: &str =
+pub const HEARTBEAT: &str =
     "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone";
 const EXISTING: &str =
     "an_existing_config_is_told_to_carry_the_shared_instance_keys_and_the_4242_listener";
@@ -559,7 +570,7 @@ const RELAY_FOREIGN: &str =
     "relay_on_a_foreign_config_writes_nothing_and_names_the_path_and_the_restart";
 const USAGE: &str = "usage_errors_exit_1_on_stderr_and_touch_nothing_while_help_exits_0";
 const REUSE: &str = "a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only";
-const RELAY_LANDS: &str =
+pub const RELAY_LANDS: &str =
     "a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around";
 const BIN_DIR: &str =
     "the_bin_dir_flag_beats_the_environment_and_relative_dirs_resolve_against_the_cwd";
@@ -2229,3 +2240,274 @@ pub const CASES: &[RelayCase] = &[
         ..UNKNOWN_OWNER_ROW
     },
 ];
+
+/// The interpreter the relay rows and the sh side of the script comparisons run under:
+/// `COYOTE_TEST_BASH` when set, so a run can pin a particular bash, else the `bash` on
+/// PATH.
+pub fn rows_bash() -> Option<PathBuf> {
+    bash_from(env::var_os("COYOTE_TEST_BASH"))
+}
+
+/// The interpreter `pinned`, a value of `COYOTE_TEST_BASH`, selects: that path when it is
+/// set and not empty (it must be a file), else the `bash` on PATH. `None`, after printing
+/// `skipping:`, when it is unset or empty and there is no bash on PATH.
+pub fn bash_from(pinned: Option<OsString>) -> Option<PathBuf> {
+    match pinned.filter(|path| !path.is_empty()) {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            assert!(
+                path.is_file(),
+                "COYOTE_TEST_BASH is {}, which is {}",
+                path.display(),
+                if path.exists() {
+                    "not a file"
+                } else {
+                    "not there"
+                }
+            );
+            Some(path)
+        }
+        None => {
+            let bash = script::bash();
+            if bash.is_none() {
+                eprintln!("skipping: no `bash` on PATH");
+            }
+            bash
+        }
+    }
+}
+
+/// `scripts/reticulum.config.tmpl` as checked out, CRLF and all: [`render_template`]
+/// strips the CR as the entrypoint does.
+pub fn reticulum_template() -> String {
+    let path = repo::root().join("scripts").join("reticulum.config.tmpl");
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// `template` rendered as the awk program in `render_config` in
+/// `scripts/docker-entrypoint.sh`, the one that starts `awk -v lan=`, renders it: one
+/// trailing CR stripped from each line; a line that is exactly `#@if lan` or
+/// `#@if relay` starts skipping unless that switch is on, and `#@end` stops it, the
+/// marker lines never printed; `@RELAY_HOST@` then `@RELAY_PORT@` are replaced in every
+/// printed line, and each printed line ends with `\n` as awk's `print` ends it. As in the
+/// entrypoint, the relay switch is on when `relay_host` is not empty.
+pub fn render_template(template: &str, lan: bool, relay_host: &str, relay_port: &str) -> String {
+    for value in [relay_host, relay_port] {
+        assert!(
+            !value.contains(['&', '\\']),
+            "{value:?}: awk's gsub reads `&` and `\\` in a replacement specially, and this render does not"
+        );
+    }
+    let relay = !relay_host.is_empty();
+    let mut skip = false;
+    let mut out = String::new();
+    for line in template.split_terminator('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        match line {
+            "#@if lan" => skip = !lan,
+            "#@if relay" => skip = !relay,
+            "#@end" => skip = false,
+            _ if skip => {}
+            _ => {
+                out.push_str(
+                    &line
+                        .replace("@RELAY_HOST@", relay_host)
+                        .replace("@RELAY_PORT@", relay_port),
+                );
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// The lines of `text`, each with its `\n`, minus those whose trimmed form starts with
+/// `#`. Blank lines stay in place, so a blank line that moves or goes missing is a
+/// difference too.
+pub fn non_comment_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n')
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect()
+}
+
+/// Fails unless `actual` and `expected` are the same lines, listing every position
+/// where they part (numbered from 1 among the compared lines) as a `-` expected and
+/// `+` actual pair.
+pub fn assert_same_lines(actual: &[&str], expected: &[&str], what: &str) {
+    if actual == expected {
+        return;
+    }
+    let shown = |line: Option<&&str>| line.map_or("(no line)".to_string(), |l| format!("{l:?}"));
+    let diff: String = (0..actual.len().max(expected.len()))
+        .filter(|&at| actual.get(at) != expected.get(at))
+        .map(|at| {
+            format!(
+                "{:>4} - {}\n     + {}\n",
+                at + 1,
+                shown(expected.get(at)),
+                shown(actual.get(at))
+            )
+        })
+        .collect();
+    panic!("{what}: the lines differ (- expected, + actual):\n{diff}");
+}
+
+/// Fails unless the non-comment lines of `config`, a config a relay script wrote, are
+/// those of the template rendered with the LAN stanza and the same relay. The comments
+/// are worded for each setting and are not compared.
+pub fn assert_matches_the_template(config: &str, relay_host: &str, relay_port: &str, what: &str) {
+    let rendered = render_template(&reticulum_template(), true, relay_host, relay_port);
+    assert_same_lines(
+        &non_comment_lines(config),
+        &non_comment_lines(&rendered),
+        &format!("the {what}'s non-comment lines against the template's"),
+    );
+}
+
+/// The run of comment lines right after `enable_transport = True`, blank lines before it
+/// skipped, as the exact bytes `text` holds, line ends included.
+pub fn heartbeat_block(text: &str) -> &str {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        lines.push((start, line));
+        start += line.len();
+    }
+    let after = lines
+        .iter()
+        .position(|(_, line)| line.trim() == "enable_transport = True")
+        .unwrap_or_else(|| panic!("no `enable_transport = True` in:\n{text}"))
+        + 1;
+    let block: Vec<&(usize, &str)> = lines[after..]
+        .iter()
+        .skip_while(|(_, line)| line.trim().is_empty())
+        .take_while(|(_, line)| line.trim_start().starts_with('#'))
+        .collect();
+    match (block.first(), block.last()) {
+        (Some((first, _)), Some((last, line))) => &text[*first..last + line.len()],
+        _ => panic!("no comment run after `enable_transport = True` in:\n{text}"),
+    }
+}
+
+/// Fails unless `text`, a written config or a dry-run plan, carries the rendered
+/// template's heartbeat comment byte for byte under `enable_transport = True`.
+pub fn assert_heartbeat_block_matches_the_template(text: &str, what: &str) {
+    let rendered = render_template(&reticulum_template(), true, "", "");
+    let reference = heartbeat_block(&rendered);
+    assert!(
+        reference.contains("hourly") && reference.contains("DEFAULT_AR_TARGET"),
+        "the template block names the hourly heartbeat and Reticulum's constant:\n{reference}"
+    );
+    assert_eq!(
+        heartbeat_block(text),
+        reference,
+        "the {what}'s heartbeat comment differs from the template's:\n{text}"
+    );
+}
+
+/// No uncommented line of `text` assigns an announce-rate key: Reticulum reads
+/// `announce_rate_target`, `announce_rate_grace` and `announce_rate_penalty` only as
+/// interface settings, so any such assignment would lower or alter the hourly default.
+pub fn assert_no_announce_rate_setting(text: &str, what: &str) {
+    let offending: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| {
+            let key = line.split('=').next().unwrap_or_default().trim();
+            key.starts_with("announce_rate")
+        })
+        .collect();
+    assert!(
+        offending.is_empty(),
+        "the {what} sets an announce-rate key: {offending:?}"
+    );
+    assert!(
+        text.lines()
+            .filter(|line| !line.trim().starts_with('#'))
+            .all(|line| !line.contains("default_ar_")),
+        "the {what} sets a [reticulum] announce-rate default"
+    );
+}
+
+/// The planned config, split into `(section, key, value)` the way rnsd's ConfigObj reads
+/// it: `[x]` opens a section, `[[y]]` a subsection; comments and blanks are skipped.
+pub fn config_keys(plan: &str) -> Vec<(String, String, String)> {
+    let mut section = String::new();
+    let mut out = Vec::new();
+    for raw in plan.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("[coyote-mesh]") {
+            continue;
+        }
+        if line.starts_with("[[") {
+            section = format!("{}/{}", section.split('/').next().unwrap(), line);
+        } else if line.starts_with('[') {
+            section = line.to_string();
+        } else if let Some((k, v)) = line.split_once(" = ") {
+            out.push((section.clone(), k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// The comment block directly above the `[[Coyote Sessions]]` header of a planned
+/// config, its `#` lines trimmed and joined with spaces.
+pub fn sessions_comment(plan: &str) -> String {
+    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
+    let header = lines
+        .iter()
+        .position(|line| *line == "[[Coyote Sessions]]")
+        .unwrap_or_else(|| panic!("the plan has no [[Coyote Sessions]] stanza:\n{plan}"));
+    let mut comment: Vec<&str> = lines[..header]
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with('#'))
+        .map(|line| line.trim_start_matches('#').trim())
+        .collect();
+    comment.reverse();
+    comment.join(" ")
+}
+
+/// True when `comment` invites other hosts to dial a listener bound to `listen_ip`
+/// that only this machine can reach, without saying it listens on loopback only.
+pub fn misadvertises_the_listener(comment: &str, listen_ip: &str) -> bool {
+    let comment = comment.to_lowercase();
+    let invites_other_hosts = comment.contains("other hosts") || comment.contains("--relay");
+    invites_other_hosts && listen_ip.starts_with("127.") && !comment.contains("loopback only")
+}
+
+/// Fails unless [`misadvertises_the_listener`] judges each comment and `listen_ip` below
+/// as expected.
+pub fn assert_the_listener_predicate_judges_its_table() {
+    for (comment, listen_ip, expected) in [
+        (
+            "The TCP hop for other hosts that dial this one as their relay (--relay <this host>:4242)",
+            "127.0.0.1",
+            true,
+        ),
+        (
+            "Other hosts can use this one as their relay.",
+            "127.0.0.1",
+            true,
+        ),
+        ("Point --relay at this host.", "127.0.0.1", true),
+        (
+            "It listens on loopback only: for other hosts to dial this one, set listen_ip.",
+            "127.0.0.1",
+            false,
+        ),
+        ("For other hosts that dial this one.", "0.0.0.0", false),
+        (
+            "The TCP hop for a session on this host.",
+            "127.0.0.1",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            misadvertises_the_listener(comment, listen_ip),
+            expected,
+            "the predicate misjudges {comment:?} at listen_ip = {listen_ip}"
+        );
+    }
+}

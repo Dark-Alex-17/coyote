@@ -31,6 +31,11 @@ use support::{
     relay_cases::{
         BLANK, CASES, Entries, FIREWALL_POINTER, LAUNCHCTL_LIKE_LAUNCHD, LAUNCHCTL_UNLOADING_AFTER,
         PROPAGATION_NODE_POINTER, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
+        assert_heartbeat_block_matches_the_template, assert_matches_the_template,
+        assert_no_announce_rate_setting, assert_same_lines,
+        assert_the_listener_predicate_judges_its_table, bash_from, config_keys,
+        misadvertises_the_listener, render_template, reticulum_template, rows_bash,
+        sessions_comment,
     },
     script::{self, current_uid, on_path, run, running_as_root},
 };
@@ -226,41 +231,6 @@ fn row<'a>(outcomes: &'a [Outcome], name: &str) -> Option<&'a Outcome> {
     }
     let found = outcomes.iter().find(|outcome| outcome.case.name == name);
     Some(found.unwrap_or_else(|| panic!("no row {name}")))
-}
-
-/// The interpreter every test in this file runs the script under: `COYOTE_TEST_BASH`
-/// when set, so a run can pin a particular bash, else the `bash` on PATH.
-fn rows_bash() -> Option<PathBuf> {
-    bash_from(env::var_os("COYOTE_TEST_BASH"))
-}
-
-/// The interpreter `pinned`, a value of `COYOTE_TEST_BASH`, selects: that path when it is
-/// set and not empty (it must be a file), else the `bash` on PATH. `None`, after printing
-/// `skipping:`, when it is unset or empty and there is no bash on PATH.
-fn bash_from(pinned: Option<OsString>) -> Option<PathBuf> {
-    match pinned.filter(|path| !path.is_empty()) {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            assert!(
-                path.is_file(),
-                "COYOTE_TEST_BASH is {}, which is {}",
-                path.display(),
-                if path.exists() {
-                    "not a file"
-                } else {
-                    "not there"
-                }
-            );
-            Some(path)
-        }
-        None => {
-            let bash = script::bash();
-            if bash.is_none() {
-                eprintln!("skipping: no `bash` on PATH");
-            }
-            bash
-        }
-    }
 }
 
 /// `rows_bash()`, or `skipping:` printed and the test returned.
@@ -651,22 +621,12 @@ fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
 }
 
 /// The heartbeat comment the pins read in the script source reaches the config the
-/// script actually writes (and the dry-run plan), byte for byte as `scripts/reticulum.config.tmpl`
-/// carries it, right under `enable_transport = True`; and neither output sets
-/// `announce_rate_target` or `announce_rate_grace`, so a relay built by the script keeps
-/// Reticulum's hourly default the comment describes.
+/// script actually writes (and the dry-run plan), byte for byte as the rendered
+/// `scripts/reticulum.config.tmpl` carries it, right under `enable_transport = True`;
+/// and neither output sets `announce_rate_target` or `announce_rate_grace`, so a relay
+/// built by the script keeps Reticulum's hourly default the comment describes.
 #[test]
 fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone() {
-    let template = fs::read_to_string(repo_root().join("scripts/reticulum.config.tmpl")).unwrap();
-    let reference = heartbeat_block(&template);
-    assert!(
-        reference.iter().any(|line| line.contains("hourly"))
-            && reference
-                .iter()
-                .any(|line| line.contains("DEFAULT_AR_TARGET")),
-        "the template block names the hourly heartbeat and Reticulum's constant: {reference:#?}"
-    );
-
     for outcome in relay_rows(
         "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone",
     ) {
@@ -676,54 +636,82 @@ fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate
             let config = outcome.home.path().join(outcome.case.seed_at.relative());
             (fs::read_to_string(config).unwrap(), "written config")
         };
-        assert_eq!(
-            heartbeat_block(&text),
-            reference,
-            "the {what}'s heartbeat comment differs from the template's:\n{text}"
-        );
-        assert_no_announce_rate_setting(&text, what);
+        let what = format!("{what} of row {}", outcome.case.name);
+        assert_heartbeat_block_matches_the_template(&text, &what);
+        assert_no_announce_rate_setting(&text, &what);
     }
 }
 
-/// The run of `#` comment lines right after `enable_transport = True` (blank lines between
-/// skipped), trimmed, as the scripts pin reads it.
-fn heartbeat_block(text: &str) -> Vec<String> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let at = lines
-        .iter()
-        .position(|line| *line == "enable_transport = True")
-        .unwrap_or_else(|| panic!("no `enable_transport = True` in:\n{text}"));
-    lines[at + 1..]
-        .iter()
-        .skip_while(|line| line.is_empty())
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| line.to_string())
-        .collect()
+/// The awk program `render_config` in `scripts/docker-entrypoint.sh` renders the
+/// template with: the single-quoted text after `awk -v lan=`, up to the `' "$template"`
+/// that closes it, both inside the function's body, which ends at the first `}` that
+/// starts a line.
+fn entrypoint_awk_program() -> String {
+    let path = repo_root().join("scripts").join("docker-entrypoint.sh");
+    let script = fs::read_to_string(&path).unwrap();
+    let not_found = |what: &str| -> ! {
+        panic!(
+            "{}: no {what}, so the awk program render_config renders the template with cannot be cut out",
+            path.display()
+        )
+    };
+    let body = &script[script
+        .find("render_config() {")
+        .unwrap_or_else(|| not_found("`render_config() {`"))..];
+    let body = &body[..body
+        .find("\n}\n")
+        .unwrap_or_else(|| not_found("`}` at the start of a line closing render_config"))];
+    let call = &body[body
+        .find("awk -v lan=")
+        .unwrap_or_else(|| not_found("`awk -v lan=` in render_config"))..];
+    let start = call
+        .find('\'')
+        .unwrap_or_else(|| not_found("single quote opening the awk program"))
+        + 1;
+    let len = call[start..]
+        .find("' \"$template\"")
+        .unwrap_or_else(|| not_found("`' \"$template\"` in render_config closing the awk program"));
+    call[start..start + len].to_string()
 }
 
-/// No uncommented line of `text` assigns an announce-rate key: Reticulum reads
-/// `announce_rate_target`, `announce_rate_grace` and `announce_rate_penalty` only as
-/// interface settings, so any such assignment would lower or alter the hourly default.
-fn assert_no_announce_rate_setting(text: &str, what: &str) {
-    let offending: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter(|line| {
-            let key = line.split('=').next().unwrap_or_default().trim();
-            key.starts_with("announce_rate")
-        })
-        .collect();
-    assert!(
-        offending.is_empty(),
-        "the {what} sets an announce-rate key: {offending:?}"
-    );
-    assert!(
-        text.lines()
-            .filter(|line| !line.trim().starts_with('#'))
-            .all(|line| !line.contains("default_ar_")),
-        "the {what} sets a [reticulum] announce-rate default"
-    );
+/// `render_template` is a port of the entrypoint's awk program, so the two must render
+/// the checked-out template to the same lines for each of lan and relay on and off.
+#[test]
+fn the_template_render_matches_the_entrypoint_awk_program() {
+    let Some(awk) = on_path("awk") else {
+        eprintln!("skipping: no `awk` on PATH");
+        return;
+    };
+    let program = entrypoint_awk_program();
+    let template_path = repo_root().join("scripts").join("reticulum.config.tmpl");
+    let template = reticulum_template();
+    for lan in [false, true] {
+        for (host, port) in [("", ""), ("relay.example", "4242")] {
+            let relay = !host.is_empty();
+            let output = Command::new(&awk)
+                .args(["-v", &format!("lan={}", u8::from(lan))])
+                .args(["-v", &format!("relay={}", u8::from(relay))])
+                .args(["-v", &format!("host={host}")])
+                .args(["-v", &format!("port={port}")])
+                .arg(&program)
+                .arg(&template_path)
+                .output()
+                .expect("spawn awk");
+            let what = format!("lan={} relay={}", u8::from(lan), u8::from(relay));
+            assert!(
+                output.status.success(),
+                "{what}: the entrypoint's awk program failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let awk_output = String::from_utf8(output.stdout).unwrap();
+            let rendered = render_template(&template, lan, host, port);
+            assert_same_lines(
+                &rendered.split_inclusive('\n').collect::<Vec<_>>(),
+                &awk_output.split_inclusive('\n').collect::<Vec<_>>(),
+                &format!("{what}: render_template against the entrypoint's awk program"),
+            );
+        }
+    }
 }
 
 /// A reader whose host already has a hand-written Reticulum config is told to merge the
@@ -1038,6 +1026,8 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
         "the written config pins the shared instance Coyote attaches to:\n{text}"
     );
     assert!(!text.contains("[[Team Relay]]"), "{text}");
+    assert_matches_the_template(&text, "", "", "written config");
+    assert_heartbeat_block_matches_the_template(&text, "written config");
     let siblings: Vec<_> = fs::read_dir(config.parent().unwrap())
         .unwrap()
         .flatten()
@@ -1076,6 +1066,8 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                         "fresh config lacks {needle:?}:\n{text}"
                     );
                 }
+                assert_matches_the_template(&text, "relay.example", "4242", "relay config");
+                assert_heartbeat_block_matches_the_template(&text, "relay config");
             }
             "relay-replaced" => {
                 let text = fs::read_to_string(&config).unwrap();
@@ -1086,6 +1078,13 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                     "{}\n{text}",
                     outcome.stdout
                 );
+                assert_matches_the_template(
+                    &text,
+                    "other.example",
+                    "5000",
+                    "replaced relay config",
+                );
+                assert_heartbeat_block_matches_the_template(&text, "replaced relay config");
             }
             "relay-existing" => {}
             other => panic!("{other}: no residual check is written for this row"),
@@ -2683,27 +2682,6 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     );
 }
 
-/// The planned config, split into `(section, key, value)` the way rnsd's ConfigObj reads
-/// it: `[x]` opens a section, `[[y]]` a subsection; comments and blanks are skipped.
-fn config_keys(plan: &str) -> Vec<(String, String, String)> {
-    let mut section = String::new();
-    let mut out = Vec::new();
-    for raw in plan.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("[coyote-mesh]") {
-            continue;
-        }
-        if line.starts_with("[[") {
-            section = format!("{}/{}", section.split('/').next().unwrap(), line);
-        } else if line.starts_with('[') {
-            section = line.to_string();
-        } else if let Some((k, v)) = line.split_once(" = ") {
-            out.push((section.clone(), k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-    out
-}
-
 /// The shared-instance keys Coyote's default `local` entry attaches through sit in the
 /// `[reticulum]` section, where rnsd reads them, with Reticulum's default values.
 #[test]
@@ -2728,67 +2706,12 @@ fn the_shared_instance_keys_land_in_the_reticulum_section() {
     }
 }
 
-/// The comment block directly above the `[[Coyote Sessions]]` header of a planned
-/// config, its `#` lines trimmed and joined with spaces.
-fn sessions_comment(plan: &str) -> String {
-    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
-    let header = lines
-        .iter()
-        .position(|line| *line == "[[Coyote Sessions]]")
-        .unwrap_or_else(|| panic!("the plan has no [[Coyote Sessions]] stanza:\n{plan}"));
-    let mut comment: Vec<&str> = lines[..header]
-        .iter()
-        .rev()
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| line.trim_start_matches('#').trim())
-        .collect();
-    comment.reverse();
-    comment.join(" ")
-}
-
-/// True when `comment` invites other hosts to dial a listener bound to `listen_ip`
-/// that only this machine can reach, without saying it listens on loopback only.
-fn misadvertises_the_listener(comment: &str, listen_ip: &str) -> bool {
-    let comment = comment.to_lowercase();
-    let invites_other_hosts = comment.contains("other hosts") || comment.contains("--relay");
-    invites_other_hosts && listen_ip.starts_with("127.") && !comment.contains("loopback only")
-}
-
 /// A listener the written config offers to other hosts must say it listens on loopback
 /// only while `listen_ip` is a loopback address, since such a listener refuses every
 /// connection that does not originate on this machine.
 #[test]
 fn a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only() {
-    for (comment, listen_ip, expected) in [
-        (
-            "The TCP hop for other hosts that dial this one as their relay (--relay <this host>:4242)",
-            "127.0.0.1",
-            true,
-        ),
-        (
-            "Other hosts can use this one as their relay.",
-            "127.0.0.1",
-            true,
-        ),
-        ("Point --relay at this host.", "127.0.0.1", true),
-        (
-            "It listens on loopback only: for other hosts to dial this one, set listen_ip.",
-            "127.0.0.1",
-            false,
-        ),
-        ("For other hosts that dial this one.", "0.0.0.0", false),
-        (
-            "The TCP hop for a session on this host.",
-            "127.0.0.1",
-            false,
-        ),
-    ] {
-        assert_eq!(
-            misadvertises_the_listener(comment, listen_ip),
-            expected,
-            "the predicate misjudges {comment:?} at listen_ip = {listen_ip}"
-        );
-    }
+    assert_the_listener_predicate_judges_its_table();
 
     for outcome in relay_rows("a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only")
     {

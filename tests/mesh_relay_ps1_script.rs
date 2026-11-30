@@ -25,7 +25,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use support::relay_cases::{
     BLANK, CASES, Entries, Ps1Flags, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
+    assert_heartbeat_block_matches_the_template, assert_matches_the_template,
+    assert_no_announce_rate_setting, assert_same_lines,
+    assert_the_listener_predicate_judges_its_table, config_keys, misadvertises_the_listener,
+    render_template, reticulum_template, sessions_comment,
 };
+#[cfg(unix)]
+use support::relay_cases::{HEARTBEAT, RELAY_LANDS, rows_bash};
 use support::script::{stand_in_file_name, write_echo_command};
 
 fn repo_root() -> PathBuf {
@@ -660,26 +666,208 @@ fn fn_body<'a>(source: &'a str, test: &str, row: &str) -> Option<(usize, &'a str
     Some((start, &body[..end]))
 }
 
-/// Whether `body`, the text of the test `test`, hands its own name to `ps1_rows`.
-fn runs_its_rows(body: &str, test: &str) -> bool {
-    body.contains("ps1_rows(") && body.contains(&format!("\"{test}\""))
+/// Whether `code`, the text of the test `test` with its comments removed, hands its own
+/// name to `ps1_rows`.
+fn runs_its_rows(code: &str, test: &str) -> bool {
+    code.contains("ps1_rows(") && code.contains(&format!("\"{test}\""))
 }
 
-/// Whether `body` loops over the outcomes `runner` returns, as `for ... in runner(`,
-/// however rustfmt wraps the line.
-fn checks_its_outcomes(body: &str, runner: &str) -> bool {
-    let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    let call = format!(" in {runner}(");
-    words.match_indices(&call).any(|(at, _)| {
-        let statement = words[..at].rsplit([';', '{', '}']).next().unwrap();
-        statement.trim_start().starts_with("for ")
+/// Whether `code`, a test's text with its comments removed, checks the outcomes `runner`
+/// returns, however rustfmt wraps the lines: it loops over them as `for ... in runner(`,
+/// or binds them as `let outcomes = runner(`, takes one as
+/// `let Some(outcome) = row(&outcomes, ..)` and, after that statement, asserts on the
+/// outcome or on a `let` binding derived from it, matched as whole words.
+fn checks_its_outcomes(code: &str, runner: &str) -> bool {
+    let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    let statement_before = |at: usize| words[..at].rsplit([';', '{', '}']).next().unwrap().trim();
+    let loops = words
+        .match_indices(&format!(" in {runner}("))
+        .any(|(at, _)| statement_before(at).starts_with("for "));
+    let binds_a_row = words
+        .match_indices(&format!(" = {runner}("))
+        .any(|(at, _)| {
+            let Some(binding) = statement_before(at).strip_prefix("let ") else {
+                return false;
+            };
+            let binding = binding.trim_start_matches("mut ");
+            let outcomes = binding.split(':').next().unwrap().trim();
+            let call = format!(" = row(&{outcomes}, ");
+            words[at..].match_indices(&call).any(|(offset, _)| {
+                let row_at = at + offset;
+                let Some(outcome) = statement_before(row_at)
+                    .strip_prefix("let Some(")
+                    .and_then(|bound| bound.strip_suffix(')'))
+                else {
+                    return false;
+                };
+                let rest = &words[row_at..];
+                let after = &rest[rest.find(';').map_or(rest.len(), |end| end + 1)..];
+                asserts_on(after, outcome)
+            })
+        });
+    loops || binds_a_row
+}
+
+/// `body` with each `//` comment cut to the end of its line and each `/* */` comment,
+/// nested ones included as Rust nests them, replaced by a space so the tokens either
+/// side stay apart. Strings, raw strings with any number of `#` and char literals are
+/// read as Rust reads them, so a comment opener or a `"` inside one is kept, and a `'`
+/// with no closing quote two characters on starts a lifetime. A literal or block
+/// comment that never closes panics: guessing where it ends could hide or invent an
+/// assert.
+fn without_comments(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let unclosed = |at: usize| -> usize {
+        let rest: String = chars[at..].iter().take(40).collect();
+        panic!("a literal or block comment that never closes at {rest:?} in:\n{body}")
+    };
+    let mut code = String::with_capacity(body.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let end = match chars[at] {
+            '/' if chars.get(at + 1) == Some(&'/') => {
+                at = chars[at..]
+                    .iter()
+                    .position(|&c| c == '\n')
+                    .map_or(chars.len(), |len| at + len);
+                continue;
+            }
+            '/' if chars.get(at + 1) == Some(&'*') => {
+                at = block_comment_end(&chars, at).unwrap_or_else(|| unclosed(at));
+                code.push(' ');
+                continue;
+            }
+            '"' => string_end(&chars, at + 1).unwrap_or_else(|| unclosed(at)),
+            '\'' => char_end(&chars, at).unwrap_or_else(|| unclosed(at)),
+            c if is_word_char(c) => {
+                let word_end = chars[at..]
+                    .iter()
+                    .position(|&c| !is_word_char(c))
+                    .map_or(chars.len(), |len| at + len);
+                let word: String = chars[at..word_end].iter().collect();
+                let hashes = chars[word_end..].iter().take_while(|&&c| c == '#').count();
+                if matches!(word.as_str(), "r" | "br" | "cr")
+                    && chars.get(word_end + hashes) == Some(&'"')
+                {
+                    raw_string_end(&chars, word_end + hashes + 1, hashes)
+                        .unwrap_or_else(|| unclosed(at))
+                } else {
+                    word_end
+                }
+            }
+            _ => at + 1,
+        };
+        code.extend(&chars[at..end]);
+        at = end;
+    }
+    code
+}
+
+/// Where the block comment opened at `open` ends, past the `*/` that closes it.
+fn block_comment_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut at = open;
+    while at + 1 < chars.len() {
+        match (chars[at], chars[at + 1]) {
+            ('/', '*') => {
+                depth += 1;
+                at += 2;
+            }
+            ('*', '/') => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the string whose text starts at `from` ends, past its closing `"`.
+fn string_end(chars: &[char], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at < chars.len() {
+        match chars[at] {
+            '\\' => at += 2,
+            '"' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the char literal at the `'` at `quote` ends, past its closing `'`; `quote + 1`
+/// for a lifetime or label, whose `'` has no closing quote right after one character.
+/// `None` for an escape with no closing quote.
+fn char_end(chars: &[char], quote: usize) -> Option<usize> {
+    if chars.get(quote + 1) == Some(&'\\') {
+        let close = chars.get(quote + 3..)?.iter().position(|&c| c == '\'')?;
+        return Some(quote + 3 + close + 1);
+    }
+    if chars.get(quote + 2) == Some(&'\'') {
+        Some(quote + 3)
+    } else {
+        Some(quote + 1)
+    }
+}
+
+/// Where the raw string opened with `hashes` `#`s, whose text starts at `text`, ends,
+/// past its closing `"` and as many `#`s.
+fn raw_string_end(chars: &[char], text: usize, hashes: usize) -> Option<usize> {
+    let closing: Vec<char> = std::iter::once('"')
+        .chain(std::iter::repeat_n('#', hashes))
+        .collect();
+    chars[text..]
+        .windows(closing.len())
+        .position(|window| window == closing.as_slice())
+        .map(|offset| text + offset + closing.len())
+}
+
+/// Whether a statement of `code` that starts with `assert` names `outcome`, or a name a
+/// `let` statement before it bound from `outcome`, as a whole word.
+fn asserts_on(code: &str, outcome: &str) -> bool {
+    let mut derived = vec![outcome];
+    for statement in code.split([';', '{', '}']).map(str::trim) {
+        let names_one = derived.iter().any(|name| names_word(statement, name));
+        if !names_one {
+            continue;
+        }
+        if statement.starts_with("assert") {
+            return true;
+        }
+        let bound = statement
+            .strip_prefix("let ")
+            .and_then(|binding| binding.split_once(" = "))
+            .map(|(bound, _)| bound.trim_start_matches("mut "));
+        if let Some(bound) =
+            bound.filter(|bound| !bound.is_empty() && bound.chars().all(is_word_char))
+        {
+            derived.push(bound);
+        }
+    }
+    false
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether `text` holds `word` with no identifier character on either side.
+fn names_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
     })
 }
 
 /// Every mapped row has a shape this executor runs, is run by the test it names, in this
 /// file, through `ps1_rows`, and can neither install nor register. The test of a row of
-/// `RESIDUAL_CHECK_ROWS`, or of a row whose bash test loops over its outcomes, loops
-/// over the outcomes `ps1_rows` returns.
+/// `RESIDUAL_CHECK_ROWS`, or of a row whose bash test checks its outcomes, checks the
+/// outcomes `ps1_rows` returns.
 #[test]
 fn every_mapped_row_runs_here() {
     let source = include_str!("mesh_relay_ps1_script.rs");
@@ -699,8 +887,9 @@ fn every_mapped_row_runs_here() {
             .take_while(|line| line.starts_with("#["))
             .any(|line| line == "#[test]");
         assert!(is_test, "{}: {} is not a #[test]", case.name, case.test);
+        let code = without_comments(body);
         assert!(
-            runs_its_rows(body, case.test),
+            runs_its_rows(&code, case.test),
             "{}: {} does not run its rows",
             case.name,
             case.test
@@ -712,10 +901,10 @@ fn every_mapped_row_runs_here() {
             )
         });
         let has_residual_checks = RESIDUAL_CHECK_ROWS.contains(&case.name)
-            || checks_its_outcomes(bash_body, "relay_rows");
+            || checks_its_outcomes(&without_comments(bash_body), "relay_rows");
         assert!(
-            !has_residual_checks || checks_its_outcomes(body, "ps1_rows"),
-            "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test in a `for ... in ps1_rows(` loop",
+            !has_residual_checks || checks_its_outcomes(&code, "ps1_rows"),
+            "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test in a `for ... in ps1_rows(` loop, or bind `let outcomes = ps1_rows(` and assert on a row taken with `row(&outcomes, ..)`",
             case.name,
             case.test
         );
@@ -752,15 +941,18 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
             true,
             false,
         ),
+        ("    // ps1_rows(\"t\");\n    check();", false, false),
+        ("    /* ps1_rows(\"t\"); */\n    check();", false, false),
         ("    for outcome in relay_rows(\"t\") {}", false, false),
     ] {
+        let code = without_comments(body);
         assert_eq!(
-            runs_its_rows(body, "t"),
+            runs_its_rows(&code, "t"),
             runs,
             "runs_its_rows misjudges {body:?}"
         );
         assert_eq!(
-            checks_its_outcomes(body, "ps1_rows"),
+            checks_its_outcomes(&code, "ps1_rows"),
             checks,
             "checks_its_outcomes misjudges {body:?}"
         );
@@ -769,6 +961,127 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
         "    for outcome in relay_rows(\"t\") {}",
         "relay_rows"
     ));
+    let take_a_row =
+        "    let Some(outcome) = row(&outcomes, \"r\") else {\n        return;\n    };\n";
+    for (body, checks) in [
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    assert!(outcome.stdout.is_empty());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes =\n        relay_rows(\"t\");\n{take_a_row}    let out = &outcome.stdout;\n    assert_eq!(out, \"\");"
+            ),
+            true,
+        ),
+        (
+            format!("    let outcomes = relay_rows(\"t\");\n{take_a_row}    check(outcome);"),
+            false,
+        ),
+        (
+            format!("    let outcomes = relay_rows(\"t\");\n{take_a_row}    assert!(true);"),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n    assert!(!outcomes.is_empty());\n{take_a_row}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    assert!(!outcomes.is_empty());"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let out = &outcome.stdout;\n    assert!(true);\n    check(out);"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let home = &outcome.home;\n    let config = home.config();\n    assert_eq!(mode_of(&config), 0o600);"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    // the row's home\n    let home = &outcome.home;\n    assert!(home.exists());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let mut outcomes = relay_rows(\"t\");\n{take_a_row}    assert!(outcome.stdout.is_empty());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes: Vec<Outcome> = relay_rows(\"t\");\n{take_a_row}    assert!(outcome.stdout.is_empty());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let m = r#\"x\"//\"#; assert!(outcome.stdout.contains(m));"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let m = r##\"a 6\" screen\"##;\n    // assert!(outcome.stdout.contains(m));"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let quote = '\"';\n    // assert!(outcome.stdout.contains(quote));"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let tick = '\\''; let label: &'static str = \"//\";\n    assert!(outcome.stdout.contains(label));"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    /* assert!(outcome.stdout.is_empty()); */"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    /* check(outcome); /* nested */ assert!(outcome.stdout.is_empty()); */"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let out = &outcome/* the row's */.stdout;\n    assert!(out.is_empty());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{}",
+                take_a_row.replace("&outcomes", "&others")
+            ),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            checks_its_outcomes(&without_comments(&body), "relay_rows"),
+            checks,
+            "checks_its_outcomes misjudges {body:?}"
+        );
+    }
 }
 
 #[test]
@@ -1082,21 +1395,10 @@ fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
 }
 
 /// The heartbeat comment reaches the config the ps1 writes, and its dry-run plan, byte
-/// for byte as `scripts/reticulum.config.tmpl` carries it, right under
+/// for byte as the rendered `scripts/reticulum.config.tmpl` carries it, right under
 /// `enable_transport = True`; and neither output sets an announce-rate key.
 #[test]
 fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone() {
-    let template =
-        fs::read_to_string(repo_root().join("scripts").join("reticulum.config.tmpl")).unwrap();
-    let reference = heartbeat_block(&template);
-    assert!(
-        reference.iter().any(|line| line.contains("hourly"))
-            && reference
-                .iter()
-                .any(|line| line.contains("DEFAULT_AR_TARGET")),
-        "the template block names the hourly heartbeat and Reticulum's constant: {reference:#?}"
-    );
-
     for outcome in ps1_rows(
         "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone",
     ) {
@@ -1108,54 +1410,178 @@ fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate
                 "written config",
             )
         };
-        assert_eq!(
-            heartbeat_block(&text),
-            reference,
-            "{}: the {what}'s heartbeat comment differs from the template's:\n{text}",
-            outcome.case.name
-        );
-        assert_no_announce_rate_setting(&text, what);
+        let what = format!("{what} of row {}", outcome.case.name);
+        assert_heartbeat_block_matches_the_template(&text, &what);
+        assert_no_announce_rate_setting(&text, &what);
     }
 }
 
-/// The run of `#` comment lines right after `enable_transport = True` (blank lines between
-/// skipped), trimmed.
-fn heartbeat_block(text: &str) -> Vec<String> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let at = lines
-        .iter()
-        .position(|line| *line == "enable_transport = True")
-        .unwrap_or_else(|| panic!("no `enable_transport = True` in:\n{text}"));
-    lines[at + 1..]
-        .iter()
-        .skip_while(|line| line.is_empty())
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| line.to_string())
-        .collect()
+/// The template the configs are held to, rendered as the entrypoint renders it: the
+/// `#@if lan` block is the AutoInterface stanza with its comment and the blank line after
+/// it, and lan=0 renders the lan=1 text without exactly that; the Team Relay stanza
+/// appears, host and port filled in, only for a relay host; no marker or placeholder is
+/// left in a render; and a CRLF checkout renders the same text.
+#[test]
+fn the_template_renders_the_lan_and_relay_blocks_as_the_entrypoint_does() {
+    let template = reticulum_template();
+    for (host, port) in [("", ""), ("relay.example", "4242")] {
+        let lan = render_template(&template, true, host, port);
+        let no_lan = render_template(&template, false, host, port);
+        let lan_lines: Vec<&str> = lan.split_inclusive('\n').collect();
+        let no_lan_lines: Vec<&str> = no_lan.split_inclusive('\n').collect();
+        let at = lan_lines
+            .iter()
+            .zip(&no_lan_lines)
+            .take_while(|(with, without)| with == without)
+            .count();
+        let removed = lan_lines.len().saturating_sub(no_lan_lines.len());
+        let lan_only = "lan=0 must drop the AutoInterface stanza, its comment and the blank line after it, and nothing else first";
+        let (Some(dropped), Some(after)) = (
+            lan_lines.get(at..at + removed),
+            lan_lines.get(at + removed..),
+        ) else {
+            panic!(
+                "relay {host:?}: {lan_only}, but the lan=0 render parts from the lan=1 render at line {} of {}, {removed} lines short:\n{no_lan}",
+                at + 1,
+                lan_lines.len()
+            );
+        };
+        let stanza: Vec<&str> = dropped.iter().map(|line| line.trim()).collect();
+        assert!(
+            matches!(
+                stanza.as_slice(),
+                [comment, "[[Coyote Local]]", "type = AutoInterface", "enabled = Yes", ""]
+                    if comment.starts_with('#')
+            ),
+            "relay {host:?}: {lan_only}: {stanza:?}"
+        );
+        assert_same_lines(
+            &no_lan_lines,
+            &[&lan_lines[..at], after].concat(),
+            &format!(
+                "relay {host:?}: the lan=0 render against the lan=1 render minus the LAN stanza"
+            ),
+        );
+        for (render, which) in [(&lan, "lan=1"), (&no_lan, "lan=0")] {
+            assert!(
+                !render.contains("@RELAY_") && !render.contains("#@"),
+                "the {which} render for relay {host:?} keeps a placeholder or a marker line:\n{render}"
+            );
+            if host.is_empty() {
+                assert!(
+                    !render.contains("[[Team Relay]]"),
+                    "the {which} render without a relay has a Team Relay stanza:\n{render}"
+                );
+            } else {
+                for needle in [
+                    "  [[Team Relay]]\n",
+                    "    target_host = relay.example\n",
+                    "    target_port = 4242\n",
+                ] {
+                    assert!(
+                        render.contains(needle),
+                        "the {which} render for relay.example:4242 lacks {needle:?}:\n{render}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        render_template(
+            &template.replace("\r\n", "\n").replace('\n', "\r\n"),
+            true,
+            "relay.example",
+            "4242"
+        ),
+        render_template(&template, true, "relay.example", "4242"),
+        "a CRLF checkout of the template renders a different config"
+    );
 }
 
-/// No uncommented line of `text` assigns an announce-rate key or a `[reticulum]`
-/// announce-rate default.
-fn assert_no_announce_rate_setting(text: &str, what: &str) {
-    let offending: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter(|line| {
-            let key = line.split('=').next().unwrap_or_default().trim();
-            key.starts_with("announce_rate")
+/// The config the ps1 writes is, byte for byte after the first line (which names the
+/// script that wrote it), what `config_text` in `scripts/mesh-relay.sh` prints, with and
+/// without a relay; the sh's `write_config` writes that output verbatim
+/// (`config_text > "$TMP_FILE"`). Unix only because the sh side needs a bash; on Windows
+/// the ps1 executor still holds the real script's config to the template.
+#[cfg(unix)]
+#[test]
+fn the_ps1_writes_the_config_the_sh_writes_but_for_the_first_line() {
+    let Some(bash) = rows_bash() else {
+        return;
+    };
+    if support::script::pwsh().is_none() {
+        eprintln!("skipping: no pwsh on PATH");
+        return;
+    }
+    for (test, name, host, port) in [
+        (HEARTBEAT, "heartbeat-comment", "", ""),
+        (RELAY_LANDS, "relay", "relay.example", "4242"),
+    ] {
+        let outcomes = ps1_rows(test);
+        assert!(
+            !outcomes.is_empty(),
+            "pwsh is on PATH, yet {test} ran no rows"
+        );
+        let outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.case.name == name)
+            .unwrap_or_else(|| panic!("{test} ran no row named {name}"));
+        let ps1 = fs::read_to_string(outcome.config()).unwrap();
+        let sh = sh_config_text(&bash, host, port);
+        assert_eq!(
+            ps1.contains("[[Team Relay]]"),
+            !host.is_empty(),
+            "{name}: the ps1 config has a Team Relay stanza only for a relay:\n{ps1}"
+        );
+        let (sh_first, sh_rest) = sh.split_once('\n').unwrap();
+        let (ps1_first, ps1_rest) = ps1.split_once('\n').unwrap();
+        assert_eq!(
+            ps1_first,
+            sh_first.replace("mesh-relay.sh", "mesh-relay.ps1"),
+            "{name}: the first lines differ in more than the script's name"
+        );
+        assert_same_lines(
+            &ps1_rest.split_inclusive('\n').collect::<Vec<_>>(),
+            &sh_rest.split_inclusive('\n').collect::<Vec<_>>(),
+            &format!("{name}: the ps1 config after line 1 against the sh config's"),
+        );
+    }
+}
+
+/// What `config_text` in `scripts/mesh-relay.sh` prints for the relay `host:port`, none
+/// when `host` is empty: it and the two functions it calls, cut from the script by name
+/// and run under `bash` on their own, with `set -u` so an unset variable fails the run.
+#[cfg(unix)]
+fn sh_config_text(bash: &Path, host: &str, port: &str) -> String {
+    let script = fs::read_to_string(repo_root().join("scripts").join("mesh-relay.sh")).unwrap();
+    let functions: String = ["interfaces_text", "settings_text", "config_text"]
+        .iter()
+        .map(|name| {
+            let header = format!("\n{name}() {{\n");
+            let start = script
+                .find(&header)
+                .unwrap_or_else(|| panic!("mesh-relay.sh has no {name}() at the start of a line"))
+                + 1;
+            let end = script[start..].find("\n}\n").unwrap_or_else(|| {
+                panic!("{name}() in mesh-relay.sh has no closing brace at the start of a line")
+            });
+            &script[start..start + end + "\n}\n".len()]
         })
         .collect();
+    let output = Command::new(bash)
+        .arg("-c")
+        .arg(format!("set -u\n{functions}config_text"))
+        .env("RELAY_HOST", host)
+        .env("RELAY_PORT", port)
+        .output()
+        .expect("spawn bash");
     assert!(
-        offending.is_empty(),
-        "the {what} sets an announce-rate key: {offending:?}"
+        output.status.success(),
+        "config_text failed under {}: {}",
+        bash.display(),
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        text.lines()
-            .filter(|line| !line.trim().starts_with('#'))
-            .all(|line| !line.contains("default_ar_")),
-        "the {what} sets a [reticulum] announce-rate default"
-    );
+    String::from_utf8(output.stdout).unwrap()
 }
 
 #[test]
@@ -1245,6 +1671,8 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
                     assert!(text.contains(needle), "config lacks {needle:?}:\n{text}");
                 }
                 assert!(!text.contains("[[Team Relay]]"), "{text}");
+                assert_matches_the_template(&text, "", "", "written config");
+                assert_heartbeat_block_matches_the_template(&text, "written config");
                 let siblings: Vec<String> = fs::read_dir(config.parent().unwrap())
                     .unwrap()
                     .flatten()
@@ -1287,6 +1715,8 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                         "fresh config lacks {needle:?}:\n{text}"
                     );
                 }
+                assert_matches_the_template(&text, "relay.example", "4242", "relay config");
+                assert_heartbeat_block_matches_the_template(&text, "relay config");
             }
             "relay-replaced" => {
                 let text = fs::read_to_string(outcome.config()).unwrap();
@@ -1297,6 +1727,13 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                     "{}\n{text}",
                     outcome.stdout
                 );
+                assert_matches_the_template(
+                    &text,
+                    "other.example",
+                    "5000",
+                    "replaced relay config",
+                );
+                assert_heartbeat_block_matches_the_template(&text, "replaced relay config");
             }
             "relay-existing" => {}
             other => panic!("{other}: no residual check is written for this row"),
@@ -1338,87 +1775,11 @@ fn the_shared_instance_keys_land_in_the_reticulum_section() {
     }
 }
 
-/// The planned config, split into `(section, key, value)` the way rnsd's ConfigObj reads
-/// it: `[x]` opens a section, `[[y]]` a subsection; comments and blanks are skipped.
-fn config_keys(plan: &str) -> Vec<(String, String, String)> {
-    let mut section = String::new();
-    let mut out = Vec::new();
-    for raw in plan.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("[coyote-mesh]") {
-            continue;
-        }
-        if line.starts_with("[[") {
-            section = format!("{}/{}", section.split('/').next().unwrap(), line);
-        } else if line.starts_with('[') {
-            section = line.to_string();
-        } else if let Some((k, v)) = line.split_once(" = ") {
-            out.push((section.clone(), k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-    out
-}
-
-/// The comment block directly above the `[[Coyote Sessions]]` header of a planned
-/// config, its `#` lines trimmed and joined with spaces.
-fn sessions_comment(plan: &str) -> String {
-    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
-    let header = lines
-        .iter()
-        .position(|line| *line == "[[Coyote Sessions]]")
-        .unwrap_or_else(|| panic!("the plan has no [[Coyote Sessions]] stanza:\n{plan}"));
-    let mut comment: Vec<&str> = lines[..header]
-        .iter()
-        .rev()
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| line.trim_start_matches('#').trim())
-        .collect();
-    comment.reverse();
-    comment.join(" ")
-}
-
-/// True when `comment` invites other hosts to dial a listener bound to `listen_ip`
-/// that only this machine can reach, without saying it listens on loopback only.
-fn misadvertises_the_listener(comment: &str, listen_ip: &str) -> bool {
-    let comment = comment.to_lowercase();
-    let invites_other_hosts = comment.contains("other hosts") || comment.contains("--relay");
-    invites_other_hosts && listen_ip.starts_with("127.") && !comment.contains("loopback only")
-}
-
 /// A listener the planned config offers to other hosts must say it listens on loopback
 /// only while `listen_ip` is a loopback address.
 #[test]
 fn a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only() {
-    for (comment, listen_ip, expected) in [
-        (
-            "The TCP hop for other hosts that dial this one as their relay (--relay <this host>:4242)",
-            "127.0.0.1",
-            true,
-        ),
-        (
-            "Other hosts can use this one as their relay.",
-            "127.0.0.1",
-            true,
-        ),
-        ("Point --relay at this host.", "127.0.0.1", true),
-        (
-            "It listens on loopback only: for other hosts to dial this one, set listen_ip.",
-            "127.0.0.1",
-            false,
-        ),
-        ("For other hosts that dial this one.", "0.0.0.0", false),
-        (
-            "The TCP hop for a session on this host.",
-            "127.0.0.1",
-            false,
-        ),
-    ] {
-        assert_eq!(
-            misadvertises_the_listener(comment, listen_ip),
-            expected,
-            "the predicate misjudges {comment:?} at listen_ip = {listen_ip}"
-        );
-    }
+    assert_the_listener_predicate_judges_its_table();
 
     for outcome in ps1_rows("a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only") {
         let out = &outcome.stdout;
