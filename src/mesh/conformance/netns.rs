@@ -66,12 +66,14 @@ use crate::mesh::test_support::{
     started_runtime,
 };
 use crate::mesh::trust::TrustOptions;
+use crate::source_scan;
 
 use rns_transport::hash::AddressHash;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{self, ChildStdin, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1360,8 +1362,14 @@ async fn disable_ingress_control_flips_only_ingress_control_on_every_interface()
 #[test]
 fn every_test_that_reaches_a_namespace_is_ignored_with_the_same_reason() {
     const REASON: &str = "#[ignore = \"needs CAP_NET_ADMIN (scripts/mesh-netns/setup.sh) and COYOTE_MESH_INTEROP=1\"]";
-    let source = include_str!("netns.rs");
-    let lines: Vec<&str> = source.lines().collect();
+    let conformance = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("mesh")
+        .join("conformance");
+    let lines: Vec<String> = source_scan::module_files(&conformance, "netns")
+        .iter()
+        .flat_map(|path| source_scan::code(path))
+        .collect();
     let entries: Vec<usize> = lines
         .iter()
         .enumerate()

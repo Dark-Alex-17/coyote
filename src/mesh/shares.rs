@@ -1909,6 +1909,7 @@ mod tests {
     use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
     use crate::mesh::hex_lower;
     use crate::mesh::test_support::{TempDir, fake_hash};
+    use crate::source_scan;
     use crate::testing::{EnvVarGuard, debug_snapshot, install_log_collector, warn_snapshot};
     use crate::utils::get_env_name;
 
@@ -4114,8 +4115,14 @@ mod tests {
 
     #[test]
     fn the_module_never_reads_the_current_directory() {
-        let source = include_str!("shares.rs");
-        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let production = source_scan::module_files(&mesh, "shares")
+            .iter()
+            .flat_map(|path| source_scan::production_code(path))
+            .collect::<Vec<_>>()
+            .join("\n");
 
         for needle in [
             ["current", "_dir"].concat(),

@@ -2765,6 +2765,7 @@ mod tests {
     use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore};
     use crate::mesh::request::RemoteRefusal;
     use crate::mesh::test_support::TempDir;
+    use crate::source_scan;
     use crate::supervisor::escalation::EscalationRequest;
     use crate::supervisor::notification::{
         MESH_EVENTS_DROPPED_EVENT, MESH_NOTIFICATION_QUEUE_CAPACITY,
@@ -3862,25 +3863,10 @@ mod tests {
 
     #[test]
     fn every_mesh_append_site_is_guarded_by_the_predicate() {
-        let sources = [
-            (
-                "src/config/app_state.rs",
-                include_str!("../config/app_state.rs"),
-            ),
-            ("src/config/agent.rs", include_str!("../config/agent.rs")),
-            (
-                "src/config/request_context.rs",
-                include_str!("../config/request_context.rs"),
-            ),
-        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sites = 0;
-        for (file, source) in sources {
-            // A test module may hand-append the mesh tools to exercise the
-            // consumers; only the production code above it is an append site.
-            // Keyed on the module, not the attribute alone, since a test-only
-            // item can sit among the production code.
-            let production = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
-            let lines: Vec<&str> = production.lines().collect();
+        for path in source_scan::rust_files(&[&src.join("config")]) {
+            let lines = source_scan::production_code(&path);
             for (index, line) in lines.iter().enumerate() {
                 if !line.contains("append_mesh_functions(") {
                     continue;
@@ -3891,15 +3877,24 @@ mod tests {
                     preceding
                         .iter()
                         .any(|line| line.contains("mesh_tools_available(")),
-                    "{file}:{} appends the mesh tools without the predicate:\n{}",
+                    "{}:{} appends the mesh tools without the predicate:\n{}",
+                    path.display(),
                     index + 1,
                     preceding.join("\n")
                 );
             }
         }
-        assert!(sites >= 4, "expected the four append sites, found {sites}");
         assert!(
-            !include_str!("agents.rs").contains("append_mesh_functions("),
+            sites >= 4,
+            "expected at least four append sites, found {sites}"
+        );
+        let agents = source_scan::module_files(&src.join("function"), "agents")
+            .iter()
+            .flat_map(|path| source_scan::production_code(path))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !agents.contains("append_mesh_functions("),
             "a spawned child must never be handed the mesh tools"
         );
     }

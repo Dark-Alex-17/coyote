@@ -1908,6 +1908,7 @@ mod tests {
         RecordingIdleSink, TempDir, TrustList, map, snapshot_fixture, t_epoch,
     };
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
+    use crate::source_scan;
     use rns_transport::destination::link::LinkId;
     use rns_transport::hash::AddressHash;
     use rns_transport::identity::PrivateIdentity as TransportIdentity;
@@ -2791,8 +2792,14 @@ mod tests {
     /// re-used id is a duplicate whoever sends it.
     #[test]
     fn rate_rule_compares_identities_in_constant_time_shape() {
-        let source = include_str!("access.rs");
-        let production = &source[..source.find("\nmod tests {").unwrap()];
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let production = source_scan::module_files(&mesh, "access")
+            .iter()
+            .flat_map(|path| source_scan::production_code(path))
+            .collect::<Vec<_>>()
+            .join("\n");
         let needle = ["eq_ignore_", "ascii_case"].concat();
         assert!(
             !production.contains(&needle),

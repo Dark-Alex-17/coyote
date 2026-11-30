@@ -93,6 +93,16 @@ fn production_from(source: &str) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// The code of the file at `path`, line for line, with comments removed and raw strings
+/// read as plain ones as in `production_lines`, but with its test modules kept, for a
+/// scan that pins test code.
+pub(crate) fn code(path: &Path) -> Vec<String> {
+    rewrite(&read(path), Comments::Drop)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
 /// `source` with every raw string literal (`r"..."`, `r#"..."#`, `br"..."`) rewritten as a
 /// plain literal of the same length: the `r` and the `#`s become spaces, and inside the
 /// body a `"` becomes `'` and a `\` becomes `/`, so a quote-and-escape scanner reads it as
@@ -1264,6 +1274,31 @@ mod tests {
     #[should_panic(expected = "line 3: no closing brace for the test module")]
     fn an_unclosed_test_module_is_a_scanner_fault() {
         production_lines("fn a() {}\n#[cfg(test)]\nmod helpers {\n    fn b() {}\n");
+    }
+
+    #[test]
+    fn code_drops_comments_and_keeps_test_modules() {
+        let tmp = TempDir::new("source-scan-code");
+        tree(
+            &tmp.path,
+            &[(
+                "m.rs",
+                "fn a() {} // gone\n#[cfg(test)]\nmod tests {\n    /// gone\n    const R: &str = r#\"\"q\"\"#;\n}\n",
+            )],
+        );
+        let path = tmp.path.join("m.rs");
+        assert_eq!(
+            code(&path),
+            [
+                "fn a() {} ",
+                "#[cfg(test)]",
+                "mod tests {",
+                "    ",
+                "    const R: &str =   \"'q'\" ;",
+                "}",
+            ]
+        );
+        assert!(production_code(&path).iter().skip(1).all(String::is_empty));
     }
 
     #[test]
