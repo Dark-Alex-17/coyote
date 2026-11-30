@@ -3473,6 +3473,7 @@ fn loopback_hint(endpoint: &str) -> String {
     format!("{LOOPBACK_HINT_LEAD}{endpoint}{LOOPBACK_HINT_TAIL}")
 }
 
+/// The text `loopback_hint` puts around the endpoint nothing listens on.
 pub(crate) const LOOPBACK_HINT_LEAD: &str = " Nothing is listening on ";
 pub(crate) const LOOPBACK_HINT_TAIL: &str = ". The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment.";
 
@@ -3527,6 +3528,7 @@ fn lan_bind_failure_message(err: &dyn fmt::Display) -> String {
     format!("{LAN_BIND_FAILURE_LEAD}{err}{LAN_BIND_FAILURE_TAIL}")
 }
 
+/// The text `lan_bind_failure_message` puts around the bind error.
 pub(crate) const LAN_BIND_FAILURE_LEAD: &str = "Failed to bind the mesh lan interface: ";
 pub(crate) const LAN_BIND_FAILURE_TAIL: &str = ". Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment.";
 
@@ -3587,6 +3589,7 @@ async fn join_local(
     }
 }
 
+/// The text `join_local` puts around the endpoint and the reason rnsd did not answer.
 pub(crate) const LOCAL_JOIN_FAILURE_LEAD: &str = "Local rnsd at ";
 pub(crate) const LOCAL_JOIN_FAILURE_REASON: &str = " (type: local) is not reachable: ";
 pub(crate) const LOCAL_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.interfaces.";
@@ -3742,6 +3745,7 @@ async fn join_tcp(
     }
 }
 
+/// The text `join_tcp` puts around the endpoint, its type and the reason it failed.
 pub(crate) const RELAY_JOIN_FAILURE_LEAD: &str = "Mesh relay ";
 pub(crate) const RELAY_JOIN_FAILURE_KIND: &str = " (type: ";
 pub(crate) const RELAY_JOIN_FAILURE_REASON: &str = ") is unreachable: ";
@@ -5024,6 +5028,7 @@ async fn watch_interfaces(
     }
 }
 
+/// What `watch_interfaces` appends to the label of a relay once it connects.
 pub(crate) const CONNECTED_IDLE_TAIL: &str = " connected";
 
 /// Whether a TCP client's reconnect at `now` is part of a move this host made at
@@ -5131,6 +5136,7 @@ fn reconnect_line(label: &str, greeting: &ReconnectGreeting) -> String {
     }
 }
 
+/// What `reconnect_line` appends to the label of a relay that reconnected, per greeting.
 pub(crate) const RECONNECT_ANNOUNCED_TAIL: &str = " reconnected; announced";
 pub(crate) const RECONNECT_PAST_CAP_LEAD: &str = " reconnected again (more than ";
 pub(crate) const RECONNECT_PAST_CAP_TAIL: &str = " times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
@@ -7859,6 +7865,7 @@ impl MeshSlot {
     }
 }
 
+/// The text `announce_expired` frames the short id and the peer's name with, per kind.
 pub(crate) const EXPIRED_QUESTION_LEAD: &str = "question ";
 pub(crate) const EXPIRED_QUESTION_TAIL: &str = " expired unanswered";
 pub(crate) const EXPIRED_ACCESS_LEAD: &str = "access request ";
@@ -7954,6 +7961,8 @@ fn decline_not_told(name: &str, id: &str, err: &anyhow::Error) -> anyhow::Error 
     )
 }
 
+/// `NoticeText::from_template` templates, not printable text: `decline_not_told` fills
+/// their `{name}`, `{short}` and `{id}` there.
 pub(crate) const DECLINE_NOT_TOLD_LEAD: &str = "Could not tell {name} that you declined (";
 pub(crate) const DECLINE_NOT_TOLD_TAIL: &str = "); {short} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent.";
 
@@ -8284,6 +8293,7 @@ fn return_line(name: &str, open: &[PendingRecord], now: SystemTime) -> Option<No
     Some(NoticeText::default().peer(name).frame(tail))
 }
 
+/// The pieces `return_line` builds a returning peer's open-questions line from.
 pub(crate) const RETURN_LINE_LEAD: &str = " is back; ";
 pub(crate) const RETURN_LINE_ONE: &str = "your question ";
 pub(crate) const RETURN_LINE_ONE_TAIL: &str = " is still open; .mesh messaging sent lists it";

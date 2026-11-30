@@ -8,7 +8,7 @@
 //! root. Without it a test runs its repo-only half, prints `skipping:` and passes. A value
 //! naming a directory without `Mesh.md` fails rather than passing against nothing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,7 +50,7 @@ use crate::mesh::message::{
     unreachable_head,
 };
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
-use crate::mesh::people::YOU;
+use crate::mesh::people::{Namer, People, YOU};
 use crate::mesh::request::{DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, short};
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{
@@ -4025,13 +4025,15 @@ fn the_on_preview_names_the_local_rnsd_audience() {
     );
 }
 
-/// The `.mesh on` section quotes the line a join prints, with the session and short
-/// destination as placeholders.
+/// The line a join prints, with the session and short destination as placeholders.
+fn joined_line_needle() -> String {
+    format!("{JOINED_LEAD}{YOU} / <session> (<dest8>){JOINED_TAIL}")
+}
+
+/// The `.mesh on` section quotes the line a join prints.
 #[test]
 fn the_on_section_quotes_the_join_line() {
-    let joined = [format!(
-        "{JOINED_LEAD}{YOU} / <session> (<dest8>){JOINED_TAIL}"
-    )];
+    let joined = [joined_line_needle()];
     assert_phrase_fixture(&joined);
 
     let Some(wiki) = wiki_dir() else { return };
@@ -4045,9 +4047,7 @@ fn the_on_section_quotes_the_join_line() {
 /// autostart join prints, with the session and short destination as placeholders.
 #[test]
 fn the_pages_quote_the_autostart_join_line() {
-    let joined = [format!(
-        "{JOINED_LEAD}{YOU} / <session> (<dest8>){JOINED_TAIL}"
-    )];
+    let joined = [joined_line_needle()];
     assert_phrase_fixture(&joined);
 
     let Some(wiki) = wiki_dir() else { return };
@@ -4179,6 +4179,7 @@ fn the_pages_quote_the_past_cap_line_beside_its_cap_and_the_floor_it_skips() {
     let past_cap = format!("`{}`", past_cap_line("[mesh] <label>"));
     let floor = "even when the node announced less than five minutes earlier";
     let cap = "more than four reconnects within an hour";
+    assert_phrase_fixture(&[past_cap.clone(), floor.to_string(), cap.to_string()]);
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
@@ -4230,6 +4231,9 @@ fn the_pages_quote_the_unannounced_reconnect_lines() {
 fn the_pages_quote_the_connect_idle_line() {
     let line = format!("[mesh] <label>{CONNECTED_IDLE_TAIL}");
     let quoted = format!("`{line}`");
+    // The quoted needle contains the bare one, so each goes through the fixture alone.
+    assert_phrase_fixture(std::slice::from_ref(&line));
+    assert_phrase_fixture(std::slice::from_ref(&quoted));
 
     let Some(wiki) = wiki_dir() else { return };
     let inbox = section(
@@ -4467,7 +4471,7 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
         .next()
         .and_then(|line| line.strip_prefix("## "))
         .expect("the brief opens with a section heading")
-        .replace(&rfc3339_utc(generated_at), "<time>");
+        .replacen(&rfc3339_utc(generated_at), "<time>", 1);
     assert!(
         heading.starts_with("Digest (as of "),
         "assemble_brief no longer heads the digest section with its age: {heading:?}"
@@ -4500,13 +4504,17 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
 
     let Some(wiki) = wiki_dir() else { return };
     let page = wiki_page(&wiki, "Mesh.md");
-    let brief = section(&page, "## The brief").expect("Mesh.md has a `## The brief` section");
+    let brief_section =
+        section(&page, "## The brief").expect("Mesh.md has a `## The brief` section");
     let mut hits = phrase_hits(
         "Mesh.md's `## The brief` section",
-        &strip_blockquote(&brief),
+        &strip_blockquote(&brief_section),
         &needles,
     );
-    match brief.lines().find(|line| line.starts_with("| `off`")) {
+    match brief_section
+        .lines()
+        .find(|line| line.starts_with("| `off`"))
+    {
         None => hits.push(
             "Mesh.md's `## The brief` section: the brief mode table has no `off` row".to_string(),
         ),
@@ -4574,6 +4582,38 @@ fn the_pending_section_quotes_the_line_a_returning_peer_prints() {
             &pending,
             &needles,
         ),
+    );
+}
+
+/// What a pending-lists header shows for a peer this node has never heard: `Namer::who`
+/// falls back to the short hashes, so the header reads `<user8> / <dest8> (<dest8>)` (as
+/// the pty and REPL probes pin). The Commands page's pending-lists prose must describe
+/// that fallback.
+#[test]
+fn the_pending_prose_names_the_short_destination_fallback_for_an_unheard_peer() {
+    let namer = Namer::new(People::new(&BTreeMap::new(), &[]), None, HashMap::new());
+    let identity = "0123456789ABCDEF0123456789ABCDEF";
+    let destination = "FEDCBA9876543210FEDCBA9876543210";
+    assert_eq!(
+        namer.user(Some(identity)),
+        short(identity).to_ascii_lowercase(),
+        "Namer::user no longer falls back to the short user hash"
+    );
+    assert_eq!(
+        namer.session(Some(identity), destination),
+        short(destination).to_ascii_lowercase(),
+        "Namer::session no longer falls back to the short destination"
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let heading = "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`";
+    let pending = section(&wiki_page(&wiki, "Mesh-Commands.md"), heading)
+        .unwrap_or_else(|| panic!("Mesh-Commands.md has a {heading} section"));
+    let prose = flat(&pending);
+    assert!(
+        prose.contains("short destination") || prose.contains("`<user8> / <dest8> (<dest8>)`"),
+        "the pending-lists prose does not say an unheard peer is shown by its short \
+         destination:\n{prose}"
     );
 }
 

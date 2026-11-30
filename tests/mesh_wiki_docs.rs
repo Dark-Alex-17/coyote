@@ -1847,11 +1847,47 @@ fn assert_in_source_order(label: &str, source: &str, pieces: &[&str]) {
     }
 }
 
-/// `text` with all whitespace dropped, so a source pin survives a rustfmt reflow. The
-/// spacing inside the literals it compares is held by `src/doc_drift.rs`, not by the pins
-/// that use this.
+/// `assert_in_source_order` with whitespace dropped from `source` and `pieces`, so a
+/// rustfmt reflow passes; a failure prints `source` as written.
+fn assert_in_squeezed_source_order(label: &str, source: &str, pieces: &[&str]) {
+    let squeezed_source = squeezed(source);
+    let mut from = 0;
+    for piece in pieces {
+        let piece = squeezed(piece);
+        let at = squeezed_source[from..].find(&piece).unwrap_or_else(|| {
+            panic!("{label} has no {piece:?} after the pieces before it in {pieces:?}:\n{source}")
+        });
+        from += at + piece.len();
+    }
+}
+
+/// `text` with all whitespace dropped, so a source pin survives a rustfmt reflow. It drops
+/// the spacing inside string literals too, so the splice pins check a needle's quoted
+/// format literal raw through `formats` and only squeeze the rest.
 fn squeezed(text: &str) -> String {
     text.split_whitespace().collect()
+}
+
+/// The quoted literal in `needle`: its first `"` through the matching unescaped closing
+/// `"`, or `None` for a needle with no quoted literal, such as a builder chain.
+fn quoted_literal(needle: &str) -> Option<&str> {
+    let open = needle.find('"')?;
+    let mut escaped = false;
+    for (at, ch) in needle[open + 1..].char_indices() {
+        match ch {
+            '\\' if !escaped => escaped = true,
+            '"' if !escaped => return Some(&needle[open..=open + 1 + at]),
+            _ => escaped = false,
+        }
+    }
+    None
+}
+
+/// Whether `body` formats `needle`: its quoted format literal byte for byte, and the whole
+/// needle, arguments included, with whitespace dropped so a reflow of the arguments passes.
+fn formats(body: &str, needle: &str) -> bool {
+    quoted_literal(needle).is_none_or(|literal| body.contains(literal))
+        && squeezed(body).contains(&squeezed(needle))
 }
 
 /// The source of the method `name` in `path`, declared one level inside an `impl`: from
@@ -1923,7 +1959,7 @@ fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
         ),
     ] {
         assert!(
-            squeezed(&fn_body("src/mesh/node.rs", producer)).contains(&squeezed(format)),
+            formats(&fn_body("src/mesh/node.rs", producer), format),
             "src/mesh/node.rs's {producer} no longer formats {format}, the pieces src/doc_drift.rs holds the pages to"
         );
     }
@@ -1934,7 +1970,7 @@ fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
 /// its format strings are read here.
 #[test]
 fn the_return_line_is_built_from_the_pieces_doc_drift_quotes() {
-    let body = squeezed(&fn_body("src/mesh/node.rs", "return_line"));
+    let body = fn_body("src/mesh/node.rs", "return_line");
     for format in [
         "\"{RETURN_LINE_FROM}{}\", age_text(now, sent)",
         "\"{RETURN_LINE_FROM}an unknown time\"",
@@ -1942,7 +1978,7 @@ fn the_return_line_is_built_from_the_pieces_doc_drift_quotes() {
         "\"{RETURN_LINE_LEAD}{RETURN_LINE_MANY}{n}{RETURN_LINE_MANY_OLDEST}{from}{RETURN_LINE_MANY_TAIL}\"",
     ] {
         assert!(
-            body.contains(&squeezed(format)),
+            formats(&body, format),
             "src/mesh/node.rs's return_line no longer formats {format}, the order src/doc_drift.rs splices the pieces in"
         );
     }
@@ -2137,7 +2173,7 @@ fn the_mesh_page_lead_carries_the_three_setups_and_the_pages_row_names_the_daemo
 /// so their source is read here.
 #[test]
 fn the_idle_lines_splice_in_doc_drifts_order_and_the_cap_is_four_an_hour() {
-    let reconnect = squeezed(&fn_body("src/mesh/node.rs", "reconnect_line"));
+    let reconnect = fn_body("src/mesh/node.rs", "reconnect_line");
     for format in [
         "\"{label}{RECONNECT_ANNOUNCED_TAIL}\"",
         "\"{label}{RECONNECT_PAST_CAP_LEAD}{RECONNECT_GREETINGS_PER_HOUR}{RECONNECT_PAST_CAP_TAIL}\"",
@@ -2145,13 +2181,13 @@ fn the_idle_lines_splice_in_doc_drifts_order_and_the_cap_is_four_an_hour() {
         "\"{label}{RECONNECT_UNANNOUNCED_TAIL}\"",
     ] {
         assert!(
-            reconnect.contains(&squeezed(format)),
+            formats(&reconnect, format),
             "src/mesh/node.rs's reconnect_line no longer formats {format}, the order src/doc_drift.rs splices the label and its parts in"
         );
     }
     let connected = "\"{label}{CONNECTED_IDLE_TAIL}\"";
     assert!(
-        squeezed(&fn_body("src/mesh/node.rs", "watch_interfaces")).contains(&squeezed(connected)),
+        formats(&fn_body("src/mesh/node.rs", "watch_interfaces"), connected),
         "src/mesh/node.rs's watch_interfaces no longer formats {connected}, the order src/doc_drift.rs splices the connect idle line in"
     );
     assert_eq!(
@@ -2180,7 +2216,8 @@ fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
 
 /// `src/doc_drift.rs` rebuilds these REPL lines from their `pub(crate)` parts in its own
 /// `format!`, so each producer here still has to put the parts, and its arguments, in
-/// that order. Whitespace is dropped on both sides, so a reflow of the source passes.
+/// that order. The format literal is matched byte for byte and the arguments with
+/// whitespace dropped, so a reflow of the source passes.
 #[test]
 fn doc_drift_splices_follow_the_producers_order() {
     for (producer, splicer, text) in [
@@ -2246,7 +2283,7 @@ fn doc_drift_splices_follow_the_producers_order() {
         ),
     ] {
         assert!(
-            squeezed(&fn_body("src/repl/mesh.rs", producer)).contains(&squeezed(text)),
+            formats(&fn_body("src/repl/mesh.rs", producer), text),
             "src/repl/mesh.rs's {producer} no longer formats {text}, the order {splicer} in src/doc_drift.rs splices its parts in"
         );
     }
@@ -3106,13 +3143,8 @@ fn the_two_sessions_prose_says_the_trust_file_is_shared_live_on_both_pages() {
 /// private, so their source is read here.
 #[test]
 fn the_knock_report_and_preview_keep_the_wording_doc_drift_quotes() {
-    let repl = read(repo_root().join("src").join("repl").join("mesh.rs"));
-    let stored_tail = "; no answer over the link, so a propagation node holds the request until the session fetches it. {KNOCK_IS_NOT_FIRST_CONTACT}";
+    let stored_tail = "\"; no answer over the link, so a propagation node holds the request until the session fetches it. {KNOCK_IS_NOT_FIRST_CONTACT}\"";
     let preview_tail = "Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.";
-    assert!(
-        repl.contains(&format!("\"{stored_tail}\"")),
-        "src/repl/mesh.rs no longer prints the stored-after-silence report src/doc_drift.rs quotes"
-    );
     // The report frames the peer's name between two literals rather than formatting it.
     assert_in_source_order(
         "fn knock_report in src/repl/mesh.rs",
@@ -3125,8 +3157,8 @@ fn the_knock_report_and_preview_keep_the_wording_doc_drift_quotes() {
         ],
     );
     assert!(
-        repl.contains(preview_tail),
-        "the preview no longer ends with {preview_tail:?}"
+        fn_body("src/repl/mesh.rs", "knock_confirmation").contains(preview_tail),
+        "knock_confirmation's preview no longer ends with {preview_tail:?}"
     );
 }
 
@@ -4696,18 +4728,16 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         ],
     );
     // The order src/doc_drift.rs splices the two pieces and the error in.
-    let pieces = [
-        "DECLINE_NOT_TOLD_LEAD,",
-        r#"&[("name", name)]"#,
-        ".then(error_notice(err))",
-        "DECLINE_NOT_TOLD_TAIL,",
-        r#"&[("short", short(id)), ("id", id)],"#,
-    ]
-    .map(squeezed);
-    assert_in_source_order(
+    assert_in_squeezed_source_order(
         "decline_not_told",
-        &squeezed(&fn_body("src/mesh/node.rs", "decline_not_told")),
-        &pieces.each_ref().map(String::as_str),
+        &fn_body("src/mesh/node.rs", "decline_not_told"),
+        &[
+            "DECLINE_NOT_TOLD_LEAD,",
+            r#"&[("name", name)]"#,
+            ".then(error_notice(err))",
+            "DECLINE_NOT_TOLD_TAIL,",
+            r#"&[("short", short(id)), ("id", id)],"#,
+        ],
     );
     let race_source = fn_body("src/mesh/node.rs", "already_closed");
     assert!(
@@ -4748,20 +4778,18 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         "sweep_expired_pending no longer announces what it pruned through announce_expired:\n{sweep_source}"
     );
     // The order src/doc_drift.rs splices each kind's pieces in.
-    let pieces = [
-        "InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),",
-        "InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),",
-        ".frame(lead)",
-        ".peer(id8)",
-        ".frame(EXPIRED_FROM)",
-        ".peer(name)",
-        ".frame(tail)",
-    ]
-    .map(squeezed);
-    assert_in_source_order(
+    assert_in_squeezed_source_order(
         "announce_expired",
-        &squeezed(&method_body("src/mesh/node.rs", "announce_expired")),
-        &pieces.each_ref().map(String::as_str),
+        &method_body("src/mesh/node.rs", "announce_expired"),
+        &[
+            "InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),",
+            "InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),",
+            ".frame(lead)",
+            ".peer(id8)",
+            ".frame(EXPIRED_FROM)",
+            ".peer(name)",
+            ".frame(tail)",
+        ],
     );
     assert!(
         fn_body("src/mesh/node.rs", "sweep_pending").contains("HEARTBEAT_SECS"),
@@ -4901,39 +4929,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
             "the `.mesh messaging inbox` prose does not carry {needle:?}:\n{inbox}"
         );
     }
-}
-
-/// What a pending-lists header shows for a peer this node has never heard: the name slot
-/// is filled by `Namer::who`, which falls back to the short hashes, so the header reads
-/// `<user8> / <dest8> (<dest8>)` (as the pty and REPL probes pin). The Commands page's
-/// pending-lists prose must describe that fallback.
-#[test]
-fn the_pending_prose_names_the_short_destination_fallback_for_an_unheard_peer() {
-    // The fallback is the renderer's contract: `Namer::who` never hands back an empty
-    // part, so `question_header` prints the name slot as given.
-    let people = read(repo_root().join("src/mesh/people.rs"));
-    assert!(
-        people.contains(".unwrap_or_else(|| short(identity).to_ascii_lowercase())"),
-        "Namer::user no longer falls back to the short user hash"
-    );
-    assert!(
-        people.contains(".unwrap_or_else(|| short(destination).to_ascii_lowercase())"),
-        "Namer::session no longer falls back to the short destination"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Commands.md"));
-    let pending = section(
-        "Mesh-Commands.md",
-        &page,
-        "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`",
-    );
-    let prose = flat(&pending);
-    assert!(
-        prose.contains("short destination") || prose.contains("`<user8> / <dest8> (<dest8>)`"),
-        "the pending-lists prose does not say an unheard peer is shown by its short \
-         destination:\n{prose}"
-    );
 }
 
 /// `.mesh messaging sent` lists the questions and messages the other sessions on the
