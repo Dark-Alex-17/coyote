@@ -1,7 +1,7 @@
 //! One token-aware reader of the crate's own source for the fitness tests that scan it:
-//! production code with comments and test modules removed, the comment and prose lines of
-//! a file, the planning-vocabulary and ASCII matchers, a Rust file walker and a function
-//! finder.
+//! production code with comments and test modules removed, code with its test modules
+//! kept, the comment and prose lines of a file, the planning-vocabulary and ASCII
+//! matchers, a Rust file walker and a function finder.
 //!
 //! A test module is found syntactically: an in-line `mod x { .. }` whose attributes gate it
 //! on `test`, and a whole file whose declaring parent gates its `mod x;` on `test`, which
@@ -96,8 +96,14 @@ fn production_from(source: &str) -> Result<Vec<String>, String> {
 /// The code of the file at `path`, line for line, with comments removed and raw strings
 /// read as plain ones as in `production_lines`, but with its in-line test modules kept,
 /// for a scan that pins test code. A file that is test code as a whole keeps every line
-/// too, since `is_test_file` is never consulted.
+/// too, since `is_test_file` is never consulted. It panics on the needle file, which no
+/// scan reads.
 pub(crate) fn code(path: &Path) -> Vec<String> {
+    assert!(
+        !path.ends_with(SCANNER_FILE),
+        "{} is the needle file, which no scan reads",
+        path.display()
+    );
     rewrite(&read(path), Comments::Drop)
         .lines()
         .map(str::to_string)

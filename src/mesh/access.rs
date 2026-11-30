@@ -2802,6 +2802,10 @@ mod tests {
             .join("\n");
         let needle = ["eq_ignore_", "ascii_case"].concat();
         assert!(
+            production.contains("same_hash(&record.peer_identity"),
+            "the scan does not reach the per-identity rate rule"
+        );
+        assert!(
             !production.contains(&needle),
             "the serving path compares identities and destinations with same_hash, not {needle}"
         );

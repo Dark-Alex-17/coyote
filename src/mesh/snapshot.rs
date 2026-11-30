@@ -299,10 +299,9 @@ mod tests {
             .flat_map(|path| source_scan::production_code(path))
             .collect::<Vec<_>>()
             .join("\n");
-        let open = production
-            .find("pub(crate) struct MeshSnapshot {")
-            .expect("MeshSnapshot is defined")
-            + "pub(crate) struct MeshSnapshot ".len();
+        let header = "pub(crate) struct MeshSnapshot";
+        let name_end = production.find(header).expect("MeshSnapshot is defined") + header.len();
+        let open = production.len() - production[name_end..].trim_start().len();
         assert!(
             production[open..].starts_with('{'),
             "the MeshSnapshot header no longer ends in its opening brace"

@@ -3894,6 +3894,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
+            agents.contains("append_mcp_meta_functions("),
+            "the scan does not reach the spawned child's function assembly"
+        );
+        assert!(
             !agents.contains("append_mesh_functions("),
             "a spawned child must never be handed the mesh tools"
         );
