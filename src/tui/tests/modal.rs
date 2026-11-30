@@ -1247,7 +1247,7 @@ fn ctrl_d_to_the_end_of_a_tall_confirm_unlocks_answering() {
     assert_eq!(press_ctrl(&mut harness, 'd'), None);
     let rendered = harness.draw();
     let half = marker_start(&line_marker(&rendered).expect("no marker after Ctrl+D")) - 1;
-    assert!(half > 0 && half < page, "Ctrl+D moved {half}, PgDn {page}");
+    assert_eq!(half, page.div_ceil(2), "Ctrl+D moved {half}, PgDn {page}");
 
     let mut presses = 0;
     while !harness.draw().contains("step 60 of the plan") {
