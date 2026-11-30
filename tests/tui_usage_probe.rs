@@ -3160,6 +3160,100 @@ mod prompt_look_math_and_placeholders {
         );
         quit_and_check(&mut pty);
     }
+
+    /// A line typed during a turn is held faded above the composer (no
+    /// bar, the theme's faded colour); once the turn ends and it
+    /// is sent, it is drawn like any other sent line: a coloured bar on a
+    /// full-width tint, its text no longer in the faded colour.
+    #[test]
+    #[serial]
+    fn a_queued_line_stays_faded_until_sent_then_takes_the_prompt_look() {
+        use super::common::fake_llm::Chunk;
+        let dir = fresh_config_dir("probe-look-queued");
+        let _guard = TempDirGuard(dir.clone());
+        let gate = dir.join("release-first-z6n");
+        let fake = FakeLlm::start(vec![
+            Reply::Streamed(vec![
+                Chunk::Text("first-part-z6n ".to_string()),
+                Chunk::WaitFor(gate.clone()),
+                Chunk::Text("first-done-z6n".to_string()),
+            ]),
+            Reply::Text("second-reply-z6n".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        let at = pty.raw().len();
+        pty.send(b"opening-z6n\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "first-part-z6n", at, "the held first reply");
+        let at = pty.raw().len();
+        pty.send(b"queued-line-z6n\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "pending:", at, "the queued line");
+        pty.read_for(Duration::from_millis(600));
+
+        let held = frame(&mut pty, 24, 80, &["queued-line-z6n", "pending:"]);
+        let shown = dump(&held);
+        let y = held
+            .iter()
+            .position(|r| row_text(r).contains("queued-line-z6n"))
+            .unwrap_or_else(|| panic!("the queued line is not shown:\n{shown}"));
+        let x = row_text(&held[y]).find("queued-line-z6n").unwrap();
+        let x = row_text(&held[y])[..x].chars().count();
+        assert!(
+            !row_text(&held[y]).contains(BAR),
+            "the held line already has the bar:\n{shown}"
+        );
+        let faded = held[y][x].fg.clone();
+        assert!(
+            faded.is_some() || held[y][x].dim,
+            "the held line is not faded:\n{shown}"
+        );
+        for (i, cell) in held[y][x..x + "queued-line-z6n".len()].iter().enumerate() {
+            assert_eq!(
+                (cell.fg.clone(), cell.dim),
+                (faded.clone(), held[y][x].dim),
+                "held char {i}:\n{shown}"
+            );
+        }
+
+        let at = pty.raw().len();
+        std::fs::write(&gate, b"go").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            "second-reply-z6n",
+            at,
+            "the reply to the queued line",
+        );
+        pty.read_for(Duration::from_millis(1000));
+        let sent = frame(&mut pty, 24, 80, &["second-reply-z6n"]);
+        let shown = dump(&sent);
+        let mut tints = Vec::new();
+        for lead in ["opening-z6n", "queued-line-z6n"] {
+            let rows = rows_starting(&sent, &format!("{BAR} {lead}"));
+            assert_eq!(rows.len(), 1, "{lead}: no single bar-led row:\n{shown}");
+            let y = rows[0];
+            assert!(sent[y][0].fg.is_some(), "{lead}: bar uncoloured:\n{shown}");
+            let tint = sent[y][0].bg.clone();
+            assert!(tint.is_some(), "{lead}: no tint:\n{shown}");
+            for (x, cell) in sent[y].iter().enumerate() {
+                assert_eq!(cell.bg, tint, "{lead}: ({x}, {y}) off the tint:\n{shown}");
+            }
+            for (i, cell) in sent[y][2..2 + lead.len()].iter().enumerate() {
+                assert!(
+                    !cell.dim && (faded.is_none() || cell.fg != faded),
+                    "{lead}: char {i} still faded once sent:\n{shown}"
+                );
+            }
+            tints.push(tint);
+        }
+        assert_eq!(
+            tints[0], tints[1],
+            "the sent queued line is on another tint:\n{shown}"
+        );
+        let pending_left = sent.iter().any(|r| row_text(r).contains("pending:"));
+        assert!(!pending_left, "the line is still held:\n{shown}");
+        quit_and_check(&mut pty);
+    }
 }
 
 mod first_run_command_prefix {
@@ -3290,5 +3384,27 @@ mod first_run_command_prefix {
         let _guard = TempDirGuard(dir.clone());
         let pty = spawn_repl_under(&dir, &[("IS_SANDBOX", "1")], WAIT_WRAPPER, "/dev/tty");
         assert_prefix_line(&run_wizard(pty, &dir, 0), "dot");
+    }
+
+    /// With no terminal, a first run asks nothing (no command-prefix
+    /// question either) and writes no config, in both wizard flavours.
+    #[test]
+    #[serial]
+    fn a_first_run_with_no_terminal_never_asks_for_the_prefix() {
+        for (scenario, env) in [
+            ("probe-prefix-ttyless", &[][..]),
+            ("probe-prefix-ttyless-sbx", &[("IS_SANDBOX", "1")][..]),
+        ] {
+            let dir = fresh_config_dir(scenario);
+            let _guard = TempDirGuard(dir.clone());
+            let (ok, out) =
+                run_ttyless_with_env(built_binary(), &dir, &[], env, "a tty-less first run");
+            assert!(!ok, "{scenario}: the tty-less first run exited 0:\n{out}");
+            assert!(!out.contains("Command prefix"), "{scenario}: asked:\n{out}");
+            assert!(
+                !dir.join("config.yaml").exists(),
+                "{scenario}: a config was written:\n{out}"
+            );
+        }
     }
 }
