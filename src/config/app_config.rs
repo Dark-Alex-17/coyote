@@ -111,6 +111,7 @@ pub struct AppConfig {
     pub theme: Option<String>,
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
+    pub tui_composer_markdown: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -212,6 +213,7 @@ impl Default for AppConfig {
             theme: None,
             tui_chart_height: 12,
             tui_chart_hint: false,
+            tui_composer_markdown: true,
             left_prompt: None,
             right_prompt: None,
 
@@ -327,6 +329,7 @@ impl AppConfig {
             theme: config.theme,
             tui_chart_height: config.tui_chart_height,
             tui_chart_hint: config.tui_chart_hint,
+            tui_composer_markdown: config.tui_composer_markdown,
             left_prompt: config.left_prompt,
             right_prompt: config.right_prompt,
 
@@ -740,6 +743,9 @@ impl AppConfig {
         }
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_chart_hint")) {
             self.tui_chart_hint = v;
+        }
+        if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_composer_markdown")) {
+            self.tui_composer_markdown = v;
         }
         if let Some(v) = super::read_env_value::<String>(&get_env_name("left_prompt")) {
             self.left_prompt = v;
@@ -1331,6 +1337,30 @@ mod tests {
         app.tui_chart_hint = true;
         app.load_envs();
         assert!(app.tui_chart_hint);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_overrides_tui_composer_markdown() {
+        let env_name = get_env_name("tui_composer_markdown");
+        assert_eq!(env_name, "COYOTE_TUI_COMPOSER_MARKDOWN");
+        let mut app = AppConfig::default();
+        assert!(app.tui_composer_markdown);
+
+        let off = crate::testing::EnvVarGuard::set(&env_name, "false");
+        app.load_envs();
+        assert!(!app.tui_composer_markdown);
+        drop(off);
+
+        let on = crate::testing::EnvVarGuard::set(&env_name, "true");
+        app.load_envs();
+        assert!(app.tui_composer_markdown);
+        drop(on);
+
+        let _unset = crate::testing::EnvVarGuard::unset(&env_name);
+        app.tui_composer_markdown = false;
+        app.load_envs();
+        assert!(!app.tui_composer_markdown);
     }
 
     #[test]

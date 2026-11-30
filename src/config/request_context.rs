@@ -3562,6 +3562,10 @@ impl RequestContext {
             ("theme", super::format_option_value(&app.theme)),
             ("tui_chart_height", app.tui_chart_height.to_string()),
             ("tui_chart_hint", app.tui_chart_hint.to_string()),
+            (
+                "tui_composer_markdown",
+                app.tui_composer_markdown.to_string(),
+            ),
             ("config_dir", display_path(&paths::config_dir())),
             ("config_file", display_path(&paths::config_file())),
             ("env_file", display_path(&paths::env_file())),

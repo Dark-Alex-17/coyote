@@ -30,6 +30,8 @@ tui_chart_height: 12             # Rows a ```chart block in a reply takes in the
                                  # overrides it, within the same range
 tui_chart_hint: false            # When true, the TUI tells the model it can draw charts with a ```chart block (one short
                                  # line added to your conversation with the model). The REPL and one-shot runs never send it
+tui_composer_markdown: true      # Colors the markdown in your draft as you type it in the TUI composer: `code`, **bold**,
+                                 # *italic*, headings, lists, links and ``` code blocks. The marks stay visible, just dimmed
 
 # ---- Miscellaneous ----
 user_agent: null                 # Set User-Agent HTTP header, use `auto` for coyote/<current-version>
