@@ -420,7 +420,7 @@ async fn run_verb(
             }
             Some(("name", rest)) => session_name(ctx, rest),
             Some((sub, _)) => bail!(
-                "Unknown .mesh command 'session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
+                "{UNKNOWN_COMMAND_LEAD}session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
             ),
         },
         ("", "help") => match rest {
@@ -2362,7 +2362,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     if !silent {
         out_path_text(
             &NoticeText::from(format!(
-                "Telling {} that you declined over the mesh...",
+                "{DECLINING_LEAD}{}{DECLINING_TAIL}",
                 plural(count, "asker", "askers")
             ))
             .render(live_prefix()),
@@ -4204,7 +4204,7 @@ async fn send_request(
     let d8 = short(destination);
     out_path_text(
         &NoticeText::from(format!(
-            "{ASKING_LEAD}{}{REQUEST_PROGRESS_COUNT}{}{REQUEST_PROGRESS_TAIL}",
+            "{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
             short(destination),
             valid.paths.len()
         ))
@@ -4260,7 +4260,7 @@ async fn send_request(
     Ok(())
 }
 
-pub(crate) const REQUEST_PROGRESS_COUNT: &str = " for ";
+pub(crate) const REQUEST_PROGRESS_FOR: &str = " for ";
 pub(crate) const REQUEST_PROGRESS_TAIL: &str = " path(s); Ctrl-C cancels...";
 
 /// The line `.mesh files request` ends with. A grant names a path, so the line is printed
@@ -12548,7 +12548,7 @@ fn reach_line(interfaces: &[ReachFact]) -> String {
         }
         (false, []) => "this link-local segment only".to_string(),
         (false, relays) if all_loopback => format!(
-            "via rnsd at {}{LOOPBACK_REACH_TAIL}",
+            "{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}",
             relays.join(", ")
         ),
         (false, [relay]) => format!("the configured relay {relay} and the sessions it reaches"),
@@ -12559,6 +12559,7 @@ fn reach_line(interfaces: &[ReachFact]) -> String {
     }
 }
 
+pub(crate) const LOOPBACK_REACH_LEAD: &str = "via rnsd at ";
 pub(crate) const LOOPBACK_REACH_TAIL: &str = " - rnstatus shows what it reaches";
 
 /// Why a verb declines to reach a session that is in the table but not trusted, `who`
@@ -12694,11 +12695,17 @@ fn render_on_preview(
     }
     lines.push("To whom:".to_string());
     for interface in &config.interfaces {
-        lines.push(format!("  {interface}: {}", audience(interface)));
+        lines.push(format!(
+            "{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}",
+            audience(interface)
+        ));
     }
     lines.push("Turn it off again with `.mesh off`.".to_string());
     lines.join("\n")
 }
+
+pub(crate) const AUDIENCE_ROW_INDENT: &str = "  ";
+pub(crate) const AUDIENCE_ROW_SEPARATOR: &str = ": ";
 
 fn on_question(config: &MeshConfig) -> String {
     if is_public(config) {
@@ -13109,7 +13116,7 @@ fn render_peers(
     lines.push(format!(
         "{} and {}.",
         plural(users, "user", "users"),
-        plural(rows.len(), "session", "sessions")
+        plural(rows.len(), "session", SESSIONS_WORD)
     ));
     lines.push(PEOPLE_HELP_POINTER.to_string());
     NoticeText::default()
@@ -13117,6 +13124,11 @@ fn render_peers(
         .frame(format!("\n{}", lines.join("\n")))
 }
 
+/// The plural the people list's count line ends on, before its full stop.
+pub(crate) const SESSIONS_WORD: &str = "sessions";
+/// The sentence `help_pointer("people", "the columns, states and names")` renders;
+/// `peers_prints_every_key_change_as_a_plain_line_under_the_table_led_by_its_dest` holds
+/// the two together.
 pub(crate) const PEOPLE_HELP_POINTER: &str =
     "`.mesh people help` says what the columns, states and names mean.";
 
@@ -13593,7 +13605,6 @@ fn people_concepts() -> Vec<(String, String)> {
 
 pub(crate) const STALE_LEGEND_LEAD: &str = "Silent for ";
 pub(crate) const STALE_LEGEND_DROPPED: &str = " heartbeats; dropped after ";
-pub(crate) const HOURLY_CADENCE: &str = "hourly";
 
 /// The heartbeat period as the adjective before `heartbeats` in the legend: `hourly` at
 /// exactly one hour, which is the Reticulum announce-rate default the constant follows,
@@ -13606,6 +13617,8 @@ fn heartbeat_cadence() -> String {
         secs => format!("{secs}-second"),
     }
 }
+
+pub(crate) const HOURLY_CADENCE: &str = "hourly";
 
 /// A period in whole hours when it divides evenly, `about N h` to the nearest hour when
 /// it is an hour or more but does not (the age-out is three slack-carrying heartbeats,
@@ -13813,6 +13826,8 @@ pub(crate) const JOINED_KEY: &str = "joined";
 pub(crate) const LAST_ANNOUNCE_KEY: &str = "last announce";
 pub(crate) const ENVOY_MEMORY_KEY: &str = "envoy memory";
 pub(crate) const PROPAGATION_NODES_KEY: &str = "propagation_nodes";
+pub(crate) const EARLIER_USER_HASHES_KEY: &str = "earlier user hashes";
+pub(crate) const KEY_CHANGES_KEY: &str = "key changes";
 
 fn node_fact_rows(
     runtime: &MeshRuntime,
@@ -13823,7 +13838,7 @@ fn node_fact_rows(
     let mut row = |name: &str, value: String| rows.push((name.to_string(), value));
     row(USER_HASH_KEY, runtime.fingerprint().to_string());
     if let Some(text) = predecessors_text(predecessors, now) {
-        row("earlier user hashes", text);
+        row(EARLIER_USER_HASHES_KEY, text);
     }
     row(SESSION_HASH_KEY, runtime.current_destination_hash());
     row(SESSION_ID_KEY, runtime.current_instance_id());
@@ -13847,7 +13862,7 @@ fn node_fact_rows(
         .count();
     if key_changes > 0 {
         row(
-            "key changes",
+            KEY_CHANGES_KEY,
             format!(
                 "{key_changes} session(s) announced under another user's key; see .mesh people list"
             ),
@@ -13894,6 +13909,7 @@ fn interface_row(i: usize, status: &InterfaceStatus) -> (String, String) {
     )
 }
 
+/// The two spaces between an interface's label and its state on an `interfaces[i]` row.
 pub(crate) const INTERFACE_ROW_GAP: &str = "  ";
 
 /// `off` while `mesh.envoy_memory` is off, else how many conversations of how many

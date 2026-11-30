@@ -27,6 +27,7 @@ use crate::config::mesh_envoy::{
     DECLINED_FALLBACK_TEXT, PROVIDER_REFUSAL_TEXT, SHUTTING_DOWN_REPLY_TEXT, TIMED_OUT_REPLY_TEXT,
     UNAVAILABLE_REPLY_TEXT,
 };
+use crate::config::paths::log_config;
 use crate::function::FunctionDeclaration;
 use crate::function::mesh::{MESH_FUNCTION_PREFIX, TRUST_LABELS, mesh_function_declarations};
 use crate::hooks::HookEvent;
@@ -53,19 +54,21 @@ use crate::mesh::{
     InterfaceState, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
 };
 use crate::repl::mesh::{
-    ANNOUNCE_OFF_ROW, ANNOUNCE_WAIT_LEAD, ANNOUNCE_WAIT_TAIL, ASKING_LEAD, COMMANDS,
-    CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL, DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL,
-    DISCONNECTED_WARNING_TAIL, EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_MEMORY_KEY,
-    FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT,
-    FOLLOW_UP_PROGRESS_TEMPLATE, GROUPS, HOURLY_CADENCE, INFO_TABLE_HEADER, INTERFACE_ROW_GAP,
-    INTERFACES_KEY, JOINED_KEY, KNOCK_PROGRESS_TAIL, KNOCKS_TABLE_HEADER, LAN_AUDIENCE,
-    LAN_UNREACHABLE_WARNING_TAIL, LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT, LOCAL_RNSD_AUDIENCE,
-    LOCAL_UNREACHABLE_WARNING_TAIL, LOOPBACK_REACH_TAIL, LOOPBACK_UNREACHABLE_WARNING_TAIL,
-    OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF,
-    OFF_LINE_TAIL, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE, PROPAGATION_NODES_KEY,
-    PUBLIC_RELAY_AUDIENCE, REDIALING_WARNING_TAIL, RELAY_UNREACHABLE_WARNING_TAIL,
-    REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_COUNT, REQUEST_PROGRESS_TAIL, ROUTE_LINE_LEAD,
-    ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SESSION_HASH_KEY, SESSION_ID_KEY,
+    ANNOUNCE_OFF_ROW, ANNOUNCE_WAIT_LEAD, ANNOUNCE_WAIT_TAIL, ASKING_LEAD, AUDIENCE_ROW_INDENT,
+    AUDIENCE_ROW_SEPARATOR, COMMANDS, CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL,
+    DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL, DISCONNECTED_WARNING_TAIL, EARLIER_USER_HASHES_KEY,
+    EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_MEMORY_KEY, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD,
+    FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT, FOLLOW_UP_PROGRESS_TEMPLATE, GROUPS, HOURLY_CADENCE,
+    INFO_TABLE_HEADER, INTERFACE_ROW_GAP, INTERFACES_KEY, JOINED_KEY, KEY_CHANGES_KEY,
+    KNOCK_PROGRESS_TAIL, KNOCKS_TABLE_HEADER, LAN_AUDIENCE, LAN_UNREACHABLE_WARNING_TAIL,
+    LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT, LOCAL_RNSD_AUDIENCE,
+    LOCAL_UNREACHABLE_WARNING_TAIL, LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL,
+    LOOPBACK_UNREACHABLE_WARNING_TAIL, OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD, OFF_LINE_OFF,
+    OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE,
+    PROPAGATION_NODES_KEY, PUBLIC_RELAY_AUDIENCE, REDIALING_WARNING_TAIL,
+    RELAY_UNREACHABLE_WARNING_TAIL, REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR,
+    REQUEST_PROGRESS_TAIL, ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT,
+    SENDING_PROGRESS_TEMPLATE, SESSION_HASH_KEY, SESSION_ID_KEY, SESSIONS_WORD,
     SHARE_RULES_TABLE_HEADER, SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED,
     SHARE_VERDICT_NOT_ALLOWED, SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED,
     STALE_LEGEND_LEAD, START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, SYNC_EACH_LEAD,
@@ -73,6 +76,7 @@ use crate::repl::mesh::{
     is_group,
 };
 use crate::supervisor::notification::mesh_notification;
+use crate::testing::EnvVarGuard;
 use crate::utils::get_env_name;
 use crate::utils::untrusted_content::{
     begin_line, end_line, short_begin_line, short_end_line, wrap, wrap_own,
@@ -1744,12 +1748,13 @@ fn interface_states() -> Vec<String> {
     .collect()
 }
 
-/// The body of each ```text block in `section`.
+/// The body of each ```text block in `section`, up to the end of the section for a
+/// block that is never closed.
 fn text_samples(section: &str) -> Vec<&str> {
     section
         .split("```text\n")
         .skip(1)
-        .filter_map(|block| block.split("\n```").next())
+        .map(|block| block.split_once("\n```").map_or(block, |(body, _)| body))
         .collect()
 }
 
@@ -1824,6 +1829,10 @@ fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
 /// `about N h` to the nearest hour.
 fn hours_text(period: Duration) -> String {
     let secs = period.as_secs();
+    assert!(
+        secs >= 3600,
+        "hours_text takes an hour or more, not {secs} s"
+    );
     if secs.is_multiple_of(3600) {
         format!("{} h", secs / 3600)
     } else {
@@ -1848,9 +1857,13 @@ fn people_legend_hits(label: &str, section: &str) -> Vec<String> {
         .first()
         .map(|sample| sample.lines().collect::<Vec<_>>())
     {
-        Some(lines) if lines.len() >= 2 => {
+        None => hits.push(format!("{label}: the section has no text sample")),
+        Some(lines) if lines.len() < 2 => hits.push(format!(
+            "{label}: the sample is too short to end on the count line and the pointer"
+        )),
+        Some(lines) => {
             let count = lines[lines.len() - 2];
-            if !count.ends_with(" sessions.") {
+            if !count.ends_with(&format!(" {SESSIONS_WORD}.")) {
                 hits.push(format!(
                     "{label}: the sample does not carry the count before the pointer: {count:?}"
                 ));
@@ -1862,7 +1875,6 @@ fn people_legend_hits(label: &str, section: &str) -> Vec<String> {
                 ));
             }
         }
-        _ => hits.push(format!("{label}: the section has no text sample")),
     }
     hits.extend(phrase_hits(label, &prose(section), &[stale_legend()]));
     hits
@@ -1938,9 +1950,8 @@ fn first_contact_lines() -> [String; 3] {
 
 /// The two lines a sync ends with when a propagation node leaves the list request
 /// unanswered or its link closes first, `<node8>` standing for the node. The wait is
-/// `FETCH_REQUEST_TIMEOUT`, a `pub(crate)` const inside a private module that cannot be
-/// imported here, so its 60 s is spelt here; tests/mesh_wiki_docs.rs holds the const to
-/// that value.
+/// `FETCH_REQUEST_TIMEOUT`, which is not re-exported from its private module, so its 60 s
+/// is spelt here; tests/mesh_wiki_docs.rs holds the const to that value.
 fn list_request_lines() -> [String; 2] {
     let node = "<node8>".to_string();
     [
@@ -3435,7 +3446,7 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
     );
     let interface_key = format!("{INTERFACES_KEY}[0]");
     let reach = [format!(
-        "`via rnsd at 127.0.0.1:37428{LOOPBACK_REACH_TAIL}`"
+        "`{LOOPBACK_REACH_LEAD}127.0.0.1:37428{LOOPBACK_REACH_TAIL}`"
     )];
     assert_phrase_fixture(&reach);
 
@@ -3581,8 +3592,7 @@ fn the_commands_page_states_the_blank_line_convention_and_its_progress_samples_f
             FILE_FETCH_REQUEST_TIMEOUT.as_secs()
         )
     };
-    let request =
-        format!("`{ASKING_LEAD}<dest8>{REQUEST_PROGRESS_COUNT}<n>{REQUEST_PROGRESS_TAIL}`");
+    let request = format!("`{ASKING_LEAD}<dest8>{REQUEST_PROGRESS_FOR}<n>{REQUEST_PROGRESS_TAIL}`");
     let sending = named(SENDING_PROGRESS_TEMPLATE);
     let route = format!(
         "`{ROUTE_LINE_LEAD}<dest8>{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}`",
@@ -3667,7 +3677,10 @@ fn the_on_preview_names_the_local_rnsd_audience() {
         !LOCAL_RNSD_AUDIENCE.contains("relay"),
         "the local rnsd's audience must not call it a relay: {LOCAL_RNSD_AUDIENCE:?}"
     );
-    let line = format!("  local rnsd at 127.0.0.1:37428: {LOCAL_RNSD_AUDIENCE}");
+    // `phrase_hits` flattens the page, which would drop the indent this line is held to.
+    let line = format!(
+        "{AUDIENCE_ROW_INDENT}local rnsd at 127.0.0.1:37428{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}"
+    );
 
     let Some(wiki) = wiki_dir() else { return };
     let on = section(&wiki_page(&wiki, "Mesh-Commands.md"), "### `.mesh on`")
@@ -3678,11 +3691,20 @@ fn the_on_preview_names_the_local_rnsd_audience() {
     );
 }
 
-/// Environment-Variables has a row for the log path variable the code reads and
+/// Environment-Variables has a row for the log path variable `log_config` honours and
 /// Unattended-Mode points at it.
 #[test]
+#[serial_test::serial]
 fn the_log_path_variable_the_pages_name_is_the_one_the_code_reads() {
     let variable = get_env_name("log_path");
+    let path = "/tmp/doc-drift-log-path.log";
+    let _log_path = EnvVarGuard::set(&variable, path);
+    let (_, read) = log_config().expect("log_config reads the environment");
+    assert_eq!(
+        read,
+        Some(PathBuf::from(path)),
+        "log_config ignores {variable}"
+    );
     let row = format!("| `{variable}`");
     let pointer = [format!("`{variable}` points")];
     assert_phrase_fixture(&pointer);
@@ -3808,7 +3830,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             SYNC_PROGRESS_LINE,
             ASKING_LEAD,
             KNOCK_PROGRESS_TAIL,
-            REQUEST_PROGRESS_COUNT,
+            REQUEST_PROGRESS_FOR,
             REQUEST_PROGRESS_TAIL,
             FETCH_PROGRESS_LEAD,
             FETCH_PROGRESS_FROM,
@@ -3864,8 +3886,13 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             LAST_ANNOUNCE_KEY,
             ENVOY_MEMORY_KEY,
             PROPAGATION_NODES_KEY,
+            EARLIER_USER_HASHES_KEY,
+            KEY_CHANGES_KEY,
             INTERFACE_ROW_GAP,
             HOURLY_CADENCE,
+            SESSIONS_WORD,
+            AUDIENCE_ROW_INDENT,
+            AUDIENCE_ROW_SEPARATOR,
         ],
         [
             "user hash",
@@ -3876,8 +3903,13 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "last announce",
             "envoy memory",
             "propagation_nodes",
+            "earlier user hashes",
+            "key changes",
             "  ",
             "hourly",
+            "sessions",
+            "  ",
+            ": ",
         ]
     );
     assert_eq!(
@@ -3915,6 +3947,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     );
     assert_eq!(
         [
+            LOOPBACK_REACH_LEAD,
             LOOPBACK_REACH_TAIL,
             LOCAL_RNSD_AUDIENCE,
             ANNOUNCE_OFF_ROW,
@@ -3926,6 +3959,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             DID_YOU_MEAN_TAIL,
         ],
         [
+            "via rnsd at ",
             " - rnstatus shows what it reaches",
             "everyone reachable through this host's rnsd",
             "never (announce is off)",
@@ -3984,6 +4018,40 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         stale_legend(),
         "stale: Silent for 2+ hourly heartbeats; dropped after about 3 h."
+    );
+    assert_eq!(
+        [
+            INBOX_FULL_TEXT_POINTER,
+            KNOCKS_FULL_TEXT_POINTER,
+            PENDING_FULL_TEXT_POINTER,
+            KNOCKS_NOT_KEPT_NOTE,
+            CUT_MARKER,
+            LEAVING_FOR_SESSION_EXIT,
+        ],
+        [
+            "(full text: .mesh messaging inbox)",
+            "(full text: .mesh access requests)",
+            "(full text: .mesh envoy questions)",
+            "(the intro could not be kept for .mesh access requests)",
+            "...",
+            "Leaving the mesh: the session it runs for is being exited.",
+        ]
+    );
+    assert_eq!(PEER_LINE_MAX_CHARS, 160);
+    assert_eq!(
+        first_contact_lines(),
+        [
+            "Asking the mesh for <dest8>'s announce; Ctrl-C cancels...",
+            "Session <dest8> did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+            "<dest8> answered, but not as a Coyote session; check the hash.",
+        ]
+    );
+    assert_eq!(
+        list_request_lines(),
+        [
+            "Propagation node <node8> did not answer the request for its message list within 60 s, so it may be down, busy or out of reach on this path (a propagation node that does not allow this identity refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it last announced",
+            "The link to propagation node <node8> closed before it answered the request for its message list, so the propagation node stopped answering or the way to it broke; .mesh messaging sync tries again, and .mesh config show shows when it last announced",
+        ]
     );
     let destination = "ab".repeat(16);
     let fenced = fence_peer_text(&destination, "x");

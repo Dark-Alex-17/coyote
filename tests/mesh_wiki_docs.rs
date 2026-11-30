@@ -2307,8 +2307,8 @@ fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an
 }
 
 /// `FETCH_REQUEST_TIMEOUT` is 60 s, the wait doc_drift spells in the unanswered-list line
-/// it holds the Commands page to. The const is `pub(crate)` inside a private module, so
-/// doc_drift cannot import it and its value is read here.
+/// it holds the Commands page to. The const is not re-exported from its private module,
+/// so doc_drift cannot import it and its value is read here.
 #[test]
 fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
     let fetch = read(repo_root().join("src/mesh/propagation_fetch.rs"));
@@ -3371,6 +3371,11 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
     assert!(
         route_line.starts_with("No route to <dest8> yet; asking the network for one"),
         "src/repl/mesh.rs's route_request_line no longer opens the way this test quotes: {route_line:?}"
+    );
+    let route_format = "\"{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}\"";
+    assert!(
+        fn_body("src/repl/mesh.rs", "route_request_line").contains(route_format),
+        "src/repl/mesh.rs's route_request_line no longer formats {route_format}, the order this test splices the three parts in"
     );
 
     let message_rs = read(repo_root().join("src").join("mesh").join("message.rs"));
@@ -5351,8 +5356,14 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         "No open questions to dismiss; `.mesh envoy questions` lists what you know about.";
     let confirm_silent = "Dismiss {open_questions} without telling the askers?";
     let confirm_told = "Dismiss {open_questions}? Each asker hears that {HUMAN_DECLINED}.";
-    let telling_all = "Telling {} that you declined over the mesh...";
-    for needle in [none_open, confirm_silent, confirm_told, telling_all] {
+    let telling_template = "{DECLINING_LEAD}{}{DECLINING_TAIL}";
+    let telling_all = format!(
+        "{}{{}}{}",
+        const_str("src/repl/mesh.rs", "DECLINING_LEAD"),
+        const_str("src/repl/mesh.rs", "DECLINING_TAIL")
+    );
+    assert_eq!(telling_all, "Telling {} that you declined over the mesh...");
+    for needle in [none_open, confirm_silent, confirm_told, telling_template] {
         assert!(
             all.iter().any(|literal| literal == needle),
             "dismiss_all no longer prints {needle:?}: {all:?}"
