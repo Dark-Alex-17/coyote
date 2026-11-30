@@ -17,6 +17,7 @@ mod cells;
 mod child_live;
 mod command_timing;
 mod composer;
+mod composer_markdown;
 mod context;
 mod control;
 mod events;
@@ -2962,7 +2963,8 @@ impl App {
                             state,
                             self.context_label.as_deref(),
                         )
-                        .pasted_images(self.pasted_images.len()),
+                        .pasted_images(self.pasted_images.len())
+                        .markdown(self.config.tui_composer_markdown),
                     field,
                 );
                 None

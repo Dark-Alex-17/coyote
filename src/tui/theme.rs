@@ -278,6 +278,45 @@ pub(super) fn heading_color(markdown: &MarkdownRender) -> Color {
     from_markdown(markdown.heading_color(), HEADING_FALLBACK)
 }
 
+/// How the composer paints the markdown in a draft, in the colours the
+/// transcript shows the same markdown in.
+pub(super) struct ComposerMarkdown {
+    /// Inline code and the text inside a fenced block.
+    pub(super) code: Style,
+    pub(super) bold: Style,
+    pub(super) italic: Style,
+    pub(super) heading: Style,
+    /// The marks themselves: backticks, `**`, `#`, a link's brackets
+    /// and its address.
+    pub(super) marker: Style,
+    pub(super) link: Style,
+    pub(super) list: Style,
+}
+
+impl ComposerMarkdown {
+    fn new(markdown: &MarkdownRender, heading: Style, list_fallback: Color) -> Self {
+        let tint = |style: Style, colour: Color| {
+            if colour == Color::Reset {
+                style
+            } else {
+                style.fg(colour)
+            }
+        };
+        let themed = |colour: crossterm::style::Color, fallback: Color| {
+            tint(Style::new(), from_markdown(colour, fallback))
+        };
+        Self {
+            code: themed(markdown.inline_code_color(), Color::Yellow),
+            bold: BOLD.patch(themed(markdown.bold_color(), Color::Reset)),
+            italic: ITALIC.patch(themed(markdown.italic_color(), Color::Reset)),
+            heading,
+            marker: DIM,
+            link: themed(markdown.link_color(), Color::Cyan),
+            list: DIM.patch(themed(markdown.list_bullet_color(), list_fallback)),
+        }
+    }
+}
+
 /// Every style the chrome draws with, built with the renderer so a theme
 /// change or a `NO_COLOR` switch reaches both.
 pub(super) struct Theme {
@@ -331,6 +370,8 @@ pub(super) struct Theme {
     /// An `[Image #N]` that names a pasted image, in the your-turn colour
     /// so it reads apart from typed text.
     pub(super) image_placeholder: Style,
+    /// The draft's markdown; `None` under `NO_COLOR`, which paints none.
+    pub(super) composer_markdown: Option<ComposerMarkdown>,
     /// A sub-session's name and state in the thread pop-up, by state; a
     /// cancelled or crashed one is drawn as failed.
     pub(super) thread_running: Style,
@@ -406,6 +447,9 @@ impl Theme {
             user_prompt_tint: surface(palette.raised),
             user_prompt_bar: thread(your_turn.accent),
             image_placeholder: paint(Style::new(), rgb(your_turn.accent)),
+            composer_markdown: (!no_color).then(|| {
+                ComposerMarkdown::new(markdown, paint(BOLD, heading), rgb(your_turn.accent))
+            }),
             thread_running: thread(threads.running),
             thread_completed: thread(threads.completed),
             thread_failed: thread(threads.failed),

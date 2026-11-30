@@ -23,12 +23,15 @@ static LANG_MAPS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
     m
 });
 
-static HEADING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(#{1,6}) +.+").unwrap());
+pub(crate) static HEADING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(#{1,6}) +.+").unwrap());
 static BLOCKQUOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*>").unwrap());
 static TASK_ITEM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[-*+] \[([ xX])\] +.+").unwrap());
-static BULLET_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[-*+] +.+").unwrap());
-static NUMBERED_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\d+\. +.+").unwrap());
+pub(crate) static BULLET_ITEM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[-*+] +.+").unwrap());
+pub(crate) static NUMBERED_ITEM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+\. +.+").unwrap());
 static HRULE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(-{3,}|_{3,}|\*{3,})\s*$").unwrap());
 static TABLE_SEPARATOR_RE: LazyLock<Regex> =
@@ -39,15 +42,17 @@ static TABLE_CELL_TOKEN_RE: LazyLock<Regex> =
 static OL_START_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bstart\s*=\s*["']?(\d+)"#).unwrap());
 
-static INLINE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
+pub(crate) static INLINE_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
 static IMAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").unwrap());
-static LINK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
-static BOLD_AST_RE: LazyLock<Regex> =
+pub(crate) static LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
+pub(crate) static BOLD_AST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\*((?:[^*\n]|\*(?!\*))+?)\*\*").unwrap());
 static BOLD_US_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"__((?:[^_\n]|_(?!_))+?)__").unwrap());
-static ITALIC_AST_RE: LazyLock<Regex> =
+pub(crate) static ITALIC_AST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?<![*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)").unwrap());
 static ITALIC_US_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?<![_\w])_(?!\s)([^_\n]+?)(?<!\s)_(?!_)").unwrap());
@@ -904,6 +909,28 @@ impl MarkdownRender {
     /// The theme's heading colour, `Reset` when no theme is loaded.
     pub(crate) fn heading_color(&self) -> Color {
         self.styles.heading.0
+    }
+
+    /// The theme's colours for inline code, bold, italic, a list bullet
+    /// and a link's text, each `Reset` when no theme is loaded.
+    pub(crate) fn inline_code_color(&self) -> Color {
+        self.styles.inline_code_fg
+    }
+
+    pub(crate) fn bold_color(&self) -> Color {
+        self.styles.bold
+    }
+
+    pub(crate) fn italic_color(&self) -> Color {
+        self.styles.italic
+    }
+
+    pub(crate) fn list_bullet_color(&self) -> Color {
+        self.styles.list_bullet
+    }
+
+    pub(crate) fn link_color(&self) -> Color {
+        self.styles.link_text
     }
 
     /// An RGB colour as this terminal can show it: unchanged under

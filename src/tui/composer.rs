@@ -2,11 +2,13 @@
 //! rule that separates it from the status row. A typed command is painted
 //! over the field after the textarea has drawn it, green when it names
 //! something that would run and red when it does not, and so is every
-//! `[Image #N]` that names a pasted image.
+//! `[Image #N]` that names a pasted image. The draft's markdown is
+//! painted before either, its marks dimmed but left in place.
 
+use super::composer_markdown::{Mark, is_fence, line_marks};
 use super::context::context_title;
 use super::keys::ViMotion;
-use super::theme::{ComposerState, DIM, Theme};
+use super::theme::{ComposerMarkdown, ComposerState, DIM, Theme};
 use crate::config::CommandPrefix;
 use crate::repl::{
     CommandSpan, classify_command, placeholder_ending_at, placeholder_starting_at,
@@ -277,6 +279,7 @@ impl Composer {
             state,
             context,
             pasted: 0,
+            markdown: false,
         }
     }
 }
@@ -371,6 +374,7 @@ pub(super) struct ComposerView<'a> {
     state: ComposerState,
     context: Option<&'a str>,
     pasted: usize,
+    markdown: bool,
 }
 
 impl ComposerView<'_> {
@@ -378,6 +382,12 @@ impl ComposerView<'_> {
     /// images.
     pub(super) fn pasted_images(mut self, pasted: usize) -> Self {
         self.pasted = pasted;
+        self
+    }
+
+    /// Colours the draft's markdown, unless the theme has no colours.
+    pub(super) fn markdown(mut self, markdown: bool) -> Self {
+        self.markdown = markdown;
         self
     }
 
@@ -452,6 +462,72 @@ impl ComposerView<'_> {
             }
         }
     }
+
+    /// Repaints each text cell in view with the markdown construct its
+    /// character belongs to, leaving a command's line and the selection
+    /// as the textarea drew them. Only the source lines in view are
+    /// tokenized; whether the first of them sits in a fenced block comes
+    /// from counting the fence lines above it.
+    fn paint_markdown(&self, inner: Rect, buf: &mut Buffer) {
+        let Some(styles) = self
+            .theme
+            .composer_markdown
+            .as_ref()
+            .filter(|_| self.markdown)
+        else {
+            return;
+        };
+        let textarea = &self.composer.textarea;
+        let lines = textarea.lines();
+        let (top_row, top_col) = textarea.scroll_offset();
+        let first = textarea.screen_to_data(usize::from(top_row), 0).0;
+        let mut in_fence = lines[..first].iter().filter(|line| is_fence(line)).count() % 2 == 1;
+        let mut marks: Vec<Vec<Option<Mark>>> = Vec::new();
+        let selection = textarea.selection_range();
+        let selected =
+            |at: (usize, usize)| selection.is_some_and(|(start, end)| start <= at && at < end);
+        let mut previous_start = None;
+        for y in 0..inner.height {
+            let row = usize::from(top_row) + usize::from(y);
+            // A row past the draft's last clamps onto that last row, and
+            // every real row starts after the one above it, so a repeated
+            // start is the end of the draft. Counting the wrapped rows
+            // instead would walk every line on each keystroke.
+            let start = textarea.screen_to_data(row, 0);
+            if previous_start == Some(start) {
+                break;
+            }
+            previous_start = Some(start);
+            let row_end = textarea.screen_to_data(row, usize::MAX).1;
+            for x in 0..inner.width {
+                let DataCursor(line, at) =
+                    textarea.screen_to_data(row, usize::from(top_col) + usize::from(x));
+                while first + marks.len() <= line {
+                    let source = &lines[first + marks.len()];
+                    marks.push(line_marks(source, in_fence));
+                    in_fence ^= is_fence(source);
+                }
+                if at >= row_end || (line == 0 && self.command.is_some()) || selected((line, at)) {
+                    continue;
+                }
+                if let Some(mark) = marks[line - first].get(at).copied().flatten() {
+                    buf[(inner.x + x, inner.y + y)].set_style(mark_style(styles, mark));
+                }
+            }
+        }
+    }
+}
+
+fn mark_style(styles: &ComposerMarkdown, mark: Mark) -> Style {
+    match mark {
+        Mark::Code => styles.code,
+        Mark::Bold => styles.bold,
+        Mark::Italic => styles.italic,
+        Mark::Heading => styles.heading,
+        Mark::Marker => styles.marker,
+        Mark::Link => styles.link,
+        Mark::List => styles.list,
+    }
 }
 
 impl Widget for ComposerView<'_> {
@@ -484,6 +560,7 @@ impl Widget for ComposerView<'_> {
             return;
         }
         (&self.composer.textarea).render(inner, buf);
+        self.paint_markdown(inner, buf);
         if let Some(span) = &self.command {
             self.paint_command(span, inner, buf);
         }
@@ -1026,5 +1103,168 @@ mod tests {
             render_pasted(text, 1, AREA, true),
             render_pasted(text, 0, AREA, true)
         );
+    }
+
+    const MARKDOWN: &str =
+        "# Title\n- item `code`\n**bold** *it*\n[site](x.io)\n```sh\nls **x**\n```";
+    const MARKDOWN_AREA: Rect = Rect::new(0, 0, 30, 9);
+
+    fn render_markdown_in(composer: &Composer, area: Rect, no_color: bool, on: bool) -> Buffer {
+        let theme = Theme::fallback(no_color);
+        let mut buf = Buffer::empty(area);
+        composer
+            .view(
+                CommandPrefix::Dot,
+                &[],
+                &theme,
+                false,
+                ComposerState::Working,
+                None,
+            )
+            .pasted_images(1)
+            .markdown(on)
+            .render(area, &mut buf);
+        buf
+    }
+
+    fn render_markdown(text: &str, area: Rect, no_color: bool, on: bool) -> Buffer {
+        let mut composer = Composer::new(CommandPrefix::Dot);
+        composer.set_text(text);
+        render_markdown_in(&composer, area, no_color, on)
+    }
+
+    /// The symbols on row `y` drawn in exactly `style`'s colour and
+    /// attributes.
+    fn in_style(buf: &Buffer, y: u16, style: Style) -> String {
+        (0..buf.area.width)
+            .map(|x| &buf[(x, y)])
+            .filter(|cell| {
+                cell.fg == style.fg.unwrap_or(Color::Reset) && cell.modifier == style.add_modifier
+            })
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn each_markdown_construct_takes_its_colour_and_its_marks_are_dimmed() {
+        let theme = Theme::fallback(false);
+        let styles = theme.composer_markdown.as_ref().unwrap();
+        let buf = render_markdown(MARKDOWN, MARKDOWN_AREA, false, true);
+        assert_eq!(in_style(&buf, 1, styles.marker), "#");
+        assert_eq!(in_style(&buf, 1, styles.heading), " Title");
+        assert_eq!(in_style(&buf, 2, styles.list), "-");
+        assert_eq!(in_style(&buf, 2, styles.code), "code");
+        assert_eq!(in_style(&buf, 2, styles.marker), "``");
+        assert_eq!(in_style(&buf, 3, styles.bold), "bold");
+        assert_eq!(in_style(&buf, 3, styles.italic), "it");
+        assert_eq!(in_style(&buf, 3, styles.marker), "******");
+        assert_eq!(in_style(&buf, 4, styles.link), "site");
+        assert_eq!(in_style(&buf, 4, styles.marker), "[](x.io)");
+        assert_eq!(in_style(&buf, 5, styles.marker), "```");
+        assert_eq!(in_style(&buf, 5, styles.code), "sh");
+        assert_eq!(in_style(&buf, 6, styles.code), "ls **x**");
+        assert_eq!(in_style(&buf, 7, styles.marker), "```");
+    }
+
+    /// The fence state of the first line in view comes from the lines
+    /// scrolled out above it.
+    #[test]
+    fn a_fence_opened_above_the_view_still_codes_the_lines_in_it() {
+        let styles = Theme::fallback(false).composer_markdown.unwrap();
+        let text = ["```", "a", "b", "c", "d", "**e**"].join("\n");
+        let buf = render_markdown(&text, AREA, false, true);
+        assert_eq!(in_style(&buf, 3, styles.code), "**e**");
+    }
+
+    #[test]
+    fn a_command_line_keeps_its_command_styling() {
+        let text = ".info **x** `y`";
+        let buf = render_markdown(text, AREA, false, true);
+        assert_eq!(buf, render_markdown(text, AREA, false, false));
+        assert!(painted(&buf, 5, KNOWN_COLOR), "{:?}", first_row(&buf));
+    }
+
+    #[test]
+    fn a_placeholder_inside_bold_keeps_the_image_colour() {
+        let buf = render_markdown("**see [Image #1]**", AREA, false, true);
+        assert_eq!(placeholder_cells(&buf)[0], "[Image #1]");
+        let styles = Theme::fallback(false).composer_markdown.unwrap();
+        assert_eq!(in_style(&buf, 1, styles.marker), "****");
+    }
+
+    #[test]
+    fn no_color_and_the_setting_off_draw_the_draft_plain() {
+        assert_eq!(
+            render_markdown(MARKDOWN, MARKDOWN_AREA, true, true),
+            render_markdown(MARKDOWN, MARKDOWN_AREA, true, false)
+        );
+        let buf = render_markdown(MARKDOWN, MARKDOWN_AREA, false, false);
+        let inner = MARKDOWN_AREA.height - 1;
+        for y in 1..inner {
+            for x in 0..MARKDOWN_AREA.width {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.fg, Color::Reset, "({x}, {y})");
+                assert!(
+                    (cell.modifier - Modifier::REVERSED).is_empty(),
+                    "({x}, {y}): {cell:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selected_text_keeps_the_selection_style() {
+        let mut composer = Composer::new(CommandPrefix::Dot);
+        composer.set_text("**bold** rest");
+        composer.textarea.start_selection();
+        composer.textarea.move_cursor(CursorMove::Head);
+        let buf = render_markdown_in(&composer, AREA, false, true);
+        let row: Vec<Modifier> = (0..13).map(|x| buf[(x, 1)].modifier).collect();
+        assert!(
+            row.iter()
+                .all(|modifier| !modifier.intersects(Modifier::BOLD | Modifier::DIM)),
+            "{row:?}"
+        );
+    }
+
+    /// The markdown pass tokenizes only the lines in view plus one scan
+    /// of the line starts above them, so on a long draft it fits inside
+    /// the scheduler's shortest gap between two draws. The draft sits at
+    /// its end, the most lines above the view, and at its start. The
+    /// fastest of a few passes is taken, so a busy test machine does not
+    /// fail it.
+    #[test]
+    fn the_markdown_pass_on_a_two_thousand_line_draft_fits_in_a_frame() {
+        let line = "- some **bold** text with `code` and a [link](https://example.com)";
+        let mut composer = Composer::new(CommandPrefix::Dot);
+        composer.set_text(&vec![line; 2000].join("\n"));
+        let theme = Theme::fallback(false);
+        let area = Rect::new(0, 0, 80, MAX_ROWS + RULE_ROWS);
+        let inner = Rect::new(0, 1, 80, MAX_ROWS);
+        for motion in [CursorMove::Bottom, CursorMove::Top] {
+            composer.textarea.move_cursor(motion);
+            let mut buf = render_markdown_in(&composer, area, false, true);
+            let view = composer.view(
+                CommandPrefix::Dot,
+                &[],
+                &theme,
+                false,
+                ComposerState::Working,
+                None,
+            );
+            let view = view.markdown(true);
+            let fastest = (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    view.paint_markdown(inner, &mut buf);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
+            assert!(
+                fastest < crate::tui::events::MIN_FRAME_INTERVAL,
+                "{motion:?}: the pass took {fastest:?}"
+            );
+        }
     }
 }

@@ -3614,6 +3614,46 @@ fn a_typed_command_is_painted_green_on_the_field_under_the_rule() {
     assert_eq!(Some(buffer[(79, COMPOSER_TEXT_ROW + 2)].bg), raised);
 }
 
+/// A draft's markdown is coloured in place, its marks dimmed and the
+/// text as typed; with `tui_composer_markdown` off it is drawn plain.
+#[test]
+fn a_drafts_markdown_is_coloured_unless_the_setting_is_off() {
+    const DRAFT: &str = "say **hi** to `bob`";
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.set_no_color(false);
+    harness.type_text(DRAFT);
+    let frame = harness.draw();
+    assert_welcome_snapshot("composer_markdown_80x24", &frame);
+    assert!(row_text(&harness, COMPOSER_TEXT_ROW).starts_with(DRAFT));
+    assert_eq!(harness.app.composer_text(), DRAFT);
+    let styles = harness.app.theme.composer_markdown.as_ref().unwrap();
+    let cell = |x: u16| harness.terminal.backend().buffer()[(x, COMPOSER_TEXT_ROW)].clone();
+    assert!(cell(4).modifier.contains(Modifier::DIM), "{frame}");
+    assert!(cell(6).modifier.contains(Modifier::BOLD), "{frame}");
+    assert_eq!(Some(cell(15).fg), styles.code.fg, "{frame}");
+    assert_eq!(cell(0).fg, Color::Reset, "{frame}");
+
+    let config = Arc::new(AppConfig {
+        highlight: false,
+        save_shell_history: false,
+        tui_composer_markdown: false,
+        ..Default::default()
+    });
+    let mut plain = Harness::new(80, 24, config, FooterInfo::default());
+    plain.app.set_no_color(false);
+    plain.type_text(DRAFT);
+    plain.draw();
+    let buffer = plain.terminal.backend().buffer();
+    assert!(
+        (0..u16::try_from(DRAFT.len()).unwrap()).all(|x| {
+            let cell = &buffer[(x, COMPOSER_TEXT_ROW)];
+            cell.fg == Color::Reset && cell.modifier.is_empty()
+        }),
+        "{}",
+        plain.terminal.backend()
+    );
+}
+
 /// Checks the composer's two rules in the last drawn frame: `style` on
 /// both ends of each, and `label` ending the top one or no title on it.
 fn assert_composer_rules(harness: &Harness, style: ratatui::style::Style, label: Option<&str>) {

@@ -4,6 +4,10 @@ mod stream;
 
 pub use inquire::prompt_theme;
 
+pub(crate) use self::markdown::{
+    BOLD_AST_RE, BULLET_ITEM_RE, HEADING_RE, INLINE_CODE_RE, ITALIC_AST_RE, LINK_RE,
+    NUMBERED_ITEM_RE,
+};
 pub use self::markdown::{MarkdownRender, RenderOptions};
 pub(crate) use self::markdown::{SOFT_BREAK_SPACE, SOFT_BREAK_WORD, broke_at_space};
 use self::stream::{markdown_stream, raw_stream};
