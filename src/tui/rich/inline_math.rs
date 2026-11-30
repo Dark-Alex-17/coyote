@@ -361,7 +361,9 @@ impl Piece {
     /// one itself, so a group around it is grouped against its own
     /// neighbours, and one the row starts or ends with unparenthesised
     /// is its head or tail, parenthesised when the row's own neighbour
-    /// crowds it.
+    /// crowds it. A fraction is also parenthesised when `DIVISION` is the
+    /// nearest character on a side past any spaces, as spaced TeX puts
+    /// each space in a piece of its own.
     fn joined(pieces: Vec<Piece>) -> Self {
         let filled: Vec<Piece> = pieces.into_iter().filter(|p| !p.text.is_empty()).collect();
         let mut solid = filled.iter().filter(|p| !p.text.trim().is_empty());
@@ -381,19 +383,15 @@ impl Piece {
                     .text
                     .chars()
                     .next_back()
-                    .is_some_and(|c| !separates(c, OPENING, piece.head.kind))
-            }) || fraction_head
-                && nearest_solid(filled[..at].iter().rev().flat_map(|p| p.text.chars().rev()))
-                    == Some(DIVISION);
+                    .is_some_and(|c| !separates(c, OPENING))
+            }) || fraction_head && divides_before(&filled[..at]);
             let right = filled.get(at + 1).is_some_and(|after| {
                 after
                     .text
                     .chars()
                     .next()
-                    .is_some_and(|c| !separates(c, CLOSING, piece.tail.kind))
-            }) || fraction_tail
-                && nearest_solid(filled[at + 1..].iter().flat_map(|p| p.text.chars()))
-                    == Some(DIVISION);
+                    .is_some_and(|c| !separates(c, CLOSING))
+            }) || fraction_tail && divides_after(&filled[at + 1..]);
             let whole = piece.is_compound();
             let wrap_head = piece.head.kind != Kind::Plain && (left || whole && right);
             let wrap_tail = !whole && piece.tail.kind != Kind::Plain && right;
@@ -424,16 +422,20 @@ fn push_wrapped(text: &mut String, part: &str, wrap: bool) {
     }
 }
 
-/// Whether `c` beside a fraction or root of `kind` keeps it apart:
-/// whitespace, an operator other than `DIVISION` beside a fraction, or
-/// one of `delimiters`, the ones that face it. `Piece::joined` also
-/// matches `DIVISION` across spaces, as spaced TeX puts each space in a
-/// piece of its own.
-fn separates(c: char, delimiters: &str, kind: Kind) -> bool {
-    if c == DIVISION && kind == Kind::Fraction {
-        return false;
-    }
+/// Whether `c` beside a fraction or root keeps it apart: whitespace, an
+/// operator, or one of `delimiters`, the ones that face it.
+fn separates(c: char, delimiters: &str) -> bool {
     c.is_whitespace() || OPERATORS.contains(c) || delimiters.contains(c)
+}
+
+/// Whether the last non-space character of `pieces` is `DIVISION`.
+fn divides_before(pieces: &[Piece]) -> bool {
+    nearest_solid(pieces.iter().rev().flat_map(|p| p.text.chars().rev())) == Some(DIVISION)
+}
+
+/// Whether the first non-space character of `pieces` is `DIVISION`.
+fn divides_after(pieces: &[Piece]) -> bool {
+    nearest_solid(pieces.iter().flat_map(|p| p.text.chars())) == Some(DIVISION)
 }
 
 fn nearest_solid(mut chars: impl Iterator<Item = char>) -> Option<char> {
@@ -729,11 +731,13 @@ mod tests {
             ("(x)\\frac{a}{b}", "(x)(a/b)"),
             ("\\frac{a}{b}(x)", "(a/b)(x)"),
             ("x = \\frac{a}{b} + 1", "x = a/b + 1"),
-            ("a\\le\\frac{1}{2}", "a≤1/2"),        // debris-exempt
-            ("a\\div\\frac{1}{2}", "a÷(1/2)"),     // debris-exempt
-            ("\\frac{1}{2}\\div a", "(1/2)÷ a"),   // debris-exempt
-            ("a \\div \\frac{1}{2}", "a ÷ (1/2)"), // debris-exempt
-            ("\\frac{1}{2} \\div a", "(1/2) ÷ a"), // debris-exempt
+            ("a\\le\\frac{1}{2}", "a≤1/2"),          // debris-exempt
+            ("a\\div\\frac{1}{2}", "a÷(1/2)"),       // debris-exempt
+            ("\\frac{1}{2}\\div a", "(1/2)÷ a"),     // debris-exempt
+            ("a \\div \\frac{1}{2}", "a ÷ (1/2)"),   // debris-exempt
+            ("\\frac{1}{2} \\div a", "(1/2) ÷ a"),   // debris-exempt
+            ("a \\div b \\frac{1}{2}", "a ÷ b 1/2"), // debris-exempt
+            ("a\\div\\sqrt{2}", "a÷√2"),             // debris-exempt
             ("\\frac{1}{2}\\,x", "1/2 x"),
             ("\\left(\\frac{a}{b}\\right)", "(a/b)"),
             ("|\\frac{a}{b}|", "|a/b|"),
