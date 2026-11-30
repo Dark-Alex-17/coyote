@@ -360,12 +360,20 @@ impl PendingPrompt {
 
     /// Moves the question `delta` lines within the rows `given` it was
     /// last drawn in, down when positive, never past its last line.
+    /// Until the question has been read in full it moves down no further
+    /// than the first line not yet drawn, so keys pressed faster than
+    /// the frames come can never skip a line unread.
     pub(super) fn scroll_question(&mut self, delta: i32, given: Rect) {
         let magnitude = delta.unsigned_abs() as usize;
         let top = if delta < 0 {
             self.question_top.saturating_sub(magnitude)
         } else {
-            self.question_top.saturating_add(magnitude)
+            let top = self.question_top.saturating_add(magnitude);
+            if self.seen_all {
+                top
+            } else {
+                top.min(self.read_through)
+            }
         };
         self.question_top = top.min(self.last_question_top(given));
     }
@@ -380,7 +388,8 @@ impl PendingPrompt {
 
     /// Keeps the view inside the question for the rows `given` this
     /// frame, and extends what has been read when this window starts
-    /// inside it; the question is read once that reaches its last line.
+    /// inside it, which `scroll_question` ensures; the question is read
+    /// once that reaches its last line.
     /// A frame that gave the question no rows showed none of it. A
     /// question not yet read that wraps anew is read again from its top:
     /// the old indexes say nothing about the new layout's lines.

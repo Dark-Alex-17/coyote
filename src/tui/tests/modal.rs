@@ -1404,29 +1404,76 @@ fn the_wheel_over_a_tall_question_scrolls_it() {
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
 
-/// Two pages handled between two frames skip a window that was never
-/// drawn, so reaching the end does not unlock the question; paging
-/// back over the skipped window and on to the end does.
-#[test]
-fn a_page_skipped_between_frames_keeps_the_question_locked() {
-    // Tall enough that a page is several lines, so two of them jump past
-    // everything the first frame showed.
+/// The first and last line numbers of the `lines a-b of n` marker.
+fn marker_range(rendered: &str) -> (usize, usize) {
+    let marker = line_marker(rendered).expect("no line marker drawn");
+    let range = marker
+        .split_whitespace()
+        .nth(1)
+        .expect("marker has a range");
+    let (first, last) = range.split_once('-').expect("range has a dash");
+    (first.parse().unwrap(), last.parse().unwrap())
+}
+
+/// Draws, then calls `step` as a held key would between frames, until
+/// the last line of the 60-line question is on screen; every frame
+/// before that one leaves the question refusing answers.
+fn hold_until_step_sixty(harness: &mut Harness, asker: &Asker, mut step: impl FnMut(&mut Harness)) {
+    let mut frames = 0;
+    while !harness.draw().contains("step 60 of the plan") {
+        assert!(frames < 100, "the held key never reached the end");
+        assert_refused(harness, asker);
+        step(harness);
+        frames += 1;
+    }
+}
+
+/// After a burst of moves with no frame between them the view has gone
+/// no further than the first line never drawn, and holding the key on
+/// reaches the end and unlocks the question with no unread line skipped.
+fn assert_burst_then_hold_unlocks(mut step: impl FnMut(&mut Harness)) {
     let mut harness = Harness::standalone(80, 16);
     let asker = tall_tool_confirm(&mut harness);
-    harness.draw();
-    harness.press(KeyCode::PageDown);
-    harness.press(KeyCode::PageDown);
-    page_to_step_sixty(&mut harness);
-    let rendered = harness.draw();
-    assert!(!rendered.contains("y = yes"), "{rendered}");
-    assert_refused(&mut harness, &asker);
-
-    let mut presses = 0;
-    while line_marker(&harness.draw()).is_none_or(|marker| !marker.starts_with("lines 1-")) {
-        assert!(presses < 60, "PgUp never reached the top");
-        harness.press(KeyCode::PageUp);
-        presses += 1;
+    let (_, first_end) = marker_range(&harness.draw());
+    for _ in 0..40 {
+        step(&mut harness);
     }
+    assert_refused(&mut harness, &asker);
+    let rendered = harness.draw();
+    let (burst_start, _) = marker_range(&rendered);
+    assert!(
+        burst_start <= first_end + 1,
+        "a line was skipped:\n{rendered}"
+    );
+    hold_until_step_sixty(&mut harness, &asker, &mut step);
+    let rendered = harness.draw();
+    assert!(rendered.contains("y = yes"), "{rendered}");
+    harness.clock.advance(HOTKEY_IDLE);
+    assert_eq!(harness.press(KeyCode::Char('y')), None);
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Confirmed(true)
+    );
+}
+
+/// Two pages handled between two frames move the view no further than
+/// the line after the first frame's window, so paging on to the end
+/// unlocks the question without paging back.
+#[test]
+fn paging_faster_than_frames_never_skips_an_unread_line() {
+    // Tall enough that a page is several lines, so two of them would
+    // jump past everything the first frame showed.
+    let mut harness = Harness::standalone(80, 16);
+    let asker = tall_tool_confirm(&mut harness);
+    let (_, first_end) = marker_range(&harness.draw());
+    harness.press(KeyCode::PageDown);
+    harness.press(KeyCode::PageDown);
+    let rendered = harness.draw();
+    let (second_start, _) = marker_range(&rendered);
+    assert!(
+        second_start <= first_end + 1,
+        "a line was skipped:\n{rendered}"
+    );
     page_to_step_sixty(&mut harness);
     let rendered = harness.draw();
     assert!(rendered.contains("y = yes"), "{rendered}");
@@ -1436,6 +1483,29 @@ fn a_page_skipped_between_frames_keeps_the_question_locked() {
         asker.join().unwrap().unwrap(),
         PromptAnswer::Confirmed(true)
     );
+}
+
+/// A held PgDn that queues many presses before the next frame still
+/// reaches the end and unlocks the question, never before it was drawn.
+#[test]
+fn a_held_page_down_reaches_the_end_and_unlocks_the_question() {
+    assert_burst_then_hold_unlocks(|harness| {
+        harness.press(KeyCode::PageDown);
+    });
+}
+
+/// A fast wheel over the question behaves as a held PgDn does.
+#[test]
+fn a_wheel_burst_reaches_the_end_and_unlocks_the_question() {
+    assert_burst_then_hold_unlocks(|harness| {
+        let given = harness.app.question_area.expect("the modal was drawn");
+        harness.app.handle_input(TermInput::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: given.x,
+            row: given.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    });
 }
 
 /// A question scrolled through to its end stays answerable on a
