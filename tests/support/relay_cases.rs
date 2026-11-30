@@ -15,6 +15,8 @@
 //! Both executors also hold the configs the scripts write to the image's template,
 //! rendered here the way the container's entrypoint renders it, through the shared
 //! checks at the end of this file.
+//! The file also holds the source-scanning helpers both executors use to check that
+//! every row is run by the test it names.
 
 use std::env;
 use std::ffi::OsString;
@@ -2528,7 +2530,9 @@ pub fn fn_body<'a>(code: &'a str, test: &str, row: &str) -> Option<(usize, &'a s
 }
 
 /// Whether the fn that [`fn_body`] found at `start` in `code` carries `#[test]` among
-/// the attribute lines right above it.
+/// the attribute lines right above it. A comment between `#[test]` and the `fn`, or one
+/// after an attribute on its line, leaves the attribute unrecognised, so the check fails
+/// closed.
 pub fn is_test_at(code: &str, start: usize) -> bool {
     code[..start]
         .lines()
@@ -2543,20 +2547,21 @@ pub fn runs_its_rows(code: &str, runner: &str, test: &str) -> bool {
     code.contains(&format!("{runner}(")) && code.contains(&format!("\"{test}\""))
 }
 
-/// `body` with each `//` comment cut to the end of its line and each `/* */` comment,
+/// `source` with each `//` comment cut to the end of its line and each `/* */` comment,
 /// nested ones included as Rust nests them, replaced by a space so the tokens either
 /// side stay apart. Strings, raw strings with any number of `#` and char literals are
 /// read as Rust reads them, so a comment opener or a `"` inside one is kept, and a `'`
 /// with no closing quote two characters on starts a lifetime. A literal or block
 /// comment that never closes panics: guessing where it ends could hide or invent an
 /// assert.
-pub fn without_comments(body: &str) -> String {
-    let chars: Vec<char> = body.chars().collect();
+pub fn without_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
     let unclosed = |at: usize| -> usize {
         let rest: String = chars[at..].iter().take(40).collect();
-        panic!("a literal or block comment that never closes at {rest:?} in:\n{body}")
+        let line = chars[..at].iter().filter(|&&c| c == '\n').count() + 1;
+        panic!("a literal or block comment that never closes at {rest:?} on line {line}")
     };
-    let mut code = String::with_capacity(body.len());
+    let mut code = String::with_capacity(source.len());
     let mut at = 0;
     while at < chars.len() {
         let end = match chars[at] {

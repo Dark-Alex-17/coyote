@@ -184,27 +184,37 @@ impl Drop for Profile {
 }
 
 /// `path` in its long form. On Windows the temp dir or the checkout may sit under an 8.3
-/// short path, which the ps1 expands where it resolves `BIN_DIR` but not in the paths it
-/// joins onto `USERPROFILE`, so the rows' paths are built from the long form throughout.
-/// A canonical form not on a drive letter, such as UNC, panics rather than being
-/// compared in the wrong form. Off Windows `path` comes back unchanged.
+/// short path, and the script expands `BIN_DIR` through `GetFullPath` but prints the
+/// paths it joins onto `USERPROFILE` as given, so every path handed to the script is
+/// built in long form. A canonical form not on a drive letter, such as UNC, panics
+/// rather than being compared in the wrong form. Off Windows `path` comes back unchanged.
 fn long_form(path: PathBuf) -> PathBuf {
     if !cfg!(windows) {
         return path;
     }
     let canonical =
         fs::canonicalize(&path).unwrap_or_else(|e| panic!("canonicalize {}: {e}", path.display()));
-    let long = canonical
-        .to_str()
-        .and_then(|path| path.strip_prefix(r"\\?\"))
-        .filter(|path| matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()));
-    PathBuf::from(long.unwrap_or_else(|| {
+    let canonical_str = canonical.to_str().unwrap_or_else(|| {
+        panic!(
+            "{} canonicalizes to a path that is not UTF-8",
+            path.display()
+        )
+    });
+    PathBuf::from(drive_path_of_verbatim(canonical_str).unwrap_or_else(|| {
         panic!(
             "{} canonicalizes to {}, which is not a \\\\?\\ path on a drive letter",
             path.display(),
             canonical.display()
         )
     }))
+}
+
+/// The drive path inside the verbatim path `canonical`: the text after `\\?\` when it
+/// starts with a drive letter and `:`, `None` for any other form.
+fn drive_path_of_verbatim(canonical: &str) -> Option<&str> {
+    canonical
+        .strip_prefix(r"\\?\")
+        .filter(|rest| matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
 }
 
 /// Where pwsh on Windows keeps its startup profile cache, relative to the HOME.
@@ -215,7 +225,6 @@ const PWSH_CACHE: &str = "AppData/Local/Microsoft/PowerShell";
 /// keeps that cache under the local app data known folder, which follows `USERPROFILE`,
 /// and the script reads `USERPROFILE`, so the cache cannot be moved out of the HOME.
 fn without_pwsh_cache(entries: Vec<String>) -> Vec<String> {
-    let has_cache = entries.iter().any(|entry| entry == PWSH_CACHE);
     let ancestors: Vec<&str> = PWSH_CACHE
         .match_indices('/')
         .map(|(at, _)| &PWSH_CACHE[..at])
@@ -225,6 +234,9 @@ fn without_pwsh_cache(entries: Vec<String>) -> Vec<String> {
             .strip_prefix(dir)
             .is_some_and(|rest| rest.starts_with('/'))
     };
+    let has_cache = entries
+        .iter()
+        .any(|entry| entry == PWSH_CACHE || lies_under(entry, PWSH_CACHE));
     let outside_cache: Vec<String> = entries
         .into_iter()
         .filter(|entry| entry != PWSH_CACHE && !lies_under(entry, PWSH_CACHE))
@@ -793,7 +805,8 @@ fn names_word(text: &str, word: &str) -> bool {
 /// Every mapped row has a shape this executor runs, is run by the test it names, in this
 /// file, through `ps1_rows`, and can neither install nor register. The test of a row of
 /// `RESIDUAL_CHECK_ROWS`, or of a row whose bash test checks its outcomes, checks the
-/// outcomes `ps1_rows` returns.
+/// outcomes `ps1_rows` returns. The scan reads both test files with their comments
+/// removed.
 #[test]
 fn every_mapped_row_runs_here() {
     let source = without_comments(include_str!("mesh_relay_ps1_script.rs"));
@@ -840,7 +853,7 @@ fn every_mapped_row_runs_here() {
 /// comment is not found.
 #[test]
 fn the_fn_locator_skips_a_test_in_a_block_comment() {
-    let live = "\n#[test]\nfn t() {\n    ps1_rows(\"t\");\n}\n";
+    let live = concat!("\n#[test]\nf", "n t() {\n    ps1_rows(\"t\");\n}\n");
     let code = without_comments(live);
     let (start, body) = fn_body(&code, "t", "live").expect("the live test is found");
     assert!(is_test_at(&code, start), "the live test is not a #[test]");
@@ -935,6 +948,47 @@ fn the_pwsh_cache_filter_drops_only_the_cache() {
             without_pwsh_cache(owned(entries)),
             owned(entries),
             "the filter drops {entries:?} with no cache there"
+        );
+    }
+}
+
+/// Only a verbatim path on a drive letter yields a drive path.
+#[test]
+fn the_verbatim_prefix_comes_off_a_drive_path_only() {
+    for (canonical, drive_path) in [
+        (
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp",
+            Some(r"C:\Users\runneradmin\AppData\Local\Temp"),
+        ),
+        (r"\\?\d:\a", Some(r"d:\a")),
+        (r"\\?\UNC\srv\share\temp", None),
+        (r"C:\Users\x", None),
+        (r"\\?\", None),
+        (r"\\?\1:\x", None),
+    ] {
+        assert_eq!(
+            drive_path_of_verbatim(canonical),
+            drive_path,
+            "the drive path of {canonical:?}"
+        );
+    }
+}
+
+/// The temp root the profiles sit under is absolute, exists, is already in long form, and
+/// on Windows names no 8.3 short component.
+#[test]
+fn the_temp_root_is_in_long_form() {
+    let temp = long_form(env::temp_dir());
+    assert!(temp.is_absolute(), "{} is not absolute", temp.display());
+    assert!(temp.exists(), "{} does not exist", temp.display());
+    assert_eq!(long_form(temp.clone()), temp, "long_form is not idempotent");
+    if cfg!(windows) {
+        assert!(
+            !temp
+                .components()
+                .any(|part| part.as_os_str().to_string_lossy().contains('~')),
+            "{} names an 8.3 short component",
+            temp.display()
         );
     }
 }
