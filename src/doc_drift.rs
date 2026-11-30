@@ -21,7 +21,7 @@ use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
     DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, LOCAL_LISTED_TWICE,
-    LOCAL_TAKES_NO_HOST, MAX_TIMEOUT_SECS, MeshConfig,
+    LOCAL_TAKES_NO_HOST, MAX_TIMEOUT_SECS, MeshConfig, MeshInterface,
 };
 use crate::config::mesh_envoy::{
     DECLINED_FALLBACK_TEXT, PROVIDER_REFUSAL_TEXT, SHUTTING_DOWN_REPLY_TEXT, TIMED_OUT_REPLY_TEXT,
@@ -51,7 +51,7 @@ use crate::mesh::trust::{
 };
 use crate::mesh::{
     CUT_MARKER, DialAdvice, DialFailure, FetchError, HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS,
-    InterfaceState, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
+    InterfaceState, InterfaceStatus, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
 };
 use crate::repl::mesh::{
     ANNOUNCE_OFF_ROW, ANNOUNCE_WAIT_LEAD, ANNOUNCE_WAIT_TAIL, ASKING_LEAD, AUDIENCE_ROW_INDENT,
@@ -76,7 +76,7 @@ use crate::repl::mesh::{
     START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, SUPERSEDED_STATE_LEAD,
     SUPERSEDED_STATE_TAIL, SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE,
     UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNREACHABLE_WARNING_CLOSE,
-    UNREACHABLE_WARNING_LEAD, USER_HASH_KEY, WARNING_LEAD, is_group,
+    UNREACHABLE_WARNING_LEAD, USER_HASH_KEY, WARNING_LEAD, interface_warnings, is_group,
 };
 use crate::supervisor::notification::mesh_notification;
 use crate::testing::EnvVarGuard;
@@ -1966,6 +1966,94 @@ fn interface_warning_lines() -> Vec<String> {
     ]
 }
 
+/// One interface per arm of `interface_warnings` that prints a line, in the order
+/// `interface_warning_lines` lists them, each labelled `<label>` with reason `<reason>`.
+fn interface_warning_statuses() -> Vec<InterfaceStatus> {
+    let reason = || "<reason>".to_string();
+    let status =
+        |kind: &'static str, endpoint: Option<&str>, state: InterfaceState| InterfaceStatus {
+            label: "<label>".to_string(),
+            kind,
+            endpoint: endpoint.map(str::to_string),
+            state,
+        };
+    let unreachable = || InterfaceState::Unreachable {
+        reason: reason(),
+        retrying: false,
+    };
+    let dial_failed = |advice| InterfaceState::Connecting {
+        dial_failure: Some(DialFailure {
+            reason: reason(),
+            advice,
+        }),
+    };
+    let statuses = vec![
+        status("local", Some("127.0.0.1:37428"), unreachable()),
+        status("private", Some("127.0.0.1:4242"), unreachable()),
+        status("lan", None, unreachable()),
+        status("private", Some("relay.example.net:4242"), unreachable()),
+        status("local", None, dial_failed(DialAdvice::StartRnsd)),
+        status("local", None, dial_failed(DialAdvice::Redialing)),
+        status(
+            "private",
+            None,
+            InterfaceState::Connecting { dial_failure: None },
+        ),
+        status(
+            "private",
+            None,
+            InterfaceState::Disconnected { reason: reason() },
+        ),
+    ];
+    for status in &statuses {
+        // Every state and advice spelt out with no `_` arm, so a new variant stops this
+        // compiling until the list above builds it too.
+        match &status.state {
+            InterfaceState::Connected => panic!("a connected interface prints no warning"),
+            InterfaceState::Unreachable { .. }
+            | InterfaceState::Connecting { dial_failure: None }
+            | InterfaceState::Connecting {
+                dial_failure:
+                    Some(DialFailure {
+                        advice: DialAdvice::StartRnsd | DialAdvice::Redialing,
+                        ..
+                    }),
+            }
+            | InterfaceState::Disconnected { .. } => {}
+        }
+    }
+    statuses
+}
+
+/// The `InterfaceStatus.kind` each configured interface type runs under.
+fn interface_kinds() -> Vec<&'static str> {
+    [
+        MeshInterface::Lan,
+        MeshInterface::Local {
+            port: None,
+            instance: None,
+        },
+        MeshInterface::Private {
+            host: "relay.example.net".to_string(),
+            port: 4242,
+        },
+        MeshInterface::Public {
+            host: "relay.example.net".to_string(),
+            port: 4242,
+        },
+    ]
+    .iter()
+    // Every type spelt out with no `_` arm, so a new one stops this compiling until the
+    // list above builds it too.
+    .map(|interface| match interface {
+        MeshInterface::Lan => "lan",
+        MeshInterface::Local { .. } => "local",
+        MeshInterface::Private { .. } => "private",
+        MeshInterface::Public { .. } => "public",
+    })
+    .collect()
+}
+
 /// The line a verb prints while it asks the network for a route to `<dest8>`.
 fn route_progress_line() -> String {
     format!(
@@ -3456,6 +3544,68 @@ fn the_commands_and_deployment_pages_quote_the_interface_warning_lines() {
         hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
     }
     report("interface warnings the pages do not quote", &hits);
+}
+
+/// `interface_warning_lines` is every line `interface_warnings` prints, so a warning arm
+/// the list does not spell out turns this red before it ships unquoted. Every interface
+/// kind in every state behind every endpoint shape goes through as well, so an arm keyed
+/// on a kind or endpoint the ordered list does not build is caught too.
+#[test]
+fn the_interface_warning_lines_are_every_warning_the_code_prints() {
+    let statuses = interface_warning_statuses();
+    for status in &statuses {
+        assert_eq!(
+            interface_warnings(std::slice::from_ref(status)).len(),
+            1,
+            "{status:?} should print exactly one warning"
+        );
+    }
+    let printed = interface_warnings(&statuses);
+    assert_eq!(printed.len(), interface_warning_lines().len());
+    assert_eq!(printed, interface_warning_lines());
+
+    let mut states: Vec<InterfaceState> = vec![InterfaceState::Connected];
+    for status in &statuses {
+        if !states.contains(&status.state) {
+            states.push(status.state.clone());
+        }
+    }
+    let lines = interface_warning_lines();
+    for kind in interface_kinds() {
+        for state in &states {
+            for endpoint in [Some("127.0.0.1:4242"), Some("relay.example.net:4242"), None] {
+                let status = InterfaceStatus {
+                    label: "<label>".to_string(),
+                    kind,
+                    endpoint: endpoint.map(str::to_string),
+                    state: state.clone(),
+                };
+                let printed = interface_warnings(std::slice::from_ref(&status));
+                let expected = usize::from(*state != InterfaceState::Connected);
+                assert_eq!(
+                    printed.len(),
+                    expected,
+                    "kind {kind:?}, state {state:?}, endpoint {endpoint:?} printed {printed:?}"
+                );
+                for line in &printed {
+                    assert!(
+                        lines.contains(line),
+                        "kind {kind:?}, state {state:?}, endpoint {endpoint:?} printed {line:?}, \
+                         which interface_warning_lines does not list"
+                    );
+                }
+            }
+        }
+    }
+
+    let connected: Vec<InterfaceStatus> = statuses
+        .into_iter()
+        .map(|status| InterfaceStatus {
+            state: InterfaceState::Connected,
+            ..status
+        })
+        .collect();
+    assert_eq!(interface_warnings(&connected), Vec::<String>::new());
 }
 
 /// The Configuration page quotes the error `validate` returns for an enabled mesh with no

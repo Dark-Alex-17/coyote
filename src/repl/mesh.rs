@@ -12777,7 +12777,7 @@ fn self_trust_notice(identity: &str) -> String {
 
 /// One line per interface the node came up without, in config order; `.mesh on` and
 /// autostart print them on stderr after the summary, `MeshRuntime::start` never does.
-fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
+pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
     states
         .iter()
         .filter_map(|status| {
