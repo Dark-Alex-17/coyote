@@ -1531,7 +1531,7 @@ impl StartedRuntime {
     /// (through its slot, which is what writes the peer table); the new one starts
     /// from that table with a transport that holds no route yet.
     pub(crate) async fn restart_on(&mut self, port: u16) {
-        self.runtime = TestNode::new("restart")
+        self.runtime = TestNode::untagged()
             .private(port)
             .start_in(&self.tmp, &mut self.session)
             .await
@@ -1687,9 +1687,9 @@ async fn started_runtime_as(
         });
     }
     let TestNodeAttempt {
-        result,
-        session,
         tmp,
+        session,
+        result,
     } = node.try_start().await;
     StartedRuntime {
         runtime: result.unwrap(),
@@ -1714,9 +1714,10 @@ type PrepareDirs = Box<dyn FnOnce(&MeshPaths) + Send>;
 /// A node a test starts under a fresh `TempDir` laid out by `mesh_paths`, with function
 /// calling on unless told otherwise. `new` begins from `MeshConfig::default()` with no
 /// interfaces; `private`, `private_on`, `public_on` and `local` append to them in call
-/// order.
+/// order. An `untagged` node has no `TempDir` of its own and starts only through
+/// `start_in`.
 pub(crate) struct TestNode {
-    tag: String,
+    tag: Option<String>,
     config: MeshConfig,
     function_calling: bool,
     options: NodeOptions,
@@ -1752,7 +1753,14 @@ pub(crate) struct TestNodeHandle {
 impl TestNode {
     pub(crate) fn new(tag: &str) -> Self {
         Self {
-            tag: tag.to_string(),
+            tag: Some(tag.to_string()),
+            ..Self::untagged()
+        }
+    }
+
+    pub(crate) fn untagged() -> Self {
+        Self {
+            tag: None,
             config: MeshConfig {
                 interfaces: Vec::new(),
                 ..MeshConfig::default()
@@ -1844,7 +1852,11 @@ impl TestNode {
     }
 
     pub(crate) async fn try_start(self) -> TestNodeAttempt {
-        let tmp = TempDir::new(&self.tag);
+        let tmp = TempDir::new(
+            self.tag
+                .as_deref()
+                .expect("an untagged TestNode starts through start_in, not try_start"),
+        );
         let mut session = Session::default();
         let result = self.start_in(&tmp, &mut session).await;
         TestNodeAttempt {
@@ -1855,7 +1867,7 @@ impl TestNode {
     }
 
     /// Starts on a `TempDir` and `Session` the test keeps, for a node that shares or
-    /// reuses them; the tag goes unused.
+    /// reuses them.
     pub(crate) async fn start_in(
         self,
         tmp: &TempDir,
@@ -1879,9 +1891,9 @@ impl TestNode {
     pub(crate) async fn start(self) -> TestNodeHandle {
         let installed = self.installed;
         let TestNodeAttempt {
-            result,
-            session,
             tmp,
+            session,
+            result,
         } = self.try_start().await;
         let runtime = result.unwrap();
         let (slot, notifier) = notified_slot();

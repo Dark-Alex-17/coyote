@@ -17732,7 +17732,7 @@ mod tests {
         let port = closed_port().await;
         let endpoint = local_endpoint(port);
         let mut session = Session::default();
-        let runtime = TestNode::new("node-local-dialing-stop")
+        let runtime = TestNode::untagged()
             .private(relay_port)
             .local(local_entry(port))
             .options(short_connect())
@@ -17805,7 +17805,7 @@ mod tests {
         // The same config dir starts again against that rnsd, `local`-only, at once.
         let daemon = serve_as_daemon(listener).await;
         let mut session = Session::default();
-        let runtime = TestNode::new("node-local-dialing-stop")
+        let runtime = TestNode::untagged()
             .local(local_entry(addr.port()))
             .options(short_connect())
             .start_in(&tmp, &mut session)
@@ -19680,16 +19680,21 @@ mod tests {
             options: NodeOptions,
             watched: bool,
         ) -> Self {
-            let node = TestNode::new(tag).config(config).options(options);
-            let node = if watched { node.installed() } else { node };
             let TestNodeHandle {
                 runtime,
                 slot,
                 notifier,
                 session: _session,
                 tmp,
-            } = node.start().await;
+            } = TestNode::new(tag)
+                .config(config)
+                .options(options)
+                .start()
+                .await;
             let hash = runtime.destination_hash().await;
+            if watched {
+                slot.install(runtime.clone()).unwrap();
+            }
             Self {
                 runtime,
                 slot,
@@ -21151,7 +21156,7 @@ mod tests {
 
         let (relay, mut announces) = TransportRelay::start_on_subscribed(port).await;
         let mut session = Session::default();
-        let runtime = TestNode::new("node-stop-while-down")
+        let runtime = TestNode::untagged()
             .private(port)
             .private(late_port)
             .options(short_connect())
@@ -21566,7 +21571,7 @@ mod tests {
 
         async fn start_on(tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
             let mut session = Session::default();
-            TestNode::new("node-persisted-propagation")
+            TestNode::untagged()
                 .private(port)
                 .start_in(tmp, &mut session)
                 .await
@@ -22108,7 +22113,7 @@ mod tests {
             configured: &[String],
         ) -> Arc<MeshRuntime> {
             let mut session = Session::default();
-            TestNode::new("node-configured-pn")
+            TestNode::untagged()
                 .private(port)
                 .adjust(|config| config.propagation_nodes = configured.to_vec())
                 .start_in(tmp, &mut session)
@@ -22808,12 +22813,12 @@ mod tests {
         let identity_path = mesh_paths(&tmp).identity_path;
         let mut first_session = Session::default();
         let mut second_session = Session::default();
-        let first = TestNode::new("node-shared-identity-lock")
+        let first = TestNode::untagged()
             .private(addr.port())
             .start_in(&tmp, &mut first_session)
             .await
             .unwrap();
-        let second = TestNode::new("node-shared-identity-lock")
+        let second = TestNode::untagged()
             .private(addr.port())
             .start_in(&tmp, &mut second_session)
             .await
@@ -22844,7 +22849,7 @@ mod tests {
         use std::fs;
 
         async fn start_in(tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
-            TestNode::new("node-self-trust")
+            TestNode::untagged()
                 .private(port)
                 .start_in(tmp, &mut Session::default())
                 .await
@@ -22968,7 +22973,7 @@ mod tests {
         async fn start_as(name: &str, tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
             let mut session = Session::default();
             session.set_name(name.to_string());
-            TestNode::new("node-own-session-rows")
+            TestNode::untagged()
                 .private(port)
                 .options(NodeOptions {
                     agent: Some("coder".to_string()),
@@ -23858,7 +23863,7 @@ mod tests {
             "a save never evicts the thread it writes, so the stale one is planted"
         );
 
-        let runtime = TestNode::new("node-envoy-memory-start")
+        let runtime = TestNode::untagged()
             .config(config)
             .start_in(&tmp, &mut session)
             .await
@@ -23920,7 +23925,7 @@ mod tests {
         let running = plant_year_old_store(&paths, &instance_id);
         let other = plant_year_old_store(&paths, "inst-other");
 
-        let runtime = TestNode::new("node-envoy-store-sweep")
+        let runtime = TestNode::untagged()
             .config(config)
             .start_in(&tmp, &mut session)
             .await
@@ -23947,7 +23952,7 @@ mod tests {
         let mut session = Session::default();
         let other = plant_year_old_store(&paths, "inst-other");
 
-        let runtime = TestNode::new("node-envoy-store-no-sweep")
+        let runtime = TestNode::untagged()
             .config(config)
             .start_in(&tmp, &mut session)
             .await

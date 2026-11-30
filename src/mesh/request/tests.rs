@@ -1484,7 +1484,7 @@ pub(crate) mod network {
                 Responder::listen(recorder_b.clone(), TcpServer::DEFAULT_CLIENT_MTU).await;
             let mut b_announces = responder.transport.recv_announces().await;
 
-            let trust = trust(&responder);
+            let trusted = trust(&responder);
             let TestNodeAttempt {
                 tmp,
                 session: _session,
@@ -1492,7 +1492,7 @@ pub(crate) mod network {
             } = TestNode::new(tag)
                 .private(responder.port)
                 .adjust(configure)
-                .prepare(move |paths| trust.write(&paths.config_dir))
+                .prepare(move |paths| trusted.write(&paths.config_dir))
                 .try_start()
                 .await;
             let node_a = result.unwrap();
@@ -5685,7 +5685,7 @@ pub(crate) mod network {
         let (addr, relay, _) = loopback_relay().await;
         let TestNodeAttempt {
             tmp,
-            session: _session,
+            session: _,
             result,
         } = TestNode::new("request-runtime-corrupt-trust")
             .private(addr.port())
@@ -5746,7 +5746,7 @@ pub(crate) mod network {
         fail_next_announce_of(hash);
         let drained_before = DRAINED_ON_ABANDON.load(Ordering::SeqCst);
 
-        let Err(err) = TestNode::new("request-runtime-announce-failed")
+        let Err(err) = TestNode::untagged()
             .private(addr.port())
             .start_in(&tmp, &mut session)
             .await
@@ -5768,7 +5768,7 @@ pub(crate) mod network {
             "the abandoned start must wait for its request handlers"
         );
 
-        let node = TestNode::new("request-runtime-announce-failed")
+        let node = TestNode::untagged()
             .private(addr.port())
             .start_in(&tmp, &mut session)
             .await

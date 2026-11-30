@@ -5941,9 +5941,9 @@ mod tests {
             let trusted = TrustList::default().identity(&identity_hex(&a_identity), true);
             let destination = fake.listener.desc;
             let TestNodeAttempt {
-                result,
-                session,
                 tmp,
+                session,
+                result,
             } = TestNode::new("fetch-net-restart-b")
                 .private(fake.listener.port)
                 .prepare(move |paths| {
@@ -6061,7 +6061,7 @@ mod tests {
                 .write(&tmp.path.join("config"));
             persist_propagation_node(&tmp.path.join("cache"), fake.listener.desc);
             let start = || async {
-                let runtime = TestNode::new("fetch-net-two-sessions")
+                let runtime = TestNode::untagged()
                     .private(fake.listener.port)
                     .start_in(&tmp, &mut Session::default())
                     .await
