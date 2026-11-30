@@ -15,6 +15,8 @@
 //! Both executors also hold the configs the scripts write to the image's template,
 //! rendered here the way the container's entrypoint renders it, through the shared
 //! checks at the end of this file.
+//! The file also holds the source-scanning helpers both executors use to check that
+//! every row is run by the test it names.
 
 use std::env;
 use std::ffi::OsString;
@@ -2510,4 +2512,161 @@ pub fn assert_the_listener_predicate_judges_its_table() {
             "the predicate misjudges {comment:?} at listen_ip = {listen_ip}"
         );
     }
+}
+
+/// Where `fn test()` starts in `code`, a test file's text with its comments removed by
+/// [`without_comments`], and its body: the text after the opening line up to the first
+/// `}` that starts a line. Call it on `without_comments` output, not raw source, or a
+/// commented-out fn is found. `None` when `code` has no such fn; `row` names the row
+/// asking, in the panic for a fn with no closing brace.
+pub fn fn_body<'a>(code: &'a str, test: &str, row: &str) -> Option<(usize, &'a str)> {
+    let header = format!("\nfn {test}() {{\n");
+    let start = code.find(&header)?;
+    let body = &code[start + header.len()..];
+    let end = body
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{row}: {test} has no closing brace at the start of a line"));
+    Some((start, &body[..end]))
+}
+
+/// Whether the fn that [`fn_body`] found at `start` in `code` carries `#[test]` among
+/// the attribute lines right above it. A comment between `#[test]` and the `fn`, or one
+/// after an attribute on its line, leaves the attribute unrecognised, so the check fails
+/// closed.
+pub fn is_test_at(code: &str, start: usize) -> bool {
+    code[..start]
+        .lines()
+        .rev()
+        .take_while(|line| line.starts_with("#["))
+        .any(|line| line == "#[test]")
+}
+
+/// Whether `code`, the text of the test `test` with its comments removed, hands its own
+/// name to `runner`.
+pub fn runs_its_rows(code: &str, runner: &str, test: &str) -> bool {
+    code.contains(&format!("{runner}(")) && code.contains(&format!("\"{test}\""))
+}
+
+/// `source` with each `//` comment cut to the end of its line and each `/* */` comment,
+/// nested ones included as Rust nests them, replaced by a space so the tokens either
+/// side stay apart. Strings, raw strings with any number of `#` and char literals are
+/// read as Rust reads them, so a comment opener or a `"` inside one is kept, and a `'`
+/// with no closing quote two characters on starts a lifetime. A literal or block
+/// comment that never closes panics: guessing where it ends could hide or invent an
+/// assert.
+pub fn without_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let unclosed = |at: usize| -> usize {
+        let rest: String = chars[at..].iter().take(40).collect();
+        let line = chars[..at].iter().filter(|&&c| c == '\n').count() + 1;
+        panic!("a literal or block comment that never closes at {rest:?} on line {line}")
+    };
+    let mut code = String::with_capacity(source.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let end = match chars[at] {
+            '/' if chars.get(at + 1) == Some(&'/') => {
+                at = chars[at..]
+                    .iter()
+                    .position(|&c| c == '\n')
+                    .map_or(chars.len(), |len| at + len);
+                continue;
+            }
+            '/' if chars.get(at + 1) == Some(&'*') => {
+                at = block_comment_end(&chars, at).unwrap_or_else(|| unclosed(at));
+                code.push(' ');
+                continue;
+            }
+            '"' => string_end(&chars, at + 1).unwrap_or_else(|| unclosed(at)),
+            '\'' => char_end(&chars, at).unwrap_or_else(|| unclosed(at)),
+            c if is_word_char(c) => {
+                let word_end = chars[at..]
+                    .iter()
+                    .position(|&c| !is_word_char(c))
+                    .map_or(chars.len(), |len| at + len);
+                let word: String = chars[at..word_end].iter().collect();
+                let hashes = chars[word_end..].iter().take_while(|&&c| c == '#').count();
+                if matches!(word.as_str(), "r" | "br" | "cr")
+                    && chars.get(word_end + hashes) == Some(&'"')
+                {
+                    raw_string_end(&chars, word_end + hashes + 1, hashes)
+                        .unwrap_or_else(|| unclosed(at))
+                } else {
+                    word_end
+                }
+            }
+            _ => at + 1,
+        };
+        code.extend(&chars[at..end]);
+        at = end;
+    }
+    code
+}
+
+/// Where the block comment opened at `open` ends, past the `*/` that closes it.
+fn block_comment_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut at = open;
+    while at + 1 < chars.len() {
+        match (chars[at], chars[at + 1]) {
+            ('/', '*') => {
+                depth += 1;
+                at += 2;
+            }
+            ('*', '/') => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the string whose text starts at `from` ends, past its closing `"`.
+fn string_end(chars: &[char], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at < chars.len() {
+        match chars[at] {
+            '\\' => at += 2,
+            '"' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the char literal at the `'` at `quote` ends, past its closing `'`; `quote + 1`
+/// for a lifetime or label, whose `'` has no closing quote right after one character.
+/// `None` for an escape with no closing quote.
+fn char_end(chars: &[char], quote: usize) -> Option<usize> {
+    if chars.get(quote + 1) == Some(&'\\') {
+        let close = chars.get(quote + 3..)?.iter().position(|&c| c == '\'')?;
+        return Some(quote + 3 + close + 1);
+    }
+    if chars.get(quote + 2) == Some(&'\'') {
+        Some(quote + 3)
+    } else {
+        Some(quote + 1)
+    }
+}
+
+/// Where the raw string opened with `hashes` `#`s, whose text starts at `text`, ends,
+/// past its closing `"` and as many `#`s.
+fn raw_string_end(chars: &[char], text: usize, hashes: usize) -> Option<usize> {
+    let closing: Vec<char> = std::iter::once('"')
+        .chain(std::iter::repeat_n('#', hashes))
+        .collect();
+    chars[text..]
+        .windows(closing.len())
+        .position(|window| window == closing.as_slice())
+        .map(|offset| text + offset + closing.len())
+}
+
+/// Whether `c` can appear in a Rust identifier.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }

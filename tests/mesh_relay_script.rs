@@ -33,9 +33,9 @@ use support::{
         PROPAGATION_NODE_POINTER, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
         assert_heartbeat_block_matches_the_template, assert_matches_the_template,
         assert_no_announce_rate_setting, assert_same_lines,
-        assert_the_listener_predicate_judges_its_table, bash_from, config_keys,
-        misadvertises_the_listener, render_template, reticulum_template, rows_bash,
-        sessions_comment,
+        assert_the_listener_predicate_judges_its_table, bash_from, config_keys, fn_body,
+        is_test_at, misadvertises_the_listener, render_template, reticulum_template, rows_bash,
+        runs_its_rows, sessions_comment, without_comments,
     },
     script::{self, current_uid, on_path, run, running_as_root},
 };
@@ -497,35 +497,26 @@ fn run_case(bash: &Path, case: &'static RelayCase) -> Outcome {
 }
 
 /// Every row of `CASES` runs: the test it names is in this file and hands that name to
-/// `relay_rows`. Attributes may sit between its `#[test]` and its `fn`.
+/// `relay_rows`, read with comments removed. Attributes may sit between its `#[test]`
+/// and its `fn`.
 #[test]
 fn every_relay_case_is_run_by_the_test_it_names() {
-    let source = include_str!("mesh_relay_script.rs");
+    let source = without_comments(include_str!("mesh_relay_script.rs"));
     let mut names: Vec<&str> = CASES.iter().map(|case| case.name).collect();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), CASES.len(), "two rows in CASES share a name");
     for case in CASES {
-        let header = format!("\nfn {}() {{\n", case.test);
-        let start = source
-            .find(&header)
+        let (start, code) = fn_body(&source, case.test, case.name)
             .unwrap_or_else(|| panic!("{}: no fn {}", case.name, case.test));
-        let is_test = source[..start]
-            .lines()
-            .rev()
-            .take_while(|line| line.starts_with("#["))
-            .any(|line| line == "#[test]");
-        assert!(is_test, "{}: {} is not a #[test]", case.name, case.test);
-        let body = &source[start + header.len()..];
-        let end = body.find("\n}\n").unwrap_or_else(|| {
-            panic!(
-                "{}: {} has no closing brace at the start of a line",
-                case.name, case.test
-            )
-        });
-        let body = &body[..end];
         assert!(
-            body.contains("relay_rows(") && body.contains(&format!("\"{}\"", case.test)),
+            is_test_at(&source, start),
+            "{}: {} is not a #[test]",
+            case.name,
+            case.test
+        );
+        assert!(
+            runs_its_rows(code, "relay_rows", case.test),
             "{}: {} does not run its rows",
             case.name,
             case.test

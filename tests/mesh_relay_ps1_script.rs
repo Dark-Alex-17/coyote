@@ -27,15 +27,16 @@ use support::relay_cases::{
     BLANK, CASES, Entries, Ps1Flags, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
     assert_heartbeat_block_matches_the_template, assert_matches_the_template,
     assert_no_announce_rate_setting, assert_same_lines,
-    assert_the_listener_predicate_judges_its_table, config_keys, misadvertises_the_listener,
-    render_template, reticulum_template, sessions_comment,
+    assert_the_listener_predicate_judges_its_table, config_keys, fn_body, is_test_at, is_word_char,
+    misadvertises_the_listener, render_template, reticulum_template, runs_its_rows,
+    sessions_comment, without_comments,
 };
 #[cfg(unix)]
 use support::relay_cases::{HEARTBEAT, RELAY_LANDS, rows_bash};
 use support::script::{stand_in_file_name, write_echo_command};
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    long_form(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
 
 fn script() -> PathBuf {
@@ -88,8 +89,9 @@ foreach ($splice in @($relaySplices | Sort-Object Start -Descending)) {
 "#;
 
 /// A row's throwaway dirs. `home` is the profile the script sees; the pwsh caches, the
-/// stand-ins and the driver sit beside it, so a check of what the HOME holds sees only
-/// what the script wrote.
+/// stand-ins and the driver sit beside it, except pwsh's startup profile cache on
+/// Windows, which [`Profile::entries`] leaves out, so a check of what the HOME holds
+/// sees only what the script wrote.
 struct Profile {
     root: PathBuf,
 }
@@ -100,7 +102,8 @@ impl Profile {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = env::temp_dir().join(format!("coyote-mesh-relay-ps1-{label}-{unique}"));
+        let root =
+            long_form(env::temp_dir()).join(format!("coyote-mesh-relay-ps1-{label}-{unique}"));
         fs::create_dir_all(root.join("home")).unwrap();
         Profile { root }
     }
@@ -121,7 +124,8 @@ impl Profile {
         self.root.join("relay-driver.ps1")
     }
 
-    /// Everything under the HOME, relative, `/`-separated, sorted.
+    /// Everything under the HOME, relative, `/`-separated, sorted, and on Windows
+    /// [`without_pwsh_cache`].
     fn entries(&self) -> Vec<String> {
         fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
             if let Ok(read) = fs::read_dir(dir) {
@@ -143,15 +147,20 @@ impl Profile {
         let mut out = Vec::new();
         walk(&self.home(), &self.home(), &mut out);
         out.sort();
-        out
+        if cfg!(windows) {
+            without_pwsh_cache(out)
+        } else {
+            out
+        }
     }
 
     /// Sets the variables every pwsh run under this profile gets. pwsh rewrites its
     /// caches, unlocked, as it exits, and the rows run in parallel, so each run keeps its
     /// own module analysis cache, and off Windows its own startup profile cache too (see
     /// `tests/mesh_relay_task.rs`). On Windows pwsh puts the startup profile cache in the
-    /// user's known local app data folder, which neither `XDG_CACHE_HOME` nor
-    /// `LOCALAPPDATA` moves, so the runs there share it.
+    /// local app data known folder, which neither `XDG_CACHE_HOME` nor `LOCALAPPDATA`
+    /// moves but `USERPROFILE` does, so a run with the row's HOME as its profile keeps
+    /// it in that HOME.
     fn pwsh(&self, pwsh: &Path) -> Command {
         let cache = self.cache();
         let mut cmd = Command::new(pwsh);
@@ -172,6 +181,76 @@ impl Drop for Profile {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// `path` in its long form. On Windows the temp dir or the checkout may sit under an 8.3
+/// short path, and the script expands `BIN_DIR` through `GetFullPath` but prints the
+/// paths it joins onto `USERPROFILE` as given, so every path handed to the script is
+/// built in long form. A canonical form not on a drive letter, such as UNC, panics
+/// rather than being compared in the wrong form. Off Windows `path` comes back unchanged.
+fn long_form(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let canonical =
+        fs::canonicalize(&path).unwrap_or_else(|e| panic!("canonicalize {}: {e}", path.display()));
+    let canonical_str = canonical.to_str().unwrap_or_else(|| {
+        panic!(
+            "{} canonicalizes to a path that is not UTF-8",
+            path.display()
+        )
+    });
+    PathBuf::from(drive_path_of_verbatim(canonical_str).unwrap_or_else(|| {
+        panic!(
+            "{} canonicalizes to {}, which is not a \\\\?\\ path on a drive letter",
+            path.display(),
+            canonical.display()
+        )
+    }))
+}
+
+/// The drive path inside the verbatim path `canonical`: the text after `\\?\` when it
+/// starts with a drive letter and `:`, `None` for any other form.
+fn drive_path_of_verbatim(canonical: &str) -> Option<&str> {
+    canonical
+        .strip_prefix(r"\\?\")
+        .filter(|rest| matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
+}
+
+/// Where pwsh on Windows keeps its startup profile cache, relative to the HOME.
+const PWSH_CACHE: &str = "AppData/Local/Microsoft/PowerShell";
+
+/// `entries` less pwsh's startup profile cache: [`PWSH_CACHE`], everything under it,
+/// and, when the cache is there, each of its ancestors with nothing else under it. pwsh
+/// keeps that cache under the local app data known folder, which follows `USERPROFILE`,
+/// and the script reads `USERPROFILE`, so the cache cannot be moved out of the HOME.
+fn without_pwsh_cache(entries: Vec<String>) -> Vec<String> {
+    let ancestors: Vec<&str> = PWSH_CACHE
+        .match_indices('/')
+        .map(|(at, _)| &PWSH_CACHE[..at])
+        .collect();
+    let lies_under = |entry: &str, dir: &str| {
+        entry
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let has_cache = entries
+        .iter()
+        .any(|entry| entry == PWSH_CACHE || lies_under(entry, PWSH_CACHE));
+    let outside_cache: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| entry != PWSH_CACHE && !lies_under(entry, PWSH_CACHE))
+        .collect();
+    let holds_more = |dir: &str| {
+        outside_cache
+            .iter()
+            .any(|entry| lies_under(entry, dir) && !ancestors.contains(&entry.as_str()))
+    };
+    outside_cache
+        .iter()
+        .filter(|entry| !has_cache || !ancestors.contains(&entry.as_str()) || holds_more(entry))
+        .cloned()
+        .collect()
 }
 
 /// `relative`, `/`-separated, under `root` with the platform's separators.
@@ -653,25 +732,6 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) -> Outcome {
     }
 }
 
-/// Where `fn test()` starts in `source`, and its body: the text after the opening line
-/// up to the first `}` that starts a line. `None` when `source` has no such fn; `row`
-/// names the row asking, in the panic for a fn with no closing brace.
-fn fn_body<'a>(source: &'a str, test: &str, row: &str) -> Option<(usize, &'a str)> {
-    let header = format!("\nfn {test}() {{\n");
-    let start = source.find(&header)?;
-    let body = &source[start + header.len()..];
-    let end = body
-        .find("\n}\n")
-        .unwrap_or_else(|| panic!("{row}: {test} has no closing brace at the start of a line"));
-    Some((start, &body[..end]))
-}
-
-/// Whether `code`, the text of the test `test` with its comments removed, hands its own
-/// name to `ps1_rows`.
-fn runs_its_rows(code: &str, test: &str) -> bool {
-    code.contains("ps1_rows(") && code.contains(&format!("\"{test}\""))
-}
-
 /// Whether `code`, a test's text with its comments removed, checks the outcomes `runner`
 /// returns, however rustfmt wraps the lines: it loops over them as `for ... in runner(`,
 /// or binds them as `let outcomes = runner(`, takes one as
@@ -708,124 +768,6 @@ fn checks_its_outcomes(code: &str, runner: &str) -> bool {
     loops || binds_a_row
 }
 
-/// `body` with each `//` comment cut to the end of its line and each `/* */` comment,
-/// nested ones included as Rust nests them, replaced by a space so the tokens either
-/// side stay apart. Strings, raw strings with any number of `#` and char literals are
-/// read as Rust reads them, so a comment opener or a `"` inside one is kept, and a `'`
-/// with no closing quote two characters on starts a lifetime. A literal or block
-/// comment that never closes panics: guessing where it ends could hide or invent an
-/// assert.
-fn without_comments(body: &str) -> String {
-    let chars: Vec<char> = body.chars().collect();
-    let unclosed = |at: usize| -> usize {
-        let rest: String = chars[at..].iter().take(40).collect();
-        panic!("a literal or block comment that never closes at {rest:?} in:\n{body}")
-    };
-    let mut code = String::with_capacity(body.len());
-    let mut at = 0;
-    while at < chars.len() {
-        let end = match chars[at] {
-            '/' if chars.get(at + 1) == Some(&'/') => {
-                at = chars[at..]
-                    .iter()
-                    .position(|&c| c == '\n')
-                    .map_or(chars.len(), |len| at + len);
-                continue;
-            }
-            '/' if chars.get(at + 1) == Some(&'*') => {
-                at = block_comment_end(&chars, at).unwrap_or_else(|| unclosed(at));
-                code.push(' ');
-                continue;
-            }
-            '"' => string_end(&chars, at + 1).unwrap_or_else(|| unclosed(at)),
-            '\'' => char_end(&chars, at).unwrap_or_else(|| unclosed(at)),
-            c if is_word_char(c) => {
-                let word_end = chars[at..]
-                    .iter()
-                    .position(|&c| !is_word_char(c))
-                    .map_or(chars.len(), |len| at + len);
-                let word: String = chars[at..word_end].iter().collect();
-                let hashes = chars[word_end..].iter().take_while(|&&c| c == '#').count();
-                if matches!(word.as_str(), "r" | "br" | "cr")
-                    && chars.get(word_end + hashes) == Some(&'"')
-                {
-                    raw_string_end(&chars, word_end + hashes + 1, hashes)
-                        .unwrap_or_else(|| unclosed(at))
-                } else {
-                    word_end
-                }
-            }
-            _ => at + 1,
-        };
-        code.extend(&chars[at..end]);
-        at = end;
-    }
-    code
-}
-
-/// Where the block comment opened at `open` ends, past the `*/` that closes it.
-fn block_comment_end(chars: &[char], open: usize) -> Option<usize> {
-    let mut depth = 0;
-    let mut at = open;
-    while at + 1 < chars.len() {
-        match (chars[at], chars[at + 1]) {
-            ('/', '*') => {
-                depth += 1;
-                at += 2;
-            }
-            ('*', '/') => {
-                depth -= 1;
-                at += 2;
-                if depth == 0 {
-                    return Some(at);
-                }
-            }
-            _ => at += 1,
-        }
-    }
-    None
-}
-
-/// Where the string whose text starts at `from` ends, past its closing `"`.
-fn string_end(chars: &[char], from: usize) -> Option<usize> {
-    let mut at = from;
-    while at < chars.len() {
-        match chars[at] {
-            '\\' => at += 2,
-            '"' => return Some(at + 1),
-            _ => at += 1,
-        }
-    }
-    None
-}
-
-/// Where the char literal at the `'` at `quote` ends, past its closing `'`; `quote + 1`
-/// for a lifetime or label, whose `'` has no closing quote right after one character.
-/// `None` for an escape with no closing quote.
-fn char_end(chars: &[char], quote: usize) -> Option<usize> {
-    if chars.get(quote + 1) == Some(&'\\') {
-        let close = chars.get(quote + 3..)?.iter().position(|&c| c == '\'')?;
-        return Some(quote + 3 + close + 1);
-    }
-    if chars.get(quote + 2) == Some(&'\'') {
-        Some(quote + 3)
-    } else {
-        Some(quote + 1)
-    }
-}
-
-/// Where the raw string opened with `hashes` `#`s, whose text starts at `text`, ends,
-/// past its closing `"` and as many `#`s.
-fn raw_string_end(chars: &[char], text: usize, hashes: usize) -> Option<usize> {
-    let closing: Vec<char> = std::iter::once('"')
-        .chain(std::iter::repeat_n('#', hashes))
-        .collect();
-    chars[text..]
-        .windows(closing.len())
-        .position(|window| window == closing.as_slice())
-        .map(|offset| text + offset + closing.len())
-}
-
 /// Whether a statement of `code` that starts with `assert` names `outcome`, or a name a
 /// `let` statement before it bound from `outcome`, as a whole word.
 fn asserts_on(code: &str, outcome: &str) -> bool {
@@ -851,10 +793,6 @@ fn asserts_on(code: &str, outcome: &str) -> bool {
     false
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
 /// Whether `text` holds `word` with no identifier character on either side.
 fn names_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(at, _)| {
@@ -867,46 +805,190 @@ fn names_word(text: &str, word: &str) -> bool {
 /// Every mapped row has a shape this executor runs, is run by the test it names, in this
 /// file, through `ps1_rows`, and can neither install nor register. The test of a row of
 /// `RESIDUAL_CHECK_ROWS`, or of a row whose bash test checks its outcomes, checks the
-/// outcomes `ps1_rows` returns.
+/// outcomes `ps1_rows` returns. The scan reads both test files with their comments
+/// removed.
 #[test]
 fn every_mapped_row_runs_here() {
-    let source = include_str!("mesh_relay_ps1_script.rs");
-    let bash_source = include_str!("mesh_relay_script.rs");
+    let source = without_comments(include_str!("mesh_relay_ps1_script.rs"));
+    let bash_source = without_comments(include_str!("mesh_relay_script.rs"));
     for case in CASES.iter().filter(|case| runs_here(case)) {
         assert_row_shape_runs_here(case);
         assert_cannot_install_or_register(case);
-        let (start, body) = fn_body(source, case.test, case.name).unwrap_or_else(|| {
+        let (start, code) = fn_body(&source, case.test, case.name).unwrap_or_else(|| {
             panic!(
                 "{}: no fn {} runs the row; add one or mark the row NotSupported with the reason",
                 case.name, case.test
             )
         });
-        let is_test = source[..start]
-            .lines()
-            .rev()
-            .take_while(|line| line.starts_with("#["))
-            .any(|line| line == "#[test]");
-        assert!(is_test, "{}: {} is not a #[test]", case.name, case.test);
-        let code = without_comments(body);
         assert!(
-            runs_its_rows(&code, case.test),
+            is_test_at(&source, start),
+            "{}: {} is not a #[test]",
+            case.name,
+            case.test
+        );
+        assert!(
+            runs_its_rows(code, "ps1_rows", case.test),
             "{}: {} does not run its rows",
             case.name,
             case.test
         );
-        let (_, bash_body) = fn_body(bash_source, case.test, case.name).unwrap_or_else(|| {
+        let (_, bash_code) = fn_body(&bash_source, case.test, case.name).unwrap_or_else(|| {
             panic!(
                 "{}: no fn {} in tests/mesh_relay_script.rs",
                 case.name, case.test
             )
         });
         let has_residual_checks = RESIDUAL_CHECK_ROWS.contains(&case.name)
-            || checks_its_outcomes(&without_comments(bash_body), "relay_rows");
+            || checks_its_outcomes(bash_code, "relay_rows");
         assert!(
-            !has_residual_checks || checks_its_outcomes(&code, "ps1_rows"),
+            !has_residual_checks || checks_its_outcomes(code, "ps1_rows"),
             "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test in a `for ... in ps1_rows(` loop, or bind `let outcomes = ps1_rows(` and assert on a row taken with `row(&outcomes, ..)`",
             case.name,
             case.test
+        );
+    }
+}
+
+/// The fn locator reads a test file with its comments removed, so a test inside a block
+/// comment is not found.
+#[test]
+fn the_fn_locator_skips_a_test_in_a_block_comment() {
+    let live = concat!("\n#[test]\nf", "n t() {\n    ps1_rows(\"t\");\n}\n");
+    let code = without_comments(live);
+    let (start, body) = fn_body(&code, "t", "live").expect("the live test is found");
+    assert!(is_test_at(&code, start), "the live test is not a #[test]");
+    assert!(
+        runs_its_rows(body, "ps1_rows", "t"),
+        "the live test does not run its rows"
+    );
+
+    let commented = format!("\n/*{live}*/\n");
+    assert_eq!(
+        fn_body(&without_comments(&commented), "t", "commented"),
+        None,
+        "a test inside a block comment was found"
+    );
+}
+
+#[test]
+#[should_panic(expected = "a literal or block comment that never closes")]
+fn an_unclosed_string_panics_the_comment_scan() {
+    without_comments("let s = \"open;\n");
+}
+
+#[test]
+#[should_panic(expected = "a literal or block comment that never closes")]
+fn an_unclosed_block_comment_panics_the_comment_scan() {
+    without_comments("check(); /* open\n");
+}
+
+#[test]
+#[should_panic(expected = "a literal or block comment that never closes")]
+fn an_unclosed_nested_block_comment_panics_the_comment_scan() {
+    without_comments("check(); /* /* */\n");
+}
+
+#[test]
+#[should_panic(expected = "a literal or block comment that never closes")]
+fn an_unclosed_raw_string_panics_the_comment_scan() {
+    without_comments("let s = r#\"open\";\n");
+}
+
+#[test]
+#[should_panic(expected = "a literal or block comment that never closes")]
+fn an_unclosed_char_escape_panics_the_comment_scan() {
+    without_comments("'\\");
+}
+
+/// The pwsh cache filter drops pwsh's own subtree and the ancestors it alone fills, and
+/// keeps anything else under `AppData` with all its ancestors, and every ancestor when
+/// there is no cache.
+#[test]
+fn the_pwsh_cache_filter_drops_only_the_cache() {
+    let cache_file = format!("{PWSH_CACHE}/StartupProfileData-NonInteractive");
+    let cache: Vec<&str> = PWSH_CACHE
+        .match_indices('/')
+        .map(|(at, _)| &PWSH_CACHE[..at])
+        .chain([PWSH_CACHE, &cache_file])
+        .collect();
+    let owned = |entries: &[&str]| -> Vec<String> {
+        let mut entries: Vec<String> = entries.iter().map(|entry| entry.to_string()).collect();
+        entries.sort();
+        entries
+    };
+    for (extra, kept) in [
+        (&[][..], &[][..]),
+        (
+            &["AppData/Local/coyote", "AppData/Local/coyote/bin"][..],
+            &[
+                "AppData",
+                "AppData/Local",
+                "AppData/Local/coyote",
+                "AppData/Local/coyote/bin",
+            ][..],
+        ),
+        (
+            &["AppData/Local/Microsoft/Other"][..],
+            &[
+                "AppData",
+                "AppData/Local",
+                "AppData/Local/Microsoft",
+                "AppData/Local/Microsoft/Other",
+            ][..],
+        ),
+    ] {
+        assert_eq!(
+            without_pwsh_cache(owned(&[&cache[..], extra].concat())),
+            owned(kept),
+            "the filter misjudges the cache beside {extra:?}"
+        );
+    }
+    for entries in [&["AppData"][..], &["AppData", "AppData/Local"][..]] {
+        assert_eq!(
+            without_pwsh_cache(owned(entries)),
+            owned(entries),
+            "the filter drops {entries:?} with no cache there"
+        );
+    }
+}
+
+/// Only a verbatim path on a drive letter yields a drive path.
+#[test]
+fn the_verbatim_prefix_comes_off_a_drive_path_only() {
+    for (canonical, drive_path) in [
+        (
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp",
+            Some(r"C:\Users\runneradmin\AppData\Local\Temp"),
+        ),
+        (r"\\?\d:\a", Some(r"d:\a")),
+        (r"\\?\UNC\srv\share\temp", None),
+        (r"C:\Users\x", None),
+        (r"\\?\", None),
+        (r"\\?\1:\x", None),
+    ] {
+        assert_eq!(
+            drive_path_of_verbatim(canonical),
+            drive_path,
+            "the drive path of {canonical:?}"
+        );
+    }
+}
+
+/// The temp root the profiles sit under is absolute, exists, is already in long form, and
+/// on Windows names no 8.3 short component.
+#[test]
+fn the_temp_root_is_in_long_form() {
+    let temp = long_form(env::temp_dir());
+    assert!(temp.is_absolute(), "{} is not absolute", temp.display());
+    assert!(temp.exists(), "{} does not exist", temp.display());
+    assert_eq!(long_form(temp.clone()), temp, "long_form is not idempotent");
+    if cfg!(windows) {
+        assert!(
+            !temp
+                .components()
+                .any(|part| part.as_os_str().to_string_lossy().contains('~')),
+            "{} names an 8.3 short component",
+            temp.display()
         );
     }
 }
@@ -947,7 +1029,7 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
     ] {
         let code = without_comments(body);
         assert_eq!(
-            runs_its_rows(&code, "t"),
+            runs_its_rows(&code, "ps1_rows", "t"),
             runs,
             "runs_its_rows misjudges {body:?}"
         );
@@ -961,6 +1043,10 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
         "    for outcome in relay_rows(\"t\") {}",
         "relay_rows"
     ));
+    assert!(
+        runs_its_rows("    for outcome in relay_rows(\"t\") {}", "relay_rows", "t"),
+        "runs_its_rows misses a relay_rows run"
+    );
     let take_a_row =
         "    let Some(outcome) = row(&outcomes, \"r\") else {\n        return;\n    };\n";
     for (body, checks) in [
