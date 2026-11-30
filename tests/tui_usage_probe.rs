@@ -2418,10 +2418,15 @@ mod tall_question_at_80x12 {
     /// A confirm question of exactly 60 short lines, `q7z-line-01` to
     /// `q7z-line-60`.
     fn sixty_line_tool() -> String {
-        RECORDING_CONFIRM_TOOL.replace(
+        let patched = RECORDING_CONFIRM_TOOL.replace(
             "v=\"$(confirm \"Really do it? q9d-q\")\"",
             "local q i\n    q=\"q7z-line-01\"\n    for i in $(seq -w 2 60); do q+=$'\\n'\"q7z-line-$i\"; done\n    v=\"$(confirm \"$q\")\"",
-        )
+        );
+        assert_ne!(
+            patched, RECORDING_CONFIRM_TOOL,
+            "the sixty-line question never replaced the tool's confirm call"
+        );
+        patched
     }
 
     /// The `<a>-<b>` of the newest `lines a-b of 60` marker in `shown`
@@ -3404,6 +3409,123 @@ mod first_run_command_prefix {
             assert!(
                 !dir.join("config.yaml").exists(),
                 "{scenario}: a config was written:\n{out}"
+            );
+        }
+    }
+}
+
+mod chart_hint_never_stored {
+    //! The chart hint rides on each request only: a session saved after a
+    //! hinted turn holds no hint, and resuming it in a fresh process sends
+    //! the hint once, in a single system message, so it never doubles.
+    use std::fs;
+    use std::time::Duration;
+
+    use super::common::fake_llm::{FakeLlm, Reply};
+    use super::common::tui_harness::*;
+    use serial_test::serial;
+
+    const CONFIG: &str = "ui: tui\ntui_chart_hint: true\n";
+
+    fn messages(body: &str) -> Vec<(String, String)> {
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let content = match &m["content"] {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (m["role"].as_str().unwrap_or("").to_string(), content)
+            })
+            .collect()
+    }
+
+    fn hint_count(body: &str) -> usize {
+        body.matches("```chart").count()
+    }
+
+    #[test]
+    #[serial]
+    fn a_saved_session_holds_no_hint_and_a_resumed_one_sends_it_once() {
+        let dir = fresh_config_dir("probe-hint-stored");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![
+            Reply::Text("first reply h7s".to_string()),
+            Reply::Text("second reply h7s".to_string()),
+            Reply::Text("resumed reply h7s".to_string()),
+        ]);
+        write_fake_llm_config_with(&dir, &fake, CONFIG);
+
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        let at = pty.raw().len();
+        pty.send(b".session kept-h7s\r").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            "entered session kept-h7s",
+            at,
+            "the enter divider",
+        );
+        fake_exchange(&mut pty, "first line h7s", "first reply h7s");
+        fake_exchange(&mut pty, "second line h7s", "second reply h7s");
+        pty.send(b".save session\r").unwrap();
+        pty.read_for(Duration::from_millis(1500));
+        quit_declining_save(&mut pty);
+
+        let saved: Vec<_> = walk(&dir)
+            .into_iter()
+            .filter(|p| p.display().to_string().contains("kept-h7s"))
+            .collect();
+        assert!(!saved.is_empty(), "no saved file for session kept-h7s");
+        for path in &saved {
+            let text = fs::read_to_string(path).unwrap_or_default();
+            assert!(
+                text.contains("second line h7s"),
+                "{} does not hold the conversation:\n{text}",
+                path.display()
+            );
+            assert_eq!(
+                hint_count(&text),
+                0,
+                "the chart hint was stored in {}:\n{text}",
+                path.display()
+            );
+        }
+
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        let at = pty.raw().len();
+        pty.send(b".session kept-h7s\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "second reply h7s", at, "the restored history");
+        fake_exchange(&mut pty, "resumed line h7s", "resumed reply h7s");
+        quit_declining_save(&mut pty);
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 3, "{bodies:#?}");
+        for (n, body) in bodies.iter().enumerate() {
+            assert_eq!(hint_count(body), 1, "request {n} hint count:\n{body}");
+            let systems: Vec<_> = messages(body)
+                .into_iter()
+                .filter(|(role, _)| role == "system")
+                .collect();
+            assert_eq!(
+                systems.len(),
+                1,
+                "request {n} system messages: {systems:#?}"
+            );
+            assert!(
+                systems[0].1.contains("```chart"),
+                "request {n}: {systems:#?}"
+            );
+        }
+        let last = &bodies[2];
+        for text in ["first line h7s", "second reply h7s", "resumed line h7s"] {
+            assert!(
+                last.contains(text),
+                "the resumed request lacks {text:?}:\n{last}"
             );
         }
     }
