@@ -259,3 +259,58 @@ impl Widget for ThreadsPopup<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// The main thread over `children` running children, listed oldest
+    /// first.
+    fn flat_tree(children: u32) -> ThreadTree {
+        ThreadTree::new(
+            (0..children)
+                .map(|minute| {
+                    let started = Utc.with_ymd_and_hms(2026, 1, 2, 3, minute, 5).unwrap();
+                    ThreadNode::live(&format!("child-{minute:02}"), "child", None, None, started)
+                })
+                .collect(),
+        )
+    }
+
+    fn highlighted_row(threads: &Threads, folds: &HashSet<String>) -> usize {
+        let highlighted = threads.highlighted(folds);
+        threads
+            .tree
+            .visible(folds)
+            .iter()
+            .position(|&at| at == highlighted)
+            .unwrap()
+    }
+
+    /// A half page moves the highlight half the rows the pop-up last
+    /// showed, which a note above them takes one from, and stops at the
+    /// last row.
+    #[test]
+    fn a_half_page_moves_the_highlight_half_the_rows_shown() {
+        let folds = HashSet::new();
+        let mut halves = Vec::new();
+        for note in [None, Some("no children yet".to_string())] {
+            let mut threads = Threads::new(flat_tree(12), note, None, &folds);
+            threads.set_area(Rect::new(0, 0, 80, 10));
+            let rows = usize::from(threads.list_area(&folds).height);
+            let last = threads.tree.visible(&folds).len() - 1;
+            assert!((4..=last).contains(&rows), "{rows} rows of {last}");
+            threads.move_half_page(1, &folds);
+            assert_eq!(highlighted_row(&threads, &folds), rows / 2);
+            threads.move_half_page(-1, &folds);
+            assert_eq!(highlighted_row(&threads, &folds), 0);
+            for _ in 0..last {
+                threads.move_half_page(1, &folds);
+            }
+            assert_eq!(highlighted_row(&threads, &folds), last);
+            halves.push(rows / 2);
+        }
+        assert_eq!(halves, [3, 2], "the note row did not shorten the step");
+    }
+}

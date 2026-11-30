@@ -531,4 +531,20 @@ mod tests {
         assert!(draw_popup(&mut popup, &panel)[2].contains("goal"));
         assert!(!panel.visible());
     }
+
+    /// Ctrl+D moves the list half the rows the pop-up last showed, and
+    /// Ctrl+U brings it back.
+    #[test]
+    fn a_half_page_scrolls_half_the_rows_shown_and_back() {
+        let mut panel = TodoPanel::default();
+        panel.set("goal".to_string(), items(9));
+        let mut popup = TodoPopup::default();
+        draw_popup(&mut popup, &panel);
+        assert_eq!(popup.page, 4);
+        popup.half_page(1);
+        assert_eq!(popup.top, 2);
+        assert!(draw_popup(&mut popup, &panel)[1].contains("3-6/10"));
+        popup.half_page(-1);
+        assert_eq!(popup.top, 0);
+    }
 }

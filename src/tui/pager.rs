@@ -1793,6 +1793,24 @@ mod tests {
         assert_eq!(pager.top, 0);
     }
 
+    /// Ctrl+D moves the view half the rows the pager last showed, and
+    /// Ctrl+U brings it back.
+    #[test]
+    fn a_half_page_scrolls_half_the_rows_shown_and_back() {
+        let mut cells = root_cells();
+        let mut pager = Pager::root();
+        draw(&mut pager, &mut cells, 80, 24);
+        pager.jump_to_top();
+        draw(&mut pager, &mut cells, 80, 24);
+        assert_eq!((pager.top, pager.page), (0, Pager::text_rows(24)));
+        pager.half_page(1);
+        draw(&mut pager, &mut cells, 80, 24);
+        assert_eq!(pager.top, pager.page / 2);
+        pager.half_page(-1);
+        draw(&mut pager, &mut cells, 80, 24);
+        assert_eq!(pager.top, 0);
+    }
+
     #[test]
     fn a_cell_jump_starts_the_view_at_that_row() {
         let mut cells = root_cells();
