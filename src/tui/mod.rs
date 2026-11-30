@@ -1954,6 +1954,12 @@ impl App {
                 }
                 None
             }
+            Action::TodoPopupHalfPage(direction) => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.half_page(direction);
+                }
+                None
+            }
             Action::TodoPopupTop => {
                 if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
                     popup.jump_to_top();
@@ -1996,6 +2002,12 @@ impl App {
                 }
                 None
             }
+            Action::HelpHalfPage(direction) => {
+                if let Some(help) = self.help_mut() {
+                    help.half_page(direction);
+                }
+                None
+            }
             Action::RosterCancel => {
                 self.cancel_focused_task();
                 None
@@ -2011,6 +2023,12 @@ impl App {
             Action::RosterMove(delta) => {
                 if let Some(Overlay::Tasks(roster)) = self.overlay.as_mut() {
                     roster.move_highlight(delta);
+                }
+                None
+            }
+            Action::RosterHalfPage(direction) => {
+                if let Some(Overlay::Tasks(roster)) = self.overlay.as_mut() {
+                    roster.move_half_page(direction);
                 }
                 None
             }
@@ -2056,6 +2074,10 @@ impl App {
                 self.scroll_question(|prompt, given| prompt.page_question(direction, given));
                 None
             }
+            Action::QuestionHalfPage(direction) => {
+                self.scroll_question(|prompt, given| prompt.half_page_question(direction, given));
+                None
+            }
             Action::OpenQuestionPager => {
                 if let Some(prompt) = self.prompts.front() {
                     let pager =
@@ -2070,6 +2092,7 @@ impl App {
             }
             Action::PagerScroll(delta) => self.with_pager(|pager| pager.scroll(delta)),
             Action::PagerPage(direction) => self.with_pager(|pager| pager.page(direction)),
+            Action::PagerHalfPage(direction) => self.with_pager(|pager| pager.half_page(direction)),
             Action::PagerTop => self.with_pager(Pager::jump_to_top),
             Action::PagerBottom => self.with_pager(Pager::jump_to_bottom),
             Action::PagerFindOpen => self.with_pager(Pager::open_find),
@@ -2081,6 +2104,12 @@ impl App {
             Action::ThreadPickerMove(delta) => {
                 if let Some(Overlay::Threads(threads)) = self.overlay.as_mut() {
                     threads.move_highlight(delta, &self.thread_folds);
+                }
+                None
+            }
+            Action::ThreadPickerHalfPage(direction) => {
+                if let Some(Overlay::Threads(threads)) = self.overlay.as_mut() {
+                    threads.move_half_page(direction, &self.thread_folds);
                 }
                 None
             }

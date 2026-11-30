@@ -319,6 +319,14 @@ impl RosterState {
         }
     }
 
+    /// Moves the highlight by `direction` half pages of the rows the
+    /// pop-up last showed.
+    pub(super) fn move_half_page(&mut self, direction: i32) {
+        let rows = usize::from(self.list_area().height);
+        let half = i32::try_from((rows / 2).max(1)).unwrap_or(i32::MAX);
+        self.move_highlight(direction.saturating_mul(half));
+    }
+
     /// The highlighted row, when it is a task.
     fn focused_task(&self) -> Option<usize> {
         match self.shown().get(self.highlight()?) {
@@ -384,12 +392,17 @@ impl RosterState {
         self.area = area;
     }
 
+    /// Where the rows sit in the pop-up as last drawn.
+    fn list_area(&self) -> Rect {
+        popup_area(self.area, self.shown().len().max(1)).inner(super::help::MARGIN)
+    }
+
     /// A left click at `column`, `row` on the pop-up as last drawn: it
     /// selects the row under it, and on a task's fold arrow folds or
     /// unfolds it too.
     pub(super) fn click(&mut self, column: u16, row: u16) {
         let shown = self.shown();
-        let inner = popup_area(self.area, shown.len().max(1)).inner(super::help::MARGIN);
+        let inner = self.list_area();
         if !inner.contains(Position::new(column, row)) {
             return;
         }
@@ -752,6 +765,26 @@ pub(super) mod tests {
         assert_eq!(focused_id(&state).as_deref(), Some("esc_9c0d1e2f"));
         state.click(rows.x, rows.y);
         assert_eq!(state.shown().len(), 5, "a click on the top arrow folds");
+    }
+
+    /// A half page moves the highlight half the rows the pop-up last
+    /// showed, and stops at the last row.
+    #[test]
+    fn a_half_page_moves_the_highlight_half_the_rows_shown() {
+        let mut state = RosterState::new(tree_rows());
+        state.set_area(Rect::new(0, 0, 80, 8));
+        let rows = usize::from(state.list_area().height);
+        let last = state.shown().len() - 1;
+        assert!((4..=last).contains(&rows), "{rows} rows of {last}");
+        let start = state.highlight().unwrap();
+        state.move_half_page(1);
+        assert_eq!(state.highlight(), Some(start + rows / 2));
+        state.move_half_page(-1);
+        assert_eq!(state.highlight(), Some(start));
+        for _ in 0..last {
+            state.move_half_page(1);
+        }
+        assert_eq!(state.highlight(), Some(last));
     }
 
     /// Under `NO_COLOR` the states keep their words and the focus its

@@ -939,6 +939,11 @@ impl Pager {
         self.scroll(direction.saturating_mul(rows));
     }
 
+    pub(super) fn half_page(&mut self, direction: i32) {
+        let rows = i32::try_from((self.page / 2).max(1)).unwrap_or(i32::MAX);
+        self.scroll(direction.saturating_mul(rows));
+    }
+
     pub(super) fn jump_to_top(&mut self) {
         self.jump = Some(Jump::Top);
         self.follow = false;

@@ -388,6 +388,14 @@ impl PendingPrompt {
         self.scroll_question(direction.saturating_mul(page), given);
     }
 
+    /// Moves the question by `direction` half pages of the rows `given`,
+    /// held to the same first line not yet drawn as a full page.
+    pub(super) fn half_page_question(&mut self, direction: i32, given: Rect) {
+        let half = (question_text_rows(given.height) / 2).max(1);
+        let half = i32::try_from(half).unwrap_or(i32::MAX);
+        self.scroll_question(direction.saturating_mul(half), given);
+    }
+
     /// Keeps the view inside the question for the rows `given` this
     /// frame, and extends what has been read when this window starts
     /// inside it, which `scroll_question` ensures; the question is read

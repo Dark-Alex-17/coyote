@@ -181,6 +181,25 @@ fn dot_keys_lists_ctrl_chords_and_no_function_key_scrolls_and_closes_on_every_cl
         panic!("the key help names the function key {named}:\n{all}");
     }
 
+    assert_eq!(harness.app.handle_key(ctrl(KeyCode::Char('u'))), None);
+    assert!(
+        harness.app.help_mut().is_some(),
+        "Ctrl+U closed the key help"
+    );
+    let up = harness.draw();
+    assert_ne!(
+        &up,
+        pages.last().unwrap(),
+        "Ctrl+U did not scroll the key help"
+    );
+    assert_eq!(harness.app.handle_key(ctrl(KeyCode::Char('d'))), None);
+    assert!(
+        harness.app.help_mut().is_some(),
+        "Ctrl+D closed the key help"
+    );
+    let down = harness.draw();
+    assert_ne!(down, up, "Ctrl+D did not scroll the key help");
+
     assert_eq!(harness.press(KeyCode::Char('q')), None);
     assert_help_closed(&mut harness, "q");
 
@@ -190,7 +209,6 @@ fn dot_keys_lists_ctrl_chords_and_no_function_key_scrolls_and_closes_on_every_cl
             "a second ?",
         ),
         (ctrl(KeyCode::Char('c')), "Ctrl+C"),
-        (ctrl(KeyCode::Char('d')), "Ctrl+D"),
     ] {
         harness.press(KeyCode::Char('?'));
         let frame = harness.draw();

@@ -1216,6 +1216,68 @@ fn a_tall_question_is_answered_once_scrolled_to_its_end() {
     );
 }
 
+/// The first line a `lines a-b of n` marker shows.
+fn marker_start(marker: &str) -> usize {
+    marker["lines ".len()..]
+        .split('-')
+        .next()
+        .and_then(|start| start.parse().ok())
+        .expect("a marker names its first line")
+}
+
+/// Ctrl+D moves a tall yes/no question half as far as PgDn and counts
+/// toward reading it the same way: pressed to the end it unlocks the
+/// answers, and Ctrl+U moves back up.
+#[test]
+fn ctrl_d_to_the_end_of_a_tall_confirm_unlocks_answering() {
+    let mut paged = Harness::standalone(80, 30);
+    let paged_asker = tall_tool_confirm(&mut paged);
+    paged.draw();
+    paged.press(KeyCode::PageDown);
+    let page = marker_start(&line_marker(&paged.draw()).expect("no marker after PgDn")) - 1;
+    paged.press(KeyCode::Esc);
+    assert_eq!(
+        paged_asker.join().unwrap().unwrap(),
+        PromptAnswer::Cancelled
+    );
+
+    let mut harness = Harness::standalone(80, 30);
+    let asker = tall_tool_confirm(&mut harness);
+    harness.draw();
+    assert_eq!(press_ctrl(&mut harness, 'd'), None);
+    let rendered = harness.draw();
+    let half = marker_start(&line_marker(&rendered).expect("no marker after Ctrl+D")) - 1;
+    assert!(half > 0 && half < page, "Ctrl+D moved {half}, PgDn {page}");
+
+    let mut presses = 0;
+    while !harness.draw().contains("step 60 of the plan") {
+        assert!(presses < 120, "Ctrl+D never reached the end");
+        assert_refused(&mut harness, &asker);
+        press_ctrl(&mut harness, 'd');
+        presses += 1;
+    }
+    let rendered = harness.draw();
+    let at_end = line_marker(&rendered).expect("no marker at the end");
+    assert!(at_end.ends_with("-60 of 60"), "{rendered}");
+    assert!(rendered.contains("y = yes"), "{rendered}");
+
+    press_ctrl(&mut harness, 'u');
+    let rendered = harness.draw();
+    let back = line_marker(&rendered).expect("no marker after Ctrl+U");
+    assert_eq!(
+        marker_start(&at_end) - marker_start(&back),
+        half,
+        "{rendered}"
+    );
+    assert!(rendered.contains("y = yes"), "{rendered}");
+    harness.clock.advance(HOTKEY_IDLE);
+    assert_eq!(harness.press(KeyCode::Char('y')), None);
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Confirmed(true)
+    );
+}
+
 /// Ctrl+T reads the whole question in the pager, where Esc closes the
 /// pager rather than cancelling; once the pager has shown the last line,
 /// by paging down or by jumping to the end, the question counts as read

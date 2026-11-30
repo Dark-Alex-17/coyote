@@ -5265,15 +5265,14 @@ fn the_wheel_over_the_todo_panel_scrolls_it_under_a_question_too() {
 }
 
 /// Alt+X opens the todo pop-up over the main screen without touching the
-/// panel, an update shows while it is open, and Esc, q, Ctrl+C, Ctrl+D
-/// and Alt+X each go back to the main screen with the draft as it was.
+/// panel, an update shows while it is open, and Esc, q, Ctrl+C and Alt+X
+/// each go back to the main screen with the draft as it was.
 #[test]
 fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
     let close_keys = [
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
         ctrl(KeyCode::Char('c')),
-        ctrl(KeyCode::Char('d')),
         alt(KeyCode::Char('x')),
     ];
     for close in close_keys {

@@ -231,6 +231,9 @@ pub(crate) enum Action {
     /// Move a question taller than its rows by this many pages, down
     /// when positive.
     QuestionPage(i32),
+    /// Move a question taller than its rows by this many half pages,
+    /// down when positive.
+    QuestionHalfPage(i32),
     /// Read the whole question in the pager.
     OpenQuestionPager,
     ModalInput(KeyEvent),
@@ -269,6 +272,8 @@ pub(crate) enum Action {
     TodoPopupScroll(i32),
     /// Move the todo pop-up by this many pages, down when positive.
     TodoPopupPage(i32),
+    /// Move the todo pop-up by this many half pages, down when positive.
+    TodoPopupHalfPage(i32),
     TodoPopupTop,
     TodoPopupBottom,
     /// Open the tasks pop-up, or close it when it is open.
@@ -279,6 +284,8 @@ pub(crate) enum Action {
     HelpScroll(i32),
     /// Move the key help by this many pages, down when positive.
     HelpPage(i32),
+    /// Move the key help by this many half pages, down when positive.
+    HelpHalfPage(i32),
     /// Cancel the task on the roster's highlighted row.
     RosterCancel,
     /// Show the highlighted roster row's transcript in the pager.
@@ -288,6 +295,9 @@ pub(crate) enum Action {
     OpenThreads,
     /// Move the roster's highlight by this many rows, down when positive.
     RosterMove(i32),
+    /// Move the roster's highlight by this many half pages, down when
+    /// positive.
+    RosterHalfPage(i32),
     /// Unfold the roster's highlighted task, or step to its first child
     /// when it is open already.
     RosterUnfold,
@@ -303,6 +313,8 @@ pub(crate) enum Action {
     PagerScroll(i32),
     /// Move the pager's text by this many pages, down when positive.
     PagerPage(i32),
+    /// Move the pager's text by this many half pages, down when positive.
+    PagerHalfPage(i32),
     PagerTop,
     PagerBottom,
     PagerFindOpen,
@@ -318,6 +330,8 @@ pub(crate) enum Action {
     PagerFindCancel,
     /// Move the threads pop-up's highlight by this many rows.
     ThreadPickerMove(i32),
+    /// Move the threads pop-up's highlight by this many half pages.
+    ThreadPickerHalfPage(i32),
     /// Unfold the highlighted thread, or step to its first child when it
     /// is open already.
     ThreadPickerUnfold,
@@ -626,6 +640,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         ),
         row(
             Question,
+            "Ctrl+D / Ctrl+U",
+            "Scroll a question too tall for the screen half a page, unless it has a text field",
+        ),
+        row(
+            Question,
             "Up / Down",
             "Scroll a yes or no question too tall for the screen a line",
         ),
@@ -658,6 +677,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "j / k / Up / Down / Tab / Shift+Tab",
             "Move between the rows",
         ),
+        row(Roster, "Ctrl+D / Ctrl+U", "Move half a page down or up"),
         row(
             Roster,
             "l / Right",
@@ -687,11 +707,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Roster, "Enter", "Answer the highlighted question"),
         row(Roster, "Ctrl+T", "Open the transcript view"),
         row(Roster, "Mouse wheel", "Move between the rows"),
-        row(
-            Roster,
-            "Esc / Ctrl+C / Ctrl+D / Alt+T",
-            "Close the tasks pop-up",
-        ),
+        row(Roster, "Esc / Ctrl+C / Alt+T", "Close the tasks pop-up"),
         row(ViNormal, "h / j / k / l", "Move the cursor"),
         row(ViNormal, "w / b", "Next or previous word"),
         row(ViNormal, "0 / $", "Start or end of the line"),
@@ -704,6 +720,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         ),
         row(Pager, "j / k / Up / Down", "Scroll a line"),
         row(Pager, "Space / PgDn / PgUp", "Scroll a page"),
+        row(Pager, "Ctrl+D / Ctrl+U", "Scroll half a page down or up"),
         row(Pager, "g / Home / G / End", "Top or bottom"),
         row(Pager, "/", "Find"),
         row(Pager, "n / N", "Next or previous match"),
@@ -730,13 +747,18 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Pager, "Mouse wheel", "Scroll"),
         row(
             Pager,
-            "q / Esc / Ctrl+C / Ctrl+D / Ctrl+T",
+            "q / Esc / Ctrl+C / Ctrl+T",
             "Close the transcript view",
         ),
         row(PagerFind, "Enter", "Search and keep the text for n and N"),
         row(PagerFind, "Backspace", "Delete a character"),
         row(PagerFind, "Esc / Ctrl+C", "Cancel the find"),
         row(ThreadPicker, "j / k / Up / Down", "Move the highlight"),
+        row(
+            ThreadPicker,
+            "Ctrl+D / Ctrl+U",
+            "Move half a page down or up",
+        ),
         row(
             ThreadPicker,
             "l / Right",
@@ -755,22 +777,28 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(ThreadPicker, "Enter / o", "Open the thread, at any depth"),
         row(
             ThreadPicker,
-            "q / Esc / Tab / Ctrl+C / Ctrl+D",
+            "q / Esc / Tab / Ctrl+C",
             "Close the pop-up and go back",
         ),
         row(TodoPopup, "j / k / Up / Down", "Scroll a line"),
         row(TodoPopup, "PgUp / PgDn", "Scroll a page"),
+        row(
+            TodoPopup,
+            "Ctrl+D / Ctrl+U",
+            "Scroll half a page down or up",
+        ),
         row(TodoPopup, "Home / End", "Top or bottom"),
         row(TodoPopup, "Mouse wheel", "Scroll"),
         row(
             TodoPopup,
-            "q / Esc / Ctrl+C / Ctrl+D / Alt+X",
+            "q / Esc / Ctrl+C / Alt+X",
             "Close the pop-up and go back",
         ),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
         row(KeyHelp, "PgUp / PgDn", "Scroll a page"),
+        row(KeyHelp, "Ctrl+D / Ctrl+U", "Scroll half a page down or up"),
         row(KeyHelp, "Mouse wheel", "Scroll"),
-        row(KeyHelp, "? / q / Esc / Ctrl+C / Ctrl+D", "Close the help"),
+        row(KeyHelp, "? / q / Esc / Ctrl+C", "Close the help"),
     ]
 };
 
@@ -804,11 +832,24 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
     // transcript can: it must be read to its end before it can be
     // approved.
     if modal.is_some() && ctx.question_overflows {
+        // Ctrl+D and Ctrl+U stay with a text field, which edits with them.
+        let has_field = matches!(
+            modal,
+            Some(
+                ModalKind::Input
+                    | ModalKind::Password
+                    | ModalKind::Select {
+                        custom_field_open: true,
+                    }
+            )
+        );
         match code {
             KeyCode::PageUp if !alt => return Action::QuestionPage(-1),
             KeyCode::PageDown if !alt => return Action::QuestionPage(1),
             KeyCode::Up if shift => return Action::QuestionScroll(-1),
             KeyCode::Down if shift => return Action::QuestionScroll(1),
+            KeyCode::Char('u') if ctrl && !has_field => return Action::QuestionHalfPage(-1),
+            KeyCode::Char('d') if ctrl && !has_field => return Action::QuestionHalfPage(1),
             KeyCode::Char('t') if ctrl => return Action::OpenQuestionPager,
             _ => {}
         }
@@ -1040,7 +1081,9 @@ fn help_key(key: KeyEvent, code: KeyCode) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match code {
         KeyCode::Esc => Action::ToggleHelp,
-        KeyCode::Char('c' | 'd') if ctrl => Action::ToggleHelp,
+        KeyCode::Char('c') if ctrl => Action::ToggleHelp,
+        KeyCode::Char('d') if ctrl => Action::HelpHalfPage(1),
+        KeyCode::Char('u') if ctrl => Action::HelpHalfPage(-1),
         _ if ctrl => Action::Nothing,
         KeyCode::Char('?' | 'q') => Action::ToggleHelp,
         KeyCode::Down | KeyCode::Char('j') => Action::HelpScroll(1),
@@ -1058,7 +1101,9 @@ fn tasks_key(key: KeyEvent, code: KeyCode) -> Action {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match code {
         KeyCode::Esc => Action::ToggleRoster,
-        KeyCode::Char('c' | 'd') if ctrl => Action::ToggleRoster,
+        KeyCode::Char('c') if ctrl => Action::ToggleRoster,
+        KeyCode::Char('d') if ctrl => Action::RosterHalfPage(1),
+        KeyCode::Char('u') if ctrl => Action::RosterHalfPage(-1),
         KeyCode::Char('t') if ctrl => Action::OpenPager,
         KeyCode::Char('t') if alt => Action::ToggleRoster,
         KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
@@ -1083,7 +1128,9 @@ fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match code {
         KeyCode::Esc => Action::ToggleTodoPopup,
-        KeyCode::Char('c' | 'd') if ctrl => Action::ToggleTodoPopup,
+        KeyCode::Char('c') if ctrl => Action::ToggleTodoPopup,
+        KeyCode::Char('d') if ctrl => Action::TodoPopupHalfPage(1),
+        KeyCode::Char('u') if ctrl => Action::TodoPopupHalfPage(-1),
         KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') => Action::ToggleTodoPopup,
@@ -1126,7 +1173,9 @@ fn pager_key(
         },
         PagerMode::Browse => match code {
             KeyCode::Esc => Action::ClosePager,
-            KeyCode::Char('c' | 'd' | 't') if ctrl => Action::ClosePager,
+            KeyCode::Char('c' | 't') if ctrl => Action::ClosePager,
+            KeyCode::Char('d') if ctrl => Action::PagerHalfPage(1),
+            KeyCode::Char('u') if ctrl => Action::PagerHalfPage(-1),
             KeyCode::Up if ctrl && child_thread => Action::PagerFocusPrev,
             KeyCode::Down if ctrl && child_thread => Action::PagerFocusNext,
             _ if ctrl => Action::Nothing,
@@ -1156,7 +1205,9 @@ fn threads_key(key: KeyEvent, code: KeyCode) -> Action {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match code {
         KeyCode::Esc | KeyCode::Tab => Action::CloseThreadPicker,
-        KeyCode::Char('c' | 'd') if ctrl => Action::CloseThreadPicker,
+        KeyCode::Char('c') if ctrl => Action::CloseThreadPicker,
+        KeyCode::Char('d') if ctrl => Action::ThreadPickerHalfPage(1),
+        KeyCode::Char('u') if ctrl => Action::ThreadPickerHalfPage(-1),
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') if !ctrl => Action::CloseThreadPicker,
         KeyCode::Up => Action::ThreadPickerMove(-1),
@@ -2017,6 +2068,23 @@ mod tests {
             map_key(plain(KeyCode::Down), &OVERFLOW_INPUT),
             Action::ModalInput(plain(KeyCode::Down))
         );
+        let overflowing = |ctx: KeyContext| KeyContext {
+            question_fully_shown: false,
+            question_overflows: true,
+            ..ctx
+        };
+        for ctx in [OVERFLOW_CONFIRM, OVERFLOW_SELECT, overflowing(CHECKBOX)] {
+            assert_eq!(map_key(ctrl('d'), &ctx), Action::QuestionHalfPage(1));
+            assert_eq!(map_key(ctrl('u'), &ctx), Action::QuestionHalfPage(-1));
+        }
+        for ctx in [
+            OVERFLOW_INPUT,
+            overflowing(PASSWORD),
+            overflowing(CUSTOM_FIELD),
+        ] {
+            assert_eq!(map_key(ctrl('d'), &ctx), Action::ModalInput(ctrl('d')));
+            assert_eq!(map_key(ctrl('u'), &ctx), Action::DeleteToLineHead);
+        }
         for (ctx, keys) in [
             (
                 OVERFLOW_CONFIRM,
@@ -2053,6 +2121,7 @@ mod tests {
             map_key(plain(KeyCode::PageDown), &read),
             Action::QuestionPage(1)
         );
+        assert_eq!(map_key(ctrl('d'), &read), Action::QuestionHalfPage(1));
     }
 
     /// The keys that act on a row are the modal's while one is up: a
@@ -2508,7 +2577,7 @@ mod tests {
             (plain(KeyCode::Char('?')), roster, Action::Nothing),
             (plain(KeyCode::Char('q')), roster, Action::Nothing),
             (plain(KeyCode::Backspace), roster, Action::Nothing),
-            (ctrl('u'), roster, Action::Nothing),
+            (ctrl('k'), roster, Action::Nothing),
             (ctrl('w'), roster, Action::Nothing),
             (ctrl('x'), roster, Action::Nothing),
             (ctrl('o'), roster, Action::Nothing),
@@ -2541,7 +2610,8 @@ mod tests {
             (plain(KeyCode::Esc), running, Action::ToggleRoster),
             (ctrl('c'), running, Action::ToggleRoster),
             (ctrl('c'), typing, Action::ToggleRoster),
-            (ctrl('d'), typing, Action::ToggleRoster),
+            (ctrl('d'), typing, Action::RosterHalfPage(1)),
+            (ctrl('u'), typing, Action::RosterHalfPage(-1)),
             (
                 press(KeyCode::Char('t'), KeyModifiers::ALT),
                 running,
@@ -2606,6 +2676,9 @@ mod tests {
             (plain(KeyCode::Up), browse, Action::PagerScroll(-1)),
             (plain(KeyCode::PageDown), browse, Action::PagerPage(1)),
             (plain(KeyCode::PageUp), browse, Action::PagerPage(-1)),
+            (ctrl('d'), browse, Action::PagerHalfPage(1)),
+            (ctrl('u'), browse, Action::PagerHalfPage(-1)),
+            (ctrl('d'), question, Action::PagerHalfPage(1)),
             (plain(KeyCode::Char('g')), browse, Action::PagerTop),
             (plain(KeyCode::Char('G')), browse, Action::PagerBottom),
             (shift('G'), browse, Action::PagerBottom),
@@ -2642,12 +2715,16 @@ mod tests {
             (plain(KeyCode::Backspace), find, Action::PagerFindBackspace),
             (plain(KeyCode::Enter), find, Action::PagerFindSubmit),
             (plain(KeyCode::Esc), find, Action::PagerFindCancel),
+            (ctrl('d'), find, Action::Nothing),
+            (ctrl('u'), find, Action::Nothing),
             (
                 plain(KeyCode::Char('j')),
                 picker,
                 Action::ThreadPickerMove(1),
             ),
             (plain(KeyCode::Up), picker, Action::ThreadPickerMove(-1)),
+            (ctrl('d'), picker, Action::ThreadPickerHalfPage(1)),
+            (ctrl('u'), picker, Action::ThreadPickerHalfPage(-1)),
             (plain(KeyCode::Enter), picker, Action::ThreadPickerChoose),
             (
                 plain(KeyCode::Char('o')),
@@ -3381,6 +3458,14 @@ mod tests {
             ),
             (
                 H::Question,
+                "Ctrl+D / Ctrl+U",
+                vec![
+                    (ctrl('d'), OVERFLOW_CONFIRM, Action::QuestionHalfPage(1)),
+                    (ctrl('u'), OVERFLOW_SELECT, Action::QuestionHalfPage(-1)),
+                ],
+            ),
+            (
+                H::Question,
                 "Up / Down",
                 vec![
                     (
@@ -3476,6 +3561,14 @@ mod tests {
             ),
             (
                 H::Roster,
+                "Ctrl+D / Ctrl+U",
+                vec![
+                    (ctrl('d'), ROSTER, Action::RosterHalfPage(1)),
+                    (ctrl('u'), ROSTER, Action::RosterHalfPage(-1)),
+                ],
+            ),
+            (
+                H::Roster,
                 "l / Right",
                 vec![
                     (letter('l'), ROSTER, Action::RosterUnfold),
@@ -3530,11 +3623,10 @@ mod tests {
             (H::Roster, "Mouse wheel", vec![]),
             (
                 H::Roster,
-                "Esc / Ctrl+C / Ctrl+D / Alt+T",
+                "Esc / Ctrl+C / Alt+T",
                 vec![
                     (plain(KeyCode::Esc), ROSTER, Action::ToggleRoster),
                     (ctrl('c'), RUNNING_ROSTER, Action::ToggleRoster),
-                    (ctrl('d'), ROSTER, Action::ToggleRoster),
                     (
                         press(KeyCode::Char('t'), KeyModifiers::ALT),
                         ROSTER,
@@ -3624,6 +3716,14 @@ mod tests {
             ),
             (
                 H::Pager,
+                "Ctrl+D / Ctrl+U",
+                vec![
+                    (ctrl('d'), BROWSE, Action::PagerHalfPage(1)),
+                    (ctrl('u'), BROWSE, Action::PagerHalfPage(-1)),
+                ],
+            ),
+            (
+                H::Pager,
                 "g / Home / G / End",
                 vec![
                     (letter('g'), BROWSE, Action::PagerTop),
@@ -3683,12 +3783,11 @@ mod tests {
             (H::Pager, "Mouse wheel", vec![]),
             (
                 H::Pager,
-                "q / Esc / Ctrl+C / Ctrl+D / Ctrl+T",
+                "q / Esc / Ctrl+C / Ctrl+T",
                 vec![
                     (letter('q'), BROWSE, Action::ClosePager),
                     (plain(KeyCode::Esc), BROWSE, Action::ClosePager),
                     (ctrl('c'), BROWSE, Action::ClosePager),
-                    (ctrl('d'), BROWSE, Action::ClosePager),
                     (ctrl('t'), BROWSE, Action::ClosePager),
                 ],
             ),
@@ -3718,6 +3817,14 @@ mod tests {
                     (letter('k'), PICKER, Action::ThreadPickerMove(-1)),
                     (plain(KeyCode::Up), PICKER, Action::ThreadPickerMove(-1)),
                     (plain(KeyCode::Down), PICKER, Action::ThreadPickerMove(1)),
+                ],
+            ),
+            (
+                H::ThreadPicker,
+                "Ctrl+D / Ctrl+U",
+                vec![
+                    (ctrl('d'), PICKER, Action::ThreadPickerHalfPage(1)),
+                    (ctrl('u'), PICKER, Action::ThreadPickerHalfPage(-1)),
                 ],
             ),
             (
@@ -3755,13 +3862,12 @@ mod tests {
             ),
             (
                 H::ThreadPicker,
-                "q / Esc / Tab / Ctrl+C / Ctrl+D",
+                "q / Esc / Tab / Ctrl+C",
                 vec![
                     (letter('q'), PICKER, Action::CloseThreadPicker),
                     (plain(KeyCode::Esc), PICKER, Action::CloseThreadPicker),
                     (plain(KeyCode::Tab), PICKER, Action::CloseThreadPicker),
                     (ctrl('c'), PICKER, Action::CloseThreadPicker),
-                    (ctrl('d'), PICKER, Action::CloseThreadPicker),
                 ],
             ),
             (
@@ -3784,6 +3890,14 @@ mod tests {
             ),
             (
                 H::TodoPopup,
+                "Ctrl+D / Ctrl+U",
+                vec![
+                    (ctrl('d'), TODO, Action::TodoPopupHalfPage(1)),
+                    (ctrl('u'), TODO, Action::TodoPopupHalfPage(-1)),
+                ],
+            ),
+            (
+                H::TodoPopup,
                 "Home / End",
                 vec![
                     (plain(KeyCode::Home), TODO, Action::TodoPopupTop),
@@ -3793,12 +3907,11 @@ mod tests {
             (H::TodoPopup, "Mouse wheel", vec![]),
             (
                 H::TodoPopup,
-                "q / Esc / Ctrl+C / Ctrl+D / Alt+X",
+                "q / Esc / Ctrl+C / Alt+X",
                 vec![
                     (letter('q'), TODO, Action::ToggleTodoPopup),
                     (plain(KeyCode::Esc), TODO, Action::ToggleTodoPopup),
                     (ctrl('c'), TODO, Action::ToggleTodoPopup),
-                    (ctrl('d'), TODO, Action::ToggleTodoPopup),
                     (alt(KeyCode::Char('x')), TODO, Action::ToggleTodoPopup),
                 ],
             ),
@@ -3820,16 +3933,23 @@ mod tests {
                     (plain(KeyCode::PageDown), HELP, Action::HelpPage(1)),
                 ],
             ),
+            (
+                H::KeyHelp,
+                "Ctrl+D / Ctrl+U",
+                vec![
+                    (ctrl('d'), RUNNING_HELP, Action::HelpHalfPage(1)),
+                    (ctrl('u'), HELP, Action::HelpHalfPage(-1)),
+                ],
+            ),
             (H::KeyHelp, "Mouse wheel", vec![]),
             (
                 H::KeyHelp,
-                "? / q / Esc / Ctrl+C / Ctrl+D",
+                "? / q / Esc / Ctrl+C",
                 vec![
                     (letter('?'), RUNNING_HELP, Action::ToggleHelp),
                     (letter('q'), HELP, Action::ToggleHelp),
                     (plain(KeyCode::Esc), RUNNING_HELP, Action::ToggleHelp),
                     (ctrl('c'), HELP, Action::ToggleHelp),
-                    (ctrl('d'), RUNNING_HELP, Action::ToggleHelp),
                 ],
             ),
         ]
@@ -4415,6 +4535,54 @@ mod tests {
         }
     }
 
+    /// Ctrl+D and Ctrl+U move half a page in the views that scroll or
+    /// hold a list, where Ctrl+D no longer closes; the composer and a
+    /// text field keep their readline meanings.
+    #[test]
+    fn ctrl_d_and_ctrl_u_move_half_a_page_outside_a_text_field() {
+        let cases = [
+            (HELP, Action::HelpHalfPage(1), Action::HelpHalfPage(-1)),
+            (
+                TODO,
+                Action::TodoPopupHalfPage(1),
+                Action::TodoPopupHalfPage(-1),
+            ),
+            (
+                ROSTER,
+                Action::RosterHalfPage(1),
+                Action::RosterHalfPage(-1),
+            ),
+            (BROWSE, Action::PagerHalfPage(1), Action::PagerHalfPage(-1)),
+            (
+                PICKER,
+                Action::ThreadPickerHalfPage(1),
+                Action::ThreadPickerHalfPage(-1),
+            ),
+            (
+                OVERFLOW_CONFIRM,
+                Action::QuestionHalfPage(1),
+                Action::QuestionHalfPage(-1),
+            ),
+        ];
+        for (ctx, down, up) in cases {
+            assert_eq!(map_key(ctrl('d'), &ctx), down, "{ctx:?}");
+            assert_eq!(map_key(ctrl('u'), &ctx), up, "{ctx:?}");
+        }
+        assert_eq!(map_key(ctrl('d'), &IDLE), Action::Quit);
+        assert_eq!(
+            map_key(ctrl('d'), &TYPING),
+            Action::ComposerInput(ctrl('d'))
+        );
+        for ctx in [IDLE, TYPING, INPUT, OVERFLOW_INPUT] {
+            assert_eq!(
+                map_key(ctrl('u'), &ctx),
+                Action::DeleteToLineHead,
+                "{ctx:?}"
+            );
+        }
+        assert_eq!(map_key(ctrl('d'), &INPUT), Action::ModalInput(ctrl('d')));
+    }
+
     /// Alt+C copies wherever the transcript keys reach and over a child's
     /// thread, and the other overlays that cover the transcript keep it.
     #[test]
@@ -4458,12 +4626,13 @@ mod tests {
             (plain(KeyCode::Up), Action::TodoPopupScroll(-1)),
             (plain(KeyCode::PageDown), Action::TodoPopupPage(1)),
             (plain(KeyCode::PageUp), Action::TodoPopupPage(-1)),
+            (ctrl('d'), Action::TodoPopupHalfPage(1)),
+            (ctrl('u'), Action::TodoPopupHalfPage(-1)),
             (plain(KeyCode::Home), Action::TodoPopupTop),
             (plain(KeyCode::End), Action::TodoPopupBottom),
             (plain(KeyCode::Esc), Action::ToggleTodoPopup),
             (plain(KeyCode::Char('q')), Action::ToggleTodoPopup),
             (ctrl('c'), Action::ToggleTodoPopup),
-            (ctrl('d'), Action::ToggleTodoPopup),
             (
                 press(KeyCode::Char('x'), KeyModifiers::ALT),
                 Action::ToggleTodoPopup,

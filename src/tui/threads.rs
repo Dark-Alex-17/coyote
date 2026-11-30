@@ -109,6 +109,14 @@ impl Threads {
         self.select(shown[step_highlight(at, delta, shown.len())]);
     }
 
+    /// Moves the highlight by `direction` half pages of the rows the
+    /// pop-up last showed.
+    pub(super) fn move_half_page(&mut self, direction: i32, folds: &HashSet<String>) {
+        let rows = usize::from(self.list_area(folds).height);
+        let half = i32::try_from((rows / 2).max(1)).unwrap_or(i32::MAX);
+        self.move_highlight(direction.saturating_mul(half), folds);
+    }
+
     /// Unfolds the highlighted thread; one already open hands the
     /// highlight to its first child.
     pub(super) fn unfold(&mut self, folds: &mut HashSet<String>) {
@@ -148,16 +156,22 @@ impl Threads {
         self.area = area;
     }
 
+    /// Where the thread rows sit in the pop-up as last drawn, under the
+    /// note.
+    fn list_area(&self, folds: &HashSet<String>) -> Rect {
+        let inner = popup_area(self.area, self.height(folds)).inner(MARGIN);
+        Rect {
+            y: inner.y + u16::from(self.note.is_some()),
+            height: inner.height.saturating_sub(u16::from(self.note.is_some())),
+            ..inner
+        }
+    }
+
     /// A left click at `column`, `row` on the pop-up as last drawn: on a
     /// thread's fold arrow it folds or unfolds the thread, and anywhere
     /// on its row it highlights it.
     pub(super) fn click(&mut self, column: u16, row: u16, folds: &mut HashSet<String>) {
-        let inner = popup_area(self.area, self.height(folds)).inner(MARGIN);
-        let rows = Rect {
-            y: inner.y + u16::from(self.note.is_some()),
-            height: inner.height.saturating_sub(u16::from(self.note.is_some())),
-            ..inner
-        };
+        let rows = self.list_area(folds);
         if !rows.contains(Position::new(column, row)) {
             return;
         }
