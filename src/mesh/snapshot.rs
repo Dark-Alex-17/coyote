@@ -303,6 +303,10 @@ mod tests {
             .find("pub(crate) struct MeshSnapshot {")
             .expect("MeshSnapshot is defined")
             + "pub(crate) struct MeshSnapshot ".len();
+        assert!(
+            production[open..].starts_with('{'),
+            "the MeshSnapshot header no longer ends in its opening brace"
+        );
         let mut depth = 0usize;
         let close = production[open..]
             .char_indices()

@@ -4124,6 +4124,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
+        assert!(
+            production.contains("impl ShareSet"),
+            "the scan does not reach the ShareSet implementation"
+        );
         for needle in [
             ["current", "_dir"].concat(),
             ["workspace_config", "_dir()"].concat(),

@@ -73,7 +73,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, ChildStdin, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1366,33 +1366,35 @@ fn every_test_that_reaches_a_namespace_is_ignored_with_the_same_reason() {
         .join("src")
         .join("mesh")
         .join("conformance");
-    let lines: Vec<String> = source_scan::module_files(&conformance, "netns")
-        .iter()
-        .flat_map(|path| source_scan::code(path))
+    let files: Vec<(PathBuf, Vec<String>)> = source_scan::module_files(&conformance, "netns")
+        .into_iter()
+        .map(|path| {
+            let lines = source_scan::code(&path);
+            (path, lines)
+        })
         .collect();
-    let entries: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.trim() == "let Some(privilege) = gate() else {")
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(
-        entries.len(),
-        3,
-        "three namespace-touching tests are expected"
-    );
-    for entry in entries {
-        let window = &lines[entry.saturating_sub(6)..entry];
-        assert!(
-            window.iter().any(|line| line.trim() == REASON),
-            "the test entering a namespace at line {} lacks the shared ignore reason:\n{}",
-            entry + 1,
-            window.join("\n")
-        );
+    let mut entries = 0;
+    for (path, lines) in &files {
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim() != "let Some(privilege) = gate() else {" {
+                continue;
+            }
+            entries += 1;
+            let window = &lines[index.saturating_sub(6)..index];
+            assert!(
+                window.iter().any(|line| line.trim() == REASON),
+                "the test entering a namespace at {}:{} lacks the shared ignore reason:\n{}",
+                path.display(),
+                index + 1,
+                window.join("\n")
+            );
+        }
     }
+    assert_eq!(entries, 3, "three namespace-touching tests are expected");
     assert_eq!(
-        lines
+        files
             .iter()
+            .flat_map(|(_, lines)| lines)
             .filter(|line| line.trim_start().starts_with("#[ignore"))
             .count(),
         3,

@@ -94,8 +94,9 @@ fn production_from(source: &str) -> Result<Vec<String>, String> {
 }
 
 /// The code of the file at `path`, line for line, with comments removed and raw strings
-/// read as plain ones as in `production_lines`, but with its test modules kept, for a
-/// scan that pins test code.
+/// read as plain ones as in `production_lines`, but with its in-line test modules kept,
+/// for a scan that pins test code. A file that is test code as a whole keeps every line
+/// too, since `is_test_file` is never consulted.
 pub(crate) fn code(path: &Path) -> Vec<String> {
     rewrite(&read(path), Comments::Drop)
         .lines()
@@ -1339,6 +1340,7 @@ mod tests {
             assert_eq!(is_test_file(&root.join(file)), test, "{file}");
         }
         assert_eq!(production_code(&root.join("src/scans/leaf.rs")), ["", ""]);
+        assert_eq!(code(&root.join("src/scans/leaf.rs")), ["fn leaf() {}", ""]);
         assert_eq!(
             production_code(&root.join("src/app.rs")),
             ["mod live;", "", "mod commented;", "", "", "", "fn run() {}"]
