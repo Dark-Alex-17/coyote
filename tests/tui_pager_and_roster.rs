@@ -3253,12 +3253,17 @@ mod binary_threads {
         let _ = fs::write(&scene.root_gate, "");
         // Let the turn wind down (the turn-end reminders run out against the
         // fake's fallback reply), then interrupt anything left and leave.
-        // A Ctrl+C on an idle empty composer leaves too, so a send after the
-        // UI already left is not an error here. No key follows once the UI
-        // is leaving: a Ctrl+C that reaches the wrapper shell kills it before
-        // it reports the exit.
         let start = pty.raw().len();
         pty.read_for(Duration::from_millis(3000));
+        quit_since(pty, start)
+    }
+
+    /// Ctrl+C closes an open overlay or interrupts a turn, and on an idle
+    /// empty composer leaves too, so a send after the UI already left is
+    /// not an error here. No key follows once the UI is leaving (since
+    /// `start`): a Ctrl+C that reaches the wrapper shell kills it before it
+    /// reports the exit.
+    fn quit_since(pty: &mut Pty, start: usize) -> String {
         for (key, settle) in [(b"\x03", 800), (b"\x03", 500), (b"\x04", 0)] {
             if since(pty, start).contains("Leaving") || find(pty.raw(), LEAVE_ALT, start).is_some()
             {
@@ -4199,11 +4204,8 @@ mod binary_threads {
     }
 
     fn leave_idle(pty: &mut Pty) -> String {
-        let _ = pty.send(b"\x04");
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
-        assert!(!transcript.contains("panicked"), "{transcript}");
-        assert_tty_restored(&transcript);
-        transcript
+        let start = pty.raw().len();
+        quit_since(pty, start)
     }
 
     /// After a turn that spawned the kid, back at the idle composer, the
