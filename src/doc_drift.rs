@@ -1076,7 +1076,7 @@ fn prose(text: &str) -> String {
 
 /// `text` with the blockquote marker stripped from each line, so a phrase a box wraps
 /// across lines reads as one sentence once flattened.
-fn blockquote_prose(text: &str) -> String {
+fn strip_blockquote(text: &str) -> String {
     text.lines()
         .map(|line| {
             line.strip_prefix("> ")
@@ -4503,12 +4503,15 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
     let brief = section(&page, "## The brief").expect("Mesh.md has a `## The brief` section");
     let mut hits = phrase_hits(
         "Mesh.md's `## The brief` section",
-        &blockquote_prose(&brief),
+        &strip_blockquote(&brief),
         &needles,
     );
-    match page.lines().find(|line| line.starts_with("| `off`")) {
-        None => hits.push("Mesh.md: the brief mode table has no `off` row".to_string()),
+    match brief.lines().find(|line| line.starts_with("| `off`")) {
+        None => hits.push(
+            "Mesh.md's `## The brief` section: the brief mode table has no `off` row".to_string(),
+        ),
         Some(row) => {
+            let row = flat(row);
             for needle in [
                 "no brief is assembled",
                 "nothing about the session behind it",
@@ -4577,8 +4580,9 @@ fn the_pending_section_quotes_the_line_a_returning_peer_prints() {
 /// What a sender is told when a propagation node holds a message, request or reply for a
 /// peer that had gone reads on the Commands and Mesh pages as `Departure::status` and the
 /// held-sentence pieces build it, and the Mesh page names the `departed` states. The
-/// pointer after the REPL's lines is an unnamed `src/repl/mesh.rs` literal, so it is spelt
-/// here; tests/mesh_wiki_docs.rs holds that file to it.
+/// pointer after the REPL's lines is the private `src/repl/mesh.rs` const
+/// `SEE_WHEN_IT_IS_BACK`, so it is spelt here; tests/mesh_wiki_docs.rs holds that const to
+/// it.
 #[test]
 fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
     let now = UNIX_EPOCH + Duration::from_secs(86_400);
@@ -4588,7 +4592,7 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
     let status = left.status(now);
     let unrouted = no_route
         .status(now)
-        .replace(&age_text(now, last_seen), "<age>");
+        .replacen(&age_text(now, last_seen), "<age>", 1);
     let see_back = ".mesh people list shows when it announces again.";
     let commands = [
         "`Sent <id8> to <user> / <session> (<dest8>, via direct|store-and-forward).`".to_string(),
@@ -4690,6 +4694,11 @@ fn the_dismiss_and_pending_sections_quote_the_node_refusals_and_the_expiry() {
     assert_eq!(
         HEARTBEAT_SECS, 3600,
         "the pending-lists section says the expiry sweep runs `once an hour`; reword it with this pin"
+    );
+    assert_eq!(
+        PENDING_TTL,
+        Duration::from_secs(7 * 24 * 3600),
+        "PENDING_TTL is no longer seven days; update the wiki's `7 days`, this pin and the `expires in 6d` sites in tests/mesh_autostart_repl.rs together"
     );
     let days = PENDING_TTL.as_secs() / 86_400;
     let race = [already_closed("<id>").to_string()];
@@ -5256,6 +5265,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             ", are still open; .mesh messaging sent lists them",
             "from ",
         ]
+    );
+    assert_eq!(
+        format!("{RETURN_LINE_FROM}an unknown time"),
+        "from an unknown time"
     );
     let now = UNIX_EPOCH + Duration::from_secs(86_400);
     let last_seen = now - Duration::from_secs(2 * 3600);

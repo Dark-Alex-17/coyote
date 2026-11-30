@@ -8272,7 +8272,7 @@ fn return_line(name: &str, open: &[PendingRecord], now: SystemTime) -> Option<No
         .min();
     let from = match oldest {
         Some(sent) => format!("{RETURN_LINE_FROM}{}", age_text(now, sent)),
-        None => "from an unknown time".to_string(),
+        None => format!("{RETURN_LINE_FROM}an unknown time"),
     };
     let tail = match open.len() {
         0 => return None,
