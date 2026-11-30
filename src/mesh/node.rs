@@ -16739,7 +16739,13 @@ mod tests {
             tmp,
             session,
             result,
-        } = TestNode::new("node-invalid").try_start().await;
+        } = TestNode::new("node-invalid")
+            .config(MeshConfig {
+                interfaces: vec![],
+                ..MeshConfig::default()
+            })
+            .try_start()
+            .await;
         let identity_path = mesh_paths(&tmp).identity_path;
 
         let err = result

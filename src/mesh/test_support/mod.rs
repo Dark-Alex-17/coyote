@@ -1723,6 +1723,7 @@ pub(crate) struct TestNode {
 /// What `TestNode::try_start` leaves: the outcome of the start and the session and
 /// `TempDir` it ran against.
 pub(crate) struct TestNodeAttempt {
+    // `tmp` last for the same reason as on `TestNodeHandle`.
     pub(crate) result: anyhow::Result<Arc<MeshRuntime>>,
     pub(crate) session: Session,
     pub(crate) tmp: TempDir,
@@ -1778,13 +1779,15 @@ impl TestNode {
         self
     }
 
-    /// Starts from `config` in place of everything given so far.
+    /// Replaces the config built so far, interfaces included; function calling,
+    /// options and install are left alone.
     pub(crate) fn config(mut self, config: MeshConfig) -> Self {
         self.config = config;
         self
     }
 
     /// Changes the config after the interfaces given so far.
+    #[cfg(unix)]
     pub(crate) fn adjust(mut self, adjust: impl FnOnce(&mut MeshConfig)) -> Self {
         adjust(&mut self.config);
         self
