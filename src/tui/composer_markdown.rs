@@ -4,8 +4,8 @@
 //! was typed.
 
 use crate::render::{
-    BOLD_AST_RE, BULLET_ITEM_RE, HEADING_RE, INLINE_CODE_RE, ITALIC_AST_RE, LINK_RE,
-    NUMBERED_ITEM_RE,
+    BOLD_AST_RE, BOLD_US_RE, BULLET_ITEM_RE, HEADING_RE, INLINE_CODE_RE, ITALIC_AST_RE,
+    ITALIC_US_RE, LINK_RE, NUMBERED_ITEM_RE,
 };
 use fancy_regex::Regex;
 use std::ops::Range;
@@ -18,8 +18,8 @@ pub(super) enum Mark {
     Bold,
     Italic,
     Heading,
-    /// A mark the construct is typed with: backticks, `**`, `#`, a link's
-    /// brackets and address.
+    /// A mark the construct is typed with: backticks, `**`, `_`, `#`, a
+    /// link's brackets and address.
     Marker,
     Link,
     List,
@@ -71,7 +71,12 @@ fn inline_marks(line: &str, mark: &mut impl FnMut(Range<usize>, Mark)) {
         mark(whole.clone(), Mark::Marker);
         mark(text, Mark::Link);
     }
-    for (re, inner) in [(&*BOLD_AST_RE, Mark::Bold), (&*ITALIC_AST_RE, Mark::Italic)] {
+    for (re, inner) in [
+        (&*BOLD_AST_RE, Mark::Bold),
+        (&*BOLD_US_RE, Mark::Bold),
+        (&*ITALIC_AST_RE, Mark::Italic),
+        (&*ITALIC_US_RE, Mark::Italic),
+    ] {
         for (whole, text) in spans(re, line) {
             mark(whole, Mark::Marker);
             mark(text, inner);
@@ -115,6 +120,21 @@ mod tests {
             marked(line, false, Mark::Marker),
             "``******[](https://x.io)"
         );
+    }
+
+    #[test]
+    fn underscore_emphasis_marks_like_the_asterisk_pair() {
+        let line = "a __bold__ and _it_";
+        assert_eq!(marked(line, false, Mark::Bold), "bold");
+        assert_eq!(marked(line, false, Mark::Italic), "it");
+        assert_eq!(marked(line, false, Mark::Marker), "______");
+    }
+
+    #[test]
+    fn underscores_inside_a_word_are_not_emphasis() {
+        let line = "call snake_case_name now";
+        assert_eq!(marked(line, false, Mark::Italic), "");
+        assert_eq!(marked(line, false, Mark::Marker), "");
     }
 
     #[test]

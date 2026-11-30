@@ -50,11 +50,11 @@ pub(crate) static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
 pub(crate) static BOLD_AST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\*((?:[^*\n]|\*(?!\*))+?)\*\*").unwrap());
-static BOLD_US_RE: LazyLock<Regex> =
+pub(crate) static BOLD_US_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"__((?:[^_\n]|_(?!_))+?)__").unwrap());
 pub(crate) static ITALIC_AST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?<![*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)").unwrap());
-static ITALIC_US_RE: LazyLock<Regex> =
+pub(crate) static ITALIC_US_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?<![_\w])_(?!\s)([^_\n]+?)(?<!\s)_(?!_)").unwrap());
 static STRIKETHROUGH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"~~([^~\n]+)~~").unwrap());
 static CODE_PLACEHOLDER_RE: LazyLock<Regex> =
@@ -911,24 +911,27 @@ impl MarkdownRender {
         self.styles.heading.0
     }
 
-    /// The theme's colours for inline code, bold, italic, a list bullet
-    /// and a link's text, each `Reset` when no theme is loaded.
+    /// The theme's inline code colour, `Reset` when no theme is loaded.
     pub(crate) fn inline_code_color(&self) -> Color {
         self.styles.inline_code_fg
     }
 
+    /// The theme's bold colour, `Reset` when no theme is loaded.
     pub(crate) fn bold_color(&self) -> Color {
         self.styles.bold
     }
 
+    /// The theme's italic colour, `Reset` when no theme is loaded.
     pub(crate) fn italic_color(&self) -> Color {
         self.styles.italic
     }
 
+    /// The theme's list bullet colour, `Reset` when no theme is loaded.
     pub(crate) fn list_bullet_color(&self) -> Color {
         self.styles.list_bullet
     }
 
+    /// The theme's link text colour, `Reset` when no theme is loaded.
     pub(crate) fn link_color(&self) -> Color {
         self.styles.link_text
     }
