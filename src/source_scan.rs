@@ -141,21 +141,28 @@ pub(crate) fn rust_files(roots: &[&Path]) -> Vec<PathBuf> {
     out
 }
 
+/// The files of the module `name` declared in `dir`: `<dir>/<name>.rs` and every `.rs`
+/// file under `<dir>/<name>/`, so a scan keyed by the module still reads code moved into
+/// a child file. A module with neither is a wrong key, so it panics.
+pub(crate) fn module_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let file = dir.join(format!("{name}.rs"));
+    let children = dir.join(name);
+    let mut files = Vec::new();
+    if file.is_file() {
+        files.push(file);
+    }
+    if children.is_dir() {
+        files.extend(rust_files(&[&children]));
+    }
+    assert!(!files.is_empty(), "no module `{name}` in {}", dir.display());
+    files
+}
+
 /// The one `fn name` with a body in the production code under `roots`. A name defined in
 /// several places is an error listing every candidate as `path:line`, so the caller
 /// narrows `roots` rather than scanning the wrong definition.
 pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, String> {
-    let mut found = Vec::new();
-    for path in rust_files(roots) {
-        let code = production_code(&path).join("\n");
-        for (line, text) in function_definitions(&code, name) {
-            found.push(Function {
-                path: path.clone(),
-                line,
-                text,
-            });
-        }
-    }
+    let mut found = function_definitions_named(name, roots);
     let shown_roots = || {
         roots
             .iter()
@@ -179,6 +186,23 @@ pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, S
                 .join(", ")
         )),
     }
+}
+
+/// Every `fn name` with a body in the production code under `roots`, in path order, for
+/// a name with several definitions that the caller tells apart by their text.
+pub(crate) fn function_definitions_named(name: &str, roots: &[&Path]) -> Vec<Function> {
+    let mut found = Vec::new();
+    for path in rust_files(roots) {
+        let code = production_code(&path).join("\n");
+        for (line, text) in function_definitions(&code, name) {
+            found.push(Function {
+                path: path.clone(),
+                line,
+                text,
+            });
+        }
+    }
+    found
 }
 
 fn read(path: &Path) -> String {
@@ -1335,6 +1359,107 @@ mod tests {
         let real = functions_named("without_verbatim_disk", &[&crate_path("src/mesh")])
             .expect("defined once under src/mesh");
         assert!(real.path.ends_with("src/mesh/mod.rs"), "{real:?}");
+    }
+
+    #[test]
+    fn module_files_are_the_module_file_and_every_rust_file_below_its_directory() {
+        let tmp = TempDir::new("source-scan-module-files");
+        let src = tmp.path.join("src");
+        tree(
+            &src,
+            &[
+                ("m.rs", "mod a;\nmod sub;\n"),
+                ("m/a.rs", ""),
+                ("m/notes.md", ""),
+                ("m/sub/mod.rs", ""),
+                ("mother.rs", ""),
+                ("d/mod.rs", ""),
+                ("d/inner.rs", ""),
+            ],
+        );
+        assert_eq!(
+            module_files(&src, "m"),
+            [
+                src.join("m.rs"),
+                src.join("m").join("a.rs"),
+                src.join("m").join("sub").join("mod.rs"),
+            ]
+        );
+        assert_eq!(
+            module_files(&src, "d"),
+            [src.join("d").join("inner.rs"), src.join("d").join("mod.rs")]
+        );
+        assert_eq!(module_files(&src, "mother"), [src.join("mother.rs")]);
+        let real = module_files(&crate_path("src").join("mesh"), "node");
+        assert!(real.contains(&crate_path("src").join("mesh").join("node.rs")));
+    }
+
+    #[test]
+    #[should_panic(expected = "no module `absent`")]
+    fn a_module_with_no_files_is_a_wrong_key() {
+        let tmp = TempDir::new("source-scan-module-absent");
+        module_files(&tmp.path, "absent");
+    }
+
+    #[test]
+    fn function_definitions_named_returns_every_production_definition_in_path_order() {
+        let tmp = TempDir::new("source-scan-definitions");
+        let src = tmp.path.join("src");
+        tree(
+            &src,
+            &[
+                (
+                    "main.rs",
+                    "mod one;\nmod two;\nfn twice() { first() }\n#[cfg(test)]\nmod tests {\n    fn twice() {}\n}\n",
+                ),
+                ("one.rs", "\nfn twice() { second() }\n"),
+                ("two.rs", "fn twice_more() {}\n"),
+            ],
+        );
+        let found: Vec<(PathBuf, usize, String)> = function_definitions_named("twice", &[&src])
+            .into_iter()
+            .map(|function| (function.path, function.line, function.text))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (src.join("main.rs"), 3, "fn twice() { first() }".to_string()),
+                (src.join("one.rs"), 2, "fn twice() { second() }".to_string()),
+            ]
+        );
+        assert!(function_definitions_named("absent", &[&src]).is_empty());
+    }
+
+    /// A scan keyed by module gives the same answer when a function moves from the module
+    /// file into a child file under the module's directory.
+    #[test]
+    fn a_function_moved_into_a_child_file_of_its_module_is_still_found_and_counted() {
+        let mover = "fn mover() {\n    tick(PERIOD);\n}\n";
+        let scan = |dir: &Path| {
+            let files = module_files(dir, "m");
+            let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+            let found = functions_named("mover", &roots).expect("one definition");
+            let count = files
+                .iter()
+                .flat_map(|path| production_code(path))
+                .filter(|line| line.contains("tick(PERIOD)"))
+                .count();
+            (found.text, count)
+        };
+
+        let tmp = TempDir::new("source-scan-move");
+        let one_file = tmp.path.join("one_file");
+        let whole = format!("fn stays() {{}}\n\n{mover}");
+        tree(&one_file, &[("m.rs", whole.as_str())]);
+        let split = tmp.path.join("split");
+        tree(
+            &split,
+            &[("m.rs", "mod part;\nfn stays() {}\n"), ("m/part.rs", mover)],
+        );
+
+        let before = scan(&one_file);
+        assert_eq!(before, (mover.trim_end().to_string(), 1));
+        assert_eq!(scan(&split), before);
     }
 
     #[test]

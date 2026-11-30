@@ -8704,6 +8704,7 @@ mod tests {
     use crate::mesh::trust::KeyChange;
     #[cfg(unix)]
     use crate::mesh::trust::{KeyChangeOutcome, TrustOptions};
+    use crate::source_scan;
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
     #[cfg(unix)]
@@ -9923,13 +9924,31 @@ mod tests {
         );
     }
 
+    /// The files of this module, so a source-shape pin on the node runtime keeps reading
+    /// the code it guards when that code moves into a child file.
+    fn node_module_files() -> Vec<PathBuf> {
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        source_scan::module_files(&mesh, "node")
+    }
+
     /// The window lives in the slot alone: `BodyDedup` derives nothing that could write
-    /// it to disk, and nothing but the delivery path reads or records through it.
+    /// it to disk, and nothing but the delivery path reads or records through it. The
+    /// field is private to this module, so the module's production code is the whole
+    /// reach; comments are not read, so the field's rustdoc is not counted.
     #[test]
     fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
-        let source = include_str!("node.rs");
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        let production = &source[..source.find(&test_module).expect("the test module opens")];
+        let files = node_module_files();
+        let code: Vec<(&PathBuf, Vec<String>)> = files
+            .iter()
+            .map(|path| (path, source_scan::production_code(path)))
+            .collect();
+        let production = code
+            .iter()
+            .flat_map(|(_, lines)| lines.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let declared = production
             .find("struct BodyDedup {")
@@ -9951,37 +9970,28 @@ mod tests {
             "the window is never written to disk:\n{block}"
         );
 
-        let delivery_start = production
-            .find("fn deliver_peer_at(")
-            .expect("the delivery path is declared");
-        let delivery_end = delivery_start
-            + ["\n    pub(crate) fn ", "\n    fn "]
-                .iter()
-                .filter_map(|opener| production[delivery_start..].find(opener))
-                .min()
-                .expect("another method follows the delivery path");
+        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let delivery = source_scan::functions_named("deliver_peer_at", &roots)
+            .expect("the delivery path is declared once");
+        let delivery_span = delivery.line..delivery.line + delivery.text.lines().count();
         let field = "    envoy_bodies: parking_lot::Mutex<BodyDedup>,";
-        let rustdoc = "/// `envoy_bodies` is the window";
-        let (mut field_lines, mut rustdoc_lines, mut delivery_lines) = (0, 0, 0);
+        let (mut field_lines, mut delivery_lines) = (0, 0);
         let mut strays = Vec::new();
-        let mut offset = 0;
-        for (index, line) in production.lines().enumerate() {
-            let at = offset;
-            offset += line.len() + 1;
-            if !line.contains("envoy_bodies") {
-                continue;
-            }
-            if line == field {
-                field_lines += 1;
-            } else if line.starts_with(rustdoc) {
-                rustdoc_lines += 1;
-            } else if (delivery_start..delivery_end).contains(&at) {
-                delivery_lines += 1;
-            } else {
-                strays.push(format!("{}: {}", index + 1, line.trim()));
+        for (path, lines) in &code {
+            for (index, line) in lines.iter().enumerate() {
+                if !line.contains("envoy_bodies") {
+                    continue;
+                }
+                if line == field {
+                    field_lines += 1;
+                } else if **path == delivery.path && delivery_span.contains(&(index + 1)) {
+                    delivery_lines += 1;
+                } else {
+                    strays.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+                }
             }
         }
-        assert_eq!((field_lines, rustdoc_lines), (1, 1));
+        assert_eq!(field_lines, 1, "the window is one field of the slot");
         assert_eq!(
             delivery_lines, 2,
             "the delivery path records and forgets, nothing more"
@@ -16307,19 +16317,20 @@ mod tests {
     /// failure before the handler exists passes `None`.
     #[test]
     fn every_abandon_after_the_handler_exists_drains_it() {
-        let source = include_str!("node.rs");
-        // Assembled at run time so this test's own text is not a second match.
-        let handler = ["let request_handler = Arc::new(", "LibraryHandler::new("].concat();
-        let start = source.split(handler.as_str()).collect::<Vec<_>>();
-        assert_eq!(start.len(), 2, "one handler construction in start");
-        let before = start[0]
-            .rsplit("async fn start(")
-            .next()
-            .expect("start precedes the handler");
-        let after = start[1]
-            .split("\n    }\n")
-            .next()
-            .expect("start ends after the handler");
+        let files = node_module_files();
+        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let handler = "let request_handler = Arc::new(LibraryHandler::new(";
+        let constructions: usize = files
+            .iter()
+            .flat_map(|path| source_scan::production_code(path))
+            .map(|line| line.matches(handler).count())
+            .sum();
+        assert_eq!(constructions, 1, "one handler construction in the node");
+        let start = source_scan::functions_named("start", &roots).expect("one production start");
+        let (before, after) = start
+            .text
+            .split_once(handler)
+            .expect("start constructs the handler");
         let call = "abandon_start(";
         assert_eq!(
             before
@@ -25177,29 +25188,13 @@ mod tests {
     /// carry handing that reading to `adopt_from`.
     #[test]
     fn the_rekey_sweeps_and_carries_on_one_reading_of_the_clock() {
-        let source = include_str!("node.rs");
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        let production = &source[..source.find(&test_module).expect("the test module opens")];
-
-        let opener = "async fn rekey(&self, rekey: ForkRekey)";
-        let body = production
-            .match_indices(opener)
-            .map(|(start, _)| {
-                let end = start
-                    + [
-                        "\n    pub(crate) fn ",
-                        "\n    pub(crate) async fn ",
-                        "\n    fn ",
-                    ]
-                    .iter()
-                    .filter_map(|next| production[start + opener.len()..].find(next))
-                    .min()
-                    .expect("another method follows the re-key")
-                    + opener.len();
-                &production[start..end]
-            })
-            .find(|body| body.contains("adopt_from("))
+        let files = node_module_files();
+        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let rekey = source_scan::function_definitions_named("rekey", &roots)
+            .into_iter()
+            .find(|rekey| rekey.text.contains("adopt_from("))
             .expect("the slot's re-key carries the inbound rows");
+        let body = rekey.text.as_str();
         let before_grants = &body[..body
             .find("rebind_grants(")
             .expect("the grants are rebound after the inbound carry")];

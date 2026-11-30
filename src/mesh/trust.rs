@@ -4207,6 +4207,7 @@ mod tests {
     use crate::mesh::knock::RecordingSurface;
     use crate::mesh::peers::{PEER_TTL, PeerSighting};
     use crate::mesh::session_destination_name;
+    use crate::source_scan;
     use crate::testing::{install_log_collector, warn_snapshot};
     use crate::utils::fs::EXCLUSIVE_LOCK_RETRY;
 
@@ -4390,8 +4391,9 @@ mod tests {
 
     /// Every production compare of a typed address hash, of a destination against the one
     /// an identity derives, or of a presence holder or a `*_identity` hex string against
-    /// another identity, here and in message.rs (which today holds none), goes through
-    /// `same_hash` or `ct_eq`, never through `==` or `!=`. The holder of an instance is an
+    /// another identity, in the `trust` and `message` modules (the latter holds none
+    /// today), goes through `same_hash` or `ct_eq`, never through `==` or `!=`. Each
+    /// module is read whole, its child files included. The holder of an instance is an
     /// identity hash wherever it is compared, on the verdict rung that refuses a presenter
     /// and in the sweep a block runs over the memos, so `holder` is a subject on its own.
     /// Keyed lookups of a hash the peer already knows (the knock cache, the peer table)
@@ -4401,31 +4403,31 @@ mod tests {
     /// `entry.identity == identity` is not a subject.
     #[test]
     fn production_code_never_compares_hashes_with_the_equality_operators() {
-        let sources = [
-            ("trust.rs", include_str!("trust.rs")),
-            ("message.rs", include_str!("message.rs")),
-        ];
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        // Assembled at runtime so this test's own text does not match the probes.
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         let subjects = [
-            ["parse_", "hash("].concat(),
-            ["destination_", "address("].concat(),
-            ["address", "_hash"].concat(),
-            ["hol", "der"].concat(),
-            ["_ide", "ntity"].concat(),
+            "parse_hash(",
+            "destination_address(",
+            "address_hash",
+            "holder",
+            "_identity",
         ];
-        let operators = [[" =", "= "].concat(), [" !", "= "].concat()];
+        let operators = [" == ", " != "];
         let shapes = [
-            ["expected !", "= claimed"].concat(),
-            ["expected =", "= claimed"].concat(),
-            ["claimed !", "= expected"].concat(),
-            ["claimed =", "= expected"].concat(),
-            ["== Some(destination_", "address("].concat(),
+            "expected != claimed",
+            "expected == claimed",
+            "claimed != expected",
+            "claimed == expected",
+            "== Some(destination_address(",
         ];
         let mut hits = Vec::new();
-        for (file, source) in sources {
-            let production = &source[..source.find(&test_module).expect("the test module opens")];
-            let lines: Vec<&str> = production.lines().map(str::trim).collect();
+        for path in ["trust", "message"]
+            .into_iter()
+            .flat_map(|module| source_scan::module_files(&mesh, module))
+        {
+            let production = source_scan::production_code(&path);
+            let lines: Vec<&str> = production.iter().map(|line| line.trim()).collect();
             for (index, line) in lines.iter().enumerate() {
                 if line.starts_with("//") {
                     continue;
@@ -4440,10 +4442,10 @@ mod tests {
                 } else {
                     line.to_string()
                 };
-                let compares = subjects.iter().any(|s| joined.contains(s.as_str()))
-                    && operators.iter().any(|op| joined.contains(op.as_str()));
-                if compares || shapes.iter().any(|shape| joined.contains(shape.as_str())) {
-                    hits.push(format!("{file}:{}: {line}", index + 1));
+                let compares = subjects.iter().any(|s| joined.contains(s))
+                    && operators.iter().any(|op| joined.contains(op));
+                if compares || shapes.iter().any(|shape| joined.contains(shape)) {
+                    hits.push(format!("{}:{}: {line}", path.display(), index + 1));
                 }
             }
         }

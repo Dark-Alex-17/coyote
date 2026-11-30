@@ -228,7 +228,9 @@ fn with_agent_label(name: &str, agent: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::config::Session;
+    use crate::source_scan;
     use std::ops::RangeInclusive;
+    use std::path::Path;
 
     fn decoded_name(config: &MeshConfig) -> Option<String> {
         let bytes = announce_app_data(config, None).unwrap();
@@ -276,11 +278,18 @@ mod tests {
 
     /// The heartbeat ticker runs on the period; the sweeps poll on the bare heartbeat,
     /// so a window derived from the period is swept within an hour of elapsing.
+    /// The tickers belong to the node runtime, so the scan reads the `node` module's
+    /// production code wherever in that module they live.
     #[test]
     fn only_the_heartbeat_ticker_carries_the_slack() {
-        let source = include_str!("node.rs");
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        let production = &source[..source.find(&test_module).expect("the test module opens")];
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let production = source_scan::module_files(&mesh, "node")
+            .iter()
+            .flat_map(|path| source_scan::production_code(path))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert_eq!(
             production
                 .matches("interval(Duration::from_secs(HEARTBEAT_PERIOD_SECS))")
