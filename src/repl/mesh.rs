@@ -3901,9 +3901,7 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     if rounds == 1 {
         out_text(SYNC_PROGRESS_LINE);
     } else {
-        out_text(&format!(
-            "Asking each of your {rounds} configured propagation nodes for held messages; Ctrl-C cancels..."
-        ));
+        out_text(&format!("{SYNC_EACH_LEAD}{rounds}{SYNC_EACH_TAIL}"));
     }
     result_follows();
     let mut failed = 0;
@@ -3942,6 +3940,9 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
 
 pub(crate) const SYNC_PROGRESS_LINE: &str =
     "Asking the nearest propagation node for held messages; Ctrl-C cancels...";
+pub(crate) const SYNC_EACH_LEAD: &str = "Asking each of your ";
+pub(crate) const SYNC_EACH_TAIL: &str =
+    " configured propagation nodes for held messages; Ctrl-C cancels...";
 
 /// What `.mesh messaging sync` prints for a fetch that ended: the report, or a notice for a fetch
 /// already running here or in another process. Every other failure, a propagation node
@@ -12580,14 +12581,17 @@ fn trust_refusal(
 
 fn audience(interface: &MeshInterface) -> &'static str {
     match interface {
-        MeshInterface::Lan => "everyone on this LAN",
-        MeshInterface::Private { .. } => "everyone joined to that relay",
+        MeshInterface::Lan => LAN_AUDIENCE,
+        MeshInterface::Private { .. } => PRIVATE_RELAY_AUDIENCE,
         MeshInterface::Local { .. } => LOCAL_RNSD_AUDIENCE,
-        MeshInterface::Public { .. } => "anyone on the internet who reaches that relay",
+        MeshInterface::Public { .. } => PUBLIC_RELAY_AUDIENCE,
     }
 }
 
+pub(crate) const LAN_AUDIENCE: &str = "everyone on this LAN";
+pub(crate) const PRIVATE_RELAY_AUDIENCE: &str = "everyone joined to that relay";
 pub(crate) const LOCAL_RNSD_AUDIENCE: &str = "everyone reachable through this host's rnsd";
+pub(crate) const PUBLIC_RELAY_AUDIENCE: &str = "anyone on the internet who reaches that relay";
 
 /// How many paths the share files already hand every trusted session, for the `.mesh on`
 /// preview: the peer-less entries only, after the built-in and user denies, so a
@@ -12774,18 +12778,18 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                 // stopped reporting before it connected (a down rnsd reads `Connecting`),
                 // and nothing retries it: whatever the fix, the node must start again.
                 InterfaceState::Unreachable { reason, .. } if status.kind == "local" => format!(
-                    "WARNING: {label} is unreachable ({reason}{LOCAL_UNREACHABLE_WARNING_TAIL}"
+                    "WARNING: {label} is unreachable ({reason}){LOCAL_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } if status.is_loopback() => {
                     format!(
-                        "WARNING: {label} is unreachable ({reason}{LOOPBACK_UNREACHABLE_WARNING_TAIL}"
+                        "WARNING: {label} is unreachable ({reason}){LOOPBACK_UNREACHABLE_WARNING_TAIL}"
                     )
                 }
                 InterfaceState::Unreachable { reason, .. } if status.kind == "lan" => format!(
-                    "WARNING: lan is unreachable ({reason}{LAN_UNREACHABLE_WARNING_TAIL}"
+                    "WARNING: lan is unreachable ({reason}){LAN_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } => format!(
-                    "WARNING: {label} is unreachable ({reason}{RELAY_UNREACHABLE_WARNING_TAIL}"
+                    "WARNING: {label} is unreachable ({reason}){RELAY_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12816,12 +12820,12 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) const LOCAL_UNREACHABLE_WARNING_TAIL: &str = "); sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.";
-pub(crate) const LOOPBACK_UNREACHABLE_WARNING_TAIL: &str = "); sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.";
+pub(crate) const LOCAL_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.";
+pub(crate) const LOOPBACK_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.";
 pub(crate) const LAN_UNREACHABLE_WARNING_TAIL: &str =
-    "); sessions on this link-local segment are out of reach.";
+    "; sessions on this link-local segment are out of reach.";
 pub(crate) const RELAY_UNREACHABLE_WARNING_TAIL: &str =
-    "); sessions behind that relay are out of reach.";
+    "; sessions behind that relay are out of reach.";
 pub(crate) const START_RNSD_WARNING_TAIL: &str =
     "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects";
 pub(crate) const REDIALING_WARNING_TAIL: &str =
@@ -13589,13 +13593,14 @@ fn people_concepts() -> Vec<(String, String)> {
 
 pub(crate) const STALE_LEGEND_LEAD: &str = "Silent for ";
 pub(crate) const STALE_LEGEND_DROPPED: &str = " heartbeats; dropped after ";
+pub(crate) const HOURLY_CADENCE: &str = "hourly";
 
 /// The heartbeat period as the adjective before `heartbeats` in the legend: `hourly` at
 /// exactly one hour, which is the Reticulum announce-rate default the constant follows,
 /// else the period spelled out, as in `15-minute`.
 fn heartbeat_cadence() -> String {
     match HEARTBEAT_SECS {
-        3600 => "hourly".to_string(),
+        3600 => HOURLY_CADENCE.to_string(),
         secs if secs % 3600 == 0 => format!("{}-hour", secs / 3600),
         secs if secs % 60 == 0 => format!("{}-minute", secs / 60),
         secs => format!("{secs}-second"),
@@ -13800,6 +13805,14 @@ fn render_info_table(rows: Vec<(String, String)>) -> String {
 }
 
 pub(crate) const INFO_TABLE_HEADER: [&str; 2] = ["key", "value"];
+pub(crate) const USER_HASH_KEY: &str = "user hash";
+pub(crate) const SESSION_HASH_KEY: &str = "session hash";
+pub(crate) const SESSION_ID_KEY: &str = "session id";
+pub(crate) const INTERFACES_KEY: &str = "interfaces";
+pub(crate) const JOINED_KEY: &str = "joined";
+pub(crate) const LAST_ANNOUNCE_KEY: &str = "last announce";
+pub(crate) const ENVOY_MEMORY_KEY: &str = "envoy memory";
+pub(crate) const PROPAGATION_NODES_KEY: &str = "propagation_nodes";
 
 fn node_fact_rows(
     runtime: &MeshRuntime,
@@ -13808,12 +13821,12 @@ fn node_fact_rows(
 ) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     let mut row = |name: &str, value: String| rows.push((name.to_string(), value));
-    row("user hash", runtime.fingerprint().to_string());
+    row(USER_HASH_KEY, runtime.fingerprint().to_string());
     if let Some(text) = predecessors_text(predecessors, now) {
         row("earlier user hashes", text);
     }
-    row("session hash", runtime.current_destination_hash());
-    row("session id", runtime.current_instance_id());
+    row(SESSION_HASH_KEY, runtime.current_destination_hash());
+    row(SESSION_ID_KEY, runtime.current_instance_id());
     for (i, status) in runtime.interface_states().iter().enumerate() {
         let (name, value) = interface_row(i, status);
         row(&name, value);
@@ -13840,7 +13853,7 @@ fn node_fact_rows(
             ),
         );
     }
-    row("envoy memory", envoy_memory_text(runtime));
+    row(ENVOY_MEMORY_KEY, envoy_memory_text(runtime));
     rows.extend(propagation_node_rows(
         runtime.propagation_nodes().snapshot(),
         runtime.configured_propagation_nodes().hashes(),
@@ -13867,8 +13880,8 @@ fn liveness_rows(
         (true, None) => format!("none yet (next in {})", span_text(next)),
     };
     vec![
-        ("joined".to_string(), age_text(now, joined_at)),
-        ("last announce".to_string(), last_announce),
+        (JOINED_KEY.to_string(), age_text(now, joined_at)),
+        (LAST_ANNOUNCE_KEY.to_string(), last_announce),
     ]
 }
 
@@ -13876,10 +13889,12 @@ pub(crate) const ANNOUNCE_OFF_ROW: &str = "never (announce is off)";
 
 fn interface_row(i: usize, status: &InterfaceStatus) -> (String, String) {
     (
-        format!("interfaces[{i}]"),
-        format!("{}  {}", status.label, status.state),
+        format!("{INTERFACES_KEY}[{i}]"),
+        format!("{}{INTERFACE_ROW_GAP}{}", status.label, status.state),
     )
 }
+
+pub(crate) const INTERFACE_ROW_GAP: &str = "  ";
 
 /// `off` while `mesh.envoy_memory` is off, else how many conversations of how many
 /// identities the store the node serves holds.
@@ -13959,7 +13974,7 @@ fn propagation_node_rows(
                 PROPAGATION_NODE_TTL.as_secs() / 3600
             )
         };
-        rows.push(("propagation_nodes".to_string(), none));
+        rows.push((PROPAGATION_NODES_KEY.to_string(), none));
     }
     for (i, (record, hash)) in nodes.iter().zip(&filed).enumerate() {
         let mark = if configured.contains(hash) {
@@ -13968,7 +13983,7 @@ fn propagation_node_rows(
             ""
         };
         rows.push((
-            format!("propagation_nodes[{i}]"),
+            format!("{PROPAGATION_NODES_KEY}[{i}]"),
             format!(
                 "{hash} ({mark}{} hop(s), {})",
                 record.hops,
@@ -13978,7 +13993,7 @@ fn propagation_node_rows(
     }
     for (i, hash) in unresolved.into_iter().enumerate() {
         rows.push((
-            format!("propagation_nodes[{}]", filed.len() + i),
+            format!("{PROPAGATION_NODES_KEY}[{}]", filed.len() + i),
             format!(
                 "{hash} (configured, not resolved yet; asking again every {} s)",
                 crate::mesh::CONFIGURED_NODE_ASK_GAP.as_secs()

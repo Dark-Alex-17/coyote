@@ -14,12 +14,12 @@
 //! fail rather than pass against nothing.
 //!
 //! There is no lib target, so the code side of each check is read from the repo's text:
-//! the REPL `COMMANDS` table and the private texts in `src/repl/mesh.rs`, the failure texts
-//! in `src/mesh/node.rs`, the `propagation_nodes` bail in `src/config/mesh_config.rs`, the
-//! yaml twins (`assets/config-template.yaml`,
-//! `config.example.yaml`), `scripts/mesh-relay.{sh,ps1}`, the `Dockerfile`, the README and
-//! the propagation node's README. The assertions that read only the repo run on every
-//! `cargo test`, ahead of each test's wiki gate.
+//! the REPL `COMMANDS` table and messages in `src/repl/mesh.rs`, the failure texts in
+//! `src/mesh/node.rs`, the `propagation_nodes` bail in `src/config/mesh_config.rs`, the
+//! yaml twins (`assets/config-template.yaml`, `config.example.yaml`),
+//! `scripts/mesh-relay.{sh,ps1}`, the `Dockerfile`, the README and the propagation node's
+//! README. The assertions that read only the repo run on every `cargo test`, ahead of each
+//! test's wiki gate.
 //! Two rules read the mesh documentation's prose on its own, fenced code and code spans
 //! set aside: every prose line is ASCII, and none spells planning vocabulary.
 
@@ -1959,8 +1959,10 @@ fn method_body(path: &str, name: &str) -> String {
 #[test]
 fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats_them() {
     assert_eq!(
-        format_fragments("WARNING: {label} is unreachable ({reason}); tail here."),
-        ["WARNING:", "is unreachable (", "); tail here."],
+        format_fragments(
+            "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. Fix the relay."
+        ),
+        ["Mesh relay", ") is unreachable:", ". Fix the relay."],
         "format_fragments does not split a literal on its placeholders"
     );
 
@@ -2304,11 +2306,11 @@ fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an
     }
 }
 
-/// The list request a sync puts to a propagation node waits the 60 s the Commands page
-/// quotes in its unanswered-list line; the const is private to its module, so its value
-/// is read here and doc_drift spells the same 60 s.
+/// `FETCH_REQUEST_TIMEOUT` is 60 s, the wait doc_drift spells in the unanswered-list line
+/// it holds the Commands page to. The const is `pub(crate)` inside a private module, so
+/// doc_drift cannot import it and its value is read here.
 #[test]
-fn the_list_request_waits_the_sixty_seconds_the_sync_section_quotes() {
+fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
     let fetch = read(repo_root().join("src/mesh/propagation_fetch.rs"));
     assert!(
         fetch.contains(

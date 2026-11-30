@@ -55,19 +55,22 @@ use crate::mesh::{
 use crate::repl::mesh::{
     ANNOUNCE_OFF_ROW, ANNOUNCE_WAIT_LEAD, ANNOUNCE_WAIT_TAIL, ASKING_LEAD, COMMANDS,
     CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL, DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL,
-    DISCONNECTED_WARNING_TAIL, EFFECTIVE_SHARES_TABLE_HEADER, FETCH_PROGRESS_FROM,
-    FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT, FOLLOW_UP_PROGRESS_TEMPLATE,
-    GROUPS, INFO_TABLE_HEADER, KNOCK_PROGRESS_TAIL, KNOCKS_TABLE_HEADER,
-    LAN_UNREACHABLE_WARNING_TAIL, LEAVING_FOR_SESSION_EXIT, LOCAL_RNSD_AUDIENCE,
+    DISCONNECTED_WARNING_TAIL, EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_MEMORY_KEY,
+    FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT,
+    FOLLOW_UP_PROGRESS_TEMPLATE, GROUPS, HOURLY_CADENCE, INFO_TABLE_HEADER, INTERFACE_ROW_GAP,
+    INTERFACES_KEY, JOINED_KEY, KNOCK_PROGRESS_TAIL, KNOCKS_TABLE_HEADER, LAN_AUDIENCE,
+    LAN_UNREACHABLE_WARNING_TAIL, LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT, LOCAL_RNSD_AUDIENCE,
     LOCAL_UNREACHABLE_WARNING_TAIL, LOOPBACK_REACH_TAIL, LOOPBACK_UNREACHABLE_WARNING_TAIL,
     OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF,
-    OFF_LINE_TAIL, PEOPLE_HELP_POINTER, REDIALING_WARNING_TAIL, RELAY_UNREACHABLE_WARNING_TAIL,
+    OFF_LINE_TAIL, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE, PROPAGATION_NODES_KEY,
+    PUBLIC_RELAY_AUDIENCE, REDIALING_WARNING_TAIL, RELAY_UNREACHABLE_WARNING_TAIL,
     REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_COUNT, REQUEST_PROGRESS_TAIL, ROUTE_LINE_LEAD,
-    ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SHARE_RULES_TABLE_HEADER,
-    SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED, SHARE_VERDICT_NOT_ALLOWED,
-    SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED, STALE_LEGEND_LEAD,
-    START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, SYNC_PROGRESS_LINE, UNKNOWN_COMMAND_LEAD,
-    UNKNOWN_COMMAND_TAIL, is_group,
+    ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SESSION_HASH_KEY, SESSION_ID_KEY,
+    SHARE_RULES_TABLE_HEADER, SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED,
+    SHARE_VERDICT_NOT_ALLOWED, SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED,
+    STALE_LEGEND_LEAD, START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, SYNC_EACH_LEAD,
+    SYNC_EACH_TAIL, SYNC_PROGRESS_LINE, UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, USER_HASH_KEY,
+    is_group,
 };
 use crate::supervisor::notification::mesh_notification;
 use crate::utils::get_env_name;
@@ -1775,6 +1778,10 @@ fn boxed_table(label: &str, sample: &str) -> Vec<Vec<String>> {
         .map(|row| row.split('┆').map(|cell| cell.trim().to_string()).collect())
         .collect();
     assert!(
+        !rows.is_empty(),
+        "{label}: the table has no rows:\n{sample}"
+    );
+    assert!(
         rows.iter().all(|row| row.len() == rows[0].len()),
         "{label}: a row has not the header's cell count:\n{sample}"
     );
@@ -1827,7 +1834,7 @@ fn hours_text(period: Duration) -> String {
 /// The people help's `stale` row as the `.mesh people list` prose quotes it.
 fn stale_legend() -> String {
     format!(
-        "stale: {STALE_LEGEND_LEAD}{}+ hourly{STALE_LEGEND_DROPPED}{}.",
+        "stale: {STALE_LEGEND_LEAD}{}+ {HOURLY_CADENCE}{STALE_LEGEND_DROPPED}{}.",
         PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS,
         hours_text(PEER_TTL)
     )
@@ -1901,7 +1908,7 @@ fn empty_interfaces_error() -> String {
 }
 
 /// The text each `WARNING:` line `.mesh on` prints for an interface that did not come
-/// up ends with, after its last placeholder.
+/// up ends with, after its last placeholder and the bracket that closes a reason.
 fn interface_warning_tails() -> Vec<String> {
     [
         LOCAL_UNREACHABLE_WARNING_TAIL,
@@ -1931,8 +1938,9 @@ fn first_contact_lines() -> [String; 3] {
 
 /// The two lines a sync ends with when a propagation node leaves the list request
 /// unanswered or its link closes first, `<node8>` standing for the node. The wait is
-/// `FETCH_REQUEST_TIMEOUT`, which its module keeps private, so its 60 s is spelt here;
-/// tests/mesh_wiki_docs.rs holds the const to that value.
+/// `FETCH_REQUEST_TIMEOUT`, a `pub(crate)` const inside a private module that cannot be
+/// imported here, so its 60 s is spelt here; tests/mesh_wiki_docs.rs holds the const to
+/// that value.
 fn list_request_lines() -> [String; 2] {
     let node = "<node8>".to_string();
     [
@@ -3226,11 +3234,12 @@ fn the_people_list_section_quotes_the_legend_as_the_code_renders_it() {
         people_legend_hits("fixture", &fixture),
         Vec::<String>::new()
     );
+    let mut cut = PEOPLE_HELP_POINTER.to_string();
+    cut.pop();
     assert_eq!(
-        people_legend_hits("fixture", &fixture.replace(" says what", " says")),
+        people_legend_hits("fixture", &fixture.replacen(PEOPLE_HELP_POINTER, &cut, 1)),
         [format!(
-            "fixture: the sample ends on {:?}, not {PEOPLE_HELP_POINTER:?}",
-            PEOPLE_HELP_POINTER.replace(" says what", " says")
+            "fixture: the sample ends on {cut:?}, not {PEOPLE_HELP_POINTER:?}"
         )]
     );
 
@@ -3421,9 +3430,10 @@ fn the_commands_page_quotes_the_first_contact_lines() {
 #[test]
 fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopback_reach() {
     let interface = format!(
-        "local rnsd at 127.0.0.1:37428  {}",
+        "local rnsd at 127.0.0.1:37428{INTERFACE_ROW_GAP}{}",
         InterfaceState::Connected
     );
+    let interface_key = format!("{INTERFACES_KEY}[0]");
     let reach = [format!(
         "`via rnsd at 127.0.0.1:37428{LOOPBACK_REACH_TAIL}`"
     )];
@@ -3443,25 +3453,25 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
     assert_eq!(
         keys,
         [
-            "user hash",
-            "session hash",
-            "session id",
-            "interfaces[0]",
-            "joined",
-            "last announce",
-            "envoy memory",
-            "propagation_nodes",
+            USER_HASH_KEY,
+            SESSION_HASH_KEY,
+            SESSION_ID_KEY,
+            interface_key.as_str(),
+            JOINED_KEY,
+            LAST_ANNOUNCE_KEY,
+            ENVOY_MEMORY_KEY,
+            PROPAGATION_NODES_KEY,
         ],
         "the sample is the node facts of a fresh node, in the order the code draws them:\n{sample}"
     );
     let shown = rows
         .iter()
-        .find(|row| row[0] == "interfaces[0]")
+        .find(|row| row[0] == interface_key)
         .map(|row| row[1].as_str());
     assert_eq!(
         shown,
         Some(interface.as_str()),
-        "the interfaces[0] row is not the default interface's label and state:\n{sample}"
+        "the {interface_key} row is not the default interface's label and state:\n{sample}"
     );
     let deployment = "Mesh-Deployment.md";
     let host = section(
@@ -3836,7 +3846,48 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             " that you declined over the mesh...",
         ]
     );
+    assert_eq!(
+        [SYNC_EACH_LEAD, SYNC_EACH_TAIL],
+        [
+            "Asking each of your ",
+            " configured propagation nodes for held messages; Ctrl-C cancels...",
+        ]
+    );
     assert_eq!(INFO_TABLE_HEADER, ["key", "value"]);
+    assert_eq!(
+        [
+            USER_HASH_KEY,
+            SESSION_HASH_KEY,
+            SESSION_ID_KEY,
+            INTERFACES_KEY,
+            JOINED_KEY,
+            LAST_ANNOUNCE_KEY,
+            ENVOY_MEMORY_KEY,
+            PROPAGATION_NODES_KEY,
+            INTERFACE_ROW_GAP,
+            HOURLY_CADENCE,
+        ],
+        [
+            "user hash",
+            "session hash",
+            "session id",
+            "interfaces",
+            "joined",
+            "last announce",
+            "envoy memory",
+            "propagation_nodes",
+            "  ",
+            "hourly",
+        ]
+    );
+    assert_eq!(
+        [LAN_AUDIENCE, PRIVATE_RELAY_AUDIENCE, PUBLIC_RELAY_AUDIENCE],
+        [
+            "everyone on this LAN",
+            "everyone joined to that relay",
+            "anyone on the internet who reaches that relay",
+        ]
+    );
     assert_eq!(
         KNOCKS_TABLE_HEADER,
         ["who", "name", "age", "intro", "user", "session"]
@@ -3916,10 +3967,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             DISCONNECTED_WARNING_TAIL,
         ],
         [
-            "); sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.",
-            "); sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.",
-            "); sessions on this link-local segment are out of reach.",
-            "); sessions behind that relay are out of reach.",
+            "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.",
+            "; sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.",
+            "; sessions on this link-local segment are out of reach.",
+            "; sessions behind that relay are out of reach.",
             "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects",
             "; the transport keeps redialing it, and `.mesh config show` shows when it connects",
             " has not finished connecting; mesh traffic through it waits until it does",
