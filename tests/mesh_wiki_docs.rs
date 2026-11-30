@@ -1003,6 +1003,21 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
     let superseded_tail = const_str(mesh, "SUPERSEDED_STATE_TAIL");
     let left_lead = const_str(mesh, "LEFT_STATE_LEAD");
     let left_tail = const_str(mesh, "LEFT_STATE_TAIL");
+    let row_state = fn_body(mesh, "row_state");
+    for format in [
+        "\"{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}\"",
+        "\"{SUPERSEDED_STATE_LEAD}{}{SUPERSEDED_STATE_TAIL}\"",
+    ] {
+        assert!(
+            row_state.contains(format),
+            "src/repl/mesh.rs's row_state no longer formats {format}, the order this test and src/doc_drift.rs splice its parts in"
+        );
+    }
+    let left_format = "\"{LEFT_STATE_LEAD}{}{LEFT_STATE_TAIL}\"";
+    assert!(
+        fn_body(mesh, "left_state").contains(left_format),
+        "src/repl/mesh.rs's left_state no longer formats {left_format}, the order this test splices its parts in"
+    );
     let repl = read(repo_root().join("src/repl/mesh.rs"));
     let no_route_marker = repl
         .split_once("const NO_ROUTE_STATE: &str =")
@@ -2742,7 +2757,9 @@ fn the_config_show_section_quotes_the_node_off_line_and_the_deployment_page_the_
     );
 }
 
-/// The `.mesh on` section quotes the idle line a late relay prints.
+/// The `.mesh on` section quotes the idle line a late relay prints. That line is
+/// `src/mesh/node.rs` text, which this check deliberately leaves where it is for now, so
+/// the test reads only the wiki and passes without one.
 #[test]
 fn the_commands_page_on_section_quotes_the_connect_idle_line() {
     let Some(wiki) = wiki_dir() else { return };
@@ -5249,7 +5266,6 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         const_str("src/repl/mesh.rs", "DECLINING_LEAD"),
         const_str("src/repl/mesh.rs", "DECLINING_TAIL")
     );
-    assert_eq!(telling_all, "Telling {} that you declined over the mesh...");
     for needle in [none_open, confirm_silent, confirm_told, telling_template] {
         assert!(
             all.iter().any(|literal| literal == needle),

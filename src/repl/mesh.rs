@@ -12788,18 +12788,18 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                 // stopped reporting before it connected (a down rnsd reads `Connecting`),
                 // and nothing retries it: whatever the fix, the node must start again.
                 InterfaceState::Unreachable { reason, .. } if status.kind == "local" => format!(
-                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}){LOCAL_UNREACHABLE_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOCAL_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } if status.is_loopback() => {
                     format!(
-                        "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}){LOOPBACK_UNREACHABLE_WARNING_TAIL}"
+                        "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOOPBACK_UNREACHABLE_WARNING_TAIL}"
                     )
                 }
                 InterfaceState::Unreachable { reason, .. } if status.kind == "lan" => format!(
-                    "{WARNING_LEAD}{LAN_WARNING_LABEL}{UNREACHABLE_WARNING_LEAD}{reason}){LAN_UNREACHABLE_WARNING_TAIL}"
+                    "{WARNING_LEAD}{LAN_WARNING_LABEL}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LAN_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } => format!(
-                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}){RELAY_UNREACHABLE_WARNING_TAIL}"
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{RELAY_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12833,6 +12833,7 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
 pub(crate) const WARNING_LEAD: &str = "WARNING: ";
 pub(crate) const LAN_WARNING_LABEL: &str = "lan";
 pub(crate) const UNREACHABLE_WARNING_LEAD: &str = " is unreachable (";
+pub(crate) const UNREACHABLE_WARNING_CLOSE: &str = ")";
 pub(crate) const NOT_REACHABLE_WARNING_LEAD: &str = " is not reachable yet: ";
 pub(crate) const LOST_CONNECTION_WARNING_LEAD: &str = " lost its connection: ";
 pub(crate) const LOCAL_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.";

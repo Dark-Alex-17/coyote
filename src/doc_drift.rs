@@ -75,8 +75,8 @@ use crate::repl::mesh::{
     STALE_LEGEND_LEAD, STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL,
     START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, SUPERSEDED_STATE_LEAD,
     SUPERSEDED_STATE_TAIL, SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE,
-    UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNREACHABLE_WARNING_LEAD, USER_HASH_KEY,
-    WARNING_LEAD, is_group,
+    UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNREACHABLE_WARNING_CLOSE,
+    UNREACHABLE_WARNING_LEAD, USER_HASH_KEY, WARNING_LEAD, is_group,
 };
 use crate::supervisor::notification::mesh_notification;
 use crate::testing::EnvVarGuard;
@@ -1862,7 +1862,8 @@ fn stale_legend() -> String {
     )
 }
 
-/// The `state` cell of a stale row as `.mesh people list` prints it.
+/// The `state` cell of a stale row as `.mesh people list` prints it. `tests/mesh_wiki_docs.rs`
+/// pins this splice order against `row_state`'s format string.
 fn stale_marker() -> String {
     format!(
         "{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}",
@@ -1945,7 +1946,9 @@ fn empty_interfaces_error() -> String {
 /// `<label>` and `<reason>` standing for the interface and the cause.
 fn interface_warning_lines() -> Vec<String> {
     let unreachable = |label: &str, tail: &str| {
-        format!("{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}<reason>){tail}")
+        format!(
+            "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}<reason>{UNREACHABLE_WARNING_CLOSE}{tail}"
+        )
     };
     let not_reachable =
         |tail: &str| format!("{WARNING_LEAD}<label>{NOT_REACHABLE_WARNING_LEAD}<reason>{tail}");
@@ -4209,6 +4212,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             WARNING_LEAD,
             LAN_WARNING_LABEL,
             UNREACHABLE_WARNING_LEAD,
+            UNREACHABLE_WARNING_CLOSE,
             NOT_REACHABLE_WARNING_LEAD,
             LOST_CONNECTION_WARNING_LEAD,
         ],
@@ -4216,6 +4220,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "WARNING: ",
             "lan",
             " is unreachable (",
+            ")",
             " is not reachable yet: ",
             " lost its connection: ",
         ]
