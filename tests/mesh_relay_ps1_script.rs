@@ -666,21 +666,19 @@ fn fn_body<'a>(source: &'a str, test: &str, row: &str) -> Option<(usize, &'a str
     Some((start, &body[..end]))
 }
 
-/// Whether `body`, the text of the test `test`, hands its own name to `ps1_rows`.
-fn runs_its_rows(body: &str, test: &str) -> bool {
-    body.contains("ps1_rows(") && body.contains(&format!("\"{test}\""))
+/// Whether `code`, the text of the test `test` with its comments removed, hands its own
+/// name to `ps1_rows`.
+fn runs_its_rows(code: &str, test: &str) -> bool {
+    code.contains("ps1_rows(") && code.contains(&format!("\"{test}\""))
 }
 
-/// Whether `body` checks the outcomes `runner` returns, however rustfmt wraps the lines:
-/// it loops over them as `for ... in runner(`, or binds them as `let outcomes = runner(`,
-/// takes one as `let Some(outcome) = row(&outcomes, ..)` and, after that statement,
-/// asserts on the outcome or on a `let` binding derived from it, matched as whole words.
-/// Line comments are dropped first, so a comment never joins the statement after it.
-fn checks_its_outcomes(body: &str, runner: &str) -> bool {
-    let words = without_line_comments(body)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+/// Whether `code`, a test's text with its comments removed, checks the outcomes `runner`
+/// returns, however rustfmt wraps the lines: it loops over them as `for ... in runner(`,
+/// or binds them as `let outcomes = runner(`, takes one as
+/// `let Some(outcome) = row(&outcomes, ..)` and, after that statement, asserts on the
+/// outcome or on a `let` binding derived from it, matched as whole words.
+fn checks_its_outcomes(code: &str, runner: &str) -> bool {
+    let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
     let statement_before = |at: usize| words[..at].rsplit([';', '{', '}']).next().unwrap().trim();
     let loops = words
         .match_indices(&format!(" in {runner}("))
@@ -710,16 +708,18 @@ fn checks_its_outcomes(body: &str, runner: &str) -> bool {
     loops || binds_a_row
 }
 
-/// `body` with each `//` comment cut to the end of its line. Strings, raw strings with
-/// any number of `#` and char literals are read as Rust reads them, so a `//` or a `"`
-/// inside one is kept, and a `'` with no closing quote two characters on starts a
-/// lifetime. A literal that never closes panics: guessing where it ends could hide or
-/// invent an assert.
-fn without_line_comments(body: &str) -> String {
+/// `body` with each `//` comment cut to the end of its line and each `/* */` comment,
+/// nested ones included as Rust nests them, replaced by a space so the tokens either
+/// side stay apart. Strings, raw strings with any number of `#` and char literals are
+/// read as Rust reads them, so a comment opener or a `"` inside one is kept, and a `'`
+/// with no closing quote two characters on starts a lifetime. A literal or block
+/// comment that never closes panics: guessing where it ends could hide or invent an
+/// assert.
+fn without_comments(body: &str) -> String {
     let chars: Vec<char> = body.chars().collect();
     let unclosed = |at: usize| -> usize {
         let rest: String = chars[at..].iter().take(40).collect();
-        panic!("a literal that never closes at {rest:?} in:\n{body}")
+        panic!("a literal or block comment that never closes at {rest:?} in:\n{body}")
     };
     let mut code = String::with_capacity(body.len());
     let mut at = 0;
@@ -730,6 +730,11 @@ fn without_line_comments(body: &str) -> String {
                     .iter()
                     .position(|&c| c == '\n')
                     .map_or(chars.len(), |len| at + len);
+                continue;
+            }
+            '/' if chars.get(at + 1) == Some(&'*') => {
+                at = block_comment_end(&chars, at).unwrap_or_else(|| unclosed(at));
+                code.push(' ');
                 continue;
             }
             '"' => string_end(&chars, at + 1).unwrap_or_else(|| unclosed(at)),
@@ -756,6 +761,29 @@ fn without_line_comments(body: &str) -> String {
         at = end;
     }
     code
+}
+
+/// Where the block comment opened at `open` ends, past the `*/` that closes it.
+fn block_comment_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut at = open;
+    while at + 1 < chars.len() {
+        match (chars[at], chars[at + 1]) {
+            ('/', '*') => {
+                depth += 1;
+                at += 2;
+            }
+            ('*', '/') => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
 }
 
 /// Where the string whose text starts at `from` ends, past its closing `"`.
@@ -798,12 +826,12 @@ fn raw_string_end(chars: &[char], text: usize, hashes: usize) -> Option<usize> {
         .map(|offset| text + offset + closing.len())
 }
 
-/// Whether a statement of `code` that starts with `assert` names `name`, or a name a
-/// `let` statement before it bound from `name`, as a whole word.
-fn asserts_on(code: &str, name: &str) -> bool {
-    let mut derived = vec![name];
+/// Whether a statement of `code` that starts with `assert` names `outcome`, or a name a
+/// `let` statement before it bound from `outcome`, as a whole word.
+fn asserts_on(code: &str, outcome: &str) -> bool {
+    let mut derived = vec![outcome];
     for statement in code.split([';', '{', '}']).map(str::trim) {
-        let names_one = derived.iter().any(|derived| names_word(statement, derived));
+        let names_one = derived.iter().any(|name| names_word(statement, name));
         if !names_one {
             continue;
         }
@@ -859,8 +887,9 @@ fn every_mapped_row_runs_here() {
             .take_while(|line| line.starts_with("#["))
             .any(|line| line == "#[test]");
         assert!(is_test, "{}: {} is not a #[test]", case.name, case.test);
+        let code = without_comments(body);
         assert!(
-            runs_its_rows(body, case.test),
+            runs_its_rows(&code, case.test),
             "{}: {} does not run its rows",
             case.name,
             case.test
@@ -872,9 +901,9 @@ fn every_mapped_row_runs_here() {
             )
         });
         let has_residual_checks = RESIDUAL_CHECK_ROWS.contains(&case.name)
-            || checks_its_outcomes(bash_body, "relay_rows");
+            || checks_its_outcomes(&without_comments(bash_body), "relay_rows");
         assert!(
-            !has_residual_checks || checks_its_outcomes(body, "ps1_rows"),
+            !has_residual_checks || checks_its_outcomes(&code, "ps1_rows"),
             "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test in a `for ... in ps1_rows(` loop, or bind `let outcomes = ps1_rows(` and assert on a row taken with `row(&outcomes, ..)`",
             case.name,
             case.test
@@ -912,15 +941,18 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
             true,
             false,
         ),
+        ("    // ps1_rows(\"t\");\n    check();", false, false),
+        ("    /* ps1_rows(\"t\"); */\n    check();", false, false),
         ("    for outcome in relay_rows(\"t\") {}", false, false),
     ] {
+        let code = without_comments(body);
         assert_eq!(
-            runs_its_rows(body, "t"),
+            runs_its_rows(&code, "t"),
             runs,
             "runs_its_rows misjudges {body:?}"
         );
         assert_eq!(
-            checks_its_outcomes(body, "ps1_rows"),
+            checks_its_outcomes(&code, "ps1_rows"),
             checks,
             "checks_its_outcomes misjudges {body:?}"
         );
@@ -1020,6 +1052,24 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
         ),
         (
             format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    /* assert!(outcome.stdout.is_empty()); */"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    /* check(outcome); /* nested */ assert!(outcome.stdout.is_empty()); */"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let out = &outcome/* the row's */.stdout;\n    assert!(out.is_empty());"
+            ),
+            true,
+        ),
+        (
+            format!(
                 "    let outcomes = relay_rows(\"t\");\n{}",
                 take_a_row.replace("&outcomes", "&others")
             ),
@@ -1027,7 +1077,7 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
         ),
     ] {
         assert_eq!(
-            checks_its_outcomes(&body, "relay_rows"),
+            checks_its_outcomes(&without_comments(&body), "relay_rows"),
             checks,
             "checks_its_outcomes misjudges {body:?}"
         );
@@ -1438,7 +1488,7 @@ fn the_template_renders_the_lan_and_relay_blocks_as_the_entrypoint_does() {
     }
     assert_eq!(
         render_template(
-            &template.replace('\n', "\r\n"),
+            &template.replace("\r\n", "\n").replace('\n', "\r\n"),
             true,
             "relay.example",
             "4242"
@@ -1500,7 +1550,7 @@ fn the_ps1_writes_the_config_the_sh_writes_but_for_the_first_line() {
 
 /// What `config_text` in `scripts/mesh-relay.sh` prints for the relay `host:port`, none
 /// when `host` is empty: it and the two functions it calls, cut from the script by name
-/// and run under `bash` on their own.
+/// and run under `bash` on their own, with `set -u` so an unset variable fails the run.
 #[cfg(unix)]
 fn sh_config_text(bash: &Path, host: &str, port: &str) -> String {
     let script = fs::read_to_string(repo_root().join("scripts").join("mesh-relay.sh")).unwrap();
@@ -1520,7 +1570,7 @@ fn sh_config_text(bash: &Path, host: &str, port: &str) -> String {
         .collect();
     let output = Command::new(bash)
         .arg("-c")
-        .arg(format!("{functions}config_text"))
+        .arg(format!("set -u\n{functions}config_text"))
         .env("RELAY_HOST", host)
         .env("RELAY_PORT", port)
         .output()

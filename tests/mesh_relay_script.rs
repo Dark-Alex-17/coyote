@@ -644,7 +644,8 @@ fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate
 
 /// The awk program `render_config` in `scripts/docker-entrypoint.sh` renders the
 /// template with: the single-quoted text after `awk -v lan=`, up to the `' "$template"`
-/// that closes it.
+/// that closes it, both inside the function's body, which ends at the first `}` that
+/// starts a line.
 fn entrypoint_awk_program() -> String {
     let path = repo_root().join("scripts").join("docker-entrypoint.sh");
     let script = fs::read_to_string(&path).unwrap();
@@ -657,6 +658,9 @@ fn entrypoint_awk_program() -> String {
     let body = &script[script
         .find("render_config() {")
         .unwrap_or_else(|| not_found("`render_config() {`"))..];
+    let body = &body[..body
+        .find("\n}\n")
+        .unwrap_or_else(|| not_found("`}` at the start of a line closing render_config"))];
     let call = &body[body
         .find("awk -v lan=")
         .unwrap_or_else(|| not_found("`awk -v lan=` in render_config"))..];
@@ -666,7 +670,7 @@ fn entrypoint_awk_program() -> String {
         + 1;
     let len = call[start..]
         .find("' \"$template\"")
-        .unwrap_or_else(|| not_found("`' \"$template\"` closing the awk program"));
+        .unwrap_or_else(|| not_found("`' \"$template\"` in render_config closing the awk program"));
     call[start..start + len].to_string()
 }
 
