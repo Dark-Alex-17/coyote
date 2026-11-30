@@ -12228,15 +12228,26 @@ const OTHER_LABEL: &str = "this node";
                 .any(|(path, _)| path.contains("conformance") || path.ends_with("pins.rs")),
             "the scan read a test-only module"
         );
-        let sources = [
-            (&["repl"], "mesh"),
-            (&["function"], "mesh"),
-            (&["utils"], "untrusted_content"),
-        ]
-        .into_iter()
-        .flat_map(|(dir, name)| module_production(dir, name))
-        .chain(mesh_sources);
+        let mut sources = Vec::new();
+        for (dir, name) in [
+            ("repl", "mesh"),
+            ("function", "mesh"),
+            ("utils", "untrusted_content"),
+        ] {
+            let module = module_production(&[dir], name);
+            let shown: usize = module
+                .iter()
+                .map(|(_, code)| shown_literals(code).len())
+                .sum();
+            assert!(
+                !module.is_empty() && shown >= 5,
+                "the scan does not reach the shown literals of src/{dir}/{name}"
+            );
+            sources.extend(module);
+        }
+        sources.extend(mesh_sources);
         let hits: Vec<String> = sources
+            .into_iter()
             .flat_map(|(path, source)| {
                 user_model_word_hits(&source)
                     .into_iter()

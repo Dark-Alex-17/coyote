@@ -1786,19 +1786,24 @@ fn the_version_pin_names_the_share_and_grant_constants() -> Result<(), String> {
     let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("mesh");
-    let source = source_scan::module_files(&mesh, "schema")
+    let header = "fn every_on_disk_store_version_is_pinned";
+    let files: Vec<String> = source_scan::module_files(&mesh, "schema")
         .iter()
-        .flat_map(|path| source_scan::code(path))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let pin = source
-        .find("fn every_on_disk_store_version_is_pinned")
+        .map(|path| source_scan::code(path).join("\n"))
+        .collect();
+    let count: usize = files.iter().map(|code| code.matches(header).count()).sum();
+    ensure(
+        count == 1,
+        format!("the schema module defines the pin test {count} times"),
+    )?;
+    let (file, pin) = files
+        .iter()
+        .find_map(|code| code.find(header).map(|pin| (code, pin)))
         .ok_or("the pin test is gone")?;
+    let open = pin + file[pin..].find('{').ok_or("the pin test has no body")?;
+    let body = source_scan::braced_body(file, open).ok_or("the pin test's body never closes")?;
     for name in ["SHARES_FILE_VERSION", "GRANT_RECORD_VERSION"] {
-        ensure(
-            source[pin..].contains(name),
-            format!("the pin does not name {name}"),
-        )?;
+        ensure(body.contains(name), format!("the pin does not name {name}"))?;
     }
     Ok(())
 }

@@ -10488,6 +10488,10 @@ local_hello() {\n\
         )
         .join("\n");
         assert!(
+            main.contains("fn main() -> Result<()>"),
+            "the scan does not reach main.rs's entry point"
+        );
+        assert!(
             !main.contains("autostart"),
             "main.rs must reach the mesh autostart only through Repl::run"
         );

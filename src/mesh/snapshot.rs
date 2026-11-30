@@ -299,13 +299,8 @@ mod tests {
             .flat_map(|path| source_scan::production_code(path))
             .collect::<Vec<_>>()
             .join("\n");
-        let header = "pub(crate) struct MeshSnapshot";
-        let name_end = production.find(header).expect("MeshSnapshot is defined") + header.len();
-        let open = production.len() - production[name_end..].trim_start().len();
-        assert!(
-            production[open..].starts_with('{'),
-            "the MeshSnapshot header no longer ends in its opening brace"
-        );
+        let header = "pub(crate) struct MeshSnapshot {";
+        let open = production.find(header).expect("MeshSnapshot is defined") + header.len() - 1;
         let mut depth = 0usize;
         let close = production[open..]
             .char_indices()
@@ -320,6 +315,10 @@ mod tests {
             .map(|(at, _)| open + at)
             .expect("the struct body closes");
         let body = &production[open..close];
+        assert!(
+            body.contains("captured_at"),
+            "the scan does not reach the MeshSnapshot fields"
+        );
         for needle in ["Mutex", "RwLock", "Arc<", "Cell", "&'"] {
             assert!(
                 !body.contains(needle),
