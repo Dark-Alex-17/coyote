@@ -19,7 +19,6 @@ use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
 pub(crate) use super::node::LAN_SILENT_NOTE;
 use super::node::MeshPaths;
-#[cfg(unix)]
 use super::node::MeshSlot;
 #[cfg(all(test, unix))]
 pub(crate) use super::node::RecordingEnvoy;
@@ -1531,15 +1530,11 @@ impl StartedRuntime {
     /// (through its slot, which is what writes the peer table); the new one starts
     /// from that table with a transport that holds no route yet.
     pub(crate) async fn restart_on(&mut self, port: u16) {
-        self.runtime = MeshRuntime::start(
-            &private_config(port),
-            true,
-            &mut self.session,
-            mesh_paths(&self.tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        self.runtime = TestNode::untagged()
+            .private(port)
+            .start_in(&self.tmp, &mut self.session)
+            .await
+            .unwrap();
     }
 
     /// Whether the node's transport has learned `destination`'s identity from an
@@ -1681,18 +1676,22 @@ async fn started_runtime_as(
     relay_handle: JoinHandle<()>,
     identity_from: Option<&std::path::Path>,
 ) -> StartedRuntime {
-    let tmp = TempDir::new(tag);
+    let mut node = TestNode::new(tag).config(config).options(options);
     if let Some(key) = identity_from {
-        let to = mesh_paths(&tmp).identity_path;
-        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::copy(key, &to).unwrap();
+        let key = key.to_path_buf();
+        node = node.prepare(move |paths| {
+            let to = &paths.identity_path;
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&key, to).unwrap();
+        });
     }
-    let mut session = Session::default();
-    let runtime = MeshRuntime::start(&config, true, &mut session, mesh_paths(&tmp), options)
-        .await
-        .unwrap();
+    let TestNodeAttempt {
+        tmp,
+        session,
+        result,
+    } = node.try_start().await;
     StartedRuntime {
-        runtime,
+        runtime: result.unwrap(),
         session,
         relay_handle,
         tmp,
@@ -1700,7 +1699,6 @@ async fn started_runtime_as(
 }
 
 /// A slot that hands its lines to the returned sink and holds no runtime yet.
-#[cfg(unix)]
 pub(crate) fn notified_slot() -> (Arc<MeshSlot>, Arc<RecordingSink>) {
     let slot = Arc::new(MeshSlot::default());
     let notifier = Arc::new(RecordingSink::default());
@@ -1708,14 +1706,19 @@ pub(crate) fn notified_slot() -> (Arc<MeshSlot>, Arc<RecordingSink>) {
     (slot, notifier)
 }
 
+type PrepareDirs = Box<dyn FnOnce(&MeshPaths) + Send>;
+
 /// A node a test starts under a fresh `TempDir` laid out by `mesh_paths`, with function
 /// calling on unless told otherwise. `new` begins from `MeshConfig::default()` with no
-/// interfaces; `private` and `local` append to them in call order.
+/// interfaces; `private`, `private_on`, `public_on` and `local` append to them in call
+/// order. An `untagged` node has no `TempDir` of its own and starts only through
+/// `start_in`.
 pub(crate) struct TestNode {
-    tag: String,
+    tag: Option<String>,
     config: MeshConfig,
     function_calling: bool,
     options: NodeOptions,
+    prepare: Option<PrepareDirs>,
     #[cfg(unix)]
     installed: bool,
 }
@@ -1746,13 +1749,21 @@ pub(crate) struct TestNodeHandle {
 impl TestNode {
     pub(crate) fn new(tag: &str) -> Self {
         Self {
-            tag: tag.to_string(),
+            tag: Some(tag.to_string()),
+            ..Self::untagged()
+        }
+    }
+
+    pub(crate) fn untagged() -> Self {
+        Self {
+            tag: None,
             config: MeshConfig {
                 interfaces: Vec::new(),
                 ..MeshConfig::default()
             },
             function_calling: true,
             options: NodeOptions::default(),
+            prepare: None,
             #[cfg(unix)]
             installed: false,
         }
@@ -1760,9 +1771,25 @@ impl TestNode {
 
     /// Appends a `private` relay on `127.0.0.1:port`.
     #[cfg(unix)]
-    pub(crate) fn private(mut self, port: u16) -> Self {
+    pub(crate) fn private(self, port: u16) -> Self {
+        self.private_on("127.0.0.1", port)
+    }
+
+    /// Appends a `private` relay on `host:port`.
+    #[cfg(unix)]
+    pub(crate) fn private_on(mut self, host: &str, port: u16) -> Self {
         self.config.interfaces.push(MeshInterface::Private {
-            host: "127.0.0.1".to_string(),
+            host: host.to_string(),
+            port,
+        });
+        self
+    }
+
+    /// Appends a `public` relay on `host:port`.
+    #[cfg(unix)]
+    pub(crate) fn public_on(mut self, host: &str, port: u16) -> Self {
+        self.config.interfaces.push(MeshInterface::Public {
+            host: host.to_string(),
             port,
         });
         self
@@ -1811,17 +1838,27 @@ impl TestNode {
         self
     }
 
-    pub(crate) async fn try_start(self) -> TestNodeAttempt {
-        let tmp = TempDir::new(&self.tag);
+    /// Writes into the node's dirs just before it starts, for a test that starts on files
+    /// left by an earlier run. `mesh_paths` only names the dirs, so a closure creates any
+    /// it writes into. `try_start` runs it before making the `Session`; `start_in` runs it
+    /// against the `Session` the caller already holds.
+    #[cfg(unix)]
+    pub(crate) fn prepare(mut self, prepare: impl FnOnce(&MeshPaths) + Send + 'static) -> Self {
+        self.prepare = Some(Box::new(prepare));
+        self
+    }
+
+    pub(crate) async fn try_start(mut self) -> TestNodeAttempt {
+        let tmp = TempDir::new(
+            self.tag
+                .as_deref()
+                .expect("an untagged TestNode starts through start_in, not try_start or start"),
+        );
+        if let Some(prepare) = self.prepare.take() {
+            prepare(&mesh_paths(&tmp));
+        }
         let mut session = Session::default();
-        let result = MeshRuntime::start(
-            &self.config,
-            self.function_calling,
-            &mut session,
-            mesh_paths(&tmp),
-            self.options,
-        )
-        .await;
+        let result = self.launch(&tmp, &mut session).await;
         TestNodeAttempt {
             result,
             session,
@@ -1829,13 +1866,46 @@ impl TestNode {
         }
     }
 
+    /// Starts on a `TempDir` and `Session` the test keeps, for a node that shares or
+    /// reuses them. A `prepare` hook runs first.
+    #[cfg(unix)]
+    pub(crate) async fn start_in(
+        mut self,
+        tmp: &TempDir,
+        session: &mut Session,
+    ) -> anyhow::Result<Arc<MeshRuntime>> {
+        assert!(
+            self.tag.is_none(),
+            "a tagged TestNode starts through try_start or start, not start_in"
+        );
+        if let Some(prepare) = self.prepare.take() {
+            prepare(&mesh_paths(tmp));
+        }
+        self.launch(tmp, session).await
+    }
+
+    async fn launch(
+        self,
+        tmp: &TempDir,
+        session: &mut Session,
+    ) -> anyhow::Result<Arc<MeshRuntime>> {
+        MeshRuntime::start(
+            &self.config,
+            self.function_calling,
+            session,
+            mesh_paths(tmp),
+            self.options,
+        )
+        .await
+    }
+
     #[cfg(unix)]
     pub(crate) async fn start(self) -> TestNodeHandle {
         let installed = self.installed;
         let TestNodeAttempt {
-            result,
-            session,
             tmp,
+            session,
+            result,
         } = self.try_start().await;
         let runtime = result.unwrap();
         let (slot, notifier) = notified_slot();

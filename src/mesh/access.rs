@@ -1938,8 +1938,8 @@ mod tests {
     use crate::mesh::request::MESSAGE_PATH;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        AccessScript, INTEROP_TIMEOUT, POLL, PeerStub, ScriptedAccess, derived_sighting,
-        loopback_relay, mesh_paths, private_config, wait_until,
+        AccessScript, INTEROP_TIMEOUT, POLL, PeerStub, ScriptedAccess, TestNode, derived_sighting,
+        loopback_relay, wait_until,
     };
     #[cfg(unix)]
     use crate::mesh::trust::TrustOptions;
@@ -3819,13 +3819,13 @@ mod tests {
         /// Joined to a relay with no snapshot published, so there is no share root.
         async fn unrooted(tag: &str) -> Self {
             let (addr, relay, _) = loopback_relay().await;
-            Self::start_in(TempDir::new(tag), Session::default(), addr.port(), relay).await
+            Self::start_under(TempDir::new(tag), Session::default(), addr.port(), relay).await
         }
 
         /// Joined to `stub` as its one peer, each trusting the other, so a decision
         /// reply has somewhere to land.
         async fn beside(tag: &str, stub: &PeerStub) -> Self {
-            let installed = Self::start_in(
+            let installed = Self::start_under(
                 TempDir::new(tag),
                 Session::default(),
                 stub.port(),
@@ -3866,14 +3866,14 @@ mod tests {
                 tmp, session, port, ..
             } = self;
             let installed =
-                Self::start_in(tmp, session, port, tokio::spawn(std::future::ready(()))).await;
+                Self::start_under(tmp, session, port, tokio::spawn(std::future::ready(()))).await;
             installed.publish_root();
             installed.learn(stub).await;
             installed.hooks.drain();
             installed
         }
 
-        async fn start_in(
+        async fn start_under(
             tmp: TempDir,
             mut session: Session,
             port: u16,
@@ -3883,18 +3883,15 @@ mod tests {
             fs::create_dir_all(root.join("src")).unwrap();
             let slot = Arc::new(MeshSlot::default());
             let hooks = RecordingHookSink::attach(&slot.hooks());
-            let runtime = MeshRuntime::start(
-                &private_config(port),
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions {
+            let runtime = TestNode::untagged()
+                .private(port)
+                .options(NodeOptions {
                     hooks: slot.hooks(),
                     ..NodeOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+                })
+                .start_in(&tmp, &mut session)
+                .await
+                .unwrap();
             slot.install(Arc::clone(&runtime)).unwrap();
             let idle = Arc::new(RecordingIdleSink::default());
             slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);

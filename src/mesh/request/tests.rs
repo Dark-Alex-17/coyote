@@ -452,8 +452,8 @@ pub(crate) mod network {
         received_reply, to_request_body,
     };
     use crate::mesh::node::{
-        DRAINED_ON_ABANDON, FullEnvoy, KnockOptions, MeshRuntime, MeshSlot, NodeOptions,
-        RecordingEnvoy, SHUTDOWN_GRACE, fail_next_announce_of,
+        DRAINED_ON_ABANDON, FullEnvoy, KnockOptions, MeshRuntime, MeshSlot, RecordingEnvoy,
+        SHUTDOWN_GRACE, fail_next_announce_of,
     };
     use crate::mesh::notify::Source;
     use crate::mesh::peers::{FarewellTime, LeftMark, PEER_TTL, PeerSighting, PeerTable};
@@ -468,9 +468,9 @@ pub(crate) mod network {
     use crate::mesh::shares::WriteScope;
     use crate::mesh::snapshot::{MeshSnapshot, RepoInfo, TurnState};
     use crate::mesh::test_support::{
-        Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, POLL, TempDir, TrustList,
-        contains_bytes, loopback_relay, map, mesh_paths, private_config, snapshot_fixture,
-        started_runtime, t_epoch, wait_until,
+        Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, POLL, TempDir, TestNode,
+        TestNodeAttempt, TrustList, contains_bytes, loopback_relay, map, mesh_paths,
+        private_config, snapshot_fixture, started_runtime, t_epoch, wait_until,
     };
     use crate::mesh::trust::{
         IdentityStanding, InstancePresence, Rule, ServedBy, TRUST_FILE_VERSION, TrustChange,
@@ -1490,10 +1490,11 @@ pub(crate) mod network {
             let mut config = private_config(responder.port);
             configure(&mut config);
             let mut session = Session::default();
-            let node_a =
-                MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-                    .await
-                    .unwrap();
+            let node_a = TestNode::untagged()
+                .config(config)
+                .start_in(&tmp, &mut session)
+                .await
+                .unwrap();
             let recorder_a = Arc::new(Recorder::default());
             let a_hash = node_a.destination_hash().await;
             let a_desc = loop {
@@ -3491,17 +3492,15 @@ pub(crate) mod network {
         let responder = Responder::listen(recorder_b.clone(), TcpServer::DEFAULT_CLIENT_MTU).await;
         let mut b_announces = responder.transport.recv_announces().await;
 
-        let tmp = TempDir::new("request-runtime");
-        let mut session = Session::default();
-        let node_a = MeshRuntime::start(
-            &private_config(responder.port),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeAttempt {
+            tmp: _tmp,
+            session: _session,
+            result,
+        } = TestNode::new("request-runtime")
+            .private(responder.port)
+            .try_start()
+            .await;
+        let node_a = result.unwrap();
         let recorder_a = Arc::new(Recorder::default());
         node_a.set_request_handler(recorder_a.clone());
         let a_hash = node_a.destination_hash().await;
@@ -5683,26 +5682,28 @@ pub(crate) mod network {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mesh_runtime_refuses_to_start_on_a_corrupt_trust_list() {
         let (addr, relay, _) = loopback_relay().await;
-        let tmp = TempDir::new("request-runtime-corrupt-trust");
+        let TestNodeAttempt {
+            tmp,
+            session: _,
+            result,
+        } = TestNode::new("request-runtime-corrupt-trust")
+            .private(addr.port())
+            .prepare(|paths| {
+                let trust_path = mesh_config_dir(&paths.config_dir).join("trust.yaml");
+                fs::create_dir_all(trust_path.parent().unwrap()).unwrap();
+                fs::write(
+                    &trust_path,
+                    format!("version: {TRUST_FILE_VERSION}\nidentities: [not, a, map]\n"),
+                )
+                .unwrap();
+            })
+            .try_start()
+            .await;
         let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
+        let identity_path = paths.identity_path;
         let trust_path = mesh_config_dir(&paths.config_dir).join("trust.yaml");
-        fs::create_dir_all(trust_path.parent().unwrap()).unwrap();
-        fs::write(
-            &trust_path,
-            format!("version: {TRUST_FILE_VERSION}\nidentities: [not, a, map]\n"),
-        )
-        .unwrap();
 
-        let Err(err) = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut Session::default(),
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        else {
+        let Err(err) = result else {
             panic!("a corrupt trust list must refuse the start");
         };
 
@@ -5744,14 +5745,10 @@ pub(crate) mod network {
         fail_next_announce_of(hash);
         let drained_before = DRAINED_ON_ABANDON.load(Ordering::SeqCst);
 
-        let Err(err) = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
+        let Err(err) = TestNode::untagged()
+            .private(addr.port())
+            .start_in(&tmp, &mut session)
+            .await
         else {
             panic!("a failed first announce must refuse the start");
         };
@@ -5770,15 +5767,11 @@ pub(crate) mod network {
             "the abandoned start must wait for its request handlers"
         );
 
-        let node = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .expect("the abandoned start must release the instance and identity locks");
+        let node = TestNode::untagged()
+            .private(addr.port())
+            .start_in(&tmp, &mut session)
+            .await
+            .expect("the abandoned start must release the instance and identity locks");
         let slot = Arc::new(MeshSlot::default());
         slot.install(node).unwrap();
         assert!(slot.stop().await.unwrap());

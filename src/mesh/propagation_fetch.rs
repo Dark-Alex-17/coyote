@@ -4572,16 +4572,16 @@ mod tests {
         use crate::mesh::announce::AnnounceAppData;
         use crate::mesh::identity::load_or_mint_identity;
         use crate::mesh::mesh_cache_dir;
-        use crate::mesh::node::{MeshRuntime, MeshSlot, NodeOptions};
+        use crate::mesh::node::{MeshRuntime, MeshSlot};
         use crate::mesh::propagation_nodes::{PROPAGATION_NODE_TABLE_FILE, PropagationNodeTable};
         use crate::mesh::request::network::{request_sent_as, request_went_as};
         use crate::mesh::request::{NAME_HASH_LEN, SizeBranch};
         use crate::mesh::test_support::{
-            Connector, FakeNode, INTEROP_TIMEOUT, LEGACY_LINK_MTU, POLL, StartedRuntime,
-            mesh_paths, private_config, started_runtime, started_runtime_on, wait_until,
+            Connector, FakeNode, INTEROP_TIMEOUT, LEGACY_LINK_MTU, POLL, StartedRuntime, TestNode,
+            TestNodeAttempt, mesh_paths, started_runtime, started_runtime_on, wait_until,
         };
 
-        use rns_transport::destination::DestinationName;
+        use rns_transport::destination::{DestinationDesc, DestinationName};
         use rns_transport::identity::PrivateIdentity as TransportIdentity;
         use rns_transport::identity_bridge::to_transport_private_identity;
         use rns_transport::iface::InterfaceSharedConfig;
@@ -4593,6 +4593,27 @@ mod tests {
         /// Ceiling on one whole fetch against the fake node: a link, an identify and up to
         /// three rounds over loopback.
         const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+
+        /// Files `destination` in the propagation node table under `cache_dir`, as an
+        /// earlier run that heard it announce would have left it.
+        fn persist_propagation_node(cache_dir: &Path, destination: DestinationDesc) {
+            let persisted = PropagationNodeTable::load(
+                mesh_cache_dir(cache_dir).join(PROPAGATION_NODE_TABLE_FILE),
+                SystemTime::now(),
+            )
+            .unwrap();
+            persisted.observe(
+                PropagationNode {
+                    destination,
+                    stamp_cost: 0,
+                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
+                    propagation_enabled: true,
+                },
+                1,
+                SystemTime::now(),
+            );
+            persisted.persist_if_dirty().unwrap();
+        }
 
         /// Our side: a `Connector` joined to the fake, the fake as the `PropagationNode` its
         /// announce described, and a peer table, trust list, store path and sink of its own.
@@ -5795,17 +5816,15 @@ mod tests {
         async fn the_runtime_fetches_from_the_node_it_heard_and_stopping_it_cancels_a_fetch() {
             // A `MeshRuntime` joins with `TcpClient`'s default MTU, so the fake matches it.
             let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
-            let tmp = TempDir::new("fetch-net-runtime");
-            let mut session = Session::default();
-            let runtime = MeshRuntime::start(
-                &private_config(fake.listener.port),
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap();
+            let TestNodeAttempt {
+                tmp,
+                session: _session,
+                result,
+            } = TestNode::new("fetch-net-runtime")
+                .private(fake.listener.port)
+                .try_start()
+                .await;
+            let runtime = result.unwrap();
             fake.announce().await;
             wait_until("the runtime to file the propagation node", || {
                 runtime.propagation_nodes().select().is_ok()
@@ -5875,32 +5894,17 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_fresh_runtime_fetches_from_the_persisted_node_without_hearing_it_announce() {
             let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
-            let tmp = TempDir::new("fetch-net-persisted-node");
-            let table_path =
-                mesh_cache_dir(&tmp.path.join("cache")).join(PROPAGATION_NODE_TABLE_FILE);
-            let persisted = PropagationNodeTable::load(table_path, SystemTime::now()).unwrap();
-            persisted.observe(
-                PropagationNode {
-                    destination: fake.listener.desc,
-                    stamp_cost: 0,
-                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
-                    propagation_enabled: true,
-                },
-                1,
-                SystemTime::now(),
-            );
-            persisted.persist_if_dirty().unwrap();
-
-            let mut session = Session::default();
-            let runtime = MeshRuntime::start(
-                &private_config(fake.listener.port),
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap();
+            let destination = fake.listener.desc;
+            let TestNodeAttempt {
+                tmp: _tmp,
+                session: _session,
+                result,
+            } = TestNode::new("fetch-net-persisted-node")
+                .private(fake.listener.port)
+                .prepare(move |paths| persist_propagation_node(&paths.cache_dir, destination))
+                .try_start()
+                .await;
+            let runtime = result.unwrap();
             let selected = runtime.propagation_nodes().select().unwrap();
             assert_eq!(
                 selected.destination.address_hash.to_hex_string(),
@@ -5934,41 +5938,25 @@ mod tests {
             let a_identity = transport_identity_of(&a_core);
             let a_destination = a.runtime.destination_hash().await;
 
-            let b_tmp = TempDir::new("fetch-net-restart-b");
-            TrustList::default()
-                .identity(&identity_hex(&a_identity), true)
-                .write(&b_tmp.path.join("config"));
-            let persisted = PropagationNodeTable::load(
-                mesh_cache_dir(&b_tmp.path.join("cache")).join(PROPAGATION_NODE_TABLE_FILE),
-                SystemTime::now(),
-            )
-            .unwrap();
-            persisted.observe(
-                PropagationNode {
-                    destination: fake.listener.desc,
-                    stamp_cost: 0,
-                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
-                    propagation_enabled: true,
-                },
-                1,
-                SystemTime::now(),
-            );
-            persisted.persist_if_dirty().unwrap();
-            let mut session = Session::default();
-            let runtime = MeshRuntime::start(
-                &private_config(fake.listener.port),
-                true,
-                &mut session,
-                mesh_paths(&b_tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap();
+            let trusted = TrustList::default().identity(&identity_hex(&a_identity), true);
+            let destination = fake.listener.desc;
+            let TestNodeAttempt {
+                tmp,
+                session,
+                result,
+            } = TestNode::new("fetch-net-restart-b")
+                .private(fake.listener.port)
+                .prepare(move |paths| {
+                    trusted.write(&paths.config_dir);
+                    persist_propagation_node(&paths.cache_dir, destination);
+                })
+                .try_start()
+                .await;
             let mut b = StartedRuntime {
-                runtime,
+                runtime: result.unwrap(),
                 session,
                 relay_handle: tokio::spawn(std::future::ready(())),
-                tmp: b_tmp,
+                tmp,
             };
             let b_core = load_or_mint_identity(&mesh_paths(&b.tmp).identity_path).unwrap();
 
@@ -6070,33 +6058,14 @@ mod tests {
             let b_id = transport_identity_of(&b);
             TrustList::default()
                 .identity(&identity_hex(&b_id), true)
-                .write(&tmp.path.join("config"));
-            let persisted = PropagationNodeTable::load(
-                mesh_cache_dir(&tmp.path.join("cache")).join(PROPAGATION_NODE_TABLE_FILE),
-                SystemTime::now(),
-            )
-            .unwrap();
-            persisted.observe(
-                PropagationNode {
-                    destination: fake.listener.desc,
-                    stamp_cost: 0,
-                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
-                    propagation_enabled: true,
-                },
-                1,
-                SystemTime::now(),
-            );
-            persisted.persist_if_dirty().unwrap();
+                .write(&mesh_paths(&tmp).config_dir);
+            persist_propagation_node(&mesh_paths(&tmp).cache_dir, fake.listener.desc);
             let start = || async {
-                let runtime = MeshRuntime::start(
-                    &private_config(fake.listener.port),
-                    true,
-                    &mut Session::default(),
-                    mesh_paths(&tmp),
-                    NodeOptions::default(),
-                )
-                .await
-                .unwrap();
+                let runtime = TestNode::untagged()
+                    .private(fake.listener.port)
+                    .start_in(&tmp, &mut Session::default())
+                    .await
+                    .unwrap();
                 let slot = Arc::new(MeshSlot::default());
                 slot.install(runtime.clone()).unwrap();
                 (runtime, slot)
