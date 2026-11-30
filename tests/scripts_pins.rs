@@ -1178,40 +1178,17 @@ fn installers_pin_https_tls12_and_gate_the_prompt_on_a_tty() {
     );
 }
 
+/// The config the relay scripts write is not pinned here: the executors in
+/// `tests/mesh_relay_script.rs` and `tests/mesh_relay_ps1_script.rs` hold its non-comment
+/// lines to `reticulum.config.tmpl`, whose values the image template pin below holds.
 #[test]
-fn relay_scripts_write_the_logging_section_and_unbuffered_service_environment() {
+fn relay_scripts_set_unbuffered_service_environment_and_ready_timeout() {
     for name in RELAY_SCRIPTS {
         let script = read(scripts_dir().join(name));
-        assert!(
-            script.contains("[logging]"),
-            "{name} must write a `[logging]` section: rnsd applies -v flags only when it exists"
-        );
-        assert!(
-            script.contains("loglevel = 4"),
-            "{name} must write `loglevel = 4` (LOG_INFO) so TCP interface lines are visible with -vv"
-        );
         assert!(
             script.contains("PYTHONUNBUFFERED=1"),
             "{name} must set PYTHONUNBUFFERED=1 in the service environment: rnsd print()s to a non-TTY sink and the lines sit in the block buffer otherwise"
         );
-        assert!(
-            script.contains("ingress_control = No"),
-            "{name} must write `ingress_control = No` on the loopback listener: the default holds a brand-new identity's first announce"
-        );
-        assert!(
-            !script.contains("share_instance = No"),
-            "{name} must not write `share_instance = No`: rnstatus, rnpath, Sideband and NomadNet on the host attach to the shared instance"
-        );
-        for needle in [
-            "share_instance = Yes",
-            "shared_instance_port = 37428",
-            "instance_name = default",
-        ] {
-            assert!(
-                script.contains(needle),
-                "{name} must write `{needle}`: Coyote's shipped `type: local` entry attaches to this shared instance"
-            );
-        }
         assert!(
             script.contains("exit 3"),
             "{name} must exit 3 when the listener does not come up: the README documents that code"

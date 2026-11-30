@@ -31,6 +31,10 @@ use support::{
     relay_cases::{
         BLANK, CASES, Entries, FIREWALL_POINTER, LAUNCHCTL_LIKE_LAUNCHD, LAUNCHCTL_UNLOADING_AFTER,
         PROPAGATION_NODE_POINTER, RESIDUAL_CHECK_ROWS, RelayCase, ToolPath,
+        assert_heartbeat_block_matches_the_template, assert_matches_the_template,
+        assert_no_announce_rate_setting, assert_same_lines,
+        assert_the_listener_predicate_judges_its_table, config_keys, misadvertises_the_listener,
+        render_template, reticulum_template, sessions_comment,
     },
     script::{self, current_uid, on_path, run, running_as_root},
 };
@@ -651,22 +655,12 @@ fn the_dry_run_prints_the_whole_plan_and_creates_nothing() {
 }
 
 /// The heartbeat comment the pins read in the script source reaches the config the
-/// script actually writes (and the dry-run plan), byte for byte as `scripts/reticulum.config.tmpl`
-/// carries it, right under `enable_transport = True`; and neither output sets
-/// `announce_rate_target` or `announce_rate_grace`, so a relay built by the script keeps
-/// Reticulum's hourly default the comment describes.
+/// script actually writes (and the dry-run plan), byte for byte as the rendered
+/// `scripts/reticulum.config.tmpl` carries it, right under `enable_transport = True`;
+/// and neither output sets `announce_rate_target` or `announce_rate_grace`, so a relay
+/// built by the script keeps Reticulum's hourly default the comment describes.
 #[test]
 fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone() {
-    let template = fs::read_to_string(repo_root().join("scripts/reticulum.config.tmpl")).unwrap();
-    let reference = heartbeat_block(&template);
-    assert!(
-        reference.iter().any(|line| line.contains("hourly"))
-            && reference
-                .iter()
-                .any(|line| line.contains("DEFAULT_AR_TARGET")),
-        "the template block names the hourly heartbeat and Reticulum's constant: {reference:#?}"
-    );
-
     for outcome in relay_rows(
         "the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate_alone",
     ) {
@@ -676,53 +670,83 @@ fn the_written_config_carries_the_heartbeat_comment_and_leaves_the_announce_rate
             let config = outcome.home.path().join(outcome.case.seed_at.relative());
             (fs::read_to_string(config).unwrap(), "written config")
         };
-        assert_eq!(
-            heartbeat_block(&text),
-            reference,
-            "the {what}'s heartbeat comment differs from the template's:\n{text}"
-        );
-        assert_no_announce_rate_setting(&text, what);
+        let what = format!("{what} of row {}", outcome.case.name);
+        assert_heartbeat_block_matches_the_template(&text, &what);
+        assert_no_announce_rate_setting(&text, &what);
     }
 }
 
-/// The run of `#` comment lines right after `enable_transport = True` (blank lines between
-/// skipped), trimmed, as the scripts pin reads it.
-fn heartbeat_block(text: &str) -> Vec<String> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let at = lines
-        .iter()
-        .position(|line| *line == "enable_transport = True")
-        .unwrap_or_else(|| panic!("no `enable_transport = True` in:\n{text}"));
-    lines[at + 1..]
-        .iter()
-        .skip_while(|line| line.is_empty())
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| line.to_string())
-        .collect()
-}
-
-/// No uncommented line of `text` assigns an announce-rate key: Reticulum reads
-/// `announce_rate_target`, `announce_rate_grace` and `announce_rate_penalty` only as
-/// interface settings, so any such assignment would lower or alter the hourly default.
-fn assert_no_announce_rate_setting(text: &str, what: &str) {
-    let offending: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter(|line| {
-            let key = line.split('=').next().unwrap_or_default().trim();
-            key.starts_with("announce_rate")
-        })
-        .collect();
-    assert!(
-        offending.is_empty(),
-        "the {what} sets an announce-rate key: {offending:?}"
-    );
-    assert!(
-        text.lines()
-            .filter(|line| !line.trim().starts_with('#'))
-            .all(|line| !line.contains("default_ar_")),
-        "the {what} sets a [reticulum] announce-rate default"
+/// The template the configs are held to, rendered as the entrypoint renders it: the
+/// `#@if lan` block is the AutoInterface stanza with its comment and the blank line after
+/// it, and lan=0 renders the lan=1 text without exactly that; the Team Relay stanza
+/// appears, host and port filled in, only for a relay host; no marker or placeholder is
+/// left in a render; and a CRLF checkout renders the same text.
+#[test]
+fn the_template_renders_the_lan_and_relay_blocks_as_the_entrypoint_does() {
+    let template = reticulum_template();
+    for (host, port) in [("", ""), ("relay.example", "4242")] {
+        let lan = render_template(&template, true, host, port);
+        let no_lan = render_template(&template, false, host, port);
+        let lan_lines: Vec<&str> = lan.split_inclusive('\n').collect();
+        let no_lan_lines: Vec<&str> = no_lan.split_inclusive('\n').collect();
+        let at = lan_lines
+            .iter()
+            .zip(&no_lan_lines)
+            .take_while(|(with, without)| with == without)
+            .count();
+        let removed = lan_lines.len().saturating_sub(no_lan_lines.len());
+        let stanza: Vec<&str> = lan_lines[at..at + removed]
+            .iter()
+            .map(|line| line.trim())
+            .collect();
+        assert!(
+            matches!(
+                stanza.as_slice(),
+                [comment, "[[Coyote Local]]", "type = AutoInterface", "enabled = Yes", ""]
+                    if comment.starts_with('#')
+            ),
+            "relay {host:?}: lan=0 must drop the AutoInterface stanza, its comment and the blank line after it, and nothing else first: {stanza:?}"
+        );
+        assert_same_lines(
+            &no_lan_lines,
+            &[&lan_lines[..at], &lan_lines[at + removed..]].concat(),
+            &format!(
+                "relay {host:?}: the lan=0 render against the lan=1 render minus the LAN stanza"
+            ),
+        );
+        for (render, which) in [(&lan, "lan=1"), (&no_lan, "lan=0")] {
+            assert!(
+                !render.contains("@RELAY_") && !render.contains("#@"),
+                "the {which} render for relay {host:?} keeps a placeholder or a marker line:\n{render}"
+            );
+            if host.is_empty() {
+                assert!(
+                    !render.contains("[[Team Relay]]"),
+                    "the {which} render without a relay has a Team Relay stanza:\n{render}"
+                );
+            } else {
+                for needle in [
+                    "  [[Team Relay]]\n",
+                    "    target_host = relay.example\n",
+                    "    target_port = 4242\n",
+                ] {
+                    assert!(
+                        render.contains(needle),
+                        "the {which} render for relay.example:4242 lacks {needle:?}:\n{render}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        render_template(
+            &template.replace('\n', "\r\n"),
+            true,
+            "relay.example",
+            "4242"
+        ),
+        render_template(&template, true, "relay.example", "4242"),
+        "a CRLF checkout of the template renders a different config"
     );
 }
 
@@ -1038,6 +1062,7 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
         "the written config pins the shared instance Coyote attaches to:\n{text}"
     );
     assert!(!text.contains("[[Team Relay]]"), "{text}");
+    assert_matches_the_template(&text, "", "", "written config");
     let siblings: Vec<_> = fs::read_dir(config.parent().unwrap())
         .unwrap()
         .flatten()
@@ -1076,6 +1101,7 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                         "fresh config lacks {needle:?}:\n{text}"
                     );
                 }
+                assert_matches_the_template(&text, "relay.example", "4242", "relay config");
             }
             "relay-replaced" => {
                 let text = fs::read_to_string(&config).unwrap();
@@ -2683,27 +2709,6 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     );
 }
 
-/// The planned config, split into `(section, key, value)` the way rnsd's ConfigObj reads
-/// it: `[x]` opens a section, `[[y]]` a subsection; comments and blanks are skipped.
-fn config_keys(plan: &str) -> Vec<(String, String, String)> {
-    let mut section = String::new();
-    let mut out = Vec::new();
-    for raw in plan.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("[coyote-mesh]") {
-            continue;
-        }
-        if line.starts_with("[[") {
-            section = format!("{}/{}", section.split('/').next().unwrap(), line);
-        } else if line.starts_with('[') {
-            section = line.to_string();
-        } else if let Some((k, v)) = line.split_once(" = ") {
-            out.push((section.clone(), k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-    out
-}
-
 /// The shared-instance keys Coyote's default `local` entry attaches through sit in the
 /// `[reticulum]` section, where rnsd reads them, with Reticulum's default values.
 #[test]
@@ -2728,67 +2733,12 @@ fn the_shared_instance_keys_land_in_the_reticulum_section() {
     }
 }
 
-/// The comment block directly above the `[[Coyote Sessions]]` header of a planned
-/// config, its `#` lines trimmed and joined with spaces.
-fn sessions_comment(plan: &str) -> String {
-    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
-    let header = lines
-        .iter()
-        .position(|line| *line == "[[Coyote Sessions]]")
-        .unwrap_or_else(|| panic!("the plan has no [[Coyote Sessions]] stanza:\n{plan}"));
-    let mut comment: Vec<&str> = lines[..header]
-        .iter()
-        .rev()
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| line.trim_start_matches('#').trim())
-        .collect();
-    comment.reverse();
-    comment.join(" ")
-}
-
-/// True when `comment` invites other hosts to dial a listener bound to `listen_ip`
-/// that only this machine can reach, without saying it listens on loopback only.
-fn misadvertises_the_listener(comment: &str, listen_ip: &str) -> bool {
-    let comment = comment.to_lowercase();
-    let invites_other_hosts = comment.contains("other hosts") || comment.contains("--relay");
-    invites_other_hosts && listen_ip.starts_with("127.") && !comment.contains("loopback only")
-}
-
 /// A listener the written config offers to other hosts must say it listens on loopback
 /// only while `listen_ip` is a loopback address, since such a listener refuses every
 /// connection that does not originate on this machine.
 #[test]
 fn a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only() {
-    for (comment, listen_ip, expected) in [
-        (
-            "The TCP hop for other hosts that dial this one as their relay (--relay <this host>:4242)",
-            "127.0.0.1",
-            true,
-        ),
-        (
-            "Other hosts can use this one as their relay.",
-            "127.0.0.1",
-            true,
-        ),
-        ("Point --relay at this host.", "127.0.0.1", true),
-        (
-            "It listens on loopback only: for other hosts to dial this one, set listen_ip.",
-            "127.0.0.1",
-            false,
-        ),
-        ("For other hosts that dial this one.", "0.0.0.0", false),
-        (
-            "The TCP hop for a session on this host.",
-            "127.0.0.1",
-            false,
-        ),
-    ] {
-        assert_eq!(
-            misadvertises_the_listener(comment, listen_ip),
-            expected,
-            "the predicate misjudges {comment:?} at listen_ip = {listen_ip}"
-        );
-    }
+    assert_the_listener_predicate_judges_its_table();
 
     for outcome in relay_rows("a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only")
     {
