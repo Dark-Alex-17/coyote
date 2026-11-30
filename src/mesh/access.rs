@@ -1938,8 +1938,8 @@ mod tests {
     use crate::mesh::request::MESSAGE_PATH;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        AccessScript, INTEROP_TIMEOUT, POLL, PeerStub, ScriptedAccess, derived_sighting,
-        loopback_relay, mesh_paths, private_config, wait_until,
+        AccessScript, INTEROP_TIMEOUT, POLL, PeerStub, ScriptedAccess, TestNode, derived_sighting,
+        loopback_relay, wait_until,
     };
     #[cfg(unix)]
     use crate::mesh::trust::TrustOptions;
@@ -3883,18 +3883,15 @@ mod tests {
             fs::create_dir_all(root.join("src")).unwrap();
             let slot = Arc::new(MeshSlot::default());
             let hooks = RecordingHookSink::attach(&slot.hooks());
-            let runtime = MeshRuntime::start(
-                &private_config(port),
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions {
+            let runtime = TestNode::new("access-installed")
+                .private(port)
+                .options(NodeOptions {
                     hooks: slot.hooks(),
                     ..NodeOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+                })
+                .start_in(&tmp, &mut session)
+                .await
+                .unwrap();
             slot.install(Arc::clone(&runtime)).unwrap();
             let idle = Arc::new(RecordingIdleSink::default());
             slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
