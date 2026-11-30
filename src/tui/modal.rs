@@ -372,14 +372,16 @@ impl PendingPrompt {
             if self.seen_all {
                 top
             } else {
-                top.min(self.read_through)
+                top.min(self.read_through.max(self.question_top))
             }
         };
         self.question_top = top.min(self.last_question_top(given));
     }
 
     /// Moves the question by `direction` pages of the rows `given`: a
-    /// page is one line short of what shows, so a line carries over.
+    /// page is one line short of what shows, so a line carries over,
+    /// except while catching up, when a page lands on the first line
+    /// not yet drawn.
     pub(super) fn page_question(&mut self, direction: i32, given: Rect) {
         let page = question_text_rows(given.height).saturating_sub(1).max(1);
         let page = i32::try_from(page).unwrap_or(i32::MAX);

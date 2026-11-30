@@ -1441,9 +1441,10 @@ fn assert_burst_then_hold_unlocks(mut step: impl FnMut(&mut Harness)) {
     assert_refused(&mut harness, &asker);
     let rendered = harness.draw();
     let (burst_start, _) = marker_range(&rendered);
-    assert!(
-        burst_start <= first_end + 1,
-        "a line was skipped:\n{rendered}"
+    assert_eq!(
+        burst_start,
+        first_end + 1,
+        "a line was skipped or the burst did not move:\n{rendered}"
     );
     hold_until_step_sixty(&mut harness, &asker, &mut step);
     let rendered = harness.draw();
@@ -1470,9 +1471,10 @@ fn paging_faster_than_frames_never_skips_an_unread_line() {
     harness.press(KeyCode::PageDown);
     let rendered = harness.draw();
     let (second_start, _) = marker_range(&rendered);
-    assert!(
-        second_start <= first_end + 1,
-        "a line was skipped:\n{rendered}"
+    assert_eq!(
+        second_start,
+        first_end + 1,
+        "a line was skipped or the burst did not move:\n{rendered}"
     );
     page_to_step_sixty(&mut harness);
     let rendered = harness.draw();
@@ -1595,7 +1597,8 @@ fn wrapping_tool_confirm(harness: &mut Harness) -> Asker {
 
 /// Widening the screen part-way through an unread question re-wraps it
 /// shorter; the view goes back to the top rather than landing on an end
-/// whose lines were never shown, and the question stays unanswerable.
+/// whose lines were never shown, and the question stays unanswerable
+/// until it has been paged through again to its last line.
 #[test]
 fn a_width_change_before_the_end_reads_the_question_again_from_the_top() {
     let mut harness = Harness::standalone(40, 12);
@@ -1618,8 +1621,21 @@ fn a_width_change_before_the_end_reads_the_question_again_from_the_top() {
     assert!(marker.ends_with(" of 20"), "{rendered}");
     assert!(!rendered.contains("y = yes"), "{rendered}");
     assert_refused(&mut harness, &asker);
-    harness.press(KeyCode::Esc);
-    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+    let mut presses = 0;
+    while !harness.draw().contains("step 20") {
+        assert!(presses < 60, "PgDn never reached the end");
+        assert_refused(&mut harness, &asker);
+        harness.press(KeyCode::PageDown);
+        presses += 1;
+    }
+    let rendered = harness.draw();
+    assert!(rendered.contains("y = yes"), "{rendered}");
+    harness.clock.advance(HOTKEY_IDLE);
+    assert_eq!(harness.press(KeyCode::Char('y')), None);
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Confirmed(true)
+    );
 }
 
 /// A question read to its end stays answerable when a width change
