@@ -6702,18 +6702,18 @@ impl MeshSlot {
         for record in expired {
             let id8 = short(&record.id);
             let name = self.who(&record.peer_identity, &record.peer_destination);
-            let (what, outcome) = match record.kind {
-                InboundKind::Question => ("question", "expired unanswered"),
-                InboundKind::Access => ("access request", "expired"),
+            let (lead, tail) = match record.kind {
+                InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),
+                InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),
             };
             self.push_idle(IdleNotify {
                 source: Source::Message,
                 text: NoticeText::default()
-                    .frame(format!("{what} "))
+                    .frame(lead)
                     .peer(id8)
-                    .frame(" from ")
+                    .frame(EXPIRED_FROM)
                     .peer(name)
-                    .frame(format!(" {outcome}")),
+                    .frame(tail),
                 origin: Origin::Peer(short(&record.peer_identity).to_string()),
                 model_note: None,
             });
@@ -7859,6 +7859,12 @@ impl MeshSlot {
     }
 }
 
+pub(crate) const EXPIRED_QUESTION_LEAD: &str = "question ";
+pub(crate) const EXPIRED_QUESTION_TAIL: &str = " expired unanswered";
+pub(crate) const EXPIRED_ACCESS_LEAD: &str = "access request ";
+pub(crate) const EXPIRED_ACCESS_TAIL: &str = " expired";
+pub(crate) const EXPIRED_FROM: &str = " from ";
+
 /// The correlated reply that closes a peer's message `id` with a typed refusal:
 /// `budget_exhausted` whatever the budget, `retry_after` how long to wait, and `fields`
 /// naming the reason and repeating the wait for readers of the old shape. A loop-guard
@@ -7938,19 +7944,18 @@ fn answer_held_by_envoy(id: &str) -> anyhow::Error {
 /// quoted as they stand, since a peer chose them, and so are the parts `err` quotes.
 fn decline_not_told(name: &str, id: &str, err: &anyhow::Error) -> anyhow::Error {
     QuotingError::wrap(
-        NoticeText::from_template(
-            "Could not tell {name} that you declined (",
-            &[],
-            &[("name", name)],
-        )
-        .then(error_notice(err))
-        .then(NoticeText::from_template(
-            "); {short} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent.",
-            &[],
-            &[("short", short(id)), ("id", id)],
-        )),
+        NoticeText::from_template(DECLINE_NOT_TOLD_LEAD, &[], &[("name", name)])
+            .then(error_notice(err))
+            .then(NoticeText::from_template(
+                DECLINE_NOT_TOLD_TAIL,
+                &[],
+                &[("short", short(id)), ("id", id)],
+            )),
     )
 }
+
+pub(crate) const DECLINE_NOT_TOLD_LEAD: &str = "Could not tell {name} that you declined (";
+pub(crate) const DECLINE_NOT_TOLD_TAIL: &str = "); {short} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent.";
 
 /// A dismiss refused while the envoy holds `id`; the id is quoted as it stands, since a
 /// peer chose it.
@@ -8266,18 +8271,26 @@ fn return_line(name: &str, open: &[PendingRecord], now: SystemTime) -> Option<No
         .filter_map(|record| parse_rfc3339(&record.sent_at))
         .min();
     let from = match oldest {
-        Some(sent) => format!("from {}", age_text(now, sent)),
+        Some(sent) => format!("{RETURN_LINE_FROM}{}", age_text(now, sent)),
         None => "from an unknown time".to_string(),
     };
     let tail = match open.len() {
         0 => return None,
-        1 => format!(" is back; your question {from} is still open; .mesh messaging sent lists it"),
+        1 => format!("{RETURN_LINE_LEAD}{RETURN_LINE_ONE}{from}{RETURN_LINE_ONE_TAIL}"),
         n => format!(
-            " is back; your {n} questions, the oldest {from}, are still open; .mesh messaging sent lists them"
+            "{RETURN_LINE_LEAD}{RETURN_LINE_MANY}{n}{RETURN_LINE_MANY_OLDEST}{from}{RETURN_LINE_MANY_TAIL}"
         ),
     };
     Some(NoticeText::default().peer(name).frame(tail))
 }
+
+pub(crate) const RETURN_LINE_LEAD: &str = " is back; ";
+pub(crate) const RETURN_LINE_ONE: &str = "your question ";
+pub(crate) const RETURN_LINE_ONE_TAIL: &str = " is still open; .mesh messaging sent lists it";
+pub(crate) const RETURN_LINE_MANY: &str = "your ";
+pub(crate) const RETURN_LINE_MANY_OLDEST: &str = " questions, the oldest ";
+pub(crate) const RETURN_LINE_MANY_TAIL: &str = ", are still open; .mesh messaging sent lists them";
+pub(crate) const RETURN_LINE_FROM: &str = "from ";
 
 impl PeerSurface for MeshSlot {
     /// A reply to a question this Coyote asked, or to a message it sent, is admitted
