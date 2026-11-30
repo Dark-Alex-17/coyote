@@ -1873,20 +1873,18 @@ pub fn picker_frame(pty: &mut Pty, picker_at: usize, cols: u16) -> String {
     }
 }
 
-/// Runs a dry-run exchange and waits for its user cell, led by the bar
-/// or, under `NO_COLOR`, by `> `.
+/// Runs a dry-run exchange and waits for its user cell, led by the bar.
+/// Every caller runs coloured, so a user cell drawn with the `NO_COLOR`
+/// `> ` gutter is a regression and times out here.
 pub fn dry_run_exchange(pty: &mut Pty, prompt: &str) {
     let at = pty.raw().len();
     pty.send(format!("{prompt}\r").as_bytes()).unwrap();
-    let cells = [
-        squeezed(&format!("\u{258E} {prompt}")),
-        squeezed(&format!("> {prompt}")),
-    ];
+    let cell = squeezed(&format!("\u{258E} {prompt}"));
     let deadline = std::time::Instant::now() + PTY_DEADLINE;
     loop {
         pty.read_for(Duration::from_millis(200));
         let text = squeezed(&since(pty, at));
-        if cells.iter().any(|cell| text.contains(cell)) {
+        if text.contains(&cell) {
             break;
         }
         assert!(
