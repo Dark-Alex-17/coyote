@@ -674,13 +674,17 @@ fn entrypoint_awk_program() -> String {
 /// the checked-out template to the same lines for each of lan and relay on and off.
 #[test]
 fn the_template_render_matches_the_entrypoint_awk_program() {
+    let Some(awk) = on_path("awk") else {
+        eprintln!("skipping: no `awk` on PATH");
+        return;
+    };
     let program = entrypoint_awk_program();
     let template_path = repo_root().join("scripts").join("reticulum.config.tmpl");
     let template = reticulum_template();
     for lan in [false, true] {
         for (host, port) in [("", ""), ("relay.example", "4242")] {
             let relay = !host.is_empty();
-            let output = Command::new("awk")
+            let output = Command::new(&awk)
                 .args(["-v", &format!("lan={}", u8::from(lan))])
                 .args(["-v", &format!("relay={}", u8::from(relay))])
                 .args(["-v", &format!("host={host}")])
@@ -695,11 +699,11 @@ fn the_template_render_matches_the_entrypoint_awk_program() {
                 "{what}: the entrypoint's awk program failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let awk = String::from_utf8(output.stdout).unwrap();
+            let awk_output = String::from_utf8(output.stdout).unwrap();
             let rendered = render_template(&template, lan, host, port);
             assert_same_lines(
                 &rendered.split_inclusive('\n').collect::<Vec<_>>(),
-                &awk.split_inclusive('\n').collect::<Vec<_>>(),
+                &awk_output.split_inclusive('\n').collect::<Vec<_>>(),
                 &format!("{what}: render_template against the entrypoint's awk program"),
             );
         }
@@ -1058,6 +1062,7 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                     );
                 }
                 assert_matches_the_template(&text, "relay.example", "4242", "relay config");
+                assert_heartbeat_block_matches_the_template(&text, "relay config");
             }
             "relay-replaced" => {
                 let text = fs::read_to_string(&config).unwrap();
@@ -1074,6 +1079,7 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                     "5000",
                     "replaced relay config",
                 );
+                assert_heartbeat_block_matches_the_template(&text, "replaced relay config");
             }
             "relay-existing" => {}
             other => panic!("{other}: no residual check is written for this row"),

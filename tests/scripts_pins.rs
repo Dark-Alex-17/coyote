@@ -768,24 +768,39 @@ fn relay_scripts_are_config_twins_and_copy_the_propagation_node_comment() {
         for needle in [
             "enable_transport = True",
             "forwards traffic for any other Reticulum peer it hears on its interfaces",
-            "[logging]",
-            "loglevel = 4",
-            "share_instance = Yes",
-            "shared_instance_port = 37428",
-            "instance_name = default",
             "[[Coyote Local]]",
             "type = AutoInterface",
             "[[Coyote Sessions]]",
             "type = TCPServerInterface",
             "listen_ip = 127.0.0.1",
             "listen_port = 4242",
-            "ingress_control = No",
             "[[Team Relay]]",
             "type = TCPClientInterface",
         ] {
             assert!(
                 script.contains(needle),
                 "{name} config text lacks {needle:?}"
+            );
+        }
+        let shared_instance =
+            "Coyote's shipped `type: local` entry attaches to this shared instance";
+        for (needle, why) in [
+            ("[logging]", "rnsd applies -v flags only when it exists"),
+            (
+                "loglevel = 4",
+                "LOG_INFO, so TCP interface lines are visible with -vv",
+            ),
+            (
+                "ingress_control = No",
+                "the default holds a brand-new identity's first announce",
+            ),
+            ("share_instance = Yes", shared_instance),
+            ("shared_instance_port = 37428", shared_instance),
+            ("instance_name = default", shared_instance),
+        ] {
+            assert!(
+                script.contains(needle),
+                "{name} must write `{needle}`: {why}"
             );
         }
         assert!(
@@ -1182,9 +1197,13 @@ fn installers_pin_https_tls12_and_gate_the_prompt_on_a_tty() {
     );
 }
 
-/// The config the relay scripts write is not pinned here: the executors in
-/// `tests/mesh_relay_script.rs` and `tests/mesh_relay_ps1_script.rs` hold its non-comment
-/// lines to `reticulum.config.tmpl`, whose values the image template pin below holds.
+/// The relay config needles live elsewhere: the script sources in
+/// `relay_scripts_are_config_twins_and_copy_the_propagation_node_comment`, including the
+/// `share_instance = No` negative; the template in
+/// `the_image_template_and_entrypoint_carry_the_rnsd_logging_contract`; and the written
+/// configs in `assert_matches_the_template`, called from each executor's
+/// `a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only` and
+/// `a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around`.
 #[test]
 fn relay_scripts_set_unbuffered_service_environment_and_ready_timeout() {
     for name in RELAY_SCRIPTS {
@@ -1273,6 +1292,10 @@ fn relay_scripts_carry_the_strict_mode_scaffolding() {
     assert!(
         !sh.contains("# shellcheck"),
         "mesh-relay.sh must lint clean without shellcheck directives; fix the finding instead of disabling it"
+    );
+    assert!(
+        sh.contains("config_text > \"$TMP_FILE\""),
+        "mesh-relay.sh's write_config must write config_text verbatim: the_ps1_writes_the_config_the_sh_writes_but_for_the_first_line compares the ps1-written config with config_text's output"
     );
     let ps1 = read(scripts_dir().join("mesh-relay.ps1"));
     assert!(

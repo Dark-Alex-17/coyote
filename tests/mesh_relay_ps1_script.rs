@@ -675,8 +675,12 @@ fn runs_its_rows(body: &str, test: &str) -> bool {
 /// it loops over them as `for ... in runner(`, or binds them as `let outcomes = runner(`,
 /// takes one as `let Some(outcome) = row(&outcomes, ..)` and, after that statement,
 /// asserts on the outcome or on a `let` binding derived from it, matched as whole words.
+/// Line comments are dropped first, so a comment never joins the statement after it.
 fn checks_its_outcomes(body: &str, runner: &str) -> bool {
-    let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = without_line_comments(body)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let statement_before = |at: usize| words[..at].rsplit([';', '{', '}']).next().unwrap().trim();
     let loops = words
         .match_indices(&format!(" in {runner}("))
@@ -684,9 +688,11 @@ fn checks_its_outcomes(body: &str, runner: &str) -> bool {
     let binds_a_row = words
         .match_indices(&format!(" = {runner}("))
         .any(|(at, _)| {
-            let Some(outcomes) = statement_before(at).strip_prefix("let ") else {
+            let Some(binding) = statement_before(at).strip_prefix("let ") else {
                 return false;
             };
+            let binding = binding.trim_start_matches("mut ");
+            let outcomes = binding.split(':').next().unwrap().trim();
             let call = format!(" = row(&{outcomes}, ");
             words[at..].match_indices(&call).any(|(offset, _)| {
                 let row_at = at + offset;
@@ -702,6 +708,32 @@ fn checks_its_outcomes(body: &str, runner: &str) -> bool {
             })
         });
     loops || binds_a_row
+}
+
+/// `body` with each `//` comment cut to the end of its line. A `//` inside a string
+/// literal is kept; char literals and raw strings are not recognised, so a `'"'` in the
+/// body throws the string tracking off.
+fn without_line_comments(body: &str) -> String {
+    let mut code = String::with_capacity(body.len());
+    let mut in_string = false;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_string => {
+                code.push(c);
+                code.extend(chars.next());
+            }
+            '"' => {
+                in_string = !in_string;
+                code.push(c);
+            }
+            '/' if !in_string && chars.peek() == Some(&'/') => {
+                while chars.next_if(|&next| next != '\n').is_some() {}
+            }
+            _ => code.push(c),
+        }
+    }
+    code
 }
 
 /// Whether a statement of `code` that starts with `assert` names `name`, or a name a
@@ -781,7 +813,7 @@ fn every_mapped_row_runs_here() {
             || checks_its_outcomes(bash_body, "relay_rows");
         assert!(
             !has_residual_checks || checks_its_outcomes(body, "ps1_rows"),
-            "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test in a `for ... in ps1_rows(` loop",
+            "{}: {} checks nothing of the row's outcome; port the residual checks of its bash test in a `for ... in ps1_rows(` loop, or bind `let outcomes = ps1_rows(` and assert on a row taken with `row(&outcomes, ..)`",
             case.name,
             case.test
         );
@@ -879,6 +911,24 @@ fn the_body_scans_read_a_test_the_way_it_is_written() {
         (
             format!(
                 "    let outcomes = relay_rows(\"t\");\n{take_a_row}    let home = &outcome.home;\n    let config = home.config();\n    assert_eq!(mode_of(&config), 0o600);"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes = relay_rows(\"t\");\n{take_a_row}    // the row's home\n    let home = &outcome.home;\n    assert!(home.exists());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let mut outcomes = relay_rows(\"t\");\n{take_a_row}    assert!(outcome.stdout.is_empty());"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "    let outcomes: Vec<Outcome> = relay_rows(\"t\");\n{take_a_row}    assert!(outcome.stdout.is_empty());"
             ),
             true,
         ),
@@ -1528,6 +1578,7 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                     );
                 }
                 assert_matches_the_template(&text, "relay.example", "4242", "relay config");
+                assert_heartbeat_block_matches_the_template(&text, "relay config");
             }
             "relay-replaced" => {
                 let text = fs::read_to_string(outcome.config()).unwrap();
@@ -1544,6 +1595,7 @@ fn a_relay_lands_in_a_fresh_config_and_an_existing_config_is_only_printed_around
                     "5000",
                     "replaced relay config",
                 );
+                assert_heartbeat_block_matches_the_template(&text, "replaced relay config");
             }
             "relay-existing" => {}
             other => panic!("{other}: no residual check is written for this row"),
