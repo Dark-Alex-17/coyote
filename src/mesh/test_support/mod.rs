@@ -12,17 +12,20 @@ use super::fetch::{field, versioned_map};
 use super::hex_lower;
 use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
+use super::lan_count::RnsdLanReader;
+#[cfg(unix)]
 use super::message::{PeerBody, from_request_body, is_farewell, received_reply};
 use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
 pub(crate) use super::node::LAN_SILENT_NOTE;
 use super::node::MeshPaths;
+#[cfg(unix)]
+use super::node::MeshSlot;
 #[cfg(all(test, unix))]
 pub(crate) use super::node::RecordingEnvoy;
 #[cfg(unix)]
 use super::node::arm_destination_caps;
-#[cfg(unix)]
-use super::node::{MeshRuntime, MeshSlot, NodeOptions};
+use super::node::{MeshRuntime, NodeOptions};
 use super::notify::{NotificationSink, RenderedNotification};
 use super::peers::PeerTable;
 #[cfg(unix)]
@@ -57,14 +60,17 @@ pub(crate) use super::request::{
     AdmittedRequest, Handler, MESSAGE_PATH, NAME_HASH_LEN, OriginName, PathHash, RefusalCode,
     Reply, RequestId,
 };
+#[cfg(unix)]
+use super::routes::{RouteBook, Routes};
 use super::session_destination_name;
 use super::snapshot::{BriefState, MeshSnapshot, TurnState};
 #[cfg(unix)]
 use super::trust::TrustOptions;
 use super::trust::{KnockProof, LiveMesh, TrustStore};
+#[cfg(unix)]
+use super::upstream::InterfaceTransitions;
 use super::{mesh_config_dir, rfc3339_utc};
 use crate::config::MeshConfig;
-#[cfg(unix)]
 use crate::config::Session;
 use crate::config::mesh_config::{MeshBrief, MeshInterface};
 use crate::config::todo::TodoList;
@@ -1690,6 +1696,177 @@ async fn started_runtime_as(
         session,
         relay_handle,
         tmp,
+    }
+}
+
+/// A slot that hands its lines to the returned sink and holds no runtime yet.
+#[cfg(unix)]
+pub(crate) fn notified_slot() -> (Arc<MeshSlot>, Arc<RecordingSink>) {
+    let slot = Arc::new(MeshSlot::default());
+    let notifier = Arc::new(RecordingSink::default());
+    slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+    (slot, notifier)
+}
+
+/// A node a test starts under a fresh `TempDir` laid out by `mesh_paths`, with function
+/// calling on unless told otherwise. `new` begins from `MeshConfig::default()` with no
+/// interfaces; `private` and `local` append to them in call order.
+pub(crate) struct TestNode {
+    tag: String,
+    config: MeshConfig,
+    function_calling: bool,
+    options: NodeOptions,
+    #[cfg(unix)]
+    installed: bool,
+}
+
+/// What `TestNode::try_start` leaves: the outcome of the start and the session and
+/// `TempDir` it ran against.
+pub(crate) struct TestNodeAttempt {
+    // `tmp` last for the same reason as on `TestNodeHandle`.
+    pub(crate) result: anyhow::Result<Arc<MeshRuntime>>,
+    pub(crate) session: Session,
+    pub(crate) tmp: TempDir,
+}
+
+/// A started `TestNode`. `slot` hands its lines to `notifier`, and holds `runtime` only
+/// when the builder was told `installed`.
+#[cfg(unix)]
+pub(crate) struct TestNodeHandle {
+    // Fields drop in declaration order, so the handle lets go of the node before
+    // `TempDir::drop` removes its directory. A destructuring `let` drops its bindings
+    // in reverse pattern order, so it names `tmp` before `runtime` for the same effect.
+    pub(crate) runtime: Arc<MeshRuntime>,
+    pub(crate) slot: Arc<MeshSlot>,
+    pub(crate) notifier: Arc<RecordingSink>,
+    pub(crate) session: Session,
+    pub(crate) tmp: TempDir,
+}
+
+impl TestNode {
+    pub(crate) fn new(tag: &str) -> Self {
+        Self {
+            tag: tag.to_string(),
+            config: MeshConfig {
+                interfaces: Vec::new(),
+                ..MeshConfig::default()
+            },
+            function_calling: true,
+            options: NodeOptions::default(),
+            #[cfg(unix)]
+            installed: false,
+        }
+    }
+
+    /// Appends a `private` relay on `127.0.0.1:port`.
+    #[cfg(unix)]
+    pub(crate) fn private(mut self, port: u16) -> Self {
+        self.config.interfaces.push(MeshInterface::Private {
+            host: "127.0.0.1".to_string(),
+            port,
+        });
+        self
+    }
+
+    /// Appends `entry`, a `local` rnsd interface.
+    #[cfg(unix)]
+    pub(crate) fn local(mut self, entry: MeshInterface) -> Self {
+        assert!(
+            matches!(entry, MeshInterface::Local { .. }),
+            "TestNode::local takes a local interface, not {entry:?}"
+        );
+        self.config.interfaces.push(entry);
+        self
+    }
+
+    /// Replaces the config built so far, interfaces included; function calling,
+    /// options and install are left alone.
+    pub(crate) fn config(mut self, config: MeshConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Changes the config after the interfaces given so far.
+    #[cfg(unix)]
+    pub(crate) fn adjust(mut self, adjust: impl FnOnce(&mut MeshConfig)) -> Self {
+        adjust(&mut self.config);
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn options(mut self, options: NodeOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub(crate) fn function_calling(mut self, support: bool) -> Self {
+        self.function_calling = support;
+        self
+    }
+
+    /// Installs the started node in the handle's slot.
+    #[cfg(unix)]
+    pub(crate) fn installed(mut self) -> Self {
+        self.installed = true;
+        self
+    }
+
+    pub(crate) async fn try_start(self) -> TestNodeAttempt {
+        let tmp = TempDir::new(&self.tag);
+        let mut session = Session::default();
+        let result = MeshRuntime::start(
+            &self.config,
+            self.function_calling,
+            &mut session,
+            mesh_paths(&tmp),
+            self.options,
+        )
+        .await;
+        TestNodeAttempt {
+            result,
+            session,
+            tmp,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn start(self) -> TestNodeHandle {
+        let installed = self.installed;
+        let TestNodeAttempt {
+            result,
+            session,
+            tmp,
+        } = self.try_start().await;
+        let runtime = result.unwrap();
+        let (slot, notifier) = notified_slot();
+        if installed {
+            slot.install(runtime.clone()).unwrap();
+        }
+        TestNodeHandle {
+            runtime,
+            slot,
+            notifier,
+            session,
+            tmp,
+        }
+    }
+}
+
+/// The `Routes` a route check reads, built from each of its parts.
+#[cfg(unix)]
+pub(crate) fn routes_over<'a>(
+    transport: &'a Transport,
+    rnsd: Option<&'a RnsdLanReader>,
+    transitions: &'a InterfaceTransitions,
+    book: &'a RouteBook,
+    own_via_rnsd: bool,
+) -> Routes<'a> {
+    Routes {
+        transport,
+        rnsd,
+        transitions,
+        book,
+        own_via_rnsd,
     }
 }
 
