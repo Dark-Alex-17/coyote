@@ -12758,10 +12758,13 @@ fn joined_line(session_name: &str, destination: &str, fresh: bool) -> String {
     };
     let fresh = if fresh { " with a new address" } else { "" };
     format!(
-        "Joined the mesh as {who} ({}){fresh}; .mesh help shows the commands and what they mean.",
+        "{JOINED_LEAD}{who} ({}){fresh}{JOINED_TAIL}",
         short(destination)
     )
 }
+
+pub(crate) const JOINED_LEAD: &str = "Joined the mesh as ";
+pub(crate) const JOINED_TAIL: &str = "; .mesh help shows the commands and what they mean.";
 
 /// Told once, on the first start that gave an existing identity its own grant; a fresh
 /// config dir gets the grant with its first key and needs no telling.

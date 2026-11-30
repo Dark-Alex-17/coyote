@@ -2847,22 +2847,17 @@ fn mesh_table_header(render: &str, first: &str, columns: usize) -> Vec<String> {
     header
 }
 
-/// The `.mesh on` section quotes the line a join prints and the idle line a late relay
-/// prints.
+/// The `.mesh on` section quotes the idle line a late relay prints.
 #[test]
-fn the_commands_page_on_section_quotes_the_join_line_and_the_connect_idle_line() {
+fn the_commands_page_on_section_quotes_the_connect_idle_line() {
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let on = section("Mesh-Commands.md", &page, "### `.mesh on`");
-    for needle in [
-        "Joined the mesh as you / <session> (<dest8>); .mesh help shows the commands and what they mean.",
-        "`[mesh] <label> connected`",
-    ] {
-        assert!(
-            on.contains(needle),
-            "Mesh-Commands.md's `.mesh on` section does not carry {needle:?}"
-        );
-    }
+    let needle = "`[mesh] <label> connected`";
+    assert!(
+        on.contains(needle),
+        "Mesh-Commands.md's `.mesh on` section does not carry {needle:?}"
+    );
 }
 
 /// The Containers page quotes the image's `ENTRYPOINT` line as the Dockerfile has it; the
@@ -3803,17 +3798,18 @@ fn the_autostart_notice_is_quoted_as_the_code_prints_it_without_a_second_off_poi
     let literals = string_literals(&fn_body("src/repl/mesh.rs", "joined_line"));
     let template = literals
         .iter()
-        .find(|literal| literal.starts_with("Joined the mesh as "))
+        .find(|literal| literal.starts_with("{JOINED_LEAD}"))
         .unwrap_or_else(|| panic!("joined_line formats no joined line: {literals:?}"));
-    assert_eq!(
-        template,
-        "Joined the mesh as {who} ({}){fresh}; .mesh help shows the commands and what they mean."
-    );
+    assert_eq!(template, "{JOINED_LEAD}{who} ({}){fresh}{JOINED_TAIL}");
     assert!(
         string_literals(&fn_body("src/repl/mesh.rs", "autostart")).is_empty(),
         "autostart prints nothing of its own beside the joined line"
     );
-    let notice = "Joined the mesh as you / <session> (<dest8>); .mesh help shows the commands and what they mean.";
+    let notice = format!(
+        "{}you / <session> (<dest8>){}",
+        const_str("src/repl/mesh.rs", "JOINED_LEAD"),
+        const_str("src/repl/mesh.rs", "JOINED_TAIL")
+    );
 
     let Some(wiki) = wiki_dir() else { return };
     let configuration = read(wiki.join("Mesh-Configuration.md"));
@@ -3827,7 +3823,7 @@ fn the_autostart_notice_is_quoted_as_the_code_prints_it_without_a_second_off_poi
         ("Mesh-Deployment.md", deployment.as_str()),
     ] {
         assert!(
-            text.contains(notice),
+            text.contains(&notice),
             "{label} does not quote the joined line as the code prints it:\n{notice}"
         );
     }
@@ -6084,7 +6080,8 @@ fn const_str(path: &str, name: &str) -> String {
         .find(&head)
         .unwrap_or_else(|| panic!("{path} does not define const {name}"));
     let end = source[start..]
-        .find("\";")
+        // Anchored at the line end: a value that opens with `;` puts `";` at its start.
+        .find("\";\n")
         .unwrap_or_else(|| panic!("{path} const {name} does not end with `\";`"));
     let line = &source[start..=start + end];
     string_literals(line)
@@ -7822,8 +7819,16 @@ fn the_interfaces_twins_say_which_local_key_is_inert_where() {
 fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_type_local() {
     let joined = string_literals(&fn_body("src/repl/mesh.rs", "joined_line"))
         .into_iter()
-        .find(|literal| literal.starts_with("Joined the mesh as "))
+        .find(|literal| literal.starts_with("{JOINED_LEAD}"))
         .expect("joined_line formats the joined line")
+        .replace(
+            "{JOINED_LEAD}",
+            &const_str("src/repl/mesh.rs", "JOINED_LEAD"),
+        )
+        .replace(
+            "{JOINED_TAIL}",
+            &const_str("src/repl/mesh.rs", "JOINED_TAIL"),
+        )
         .replace("{who}", "you / <session>")
         .replace("({})", "(<dest8>)")
         .replace("{fresh}", "");

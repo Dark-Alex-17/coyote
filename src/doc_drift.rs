@@ -59,9 +59,9 @@ use crate::repl::mesh::{
     DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL, DISCONNECTED_WARNING_TAIL, EARLIER_USER_HASHES_KEY,
     EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_MEMORY_KEY, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD,
     FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT, FOLLOW_UP_PROGRESS_TEMPLATE, GROUPS, HOURLY_CADENCE,
-    INFO_TABLE_HEADER, INTERFACE_ROW_GAP, INTERFACES_KEY, JOINED_KEY, KEY_CHANGES_KEY,
-    KNOCK_PROGRESS_TAIL, KNOCKS_TABLE_HEADER, LAN_AUDIENCE, LAN_UNREACHABLE_WARNING_TAIL,
-    LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT, LOCAL_RNSD_AUDIENCE,
+    INFO_TABLE_HEADER, INTERFACE_ROW_GAP, INTERFACES_KEY, JOINED_KEY, JOINED_LEAD, JOINED_TAIL,
+    KEY_CHANGES_KEY, KNOCK_PROGRESS_TAIL, KNOCKS_TABLE_HEADER, LAN_AUDIENCE,
+    LAN_UNREACHABLE_WARNING_TAIL, LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT, LOCAL_RNSD_AUDIENCE,
     LOCAL_UNREACHABLE_WARNING_TAIL, LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL,
     LOOPBACK_UNREACHABLE_WARNING_TAIL, OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD, OFF_LINE_OFF,
     OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE,
@@ -1779,8 +1779,18 @@ fn boxed_table(label: &str, sample: &str) -> Vec<Vec<String>> {
     );
     let rows: Vec<Vec<String>> = lines
         .iter()
-        .filter_map(|line| line.strip_prefix('│')?.strip_suffix('│'))
-        .map(|row| row.split('┆').map(|cell| cell.trim().to_string()).collect())
+        .filter(|line| line.starts_with('│'))
+        .map(|line| {
+            // Dropping the text after the last bar costs a row that lacks its closing
+            // bar a cell, so the count check below catches it.
+            let mut cells: Vec<String> = line
+                .split(['│', '┆'])
+                .map(|cell| cell.trim().to_string())
+                .collect();
+            cells.remove(0);
+            cells.pop();
+            cells
+        })
         .collect();
     assert!(
         !rows.is_empty(),
@@ -3575,7 +3585,8 @@ fn the_knocks_and_shares_samples_use_the_code_table_headers() {
 /// The Commands page's conventions bullet says a waiting command prints a progress line,
 /// an empty line, then the result, names each such command and quotes the route line;
 /// every progress line the Commands and File Sharing pages quote is the code's, followed
-/// by `RESULT_FOLLOWS`.
+/// by `RESULT_FOLLOWS`. The blank line each verb prints is held by that verb's behaviour
+/// test in `repl::mesh`.
 #[test]
 fn the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it() {
     let named = |template: &str| {
@@ -3691,20 +3702,32 @@ fn the_on_preview_names_the_local_rnsd_audience() {
     );
 }
 
+/// The `.mesh on` section quotes the line a join prints, with the session and short
+/// destination as placeholders.
+#[test]
+fn the_on_section_quotes_the_join_line() {
+    let joined = [format!(
+        "{JOINED_LEAD}{YOU} / <session> (<dest8>){JOINED_TAIL}"
+    )];
+    assert_phrase_fixture(&joined);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let on = section(&wiki_page(&wiki, "Mesh-Commands.md"), "### `.mesh on`")
+        .expect("Mesh-Commands.md has a `.mesh on` section");
+    let hits = phrase_hits("Mesh-Commands.md's `.mesh on` section", &on, &joined);
+    report("join lines that differ from the code", &hits);
+}
+
 /// Environment-Variables has a row for the log path variable `log_config` honours and
 /// Unattended-Mode points at it.
 #[test]
 #[serial_test::serial]
 fn the_log_path_variable_the_pages_name_is_the_one_the_code_reads() {
     let variable = get_env_name("log_path");
-    let path = "/tmp/doc-drift-log-path.log";
-    let _log_path = EnvVarGuard::set(&variable, path);
+    let path = std::env::temp_dir().join("doc-drift-log-path.log");
+    let _log_path = EnvVarGuard::set(&variable, &path);
     let (_, read) = log_config().expect("log_config reads the environment");
-    assert_eq!(
-        read,
-        Some(PathBuf::from(path)),
-        "log_config ignores {variable}"
-    );
+    assert_eq!(read, Some(path), "log_config ignores {variable}");
     let row = format!("| `{variable}`");
     let pointer = [format!("`{variable}` points")];
     assert_phrase_fixture(&pointer);
@@ -3893,6 +3916,8 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             SESSIONS_WORD,
             AUDIENCE_ROW_INDENT,
             AUDIENCE_ROW_SEPARATOR,
+            JOINED_LEAD,
+            JOINED_TAIL,
         ],
         [
             "user hash",
@@ -3910,6 +3935,8 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "sessions",
             "  ",
             ": ",
+            "Joined the mesh as ",
+            "; .mesh help shows the commands and what they mean.",
         ]
     );
     assert_eq!(
