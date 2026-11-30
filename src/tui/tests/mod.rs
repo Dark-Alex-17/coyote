@@ -3616,6 +3616,8 @@ fn a_typed_command_is_painted_green_on_the_field_under_the_rule() {
 
 /// A draft's markdown is coloured in place, its marks dimmed and the
 /// text as typed; with `tui_composer_markdown` off it is drawn plain.
+/// The snapshot guards the text and layout only; the cell assertions
+/// check the colours.
 #[test]
 fn a_drafts_markdown_is_coloured_unless_the_setting_is_off() {
     const DRAFT: &str = "say **hi** to `bob`";
@@ -3627,22 +3629,23 @@ fn a_drafts_markdown_is_coloured_unless_the_setting_is_off() {
     assert!(row_text(&harness, COMPOSER_TEXT_ROW).starts_with(DRAFT));
     assert_eq!(harness.app.composer_text(), DRAFT);
     let styles = harness.app.theme.composer_markdown.as_ref().unwrap();
-    let cell = |x: u16| harness.terminal.backend().buffer()[(x, COMPOSER_TEXT_ROW)].clone();
+    let buffer = harness.terminal.backend().buffer();
+    let cell = |x: u16| &buffer[(x, COMPOSER_TEXT_ROW)];
     assert!(cell(4).modifier.contains(Modifier::DIM), "{frame}");
     assert!(cell(6).modifier.contains(Modifier::BOLD), "{frame}");
     assert_eq!(Some(cell(15).fg), styles.code.fg, "{frame}");
     assert_eq!(cell(0).fg, Color::Reset, "{frame}");
 
     let config = Arc::new(AppConfig {
-        highlight: false,
-        save_shell_history: false,
         tui_composer_markdown: false,
-        ..Default::default()
+        ..(*plain_config()).clone()
     });
     let mut plain = Harness::new(80, 24, config, FooterInfo::default());
     plain.app.set_no_color(false);
     plain.type_text(DRAFT);
     plain.draw();
+    assert!(row_text(&plain, COMPOSER_TEXT_ROW).starts_with(DRAFT));
+    assert_eq!(plain.app.composer_text(), DRAFT);
     let buffer = plain.terminal.backend().buffer();
     assert!(
         (0..u16::try_from(DRAFT.len()).unwrap()).all(|x| {
