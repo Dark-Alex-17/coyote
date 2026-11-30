@@ -3170,7 +3170,7 @@ nodes: {}
         });
         let mut answers = vec![PromptAnswer::Confirmed(true)];
         if cfg!(not(target_env = "musl")) {
-            let yaml_row = "yaml   — portable, in-memory HNSW; usable from several Coyote processes at once (default)"; // debris-exempt: inquire label kept verbatim
+            let yaml_row = "yaml:   portable, in-memory HNSW; usable from several Coyote processes at once (default)";
             answers.push(PromptAnswer::Selected(yaml_row.to_string()));
         }
         let prompter = Arc::new(ScriptedPrompter::new(answers));

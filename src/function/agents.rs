@@ -182,7 +182,7 @@ fn job_id_teaching_error(id: &str) -> Value {
     json!({
         "status": "error",
         "message": format!(
-            "'{id}' is a background job, not an agent — use job__check / job__collect / job__cancel"
+            "'{id}' is a background job, not an agent. Use job__check / job__collect / job__cancel"
         ),
     })
 }
@@ -287,7 +287,7 @@ pub fn build_pending_tasks_guardrail_prompt(tasks: &[PendingTask]) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         sections.push(format!(
-            "Completed but UNCOLLECTED — collect NOW ({count}):\n{cmd_list}\n\nCollect returns \
+            "Completed but UNCOLLECTED. Collect NOW ({count}):\n{cmd_list}\n\nCollect returns \
              instantly on a finished task. Their results are LOST if your turn ends without \
              collecting.",
             count = finished.len()
@@ -14732,7 +14732,7 @@ mod tests {
         assert_eq!(
             message,
             format!(
-                "'{id}' is a background job, not an agent — use job__check / job__collect / job__cancel"
+                "'{id}' is a background job, not an agent. Use job__check / job__collect / job__cancel"
             )
         );
     }

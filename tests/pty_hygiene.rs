@@ -28,9 +28,15 @@ const PTY_DEADLINE: Duration = Duration::from_secs(20);
 /// Spelled in halves: `binary_harness_pins.rs` counts every file whose
 /// code names the harness module as one of its importers.
 const HARNESS: &str = concat!("tui_", "harness");
-/// `tui_wiki_docs.rs` only reads sources and docs. `tui_cli_cold_start.rs`
-/// runs on every CI leg, Windows included, and the harness is unix-only.
-const HARNESS_EXEMPT: [&str; 2] = ["tui_cli_cold_start.rs", "tui_wiki_docs.rs"];
+/// `tui_wiki_docs.rs` only reads sources and docs. `tui_docs_media.rs`
+/// reads docs and scripts and runs the demo recorder's shell code, never
+/// the TUI. `tui_cli_cold_start.rs` runs on every CI leg, Windows
+/// included, and the harness is unix-only.
+const HARNESS_EXEMPT: [&str; 3] = [
+    "tui_cli_cold_start.rs",
+    "tui_docs_media.rs",
+    "tui_wiki_docs.rs",
+];
 /// Kinds of item a suite's glob import of the harness can bring in, and
 /// so the kinds a same-named local item would silently shadow.
 const ITEM_KINDS: [&str; 5] = ["fn", "const", "static", "struct", "enum"];

@@ -23,7 +23,7 @@ pub fn user_interaction_function_declarations() -> Vec<FunctionDeclaration> {
             name: format!("{USER_FUNCTION_PREFIX}select"),
             description: "Present a list of named options and ask the user to pick exactly one. \
                           Indicate the recommended choice if there is one. \
-                          Use this — not `confirm` — whenever there are 2+ named options to choose \
+                          Use this, not `confirm`, whenever there are 2+ named options to choose \
                           between. Returns the selected option.".to_string(),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),
@@ -57,7 +57,7 @@ pub fn user_interaction_function_declarations() -> Vec<FunctionDeclaration> {
         FunctionDeclaration {
             name: format!("{USER_FUNCTION_PREFIX}confirm"),
             description: "Ask a genuinely binary yes/no question with no other choices. Do NOT \
-                          use for \"A or B?\" situations — use `select` instead. Returns \"yes\" \
+                          use for \"A or B?\" situations; use `select` instead. Returns \"yes\" \
                           or \"no\".".to_string(),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),

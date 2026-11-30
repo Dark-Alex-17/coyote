@@ -1,0 +1,9 @@
+{
+  "replies": [
+    {
+      "match": "fizzbuzz",
+      "pace_ms": 25,
+      "text": "A `match` on the two remainders keeps every case in one place:\n\n```rust\nfn main() {\n    for n in 1..=15 {\n        match (n % 3, n % 5) {\n            (0, 0) => println!(\"FizzBuzz\"),\n            (0, _) => println!(\"Fizz\"),\n            (_, 0) => println!(\"Buzz\"),\n            _ => println!(\"{n}\"),\n        }\n    }\n}\n```\n\n- **`1..=15`** includes 15, and the `_` arm prints every other number."
+    }
+  ]
+}

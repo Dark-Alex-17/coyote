@@ -94,6 +94,61 @@ both. Compare the two, and when the change is intended re-run that test with `IN
 reviewer once with `cargo install cargo-insta` and use `cargo insta review`) and commit the updated `.snap`. Never
 commit a `.snap.new` or a `.pending-snap`.
 
+### Recording the docs media
+The TUI screenshots and gifs in the wiki and the README hero image are recorded by one script:
+
+```shell
+scripts/record-demos/record.sh --wiki ../coyote.wiki          # every tape
+scripts/record-demos/record.sh --wiki ../coyote.wiki palette  # just one
+```
+
+It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` on your `PATH`, and the
+release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters` tapes also need
+`sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal` tape needs `jq`.
+Each tape in `scripts/record-demos/tapes/` replays a scripted model from `scripts/record-demos/scenarios/` in a
+throwaway config dir. Coyote starts under `env -i` and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`,
+`SHELL`, `EDITOR`, `VISUAL`, `COYOTE_CONFIG_DIR` and `COYOTE_CACHE_DIR`, all set by the script. Its `PATH` is the demo
+bin dir, then the dirs that hold `git`, `sqlite3`, `python3` and `jq` on your `PATH`, then
+`/usr/bin:/bin:/usr/sbin:/sbin`. `vhs` and the shell it films also start under `env -i`, with only `TERM`, `LANG`, a
+`PATH` of the same shape that holds `vhs`, `ttyd` and `ffmpeg`, and a `HOME` whose shell rc files are empty.
+
+A tape fails if it makes no gif or png, if the model got a request no scripted reply fits, if a scripted reply went
+unused, or if the mock model had to be killed or its log lacks the closing `done` line. Each tape must also write a text
+dump with an `Output <name>.txt` line. Before anything is copied into the wiki, the script scans those dumps and a log
+of everything Coyote drew during each tape, with escape sequences taken out, plus anything the launcher printed to
+stderr. That log does not hold the shell around Coyote, so anything a tape does in the shell must stay inside a `Hide`
+block; the one tape that films the shell (`rag--coyote-rag`) pins `PS1='> '` inside `Hide` first, because nothing the
+shell draws is leak-scanned. It
+checks each one as is and again with all whitespace removed, so a path that wrapped or was redrawn in pieces is still
+caught. The run stops if one of them shows a home path, your own `$HOME`, your user or host
+name, the run dir, the name of any tape (apart from tapes named after plain words such as `help`, `todo` or
+`sessions`), `api_key`, the mock model's fallback reply, the value of a key, token or password variable from your
+environment (values shorter than 8 characters are skipped), `sk-`, or something shaped like a key. User and host
+names are matched without regard to case, as whole words in the as-is text and anywhere in the whitespace-free text.
+The `sk-` and key-shape checks run on the as-is text only, because removing whitespace joins words into long runs. A
+gif over 3 MB after optimising also fails the run. The wiki dir defaults to `$COYOTE_WIKI_DIR`, else `../coyote.wiki`
+next to the repo.
+
+Re-recording changes most images byte for byte, because clocks and ids differ between runs, so commit only the images
+of the tapes you meant to re-record.
+
+Recording uses `/tmp/demo` as the demo user's home, so only one recording can run at a time. A run that was killed can
+leave `/tmp/demo` or the lock (`coyote-record-demos.<uid>.lock` under `$TMPDIR`, else `/tmp`) behind; the script names
+whichever is in the way, and once no recording is running you can delete it. The tapes with `copy` in their name run
+`.copy`, which overwrites your clipboard; only on macOS is a text clipboard put back afterwards.
+
+A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
+wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image
+folder, not the page name: `agents--todo-system` is shown on the TODO System page, and `sessions--sessions` on both the
+Sessions and REPL pages. Every other tape writes to `images/tui/`. The wiki lint suites run with
+`env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_wiki_docs`, and the check that the TUI page's Keys table matches
+the key help runs with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --bin coyote keys::`. The recording setup itself (every
+tape has a scenario, the README hero, the leak checks in `scripts/record-demos/leak_scan.sh`, and every recorded image is
+on a wiki page next to its REPL twin) is checked with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_docs_media`.
+Wiki prose is plain ASCII. `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test wiki_ascii` checks every page and skips
+code blocks and inline code, so text there that quotes Coyote's output verbatim may keep its Unicode. The page-specific
+wiki suites above may be stricter on the sections they pin.
+
 ### CI/CD Testing with Act
 If you also are planning on testing out your changes before pushing them with [Act](https://github.com/nektos/act), you will need to set up `act`,
 `docker`, and configure your local system to run different architectures:

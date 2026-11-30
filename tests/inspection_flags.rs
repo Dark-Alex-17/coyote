@@ -20,19 +20,25 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, process};
+
+/// Tests sharing a label can start within one clock tick, so the counter
+/// keeps their dirs apart.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn fresh_config_dir(label: &str) -> PathBuf {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = env::temp_dir().join(format!(
-        "coyote-inspection-{label}-{}-{unique}",
+        "coyote-inspection-{label}-{}-{unique}-{seq}",
         process::id()
     ));
-    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::create_dir(&tmp_dir).unwrap();
     tmp_dir
 }
 

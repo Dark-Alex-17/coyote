@@ -1,0 +1,9 @@
+{
+  "replies": [
+    {
+      "match": "save a session",
+      "pace_ms": 25,
+      "text": "Start one with `.session <name>`, for example `.session travel`. When you leave it with `.exit session`, Coyote asks whether to save it, and the next `.session travel` picks the conversation up again."
+    }
+  ]
+}

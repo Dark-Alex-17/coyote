@@ -1851,15 +1851,19 @@ fn edited_sections(wiki: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The label prefix of the Hooks.md rows in `edited_rows`; the ASCII sweep
-/// treats those rows' footnote marker specially.
+/// The label prefix of the Hooks.md turn and session rows in `edited_rows`,
+/// which must each point at the `COYOTE_ROLE` footnote.
 const HOOKS_ROWS_LABEL: &str = "Hooks.md footnoted row";
+
+/// The marker each Hooks.md turn and session row puts after `COYOTE_ROLE`
+/// to point at the footnote below the table.
+const ROLE_FOOTNOTE_MARKER: &str = "<sup>1</sup>";
 
 /// The Hooks.md turn rows that gained the graph variables, the
 /// Environment-Variables.md graph rows, and the rows the child-session
-/// pages touched (the Hooks.md agent and base-env rows carry no footnote
-/// dagger, so they are labelled apart from the turn and session rows), one
-/// string each.
+/// pages touched (the Hooks.md agent and base-env rows carry no
+/// `ROLE_FOOTNOTE_MARKER`, so they are labelled apart from the turn and
+/// session rows), one string each.
 fn edited_rows(wiki: &Path) -> Vec<(String, String)> {
     let hooks = read(wiki.join("Hooks.md"));
     let env = read(wiki.join("Environment-Variables.md"));
@@ -1974,24 +1978,14 @@ fn no_edited_doc_or_this_lint_carries_a_planning_label() {
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
-/// Every edited section and row is ASCII. The Hooks.md turn and session rows
-/// are checked with their one U+2020 `COYOTE_ROLE` footnote marker removed;
-/// the marker is counted so a second one trips.
+/// Every edited section and row is ASCII.
 #[test]
 fn edited_prose_is_ascii() {
     assert!(!run_command_description().is_empty());
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
-    for (label, mut text) in edited_texts(&wiki) {
-        if label.starts_with(HOOKS_ROWS_LABEL) {
-            assert_eq!(
-                text.matches('\u{2020}').count(),
-                1,
-                "{label} carries exactly one footnote dagger"
-            );
-            text = text.replace('\u{2020}', "");
-        }
+    for (label, text) in edited_texts(&wiki) {
         for (i, line) in text.lines().enumerate() {
             if let Some(c) = line.chars().find(|c| !c.is_ascii()) {
                 hits.push(format!("{label} line {}: U+{:04X}", i + 1, c as u32));
@@ -1999,6 +1993,34 @@ fn edited_prose_is_ascii() {
         }
     }
     assert!(hits.is_empty(), "{}", hits.join("\n"));
+}
+
+/// Each Hooks.md turn and session row puts the marker once, right after
+/// `COYOTE_ROLE`, and the footnote it points at sits below the table.
+#[test]
+fn hooks_footnoted_rows_point_at_the_role_footnote() {
+    let Some(wiki) = wiki_dir() else { return };
+    let on_role = format!("`COYOTE_ROLE`&nbsp;{ROLE_FOOTNOTE_MARKER}");
+    let rows: Vec<(String, String)> = edited_rows(&wiki)
+        .into_iter()
+        .filter(|(label, _)| label.starts_with(HOOKS_ROWS_LABEL))
+        .collect();
+    assert!(!rows.is_empty(), "no {HOOKS_ROWS_LABEL} found");
+    for (label, text) in rows {
+        assert_eq!(
+            text.matches(ROLE_FOOTNOTE_MARKER).count(),
+            1,
+            "{label} carries exactly one {ROLE_FOOTNOTE_MARKER} footnote marker"
+        );
+        assert!(text.contains(&on_role), "{label} puts {on_role}");
+    }
+    let footnote = format!("{ROLE_FOOTNOTE_MARKER} Every");
+    assert!(
+        read(wiki.join("Hooks.md"))
+            .lines()
+            .any(|line| line.starts_with(&footnote)),
+        "Hooks.md has a line starting with {footnote:?}"
+    );
 }
 
 /// The `# Sessions` section says where a workspace session for an agent
