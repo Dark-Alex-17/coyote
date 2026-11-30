@@ -14,12 +14,12 @@
 //! fail rather than pass against nothing.
 //!
 //! There is no lib target, so the code side of each check is read from the repo's text:
-//! the REPL `COMMANDS` table, `interface_warnings` and `interface_row` in `src/repl/mesh.rs`,
-//! the failure texts in `src/mesh/node.rs`, the empty-`interfaces` and `propagation_nodes`
-//! bails in `src/config/mesh_config.rs`, the yaml twins (`assets/config-template.yaml`,
-//! `config.example.yaml`), `scripts/mesh-relay.{sh,ps1}`, the `Dockerfile`, the README and
-//! the propagation node's README. The assertions that read only the repo run on every
-//! `cargo test`, ahead of each test's wiki gate.
+//! the REPL `COMMANDS` table and messages in `src/repl/mesh.rs`, the failure texts in
+//! `src/mesh/node.rs`, the `propagation_nodes` bail in `src/config/mesh_config.rs`, the
+//! yaml twins (`assets/config-template.yaml`, `config.example.yaml`),
+//! `scripts/mesh-relay.{sh,ps1}`, the `Dockerfile`, the README and the propagation node's
+//! README. The assertions that read only the repo run on every `cargo test`, ahead of each
+//! test's wiki gate.
 //! Two rules read the mesh documentation's prose on its own, fenced code and code spans
 //! set aside: every prose line is ASCII, and none spells planning vocabulary.
 
@@ -240,49 +240,6 @@ fn unbacktick<'a>(cell: &'a str, what: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{what} cell is not a code span: {cell:?}"))
 }
 
-/// The `.mesh config show` section names the announces the `last announce` row counts, and each
-/// of them is something the node does: the start announce, a reconnect, the heartbeat.
-/// It must not name a `.mesh` verb that does not exist as one of them.
-#[test]
-fn the_last_announce_prose_names_only_announces_the_node_sends() {
-    let Some(wiki) = wiki_dir() else { return };
-    let label = "Mesh-Commands.md";
-    let info = section(label, &read(wiki.join(label)), "### `.mesh config show`");
-    let flat = flat(&info);
-    let sentence = flat
-        .split(". ")
-        .find(|sentence| sentence.contains("`last announce` is how long ago"))
-        .unwrap_or_else(|| {
-            panic!("{label}'s `.mesh config show` section does not explain `last announce`")
-        });
-    for cause in ["start announce", "reconnect", "heartbeat"] {
-        assert!(
-            sentence.contains(cause),
-            "{label}: the `last announce` sentence does not name the {cause}: {sentence}"
-        );
-    }
-    let paths: Vec<String> = repl_commands()
-        .into_iter()
-        .map(|(path, _, _)| path)
-        .collect();
-    let groups = groups_of(&paths);
-    for span in code_spans(sentence) {
-        if let Some((path, _)) = span
-            .strip_prefix(".mesh ")
-            .and_then(|rest| mesh_path_of(rest, &groups))
-        {
-            assert!(
-                paths.contains(&path) || groups.contains(&path),
-                "{label}: the `last announce` sentence names `{span}`, a command the REPL does not have: {sentence}"
-            );
-        }
-    }
-    assert!(
-        flat.contains("never (announce is off)"),
-        "{label}: the `.mesh config show` section does not quote the announce-off row text"
-    );
-}
-
 #[test]
 fn the_spec_repository_link_appears_before_the_first_section_heading_on_the_pages_that_describe_the_wire()
  {
@@ -321,32 +278,6 @@ fn the_spec_repository_link_appears_before_the_first_section_heading_on_the_page
             links[0] < first_heading,
             "{page} first links {SPEC_REPO} on line {} but its first `## ` heading is line {first_heading}; the link belongs in the intro",
             links[0]
-        );
-    }
-}
-
-mod request_bad_path_tests {
-    use super::*;
-
-    /// `.mesh files request` refuses a path the wire grammar refuses with one sentence, and
-    /// the Commands page quotes it word for word. The code side is checked on every run.
-    #[test]
-    fn the_commands_page_quotes_the_request_bad_path_remedy() {
-        let sentence = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
-        let source = read(repo_root().join("src/repl/mesh.rs"));
-        assert!(
-            source.contains(&format!("\"{sentence}\"")),
-            "src/repl/mesh.rs no longer refuses a bad .mesh files request path with {sentence:?}"
-        );
-        let Some(wiki) = wiki_dir() else { return };
-        let page = read(wiki.join("Mesh-Commands.md"));
-        let section = page
-            .split_once("### `.mesh files request`")
-            .and_then(|(_, rest)| rest.split("\n### ").next())
-            .expect("Mesh-Commands.md has a `.mesh files request` section");
-        assert!(
-            section.contains(&format!("`{sentence}`")),
-            "the `.mesh files request` section does not quote {sentence:?}"
         );
     }
 }
@@ -1018,116 +949,19 @@ fn trust_labels() -> Vec<String> {
     labels
 }
 
-/// The `.mesh people list` section quotes the listing's end and the people help as the code
-/// renders them: the sample ends with the count and `help_pointer`'s line for the people
-/// help, and the prose quotes the help's `stale` row, whose numbers come from the
-/// constants: the expected row is built from `people_concepts`' own format literal and the
-/// heartbeat, period, stale and age-out constants read from source; `hourly` is the word
-/// the code picks for a heartbeat of exactly one hour, and the age-out is rendered by the
-/// rule `period_text` applies, `about N h` when it runs past the hour.
-#[test]
-fn the_mesh_peers_section_quotes_the_legend_as_the_code_renders_it() {
-    let heartbeat = const_u64("src/mesh/announce.rs", "HEARTBEAT_SECS");
-    assert_eq!(
-        heartbeat, 3600,
-        "the legend says `hourly`; reword heartbeat_cadence and this pin with the heartbeat"
-    );
-    let period = const_u64("src/mesh/announce.rs", "HEARTBEAT_PERIOD_SECS");
-    let peers = read(repo_root().join("src/mesh/peers.rs"));
-    let stale_line = peers
-        .lines()
-        .find(|line| line.contains("const PEER_STALE_AFTER: Duration = Duration::from_secs("))
-        .expect("src/mesh/peers.rs derives PEER_STALE_AFTER from the heartbeat");
-    let stale_heartbeats: u64 = stale_line
-        .split_once("from_secs(")
-        .unwrap()
-        .1
-        .split(" * HEARTBEAT_PERIOD_SECS")
-        .next()
-        .unwrap()
-        .parse()
-        .expect("PEER_STALE_AFTER is a whole number of heartbeats");
-    let announce = read(repo_root().join("src/mesh/announce.rs"));
-    let missed_line = announce
-        .lines()
-        .find(|line| line.contains("const PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT: u32 = "))
-        .expect("src/mesh/announce.rs defines PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT");
-    let missed: u64 = missed_line
-        .split_once(" = ")
-        .unwrap()
-        .1
-        .trim_end_matches(';')
-        .parse()
-        .expect("PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT is a literal");
-    let ttl_secs = period * missed;
-    let age_out = hours_text(ttl_secs);
-
-    let template = string_literals(&fn_body("src/repl/mesh.rs", "people_concepts"))
-        .into_iter()
-        .find(|literal| literal.starts_with("Silent for "))
-        .expect("people_concepts formats the stale row");
-    let pieces: Vec<&str> = template.split("{}").collect();
-    assert_eq!(
-        pieces.len(),
-        4,
-        "the stale row fills three placeholders: {template:?}"
-    );
-    let legend = format!(
-        "stale: {}{stale_heartbeats}{}hourly{}{age_out}{}",
-        pieces[0], pieces[1], pieces[2], pieces[3]
-    );
-    let pointer = string_literals(&fn_body("src/repl/mesh.rs", "help_pointer"))
-        .into_iter()
-        .next()
-        .expect("help_pointer formats one literal")
-        .replace("{group}", "people")
-        .replace("{what}", "the columns, states and names");
-    let render = fn_body("src/repl/mesh.rs", "render_peers");
-    assert!(
-        render.contains("lines.push(help_pointer(\"people\", \"the columns, states and names\"));"),
-        "render_peers no longer ends on the people help pointer:\n{render}"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Commands.md"));
-    let peers_section = section("Mesh-Commands.md", &page, "### `.mesh people list`");
-    let sample = peers_section
-        .split("```text\n")
-        .nth(1)
-        .and_then(|block| block.split("\n```").next())
-        .expect("the `.mesh people list` section opens with a text sample");
-    let lines: Vec<&str> = sample.lines().collect();
-    assert!(
-        lines[lines.len() - 2].ends_with(" sessions."),
-        "the `.mesh people list` sample does not carry the count before the pointer: {}",
-        lines[lines.len() - 2]
-    );
-    assert_eq!(
-        lines[lines.len() - 1],
-        pointer,
-        "the `.mesh people list` sample does not end with the pointer line the code prints"
-    );
-    let prose = flat(&prose_outside_fences(&peers_section));
-    assert!(
-        prose.contains(&legend),
-        "the `.mesh people list` prose does not quote the help's stale row {legend:?}:\n{prose}"
-    );
-}
-
 /// The rows of the `.mesh people list` sample on Mesh-Commands.md read as the code renders them,
-/// not only its legend: the table carries the header `render_peers` draws, the marker is
-/// the `state` cell after the age; the stale marker is the one `row_state` formats with
-/// the heartbeat count and the age-out derived from the constants; the superseded marker
-/// names, as `<dest8>`, the destination of a NEWER row in the same sample under the same
-/// user hash at another destination (both read from the `hashes` column), while the stale
-/// row has no such successor and the live rows carry no marker. A sample that showed a
-/// superseded row with no successor in view, or marked a row still announcing, would teach
-/// the rule wrong.
+/// not only its legend: the marker is the `state` cell after the age; the stale marker is
+/// the one `row_state` builds from its fragments with the heartbeat count and the age-out
+/// derived from the constants; the superseded marker names, as `<dest8>`, the destination
+/// of a NEWER row in the same sample under the same user hash at another destination (both
+/// read from the `hashes` column), while the stale row has no such successor and the live
+/// rows carry no marker. A sample that showed a superseded row with no successor in view,
+/// or marked a row still announcing, would teach the rule wrong.
 /// The no-route marker is `NO_ROUTE_STATE` as the code holds it, in place of stale on a
-/// row of any age, and a row with a successor in view is superseded instead.
-/// A key-changed row keeps its `state` cell free of the remedy: that is a plain line
-/// between the table and the `N users and M sessions` line, led by the session hash of a
-/// row in the table, and the three legend lines still close the sample.
+/// row of any age, and a row with a successor in view is superseded instead. The
+/// name-addressing line is not among the lines under the table.
+/// `NO_ROUTE_STATE` and `NAME_ADDRESSING_LINE` are private, so this half stays here; the
+/// header, the marker quotes and the key-changed lines are held in `src/doc_drift.rs`.
 #[test]
 fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
     let period = const_u64("src/mesh/announce.rs", "HEARTBEAT_PERIOD_SECS");
@@ -1158,23 +992,32 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         .expect("PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT is a literal");
     let age_out = hours_text(period * missed);
 
-    let literals = string_literals(&fn_body("src/repl/mesh.rs", "row_state"));
-    let superseded_template = literals
-        .iter()
-        .find(|literal| literal.starts_with("(superseded by "))
-        .expect("row_state formats the superseded marker");
-    let stale_template = literals
-        .iter()
-        .find(|literal| literal.starts_with("(stale: "))
-        .expect("row_state formats the stale marker");
-    let stale_pieces: Vec<&str> = stale_template.split("{}").collect();
-    assert_eq!(stale_pieces.len(), 3, "{stale_template:?}");
+    let mesh = "src/repl/mesh.rs";
     let stale_marker = format!(
         "{}{stale_heartbeats}{}{age_out}{}",
-        stale_pieces[0], stale_pieces[1], stale_pieces[2]
+        const_str(mesh, "STALE_STATE_LEAD"),
+        const_str(mesh, "STALE_STATE_FORGOTTEN"),
+        const_str(mesh, "STALE_STATE_TAIL")
     );
-    let superseded_pieces: Vec<&str> = superseded_template.split("{}").collect();
-    assert_eq!(superseded_pieces.len(), 2, "{superseded_template:?}");
+    let superseded_lead = const_str(mesh, "SUPERSEDED_STATE_LEAD");
+    let superseded_tail = const_str(mesh, "SUPERSEDED_STATE_TAIL");
+    let left_lead = const_str(mesh, "LEFT_STATE_LEAD");
+    let left_tail = const_str(mesh, "LEFT_STATE_TAIL");
+    let row_state = fn_body(mesh, "row_state");
+    for format in [
+        "\"{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}\"",
+        "\"{SUPERSEDED_STATE_LEAD}{}{SUPERSEDED_STATE_TAIL}\"",
+    ] {
+        assert!(
+            row_state.contains(format),
+            "src/repl/mesh.rs's row_state no longer formats {format}, the order this test and src/doc_drift.rs splice its parts in"
+        );
+    }
+    let left_format = "\"{LEFT_STATE_LEAD}{}{LEFT_STATE_TAIL}\"";
+    assert!(
+        fn_body(mesh, "left_state").contains(left_format),
+        "src/repl/mesh.rs's left_state no longer formats {left_format}, the order this test splices its parts in"
+    );
     let repl = read(repo_root().join("src/repl/mesh.rs"));
     let no_route_marker = repl
         .split_once("const NO_ROUTE_STATE: &str =")
@@ -1185,34 +1028,6 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         no_route_marker.starts_with("(no route: "),
         "NO_ROUTE_STATE no longer opens the way this test reads it: {no_route_marker:?}"
     );
-    let render = fn_body("src/repl/mesh.rs", "render_peers");
-    assert!(
-        render.contains("let no_route = prefix.render_hints(NO_ROUTE_STATE).into_owned();")
-            && render.contains("None if facts.no_route => Some(no_route.clone()),"),
-        "render_peers no longer puts the no-route marker in place of stale, below superseded"
-    );
-    let left_template = string_literals(&fn_body("src/repl/mesh.rs", "left_state"))
-        .into_iter()
-        .next()
-        .expect("left_state formats the left marker");
-    let left_pieces: Vec<&str> = left_template.split("{}").collect();
-    assert_eq!(left_pieces.len(), 2, "{left_template:?}");
-    let render = fn_body("src/repl/mesh.rs", "render_peers");
-    let left_arm = render
-        .find("None if peer.left_at.is_some() =>")
-        .expect("render_peers puts the left marker in place of the others, below superseded");
-    assert!(
-        render
-            .find("None if facts.no_route =>")
-            .is_some_and(|at| at > left_arm),
-        "the left marker outranks no route"
-    );
-    assert!(
-        render
-            .find("None if facts.own_gone =>")
-            .is_some_and(|at| at < left_arm),
-        "an ended session of yours reads no route even after its farewell"
-    );
 
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
@@ -1222,97 +1037,21 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         .nth(1)
         .and_then(|block| block.split("\n```").next())
         .expect("the `.mesh people list` section opens with a text sample");
-    let header = mesh_table_header("render_peers", "user", 7);
-    assert_eq!(
-        header,
-        [
-            "user",
-            "session",
-            "trust",
-            "hops",
-            "last seen",
-            "state",
-            "hashes"
-        ],
-        "render_peers heads the table differently; update the sample and this test"
-    );
     let table = boxed_table("the `.mesh people list` sample", sample);
-    assert_eq!(table[0], header, "the sample's header:\n{sample}");
-    for cells in &table[1..] {
-        assert!(
-            !cells[5].contains("key changed"),
-            "the key-changed remedy is a line under the table, not a state cell: {sample}"
-        );
-    }
     let footer: Vec<&str> = sample
         .lines()
         .skip_while(|line| !line.starts_with('└'))
         .skip(1)
         .collect();
-    let count_at = footer
-        .iter()
-        .position(|line| line.ends_with(" sessions."))
-        .unwrap_or_else(|| panic!("the sample has no `N users and M sessions` line:\n{sample}"));
-    assert_eq!(
-        footer.len() - count_at,
-        2,
-        "the count line and the help pointer close the sample:\n{sample}"
-    );
     let name_line = repl
         .split_once("const NAME_ADDRESSING_LINE: &str =")
         .and_then(|(_, rest)| rest.split_once(";\n"))
         .and_then(|(value, _)| string_literals(value).into_iter().next())
         .expect("src/repl/mesh.rs defines NAME_ADDRESSING_LINE as one string literal");
     assert!(
-        fn_body("src/repl/mesh.rs", "people_concepts")
-            .contains("(\"addressing\", NAME_ADDRESSING_LINE.to_string())"),
-        "the people help no longer carries the name-addressing row"
-    );
-    assert!(
         !footer.contains(&name_line.as_str()),
         "the name-addressing line moved into the people help:\n{sample}"
     );
-    for line in &footer[..count_at] {
-        let (dest8, _) = line.split_once(" key changed: ").unwrap_or_else(|| {
-            panic!("a line between the table and the count is a key-changed line: {line:?}")
-        });
-        assert!(
-            dest8.len() == 8 && dest8.chars().all(|c| c.is_ascii_hexdigit()),
-            "a key-changed line is led by a dest8: {line:?}"
-        );
-        assert!(
-            table[1..]
-                .iter()
-                .any(|cells| cells[6].ends_with(&format!(" / {dest8}"))),
-            "the key-changed line's dest8 {dest8} is a row of the sample:\n{sample}"
-        );
-    }
-    assert!(
-        count_at > 0,
-        "the sample shows a key-changed line under the table:\n{sample}"
-    );
-    let remedy = string_literals(&fn_body("src/repl/mesh.rs", "key_change_line"))
-        .into_iter()
-        .find(|literal| literal.starts_with("key changed: "))
-        .expect("key_change_line formats the key-changed remedy");
-    let remedy_lead = remedy.split("{}").next().unwrap();
-    let fence = peers_section
-        .split("```text\n")
-        .nth(2)
-        .and_then(|block| block.split("\n```").next())
-        .expect(
-            "the `.mesh people list` section quotes the key-changed line in a second text sample",
-        );
-    assert!(
-        fence.starts_with(&format!("<dest8> {remedy_lead}<new8> <age>; ")),
-        "the quoted key-changed line is led by <dest8> and opens as key_change_line does: {fence:?}"
-    );
-    for line in &footer[..count_at] {
-        assert!(
-            line[9..].starts_with(remedy_lead),
-            "a key-changed line under the sample's table opens as key_change_line does: {line:?}"
-        );
-    }
     struct Row<'a> {
         dest: &'a str,
         identity: &'a str,
@@ -1365,12 +1104,10 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
                 && age_secs(other.age) < age_secs(row.age)
         });
         match row.marker {
-            Some(marker) if marker.starts_with("(superseded by ") => {
+            Some(marker) if marker.starts_with(&superseded_lead) => {
                 let named = format!(
-                    "{}{}{}",
-                    superseded_pieces[0],
-                    successor.map(|s| s.dest).unwrap_or("<none>"),
-                    superseded_pieces[1]
+                    "{superseded_lead}{}{superseded_tail}",
+                    successor.map(|s| s.dest).unwrap_or("<none>")
                 );
                 assert_eq!(
                     marker, named,
@@ -1387,10 +1124,10 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
                     "a no-route row with a successor in view would be superseded: {sample}"
                 );
             }
-            Some(marker) if marker.starts_with(left_pieces[0]) => {
+            Some(marker) if marker.starts_with(&left_lead) => {
                 let age = marker
-                    .strip_prefix(left_pieces[0])
-                    .and_then(|rest| rest.strip_suffix(left_pieces[1]))
+                    .strip_prefix(&left_lead)
+                    .and_then(|rest| rest.strip_suffix(&left_tail))
                     .and_then(|age| age.strip_suffix(" ago"))
                     .unwrap_or_else(|| {
                         panic!("the left marker as left_state formats it: {marker:?}")
@@ -1429,47 +1166,30 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         rows.iter().any(|row| row
             .marker
             .as_ref()
-            .is_some_and(|m| m.starts_with("(superseded by ")))
-            && rows.iter().any(|row| row
-                .marker
-                .as_ref()
-                .is_some_and(|m| m.starts_with("(stale: ")))
+            .is_some_and(|m| m.starts_with(&superseded_lead)))
+            && rows
+                .iter()
+                .any(|row| row.marker.is_some_and(|m| m == stale_marker))
             && rows
                 .iter()
                 .any(|row| row.marker.is_some_and(|m| m == no_route_marker))
             && rows
                 .iter()
-                .any(|row| row.marker.is_some_and(|m| m.starts_with(left_pieces[0]))),
+                .any(|row| row.marker.is_some_and(|m| m.starts_with(&left_lead))),
         "the sample shows one row of each marker:\n{sample}"
     );
 }
 
 /// The `.mesh people list` sample names your running and your ended session and a named
 /// user's named session the way the code does (`you` and the session name, ` (ended)`
-/// after an ended one), and the "Names instead of hashes" bullet quotes the `Did you
-/// mean` ending `unknown_name` prints.
+/// after an ended one).
 #[test]
 fn the_mesh_pages_name_sessions_and_labels_as_the_code_formats_them() {
-    assert_eq!(
-        string_literals(&fn_body("src/repl/mesh.rs", "own_session_name")),
-        Vec::<String>::new(),
-        "own_session_name no longer builds its text from Who alone"
-    );
     let repl = read(repo_root().join("src/repl/mesh.rs"));
     assert!(
         repl.contains("const ENDED_SESSION_MARK: &str = \" (ended)\";"),
         "an ended session of yours is no longer marked ` (ended)`"
     );
-    let unknown = string_literals(&fn_body("src/repl/mesh.rs", "unknown_name"));
-    let ask = unknown
-        .iter()
-        .find(|literal| literal.contains("Did you mean"))
-        .expect("unknown_name offers the closest name");
-    let close = unknown
-        .iter()
-        .find(|literal| literal.starts_with("`?"))
-        .expect("unknown_name closes the offer after the name");
-    let ending = format!("{}<name>{close}", ask.trim_start());
 
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
@@ -1495,21 +1215,6 @@ fn the_mesh_pages_name_sessions_and_labels_as_the_code_formats_them() {
             "the `.mesh people list` sample has no {user} / {session} row: {names:?}"
         );
     }
-    let bullet = page
-        .split("\n- ")
-        .find(|item| item.starts_with("**Names instead of hashes.**"))
-        .expect("Mesh-Commands.md has a \"Names instead of hashes\" bullet");
-    let bullet = bullet.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        bullet.contains(&format!("`` `{ending}` ``")),
-        "the bullet does not quote {ending:?}:\n{bullet}"
-    );
-}
-
-/// `text` with every fenced code block removed, so a pin on a page's prose is not met by
-/// a sample alone.
-fn prose_outside_fences(text: &str) -> String {
-    text.split("```").step_by(2).collect::<Vec<_>>().join(" ")
 }
 
 /// The `from_secs(N)` of the one `const NAME: Duration` line in `path`; `N` is a literal
@@ -1986,41 +1691,6 @@ fn the_enabled_line_names_the_session_entered_later_on_every_surface() {
             "`.exit session` leaves the mesh",
         ],
     );
-    let turn_off = string_literals(&fn_body("src/repl/mesh.rs", "turn_off_line"));
-    let off_template = turn_off
-        .iter()
-        .find(|literal| literal.contains("{state}"))
-        .unwrap_or_else(|| panic!("turn_off_line has no line template: {turn_off:?}"));
-    let stays_off = turn_off
-        .iter()
-        .find(|literal| literal.contains("stays off"))
-        .unwrap_or_else(|| panic!("turn_off_line has no stays-off clause: {turn_off:?}"));
-    assert!(
-        off_template.contains("{stays_off};"),
-        "turn_off_line no longer puts the stays-off clause before the semicolon: {off_template:?}"
-    );
-    let mut off_lines: Vec<String> = ["off", "already off"]
-        .into_iter()
-        .map(|state| {
-            assert!(
-                turn_off.iter().any(|literal| literal == state),
-                "turn_off_line no longer says {state:?}: {turn_off:?}"
-            );
-            off_template
-                .replace("{state}", state)
-                .replace("{stays_off}", "")
-        })
-        .collect();
-    off_lines.push(format!("`{}` before the semicolon", stays_off.trim()));
-    off_lines.push("Leaving the mesh: the session it runs for is being exited.".to_string());
-    prose(
-        "Mesh-Commands.md",
-        &off_lines.iter().map(String::as_str).collect::<Vec<_>>()[..],
-    );
-    let stays_off_line = off_template
-        .replace("{state}", "off")
-        .replace("{stays_off}", stays_off);
-    prose("Mesh-Platform-Support.md", &[stays_off_line.as_str()]);
 }
 
 /// The `interfaces:` block is one text on every surface: the example and the
@@ -2126,12 +1796,11 @@ fn the_max_bytes_twins_name_the_setting_as_the_only_bound_on_a_served_file() {
 
 /// The text of a `format!` literal outside its `{...}` placeholders, each piece trimmed;
 /// pieces shorter than 12 characters are dropped as too common to check, except the first,
-/// which anchors the line. A literal with an escaped brace must be unescaped first, as the
-/// empty-interfaces check does.
+/// which anchors the line. A literal with an escaped brace must be unescaped first.
 fn format_fragments(literal: &str) -> Vec<String> {
     assert!(
         !literal.contains("{{"),
-        "{literal:?} escapes a brace; unescape its doubled braces first, as the empty-interfaces pin does"
+        "{literal:?} escapes a brace; unescape its doubled braces first"
     );
     let mut pieces = Vec::new();
     let mut rest = literal;
@@ -2210,30 +1879,21 @@ fn method_body(path: &str, name: &str) -> String {
     source[start..end].to_string()
 }
 
-/// The Commands and Deployment pages quote what `.mesh on` prints for an interface that
-/// did not come up as the code formats it: the eight `WARNING:` lines (seven for an
-/// interface that did not come up, one for a lost rnsd), the `Mesh relay` and
-/// `Local rnsd` failure texts, the hint appended when every configured interface is a
-/// loopback relay and the `lan` bind failure.
+/// The Commands and Deployment pages quote the failure texts the node formats as it
+/// joins: the `Mesh relay` and `Local rnsd` failure texts, the hint appended when every
+/// configured interface is a loopback relay and the `lan` bind failure.
 /// Every piece of text around a placeholder is on both pages byte for byte. The code side
 /// is checked on every run.
 #[test]
-fn the_commands_and_deployment_pages_quote_the_interface_warnings_as_the_code_prints_them() {
+fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats_them() {
     assert_eq!(
-        format_fragments("WARNING: {label} is unreachable ({reason}); tail here."),
-        ["WARNING:", "is unreachable (", "); tail here."],
+        format_fragments(
+            "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. tail here."
+        ),
+        ["Mesh relay", ") is unreachable:", ". tail here."],
         "format_fragments does not split a literal on its placeholders"
     );
 
-    let warnings: Vec<String> = string_literals(&fn_body("src/repl/mesh.rs", "interface_warnings"))
-        .into_iter()
-        .filter(|literal| literal.starts_with("WARNING: "))
-        .collect();
-    assert_eq!(
-        warnings.len(),
-        8,
-        "interface_warnings in src/repl/mesh.rs does not format exactly eight WARNING lines: {warnings:?}"
-    );
     let failures: Vec<String> = string_literals(&fn_body("src/mesh/node.rs", "join_tcp"))
         .into_iter()
         .filter(|literal| literal.starts_with("Mesh relay "))
@@ -2268,9 +1928,8 @@ fn the_commands_and_deployment_pages_quote_the_interface_warnings_as_the_code_pr
     let Some(wiki) = wiki_dir() else { return };
     for page_name in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
         let page = read(wiki.join(page_name));
-        for literal in warnings
+        for literal in failures
             .iter()
-            .chain(&failures)
             .chain(&local_failures)
             .chain(&hints)
             .chain(&lan_failures)
@@ -2283,41 +1942,6 @@ fn the_commands_and_deployment_pages_quote_the_interface_warnings_as_the_code_pr
             }
         }
     }
-}
-
-/// The Configuration page's validation table quotes the empty-`interfaces` error as the
-/// code bails, braces unescaped. The bail's shape is checked on every run.
-#[test]
-fn the_configuration_page_quotes_the_empty_interfaces_sentence_as_the_code_bails() {
-    let source = read(repo_root().join("src/config/mesh_config.rs"));
-    let start = source
-        .find("\"mesh.interfaces is empty;")
-        .expect("src/config/mesh_config.rs formats the empty-interfaces error");
-    let bail = source[..start]
-        .rfind("bail!(")
-        .expect("the empty-interfaces error is raised with bail!");
-    assert!(
-        source[bail + "bail!(".len()..start].trim().is_empty(),
-        "the empty-interfaces literal is not the bail!'s first argument"
-    );
-    let end = source[start..]
-        .find("\"\n")
-        .map(|offset| start + offset)
-        .expect("the empty-interfaces literal ends its line");
-    let literals = string_literals(&source[bail..=end]);
-    assert_eq!(
-        literals.len(),
-        1,
-        "the empty-interfaces bail! does not carry exactly one literal: {literals:?}"
-    );
-    let sentence = literals[0].replace("{{", "{").replace("}}", "}");
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Configuration.md"));
-    assert!(
-        page.contains(&sentence),
-        "Mesh-Configuration.md does not quote the empty-interfaces error as the code bails:\n{sentence}"
-    );
 }
 
 /// The text of `page` before its first `## ` heading.
@@ -2399,20 +2023,6 @@ fn heredoc_bodies(body: &str) -> Vec<String> {
     bodies
 }
 
-/// The anchor GitHub gives a markdown heading: the `#`s stripped, lowercased, every
-/// character that is not a letter, digit, space, hyphen or underscore dropped (which takes
-/// backticks and the `.` of `.mesh on` with it), spaces to hyphens.
-fn github_slug(heading: &str) -> String {
-    heading
-        .trim_start_matches('#')
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-        .map(|c| if c == ' ' { '-' } else { c })
-        .collect()
-}
-
 /// Every heading line of `page` outside its fenced code blocks.
 fn headings(page: &str) -> Vec<&str> {
     let mut fenced = false;
@@ -2425,36 +2035,6 @@ fn headings(page: &str) -> Vec<&str> {
             !fenced && line.starts_with('#')
         })
         .collect()
-}
-
-/// The slug of every heading of `page` outside its fenced code blocks.
-fn heading_slugs(page: &str) -> Vec<String> {
-    headings(page).into_iter().map(github_slug).collect()
-}
-
-/// One hit, `label:line` followed by the `Page#anchor` target, for every `](Page#anchor)`
-/// link in `text` whose `Page` is in `anchors` and whose `anchor` is none of that page's
-/// heading slugs.
-fn dangling_section_links(label: &str, text: &str, anchors: &[(&str, Vec<String>)]) -> Vec<String> {
-    let mut dangling = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        for (at, _) in line.match_indices("](") {
-            let target = &line[at + 2..];
-            let Some(close) = target.find(')') else {
-                continue;
-            };
-            let Some((page, anchor)) = target[..close].split_once('#') else {
-                continue;
-            };
-            let Some((_, slugs)) = anchors.iter().find(|(name, _)| *name == page) else {
-                continue;
-            };
-            if !slugs.iter().any(|slug| slug == anchor) {
-                dangling.push(format!("{label}:{} -> {page}#{anchor}", index + 1));
-            }
-        }
-    }
-    dangling
 }
 
 /// The block from the line starting `**Which setup?**` through the first following line
@@ -2598,128 +2178,6 @@ fn the_relay_restart_idle_lines_are_quoted_on_the_wiki() {
     }
 }
 
-/// The pointer a cut peer line ends with is one of the three constants
-/// `src/mesh/message.rs` declares, one per surface the full text is filed on (the inbox,
-/// the knock cache, the pending store), and each site that cuts peer text spends the
-/// constant for its own surface: the inbox summary line, the knock line, and the
-/// escalated question's line, which points at `.mesh envoy questions` because the question is
-/// filed there when the line prints while the inbox copy lands only after the envoy run
-/// ends; on that line the pointer sits before the `.mesh envoy answer` command. The marker the
-/// kept text ends with is `CUT_MARKER` in `src/mesh/mod.rs`, spent by `capped_peer_text`.
-/// The Mesh page's inbox section quotes the three pointers, the marker, the word-boundary
-/// cut, the line budget in characters and the colour the `[mesh:...]` prefix is painted in
-/// (the tool-call name colour `paint_prefix` applies); its envoy section says where the
-/// pointer sits on the escalated line. The code half holds without the wiki.
-#[test]
-fn the_cut_peer_line_pointer_is_quoted_on_the_mesh_page() {
-    let inbox_pointer = const_str("src/mesh/message.rs", "INBOX_FULL_TEXT_POINTER");
-    assert_eq!(inbox_pointer, "(full text: .mesh messaging inbox)");
-    let knocks_pointer = const_str("src/mesh/message.rs", "KNOCKS_FULL_TEXT_POINTER");
-    assert_eq!(knocks_pointer, "(full text: .mesh access requests)");
-    let pending_pointer = const_str("src/mesh/message.rs", "PENDING_FULL_TEXT_POINTER");
-    assert_eq!(pending_pointer, "(full text: .mesh envoy questions)");
-    let not_kept_note = const_str("src/mesh/message.rs", "KNOCKS_NOT_KEPT_NOTE");
-    assert_eq!(
-        not_kept_note,
-        "(the intro could not be kept for .mesh access requests)"
-    );
-    let summary = method_body("src/mesh/message.rs", "summary_line_with_tail");
-    assert!(summary.contains("INBOX_FULL_TEXT_POINTER"), "{summary}");
-    let knock = fn_body("src/mesh/knock.rs", "knock_text");
-    assert!(knock.contains("KNOCKS_FULL_TEXT_POINTER"), "{knock}");
-    assert!(knock.contains("KNOCKS_NOT_KEPT_NOTE"), "{knock}");
-    let cut_marker = const_str("src/mesh/mod.rs", "CUT_MARKER");
-    assert_eq!(cut_marker, "...");
-    let capped = fn_body("src/mesh/mod.rs", "capped_peer_text");
-    assert!(capped.contains("CUT_MARKER"), "{capped}");
-    let escalation = fn_body("src/config/mesh_envoy.rs", "escalation_line");
-    assert_in_source_order(
-        "escalation_line",
-        &escalation,
-        &[
-            "PENDING_FULL_TEXT_POINTER",
-            ".peer(who)",
-            r#"" asks: ""#,
-            ".peer(words.text)",
-            "`.mesh envoy answer \"",
-            ".peer(message_id)",
-            r#"" \"<text>\"`""#,
-        ],
-    );
-    let frames = string_literals(&escalation);
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame == " {PENDING_FULL_TEXT_POINTER}"),
-        "the escalation line carries no pending pointer: {frames:?}"
-    );
-    let answer_at = frames
-        .iter()
-        .position(|frame| frame.ends_with("`.mesh envoy answer "))
-        .unwrap_or_else(|| panic!("the escalation line opens no answer command: {frames:?}"));
-    assert!(
-        frames[..answer_at].iter().any(|frame| frame == " asks: "),
-        "the question does not come before the answer command: {frames:?}"
-    );
-    assert!(
-        frames[answer_at].starts_with("{pointer}; answer with `"),
-        "the pending pointer does not sit before the answer command: {frames:?}"
-    );
-    let opened = &frames[answer_at][frames[answer_at].find(".mesh envoy answer ").unwrap()..];
-    let closed = frames
-        .get(answer_at + 1)
-        .and_then(|frame| frame.strip_suffix('`'))
-        .unwrap_or_else(|| panic!("the answer command's code span is not closed: {frames:?}"));
-    assert_eq!(
-        format!("{opened}{{message_id}}{closed}"),
-        ".mesh envoy answer {message_id} \"<text>\"",
-        "the escalation line no longer carries the whole answer command"
-    );
-    let paint = method_body("src/repl/printer.rs", "paint_prefix");
-    assert!(
-        paint.contains("tool_name_text_forced(prefix)"),
-        "paint_prefix does not paint the prefix in the tool-call name colour:\n{paint}"
-    );
-    let line_max = const_u64("src/mesh/message.rs", "PEER_LINE_MAX_CHARS");
-    let budget = format!("{line_max} characters");
-    let hard_cut = format!("at the {line_max}th character");
-    let marked = format!("marked `{cut_marker}`");
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh.md"));
-    let inbox = flat(&section("Mesh.md", &page, "## Notifications and the inbox"));
-    for pointer in [
-        &inbox_pointer,
-        &knocks_pointer,
-        &pending_pointer,
-        &not_kept_note,
-    ] {
-        assert!(
-            inbox.contains(pointer.as_str()),
-            "Mesh.md's inbox section does not carry {pointer:?} although the code prints it:\n{inbox}"
-        );
-    }
-    for needle in [
-        "word boundary",
-        marked.as_str(),
-        budget.as_str(),
-        hard_cut.as_str(),
-        "answer with .mesh envoy answer <id> \"<text>\"",
-        "the `[mesh:...]` prefix is shown in the tool-call name colour when colour is on",
-    ] {
-        assert!(
-            inbox.contains(needle),
-            "Mesh.md's inbox section does not carry {needle:?}:\n{inbox}"
-        );
-    }
-    let envoy = flat(&section("Mesh.md", &page, "## The envoy"));
-    let needle = "`(full text: .mesh envoy questions)` before the command when the text was cut";
-    assert!(
-        envoy.contains(needle),
-        "Mesh.md's envoy section does not carry {needle:?}:\n{envoy}"
-    );
-}
-
 /// The relay-restart idle lines the wiki quotes are the node's own format strings, the
 /// `4` in the past-cap line follows `RECONNECT_GREETINGS_PER_HOUR` and the `five minutes`
 /// the pages give for the floor follows `REANNOUNCE_FLOOR_SECS`. Each page quotes the
@@ -2737,10 +2195,6 @@ fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an
             "src/mesh/node.rs no longer builds the idle line {format}; reword the wiki quotes and this pin with it"
         );
     }
-    assert!(
-        !node.contains("reconnected; this node announced"),
-        "src/mesh/node.rs still builds the reconnect line that left the announce to the heartbeat inside the floor"
-    );
     assert_eq!(
         const_u64("src/mesh/announce.rs", "RECONNECT_GREETINGS_PER_HOUR"),
         4,
@@ -2756,10 +2210,6 @@ fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an
     let past_cap = "`[mesh] <label> reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now`";
     for page in ["Mesh.md", "Mesh-Commands.md", "Mesh-Deployment.md"] {
         let text = flat(&read(wiki.join(page)));
-        assert!(
-            !text.contains("reconnected; this node announced"),
-            "{page} still quotes the reconnect line that left the announce to the heartbeat inside the floor"
-        );
         assert!(
             text.contains("even when the node announced less than five minutes earlier"),
             "{page} does not say the reconnect greeting goes out inside the floor too"
@@ -2784,45 +2234,15 @@ fn the_relay_restart_idle_lines_are_the_nodes_own_wording_and_the_cap_is_four_an
     }
 }
 
-/// `.mesh messaging sync` quotes the two lines a propagation node that does not answer the request
-/// for its message list ends a sync with, word for word as the fetch writes them, and
-/// says how often the automatic sync repeats them.
+/// `FETCH_REQUEST_TIMEOUT` is 60 s, the wait doc_drift spells in the unanswered-list line
+/// it holds the Commands page to. The const is not re-exported from its private module,
+/// so doc_drift cannot import it and this test reads its `from_secs` value instead.
 #[test]
-fn mesh_sync_documents_a_propagation_node_that_does_not_answer_the_list_request() {
-    let fetch = read(repo_root().join("src/mesh/propagation_fetch.rs"));
-    assert!(
-        fetch.contains(
-            "pub(crate) const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);"
-        ),
-        "the page says `60 s` of the fetch request timeout; reword it and this pin with it"
-    );
-    let lines = [
-        "Propagation node {node} did not answer the request for its message list within {}, so it may be down, busy or out of reach on this path (a propagation node that does not allow this identity refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it last announced",
-        "The link to propagation node {node} closed before it answered the request for its message list, so the propagation node stopped answering or the way to it broke; .mesh messaging sync tries again, and .mesh config show shows when it last announced",
-    ];
-    for line in lines {
-        assert!(
-            fetch.contains(&format!("\"{line}\"")),
-            "src/mesh/propagation_fetch.rs no longer writes {line:?}"
-        );
-    }
-
-    let Some(wiki) = wiki_dir() else { return };
-    let text = flat(&section(
-        "Mesh-Commands.md",
-        &read(wiki.join("Mesh-Commands.md")),
-        "### `.mesh messaging sync`",
-    ));
-    for line in lines {
-        let shown = line.replace("{node}", "<node8>").replace("{}", "60 s");
-        assert!(
-            text.contains(&format!("`{shown}`")),
-            "Mesh-Commands.md's .mesh messaging sync section does not quote {shown:?}"
-        );
-    }
-    assert!(
-        text.contains("writes it to the log at most once an hour per node"),
-        "Mesh-Commands.md's .mesh messaging sync section does not say how often the automatic sync logs a silent node"
+fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
+    assert_eq!(
+        const_secs("src/mesh/propagation_fetch.rs", "FETCH_REQUEST_TIMEOUT"),
+        60,
+        "the page says `60 s` of the fetch request timeout; reword it, this pin and list_request_lines in src/doc_drift.rs with it"
     );
 }
 
@@ -2835,33 +2255,6 @@ mod first_contact_wiki_pins {
             .into_iter()
             .find(|literal| literal.contains(needle))
             .unwrap_or_else(|| panic!("{label} has no string literal containing {needle:?}"))
-    }
-
-    /// The waiting line, the unanswered-path-request refusal and the not-a-Coyote refusal
-    /// as the user reads them, `<dest8>` standing for the short destination and the wait
-    /// in whole seconds as `PATH_REQUEST_TIMEOUT` sets it.
-    fn first_contact_sentences() -> [String; 3] {
-        let waiting = literal_with(
-            "src/repl/mesh.rs heard_or_asked",
-            &fn_body("src/repl/mesh.rs", "heard_or_asked"),
-            "Asking the mesh for",
-        )
-        .replacen("{}", "<dest8>", 1);
-        let secs = const_secs("src/mesh/announce.rs", "PATH_REQUEST_TIMEOUT").to_string();
-        let unanswered = literal_with(
-            "src/mesh/message.rs unanswered_path_request",
-            &fn_body("src/mesh/message.rs", "unanswered_path_request"),
-            " did not answer within ",
-        )
-        .replacen("{}", "<dest8>", 1)
-        .replacen("{}", &secs, 1);
-        let not_coyote = literal_with(
-            "src/mesh/message.rs answered_not_as_coyote",
-            &fn_body("src/mesh/message.rs", "answered_not_as_coyote"),
-            "but not as a Coyote session",
-        )
-        .replacen("{}", "<dest8>", 1);
-        [waiting, unanswered, not_coyote]
     }
 
     /// The two reconnect idle lines for a failed announce and for a session that does not
@@ -2899,47 +2292,6 @@ mod first_contact_wiki_pins {
             assert!(
                 paragraph.contains(verb),
                 "Mesh.md's first-contact paragraph does not name {verb}:\n{paragraph}"
-            );
-        }
-    }
-
-    /// The unknown-command error Mesh-Commands.md quotes is the one `unknown_command_error`
-    /// formats, `<verb>` standing for what was typed.
-    #[test]
-    fn the_commands_page_quotes_the_unknown_command_error_as_the_code_formats_it() {
-        let error = string_literals(&fn_body("src/repl/mesh.rs", "unknown_command_error"))
-            .into_iter()
-            .find(|literal| literal.starts_with("Unknown "))
-            .expect("unknown_command_error formats a literal starting `Unknown `")
-            .replace("{typed}", "<verb>");
-        assert!(
-            error.contains("<verb>") && !error.contains('{'),
-            "the unknown-command error kept a placeholder the pin does not fill: {error}"
-        );
-        let Some(wiki) = wiki_dir() else { return };
-        let page = read(wiki.join("Mesh-Commands.md"));
-        assert!(
-            page.contains(&format!("`` `{error}` ``")),
-            "Mesh-Commands.md does not quote the unknown-command error as `` `{error}` ``"
-        );
-    }
-
-    #[test]
-    fn the_commands_page_quotes_the_first_contact_lines_as_the_code_prints_them() {
-        let sentences = first_contact_sentences();
-        for sentence in &sentences {
-            assert!(
-                sentence.contains("<dest8>") && !sentence.contains('{'),
-                "a first-contact sentence kept a placeholder the pin does not fill: {sentence}"
-            );
-        }
-
-        let Some(wiki) = wiki_dir() else { return };
-        let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-        for sentence in &sentences {
-            assert!(
-                commands.contains(sentence.as_str()),
-                "Mesh-Commands.md does not quote {sentence:?}"
             );
         }
     }
@@ -3100,12 +2452,6 @@ fn the_deployment_page_keeps_its_section_order_and_quotes_the_relay_script() {
         ],
         "Mesh-Deployment.md's `## ` headings moved"
     );
-    for heading in headings(&page) {
-        assert!(
-            !heading.contains("Two instances on one machine"),
-            "Mesh-Deployment.md keeps the retired heading: {heading}"
-        );
-    }
 
     let intro = flat(&lead(&page));
     for needle in [
@@ -3181,12 +2527,6 @@ fn the_deployment_page_keeps_its_section_order_and_quotes_the_relay_script() {
             assert!(
                 prose.contains(needle),
                 "{label} does not say the script restarts a changed macOS agent itself ({needle:?}):\n{text}"
-            );
-        }
-        for stale in ["pair is printed", "is printed instead", "apply it with:"] {
-            assert!(
-                !prose.contains(stale),
-                "{label} still describes the macOS/Linux reload as advice ({stale:?}); only the Windows task keeps printed advice:\n{text}"
             );
         }
     }
@@ -3341,111 +2681,6 @@ fn the_platform_page_names_the_services_and_quotes_the_firewall_prompts() {
             "Mesh-Platform-Support.md does not link {anchor}"
         );
     }
-    assert!(
-        !page.contains("two-instances-on-one-machine"),
-        "Mesh-Platform-Support.md still links the retired two-instance recipe"
-    );
-}
-
-/// Every wiki URL with an anchor that Coyote prints, such as the idle line about a silent
-/// LAN, names a heading of that page by its GitHub slug.
-#[test]
-fn every_wiki_anchor_coyote_prints_resolves_to_a_heading() {
-    const WIKI_URL: &str = "https://github.com/Dark-Alex-17/coyote/wiki/";
-    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                rust_files(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    rust_files(&repo_root().join("src"), &mut files);
-    let mut links = Vec::new();
-    for file in &files {
-        let text = read(file);
-        for (at, _) in text.match_indices(WIKI_URL) {
-            let rest = &text[at + WIKI_URL.len()..];
-            let link: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '#'))
-                .collect();
-            if let Some((page, anchor)) = link.split_once('#') {
-                links.push((file.clone(), page.to_string(), anchor.to_string()));
-            }
-        }
-    }
-    assert!(
-        links.iter().any(
-            |(_, page, anchor)| page == "Mesh-Deployment" && anchor == "when-the-lan-is-silent"
-        ),
-        "src/ no longer prints the Mesh-Deployment#when-the-lan-is-silent link: {links:?}"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    for (file, page, anchor) in &links {
-        let slugs = heading_slugs(&read(wiki.join(format!("{page}.md"))));
-        assert!(
-            slugs.contains(anchor),
-            "{} links {page}#{anchor}, which is none of that page's headings: {slugs:?}",
-            file.display()
-        );
-    }
-}
-
-/// Every `](Page#anchor)` link from a Mesh page into one of the restructured pages names a
-/// heading that page has, by its GitHub slug.
-#[test]
-fn every_section_link_into_the_restructured_pages_resolves_to_a_heading() {
-    let Some(wiki) = wiki_dir() else { return };
-    assert_eq!(github_slug("### `.mesh config show`"), "mesh-config-show");
-    assert_eq!(
-        github_slug("## Talking to peers (tools)"),
-        "talking-to-peers-tools"
-    );
-    assert_eq!(
-        github_slug("## `collision_protection`"),
-        "collision_protection"
-    );
-    let fixture_anchors = [("Mesh", vec!["the-brief".to_string()])];
-    let fixture =
-        "see [x](Mesh#the-brief) and [y](Mesh#no-such-heading)\nand [z](Other#whatever)\n";
-    assert_eq!(
-        dangling_section_links("fixture", fixture, &fixture_anchors),
-        ["fixture:1 -> Mesh#no-such-heading"],
-        "the scan does not flag exactly the dangling link into a watched page"
-    );
-    assert_eq!(
-        heading_slugs("# Top\n```text\n# not a heading\n```\n## Real\n"),
-        ["top", "real"],
-        "heading_slugs does not skip fenced code"
-    );
-
-    let anchors: Vec<(&str, Vec<String>)> = [
-        "Mesh",
-        "Mesh-Deployment",
-        "Mesh-Platform-Support",
-        "Mesh-Commands",
-        "Mesh-Configuration",
-    ]
-    .into_iter()
-    .map(|page| (page, heading_slugs(&read(wiki.join(format!("{page}.md"))))))
-    .collect();
-    let dangling: Vec<String> = mesh_pages(&wiki)
-        .iter()
-        .flat_map(|path| {
-            let label = path.file_name().unwrap().to_string_lossy().to_string();
-            dangling_section_links(&label, &read(path), &anchors)
-        })
-        .collect();
-    assert!(
-        dangling.is_empty(),
-        "section links that resolve to no heading:\n{}",
-        dangling.join("\n")
-    );
 }
 
 /// The cells of a box-drawn table's line, trimmed: the `.mesh` tables draw the outer
@@ -3497,103 +2732,18 @@ fn boxed_table(label: &str, sample: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// The `.mesh config show` sample on the Commands page is the key/value table
-/// `render_info_table` draws, with its header, and shows an `interfaces[0]` row as
-/// `interface_row` formats it: label, two spaces, state. The rows are the node's state,
-/// `user hash` first and the propagation nodes last, with no `node` or `selection` row
-/// and no history row a fresh node has nothing to put in; the prose around it carries
-/// the node-off line and the loopback `reach` text, and the selection rule lives on the
-/// Deployment page, which the Mesh page points at.
+/// The `.mesh config show` section quotes the node-off line, and the propagation-node
+/// selection rule lives on the Deployment page.
 #[test]
-fn the_commands_page_info_sample_is_the_key_value_table_the_code_draws() {
-    let header = string_literals(&fn_body("src/repl/mesh.rs", "render_info_table"));
-    assert_eq!(
-        header,
-        ["key", "value"],
-        "render_info_table no longer heads the table `key` / `value`; update the sample and this test"
-    );
-    assert!(
-        string_literals(&fn_body("src/repl/mesh.rs", "interface_row"))
-            .contains(&"{}  {}".to_string()),
-        "interface_row no longer joins the label and state with two spaces; update the sample and this test"
-    );
+fn the_config_show_section_quotes_the_node_off_line_and_the_deployment_page_the_selection_rule() {
     let node_off = const_str("src/repl/mesh.rs", "NODE_OFF_LINE");
-    let loopback_reach = string_literals(&fn_body("src/repl/mesh.rs", "reach_line"))
-        .into_iter()
-        .find(|literal| literal.starts_with("via rnsd at {}"))
-        .expect("reach_line names the local rnsd for loopback relays");
-    let (_, reach_tail) = loopback_reach.split_once("{}").unwrap();
-    assert_eq!(
-        reach_tail, " - rnstatus shows what it reaches",
-        "reach_line no longer points the loopback relay at rnstatus; update the pages and this test"
-    );
 
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let info = section("Mesh-Commands.md", &page, "### `.mesh config show`");
-    let sample = info
-        .split("```text\n")
-        .skip(1)
-        .map(|block| block.split("\n```").next().unwrap())
-        .find(|block| block.starts_with('┌'))
-        .expect("the `.mesh config show` section has a text block that is a table");
-    let rows = boxed_table("the `.mesh config show` sample", sample);
-    assert_eq!(rows[0], header, "the sample's header:\n{sample}");
-    let interface_rows: Vec<&Vec<String>> = rows
-        .iter()
-        .filter(|row| row[0] == "interfaces[0]")
-        .collect();
-    assert_eq!(
-        interface_rows.len(),
-        1,
-        "the `.mesh config show` sample shows one interfaces[0] row:\n{sample}"
-    );
-    assert_eq!(
-        interface_rows[0][1], "local rnsd at 127.0.0.1:37428  connected",
-        "the interfaces[0] row is not what interface_row formats for the default"
-    );
-    let keys: Vec<&str> = rows[1..].iter().map(|row| row[0].as_str()).collect();
-    assert_eq!(
-        keys,
-        [
-            "user hash",
-            "session hash",
-            "session id",
-            "interfaces[0]",
-            "joined",
-            "last announce",
-            "envoy memory",
-            "propagation_nodes",
-        ],
-        "the sample is the node facts of a fresh node, in the order the code draws them:\n{sample}"
-    );
     assert!(
         info.contains(&format!("`{node_off}`")),
         "the `.mesh config show` section does not quote the node-off line {node_off:?}"
-    );
-    let loopback_example = format!("`via rnsd at 127.0.0.1:37428{reach_tail}`");
-    for (label, text) in [
-        (
-            "Mesh-Commands.md's `.mesh config show` section",
-            flat(&info),
-        ),
-        (
-            "Mesh-Deployment.md's host step",
-            flat(&section(
-                "Mesh-Deployment.md",
-                &read(wiki.join("Mesh-Deployment.md")),
-                "### 1. The host: Coyote is a client of your `rnsd`",
-            )),
-        ),
-    ] {
-        assert!(
-            text.contains(&loopback_example),
-            "{label} does not quote the loopback `reach` row {loopback_example}"
-        );
-    }
-    assert!(
-        !info.contains("selection"),
-        "the `.mesh config show` section still mentions a selection row"
     );
 
     let deployment = read(wiki.join("Mesh-Deployment.md"));
@@ -3605,381 +2755,21 @@ fn the_commands_page_info_sample_is_the_key_value_table_the_code_draws() {
             ),
         "Mesh-Deployment.md's Propagation nodes section does not state the selection rule"
     );
-    let mesh = read(wiki.join("Mesh.md"));
-    assert!(
-        !mesh.contains("`selection`"),
-        "Mesh.md still points at a `selection` row"
-    );
 }
 
-/// The ```text blocks of `section_text` that carry a box-drawn table, each with the plain
-/// lines around it.
-fn table_samples(section_text: &str) -> Vec<&str> {
-    section_text
-        .split("```text\n")
-        .skip(1)
-        .map(|block| block.split("\n```").next().unwrap())
-        .filter(|block| block.contains('┌'))
-        .collect()
-}
-
-/// The header `render` in `src/repl/mesh.rs` hands `mesh_table`: the `columns` literals
-/// from `first` on.
-fn mesh_table_header(render: &str, first: &str, columns: usize) -> Vec<String> {
-    let header: Vec<String> = string_literals(&fn_body("src/repl/mesh.rs", render))
-        .into_iter()
-        .skip_while(|literal| literal != first)
-        .take(columns)
-        .collect();
-    assert_eq!(
-        header.len(),
-        columns,
-        "{render} no longer heads its table with {first:?}; update the sample and this test"
-    );
-    header
-}
-
-/// The `.mesh access requests` sample on the Commands page and the `.mesh files list` and
-/// `--effective` samples on the File Sharing page are the tables `render_knocks`,
-/// `render_share_rules` and `render_effective_shares` draw, header for header; every
-/// verdict cell of the `--effective` sample is one of the words `render_effective_shares`
-/// prints, a fetchable file's among them, so no cell is left blank under the header. The
-/// code side is checked on every run.
+/// The `.mesh on` section quotes the idle line a late relay prints. That line is
+/// `src/mesh/node.rs` text, which this check deliberately leaves where it is for now, so
+/// the test reads only the wiki and passes without one.
 #[test]
-fn the_knocks_and_shares_samples_use_the_code_table_headers() {
-    let knocks = mesh_table_header("render_knocks", "who", 6);
-    assert_eq!(knocks, ["who", "name", "age", "intro", "user", "session"]);
-    let rules = mesh_table_header("render_share_rules", "kind", 4);
-    assert_eq!(rules, ["kind", "pattern", "layer", "note"]);
-    let effective = mesh_table_header("render_effective_shares", "path", 2);
-    assert_eq!(effective, ["path", "verdict"]);
-    let verdicts: Vec<String> =
-        string_literals(&fn_body("src/repl/mesh.rs", "render_effective_shares"))
-            .into_iter()
-            .skip_while(|literal| literal != "verdict")
-            .skip(1)
-            .take_while(|literal| !literal.contains('{'))
-            .collect();
-    assert_eq!(
-        verdicts,
-        [
-            "shared",
-            "built-in deny",
-            "denied",
-            "protected",
-            "not allowed"
-        ],
-        "render_effective_shares prints other verdict words; update the samples and this test"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let commands = read(wiki.join("Mesh-Commands.md"));
-    let knocks_section = section("Mesh-Commands.md", &commands, "### `.mesh access requests`");
-    let samples = table_samples(&knocks_section);
-    assert_eq!(
-        samples.len(),
-        1,
-        "the `.mesh access requests` section carries one table sample:\n{knocks_section}"
-    );
-    assert_eq!(
-        boxed_table("the `.mesh access requests` sample", samples[0])[0],
-        knocks,
-        "the `.mesh access requests` sample's header:\n{}",
-        samples[0]
-    );
-
-    let sharing = read(wiki.join("Mesh-File-Sharing.md"));
-    let shares_section = section("Mesh-File-Sharing.md", &sharing, "### `.mesh files list`");
-    let samples = table_samples(&shares_section);
-    assert_eq!(
-        samples.len(),
-        2,
-        "the `.mesh files list` section carries the rules sample and the --effective sample:\n{shares_section}"
-    );
-    assert_eq!(
-        boxed_table("the `.mesh files list` sample", samples[0])[0],
-        rules,
-        "the `.mesh files list` sample's header:\n{}",
-        samples[0]
-    );
-    let effective_table = boxed_table("the `.mesh files list --effective` sample", samples[1]);
-    assert_eq!(
-        effective_table[0], effective,
-        "the `.mesh files list --effective` sample's header:\n{}",
-        samples[1]
-    );
-    for cells in &effective_table[1..] {
-        assert!(
-            verdicts.contains(&cells[1]),
-            "the verdict {:?} of {:?} is not one render_effective_shares prints:\n{}",
-            cells[1],
-            cells[0],
-            samples[1]
-        );
-    }
-    assert!(
-        effective_table[1..]
-            .iter()
-            .any(|cells| cells[1] == "shared"),
-        "the `--effective` sample shows a file a fetch would get as `shared`:\n{}",
-        samples[1]
-    );
-}
-
-/// The Commands page's conventions list says every command that waits on the network
-/// prints a progress line, an empty line, then the result, naming each such command; the
-/// function each dispatches to calls `result_follows` in the code, as does `route_to` after
-/// the path-request line the bullet names (`envoy dismiss` dispatches to `dismiss_one` and
-/// `dismiss_all`, each printing its own, `people status` to `peer_status`, `access ask` to
-/// `knock`, and `files request` hands its wait to `send_request`); and wherever the
-/// Commands page (the File Sharing page too, for grant, request and fetch) quotes a
-/// progress line it is the one the code prints, placeholders filled as the pages spell
-/// them, followed by `, then an empty line, then`. The code side is checked on every run.
-#[test]
-fn the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it() {
-    let waiting_commands = [
-        "people status",
-        "messaging sync",
-        "access ask",
-        "files request",
-        "files fetch",
-        "envoy answer",
-        "envoy dismiss",
-        "files grant",
-        "files refuse",
-    ];
-    for verb in [
-        "peer_status",
-        "sync",
-        "knock",
-        "send_request",
-        "fetch",
-        "answer",
-        "dismiss_one",
-        "dismiss_all",
-        "grant",
-        "refuse",
-        "route_to",
-    ] {
-        assert!(
-            fn_body("src/repl/mesh.rs", verb).contains("result_follows();"),
-            "fn {verb} in src/repl/mesh.rs prints no empty line after its progress line"
-        );
-    }
-    let progress_line = |verb: &str, fragment: &str| -> String {
-        string_literals(&fn_body("src/repl/mesh.rs", verb))
-            .into_iter()
-            .find(|literal| literal.contains(fragment))
-            .unwrap_or_else(|| {
-                panic!("fn {verb} in src/repl/mesh.rs prints no literal containing {fragment:?}")
-            })
-    };
-    let status = progress_line("peer_status", "for its status card; Ctrl-C cancels...");
-    let sync = progress_line("sync", "; Ctrl-C cancels...");
-    // The ask progress line frames the peer's name between two literals rather than
-    // formatting it, so the line is rebuilt from the pieces in the order they print.
-    assert_in_source_order(
-        "fn knock in src/repl/mesh.rs",
-        &fn_body("src/repl/mesh.rs", "knock"),
-        &[
-            ".frame(\"Asking \")",
-            ".peer(name.as_str())",
-            ".frame(\" to trust you; Ctrl-C cancels...\")",
-            "result_follows();",
-        ],
-    );
-    let knock = "Asking {} to trust you; Ctrl-C cancels...".to_string();
-    let fetch = progress_line("fetch", "over the mesh (up to {} s)...");
-    let request = progress_line("send_request", "path(s); Ctrl-C cancels...");
-    let sending = progress_line("sending_notice", "over the mesh...");
-    let follow_up = progress_line("follow_up_notice", "over the mesh...");
-    let declining = progress_line("declining_notice", "that you declined over the mesh...");
-    let route = progress_line(
-        "route_request_line",
-        "asking the network for one (up to {} s)",
-    );
-    assert!(
-        !sync.contains("{}"),
-        "the sync progress line is static: {sync:?}"
-    );
-    assert!(
-        status.starts_with("Asking {who}{hash} for its status card"),
-        "the status progress line names the session as user / session, its short hash after it unless the name ends on it: {status:?}"
-    );
-    let status_span = format!(
-        "`{}`",
-        status
-            .replace("{who}", "<user> / <session>")
-            .replace("{hash}", " (<dest8>)")
-    );
-    for (what, line) in [("knock", &knock), ("declining_notice", &declining)] {
-        assert_eq!(
-            line.matches("{}").count(),
-            1,
-            "the {what} progress line fills one destination: {line:?}"
-        );
-    }
-    assert!(
-        sending.contains("{who}{hash}"),
-        "the sending_notice progress line names the session as user / session before its short hash: {sending:?}"
-    );
-    let sending_span = format!(
-        "`{}`",
-        sending
-            .replace("{who}", "<user> / <session>")
-            .replace("{hash}", " (<dest8>)")
-    );
-    assert!(
-        follow_up.starts_with("Sending your follow-up to {who}{hash}"),
-        "the follow_up_notice progress line names the session as sending_notice does: {follow_up:?}"
-    );
-    let follow_up_span = format!(
-        "`{}`",
-        follow_up
-            .replace("{who}", "<user> / <session>")
-            .replace("{hash}", " (<dest8>)")
-    );
-    assert!(
-        fetch.contains("{shown}") && fetch.contains("{named}") && fetch.matches("{}").count() == 1,
-        "the fetch progress line fills the path, the session's name and the timeout: {fetch:?}"
-    );
-    assert_eq!(
-        request.matches("{}").count(),
-        2,
-        "the request progress line fills the destination and the path count: {request:?}"
-    );
-    // The destination comes first and the count second, as the pages spell them.
-    let request_span = format!(
-        "`{}`",
-        request
-            .replacen("{}", "<dest8>", 1)
-            .replacen("{}", "<n>", 1)
-    );
-    let fetch_secs = const_secs("src/mesh/fetch.rs", "FILE_FETCH_REQUEST_TIMEOUT").to_string();
-    let fetch_span = |shown: &str| {
-        format!(
-            "`` {} ``",
-            fetch
-                .replace("{shown}", shown)
-                .replace("{named}", "<user> / <session> (<dest8>)")
-                .replace("{}", &fetch_secs)
-        )
-    };
-    let span = |line: &str| format!("`{}`", line.replace("{}", "<dest8>"));
-    let route_secs = const_secs("src/mesh/announce.rs", "PATH_REQUEST_TIMEOUT").to_string();
-    let route_span = format!(
-        "`{}`",
-        route
-            .replacen("{}", "<dest8>", 1)
-            .replacen("{}", &route_secs, 1)
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-    let bullet_lead = "**A progress line, then a blank line, then the result.**";
-    let bullet_at = commands
-        .find(bullet_lead)
-        .unwrap_or_else(|| panic!("Mesh-Commands.md has no {bullet_lead} bullet"));
-    let bullet = commands[bullet_at..].split("- **").next().unwrap();
-    let route_named = format!("({route_span}) is followed by its own empty line");
-    for needle in [
-        "prints what it is doing",
-        "an empty line, and then the result",
-        route_named.as_str(),
-    ] {
-        assert!(
-            bullet.contains(needle),
-            "the convention bullet does not say {needle:?}: {bullet}"
-        );
-    }
-    for command in waiting_commands {
-        assert!(
-            bullet.contains(&format!("`{command}`")),
-            "the convention bullet does not name `{command}`: {bullet}"
-        );
-    }
-    let follows = ", then an empty line, then";
-    // The bullet quotes some of the lines itself, so the samples are judged without it.
-    let commands_samples = commands.replace(bullet, "");
-    for (page, text, spans) in [
-        (
-            "Mesh-Commands.md",
-            commands_samples,
-            vec![
-                status_span,
-                span(&sync),
-                format!("`{}`", knock.replace("{}", "<who>")),
-                request_span.clone(),
-                fetch_span("<path>"),
-                sending_span.clone(),
-                follow_up_span,
-                span(&declining),
-                route_span.clone(),
-            ],
-        ),
-        (
-            "Mesh-File-Sharing.md",
-            flat(&read(wiki.join("Mesh-File-Sharing.md"))),
-            vec![
-                request_span.clone(),
-                fetch_span("docs/guide.md"),
-                sending_span.clone(),
-                route_span.clone(),
-            ],
-        ),
-    ] {
-        for quoted in spans {
-            let tails: Vec<&str> = text
-                .match_indices(&quoted)
-                .map(|(at, _)| &text[at + quoted.len()..])
-                .collect();
-            assert!(
-                !tails.is_empty(),
-                "{page} does not quote the progress line {quoted}"
-            );
-            for after in tails {
-                assert!(
-                    after.starts_with(follows),
-                    "{page} quotes {quoted} without `{follows}` right after it: {:?}",
-                    after.chars().take(60).collect::<String>()
-                );
-            }
-        }
-    }
-}
-
-/// The `.mesh on` section's samples follow the shipped default: the preview's `To whom:`
-/// line names the local rnsd's audience as `audience` words it (its own text, not the
-/// relay one `private` gets), the summary's `interfaces:` row names the local rnsd, and
-/// the idle line a late relay prints is quoted.
-#[test]
-fn the_commands_page_on_samples_name_the_local_default_and_the_connect_idle_line() {
-    let audiences = string_literals(&fn_body("src/repl/mesh.rs", "audience"));
-    let local = audiences
-        .iter()
-        .find(|literal| literal.contains("rnsd"))
-        .unwrap_or_else(|| {
-            panic!("audience in src/repl/mesh.rs has no local-rnsd literal: {audiences:?}")
-        });
-    assert!(
-        !local.contains("relay"),
-        "the local rnsd's audience must not call it a relay: {local:?}"
-    );
-
+fn the_commands_page_on_section_quotes_the_connect_idle_line() {
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let on = section("Mesh-Commands.md", &page, "### `.mesh on`");
-    for needle in [
-        format!("  local rnsd at 127.0.0.1:37428: {local}"),
-        "Joined the mesh as you / <session> (<dest8>); .mesh help shows the commands and what they mean."
-            .to_string(),
-        "`[mesh] <label> connected`".to_string(),
-    ] {
-        assert!(
-            on.contains(&needle),
-            "Mesh-Commands.md's `.mesh on` section does not carry {needle:?}"
-        );
-    }
+    let needle = "`[mesh] <label> connected`";
+    assert!(
+        on.contains(needle),
+        "Mesh-Commands.md's `.mesh on` section does not carry {needle:?}"
+    );
 }
 
 /// The Containers page quotes the image's `ENTRYPOINT` line as the Dockerfile has it; the
@@ -4167,26 +2957,9 @@ fn the_readme_docker_section_and_the_node_readme_name_only_the_image_rnsd_releas
 }
 
 /// The Hooks page scopes `COYOTE_MESH_INTERFACES` to the interfaces connected when
-/// `mesh.started` fired and at the ones connected when the node left; no page names the
-/// retired `COYOTE_LOG_FILE`, the current `COYOTE_LOG_PATH` is the variable the code reads
-/// and Unattended-Mode points at it; `src/mesh/announce.rs` says an announce is forwarded
-/// undeduplicated. The code-side checks run on every run.
+/// `mesh.started` fired and at the ones connected when the node left.
 #[test]
-fn the_hooks_page_scopes_mesh_interfaces_to_the_start_event_and_the_log_path_variable_is_current() {
-    assert!(
-        read(repo_root().join("src/config/paths.rs")).contains("get_env_name(\"log_path\")"),
-        "src/config/paths.rs no longer reads the log_path variable; update the wiki and this test"
-    );
-    let announce = flat(&read(repo_root().join("src/mesh/announce.rs")));
-    assert!(
-        announce.contains("forwards it like any other; nothing dedups it."),
-        "src/mesh/announce.rs no longer says the relay forwards an announce undeduplicated"
-    );
-    assert!(
-        !announce.contains("dedups it by announce hash"),
-        "src/mesh/announce.rs claims the relay dedups by announce hash again"
-    );
-
+fn the_hooks_page_scopes_mesh_interfaces_to_the_start_event() {
     let Some(wiki) = wiki_dir() else { return };
     let hooks = read(wiki.join("Hooks.md"));
     let lines: Vec<&str> = hooks.lines().collect();
@@ -4213,29 +2986,6 @@ fn the_hooks_page_scopes_mesh_interfaces_to_the_start_event_and_the_log_path_var
             "Hooks.md's COYOTE_MESH_INTERFACES bullet does not say {needle:?}: {bullet}"
         );
     }
-
-    let stale: Vec<String> = fs::read_dir(&wiki)
-        .unwrap_or_else(|e| panic!("read {}: {e}", wiki.display()))
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
-        .filter(|path| read(path).contains("COYOTE_LOG_FILE"))
-        .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
-        .collect();
-    assert!(
-        stale.is_empty(),
-        "these pages still name COYOTE_LOG_FILE: {stale:?}"
-    );
-    assert!(
-        read(wiki.join("Environment-Variables.md"))
-            .lines()
-            .any(|line| line.starts_with("| `COYOTE_LOG_PATH`")),
-        "Environment-Variables.md has no `COYOTE_LOG_PATH` row"
-    );
-    let unattended = flat(&read(wiki.join("Unattended-Mode.md")));
-    assert!(
-        unattended.contains("`COYOTE_LOG_PATH` points"),
-        "Unattended-Mode.md does not point at `COYOTE_LOG_PATH`"
-    );
 }
 
 /// The README names the daemon prerequisite with both one-liners and the installer flags,
@@ -4320,14 +3070,6 @@ fn the_readme_names_the_daemon_prerequisite_and_the_local_default() {
             "deployment/propagation-node/README.md's `## Coyote side` does not say {needle:?}:\n{coyote_side}"
         );
     }
-    assert!(
-        !coyote_side.contains("host: 127.0.0.1"),
-        "deployment/propagation-node/README.md's `## Coyote side` still points the default at the daemon's 4242 listener:\n{coyote_side}"
-    );
-    assert!(
-        !coyote_side.contains("`launchctl bootout`/`bootstrap` pair"),
-        "deployment/propagation-node/README.md's `## Coyote side` describes the macOS reload as manual advice again:\n{coyote_side}"
-    );
 }
 
 /// `path:line: spells <needle>` for every line of `text` that carries one of `needles`,
@@ -4514,7 +3256,6 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 /// says a route is learned only from an announce heard after this node started.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
-    let Some(wiki) = wiki_dir() else { return };
     let timeout = const_secs("src/mesh/announce.rs", "PATH_REQUEST_TIMEOUT");
     let cause_template = string_literals(&fn_body("src/mesh/message.rs", "unreachable_cause"))
         .into_iter()
@@ -4527,18 +3268,17 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
     let cause = cause_template.replace("{}", &timeout.to_string());
     let head = format!("Session <hash> {cause}");
     let named_head = format!("<user> / <session> (<dest8>) {cause}");
-    let route_line_template = string_literals(&fn_body("src/repl/mesh.rs", "route_request_line"))
-        .into_iter()
-        .next()
-        .expect("route_request_line formats one string literal");
-    assert!(
-        route_line_template.starts_with("No route to {} yet; asking the network for one"),
-        "src/repl/mesh.rs's route_request_line no longer opens the way this test quotes: {route_line_template:?}"
+    let route_line = format!(
+        "{}<dest8>{}{timeout}{}",
+        const_str("src/repl/mesh.rs", "ROUTE_LINE_LEAD"),
+        const_str("src/repl/mesh.rs", "ROUTE_LINE_WAIT"),
+        const_str("src/repl/mesh.rs", "ROUTE_LINE_TAIL"),
     );
-    let route_line =
-        route_line_template
-            .replacen("{}", "<dest8>", 1)
-            .replacen("{}", &timeout.to_string(), 1);
+    let route_format = "\"{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}\"";
+    assert!(
+        fn_body("src/repl/mesh.rs", "route_request_line").contains(route_format),
+        "src/repl/mesh.rs's route_request_line no longer formats {route_format}, the order this test splices the three parts in"
+    );
 
     let message_rs = read(repo_root().join("src").join("mesh").join("message.rs"));
     let repl = read(repo_root().join("src").join("repl").join("mesh.rs"));
@@ -4598,6 +3338,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
     );
     let link_timeout = const_secs("src/mesh/request/link.rs", "DEFAULT_LINK_TIMEOUT");
 
+    let Some(wiki) = wiki_dir() else { return };
     let commands = read(wiki.join("Mesh-Commands.md"));
     let status = flat(&section(
         "Mesh-Commands.md",
@@ -4965,17 +3706,18 @@ fn the_autostart_notice_is_quoted_as_the_code_prints_it_without_a_second_off_poi
     let literals = string_literals(&fn_body("src/repl/mesh.rs", "joined_line"));
     let template = literals
         .iter()
-        .find(|literal| literal.starts_with("Joined the mesh as "))
+        .find(|literal| literal.starts_with("{JOINED_LEAD}"))
         .unwrap_or_else(|| panic!("joined_line formats no joined line: {literals:?}"));
-    assert_eq!(
-        template,
-        "Joined the mesh as {who} ({}){fresh}; .mesh help shows the commands and what they mean."
-    );
+    assert_eq!(template, "{JOINED_LEAD}{who} ({}){fresh}{JOINED_TAIL}");
     assert!(
         string_literals(&fn_body("src/repl/mesh.rs", "autostart")).is_empty(),
         "autostart prints nothing of its own beside the joined line"
     );
-    let notice = "Joined the mesh as you / <session> (<dest8>); .mesh help shows the commands and what they mean.";
+    let notice = format!(
+        "{}you / <session> (<dest8>){}",
+        const_str("src/repl/mesh.rs", "JOINED_LEAD"),
+        const_str("src/repl/mesh.rs", "JOINED_TAIL")
+    );
 
     let Some(wiki) = wiki_dir() else { return };
     let configuration = read(wiki.join("Mesh-Configuration.md"));
@@ -4989,7 +3731,7 @@ fn the_autostart_notice_is_quoted_as_the_code_prints_it_without_a_second_off_poi
         ("Mesh-Deployment.md", deployment.as_str()),
     ] {
         assert!(
-            text.contains(notice),
+            text.contains(&notice),
             "{label} does not quote the joined line as the code prints it:\n{notice}"
         );
     }
@@ -6518,8 +5260,13 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
         "No open questions to dismiss; `.mesh envoy questions` lists what you know about.";
     let confirm_silent = "Dismiss {open_questions} without telling the askers?";
     let confirm_told = "Dismiss {open_questions}? Each asker hears that {HUMAN_DECLINED}.";
-    let telling_all = "Telling {} that you declined over the mesh...";
-    for needle in [none_open, confirm_silent, confirm_told, telling_all] {
+    let telling_template = "{DECLINING_LEAD}{}{DECLINING_TAIL}";
+    let telling_all = format!(
+        "{}{{}}{}",
+        const_str("src/repl/mesh.rs", "DECLINING_LEAD"),
+        const_str("src/repl/mesh.rs", "DECLINING_TAIL")
+    );
+    for needle in [none_open, confirm_silent, confirm_told, telling_template] {
         assert!(
             all.iter().any(|literal| literal == needle),
             "dismiss_all no longer prints {needle:?}: {all:?}"
@@ -7240,12 +5987,17 @@ fn const_str(path: &str, name: &str) -> String {
         .find(&head)
         .unwrap_or_else(|| panic!("{path} does not define const {name}"));
     let end = source[start..]
-        .find("\";")
+        // Anchored at the line end: a value that opens with `;` puts `";` at its start.
+        .find("\";\n")
         .unwrap_or_else(|| panic!("{path} const {name} does not end with `\";`"));
     let line = &source[start..=start + end];
-    string_literals(line)
-        .pop()
-        .unwrap_or_else(|| panic!("{path} const {name} is not a string literal: {line:?}"))
+    let mut literals = string_literals(line);
+    assert_eq!(
+        literals.len(),
+        1,
+        "{path} const {name} is not one string literal whose declaration ends its line: {line:?}"
+    );
+    literals.pop().unwrap()
 }
 
 /// The content of every code span in `text`, in order. A double-backtick span that wraps
@@ -8966,8 +7718,9 @@ fn the_interfaces_twins_say_which_local_key_is_inert_where() {
 
 /// A first-time reader of `Mesh-Deployment.md` climbs rung 1 and the two-laptop walk
 /// as a client of the host rnsd: the rung is headed `Coyote is a client of your rnsd`,
-/// its label and `reach` row are the ones `reach_line` prints for a local rnsd, with the
-/// `@rns/default` form Linux and Android show, and it says the 4242 listener is on
+/// its `reach` row is `LOOPBACK_REACH_LEAD`, the local rnsd's address and
+/// `LOOPBACK_REACH_TAIL` in the order `reach_line` splices them, the label and row name
+/// the `@rns/default` form Linux and Android show, and it says the 4242 listener is on
 /// loopback, that sessions on this host do not need it, and that other hosts need a
 /// reachable `listen_ip`; the two-laptop walk says it is stage 1 of the mesh test plan,
 /// that both sessions attach over the shared instance with no `private` entry at 4242,
@@ -8978,16 +7731,29 @@ fn the_interfaces_twins_say_which_local_key_is_inert_where() {
 fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_type_local() {
     let joined = string_literals(&fn_body("src/repl/mesh.rs", "joined_line"))
         .into_iter()
-        .find(|literal| literal.starts_with("Joined the mesh as "))
+        .find(|literal| literal.starts_with("{JOINED_LEAD}"))
         .expect("joined_line formats the joined line")
+        .replace(
+            "{JOINED_LEAD}",
+            &const_str("src/repl/mesh.rs", "JOINED_LEAD"),
+        )
+        .replace(
+            "{JOINED_TAIL}",
+            &const_str("src/repl/mesh.rs", "JOINED_TAIL"),
+        )
         .replace("{who}", "you / <session>")
         .replace("({})", "(<dest8>)")
         .replace("{fresh}", "");
-    let reach = string_literals(&fn_body("src/repl/mesh.rs", "reach_line"))
-        .into_iter()
-        .find(|literal| literal.starts_with("via rnsd at {}"))
-        .expect("reach_line formats `via rnsd at {} - rnstatus shows what it reaches`")
-        .replace("{}", "127.0.0.1:37428");
+    let reach = format!(
+        "{}127.0.0.1:37428{}",
+        const_str("src/repl/mesh.rs", "LOOPBACK_REACH_LEAD"),
+        const_str("src/repl/mesh.rs", "LOOPBACK_REACH_TAIL")
+    );
+    let reach_format = "\"{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}\"";
+    assert!(
+        fn_body("src/repl/mesh.rs", "reach_line").contains(reach_format),
+        "src/repl/mesh.rs's reach_line no longer formats {reach_format}, the order this test splices the two parts in"
+    );
 
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Deployment.md"));

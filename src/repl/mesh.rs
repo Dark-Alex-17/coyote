@@ -420,7 +420,7 @@ async fn run_verb(
             }
             Some(("name", rest)) => session_name(ctx, rest),
             Some((sub, _)) => bail!(
-                "Unknown .mesh command 'session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
+                "{UNKNOWN_COMMAND_LEAD}session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
             ),
         },
         ("", "help") => match rest {
@@ -485,8 +485,11 @@ fn unknown_command_error(group: &str, verb: &str) -> String {
     } else {
         format!("{group} {verb}")
     };
-    format!("Unknown .mesh command '{typed}'. Type `.mesh help` for the list.")
+    format!("{UNKNOWN_COMMAND_LEAD}{typed}{UNKNOWN_COMMAND_TAIL}")
 }
+
+pub(crate) const UNKNOWN_COMMAND_LEAD: &str = "Unknown .mesh command '";
+pub(crate) const UNKNOWN_COMMAND_TAIL: &str = "'. Type `.mesh help` for the list.";
 
 async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
@@ -671,14 +674,25 @@ async fn turn_off(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
 /// decision: with `mesh.enabled: true` in config.yaml the sessions entered after it
 /// would otherwise join again, so the line says it stays off.
 fn turn_off_line(already_off: bool, mesh_enabled_in_config: bool) -> String {
-    let state = if already_off { "already off" } else { "off" };
+    let state = if already_off {
+        OFF_LINE_ALREADY_OFF
+    } else {
+        OFF_LINE_OFF
+    };
     let stays_off = if mesh_enabled_in_config {
-        " (it stays off for the rest of this run)"
+        OFF_LINE_STAYS_OFF
     } else {
         ""
     };
-    format!("Mesh is {state} for this session{stays_off}; `.mesh on` joins again.")
+    format!("{OFF_LINE_LEAD}{state}{OFF_LINE_SCOPE}{stays_off}{OFF_LINE_TAIL}")
 }
+
+pub(crate) const OFF_LINE_LEAD: &str = "Mesh is ";
+pub(crate) const OFF_LINE_OFF: &str = "off";
+pub(crate) const OFF_LINE_ALREADY_OFF: &str = "already off";
+pub(crate) const OFF_LINE_SCOPE: &str = " for this session";
+pub(crate) const OFF_LINE_STAYS_OFF: &str = " (it stays off for the rest of this run)";
+pub(crate) const OFF_LINE_TAIL: &str = "; `.mesh on` joins again.";
 
 /// The one leave site behind every REPL path that exits a session: `.exit session`, and
 /// `.exit agent` while the agent holds one. The node's instance id belongs to the session
@@ -1298,7 +1312,7 @@ async fn peer_status(
     };
     out_text(
         &NoticeText::from_template(
-            "Asking {who}{hash} for its status card; Ctrl-C cancels...",
+            STATUS_PROGRESS_TEMPLATE,
             &[("hash", &hash_after(&who, &destination))],
             &[("who", who.as_str())],
         )
@@ -1325,6 +1339,9 @@ async fn peer_status(
     out_text(&render_for_human(&card, SystemTime::now()));
     Ok(())
 }
+
+pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
+    "Asking {who}{hash} for its status card; Ctrl-C cancels...";
 
 fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     match classify_brief(rest) {
@@ -2345,7 +2362,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     if !silent {
         out_path_text(
             &NoticeText::from(format!(
-                "Telling {} that you declined over the mesh...",
+                "{DECLINING_LEAD}{}{DECLINING_TAIL}",
                 plural(count, "asker", "askers")
             ))
             .render(live_prefix()),
@@ -3358,7 +3375,7 @@ async fn heard_or_asked(
         bail!(refusal);
     }
     out_text(&format!(
-        "Asking the mesh for {}'s announce; Ctrl-C cancels...",
+        "{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}",
         short(destination)
     ));
     result_follows();
@@ -3376,6 +3393,9 @@ async fn heard_or_asked(
         }
     }
 }
+
+pub(crate) const ANNOUNCE_WAIT_LEAD: &str = "Asking the mesh for ";
+pub(crate) const ANNOUNCE_WAIT_TAIL: &str = "'s announce; Ctrl-C cancels...";
 
 /// Why a verb that links to one session has no route to link over.
 enum Unrouted {
@@ -3424,11 +3444,15 @@ async fn route_to(
 
 fn route_request_line(destination: &str) -> String {
     format!(
-        "No route to {} yet; asking the network for one (up to {} s); Ctrl-C cancels...",
+        "{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}",
         short(destination),
         PATH_REQUEST_TIMEOUT.as_secs()
     )
 }
+
+pub(crate) const ROUTE_LINE_LEAD: &str = "No route to ";
+pub(crate) const ROUTE_LINE_WAIT: &str = " yet; asking the network for one (up to ";
+pub(crate) const ROUTE_LINE_TAIL: &str = " s); Ctrl-C cancels...";
 
 #[derive(Debug)]
 struct AttachArgs {
@@ -3875,11 +3899,9 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     };
     let rounds = targets.len();
     if rounds == 1 {
-        out_text("Asking the nearest propagation node for held messages; Ctrl-C cancels...");
+        out_text(SYNC_PROGRESS_LINE);
     } else {
-        out_text(&format!(
-            "Asking each of your {rounds} configured propagation nodes for held messages; Ctrl-C cancels..."
-        ));
+        out_text(&format!("{SYNC_EACH_LEAD}{rounds}{SYNC_EACH_TAIL}"));
     }
     result_follows();
     let mut failed = 0;
@@ -3915,6 +3937,12 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     }
     Ok(())
 }
+
+pub(crate) const SYNC_PROGRESS_LINE: &str =
+    "Asking the nearest propagation node for held messages; Ctrl-C cancels...";
+pub(crate) const SYNC_EACH_LEAD: &str = "Asking each of your ";
+pub(crate) const SYNC_EACH_TAIL: &str =
+    " configured propagation nodes for held messages; Ctrl-C cancels...";
 
 /// What `.mesh messaging sync` prints for a fetch that ended: the report, or a notice for a fetch
 /// already running here or in another process. Every other failure, a propagation node
@@ -3997,9 +4025,9 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     };
     out_path_text(
         &NoticeText::default()
-            .frame("Asking ")
+            .frame(ASKING_LEAD)
             .peer(name.as_str())
-            .frame(" to trust you; Ctrl-C cancels...")
+            .frame(KNOCK_PROGRESS_TAIL)
             .render(live_prefix()),
     );
     result_follows();
@@ -4016,6 +4044,10 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     }
     Ok(())
 }
+
+/// Opens the progress line of `.mesh access ask` and of `.mesh files request`.
+pub(crate) const ASKING_LEAD: &str = "Asking ";
+pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
 
 /// The line `.mesh access ask` shows before it asks to send, naming the session as
 /// `.mesh messaging send` does. The name and the intro the human typed are quoted as they
@@ -4122,9 +4154,7 @@ async fn request(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let valid = match validate_access(&id, args.paths, reason) {
         Ok(valid) => valid,
-        Err("a path is not a wire path") => bail!(
-            "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it."
-        ),
+        Err("a path is not a wire path") => bail!(REQUEST_NOT_A_WIRE_PATH),
         Err(rule) => bail!(AccessError::Invalid(rule).to_string()),
     };
     let question = format!(
@@ -4139,6 +4169,8 @@ async fn request(
     }
     send_request(ctx, abort_signal, &runtime, &destination, &valid, reason).await
 }
+
+pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
 
 /// Links to the peer and sends the access request; prints the outcome.
 async fn send_request(
@@ -4172,7 +4204,7 @@ async fn send_request(
     let d8 = short(destination);
     out_path_text(
         &NoticeText::from(format!(
-            "Asking {} for {} path(s); Ctrl-C cancels...",
+            "{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
             short(destination),
             valid.paths.len()
         ))
@@ -4227,6 +4259,9 @@ async fn send_request(
     }
     Ok(())
 }
+
+pub(crate) const REQUEST_PROGRESS_FOR: &str = " for ";
+pub(crate) const REQUEST_PROGRESS_TAIL: &str = " path(s); Ctrl-C cancels...";
 
 /// The line `.mesh files request` ends with. A grant names a path, so the line is printed
 /// byte for byte and its hints are rendered in `prefix` here.
@@ -4388,7 +4423,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         }
     };
     out_path_text(&format!(
-        "Fetching `{shown}` from {named} over the mesh (up to {} s)...",
+        "{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}",
         FILE_FETCH_REQUEST_TIMEOUT.as_secs()
     ));
     result_follows();
@@ -4465,6 +4500,11 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     }
     Ok(())
 }
+
+pub(crate) const FETCH_PROGRESS_LEAD: &str = "Fetching `";
+pub(crate) const FETCH_PROGRESS_FROM: &str = "` from ";
+pub(crate) const FETCH_PROGRESS_WAIT: &str = " over the mesh (up to ";
+pub(crate) const FETCH_PROGRESS_TAIL: &str = " s)...";
 
 /// The fetched path is quoted as it stands in each fetch refusal, since a `.vault` is a
 /// file name there and not a command.
@@ -7657,7 +7697,7 @@ fn render_share_rules(
     let for_peer = scoped_to
         .map(|hash| format!(" for user or session {}", short(hash)))
         .unwrap_or_default();
-    let mut table = mesh_table(&["kind", "pattern", "layer", "note"]);
+    let mut table = mesh_table(&SHARE_RULES_TABLE_HEADER);
     table.add_rows(rows);
     let header = format!(
         "Share rules (global {}{}; workspace {}{}){for_peer}:",
@@ -7668,6 +7708,8 @@ fn render_share_rules(
     );
     [header, table.to_string()].join("\n")
 }
+
+pub(crate) const SHARE_RULES_TABLE_HEADER: [&str; 4] = ["kind", "pattern", "layer", "note"];
 
 fn render_effective_shares(
     set: &ShareSet,
@@ -7706,14 +7748,14 @@ fn render_effective_shares(
     } else {
         format!("Files {audience} can fetch from {}:", root.display())
     });
-    let mut table = mesh_table(&["path", "verdict"]);
+    let mut table = mesh_table(&EFFECTIVE_SHARES_TABLE_HEADER);
     for entry in &resolved.entries {
         let verdict = match entry.verdict {
-            ShareVerdict::Shared => "shared",
-            ShareVerdict::BuiltinDenied => "built-in deny",
-            ShareVerdict::Denied => "denied",
-            ShareVerdict::Protected => "protected",
-            ShareVerdict::NotAllowed => "not allowed",
+            ShareVerdict::Shared => SHARE_VERDICT_SHARED,
+            ShareVerdict::BuiltinDenied => SHARE_VERDICT_BUILTIN_DENY,
+            ShareVerdict::Denied => SHARE_VERDICT_DENIED,
+            ShareVerdict::Protected => SHARE_VERDICT_PROTECTED,
+            ShareVerdict::NotAllowed => SHARE_VERDICT_NOT_ALLOWED,
         };
         table.add_row([entry.path.as_str(), verdict]);
     }
@@ -7742,6 +7784,13 @@ fn render_effective_shares(
     }
     lines.join("\n")
 }
+
+pub(crate) const EFFECTIVE_SHARES_TABLE_HEADER: [&str; 2] = ["path", "verdict"];
+pub(crate) const SHARE_VERDICT_SHARED: &str = "shared";
+pub(crate) const SHARE_VERDICT_BUILTIN_DENY: &str = "built-in deny";
+pub(crate) const SHARE_VERDICT_DENIED: &str = "denied";
+pub(crate) const SHARE_VERDICT_PROTECTED: &str = "protected";
+pub(crate) const SHARE_VERDICT_NOT_ALLOWED: &str = "not allowed";
 
 /// A pattern as a share file holds it, shown the way peer text is: escapes stripped.
 fn shown_pattern(pattern: &str) -> String {
@@ -9127,9 +9176,9 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
     ));
     if let Some(closest) = closest_name(token, spelled.iter().map(String::as_str)) {
         text = text
-            .frame(" Did you mean `")
+            .frame(DID_YOU_MEAN_LEAD)
             .peer(closest)
-            .frame("`? Type it in its place.");
+            .frame(DID_YOU_MEAN_TAIL);
     }
     for (heading, list) in [
         ("Your sessions: ", &sessions),
@@ -9153,6 +9202,9 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
         kind.listing()
     )))
 }
+
+pub(crate) const DID_YOU_MEAN_LEAD: &str = " Did you mean `";
+pub(crate) const DID_YOU_MEAN_TAIL: &str = "`? Type it in its place.";
 
 /// The name nearest `token` by edit distance, case aside, when it is within half the
 /// longer spelling, so a slip of a letter or two is caught and an unrelated word is not.
@@ -10647,27 +10699,33 @@ fn via_text(via: PeerVia) -> &'static str {
 /// `<user> / <session>`, quoted as it stands with the short hash after it.
 fn sending_notice(who: &str, destination: &str) -> NoticeText {
     NoticeText::from_template(
-        "Sending your answer to {who}{hash} over the mesh...",
+        SENDING_PROGRESS_TEMPLATE,
         &[("hash", &hash_after(who, destination))],
         &[("who", who)],
     )
 }
+
+pub(crate) const SENDING_PROGRESS_TEMPLATE: &str =
+    "Sending your answer to {who}{hash} over the mesh...";
 
 /// `sending_notice` for a follow-up on a question or message this node sent.
 fn follow_up_notice(who: &str, destination: &str) -> NoticeText {
     NoticeText::from_template(
-        "Sending your follow-up to {who}{hash} over the mesh...",
+        FOLLOW_UP_PROGRESS_TEMPLATE,
         &[("hash", &hash_after(who, destination))],
         &[("who", who)],
     )
 }
 
+pub(crate) const FOLLOW_UP_PROGRESS_TEMPLATE: &str =
+    "Sending your follow-up to {who}{hash} over the mesh...";
+
 fn declining_notice(destination: &str) -> String {
-    format!(
-        "Telling {} that you declined over the mesh...",
-        short(destination)
-    )
+    format!("{DECLINING_LEAD}{}{DECLINING_TAIL}", short(destination))
 }
+
+pub(crate) const DECLINING_LEAD: &str = "Telling ";
+pub(crate) const DECLINING_TAIL: &str = " that you declined over the mesh...";
 
 /// The blank line between a verb's progress line and whatever comes next (the result, a
 /// refusal or the interruption notice), so the two read apart on a terminal.
@@ -12490,7 +12548,7 @@ fn reach_line(interfaces: &[ReachFact]) -> String {
         }
         (false, []) => "this link-local segment only".to_string(),
         (false, relays) if all_loopback => format!(
-            "via rnsd at {} - rnstatus shows what it reaches",
+            "{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}",
             relays.join(", ")
         ),
         (false, [relay]) => format!("the configured relay {relay} and the sessions it reaches"),
@@ -12500,6 +12558,9 @@ fn reach_line(interfaces: &[ReachFact]) -> String {
         ),
     }
 }
+
+pub(crate) const LOOPBACK_REACH_LEAD: &str = "via rnsd at ";
+pub(crate) const LOOPBACK_REACH_TAIL: &str = " - rnstatus shows what it reaches";
 
 /// Why a verb declines to reach a session that is in the table but not trusted, `who`
 /// naming it `<user> / <session>` and `only` being the verb's own rule; `None` for a
@@ -12521,12 +12582,17 @@ fn trust_refusal(
 
 fn audience(interface: &MeshInterface) -> &'static str {
     match interface {
-        MeshInterface::Lan => "everyone on this LAN",
-        MeshInterface::Private { .. } => "everyone joined to that relay",
-        MeshInterface::Local { .. } => "everyone reachable through this host's rnsd",
-        MeshInterface::Public { .. } => "anyone on the internet who reaches that relay",
+        MeshInterface::Lan => LAN_AUDIENCE,
+        MeshInterface::Private { .. } => PRIVATE_RELAY_AUDIENCE,
+        MeshInterface::Local { .. } => LOCAL_RNSD_AUDIENCE,
+        MeshInterface::Public { .. } => PUBLIC_RELAY_AUDIENCE,
     }
 }
+
+pub(crate) const LAN_AUDIENCE: &str = "everyone on this LAN";
+pub(crate) const PRIVATE_RELAY_AUDIENCE: &str = "everyone joined to that relay";
+pub(crate) const LOCAL_RNSD_AUDIENCE: &str = "everyone reachable through this host's rnsd";
+pub(crate) const PUBLIC_RELAY_AUDIENCE: &str = "anyone on the internet who reaches that relay";
 
 /// How many paths the share files already hand every trusted session, for the `.mesh on`
 /// preview: the peer-less entries only, after the built-in and user denies, so a
@@ -12629,11 +12695,17 @@ fn render_on_preview(
     }
     lines.push("To whom:".to_string());
     for interface in &config.interfaces {
-        lines.push(format!("  {interface}: {}", audience(interface)));
+        lines.push(format!(
+            "{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}",
+            audience(interface)
+        ));
     }
     lines.push("Turn it off again with `.mesh off`.".to_string());
     lines.join("\n")
 }
+
+pub(crate) const AUDIENCE_ROW_INDENT: &str = "  ";
+pub(crate) const AUDIENCE_ROW_SEPARATOR: &str = ": ";
 
 fn on_question(config: &MeshConfig) -> String {
     if is_public(config) {
@@ -12686,10 +12758,13 @@ fn joined_line(session_name: &str, destination: &str, fresh: bool) -> String {
     };
     let fresh = if fresh { " with a new address" } else { "" };
     format!(
-        "Joined the mesh as {who} ({}){fresh}; .mesh help shows the commands and what they mean.",
+        "{JOINED_LEAD}{who} ({}){fresh}{JOINED_TAIL}",
         short(destination)
     )
 }
+
+pub(crate) const JOINED_LEAD: &str = "Joined the mesh as ";
+pub(crate) const JOINED_TAIL: &str = "; .mesh help shows the commands and what they mean.";
 
 /// Told once, on the first start that gave an existing identity its own grant; a fresh
 /// config dir gets the grant with its first key and needs no telling.
@@ -12702,7 +12777,7 @@ fn self_trust_notice(identity: &str) -> String {
 
 /// One line per interface the node came up without, in config order; `.mesh on` and
 /// autostart print them on stderr after the summary, `MeshRuntime::start` never does.
-fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
+pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
     states
         .iter()
         .filter_map(|status| {
@@ -12713,18 +12788,18 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                 // stopped reporting before it connected (a down rnsd reads `Connecting`),
                 // and nothing retries it: whatever the fix, the node must start again.
                 InterfaceState::Unreachable { reason, .. } if status.kind == "local" => format!(
-                    "WARNING: {label} is unreachable ({reason}); sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`."
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOCAL_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } if status.is_loopback() => {
                     format!(
-                        "WARNING: {label} is unreachable ({reason}); sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there."
+                        "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOOPBACK_UNREACHABLE_WARNING_TAIL}"
                     )
                 }
                 InterfaceState::Unreachable { reason, .. } if status.kind == "lan" => format!(
-                    "WARNING: lan is unreachable ({reason}); sessions on this link-local segment are out of reach."
+                    "{WARNING_LEAD}{LAN_WARNING_LABEL}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LAN_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } => format!(
-                    "WARNING: {label} is unreachable ({reason}); sessions behind that relay are out of reach."
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{RELAY_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12733,7 +12808,7 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                             advice: DialAdvice::StartRnsd,
                         }),
                 } => format!(
-                    "WARNING: {label} is not reachable yet: {reason}; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects"
+                    "{WARNING_LEAD}{label}{NOT_REACHABLE_WARNING_LEAD}{reason}{START_RNSD_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12742,18 +12817,39 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                             advice: DialAdvice::Redialing,
                         }),
                 } => format!(
-                    "WARNING: {label} is not reachable yet: {reason}; the transport keeps redialing it, and `.mesh config show` shows when it connects"
+                    "{WARNING_LEAD}{label}{NOT_REACHABLE_WARNING_LEAD}{reason}{REDIALING_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting { dial_failure: None } => format!(
-                    "WARNING: {label} has not finished connecting; mesh traffic through it waits until it does"
+                    "{WARNING_LEAD}{label}{CONNECTING_WARNING_TAIL}"
                 ),
                 InterfaceState::Disconnected { reason } => format!(
-                    "WARNING: {label} lost its connection: {reason}; the transport is redialing it, and `.mesh config show` shows when it reconnects"
+                    "{WARNING_LEAD}{label}{LOST_CONNECTION_WARNING_LEAD}{reason}{DISCONNECTED_WARNING_TAIL}"
                 ),
             })
         })
         .collect()
 }
+
+pub(crate) const WARNING_LEAD: &str = "WARNING: ";
+pub(crate) const LAN_WARNING_LABEL: &str = "lan";
+pub(crate) const UNREACHABLE_WARNING_LEAD: &str = " is unreachable (";
+pub(crate) const UNREACHABLE_WARNING_CLOSE: &str = ")";
+pub(crate) const NOT_REACHABLE_WARNING_LEAD: &str = " is not reachable yet: ";
+pub(crate) const LOST_CONNECTION_WARNING_LEAD: &str = " lost its connection: ";
+pub(crate) const LOCAL_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.";
+pub(crate) const LOOPBACK_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.";
+pub(crate) const LAN_UNREACHABLE_WARNING_TAIL: &str =
+    "; sessions on this link-local segment are out of reach.";
+pub(crate) const RELAY_UNREACHABLE_WARNING_TAIL: &str =
+    "; sessions behind that relay are out of reach.";
+pub(crate) const START_RNSD_WARNING_TAIL: &str =
+    "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects";
+pub(crate) const REDIALING_WARNING_TAIL: &str =
+    "; the transport keeps redialing it, and `.mesh config show` shows when it connects";
+pub(crate) const CONNECTING_WARNING_TAIL: &str =
+    " has not finished connecting; mesh traffic through it waits until it does";
+pub(crate) const DISCONNECTED_WARNING_TAIL: &str =
+    "; the transport is redialing it, and `.mesh config show` shows when it reconnects";
 
 fn name_label(name: Option<&str>) -> String {
     name.and_then(|name| display_text(name, DISPLAY_NAME_MAX_CHARS))
@@ -12886,15 +12982,7 @@ fn render_peers(
             PeerRow::DenyOnly(..) | PeerRow::MarkedOnly(..) => None,
         })
         .collect();
-    let mut table = mesh_table(&[
-        "user",
-        "session",
-        "trust",
-        "hops",
-        "last seen",
-        "state",
-        "hashes",
-    ]);
+    let mut table = mesh_table(&PEERS_TABLE_HEADER);
     if let Some(hops) = table.column_mut(3) {
         hops.set_cell_alignment(comfy_table::CellAlignment::Right);
     }
@@ -13029,13 +13117,32 @@ fn render_peers(
     lines.push(format!(
         "{} and {}.",
         plural(users, "user", "users"),
-        plural(rows.len(), "session", "sessions")
+        plural(rows.len(), SESSION_WORD, SESSIONS_WORD)
     ));
-    lines.push(help_pointer("people", "the columns, states and names"));
+    lines.push(PEOPLE_HELP_POINTER.to_string());
     NoticeText::default()
         .peer(table.to_string())
         .frame(format!("\n{}", lines.join("\n")))
 }
+
+pub(crate) const PEERS_TABLE_HEADER: [&str; 7] = [
+    "user",
+    "session",
+    "trust",
+    "hops",
+    "last seen",
+    "state",
+    "hashes",
+];
+/// The singular the people list's count line ends on for one session.
+pub(crate) const SESSION_WORD: &str = "session";
+/// The plural the people list's count line ends on, before its full stop.
+pub(crate) const SESSIONS_WORD: &str = "sessions";
+/// The sentence `help_pointer("people", "the columns, states and names")` renders;
+/// `peers_prints_every_key_change_as_a_plain_line_under_the_table_led_by_its_dest` holds
+/// the two together.
+pub(crate) const PEOPLE_HELP_POINTER: &str =
+    "`.mesh people help` says what the columns, states and names mean.";
 
 /// What `people help` says `word` means.
 #[cfg(test)]
@@ -13369,18 +13476,24 @@ mod peers_you_tests {
 fn row_state(peer: &PeerRecord, successor: Option<&PeerRecord>, now: SystemTime) -> Option<String> {
     if let Some(successor) = successor {
         return Some(format!(
-            "(superseded by {}: same user announced a new session)",
+            "{SUPERSEDED_STATE_LEAD}{}{SUPERSEDED_STATE_TAIL}",
             short(&successor.destination_hash)
         ));
     }
     peer.is_stale(now).then(|| {
         format!(
-            "(stale: no announce for {} heartbeats; forgotten after {})",
+            "{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}",
             PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS,
             period_text(PEER_TTL)
         )
     })
 }
+
+pub(crate) const SUPERSEDED_STATE_LEAD: &str = "(superseded by ";
+pub(crate) const SUPERSEDED_STATE_TAIL: &str = ": same user announced a new session)";
+pub(crate) const STALE_STATE_LEAD: &str = "(stale: no announce for ";
+pub(crate) const STALE_STATE_FORGOTTEN: &str = " heartbeats; forgotten after ";
+pub(crate) const STALE_STATE_TAIL: &str = ")";
 
 /// The `state` of a heard row with no route: the transport holds no path to it, the last
 /// link to it failed, or it is a session of yours that has gone. It outranks `stale`,
@@ -13396,10 +13509,13 @@ const NO_ROUTE_STATE: &str = "(no route: no path, its link failed or its session
 /// next announce lifts it, and so does any other request the instance makes over a link.
 fn left_state(now: SystemTime, left_at: SystemTime) -> String {
     format!(
-        "(left {}: it said it was leaving the mesh)",
+        "{LEFT_STATE_LEAD}{}{LEFT_STATE_TAIL}",
         age_text(now, left_at)
     )
 }
+
+pub(crate) const LEFT_STATE_LEAD: &str = "(left ";
+pub(crate) const LEFT_STATE_TAIL: &str = ": it said it was leaving the mesh)";
 
 /// What `.mesh people list` puts after a session of yours on this computer that has
 /// stopped or whose process has gone, while the instance registry still keeps its row.
@@ -13478,7 +13594,7 @@ fn people_concepts() -> Vec<(String, String)> {
             (
                 "stale",
                 format!(
-                    "Silent for {}+ {} heartbeats; dropped after {}.",
+                    "{STALE_LEGEND_LEAD}{}+ {}{STALE_LEGEND_DROPPED}{}.",
                     PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS,
                     heartbeat_cadence(),
                     period_text(PEER_TTL)
@@ -13508,17 +13624,22 @@ fn people_concepts() -> Vec<(String, String)> {
     rows
 }
 
+pub(crate) const STALE_LEGEND_LEAD: &str = "Silent for ";
+pub(crate) const STALE_LEGEND_DROPPED: &str = " heartbeats; dropped after ";
+
 /// The heartbeat period as the adjective before `heartbeats` in the legend: `hourly` at
 /// exactly one hour, which is the Reticulum announce-rate default the constant follows,
 /// else the period spelled out, as in `15-minute`.
 fn heartbeat_cadence() -> String {
     match HEARTBEAT_SECS {
-        3600 => "hourly".to_string(),
+        3600 => HOURLY_CADENCE.to_string(),
         secs if secs % 3600 == 0 => format!("{}-hour", secs / 3600),
         secs if secs % 60 == 0 => format!("{}-minute", secs / 60),
         secs => format!("{secs}-second"),
     }
 }
+
+pub(crate) const HOURLY_CADENCE: &str = "hourly";
 
 /// A period in whole hours when it divides evenly, `about N h` to the nearest hour when
 /// it is an hour or more but does not (the age-out is three slack-carrying heartbeats,
@@ -13620,13 +13741,15 @@ fn key_change_line(
         )
     };
     format!(
-        "key changed: announced under the key of user {} {}; {standing} {}. If they changed their key, verify out of band, then {trust}; otherwise .mesh access block user {}; {old_key}",
+        "{KEY_CHANGED_LEAD}{} {}; {standing} {}. If they changed their key, verify out of band, then {trust}; otherwise .mesh access block user {}; {old_key}",
         short(&mark.change.seen_identity),
         age_text(now, mark.change.at),
         short(bound_identity),
         mark.change.seen_identity,
     )
 }
+
+pub(crate) const KEY_CHANGED_LEAD: &str = "key changed: announced under the key of user ";
 
 /// The cached requests to be trusted, each row naming the session `<user> / <session>`
 /// with the hashes last, then one line per user whose requests the rate limit dropped
@@ -13649,7 +13772,7 @@ fn render_knocks(
             "No requests to be trusted. A session that asks you to trust it appears here.",
         ));
     } else {
-        let mut table = mesh_table(&["who", "name", "age", "intro", "user", "session"]);
+        let mut table = mesh_table(&KNOCKS_TABLE_HEADER);
         for knock in records {
             let age = parse_rfc3339(&knock.received_at)
                 .map(|then| age_text(now, then))
@@ -13706,13 +13829,28 @@ fn render_knocks(
     joined_text(lines, "\n")
 }
 
+pub(crate) const KNOCKS_TABLE_HEADER: [&str; 6] =
+    ["who", "name", "age", "intro", "user", "session"];
+
 /// The `.mesh config show` card: the settings, then the node's own rows, as one key/value
 /// table.
 fn render_info_table(rows: Vec<(String, String)>) -> String {
-    let mut table = mesh_table(&["key", "value"]);
+    let mut table = mesh_table(&INFO_TABLE_HEADER);
     table.add_rows(rows.into_iter().map(|(name, value)| [name, value]));
     table.to_string()
 }
+
+pub(crate) const INFO_TABLE_HEADER: [&str; 2] = ["key", "value"];
+pub(crate) const USER_HASH_KEY: &str = "user hash";
+pub(crate) const SESSION_HASH_KEY: &str = "session hash";
+pub(crate) const SESSION_ID_KEY: &str = "session id";
+pub(crate) const INTERFACES_KEY: &str = "interfaces";
+pub(crate) const JOINED_KEY: &str = "joined";
+pub(crate) const LAST_ANNOUNCE_KEY: &str = "last announce";
+pub(crate) const ENVOY_MEMORY_KEY: &str = "envoy memory";
+pub(crate) const PROPAGATION_NODES_KEY: &str = "propagation_nodes";
+pub(crate) const EARLIER_USER_HASHES_KEY: &str = "earlier user hashes";
+pub(crate) const KEY_CHANGES_KEY: &str = "key changes";
 
 fn node_fact_rows(
     runtime: &MeshRuntime,
@@ -13721,12 +13859,12 @@ fn node_fact_rows(
 ) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     let mut row = |name: &str, value: String| rows.push((name.to_string(), value));
-    row("user hash", runtime.fingerprint().to_string());
+    row(USER_HASH_KEY, runtime.fingerprint().to_string());
     if let Some(text) = predecessors_text(predecessors, now) {
-        row("earlier user hashes", text);
+        row(EARLIER_USER_HASHES_KEY, text);
     }
-    row("session hash", runtime.current_destination_hash());
-    row("session id", runtime.current_instance_id());
+    row(SESSION_HASH_KEY, runtime.current_destination_hash());
+    row(SESSION_ID_KEY, runtime.current_instance_id());
     for (i, status) in runtime.interface_states().iter().enumerate() {
         let (name, value) = interface_row(i, status);
         row(&name, value);
@@ -13747,13 +13885,13 @@ fn node_fact_rows(
         .count();
     if key_changes > 0 {
         row(
-            "key changes",
+            KEY_CHANGES_KEY,
             format!(
                 "{key_changes} session(s) announced under another user's key; see .mesh people list"
             ),
         );
     }
-    row("envoy memory", envoy_memory_text(runtime));
+    row(ENVOY_MEMORY_KEY, envoy_memory_text(runtime));
     rows.extend(propagation_node_rows(
         runtime.propagation_nodes().snapshot(),
         runtime.configured_propagation_nodes().hashes(),
@@ -13775,22 +13913,27 @@ fn liveness_rows(
     let up = now.duration_since(joined_at).unwrap_or_default().as_secs();
     let next = Duration::from_secs(HEARTBEAT_PERIOD_SECS - up % HEARTBEAT_PERIOD_SECS);
     let last_announce = match (announces, last_announce) {
-        (false, _) => "never (announce is off)".to_string(),
+        (false, _) => ANNOUNCE_OFF_ROW.to_string(),
         (true, Some(at)) => format!("{} (next in {})", age_text(now, at), span_text(next)),
         (true, None) => format!("none yet (next in {})", span_text(next)),
     };
     vec![
-        ("joined".to_string(), age_text(now, joined_at)),
-        ("last announce".to_string(), last_announce),
+        (JOINED_KEY.to_string(), age_text(now, joined_at)),
+        (LAST_ANNOUNCE_KEY.to_string(), last_announce),
     ]
 }
 
+pub(crate) const ANNOUNCE_OFF_ROW: &str = "never (announce is off)";
+
 fn interface_row(i: usize, status: &InterfaceStatus) -> (String, String) {
     (
-        format!("interfaces[{i}]"),
-        format!("{}  {}", status.label, status.state),
+        format!("{INTERFACES_KEY}[{i}]"),
+        format!("{}{INTERFACE_ROW_GAP}{}", status.label, status.state),
     )
 }
+
+/// The two spaces between an interface's label and its state on an `interfaces[i]` row.
+pub(crate) const INTERFACE_ROW_GAP: &str = "  ";
 
 /// `off` while `mesh.envoy_memory` is off, else how many conversations of how many
 /// identities the store the node serves holds.
@@ -13870,7 +14013,7 @@ fn propagation_node_rows(
                 PROPAGATION_NODE_TTL.as_secs() / 3600
             )
         };
-        rows.push(("propagation_nodes".to_string(), none));
+        rows.push((PROPAGATION_NODES_KEY.to_string(), none));
     }
     for (i, (record, hash)) in nodes.iter().zip(&filed).enumerate() {
         let mark = if configured.contains(hash) {
@@ -13879,7 +14022,7 @@ fn propagation_node_rows(
             ""
         };
         rows.push((
-            format!("propagation_nodes[{i}]"),
+            format!("{PROPAGATION_NODES_KEY}[{i}]"),
             format!(
                 "{hash} ({mark}{} hop(s), {})",
                 record.hops,
@@ -13889,7 +14032,7 @@ fn propagation_node_rows(
     }
     for (i, hash) in unresolved.into_iter().enumerate() {
         rows.push((
-            format!("propagation_nodes[{}]", filed.len() + i),
+            format!("{PROPAGATION_NODES_KEY}[{}]", filed.len() + i),
             format!(
                 "{hash} (configured, not resolved yet; asking again every {} s)",
                 crate::mesh::CONFIGURED_NODE_ASK_GAP.as_secs()
