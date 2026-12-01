@@ -402,34 +402,53 @@ mod other_shells {
         path.to_owned()
     }
 
+    /// Each case is its own shell process, and most of a case's time is
+    /// the helper waiting on the reply path, so the cases run side by side
+    /// and every failing one is reported.
     #[test]
     fn every_shell_flavour_opens_the_reply_path_as_given() {
-        for (program, args) in shell_flavours() {
+        let script = "v=\"$(confirm 'Go? sh-x7x')\"; echo \"rc=$? v=[$v]\"";
+        let flavours = shell_flavours();
+        let mut cases = Vec::new();
+        for (program, args) in &flavours {
             for ostype in ["msys", "cygwin", "darwin24.0", "linux-gnu", ""] {
-                let script = "v=\"$(confirm 'Go? sh-x7x')\"; echo \"rc=$? v=[$v]\"";
                 for spelling in LOOKALIKES {
-                    let out = shell(program, &args, ostype, spelling, script);
-                    assert_eq!(
-                        opened_path(&out),
-                        *spelling,
-                        "{program} {args:?} OSTYPE={ostype:?} must open {spelling:?} as given"
-                    );
-                    assert!(
-                        text(&out.stdout).contains("rc=1 v=[]"),
-                        "{program} {args:?}: {:?}",
-                        text(&out.stdout)
-                    );
-                    assert_eq!(
-                        text(&out.stderr)
-                            .matches("prompt reply channel closed")
-                            .count(),
-                        1,
-                        "{program} {args:?}: {:?}",
-                        text(&out.stderr)
-                    );
+                    cases.push((*program, args.as_slice(), ostype, *spelling));
                 }
             }
         }
+        let failures: Vec<String> = thread::scope(|scope| {
+            let runs: Vec<_> = cases
+                .iter()
+                .map(|&(program, args, ostype, spelling)| {
+                    scope.spawn(move || {
+                        let out = shell(program, args, ostype, spelling, script);
+                        let case = format!("{program} {args:?} OSTYPE={ostype:?} {spelling:?}");
+                        let stdout = text(&out.stdout);
+                        let stderr = text(&out.stderr);
+                        let mut problems = Vec::new();
+                        let opened = opened_path(&out);
+                        if opened != spelling {
+                            problems.push(format!("{case}: opened {opened:?}, not as given"));
+                        }
+                        if !stdout.contains("rc=1 v=[]") {
+                            problems.push(format!("{case}: stdout {stdout:?}"));
+                        }
+                        if stderr.matches("prompt reply channel closed").count() != 1 {
+                            problems.push(format!("{case}: stderr {stderr:?}"));
+                        }
+                        problems
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .flat_map(|run| {
+                    run.join()
+                        .unwrap_or_else(|_| vec!["a case panicked; its message is above".into()])
+                })
+                .collect()
+        });
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Tool scripts commonly run with `set -u` and `pipefail`; sourcing the
