@@ -1877,6 +1877,7 @@ clients:
         let example = include_str!("../../config.example.yaml");
         for text in [CONFIG_TEMPLATE, example] {
             assert!(text.contains("\ntui_composer_markdown: true "));
+            assert!(text.contains("The marks stay visible, just dimmed"));
         }
         assert!(Config::default().tui_composer_markdown);
         let cfg = Config::load_from_str(example).unwrap();
