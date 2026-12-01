@@ -1751,15 +1751,21 @@ pub fn repaint_showing(pty: &mut Pty, rows: u16, cols: u16, markers: &[&str]) ->
     })
 }
 
-/// Repaints at `rows` by `cols` (or `cols + 1`, flipped on `toggle` so
-/// every resize is real) until the composer reads `typed` alone past the
-/// prompt bar and the palette band above it is drawn, and returns that
-/// frame's screen, rows joined by newlines. The UI rebuilds the band after
-/// each key, so the band in that frame is the one for the whole of
-/// `typed`. The band has no border, title or no-match row, so a `typed`
-/// nothing matches never ends the wait: it panics with the last frame at
-/// [`PTY_DEADLINE`].
-pub fn repaint_until_the_composer_reads(
+/// How long a key may go unseen before it is sent again. A key that
+/// reaches the terminal while the UI handles a resize can be dropped by
+/// the terminal library, and the palette helpers resize on every repaint.
+const KEY_RESEND_AFTER: Duration = Duration::from_secs(3);
+
+/// Types `typed` into an empty composer, then repaints at `rows` by `cols`
+/// (or `cols + 1`, flipped on `toggle` so every resize is real) until the
+/// composer reads `typed` alone past the prompt bar and the palette band
+/// above it is drawn, and returns that frame's screen, rows joined by
+/// newlines. The UI rebuilds the band after each key, so the band in that
+/// frame is the one for the whole of `typed`. A line not seen whole after
+/// [`KEY_RESEND_AFTER`] is cleared and typed again. The band has no
+/// border, title or no-match row, so a `typed` nothing matches never ends
+/// the wait: it panics with the last frame at [`PTY_DEADLINE`].
+pub fn type_until_the_band_shows(
     pty: &mut Pty,
     typed: &str,
     rows: u16,
@@ -1777,6 +1783,8 @@ pub fn repaint_until_the_composer_reads(
             .and_then(|word| word.chars().next()),
     ];
     let deadline = Instant::now() + PTY_DEADLINE;
+    pty.send(typed.as_bytes()).unwrap();
+    let mut sent_at = Instant::now();
     loop {
         *toggle = !*toggle;
         let cols = if *toggle { cols + 1 } else { cols };
@@ -1808,6 +1816,41 @@ pub fn repaint_until_the_composer_reads(
              {PTY_DEADLINE:?} (composer read {composer:?}; {}):\n{frame}",
             band.err().unwrap_or("the band was drawn")
         );
+        if !reads_typed && sent_at.elapsed() >= KEY_RESEND_AFTER {
+            clear_the_composer(pty, rows, cols, toggle);
+            pty.send(typed.as_bytes()).unwrap();
+            sent_at = Instant::now();
+        }
+    }
+}
+
+/// Sends Ctrl+U, which empties a one-line draft and, unlike Ctrl+C,
+/// neither quits from an empty composer nor interrupts a running turn,
+/// then repaints at `rows` by `cols` (or one column wider, flipped on
+/// `toggle`) until the composer shows its placeholder. Keys typed after
+/// this cannot reach the UI before the clear has been handled. Ctrl+U is
+/// sent again if the draft is still there after [`KEY_RESEND_AFTER`].
+pub fn clear_the_composer(pty: &mut Pty, rows: u16, cols: u16, toggle: &mut bool) {
+    let deadline = Instant::now() + PTY_DEADLINE;
+    pty.send(b"\x15").unwrap();
+    let mut sent_at = Instant::now();
+    loop {
+        *toggle = !*toggle;
+        let cols = if *toggle { cols + 1 } else { cols };
+        let at = repaint(pty, rows, cols);
+        let frame = screen_after(pty.raw(), at, rows, cols).join("\n");
+        if shows_placeholder(&squeezed(&frame)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the composer still held a draft after {PTY_DEADLINE:?} (composer read {:?}):\n{frame}",
+            composer_row(&frame)
+        );
+        if sent_at.elapsed() >= KEY_RESEND_AFTER {
+            pty.send(b"\x15").unwrap();
+            sent_at = Instant::now();
+        }
     }
 }
 

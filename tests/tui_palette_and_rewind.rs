@@ -503,16 +503,12 @@ mod palette_and_rewind {
     }
 
     /// Types `<sigil>name` into an idle composer, repaints until the
-    /// composer holds all of it under a drawn band, then closes the band
-    /// and clears the draft. Returns that repainted screen.
+    /// composer holds all of it under a drawn band, then clears the draft
+    /// and waits for the empty composer. Returns the band screen.
     fn palette_frame_for(pty: &mut Pty, sigil: char, name: &str, toggle: &mut bool) -> String {
         let typed = format!("{sigil}{name}");
-        pty.send(typed.as_bytes()).unwrap();
-        let frame = repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
-        pty.send(b"\x1b").unwrap();
-        pty.read_for(Duration::from_millis(200));
-        pty.send(b"\x03").unwrap();
-        pty.read_for(Duration::from_millis(300));
+        let frame = type_until_the_band_shows(pty, &typed, 60, 140, toggle);
+        clear_the_composer(pty, 60, 140, toggle);
         frame
     }
 
@@ -1634,16 +1630,12 @@ mod hidden_verbs_history_and_barriers {
     }
 
     /// Types `<sigil><head>` into an idle composer, repaints until the
-    /// composer holds all of it under a drawn band, then closes the band
-    /// and clears the draft. Returns that repainted screen.
+    /// composer holds all of it under a drawn band, then clears the draft
+    /// and waits for the empty composer. Returns the band screen.
     fn palette_frame_for(pty: &mut Pty, sigil: char, head: &str, toggle: &mut bool) -> String {
         let typed = format!("{sigil}{head}");
-        pty.send(typed.as_bytes()).unwrap();
-        let frame = repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
-        pty.send(b"\x1b").unwrap();
-        pty.read_for(Duration::from_millis(200));
-        pty.send(b"\x03").unwrap();
-        pty.read_for(Duration::from_millis(300));
+        let frame = type_until_the_band_shows(pty, &typed, 60, 140, toggle);
+        clear_the_composer(pty, 60, 140, toggle);
         frame
     }
 
