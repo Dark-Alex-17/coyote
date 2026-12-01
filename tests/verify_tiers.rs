@@ -3670,6 +3670,87 @@ fn empty_verification_tier_changes_nothing() {
     }
 }
 
+/// An unknown verification_tier names `pipeline` on the machine line, and
+/// its Review incomplete entry quotes the tier fault.
+#[test]
+fn gauntlet_unknown_tier_is_reported_incomplete() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("unknown-tier-incomplete");
+    let dir = committed(&root.0);
+    let before = worktree_tree(&dir);
+    let out = run_py(
+        GAUNTLET_GATE,
+        &dir,
+        &green_lanes(&dir, &before, "Final"),
+        &[],
+    );
+    assert_eq!(str_field(&out, "gauntlet_verdict"), "BLOCKED", "{out}");
+    assert_eq!(
+        str_field(&out, "gauntlet_incomplete_line"),
+        "\nGAUNTLET_REVIEW_INCOMPLETE: pipeline",
+        "{out}"
+    );
+    assert!(
+        str_field(&out, "gauntlet_report").contains(
+            "\n- pipeline: PIPELINE-FAULT -- verification_tier 'Final' is not '', round or final\n"
+        ),
+        "{out}"
+    );
+}
+
+/// A finalize check that left no record, or an unreadable one, never
+/// finished: full-suite is named on the machine line as well as blocking.
+#[test]
+fn gauntlet_killed_finalize_check_is_reported_incomplete() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("killed-finalize");
+    let dir = committed(&root.0);
+    let before = worktree_tree(&dir);
+    let absent = green_lanes(&dir, &before, "final");
+    let mut unreadable = absent.clone();
+    unreadable["full_suite_record"] = json!({"status": "half-written"});
+    for state in [absent, unreadable] {
+        let out = run_py(GAUNTLET_GATE, &dir, &state, &[]);
+        assert_eq!(str_field(&out, "gauntlet_verdict"), "BLOCKED", "{out}");
+        assert_eq!(
+            str_field(&out, "gauntlet_incomplete_line"),
+            "\nGAUNTLET_REVIEW_INCOMPLETE: full-suite",
+            "{out}"
+        );
+        assert!(
+            str_field(&out, "gauntlet_report").contains(
+                "\n- full-suite: the finalize check did not finish, so no record was looked up or written\n"
+            ),
+            "{out}"
+        );
+    }
+}
+
+/// A red finalize record for the reviewed tree is a finding: it blocks, but
+/// the review is not incomplete.
+#[test]
+fn gauntlet_red_finalize_record_is_not_reported_incomplete() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("red-finalize");
+    let dir = committed(&root.0);
+    let before = worktree_tree(&dir);
+    let mut state = green_lanes(&dir, &before, "final");
+    state["full_suite_record"] = json!({"status": "red", "tree": before, "detail": "new failures"});
+    let out = run_py(GAUNTLET_GATE, &dir, &state, &[]);
+    assert_eq!(str_field(&out, "gauntlet_verdict"), "BLOCKED", "{out}");
+    assert_eq!(str_field(&out, "gauntlet_incomplete_line"), "", "{out}");
+    assert!(
+        str_field(&out, "gauntlet_report").contains("\n- FULL-SUITE RECORD RED: new failures"),
+        "{out}"
+    );
+}
+
 /// step-runner seats its coder at the round tier with the commit the step
 /// started from as baseline_floor, and its verify_tests gate writes a
 /// finalize record after a green suite and reuses it for the same tree.
