@@ -6585,6 +6585,7 @@ fn the_pages_quote_the_no_answer_and_throttled_lines_as_the_code_words_them() {
         Some(format!(" {tail}").as_str()),
         "SendError::Throttled no longer names the session and says {tail:?}"
     );
+    assert_phrase_fixture(&[head.to_string(), tail.to_string()]);
 
     let Some(wiki) = wiki_dir() else { return };
     let commands = wiki_page(&wiki, "Mesh-Commands.md");
