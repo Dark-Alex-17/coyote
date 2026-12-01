@@ -20932,11 +20932,7 @@ mod tests {
         let repl = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("repl");
-        let production = source_scan::module_files(&repl, "mesh")
-            .iter()
-            .flat_map(|path| source_scan::production_code(path))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let production = source_scan::module_text(&repl, "mesh");
         let eprintln_count = production.matches("eprintln!(").count();
         let println_count = production.matches("println!(").count() - eprintln_count;
         assert_eq!(println_count, 1, "stdout is written by out_text alone");
