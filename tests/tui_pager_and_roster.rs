@@ -4203,11 +4203,6 @@ mod binary_threads {
         pty.read_for(Duration::from_millis(2500));
     }
 
-    fn leave_idle(pty: &mut Pty) -> String {
-        let start = pty.raw().len();
-        quit_since(pty, start)
-    }
-
     /// After a turn that spawned the kid, back at the idle composer, the
     /// picker lists the finished kid; a child session file that does not
     /// parse, and then a sidecar that does not parse, degrade without a
@@ -4311,9 +4306,10 @@ mod binary_threads {
             "alive after malformed u3x",
             &format!("keys did not reach the composer; opened was:\n{opened}"),
         );
+        let start = pty.raw().len();
         pty.send(b"\x03").unwrap();
         pty.read_for(Duration::from_millis(300));
-        let transcript = leave_idle(&mut pty);
+        let transcript = quit_since(&mut pty, start);
         assert_eq!(exit_code(&transcript), 0, "{transcript}");
     }
 
@@ -4420,9 +4416,10 @@ mod binary_threads {
         );
         pty.send(b"q").unwrap();
         pty.read_for(Duration::from_millis(3000));
+        let start = pty.raw().len();
         let _ = pty.send(b"\x03");
         pty.read_for(Duration::from_millis(800));
-        let transcript = leave_idle(&mut pty);
+        let transcript = quit_since(&mut pty, start);
         assert_eq!(exit_code(&transcript), 0, "{transcript}");
     }
 
