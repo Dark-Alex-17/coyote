@@ -204,8 +204,12 @@ fn design_retrospective_git_tools_run_only_read_only_subcommands() {
 
 #[test]
 fn git_subcommands_reads_substitutions_and_skips_config_arguments() {
-    let script = "out=$(git commit -m x)\n(git push)\ngit -c core.pager=cat stash\ngit -C dir reset\n";
-    assert_eq!(git_subcommands(script), ["commit", "push", "stash", "reset"]);
+    let script =
+        "out=$(git commit -m x)\n(git push)\ngit -c core.pager=cat stash\ngit -C dir reset\n";
+    assert_eq!(
+        git_subcommands(script),
+        ["commit", "push", "stash", "reset"]
+    );
 }
 
 #[test]
@@ -441,9 +445,20 @@ mod git_tools {
         }
     }
 
+    /// `cmd` with the caller's repository variables removed and the host's
+    /// global and system git config shut out, so neither the scratch-repo git
+    /// calls nor the tools' own reach the repository running the tests.
+    fn isolated_git_env(cmd: &mut Command) -> &mut Command {
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+    }
+
     /// Runs git in `dir`, returning its trimmed stdout.
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = isolated_git_env(&mut Command::new("git"))
             .arg("-C")
             .arg(dir)
             .args([
@@ -479,7 +494,7 @@ mod git_tools {
     ) -> (i32, String, String) {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         let agent = assets.join("agents/design-retrospective");
-        let output = Command::new(bash)
+        let output = isolated_git_env(&mut Command::new(bash))
             .arg("-c")
             .arg(format!(
                 "source '{}'; {function}",
@@ -628,7 +643,14 @@ mod git_tools {
         };
         let checkpoint = git(
             &repo,
-            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "checkpoint"],
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "checkpoint",
+            ],
         );
         let orphan = git(&repo, &["commit-tree", "HEAD^{tree}", "-m", "orphan root"]);
 
