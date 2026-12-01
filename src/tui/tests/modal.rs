@@ -1558,6 +1558,14 @@ fn a_held_page_down_reaches_the_end_and_unlocks_the_question() {
     });
 }
 
+/// A held Ctrl+D behaves as a held PgDn does.
+#[test]
+fn a_held_ctrl_d_reaches_the_end_and_unlocks_the_question() {
+    assert_burst_then_hold_unlocks(|harness| {
+        harness.app.handle_key(ctrl(KeyCode::Char('d')));
+    });
+}
+
 /// A fast wheel over the question behaves as a held PgDn does.
 #[test]
 fn a_wheel_burst_reaches_the_end_and_unlocks_the_question() {
