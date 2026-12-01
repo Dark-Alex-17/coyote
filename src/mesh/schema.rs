@@ -151,7 +151,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::source_scan;
     use std::path::PathBuf;
 
     /// Types that derive `Deserialize` but need no `deny_unknown_fields`: a fieldless enum
@@ -185,217 +185,91 @@ mod tests {
         Some(&word[..end]).filter(|name| !name.is_empty())
     }
 
-    /// The attribute and doc lines directly above `index`, walking upward over `#[`,
-    /// `///` and the continuation lines of a multi-line attribute until any other line.
-    fn header_above<'a>(lines: &[&'a str], index: usize) -> Vec<&'a str> {
-        lines[..index]
-            .iter()
-            .rev()
-            .map(|line| line.trim())
-            .take_while(|line| {
-                line.starts_with("#[")
-                    || line.starts_with("///")
-                    || line.ends_with(',')
-                    || line.ends_with(")]")
-            })
-            .collect()
-    }
-
-    fn attributes_above<'a>(lines: &[&'a str], index: usize) -> Vec<&'a str> {
-        header_above(lines, index)
-            .into_iter()
-            .filter(|line| line.starts_with("#["))
-            .collect()
-    }
-
-    fn rust_files_under(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if skip.contains(&path) {
-                continue;
+    /// Each type the production code at `path` declares, beside the attributes above its
+    /// declaring line (`source_scan::attributes_start`), doc comments not among them.
+    fn declarations(path: &Path) -> Vec<(String, String)> {
+        let code = source_scan::production_code(path).join("\n");
+        let mut found = Vec::new();
+        let mut at = 0;
+        for line in code.split('\n') {
+            if let Some(name) = declared_type(line) {
+                let start = source_scan::attributes_start(&code, at);
+                found.push((name.to_string(), code[start..at].to_string()));
             }
-            if path.is_dir() {
-                rust_files_under(&path, skip, out);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                out.push(path);
-            }
+            at += line.len() + 1;
         }
-    }
-
-    /// An inline module body, `mod name {`; a file module declaration `mod name;` is not
-    /// a test body and leaves the scan running.
-    fn opens_module_body(line: &str) -> bool {
-        line.split_whitespace()
-            .find(|word| !word.starts_with("pub"))
-            == Some("mod")
-            && line.trim_end().ends_with('{')
-    }
-
-    /// The lines of a source file outside its test-only inline modules. A `#[cfg(test)]`
-    /// on an import, alias, helper or file module (`mod fuzz;`) leaves the scan running;
-    /// one gating an inline module body (`mod test_support {`, `mod tests {`) skips that
-    /// body, brace-matched, and the scan resumes after it. A test-only file module's own
-    /// file reads as production here, so a caller skips that file by path.
-    fn non_test_lines(source: &str) -> Vec<&str> {
-        let lines: Vec<&str> = source.lines().collect();
-        let mut kept = Vec::new();
-        let mut index = 0;
-        while index < lines.len() {
-            let line = lines[index];
-            let gated_body = line.starts_with("#[cfg(test)]")
-                && lines[index + 1..]
-                    .iter()
-                    .find(|next| !next.trim().is_empty())
-                    .is_some_and(|next| opens_module_body(next));
-            if !(gated_body || line.starts_with("mod tests")) {
-                kept.push(line);
-                index += 1;
-                continue;
-            }
-            let mut depth = 0usize;
-            let mut opened = false;
-            while index < lines.len() {
-                for c in lines[index].chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth = depth.saturating_sub(1),
-                        _ => {}
-                    }
-                }
-                index += 1;
-                if opened && depth == 0 {
-                    break;
-                }
-            }
-        }
-        kept
+        found
     }
 
     #[test]
-    fn non_test_lines_stops_at_the_tests_module_not_at_the_first_cfg_test() {
-        let source = "use a::B;\n\
-                      #[cfg(test)]\n\
-                      use x::Y;\n\
-                      #[cfg(test)]\n\
-                      mod fixtures;\n\
-                      \n\
-                      #[cfg(test)]\n\
-                      pub(crate) mod test_support {\n\
-                          pub(crate) struct Fixture {\n\
-                              pub(crate) x: u8,\n\
-                          }\n\
-                      }\n\
-                      \n\
-                      #[derive(Deserialize)]\n\
-                      struct Late { x: u8 }\n\
-                      \n\
-                      #[cfg(test)]\n\
-                      mod tests {\n\
-                          struct OnlyInTests;\n\
-                      }\n";
-        let lines = non_test_lines(source);
-
-        assert!(lines.contains(&"use x::Y;"), "{lines:#?}");
-        assert!(lines.contains(&"mod fixtures;"), "{lines:#?}");
-        assert!(lines.contains(&"struct Late { x: u8 }"), "{lines:#?}");
-        assert!(
-            !lines.iter().any(|line| line.contains("Fixture")),
-            "{lines:#?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("mod tests")),
-            "{lines:#?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("OnlyInTests")),
-            "{lines:#?}"
-        );
-
-        let mesh = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mesh");
-        let node = fs::read_to_string(mesh.join("node.rs")).unwrap();
-        let scanned = non_test_lines(&node).len();
-        assert!(scanned > 2000, "node.rs scan ended after {scanned} lines");
-        assert!(scanned < node.lines().count(), "node.rs has no test module");
-        let root = fs::read_to_string(mesh.join("mod.rs")).unwrap();
-        let kept = non_test_lines(&root);
-        assert!(
-            kept.iter()
-                .any(|line| line.starts_with("pub(crate) fn write_atomically")),
-            "mod.rs production code before test_support is scanned"
-        );
-        assert!(
-            kept.windows(2)
-                .any(|pair| pair == ["#[cfg(test)]", "pub(crate) mod test_support;"]),
-            "mod.rs keeps its cfg(test) test_support file module declaration: {kept:#?}"
-        );
-        assert!(
-            !kept.iter().any(|line| line.contains("mod tests")),
-            "mod.rs inline test module body is skipped: {kept:#?}"
+    fn declarations_pair_each_type_with_its_attributes_and_skip_test_modules() {
+        let tmp = crate::mesh::test_support::TempDir::new("schema-declarations");
+        let path = tmp.path.join("store.rs");
+        std::fs::write(
+            &path,
+            "#[cfg(test)]\nuse x::Y;\n\n/// Read from disk.\n#[derive(Deserialize)]\n#[serde(\n    deny_unknown_fields,\n)]\npub(crate) struct Stored {\n    x: u8,\n}\n#[cfg(test)]\nmod tests {\n    #[derive(Deserialize)]\n    struct OnlyInTests;\n}\nenum Late { A }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            declarations(&path),
+            [
+                (
+                    "Stored".to_string(),
+                    "#[derive(Deserialize)]\n#[serde(\n    deny_unknown_fields,\n)]\n".to_string()
+                ),
+                ("Late".to_string(), String::new()),
+            ]
         );
     }
 
     #[test]
     fn every_on_disk_struct_rejects_unknown_fields() {
-        let mesh = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mesh");
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         for (file, names) in ON_DISK_STRUCTS {
-            let source = fs::read_to_string(mesh.join(file)).unwrap();
-            let lines: Vec<&str> = source.lines().collect();
+            let declared = declarations(&mesh.join(file));
             for name in *names {
-                let index = lines
+                let (_, attributes) = declared
                     .iter()
-                    .position(|line| declared_type(line) == Some(name))
+                    .find(|(declared, _)| declared == name)
                     .unwrap_or_else(|| panic!("src/mesh/{file} declares no struct or enum {name}"));
                 assert!(
-                    attributes_above(&lines, index)
-                        .iter()
-                        .any(|line| line.contains("deny_unknown_fields")),
+                    attributes.contains("deny_unknown_fields"),
                     "src/mesh/{file}: {name} is read from disk but does not carry #[serde(deny_unknown_fields)]"
                 );
             }
         }
     }
 
+    /// Test code is not read, so a fixture type a test module derives `Deserialize` on
+    /// needs no entry; a file declared under `#[cfg(test)]` is test code as a whole.
     #[test]
     fn every_deserializable_mesh_type_is_classified() {
-        let mesh = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mesh");
-        let mut files = Vec::new();
-        rust_files_under(
-            &mesh,
-            &[
-                mesh.join("conformance"),
-                mesh.join("fuzz"),
-                mesh.join("test_support"),
-            ],
-            &mut files,
-        );
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         let mut unclassified = Vec::new();
-        for path in files {
+        let mut classified = Vec::new();
+        for path in source_scan::rust_files(&[&mesh]) {
             let file = path
                 .strip_prefix(&mesh)
                 .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string();
-            let source = fs::read_to_string(&path).unwrap();
-            let lines = non_test_lines(&source);
-            for (index, line) in lines.iter().enumerate() {
-                let Some(name) = declared_type(line) else {
-                    continue;
-                };
-                let derives_deserialize = header_above(&lines, index)
-                    .iter()
-                    .any(|line| !line.starts_with("///") && line.contains("Deserialize"));
-                if !derives_deserialize {
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            for (name, attributes) in declarations(&path) {
+                if !attributes.contains("Deserialize") {
                     continue;
                 }
                 let on_disk = ON_DISK_STRUCTS
                     .iter()
-                    .any(|(f, names)| *f == file && names.contains(&name));
+                    .any(|(f, names)| *f == file && names.contains(&name.as_str()));
                 let exempt = EXEMPT.iter().any(|(f, n)| *f == file && *n == name);
-                if !on_disk && !exempt {
+                if on_disk || exempt {
+                    classified.push((file.clone(), name));
+                } else {
                     unclassified.push(format!("src/mesh/{file} {name}"));
                 }
             }
@@ -403,6 +277,19 @@ mod tests {
         assert!(
             unclassified.is_empty(),
             "types deriving Deserialize that are neither in ON_DISK_STRUCTS nor EXEMPT: {unclassified:#?}"
+        );
+        let listed: Vec<(&str, &str)> = ON_DISK_STRUCTS
+            .iter()
+            .flat_map(|(file, names)| names.iter().map(move |name| (*file, *name)))
+            .chain(EXEMPT.iter().copied())
+            .collect();
+        let unseen: Vec<&(&str, &str)> = listed
+            .iter()
+            .filter(|(file, name)| !classified.iter().any(|(f, n)| f == file && n == name))
+            .collect();
+        assert!(
+            unseen.is_empty(),
+            "the scan reaches every listed type deriving Deserialize; not seen: {unseen:?}"
         );
     }
 

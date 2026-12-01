@@ -1517,30 +1517,40 @@ fn every_file_a_pattern_matches_carries_the_attribute() {
     }
 }
 
-/// (file, path) pairs a string literal may spell although the `.mesh` table does not
+/// (scope, path) pairs a string literal may spell although the `.mesh` table does not
 /// dispatch them: the tests that type a retired or unknown verb to assert the
 /// unknown-command error or its absence from the help or from a README, and the
-/// completer tests that type a partial word.
+/// completer tests that type a partial word. A scope is a module as its crate-relative
+/// path without `.rs`, and covers the module's file and every file under its directory
+/// (`in_scope`), so a test moved into a child file keeps its entry.
 const UNDISPATCHED_MESH_PATHS: &[(&str, &str)] = &[
-    ("src/repl/completer.rs", "access tr"),
-    ("src/repl/completer.rs", "he"),
-    ("src/repl/completer.rs", "mes"),
-    ("src/repl/completer.rs", "messaging se"),
-    ("src/repl/completer.rs", "pe"),
-    ("src/repl/completer.rs", "rep"),
-    ("src/repl/mesh.rs", "bogus"),
-    ("src/repl/mesh.rs", "files undeny"),
-    ("src/repl/mesh.rs", "reply"),
-    ("src/repl/mesh.rs", "session rename"),
-    ("src/repl/mesh.rs", "undeny"),
-    ("tests/mesh_autostart_repl.rs", "access knock"),
-    ("tests/mesh_autostart_repl.rs", "access knocks"),
-    ("tests/mesh_autostart_repl.rs", "access untrust"),
-    ("tests/mesh_autostart_repl.rs", "reply"),
-    ("tests/propagation_node_image.rs", "fetch"),
-    ("tests/propagation_node_image.rs", "knock"),
-    ("tests/propagation_node_image.rs", "sync"),
+    ("src/repl/completer", "access tr"),
+    ("src/repl/completer", "he"),
+    ("src/repl/completer", "mes"),
+    ("src/repl/completer", "messaging se"),
+    ("src/repl/completer", "pe"),
+    ("src/repl/completer", "rep"),
+    ("src/repl/mesh", "bogus"),
+    ("src/repl/mesh", "files undeny"),
+    ("src/repl/mesh", "reply"),
+    ("src/repl/mesh", "session rename"),
+    ("src/repl/mesh", "undeny"),
+    ("tests/mesh_autostart_repl", "access knock"),
+    ("tests/mesh_autostart_repl", "access knocks"),
+    ("tests/mesh_autostart_repl", "access untrust"),
+    ("tests/mesh_autostart_repl", "reply"),
+    ("tests/propagation_node_image", "fetch"),
+    ("tests/propagation_node_image", "knock"),
+    ("tests/propagation_node_image", "sync"),
 ];
+
+/// Whether the `/`-separated crate-relative `file` lies in `scope`: it is `<scope>.rs`
+/// or a file under `<scope>/`, so `src/repl/mesh` holds `src/repl/mesh.rs` and
+/// `src/repl/mesh/table.rs` but not `src/repl/mesh_host.rs`.
+fn in_scope(scope: &str, file: &str) -> bool {
+    file.strip_prefix(scope)
+        .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+}
 
 /// Words that follow the bare `.mesh` name in prose, as in the unknown-command error,
 /// rather than starting a path.
@@ -1687,40 +1697,101 @@ fn mesh_table_dispatches_groups_their_verbs_and_top_level_verbs_only() {
     }
 }
 
-/// Every `.mesh` or `/mesh` path spelled in a string literal of a tracked Rust file under
-/// `src/` or `tests/` is one the table dispatches, so a hint cannot name a command that
-/// would answer with the unknown-command error.
-#[test]
-fn every_mesh_path_a_string_literal_spells_is_dispatched() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+/// The `.mesh` paths the string literals of `files` (`/`-separated, relative to `root`)
+/// spell that the table does not dispatch and `allowed` does not list for the file's
+/// scope, as `file:line: path`; and the `allowed` entries no literal spells.
+fn undispatched_mesh_paths<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = String>,
+    allowed: &'a [(&'a str, &'a str)],
+) -> (Vec<String>, Vec<&'a (&'a str, &'a str)>) {
     let mut hits = Vec::new();
     let mut allowed_seen = BTreeSet::new();
-    for file in tracked_paths(root) {
+    for file in files {
         if !(file.starts_with("src/") || file.starts_with("tests/")) || !file.ends_with(".rs") {
             continue;
         }
-        let source = std::fs::read_to_string(root.join(&file))
-            .unwrap_or_else(|e| panic!("read {file}: {e}"));
+        let path = file
+            .split('/')
+            .fold(root.to_path_buf(), |dir, part| dir.join(part));
+        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));
         for (line, literal) in rust_text(&source).literals {
             for (offset, sigil, path) in mesh_paths(&literal) {
                 if mesh_table_dispatches(&path) || MESH_NAME_IN_PROSE.contains(&path.as_str()) {
                     continue;
                 }
-                if let Some(entry) = UNDISPATCHED_MESH_PATHS
+                if let Some(entry) = allowed
                     .iter()
-                    .find(|(listed, spelled)| *listed == file && *spelled == path)
+                    .find(|(scope, spelled)| in_scope(scope, &file) && *spelled == path)
                 {
-                    allowed_seen.insert(*entry);
+                    allowed_seen.insert(entry);
                 } else {
                     hits.push(format!("{file}:{}: {sigil}mesh {path}", line + offset));
                 }
             }
         }
     }
-    let unused: Vec<&(&str, &str)> = UNDISPATCHED_MESH_PATHS
+    let unused = allowed
         .iter()
-        .filter(|entry| !allowed_seen.contains(*entry))
+        .filter(|entry| !allowed_seen.contains(entry))
         .collect();
+    (hits, unused)
+}
+
+/// An entry keeps covering its literal when the literal moves from the scope's file into
+/// a child file under the scope's directory, and covers nothing in a sibling file that
+/// shares the scope's name as a prefix.
+#[test]
+fn an_undispatched_entry_covers_its_scope_wherever_the_literal_moves() {
+    let tmp = TempDir::new("hygiene-undispatched-scope");
+    let allowed: &[(&str, &str)] = &[("src/repl/mesh", "bogus")];
+    let typed = [".", "mesh bogus"].concat();
+    let literal = format!("const TYPED: &str = \"{typed}\";\n");
+    let scan = |parts: &[&str]| {
+        let src = tmp.path.join("src");
+        if src.exists() {
+            std::fs::remove_dir_all(&src).unwrap();
+        }
+        let path = parts
+            .iter()
+            .fold(tmp.path.clone(), |dir, part| dir.join(part));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &literal).unwrap();
+        undispatched_mesh_paths(&tmp.path, [parts.join("/")], allowed)
+    };
+    let covered: (Vec<String>, Vec<&(&str, &str)>) = (Vec::new(), Vec::new());
+    assert_eq!(scan(&["src", "repl", "mesh.rs"]), covered);
+    assert_eq!(scan(&["src", "repl", "mesh", "table.rs"]), covered);
+    assert_eq!(
+        scan(&["src", "repl", "mesh_host.rs"]),
+        (
+            vec![format!("src/repl/mesh_host.rs:1: {typed}")],
+            vec![&allowed[0]]
+        )
+    );
+    for (scope, file, expected) in [
+        ("src/repl/mesh", "src/repl/mesh.rs", true),
+        ("src/repl/mesh", "src/repl/mesh/a/b.rs", true),
+        ("src/repl/mesh", "src/repl/mesh_host.rs", false),
+        ("src/repl/mesh", "src/repl/meshy.rs", false),
+        (
+            "tests/mesh_autostart_repl",
+            "tests/mesh_autostart_repl.rs",
+            true,
+        ),
+    ] {
+        assert_eq!(in_scope(scope, file), expected, "{scope} {file}");
+    }
+}
+
+/// Every `.mesh` or `/mesh` path spelled in a string literal of a tracked Rust file under
+/// `src/` or `tests/` is one the table dispatches, so a hint cannot name a command that
+/// would answer with the unknown-command error.
+#[test]
+fn every_mesh_path_a_string_literal_spells_is_dispatched() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (hits, unused) =
+        undispatched_mesh_paths(root, tracked_paths(root), UNDISPATCHED_MESH_PATHS);
     assert!(
         hits.is_empty() && unused.is_empty(),
         "{} path(s) the mesh command table does not dispatch:\n{}\nallowed paths no literal spells: {unused:?}",

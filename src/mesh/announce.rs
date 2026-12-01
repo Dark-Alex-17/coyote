@@ -285,11 +285,7 @@ mod tests {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh");
-        let production = source_scan::module_files(&mesh, "node")
-            .iter()
-            .flat_map(|path| source_scan::production_code(path))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let production = source_scan::module_text(&mesh, "node");
         assert_eq!(
             production
                 .matches("interval(Duration::from_secs(HEARTBEAT_PERIOD_SECS))")

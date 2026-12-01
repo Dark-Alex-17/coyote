@@ -9962,13 +9962,13 @@ mod tests {
         );
     }
 
-    /// The files of this module, so a source-shape pin on the node runtime keeps reading
-    /// the code it guards when that code moves into a child file.
-    fn node_module_files() -> Vec<PathBuf> {
+    /// The production code of this module's files, so a source-shape pin on the node
+    /// runtime keeps reading the code it guards when that code moves into a child file.
+    fn node_module_code() -> Vec<(PathBuf, Vec<String>)> {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh");
-        source_scan::module_files(&mesh, "node")
+        source_scan::module_code(&mesh, "node")
     }
 
     /// The window lives in the slot alone: `BodyDedup` derives nothing that could write
@@ -9981,11 +9981,7 @@ mod tests {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh");
-        let files = node_module_files();
-        let code: Vec<(&PathBuf, Vec<String>)> = files
-            .iter()
-            .map(|path| (path, source_scan::production_code(path)))
-            .collect();
+        let code = node_module_code();
 
         let mut blocks = Vec::new();
         for (path, lines) in &code {
@@ -10021,7 +10017,7 @@ mod tests {
             "{path}: the window is never written to disk:\n{block}"
         );
 
-        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
         let delivery = source_scan::functions_named("deliver_peer_at", &roots)
             .expect("the delivery path is declared once");
         let delivery_span = delivery.line..delivery.line + delivery.text.lines().count();
@@ -10035,7 +10031,7 @@ mod tests {
                 }
                 if line == field {
                     field_lines += 1;
-                } else if **path == delivery.path && delivery_span.contains(&(index + 1)) {
+                } else if *path == delivery.path && delivery_span.contains(&(index + 1)) {
                     delivery_lines += 1;
                 } else {
                     strays.push(format!(
@@ -16374,12 +16370,12 @@ mod tests {
     /// only, so this test module's own spelling of the construction is not a match.
     #[test]
     fn every_abandon_after_the_handler_exists_drains_it() {
-        let files = node_module_files();
-        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
         let handler = "let request_handler = Arc::new(LibraryHandler::new(";
-        let constructions: usize = files
+        let constructions: usize = code
             .iter()
-            .flat_map(|path| source_scan::production_code(path))
+            .flat_map(|(_, lines)| lines)
             .map(|line| line.matches(handler).count())
             .sum();
         assert_eq!(constructions, 1, "one handler construction in the node");
@@ -25255,8 +25251,8 @@ mod tests {
     /// carry handing that reading to `adopt_from`.
     #[test]
     fn the_rekey_sweeps_and_carries_on_one_reading_of_the_clock() {
-        let files = node_module_files();
-        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
         let mut carrying: Vec<source_scan::Function> =
             source_scan::function_definitions_named("rekey", &roots)
                 .into_iter()
