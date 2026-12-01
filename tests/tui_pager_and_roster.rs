@@ -6155,7 +6155,7 @@ mod popup_colours_scroll_hold_and_child_jobs {
     }
 
     /// A full repaint, which leaves the scroll position alone.
-    fn ctrl_l_frame(pty: &mut Pty) -> String {
+    fn repaint_keeping_scroll(pty: &mut Pty) -> String {
         pty.read_for(Duration::from_millis(400));
         let from = pty.raw().len();
         pty.send(CTRL_L).unwrap();
@@ -6165,7 +6165,7 @@ mod popup_colours_scroll_hold_and_child_jobs {
 
     /// The topmost transcript row of a full repaint.
     fn top_row(pty: &mut Pty) -> u32 {
-        let frame = ctrl_l_frame(pty);
+        let frame = repaint_keeping_scroll(pty);
         *visible_rows(&frame)
             .iter()
             .min()
@@ -6246,7 +6246,7 @@ mod popup_colours_scroll_hold_and_child_jobs {
         // its absence means the whole reply has arrived under the held view.
         let deadline = Instant::now() + PTY_DEADLINE;
         loop {
-            let frame = ctrl_l_frame(&mut pty);
+            let frame = repaint_keeping_scroll(&mut pty);
             if !squeezed(&frame).contains("Esctointerrupt") {
                 break;
             }
@@ -6261,7 +6261,7 @@ mod popup_colours_scroll_hold_and_child_jobs {
             "the scrolled view moved while the reply streamed on: row-{held:03} -> row-{after:03}"
         );
         pty.send(END).unwrap();
-        let bottom = ctrl_l_frame(&mut pty);
+        let bottom = repaint_keeping_scroll(&mut pty);
         let bottom = squeezed(&bottom);
         assert!(
             bottom.contains("row-160") && bottom.contains("allrowssent"),
