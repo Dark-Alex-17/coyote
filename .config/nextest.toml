@@ -1,7 +1,9 @@
 # Every test runs in its own process under nextest, so `#[serial]` does not
 # serialise the pty suites; this group caps how many drive a pty at once.
-# Eight is what a full local run on an 18-CPU host stays reliable at; the
-# CI runners have 3 or 4 CPUs, so the `ci-pty` profile below keeps them at 2.
+# Eight suits a many-core host (a full local run on 18 CPUs stays reliable at
+# it); on a smaller host pass `--test-threads N` or run `just test-pty <area>`.
+# A pty test that fails gets one retry, locally as on CI. The CI runners have
+# 3 or 4 CPUs, so the `ci-pty` profile below keeps them at 2.
 [test-groups]
 pty = { max-threads = 8 }
 
@@ -18,6 +20,7 @@ binary(editor_setting_usage) | binary(prompt_protocol) | binary(pty_hygiene)
 | binary(tui_palette_and_rewind) | binary(tui_tools) | binary(tui_usage_probe)
 """
 test-group = "pty"
+retries = 1
 
 [profile.ci]
 fail-fast = false

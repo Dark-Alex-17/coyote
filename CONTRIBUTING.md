@@ -57,9 +57,12 @@ cz commit
 7. Create a PR
 
 ### Running tests
-CI runs the suite with [cargo-nextest](https://nexte.st) as `cargo nextest run --all --profile ci`: the suites that
-drive the binary on a pseudo-terminal run in a `pty` test group, eight at a time locally and two at a time on CI, and
-a failing test from that group gets one retry on CI (see `.config/nextest.toml`). `cargo test` still works locally.
+CI runs the suite with [cargo-nextest](https://nexte.st) in two steps:
+`cargo nextest run --all --profile ci -E 'not group(pty)'`, then
+`cargo nextest run --all --profile ci-pty -E 'group(pty)'` for the suites that drive the binary on a pseudo-terminal.
+Those suites form the `pty` test group (see `.config/nextest.toml`), and a failing test from it gets one retry. The
+`ci-pty` profile runs two of them at a time; locally the group runs eight at a time, which suits a many-core host, so on
+a smaller one pass `--test-threads N` or use `just test-pty <area>`. `cargo test` still works locally.
 
 For a quicker loop, `just test-fast` runs the unit tests and every suite outside the `pty` group, and
 `just test-pty <area>` runs only the pty suites whose binary name contains `<area>`, for example `just test-pty modals`
@@ -67,8 +70,9 @@ or `just test-pty tui_tools`. Both need `cargo-nextest`.
 
 A debug build of Coyote reads two variables that exist only for those suites: `COYOTE_TUI_HOTKEY_IDLE_MS` replaces the
 one-second hotkey gate on modals (the pty harness sets it short, and a test that pins the gate passes `1000`), and
-`COYOTE_TUI_ELAPSED_OFFSET_SECS` adds whole seconds to every elapsed time the UI shows. A release build ignores both;
-CI's Linux leg proves it with `cargo test --profile nodebug --bin coyote debug_timing`.
+`COYOTE_TUI_ELAPSED_OFFSET_SECS` adds whole seconds to the elapsed times redrawn on every frame (running rows, the
+Working status, the roster), not to a settled row's duration. A build without debug assertions ignores both; CI's
+Linux leg proves it with `cargo test --profile nodebug --bin coyote debug_timing`.
 
 ### Windows cross-check
 The `cfg(windows)` code can be type-checked and linted from a Linux host through the gnu target.
