@@ -972,6 +972,17 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files: Vec<(String, String)> = rust_source_files(root).unwrap();
         files.extend(rust_files_under(root, "tests").unwrap());
+        for reached in [
+            "src/main.rs",
+            "src/mesh/node.rs",
+            "tests/mesh_autostart_repl.rs",
+        ] {
+            assert!(
+                files.iter().any(|(path, _)| path == reached),
+                "the scan does not reach {reached}: {} files read",
+                files.len()
+            );
+        }
         let hits: Vec<String> = files
             .iter()
             .flat_map(|(path, source)| {

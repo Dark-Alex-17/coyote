@@ -293,6 +293,10 @@ mod tests {
         );
     }
 
+    /// Every `u64` `_VERSION` constant the mesh production code declares is a store
+    /// version pinned here, since `VersionProbe` reads a `u64`, or a wire schema version,
+    /// which `mesh::pins` holds with the wire constants. A new store's version cannot
+    /// ship unpinned.
     #[test]
     fn every_on_disk_store_version_is_pinned() {
         let versions = [
@@ -329,6 +333,11 @@ mod tests {
             (
                 "SENT_THREADS_VERSION",
                 crate::mesh::sent_threads::SENT_THREADS_VERSION,
+                1,
+            ),
+            (
+                "SENT_RECIPIENTS_VERSION",
+                crate::mesh::sent_threads::SENT_RECIPIENTS_VERSION,
                 1,
             ),
             (
@@ -378,6 +387,51 @@ mod tests {
                 "{name} moved: a bump ships a migration or a refusal"
             );
         }
+
+        const WIRE_VERSIONS: [&str; 2] = ["PEER_WIRE_VERSION", "STATUS_CARD_VERSION"];
+        let declared_version = |line: &str| {
+            let rest = line.trim_start();
+            let rest = rest.strip_prefix("pub(crate) ").unwrap_or(rest);
+            let (name, ty) = rest.strip_prefix("const ")?.split_once(':')?;
+            (name.ends_with("_VERSION") && ty.trim_start().starts_with("u64"))
+                .then(|| name.to_string())
+        };
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let (mut declared, mut unpinned) = (Vec::new(), Vec::new());
+        for path in source_scan::rust_files(&[&mesh]) {
+            for (index, line) in source_scan::production_code(&path).iter().enumerate() {
+                let Some(name) = declared_version(line) else {
+                    continue;
+                };
+                let known = versions.iter().any(|(pinned, _, _)| *pinned == name)
+                    || WIRE_VERSIONS.contains(&name.as_str());
+                if !known {
+                    let file = path
+                        .strip_prefix(&mesh)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    unpinned.push(format!("src/mesh/{file}:{} {name}", index + 1));
+                }
+                declared.push(name);
+            }
+        }
+        assert!(
+            unpinned.is_empty(),
+            "pin each store version here, or list a wire schema version in WIRE_VERSIONS: {unpinned:?}"
+        );
+        let unseen: Vec<&str> = versions
+            .iter()
+            .map(|(name, _, _)| *name)
+            .chain(WIRE_VERSIONS)
+            .filter(|name| !declared.iter().any(|declared| declared == name))
+            .collect();
+        assert!(
+            unseen.is_empty(),
+            "the scan reaches every pinned version's declaration; not seen: {unseen:?}"
+        );
     }
 
     #[test]
