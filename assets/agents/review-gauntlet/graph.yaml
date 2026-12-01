@@ -512,6 +512,13 @@ nodes:
 
       Security posture: {{security_posture}}.
 
+      Plan / acceptance-criteria context (may be empty):
+      {{plan_context}}
+
+      Behaviour these criteria require is not a vulnerability on its own. It is a
+      finding only when it crosses a trust boundary the spec does not sanction; name
+      that boundary.
+
       {{extra_context}}
 
       {{bookkeeping_note}}

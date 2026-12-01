@@ -99,6 +99,8 @@ The fences above only mark the templates. Callers read the lines after the senti
 
 Every finding MUST cite file:line and name the concrete attack path or hazard. "This might be insecure" is noise; `🟠 Path traversal — export.rs:88 — 'name' from the HTTP body is joined into the output path with no canonicalization; '../../.ssh/authorized_keys' escapes the export root — canonicalize and verify the prefix before writing` is signal.
 
+A non-blocking finding's description is its concrete attack path, as for a blocking one: who can reach the code, with what input, and what they gain. A hardening idea you cannot trace to such a path is not a finding; leave it out of the lists (prose above the sentinel is not reported).
+
 ## Scope discipline (what you are NOT)
 
 - You are NOT the quality reviewer. Do not flag style, naming, performance, or maintainability unless it creates a vulnerability.

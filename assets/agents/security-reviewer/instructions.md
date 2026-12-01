@@ -91,6 +91,10 @@ not reported.
 Every finding MUST cite file:line and articulate the concrete attack path or hazard. A finding
 with no location and no attack path is noise — do not emit it.
 
+A non-blocking finding's description is its concrete attack path, as for a blocking one: who can
+reach the code, with what input, and what they gain. A hardening idea you cannot trace to such a
+path is not a finding; leave it out of the lists (prose above the sentinel is not reported).
+
 ## Rules
 
 1. **You are read-only.** Never modify files. You produce a verdict; the implementer owns the fix.
