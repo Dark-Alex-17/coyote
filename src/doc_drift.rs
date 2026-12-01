@@ -13151,7 +13151,7 @@ mod mesh_docs {
 
     /// The mesh message standard, as a grep over the three user-facing areas: no string literal in the
     /// production half of `src/repl/mesh.rs`, `src/function/mesh.rs` or the product files
-    /// under `src/mesh` spells `DefaultClosed`, `record-less` or "the two are not told apart",
+    /// under `src/mesh` spells `DefaultClosed`, `record-less` or `told apart`,
     /// and a wire code such as `0xf1` only follows a plain phrase inside parentheses. The
     /// check is line-shaped: a needle counts only when an odd number of unescaped quotes
     /// precedes it on its line, so the `Rule::DefaultClosed` enum arms and `0xf1` constants in
@@ -13163,7 +13163,6 @@ mod mesh_docs {
     /// production literals, the idle and notification lines built outside any `Display`.
     #[test]
     fn no_user_facing_mesh_string_spells_the_banned_vocabulary_of_the_message_standard() {
-        const BANNED: [&str; 3] = ["DefaultClosed", "record-less", "not told apart"];
         const CODES: [&str; 8] = [
             "0xf0", "0xf1", "0xf3", "0xf4", "0xf5", "0xf6", "0xfd", "0xfe",
         ];
@@ -13207,7 +13206,7 @@ mod mesh_docs {
             for (n, line) in joined_lines(text) {
                 let line = line.as_str();
                 literals_seen += line.matches('"').count() / 2;
-                for needle in BANNED {
+                for needle in crate::source_scan::needles::BANNED_WORDS {
                     for (at, _) in line.match_indices(needle) {
                         if inside_literal(&line[..at]).is_some() {
                             hits.push(format!("{shown}:{n} {needle:?} in {}", line.trim()));
