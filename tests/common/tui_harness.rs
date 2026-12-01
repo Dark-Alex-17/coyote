@@ -1370,6 +1370,32 @@ pub fn read_repaint(pty: &mut Pty, from: usize, settle: Duration) {
     pty.read_for(settle);
 }
 
+/// Sends Ctrl+L and reads until the full repaint it asks for is written:
+/// the UI clears the screen, then paints every cell in one
+/// synchronized-update frame, so the frame is whole at the first
+/// `CSI ? 2026 l` after the clear. Returns those bytes, from the Ctrl+L
+/// on, or everything read by [`PTY_DEADLINE`] if the frame never closes.
+/// Unlike a fixed settle, a throbber repainting on every tick cannot keep
+/// the read open or append its diff frames to the result.
+pub fn ctrl_l_frame(pty: &mut Pty) -> String {
+    const CLEAR: &[u8] = b"\x1b[2J";
+    const SYNC_END: &[u8] = b"\x1b[?2026l";
+    let at = pty.raw().len();
+    pty.send(b"\x0c").unwrap();
+    let deadline = Instant::now() + PTY_DEADLINE;
+    loop {
+        let raw = pty.raw();
+        let end = find(raw, CLEAR, at).and_then(|clear| find(raw, SYNC_END, clear));
+        if let Some(end) = end {
+            return String::from_utf8_lossy(&raw[at..end + SYNC_END.len()]).into_owned();
+        }
+        if Instant::now() >= deadline {
+            return String::from_utf8_lossy(&raw[at..]).into_owned();
+        }
+        pty.read_for(Duration::from_millis(20));
+    }
+}
+
 /// How long [`painted_after`] reads the stream alone before it also reads
 /// a repaint in place.
 pub const STREAM_REPAINT_AFTER: Duration = Duration::from_secs(3);
@@ -1780,10 +1806,7 @@ pub fn wait_until_no_pending(pty: &mut Pty) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         pty.read_for(Duration::from_millis(300));
-        let repaint_at = pty.raw().len();
-        pty.send(b"\x0c").unwrap();
-        read_repaint(pty, repaint_at, Duration::from_millis(500));
-        let repainted = since(pty, repaint_at);
+        let repainted = strip_ansi(&ctrl_l_frame(pty));
         if !repainted.contains("pending:") {
             return;
         }

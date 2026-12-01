@@ -128,10 +128,7 @@ mod transcript {
     /// cursor-position sequences the repaint carries. Rows are 1-based as a
     /// terminal reports them; each is the squeezed text written on it.
     pub(super) fn repaint_rows(pty: &mut Pty) -> Vec<(u16, String)> {
-        let at = pty.raw().len();
-        pty.send(CTRL_L).unwrap();
-        read_repaint(pty, at, Duration::from_secs(1));
-        let text = String::from_utf8_lossy(&pty.raw()[at..]).into_owned();
+        let text = ctrl_l_frame(pty);
         let chars: Vec<char> = text.chars().collect();
         let mut rows: std::collections::BTreeMap<u16, String> = Default::default();
         let mut row: u16 = 1;
@@ -3736,10 +3733,7 @@ mod binary_threads {
 
     /// Whether a fresh repaint shows `output`, squeezed.
     fn shows(pty: &mut Pty, output: &str) -> bool {
-        let at = pty.raw().len();
-        pty.send(b"\x0c").unwrap();
-        read_repaint(pty, at, Duration::from_secs(1));
-        squeezed(&strip_ansi(&String::from_utf8_lossy(&pty.raw()[at..]))).contains(output)
+        squeezed(&strip_ansi(&ctrl_l_frame(pty))).contains(output)
     }
 
     const FOLDED: char = '\u{25B8}';
