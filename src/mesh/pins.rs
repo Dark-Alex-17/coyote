@@ -71,18 +71,13 @@ fn rust_source_files(root: &Path) -> std::io::Result<Vec<(String, String)>> {
 fn rust_files_under(root: &Path, dir: &str) -> std::io::Result<Vec<(String, String)>> {
     rust_files(&root.join(dir))?
         .into_iter()
-        .map(|path| Ok((crate_relative(root, &path), std::fs::read_to_string(&path)?)))
+        .map(|path| {
+            Ok((
+                crate::source_scan::relative_to(root, &path),
+                std::fs::read_to_string(&path)?,
+            ))
+        })
         .collect()
-}
-
-/// `path` as its `/`-joined path relative to `root`, as a failure message prints it.
-fn crate_relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 // Redundant under a test-only module, but `request/tests.rs` splits production code from tests
@@ -890,6 +885,11 @@ mod tests {
 
     #[test]
     fn plan_label_scanner_trips_each_shape_and_spares_prose() {
+        // A fixture spelling a label that a line-oriented vocabulary lint flags is
+        // assembled, so no line of this file spells one, as `hygiene_pins` spells its own
+        // needles. Neither scan in this crate would read it: the walk skips this file and
+        // the hygiene comment scan skips string literals. The plain ones are shapes only
+        // this scanner flags: a bare enumerator and a commit hash.
         for hit in [
             ["// see TASK", "-118 for why"].concat(),
             ["// see task", "-118 for why"].concat(),
@@ -1068,7 +1068,7 @@ mod tests {
                     .iter()
                     .map(|function| format!(
                         "{}:{}",
-                        crate_relative(root, &function.path),
+                        source_scan::relative_to(root, &function.path),
                         function.line
                     ))
                     .collect::<Vec<_>>()
@@ -1100,7 +1100,7 @@ mod tests {
         let resolved = |module: Module| {
             resolve(&tmp.path, module, "mover").map(|function| {
                 (
-                    crate_relative(&tmp.path, &function.path),
+                    source_scan::relative_to(&tmp.path, &function.path),
                     function.line,
                     function.text,
                 )
@@ -1509,7 +1509,7 @@ mod tests {
                     .map(|(_, sink)| *sink)
                     .collect();
                 let lines = source_scan::production_code(path);
-                let (file_hits, defined) = scan(&crate_relative(root, path), &lines, &sinks);
+                let (file_hits, defined) = scan(&source_scan::crate_relative(path), &lines, &sinks);
                 hits.extend(file_hits);
                 found.extend(defined);
             }
@@ -1701,7 +1701,11 @@ mod tests {
                     )];
                 }
             };
-            let at = format!("{}:{}", crate_relative(root, &function.path), function.line);
+            let at = format!(
+                "{}:{}",
+                source_scan::relative_to(root, &function.path),
+                function.line
+            );
             let body = function.text.as_str();
             let mut faults = Vec::new();
             for call in RESPELLERS {
@@ -1895,7 +1899,7 @@ mod tests {
             if source_scan::is_test_file(&path) {
                 continue;
             }
-            let shown = crate_relative(root, &path);
+            let shown = source_scan::crate_relative(&path);
             let source = std::fs::read_to_string(&path).unwrap();
             let lines = source_scan::production_lines_with_docs(&source);
             definitions += lines

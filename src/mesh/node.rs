@@ -9978,14 +9978,11 @@ mod tests {
     /// is not counted.
     #[test]
     fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
-        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("mesh");
         let code = node_module_code();
 
         let mut blocks = Vec::new();
         for (path, lines) in &code {
-            let shown = path.strip_prefix(&mesh).unwrap_or(path).display();
+            let shown = source_scan::crate_relative(path);
             let source = lines.join("\n");
             let declaration = "struct BodyDedup {";
             for (declared, _) in source.match_indices(declaration) {
@@ -9996,7 +9993,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("{shown}: the window's declaration closes"))
                     + "\n}".len();
                 let block = &source[block_start..block_end];
-                blocks.push((shown.to_string(), block.to_string()));
+                blocks.push((shown.clone(), block.to_string()));
             }
         }
         assert_eq!(
@@ -10036,7 +10033,7 @@ mod tests {
                 } else {
                     strays.push(format!(
                         "{}:{}: {}",
-                        path.strip_prefix(&mesh).unwrap_or(path).display(),
+                        source_scan::crate_relative(path),
                         index + 1,
                         line.trim()
                     ));

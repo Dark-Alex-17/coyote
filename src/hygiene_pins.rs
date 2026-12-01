@@ -1745,6 +1745,8 @@ fn undispatched_mesh_paths<'a>(
 fn an_undispatched_entry_covers_its_scope_wherever_the_literal_moves() {
     let tmp = TempDir::new("hygiene-undispatched-scope");
     let allowed: &[(&str, &str)] = &[("src/repl/mesh", "bogus")];
+    // Assembled so `every_mesh_path_a_string_literal_spells_is_dispatched` does not read
+    // this fixture as an undispatched path spelled in this file.
     let typed = [".", "mesh bogus"].concat();
     let literal = format!("const TYPED: &str = \"{typed}\";\n");
     let scan = |parts: &[&str]| {

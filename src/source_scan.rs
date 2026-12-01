@@ -85,6 +85,9 @@ pub(crate) fn production_lines(source: &str) -> Vec<String> {
 /// `production_lines` with the doc comments (`///`, `//!`, `/** */`, `/*! */`) kept in
 /// place, for a scan that holds rendered text to a rule: rustdoc and `clap` help are
 /// read by a user, a plain comment is not.
+/// A kept doc comment is copied verbatim, its quotes and raw strings not tokenized, so the
+/// output is for line scans only, never for `braced_body`, `attributes_start` or the
+/// function finders.
 pub(crate) fn production_lines_with_docs(source: &str) -> Vec<String> {
     production_from(source, Comments::KeepDocs).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -219,13 +222,14 @@ pub(crate) fn module_text(dir: &Path, name: &str) -> String {
 
 /// The one `fn name` with a body in the production code under `roots`. A name defined in
 /// several places is an error listing every candidate as `path:line`, so the caller
-/// narrows `roots` rather than scanning the wrong definition.
+/// narrows `roots` rather than scanning the wrong definition. The error prints each path
+/// as `crate_relative` does.
 pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, String> {
     let mut found = function_definitions_named(name, roots);
     let shown_roots = || {
         roots
             .iter()
-            .map(|root| root.display().to_string())
+            .map(|root| crate_relative(root))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -240,10 +244,28 @@ pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, S
             shown_roots(),
             found
                 .iter()
-                .map(|function| format!("{}:{}", function.path.display(), function.line))
+                .map(|function| format!("{}:{}", crate_relative(&function.path), function.line))
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
+    }
+}
+
+/// `path` relative to this crate's root, `/`-joined, as a failure message prints it. A
+/// path outside the crate is printed whole.
+pub(crate) fn crate_relative(path: &Path) -> String {
+    relative_to(Path::new(env!("CARGO_MANIFEST_DIR")), path)
+}
+
+/// `path` relative to `root`, `/`-joined. A path outside `root` is printed whole.
+pub(crate) fn relative_to(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(relative) => relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => path.display().to_string(),
     }
 }
 
@@ -1623,6 +1645,25 @@ mod tests {
         let real = functions_named("without_verbatim_disk", &[&crate_path("src/mesh")])
             .expect("defined once under src/mesh");
         assert!(real.path.ends_with("src/mesh/mod.rs"), "{real:?}");
+    }
+
+    #[test]
+    fn crate_relative_paths_are_slash_joined_and_outside_paths_print_whole() {
+        assert_eq!(
+            crate_relative(&crate_path("src").join("mesh").join("node.rs")),
+            "src/mesh/node.rs"
+        );
+        let outside = std::env::temp_dir().join("elsewhere.rs");
+        assert_eq!(crate_relative(&outside), outside.display().to_string());
+        assert_eq!(
+            relative_to(&outside, &outside.join("a").join("b.rs")),
+            "a/b.rs"
+        );
+        let error = functions_named("absent", &[&crate_path("src/mesh")]).unwrap_err();
+        assert_eq!(
+            error,
+            "no `fn absent` in the production code under src/mesh"
+        );
     }
 
     #[test]

@@ -252,13 +252,7 @@ mod tests {
         let mut unclassified = Vec::new();
         let mut classified = Vec::new();
         for path in source_scan::rust_files(&[&mesh]) {
-            let file = path
-                .strip_prefix(&mesh)
-                .unwrap()
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
+            let file = source_scan::relative_to(&mesh, &path);
             for (name, attributes) in declarations(&path) {
                 if !attributes.contains("Deserialize") {
                     continue;
@@ -293,10 +287,11 @@ mod tests {
         );
     }
 
-    /// Every `u64` `_VERSION` constant the mesh production code declares is a store
-    /// version pinned here, since `VersionProbe` reads a `u64`, or a wire schema version,
-    /// which `mesh::pins` holds with the wire constants. A new store's version cannot
-    /// ship unpinned.
+    /// Every `_VERSION` constant the mesh production code declares, of any type and
+    /// visibility, is a store version pinned here or a listed non-store constant: a wire
+    /// schema version, which `mesh::pins` holds with the wire constants, the protocol
+    /// version, or a name that only ends in the word. A new store's version cannot ship
+    /// unpinned.
     #[test]
     fn every_on_disk_store_version_is_pinned() {
         let versions = [
@@ -388,13 +383,22 @@ mod tests {
             );
         }
 
-        const WIRE_VERSIONS: [&str; 2] = ["PEER_WIRE_VERSION", "STATUS_CARD_VERSION"];
+        const NON_STORE_VERSIONS: [&str; 5] = [
+            "PEER_WIRE_VERSION",
+            "STATUS_CARD_VERSION",
+            "MESH_PROTOCOL_VERSION",
+            "PEER_PROTOCOL_VERSION",
+            "UNSUPPORTED_VERSION",
+        ];
         let declared_version = |line: &str| {
-            let rest = line.trim_start();
-            let rest = rest.strip_prefix("pub(crate) ").unwrap_or(rest);
-            let (name, ty) = rest.strip_prefix("const ")?.split_once(':')?;
-            (name.ends_with("_VERSION") && ty.trim_start().starts_with("u64"))
-                .then(|| name.to_string())
+            let mut words = line
+                .split_whitespace()
+                .skip_while(|word| word.starts_with("pub"));
+            if words.next() != Some("const") {
+                return None;
+            }
+            let name = words.next()?.split(':').next()?;
+            name.ends_with("_VERSION").then(|| name.to_string())
         };
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
@@ -406,26 +410,22 @@ mod tests {
                     continue;
                 };
                 let known = versions.iter().any(|(pinned, _, _)| *pinned == name)
-                    || WIRE_VERSIONS.contains(&name.as_str());
+                    || NON_STORE_VERSIONS.contains(&name.as_str());
                 if !known {
-                    let file = path
-                        .strip_prefix(&mesh)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    unpinned.push(format!("src/mesh/{file}:{} {name}", index + 1));
+                    let file = source_scan::crate_relative(&path);
+                    unpinned.push(format!("{file}:{} {name}", index + 1));
                 }
                 declared.push(name);
             }
         }
         assert!(
             unpinned.is_empty(),
-            "pin each store version here, or list a wire schema version in WIRE_VERSIONS: {unpinned:?}"
+            "pin each store version here, or list a non-store constant in NON_STORE_VERSIONS: {unpinned:?}"
         );
         let unseen: Vec<&str> = versions
             .iter()
             .map(|(name, _, _)| *name)
-            .chain(WIRE_VERSIONS)
+            .chain(NON_STORE_VERSIONS)
             .filter(|name| !declared.iter().any(|declared| declared == name))
             .collect();
         assert!(
