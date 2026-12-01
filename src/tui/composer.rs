@@ -1385,15 +1385,20 @@ mod tests {
     }
 
     /// A line past the marking limit, such as a pasted blob, is left
-    /// unmarked and its placeholders are searched only in view, so on a
-    /// single line of about 200 KB the markdown and placeholder passes
-    /// add less than half a frame to the text field's own draw. The text
-    /// field's wrapping of such a line is not this code's to bound.
+    /// unmarked, so on a single line of about 200 KB the markdown pass
+    /// and painting one placeholder add less than half a frame to the
+    /// text field's own draw, and the whole draw stays well under the
+    /// scheduler's budget. Both draws run the placeholder search, so the
+    /// difference cannot see its cost; the search over the view's window
+    /// is timed on its own against a ceiling a whole-line scan exceeds.
+    /// The text field's wrapping of such a line is not this code's to
+    /// bound.
     #[test]
     fn a_two_hundred_kilobyte_line_adds_little_to_the_draw() {
         let blob = MARKED_LINE.repeat(200 * 1024 / MARKED_LINE.len());
+        let text = format!("{blob} [Image #1]");
         let mut composer = Composer::new(CommandPrefix::Dot);
-        composer.set_text(&format!("{blob} [Image #1]"));
+        composer.set_text(&text);
         for motion in [CursorMove::Bottom, CursorMove::Top] {
             composer.textarea.move_cursor(motion);
             let plain = fastest_draw(&composer, false, 0);
@@ -1401,6 +1406,29 @@ mod tests {
             assert!(
                 marked.saturating_sub(plain) < crate::tui::events::MIN_FRAME_INTERVAL / 2,
                 "{motion:?}: plain {plain:?}, with the passes {marked:?}"
+            );
+            assert!(
+                marked < 50 * crate::tui::events::MIN_FRAME_INTERVAL,
+                "{motion:?}: the draw with the passes took {marked:?}"
+            );
+        }
+
+        let view = 80 * usize::from(MAX_ROWS);
+        for (from, to, found) in [(text.len() - view, text.len(), 1), (0, view, 0)] {
+            let fastest = (0..20)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let window = placeholder_window(&text, from, to);
+                    let spans = recorded_placeholder_indices(&text[window], 1).count();
+                    (started.elapsed(), spans)
+                })
+                .min()
+                .unwrap();
+            assert_eq!(fastest.1, found, "the window over {from}..{to}");
+            assert!(
+                fastest.0 < std::time::Duration::from_millis(2),
+                "searching the window over {from}..{to} took {:?}",
+                fastest.0
             );
         }
     }
