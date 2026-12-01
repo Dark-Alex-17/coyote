@@ -4229,7 +4229,7 @@ async fn send_request(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.",
+                "{}{} {REQUEST_UNREACHABLE_TAIL}",
                 unreachable_head(destination),
                 left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now())
             );
@@ -4304,6 +4304,8 @@ async fn send_request(
 
 pub(crate) const REQUEST_PROGRESS_FOR: &str = " for ";
 pub(crate) const REQUEST_PROGRESS_TAIL: &str = " path(s); Ctrl-C cancels...";
+pub(crate) const REQUEST_UNREACHABLE_TAIL: &str =
+    "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.";
 
 /// The line `.mesh files request` ends with. A grant names a path, so the line is printed
 /// byte for byte and its hints are rendered in `prefix` here.
@@ -6982,7 +6984,7 @@ async fn list_remote(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {LIST_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&record), SystemTime::now())
             );
@@ -7052,6 +7054,7 @@ async fn list_remote(
 
 pub(crate) const LIST_PROGRESS_TEMPLATE: &str =
     "Asking {named} which files it shares with you; Ctrl-C cancels...";
+pub(crate) const LIST_UNREACHABLE_TAIL: &str = "A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
 
 /// The session as a command this REPL suggests spells it: as the user typed it when that
 /// was a name the command takes as one word, else the short hash, so a hash typed in full

@@ -2260,6 +2260,16 @@ fn doc_drift_splices_follow_the_producers_order() {
             "\"{}{} {FETCH_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&record), SystemTime::now())",
         ),
         (
+            "send_request",
+            "the_messages_the_pages_quote_keep_their_wording",
+            "\"{}{} {REQUEST_UNREACHABLE_TAIL}\", unreachable_head(destination), left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now())",
+        ),
+        (
+            "list_remote",
+            "the_messages_the_pages_quote_keep_their_wording",
+            "\"{}{} {LIST_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&record), SystemTime::now())",
+        ),
+        (
             "fetch",
             "the_file_pages_quote_the_not_shared_sentences_and_the_local_answer",
             "NoticeText::from_template(FETCH_ANSWERED_LOCALLY_TEMPLATE, &[], &[(\"peer\", &named)],)",
