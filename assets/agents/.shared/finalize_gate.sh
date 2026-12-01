@@ -342,7 +342,7 @@ if jq -e '.status == "unavailable" or any(.items[]; .verdict == "timed_out" or .
   echo "finalize_gate.sh: no record was written: a step timed out or hit an infra failure, or the suite could not be judged" >&2
 elif [[ -n "$tree" ]]; then
   python3 "$shared/verify_record.py" write --root "$dir" --tier finalize --writer "$writer" \
-    --tree "$tree" --floor "$floor_sha" --baseline-mode "$BASE_MODE${BASE_SHA:+ at $BASE_SHA}" \
+    --tree "$tree" --floor "$floor_sha" --baseline-mode "$BASE_MODE${BASE_SHA:+ at $BASE_SHA}" --source finalize_gate \
     < <(jq -sc '.' "$results_file") >/dev/null 2>&1 ||
     echo "finalize_gate.sh: the finalize record could not be written" >&2
 else

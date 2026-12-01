@@ -3,10 +3,10 @@ set -uo pipefail
 
 # The step's finalize gate, with verify_format_lint and verify_build before
 # it: a finalize record for the worktree tree whose every test exited 0 is
-# reused instead of running the suite again, and a green run writes one, so
-# a final-tier review of the same tree reuses it too. A record green only
-# through pre-existing failures is not reused: this gate fails any suite
-# that exits non-zero.
+# reused instead of running the suite again. A record green only through
+# pre-existing failures is not reused: this gate fails any suite that exits
+# non-zero. It writes no record: a finalize record counts only when
+# .shared/finalize_gate.sh wrote it, and these step gates are not that gate.
 
 shared="$(dirname "$0")/../../.shared"
 # shellcheck disable=SC1091
@@ -56,7 +56,6 @@ if [[ -n "$tree" ]]; then
   fi
 fi
 
-started=$SECONDS
 exit_code=0
 output=$(cd "$project_dir" && run_gate "$cmd" 2>&1) || exit_code=$?
 if gate_infra_failure "$exit_code" <<<"$output"; then
@@ -64,26 +63,7 @@ if gate_infra_failure "$exit_code" <<<"$output"; then
   output=$(cd "$project_dir" && run_gate "$cmd" 2>&1) || exit_code=$?
 fi
 infra_line=$(gate_infra_failure_line "$exit_code" <<<"$output") || infra_line=''
-test_cmd=$cmd
 cmd=$(gate_ran "$cmd")
-
-# write_record stores the finalize record of this green run under the tree
-# taken before it, from the gate outputs already in the state.
-write_record() {
-  printf '%s' "$state" | RECORD_CMD=$test_cmd RECORD_SECS=$((SECONDS - started)) jq -c '
-    def gate($role; $text; $ok):
-      if ($text // "") | startswith("Ran: ")
-      then {role: $role, cmd: ($text | ltrimstr("Ran: ") | split("\n")[0]), exit: (if $ok then 0 else 1 end),
-            duration_s: 0, verdict: (if $ok then "green" else "red" end), note: "", tail: ""}
-      else {role: $role, cmd: "", exit: 0, duration_s: 0, verdict: "not_run", note: "the step gate did not run it", tail: ""}
-      end;
-    [gate("check"; .build_output; .build_ok != false),
-     gate("lint"; .lint_output; .lint_ok != false),
-     {role: "test", cmd: env.RECORD_CMD, exit: 0, duration_s: (env.RECORD_SECS | tonumber), verdict: "green", note: "", tail: ""}]' |
-    python3 "$shared/verify_record.py" write --root "$project_dir" --tier finalize --writer step-runner \
-      --tree "$tree" >/dev/null 2>&1 ||
-    echo "verify_tests.sh: the finalize record could not be written" >&2
-}
 
 # Transcript goes to jq on stdin, not as an argument — a single argv string is
 # capped at 128 KiB on Linux (MAX_ARG_STRLEN) and a green `cargo test --all`
@@ -100,7 +80,6 @@ if [[ -n "$infra_line" ]]; then
       "_next": "end_failure"
     }'
 elif (( exit_code == 0 )); then
-  [[ -n "$tree" ]] && write_record
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \
     '{

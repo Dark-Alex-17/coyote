@@ -319,7 +319,8 @@ in the run's verification, and is forwarded to the adversary lane through
   full suite under the build_lock prefix, each killed after 3300s), which writes the
   record. A record that decides nothing (a step timed out, or the suite could
   not be judged) is a miss, and so is one that accepted pre-existing failures
-  against another base than `baseline_floor`. The verdict gate then needs a
+  against another base than `baseline_floor`, and one the finalize gate did
+  not write. The verdict gate then needs a
   green record for the recorded tree:
   otherwise it blocks with a `FULL-SUITE RECORD MISSING|RED|UNAVAILABLE:
   <detail>` line and a BLOCKED `full-suite` row, even when every lane is

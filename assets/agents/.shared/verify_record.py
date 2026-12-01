@@ -12,12 +12,15 @@ because the key is content, not a branch or a HEAD.
 A finalize record that decides nothing (a result timed out, the suite did
 not run, or the finalize gate could not classify a red suite) reads as
 missing, so a caller runs the gate again instead of trusting or failing on
-it.
+it. So does a finalize record the finalize gate did not write: only that
+gate runs fmt, check, lint and the suite together, so another writer's rows
+cannot vouch for the tree.
 
 CLI:
   verify_record.py tree [--root DIR]
   verify_record.py write --root DIR --tier round|finalize --writer NAME
-                         [--tree ID] [--floor SHA] [--baseline-mode MODE] < results.json
+                         [--tree ID] [--floor SHA] [--baseline-mode MODE]
+                         [--source NAME] < results.json
   verify_record.py lookup --root DIR --tier round|finalize [--exclude DIR]...
 """
 
@@ -37,6 +40,7 @@ TREE_SECS = 40
 SCAN_LIMIT = 50
 PASSING = ("green", "pre-existing", "not_run")
 UNCLASSIFIED_NOTE = "not classified:"
+FINALIZE_SOURCE = "finalize_gate"
 
 
 def _git(root, *args, env=None):
@@ -109,10 +113,11 @@ def record_path(root, tree, tier, rel=None):
     return os.path.join(store_dir(root), f"{tree}-{_sha16(rel)}-{tier}.json")
 
 
-def write(root, tier, results, writer, baseline_mode="", tree=None, floor=""):
+def write(root, tier, results, writer, baseline_mode="", tree=None, floor="", source=""):
     """Stores the record of `results` for the worktree tree (or `tree`) and returns its path.
 
-    `floor` is the commit the writer measured the change from, empty when it had none."""
+    `floor` is the commit the writer measured the change from, empty when it had none.
+    `source` names the gate that produced `results`; see FINALIZE_SOURCE."""
     if tier not in TIERS:
         raise ValueError(f"unknown tier {tier!r}")
     tree = tree or worktree_tree(root)
@@ -133,6 +138,7 @@ def write(root, tier, results, writer, baseline_mode="", tree=None, floor=""):
         "writer": writer,
         "baseline_mode": baseline_mode,
         "floor": floor,
+        "source": source,
         "results": results,
     }
     path = record_path(root, tree, tier, rel)
@@ -174,9 +180,12 @@ def is_green(record, tier):
 
 
 def decides(record, tier):
-    """False for a finalize record whose results cannot say whether the suite passed."""
+    """False for a finalize record the finalize gate did not write, or whose
+    results cannot say whether the suite passed."""
     if tier != "finalize":
         return True
+    if record.get("source") != FINALIZE_SOURCE:
+        return False
     results = [r for r in record.get("results") or [] if isinstance(r, dict)]
     tests = [r for r in results if r.get("role") == "test"]
     if not tests or any(r.get("verdict") == "timed_out" for r in results):
@@ -253,6 +262,7 @@ def main(argv=None):
     p_write.add_argument("--tree", default="")
     p_write.add_argument("--baseline-mode", default="")
     p_write.add_argument("--floor", default="")
+    p_write.add_argument("--source", default="")
     p_lookup = sub.add_parser("lookup")
     p_lookup.add_argument("--root", required=True)
     p_lookup.add_argument("--tier", required=True, choices=TIERS)
@@ -268,7 +278,8 @@ def main(argv=None):
         return 0
     if args.action == "write":
         results = json.load(sys.stdin)
-        print(write(args.root, args.tier, results, args.writer, args.baseline_mode, args.tree or None, args.floor))
+        tree = args.tree or None
+        print(write(args.root, args.tier, results, args.writer, args.baseline_mode, tree, args.floor, args.source))
         return 0
     path, record = lookup(args.root, args.tier, args.exclude)
     if record is None:

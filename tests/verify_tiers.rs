@@ -447,20 +447,22 @@ fn record_cli(args: &[&str], stdin: &str) -> std::process::Output {
 }
 
 /// Writes the `tier` record of `results` for the tree of `dir` through the
-/// CLI the gates use and returns its path.
+/// CLI the gates use and returns its path. A finalize record is stamped as
+/// the finalize gate's, the only writer whose finalize records count.
 fn write_record(dir: &Path, tier: &str, results: &Value) -> String {
-    let output = record_cli(
-        &[
-            "write",
-            "--root",
-            path_str(dir),
-            "--tier",
-            tier,
-            "--writer",
-            "verify-tiers",
-        ],
-        &results.to_string(),
-    );
+    let mut args = vec![
+        "write",
+        "--root",
+        path_str(dir),
+        "--tier",
+        tier,
+        "--writer",
+        "verify-tiers",
+    ];
+    if tier == "finalize" {
+        args.extend(["--source", FINALIZE_SOURCE]);
+    }
+    let output = record_cli(&args, &results.to_string());
     assert!(
         output.status.success(),
         "verify_record.py write exited {:?}\nstderr: {}",
@@ -500,6 +502,7 @@ fn record_py(expr: &str, path: &str, tier: &str) -> Value {
 
 const IS_GREEN: &str = "r.is_green(json.load(open(path)), tier)";
 const READ: &str = "r._read(path, tier)";
+const FINALIZE_SOURCE: &str = "finalize_gate";
 
 fn result_item(role: &str, verdict: &str) -> Value {
     json!({
@@ -2407,6 +2410,45 @@ fn finalize_record_without_a_passing_test_result_is_not_green() {
     assert_eq!(record_py(IS_GREEN, &path, "finalize"), json!(true));
 }
 
+/// A finalize record another writer stored reads as missing even when every
+/// row is green: only the finalize gate runs fmt, check, lint and the suite
+/// on one tree, so only its records can be reused or cited.
+#[test]
+fn finalize_record_counts_only_when_the_finalize_gate_wrote_it() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-source");
+    let dir = committed(&root.0);
+    let rows: Vec<Value> = ["fmt", "check", "lint", "test"]
+        .into_iter()
+        .map(|role| result_item(role, "green"))
+        .collect();
+    let rows = json!(rows);
+    let base = [
+        "write",
+        "--root",
+        path_str(&dir),
+        "--tier",
+        "finalize",
+        "--writer",
+        "step-runner",
+    ];
+    for extra in [&[][..], &["--source", "step-runner"][..]] {
+        let args: Vec<&str> = base.iter().chain(extra).copied().collect();
+        let output = record_cli(&args, &rows.to_string());
+        assert!(output.status.success(), "{output:?}");
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let lookup = lookup_record(&dir, "finalize");
+        assert_eq!(str_field(&lookup, "status"), "missing", "{extra:?}: {lookup}");
+        assert_eq!(record_py(IS_GREEN, &path, "finalize"), json!(false), "{extra:?}");
+    }
+
+    let path = write_record(&dir, "finalize", &rows);
+    assert_eq!(str_field(&lookup_record(&dir, "finalize"), "status"), "green");
+    assert_eq!(record_py(IS_GREEN, &path, "finalize"), json!(true));
+}
+
 /// A round record that ran nothing is not green.
 #[test]
 fn round_record_with_no_results_is_not_green() {
@@ -3105,7 +3147,8 @@ fn agent_graph(rel: &str) -> serde_yaml::Value {
     serde_yaml::from_str(&fs::read_to_string(asset(rel)).unwrap()).unwrap()
 }
 
-/// Writes the finalize record of the worktree tree of `dir` holding `results`.
+/// Writes the finalize record of the worktree tree of `dir` holding
+/// `results`, stamped as the finalize gate's.
 fn write_finalize(dir: &Path, results: Value) {
     write_finalize_with_floor(dir, results, "");
 }
@@ -3125,6 +3168,8 @@ fn write_finalize_with_floor(dir: &Path, results: Value, floor: &str) {
             "verify-tiers",
             "--floor",
             floor,
+            "--source",
+            FINALIZE_SOURCE,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -4101,31 +4146,13 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
         "{first}"
     );
     assert_eq!(lines(&runs).len(), 1);
-    let lookup = finalize_lookup(&dir);
-    assert_eq!(str_field(&lookup, "status"), "green", "{lookup}");
-    let record = &lookup["record"];
-    assert_eq!(str_field(record, "writer"), "step-runner", "{lookup}");
-    let results: Vec<(&str, &str, &str)> = record["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            (
-                str_field(r, "role"),
-                str_field(r, "cmd"),
-                str_field(r, "verdict"),
-            )
-        })
-        .collect();
     assert_eq!(
-        results,
-        [
-            ("check", "make check", "green"),
-            ("lint", "", "not_run"),
-            ("test", suite.as_str(), "green"),
-        ]
+        stored_records(&dir),
+        0,
+        "the step gates must write no finalize record"
     );
 
+    write_finalize(&dir, test_result(&suite, 0, "green", ""));
     let second = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &suite)]);
     assert_eq!(second["tests_ok"], Value::Bool(true), "{second}");
     assert_eq!(str_field(&second, "_next"), "debt_scan", "{second}");

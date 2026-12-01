@@ -215,11 +215,9 @@ fail any red suite, so they never need that base, and a job holding
 green with exit 0 instead of running the suite again, saying so in
 `tests_output`. A record green only because its failures matched the base
 suite is not reused, since this gate fails any suite that exits non-zero.
-After a green run it writes one
-holding the build and lint gates that preceded it and the suite, so a
-final-tier review-gauntlet on the same tree reuses it too. A red run writes
-nothing: this gate compares no base suite, so its reds are not finalize
-results. `STEP_COMPLETE` reports `Tests: passed (full suite and lint at the
+It writes no record: a finalize record counts only when
+`.shared/finalize_gate.sh` wrote it, since only that gate runs fmt, check,
+lint and the suite together on one tree. `STEP_COMPLETE` reports `Tests: passed (full suite and lint at the
 step gate; the coder ran targeted and impacted tests per lap)`.
 
 ## Tuning
