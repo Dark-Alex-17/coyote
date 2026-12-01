@@ -11068,7 +11068,7 @@ mod mesh_docs {
         let end = lines[start + 1..]
             .iter()
             .position(|line| line.starts_with("## "))
-            .map_or(lines.len(), |offset| start + offset);
+            .map_or(lines.len(), |offset| start + offset + 1);
         start + 1..=end
     }
 
@@ -11145,6 +11145,21 @@ mod mesh_docs {
             }
         }
         hits
+    }
+
+    #[test]
+    fn a_section_runs_through_the_line_before_the_next_heading() {
+        let page = "intro\n## First\nbody\nlast body\n## Second\ntail\n";
+        assert_eq!(section_lines("fixture", page, "## First"), 2..=4);
+        assert_eq!(section_lines("fixture", page, "## Second"), 5..=6);
+        let prose = labelled_prose("fixture", page);
+        let first = section_lines("fixture", page, "## First");
+        let kept: Vec<&str> = prose
+            .iter()
+            .filter(|(_, line, _)| first.contains(line))
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(kept, ["## First", "body", "last body"]);
     }
 
     #[test]
