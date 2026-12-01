@@ -7,6 +7,7 @@
 //! look.
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::path::Path;
 
 /// The `version` field alone. Read first so a store from another layout is refused by its
@@ -89,6 +90,90 @@ pub(crate) fn unversioned_refusal(
         unversioned_cause(expected),
         remedy.sentence()
     )
+}
+
+/// The syntax a store's document is written in.
+#[derive(Clone, Copy)]
+pub(crate) enum Format {
+    Json,
+}
+
+/// `bytes` as a `T` in `format`; the error is the parser's own text. JSON is read from the
+/// bytes, not a `str`, so a file that is not UTF-8 fails where the parser finds it.
+pub(crate) fn parse_document<T: DeserializeOwned>(
+    bytes: &[u8],
+    format: Format,
+) -> Result<T, String> {
+    match format {
+        Format::Json => serde_json::from_slice(bytes).map_err(|err| err.to_string()),
+    }
+}
+
+/// One whole-file store: the nouns its text names it by, the version this build writes and
+/// what the person can do about a file it refuses.
+#[derive(Clone, Copy)]
+pub(crate) struct Store {
+    /// The subject of a refusal, "Mesh {store} '<path>'".
+    pub store: &'static str,
+    /// What a document of this store is, "is not a version-N {record}".
+    pub record: &'static str,
+    pub version: u64,
+    pub remedy: Remedy,
+}
+
+/// Why `Store::decode_versioned` gave no document. Each store decides what a case costs:
+/// a refusal, or setting the file aside.
+pub(crate) enum Undecoded {
+    /// The `version` field could not be read; the parser's error.
+    Unversioned(String),
+    /// A readable version other than the one this build writes.
+    Version(u64),
+    /// This build's version, but not this build's shape; the parser's error.
+    Malformed(String),
+}
+
+impl Store {
+    /// Reads the version alone first, so a document from another layout is refused by its
+    /// version rather than by whatever field that layout added or dropped, then the whole
+    /// document.
+    pub(crate) fn decode_versioned<T: DeserializeOwned>(
+        &self,
+        bytes: &[u8],
+        format: Format,
+    ) -> Result<T, Undecoded> {
+        let probe: VersionProbe = parse_document(bytes, format).map_err(Undecoded::Unversioned)?;
+        if probe.version != self.version {
+            return Err(Undecoded::Version(probe.version));
+        }
+        parse_document(bytes, format).map_err(Undecoded::Malformed)
+    }
+
+    pub(crate) fn version_refusal(&self, path: &Path, line: Option<usize>, found: u64) -> String {
+        version_refusal(self.store, path, line, found, self.version, self.remedy)
+    }
+
+    pub(crate) fn unversioned_cause(&self) -> String {
+        unversioned_cause(self.version)
+    }
+
+    pub(crate) fn unversioned_refusal(&self, path: &Path, line: Option<usize>) -> String {
+        unversioned_refusal(self.store, path, line, self.version, self.remedy)
+    }
+
+    /// The predicate for a document of this build's version that does not parse, whether
+    /// the store refuses it or sets the file aside with this as its cause.
+    pub(crate) fn not_this_version(&self, err: &str) -> String {
+        format!("is not a version-{} {}: {err}", self.version, self.record)
+    }
+
+    pub(crate) fn malformed_refusal(&self, path: &Path, line: Option<usize>, err: &str) -> String {
+        format!(
+            "{} {}. {}",
+            subject(self.store, path, line),
+            self.not_this_version(err),
+            self.remedy.sentence()
+        )
+    }
 }
 
 /// Every type serde reads from a mesh store, by file. A type missing here is one the

@@ -2,7 +2,7 @@
 //! instance in `<cache_dir>/mesh/card-refusals-<instance_id>.json` so the stop on the
 //! fetch outlasts a restart.
 
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::sent_threads::SENT_THREADS_MAX_ENTRIES;
 use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
 
@@ -14,6 +14,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) const CARD_REFUSALS_VERSION: u64 = 1;
+
+const CARD_REFUSALS_STORE: Store = Store {
+    store: "card-refusal list",
+    record: "card-refusal list",
+    version: CARD_REFUSALS_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// Upper bound on the sessions held as refusing, the same as on the remembered threads;
 /// past it the oldest stop goes first.
@@ -112,35 +119,20 @@ pub(crate) fn load_card_refusals(path: &Path) -> Result<CardRefusals> {
         Err(err) => bail!(
             "Mesh card-refusal list '{}' could not be read: {err}. {}",
             path.display(),
-            Remedy::Cache.sentence()
+            CARD_REFUSALS_STORE.remedy.sentence()
         ),
     };
-    let probe: VersionProbe = serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow!(unversioned_refusal(
-            "card-refusal list",
-            path,
-            None,
-            CARD_REFUSALS_VERSION,
-            Remedy::Cache,
-        ))
-    })?;
-    if probe.version != CARD_REFUSALS_VERSION {
-        bail!(version_refusal(
-            "card-refusal list",
-            path,
-            None,
-            probe.version,
-            CARD_REFUSALS_VERSION,
-            Remedy::Cache
-        ));
-    }
-    let file: CardRefusalsFile = serde_json::from_slice(&bytes).map_err(|err| {
-        anyhow!(
-            "Mesh card-refusal list '{}' is not a version-{CARD_REFUSALS_VERSION} card-refusal list: {err}. {}",
-            path.display(),
-            Remedy::Cache.sentence()
-        )
-    })?;
+    let file: CardRefusalsFile = CARD_REFUSALS_STORE
+        .decode_versioned(&bytes, Format::Json)
+        .map_err(|undecoded| {
+            anyhow!(match undecoded {
+                Undecoded::Unversioned(_) => CARD_REFUSALS_STORE.unversioned_refusal(path, None),
+                Undecoded::Version(found) => CARD_REFUSALS_STORE.version_refusal(path, None, found),
+                Undecoded::Malformed(err) => {
+                    CARD_REFUSALS_STORE.malformed_refusal(path, None, &err)
+                }
+            })
+        })?;
     Ok(CardRefusals::from_oldest_first(file.refused))
 }
 

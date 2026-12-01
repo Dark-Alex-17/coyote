@@ -11,7 +11,7 @@ use crate::mesh::propagation::{
 };
 use crate::mesh::propagation_fetch::FetchError;
 use crate::mesh::request::{redact_hashes, short};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::write_atomically_owner_only;
 
 use anyhow::{Context, Result, bail};
@@ -38,6 +38,13 @@ pub(crate) const PROPAGATION_NODE_TABLE_MAX_ENTRIES: usize = 32;
 pub(crate) const PROPAGATION_NODE_TTL: Duration = Duration::from_secs(4 * 360 * 60);
 
 pub(crate) const PROPAGATION_NODE_TABLE_VERSION: u64 = 1;
+
+const PROPAGATION_NODE_TABLE_STORE: Store = Store {
+    store: "propagation node table",
+    record: "propagation node table",
+    version: PROPAGATION_NODE_TABLE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 pub(crate) const PROPAGATION_NODE_TABLE_FILE: &str = "propagation-nodes.json";
 /// The shortest gap between two rounds of path requests for the configured propagation
@@ -192,14 +199,9 @@ impl PropagationNodeTable {
         let stored = match fs::read(&path) {
             Ok(bytes) => match parse_node_file(&bytes) {
                 Ok(stored) => stored,
-                Err(NodeFileParse::Version(found)) => bail!(version_refusal(
-                    "propagation node table",
-                    &path,
-                    None,
-                    found,
-                    PROPAGATION_NODE_TABLE_VERSION,
-                    Remedy::Cache
-                )),
+                Err(NodeFileParse::Version(found)) => {
+                    bail!(PROPAGATION_NODE_TABLE_STORE.version_refusal(&path, None, found))
+                }
                 Err(NodeFileParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -595,23 +597,19 @@ impl ConfiguredPropagationNodes {
     }
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
 fn parse_node_file(bytes: &[u8]) -> Result<Vec<StoredNode>, NodeFileParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        NodeFileParse::Corrupt(format!(
-            "{}: {err}",
-            unversioned_cause(PROPAGATION_NODE_TABLE_VERSION)
-        ))
-    })?;
-    if probe.version != PROPAGATION_NODE_TABLE_VERSION {
-        return Err(NodeFileParse::Version(probe.version));
-    }
-    let file: PropagationNodeFile = serde_json::from_slice(bytes).map_err(|err| {
-        NodeFileParse::Corrupt(format!(
-            "is not a version-{PROPAGATION_NODE_TABLE_VERSION} propagation node table: {err}"
-        ))
-    })?;
+    let file: PropagationNodeFile = PROPAGATION_NODE_TABLE_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => NodeFileParse::Corrupt(format!(
+                "{}: {err}",
+                PROPAGATION_NODE_TABLE_STORE.unversioned_cause()
+            )),
+            Undecoded::Version(found) => NodeFileParse::Version(found),
+            Undecoded::Malformed(err) => {
+                NodeFileParse::Corrupt(PROPAGATION_NODE_TABLE_STORE.not_this_version(&err))
+            }
+        })?;
     Ok(file.nodes)
 }
 

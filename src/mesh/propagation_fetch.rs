@@ -16,7 +16,7 @@ use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, Deadline, MAX_REQUEST_PAYLOAD_BYTES, RefusalCode, RequestError, link_to,
     redact_hashes, request_on_link, short,
 };
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{IdentityStanding, TrustStore};
 use crate::mesh::{
     PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, parse_rfc3339, rfc3339_utc, write_atomically,
@@ -125,6 +125,13 @@ pub(crate) const MAX_SOURCE_ASKS_PER_FETCH: usize = 4;
 const SOURCE_ASK_HEADROOM: Duration = Duration::from_secs(1);
 
 pub(crate) const PROPAGATION_STORE_VERSION: u64 = 1;
+
+const PROPAGATION_STORE: Store = Store {
+    store: "propagation fetch state",
+    record: "propagation fetch state",
+    version: PROPAGATION_STORE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// The delivery stamp cost this node demands of a fetched message. It announces no
 /// delivery stamp cost, so nothing is demanded and the supplied value is only logged. The
@@ -319,14 +326,9 @@ impl fmt::Display for FetchError {
                 f,
                 "The propagation node answered the get request with something other than a list of message bodies: {reason}"
             ),
-            Self::StoreVersion { path, found } => f.write_str(&version_refusal(
-                "propagation fetch state",
-                path,
-                None,
-                *found,
-                PROPAGATION_STORE_VERSION,
-                Remedy::Cache,
-            )),
+            Self::StoreVersion { path, found } => {
+                f.write_str(&PROPAGATION_STORE.version_refusal(path, None, *found))
+            }
             Self::Store(reason) => {
                 write!(
                     f,
@@ -1111,23 +1113,18 @@ fn is_past_horizon(recorded_at: SystemTime, now: SystemTime) -> bool {
     now.duration_since(recorded_at).unwrap_or_default() >= DEDUP_HORIZON
 }
 
-/// Reads the version alone first so a file from a newer Coyote gets a precise refusal
-/// rather than an unknown-field error from whatever the newer layout added.
 fn parse_store_file(bytes: &[u8]) -> Result<Loaded, StoreParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        StoreParse::Corrupt(format!(
-            "{}: {err}",
-            unversioned_cause(PROPAGATION_STORE_VERSION)
-        ))
-    })?;
-    if probe.version != PROPAGATION_STORE_VERSION {
-        return Err(StoreParse::Version(probe.version));
-    }
-    let file: StoreFile = serde_json::from_slice(bytes).map_err(|err| {
-        StoreParse::Corrupt(format!(
-            "is not a version-{PROPAGATION_STORE_VERSION} propagation fetch state: {err}"
-        ))
-    })?;
+    let file: StoreFile = PROPAGATION_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                StoreParse::Corrupt(format!("{}: {err}", PROPAGATION_STORE.unversioned_cause()))
+            }
+            Undecoded::Version(found) => StoreParse::Version(found),
+            Undecoded::Malformed(err) => {
+                StoreParse::Corrupt(PROPAGATION_STORE.not_this_version(&err))
+            }
+        })?;
     let seen = file
         .seen
         .iter()
@@ -2051,6 +2048,7 @@ mod tests {
     use crate::mesh::pending::{InboundKind, InboundStore};
     use crate::mesh::propagation::{OutboundMessage, build_signed_message};
     use crate::mesh::request::{OriginName, request_frame};
+    use crate::mesh::schema::unversioned_cause;
     use crate::mesh::session_destination_name;
     use crate::mesh::test_support::{
         TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch,

@@ -2,7 +2,7 @@ use crate::mesh::announce::{HEARTBEAT_PERIOD_SECS, PEER_MISSED_HEARTBEATS_BEFORE
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::protocol::Compatibility;
 use crate::mesh::request::NAME_HASH_LEN;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{InstancePresence, PresenceRow};
 use crate::mesh::{decode_hex, destination_address, redact_hashes, short, write_atomically};
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
@@ -33,6 +33,13 @@ pub(crate) const PEER_TTL: Duration =
 pub(crate) const PEER_STALE_AFTER: Duration = Duration::from_secs(2 * HEARTBEAT_PERIOD_SECS);
 
 pub(crate) const PEER_TABLE_VERSION: u64 = 2;
+
+const PEER_TABLE_STORE: Store = Store {
+    store: "table of heard sessions",
+    record: "table of heard sessions",
+    version: PEER_TABLE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// How many of a row's latest announce blobs are remembered to know a replay by.
 const SEEN_ANNOUNCE_BLOBS: usize = 32;
@@ -360,14 +367,9 @@ impl PeerTable {
         let records = match fs::read(&path) {
             Ok(bytes) => match parse_peer_file(&bytes) {
                 Ok(records) => records,
-                Err(PeerFileParse::Version(found)) => bail!(version_refusal(
-                    "table of heard sessions",
-                    &path,
-                    None,
-                    found,
-                    PEER_TABLE_VERSION,
-                    Remedy::Cache
-                )),
+                Err(PeerFileParse::Version(found)) => {
+                    bail!(PEER_TABLE_STORE.version_refusal(&path, None, found))
+                }
                 Err(PeerFileParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -775,14 +777,9 @@ impl PeerTable {
         )?;
         let on_disk = match fs::read(&self.path).map(|bytes| parse_peer_file(&bytes)) {
             Ok(Ok(records)) => records,
-            Ok(Err(PeerFileParse::Version(found))) => bail!(version_refusal(
-                "table of heard sessions",
-                &self.path,
-                None,
-                found,
-                PEER_TABLE_VERSION,
-                Remedy::Cache
-            )),
+            Ok(Err(PeerFileParse::Version(found))) => {
+                bail!(PEER_TABLE_STORE.version_refusal(&self.path, None, found))
+            }
             Ok(Err(PeerFileParse::Corrupt(_))) | Err(_) => Vec::new(),
         };
         let mut marks_on_disk: BTreeMap<String, BTreeSet<String>> = on_disk
@@ -824,20 +821,18 @@ enum PeerFileParse {
     Corrupt(String),
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
 fn parse_peer_file(bytes: &[u8]) -> Result<Vec<PeerRecord>, PeerFileParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        PeerFileParse::Corrupt(format!("{}: {err}", unversioned_cause(PEER_TABLE_VERSION)))
-    })?;
-    if probe.version != PEER_TABLE_VERSION {
-        return Err(PeerFileParse::Version(probe.version));
-    }
-    let file: PeerTableFile = serde_json::from_slice(bytes).map_err(|err| {
-        PeerFileParse::Corrupt(format!(
-            "is not a version-{PEER_TABLE_VERSION} table of heard sessions: {err}"
-        ))
-    })?;
+    let file: PeerTableFile = PEER_TABLE_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                PeerFileParse::Corrupt(format!("{}: {err}", PEER_TABLE_STORE.unversioned_cause()))
+            }
+            Undecoded::Version(found) => PeerFileParse::Version(found),
+            Undecoded::Malformed(err) => {
+                PeerFileParse::Corrupt(PEER_TABLE_STORE.not_this_version(&err))
+            }
+        })?;
     Ok(file.peers)
 }
 
@@ -1042,6 +1037,7 @@ mod tests {
     use super::super::test_support::{TempDir, siblings_of, t_epoch};
     use super::*;
     use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
+    use crate::mesh::schema::unversioned_cause;
     use crate::testing::{install_log_collector, warn_snapshot};
 
     fn sighting(hash: &str, name: Option<&str>) -> PeerSighting {
