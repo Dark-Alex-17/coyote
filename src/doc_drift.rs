@@ -292,11 +292,10 @@ mod source_reads {
 
     /// The definitions of `fn name` in `path` whose `fn` line is indented by `indent`
     /// spaces, in file order.
-    fn definitions_at(path: &str, name: &str, indent: usize) -> Vec<String> {
+    fn definitions_at(path: &str, name: &str, indent: usize) -> Vec<source_scan::Function> {
         source_scan::function_definitions_named(name, &[&repo_root().join(path)])
             .into_iter()
-            .map(|function| function.text)
-            .filter(|text| text.bytes().take_while(|b| *b == b' ').count() == indent)
+            .filter(|function| function.text.bytes().take_while(|b| *b == b' ').count() == indent)
             .collect()
     }
 
@@ -310,18 +309,36 @@ mod source_reads {
             1,
             "{path} does not declare exactly one free `fn {name}`"
         );
-        found.remove(0)
+        found.remove(0).text
     }
 
     /// The source of the method `name` in `path`, declared one level inside an `impl`: the
-    /// first `fn name` whose line is indented by exactly four spaces, through its closing
+    /// one `fn name` whose line is indented by exactly four spaces, through its closing
     /// brace, so a free function or a nested helper of the same name is never mistaken
-    /// for it.
+    /// for it. Two such methods, in different impls, fail rather than one being picked.
     pub(super) fn method_body(path: &str, name: &str) -> String {
+        let mut found = definitions_at(path, name, 4);
+        if found.is_empty() {
+            panic!("no `fn {name}` indented by four spaces in {path}");
+        }
+        let candidates: Vec<String> = found
+            .iter()
+            .map(|function| format!("{path}:{}", function.line))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "{path} declares more than one method `fn {name}`: {candidates:?}"
+        );
+        found.remove(0).text
+    }
+
+    /// Every method `name` in `path`, as `method_body` reads one, in file order.
+    pub(super) fn method_bodies(path: &str, name: &str) -> Vec<String> {
         definitions_at(path, name, 4)
             .into_iter()
-            .next()
-            .unwrap_or_else(|| panic!("no `fn {name}` indented by four spaces in {path}"))
+            .map(|function| function.text)
+            .collect()
     }
 
     /// The production code of `path`, comments and test modules gone and raw strings read
@@ -345,6 +362,8 @@ mod source_reads {
         let start = source
             .find(&head)
             .unwrap_or_else(|| panic!("{label} does not define const {name}"));
+        // Only one line declares `const NAME: `, so the match above is on that line.
+        const_line(label, source, name);
         let end = source[start..]
             // Anchored at the line end: a value that opens with `;` puts `";` at its start.
             .find("\";\n")
@@ -558,7 +577,9 @@ mod source_reads {
                 && free.contains("let dest8 = short(destination);"),
             "{free}"
         );
-        let method = method_body("src/mesh/request/error.rs", "named_peer");
+        let methods = method_bodies("src/mesh/request/error.rs", "named_peer");
+        assert_eq!(methods.len(), 2, "{methods:?}");
+        let method = &methods[0];
         assert!(
             method.starts_with("    fn named_peer(&self)")
                 && method.ends_with("\n    }")
@@ -581,6 +602,12 @@ mod source_reads {
     #[should_panic(expected = "no `fn hash_after` indented by four spaces")]
     fn method_body_refuses_a_free_function() {
         method_body("src/mesh/people.rs", "hash_after");
+    }
+
+    #[test]
+    #[should_panic(expected = "declares more than one method `fn named_peer`")]
+    fn method_body_refuses_a_name_two_impls_declare() {
+        method_body("src/mesh/request/error.rs", "named_peer");
     }
 
     #[test]
@@ -626,6 +653,16 @@ mod source_reads {
     #[should_panic(expected = "fixture does not define const C")]
     fn const_str_refuses_a_const_the_source_lacks() {
         const_str_in("fixture", "const A: &str = \"a\";\n", "C");
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture does not declare exactly one const A")]
+    fn const_str_refuses_a_second_declaration_of_the_name() {
+        const_str_in(
+            "fixture",
+            "const A: &str = \"a\";\n#[cfg(test)]\nmod tests {\n    const A: &str = \"b\";\n}\n",
+            "A",
+        );
     }
 
     #[test]
