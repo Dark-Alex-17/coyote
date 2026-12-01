@@ -4479,6 +4479,7 @@ mod tests {
             (TYPING, sorted(&one_line_draft)),
             (MULTI_LINE, sorted(&composer)),
             (INPUT, sorted(&always)),
+            (OVERFLOW_INPUT, sorted(&always)),
             (CUSTOM_FIELD, sorted(&always)),
         ];
         for (ctx, expected) in cases {
