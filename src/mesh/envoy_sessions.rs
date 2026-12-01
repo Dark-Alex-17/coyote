@@ -13,9 +13,7 @@
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{ExistingInstanceLock, InstanceLock};
-use crate::mesh::schema::{
-    Format, Remedy, VersionProbe, parse_document, unversioned_refusal, version_refusal,
-};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
@@ -39,6 +37,21 @@ pub(crate) const ENVOY_SESSION_VERSION: u64 = 1;
 pub(crate) const ENVOY_SESSION_INDEX_VERSION: u64 = 1;
 
 const STORE_NAME: &str = "envoy memory";
+
+const ENVOY_SESSION_STORE: Store = Store {
+    store: STORE_NAME,
+    record: "envoy memory record",
+    version: ENVOY_SESSION_VERSION,
+    remedy: Remedy::Cache,
+};
+
+const ENVOY_SESSION_INDEX_STORE: Store = Store {
+    store: STORE_NAME,
+    record: "envoy memory index",
+    version: ENVOY_SESSION_INDEX_VERSION,
+    remedy: Remedy::Cache,
+};
+
 const INDEX_FILE: &str = "index.json";
 const RECORD_EXTENSION: &str = "yaml";
 
@@ -1280,16 +1293,15 @@ impl EnvoySessions {
     }
 
     fn read_index(&self) -> Result<EnvoySessionIndex, EnvoyMemoryError> {
-        Ok(read_versioned(
-            &self.index_path(),
-            Format::Json,
-            ENVOY_SESSION_INDEX_VERSION,
-        )?
-        .unwrap_or(EnvoySessionIndex {
-            version: ENVOY_SESSION_INDEX_VERSION,
-            entries: Vec::new(),
-            store_last_used: None,
-        }))
+        Ok(
+            read_versioned(&self.index_path(), Format::Json, ENVOY_SESSION_INDEX_STORE)?.unwrap_or(
+                EnvoySessionIndex {
+                    version: ENVOY_SESSION_INDEX_VERSION,
+                    entries: Vec::new(),
+                    store_last_used: None,
+                },
+            ),
+        )
     }
 
     fn write_index(&self, index: &EnvoySessionIndex) -> Result<(), EnvoyMemoryError> {
@@ -1302,7 +1314,7 @@ impl EnvoySessions {
     }
 
     fn read_record(&self, key: &str) -> Result<Option<EnvoySessionFile>, EnvoyMemoryError> {
-        read_versioned(&self.record_path(key), Format::Yaml, ENVOY_SESSION_VERSION)
+        read_versioned(&self.record_path(key), Format::Yaml, ENVOY_SESSION_STORE)
     }
 
     fn write_record(&self, key: &str, record: &EnvoySessionFile) -> Result<(), EnvoyMemoryError> {
@@ -1542,15 +1554,15 @@ fn create_dirs_owner_only(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-/// One whole-file document of `expected` version, or `None` when the file is not there.
-/// The version is read on its own first so a file from a newer Coyote is named as such
-/// rather than failing on whatever field the newer layout added; the document is then
-/// read whole and refused on any field this build does not know. Nothing is moved aside
-/// or migrated: a refused file stays where it is.
+/// One whole-file document of `store`, or `None` when the file is not there. The version
+/// is judged before the shape, so a file from a newer Coyote is named as such rather than
+/// failing on whatever field the newer layout added; the document is refused on any
+/// field this build does not know. Nothing is moved aside or migrated: a refused file
+/// stays where it is.
 fn read_versioned<T: DeserializeOwned>(
     path: &Path,
     format: Format,
-    expected: u64,
+    store: Store,
 ) -> Result<Option<T>, EnvoyMemoryError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -1562,23 +1574,21 @@ fn read_versioned<T: DeserializeOwned>(
             });
         }
     };
-    let probe: VersionProbe =
-        parse_document(text.as_bytes(), format).map_err(|_| EnvoyMemoryError::Unversioned {
-            path: path.to_path_buf(),
-            expected,
-        })?;
-    if probe.version != expected {
-        return Err(EnvoyMemoryError::Version {
-            path: path.to_path_buf(),
-            found: probe.version,
-            expected,
-        });
-    }
-    parse_document(text.as_bytes(), format)
+    store
+        .decode_versioned(text.as_bytes(), format)
         .map(Some)
-        .map_err(|cause| EnvoyMemoryError::NotARecord {
-            path: path.to_path_buf(),
-            cause,
+        .map_err(|undecoded| {
+            let path = path.to_path_buf();
+            let expected = store.version;
+            match undecoded {
+                Undecoded::Unversioned(_) => EnvoyMemoryError::Unversioned { path, expected },
+                Undecoded::Version(found) => EnvoyMemoryError::Version {
+                    path,
+                    found,
+                    expected,
+                },
+                Undecoded::Malformed(cause) => EnvoyMemoryError::NotARecord { path, cause },
+            }
         })
 }
 
@@ -4058,6 +4068,130 @@ mod tests {
         assert_eq!(
             refusal_naming(&store, &path),
             "Mesh envoy memory '{path}' is not a record this Coyote reads: unknown field `added_later`, expected one of `version`, `entries`, `store_last_used` at line 1 column 295. It is cache: move the file aside to start fresh."
+        );
+    }
+
+    /// The refusal a load gives once the file `file` names in a planted store holds
+    /// `bytes`, `{path}` standing for that file; the file is left as it was.
+    fn planted_refusal(
+        tag: &str,
+        file: impl Fn(&EnvoySessions) -> PathBuf,
+        bytes: &[u8],
+    ) -> String {
+        let (_tmp, store) = planted_store(tag);
+        let path = file(&store);
+        fs::write(&path, bytes).unwrap();
+        let err = refusal_naming(&store, &path);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        err
+    }
+
+    const UNVERSIONED: &str = "Mesh envoy memory '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1. It is cache: move the file aside to start fresh.";
+    const OLDER: &str = "Mesh envoy memory '{path}' is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. It is cache: move the file aside to start fresh.";
+    const NEWER: &str = "Mesh envoy memory '{path}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.";
+    const NOT_UTF8: &str = "Mesh envoy memory '{path}' could not be read or written: stream did not contain valid UTF-8";
+
+    #[test]
+    fn each_record_refusal_reads_in_full() {
+        let record = |store: &EnvoySessions| record_path(store, IDENTITY_A, "thread-one");
+        for (tag, bytes, expected) in [
+            ("envoy-record-full-empty", b"".as_slice(), UNVERSIONED),
+            (
+                "envoy-record-full-unversioned",
+                b"identity: x\n",
+                UNVERSIONED,
+            ),
+            ("envoy-record-full-garbage", b"version: [\n", UNVERSIONED),
+            ("envoy-record-full-older", b"version: 0\n", OLDER),
+            (
+                "envoy-record-full-newer",
+                b"version: 2\nfuture_field: 1\n",
+                NEWER,
+            ),
+            (
+                "envoy-record-full-missing-field",
+                b"version: 1\n",
+                "Mesh envoy memory '{path}' is not a record this Coyote reads: missing field `identity`. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "envoy-record-full-not-utf8",
+                b"version: 1\n# \xff\n",
+                NOT_UTF8,
+            ),
+        ] {
+            assert_eq!(planted_refusal(tag, record, bytes), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn each_index_refusal_reads_in_full() {
+        let index = |store: &EnvoySessions| store.index_path();
+        for (tag, bytes, expected) in [
+            ("envoy-index-full-empty", b"".as_slice(), UNVERSIONED),
+            (
+                "envoy-index-full-unversioned",
+                br#"{"entries": []}"#,
+                UNVERSIONED,
+            ),
+            ("envoy-index-full-garbage", b"{not json", UNVERSIONED),
+            ("envoy-index-full-older", br#"{"version": 0}"#, OLDER),
+            (
+                "envoy-index-full-newer",
+                br#"{"version": 2, "later": true}"#,
+                NEWER,
+            ),
+            (
+                "envoy-index-full-missing-field",
+                br#"{"version": 1}"#,
+                "Mesh envoy memory '{path}' is not a record this Coyote reads: missing field `entries` at line 1 column 14. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "envoy-index-full-not-utf8",
+                b"{\"version\": 1, \"entries\": [\"\xff\"]}",
+                NOT_UTF8,
+            ),
+        ] {
+            assert_eq!(planted_refusal(tag, index, bytes), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_names_the_error() {
+        let (_tmp, store) = planted_store("envoy-record-full-unreadable");
+        let path = record_path(&store, IDENTITY_A, "thread-one");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read_to_string(&path).unwrap_err();
+
+        assert_eq!(
+            refusal_naming(&store, &path),
+            format!("Mesh envoy memory '{{path}}' could not be read or written: {cause}")
+        );
+        assert!(path.is_dir(), "the path is left as it was");
+    }
+
+    #[test]
+    fn a_missing_record_or_index_loads_nothing() {
+        let (_tmp, store) = planted_store("envoy-record-full-missing");
+        fs::remove_file(record_path(&store, IDENTITY_A, "thread-one")).unwrap();
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+                .unwrap()
+                .is_none()
+        );
+
+        let (_tmp, store) = planted_store("envoy-index-full-missing");
+        fs::remove_file(store.index_path()).unwrap();
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+                .unwrap()
+                .is_none()
         );
     }
 

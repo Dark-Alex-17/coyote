@@ -1,12 +1,12 @@
 use crate::config::paths;
 use crate::mesh::lock::open_mesh_lock_file;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::{mesh_config_dir, redact_hashes, refuse_symlink, rfc3339_utc, short};
 use crate::utils::fs::{holder_suffix, read_holder_pid, write_holder_pid};
 #[cfg(windows)]
 use crate::utils::windows_acl;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use lxmf_core::identity::PrivateIdentity;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
@@ -23,8 +23,14 @@ pub(crate) const PREDECESSORS_FILE: &str = "identity.predecessors.jsonl";
 /// version 1.
 pub(crate) const PREDECESSOR_RECORD_VERSION: u64 = 1;
 /// The file is the user's history, not cache, but a cheap one: a refusal says so.
-const PREDECESSORS_REMEDY: Remedy =
-    Remedy::UserFile("records only retired public hashes, so nothing secret is lost by editing it");
+const PREDECESSORS_STORE: Store = Store {
+    store: "identity predecessors file",
+    record: "record",
+    version: PREDECESSOR_RECORD_VERSION,
+    remedy: Remedy::UserFile(
+        "records only retired public hashes, so nothing secret is lost by editing it",
+    ),
+};
 
 pub(crate) fn identity_path() -> PathBuf {
     mesh_config_dir(&paths::config_dir()).join("identity.key")
@@ -339,33 +345,19 @@ pub(crate) fn predecessors(identity_path: &Path) -> Result<Vec<Predecessor>> {
         if line.trim().is_empty() {
             continue;
         }
-        let probe: VersionProbe = serde_json::from_str(&line).with_context(|| {
-            unversioned_refusal(
-                "identity predecessors file",
-                &path,
-                Some(index + 1),
-                PREDECESSOR_RECORD_VERSION,
-                PREDECESSORS_REMEDY,
-            )
-        })?;
-        if probe.version != PREDECESSOR_RECORD_VERSION {
-            bail!(version_refusal(
-                "identity predecessors file",
-                &path,
-                Some(index + 1),
-                probe.version,
-                PREDECESSOR_RECORD_VERSION,
-                PREDECESSORS_REMEDY
-            ));
-        }
-        let predecessor: Predecessor = serde_json::from_str(&line).with_context(|| {
-            format!(
-                "Mesh identity predecessors file '{}' line {} is not a version-{PREDECESSOR_RECORD_VERSION} record. {}",
-                path.display(),
-                index + 1,
-                PREDECESSORS_REMEDY.sentence()
-            )
-        })?;
+        let line_number = Some(index + 1);
+        let predecessor: Predecessor =
+            PREDECESSORS_STORE
+                .decode_versioned(line.as_bytes(), Format::Json)
+                .map_err(|undecoded| match undecoded {
+                    Undecoded::Unversioned(err) => anyhow!(err)
+                        .context(PREDECESSORS_STORE.unversioned_refusal(&path, line_number)),
+                    Undecoded::Version(found) => {
+                        anyhow!(PREDECESSORS_STORE.version_refusal(&path, line_number, found))
+                    }
+                    Undecoded::Malformed(err) => anyhow!(err)
+                        .context(PREDECESSORS_STORE.malformed_context(&path, line_number)),
+                })?;
         out.push(predecessor);
     }
     Ok(out)
@@ -1512,6 +1504,120 @@ mod tests {
         assert!(err.contains("line 1"), "{err}");
         assert!(err.contains("no readable `version` field"), "{err}");
         assert!(err.contains("move the file aside"), "{err}");
+    }
+
+    /// The whole error `predecessors` gives for a history file holding `bytes`, in the
+    /// alternate form that follows the refusal with the parser's error, `{path}` standing
+    /// for the file's path; the file is left as it was.
+    fn history_refusal(tag: &str, bytes: &[u8]) -> String {
+        let dir = TempDir::new(tag);
+        let path = dir.path.join("identity.key");
+        let file = predecessors_path(&path);
+        fs::write(&file, bytes).unwrap();
+        let err = format!("{:#}", predecessors(&path).unwrap_err());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        err.replace(&file.display().to_string(), "{path}")
+    }
+
+    #[test]
+    fn each_history_refusal_reads_in_full() {
+        const REMEDY: &str = "Fix the file or move the file aside to start fresh; it records only retired public hashes, so nothing secret is lost by editing it.";
+        let unversioned = |line: usize, err: &str| {
+            format!(
+                "Mesh identity predecessors file '{{path}}' line {line} has no readable `version` field, so its shape is unknown; this Coyote writes version 1. {REMEDY}: {err}"
+            )
+        };
+        let not_a_record = |line: usize, err: &str| {
+            format!(
+                "Mesh identity predecessors file '{{path}}' line {line} is not a version-1 record. {REMEDY}: {err}"
+            )
+        };
+        let good = history_line("");
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-unversioned",
+                format!("{good}{{\"identity_hash\":\"ab\"}}\n").as_bytes()
+            ),
+            unversioned(2, "missing field `version` at line 1 column 22")
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-garbage",
+                format!("{good}\nnot json\n").as_bytes()
+            ),
+            unversioned(3, "expected ident at line 1 column 2")
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-older",
+                b"{\"version\":0,\"identity_hash\":\"ab\",\"rotated_at\":\"2026-01-01T00:00:00Z\",\"reason\":\"rotate\"}\n"
+            ),
+            format!(
+                "Mesh identity predecessors file '{{path}}' line 1 is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. {REMEDY}"
+            )
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-newer",
+                format!("{good}{{\"version\":2,\"later\":1}}\n").as_bytes()
+            ),
+            format!(
+                "Mesh identity predecessors file '{{path}}' line 2 is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. {REMEDY}"
+            )
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-unknown-field",
+                history_line(",\"note\":\"added by hand\"").as_bytes()
+            ),
+            not_a_record(
+                1,
+                "unknown field `note`, expected one of `version`, `identity_hash`, `rotated_at`, `reason` at line 1 column 94"
+            )
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-missing-field",
+                format!("{good}{{\"version\":1,\"identity_hash\":\"ab\"}}\n").as_bytes()
+            ),
+            not_a_record(2, "missing field `rotated_at` at line 1 column 34")
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-not-utf8",
+                b"{\"version\":1,\"identity_hash\":\"\xff\"}\n"
+            ),
+            "Failed to read '{path}': stream did not contain valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_read_names_the_error() {
+        let dir = TempDir::new("identity-history-full-unreadable");
+        let path = dir.path.join("identity.key");
+        let file = predecessors_path(&path);
+        fs::create_dir_all(&file).unwrap();
+        let cause = fs::read(&file).unwrap_err();
+
+        assert_eq!(
+            format!("{:#}", predecessors(&path).unwrap_err()),
+            format!("Failed to read '{}': {cause}", file.display())
+        );
+    }
+
+    #[test]
+    fn an_empty_or_blank_history_holds_no_predecessors() {
+        let dir = TempDir::new("identity-history-empty");
+        let path = dir.path.join("identity.key");
+        let file = predecessors_path(&path);
+        for bytes in [b"".as_slice(), b"\n\n"] {
+            fs::write(&file, bytes).unwrap();
+            assert_eq!(predecessors(&path).unwrap(), vec![]);
+        }
     }
 
     #[cfg(unix)]

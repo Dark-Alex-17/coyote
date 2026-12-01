@@ -1113,6 +1113,7 @@ fn is_past_horizon(recorded_at: SystemTime, now: SystemTime) -> bool {
     now.duration_since(recorded_at).unwrap_or_default() >= DEDUP_HORIZON
 }
 
+/// `Version` for a store the caller refuses; `Corrupt` for one it sets aside, which one bad record is enough to make.
 fn parse_store_file(bytes: &[u8]) -> Result<Loaded, StoreParse> {
     let file: StoreFile = PROPAGATION_STORE
         .decode_versioned(bytes, Format::Json)
@@ -2048,10 +2049,9 @@ mod tests {
     use crate::mesh::pending::{InboundKind, InboundStore};
     use crate::mesh::propagation::{OutboundMessage, build_signed_message};
     use crate::mesh::request::{OriginName, request_frame};
-    use crate::mesh::schema::unversioned_cause;
     use crate::mesh::session_destination_name;
     use crate::mesh::test_support::{
-        TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch,
+        TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch, warning_naming,
     };
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
@@ -3493,67 +3493,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn store_from_a_newer_coyote_is_refused_by_name() {
-        let tmp = TempDir::new("fetch-store-version");
-        let path = tmp.path.join("propagation.json");
-        fs::write(
-            &path,
-            r#"{"version": 2, "seen": [], "cursor": null, "extra": 1}"#,
-        )
-        .unwrap();
-
-        let err = match FetchStore::load(path.clone(), t_epoch(1)) {
-            Ok(_) => panic!("a version 2 file must be refused"),
-            Err(err) => err,
-        };
-
-        assert_eq!(
-            err,
-            FetchError::StoreVersion {
-                path: path.clone(),
-                found: 2
-            }
-        );
-        let text = err.to_string();
-        assert!(text.contains(&path.display().to_string()), "{text}");
-        assert!(text.contains("version 2"), "{text}");
-        assert!(text.contains("version 1"), "{text}");
-        assert!(text.contains("upgrade Coyote"), "{text}");
-        assert!(text.contains("move the file aside"), "{text}");
-        assert!(path.exists(), "a refused file is left where it is");
-    }
-
-    #[test]
-    fn store_from_before_the_baseline_is_refused_as_having_no_migration() {
-        let tmp = TempDir::new("fetch-store-older");
-        let path = tmp.path.join("propagation.json");
-        fs::write(
-            &path,
-            r#"{"version": 0, "seen": [], "delivered": [], "deferred": [], "cursor": null}"#,
-        )
-        .unwrap();
-
-        let err = match FetchStore::load(path.clone(), t_epoch(1)) {
-            Ok(_) => panic!("a version 0 file must be refused"),
-            Err(err) => err,
-        };
-
-        assert_eq!(
-            err,
-            FetchError::StoreVersion {
-                path: path.clone(),
-                found: 0
-            }
-        );
-        let text = err.to_string();
-        assert!(text.contains("version 0"), "{text}");
-        assert!(text.contains("no migration"), "{text}");
-        assert!(text.contains("move the file aside"), "{text}");
-        assert!(!text.contains("upgrade Coyote"), "{text}");
-        assert!(path.exists(), "a refused file is left where it is");
-    }
-
     fn assert_set_aside(tag: &str, bytes: &[u8], what: &str) {
         install_log_collector();
         let tmp = TempDir::new(tag);
@@ -3579,21 +3518,6 @@ mod tests {
     #[test]
     fn garbage_and_malformed_stores_are_set_aside() {
         assert_set_aside(
-            "fetch-store-garbage",
-            b"{not json",
-            &unversioned_cause(PROPAGATION_STORE_VERSION),
-        );
-        assert_set_aside(
-            "fetch-store-unversioned",
-            br#"{"seen": [], "delivered": [], "deferred": [], "cursor": null}"#,
-            &unversioned_cause(PROPAGATION_STORE_VERSION),
-        );
-        assert_set_aside(
-            "fetch-store-bad-id",
-            br#"{"version": 1, "seen": [{"transient_id": "zz", "seen_at": "1970-01-01T00:00:01Z"}], "delivered": [], "deferred": [], "cursor": null}"#,
-            "holds a transient id that is not 64 hex digits: 'zz'",
-        );
-        assert_set_aside(
             "fetch-store-bad-message-id",
             br#"{"version": 1, "seen": [], "delivered": [{"message_id": "zz", "delivered_at": "1970-01-01T00:00:01Z"}], "deferred": [], "cursor": null}"#,
             "holds a message id that is not 64 hex digits: 'zz'",
@@ -3613,29 +3537,6 @@ mod tests {
             long.as_bytes(),
             &format!("'{}...'", "f".repeat(80)),
         );
-        assert_set_aside(
-            "fetch-store-unknown-field",
-            br#"{"version": 1, "seen": [], "delivered": [], "deferred": [], "cursor": null, "later": true}"#,
-            "is not a version-1 propagation fetch state",
-        );
-    }
-
-    /// The whole warning naming `path`, `{path}` standing for the store's path and
-    /// `{aside}` for where it was moved.
-    fn warning_naming(path: &Path) -> String {
-        let path_text = path.display().to_string();
-        let start = format!("Propagation fetch state '{path_text}' ");
-        let warns = warn_snapshot();
-        let warning = warns
-            .iter()
-            .find(|line| line.starts_with(&start))
-            .unwrap_or_else(|| panic!("no warning names {path_text}: {warns:#?}"));
-        warning
-            .replace(
-                &path.with_extension("json.corrupt").display().to_string(),
-                "{aside}",
-            )
-            .replace(&path_text, "{path}")
     }
 
     fn set_aside_text(what: &str) -> String {
@@ -3653,6 +3554,11 @@ mod tests {
                 "fetch-store-full-empty",
                 b"".as_slice(),
                 format!("{unversioned}: EOF while parsing a value at line 1 column 0"),
+            ),
+            (
+                "fetch-store-full-garbage",
+                b"{not json",
+                format!("{unversioned}: key must be a string at line 1 column 2"),
             ),
             (
                 "fetch-store-full-unversioned",
@@ -3682,8 +3588,13 @@ mod tests {
             let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
 
             assert_eq!(store.len(), 0);
+            assert_eq!(store.cursor(), None);
+            assert!(!path.exists(), "the unusable file is moved aside");
             assert_eq!(fs::read(path.with_extension("json.corrupt")).unwrap(), bytes);
-            assert_eq!(warning_naming(&path), set_aside_text(&what));
+            assert_eq!(
+                warning_naming("Propagation fetch state", &path),
+                set_aside_text(&what)
+            );
         }
     }
 
@@ -3723,8 +3634,41 @@ mod tests {
         assert_eq!(store.len(), 0);
         assert!(path.with_extension("json.corrupt").is_dir());
         assert_eq!(
-            warning_naming(&path),
+            warning_naming("Propagation fetch state", &path),
             set_aside_text(&format!("could not be read: {cause}"))
+        );
+    }
+
+    /// A rename that fails leaves the file where it was, warned about, and the fetch
+    /// still starts with an empty store.
+    #[test]
+    fn a_failed_move_aside_warning_reads_in_full() {
+        install_log_collector();
+        let tmp = TempDir::new("fetch-store-full-stuck");
+        let path = tmp.path.join("propagation.json");
+        let aside = path.with_extension("json.corrupt");
+        fs::create_dir_all(aside.join("occupied")).unwrap();
+        let probe = tmp.path.join("probe");
+        fs::write(&probe, b"").unwrap();
+        let cause = fs::rename(&probe, &aside)
+            .expect_err("renaming a file onto a non-empty directory must fail");
+        fs::write(&path, b"{not json").unwrap();
+
+        let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+        assert_eq!(store.len(), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+        assert_eq!(
+            warning_naming("Propagation fetch state", &path),
+            set_aside_text(
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 1: key must be a string at line 1 column 2"
+            )
+        );
+        assert_eq!(
+            warning_naming("Failed to move the unusable propagation fetch state", &path),
+            format!(
+                "Failed to move the unusable propagation fetch state '{{path}}' to '{{aside}}': {cause}"
+            )
         );
     }
 
@@ -3743,11 +3687,18 @@ mod tests {
 
             let err = match FetchStore::load(path.clone(), t_epoch(1)) {
                 Ok(_) => panic!("a version {found} store must be refused"),
-                Err(err) => err.to_string(),
+                Err(err) => err,
             };
 
             assert_eq!(
                 err,
+                FetchError::StoreVersion {
+                    path: path.clone(),
+                    found
+                }
+            );
+            assert_eq!(
+                err.to_string(),
                 format!(
                     "Mesh propagation fetch state '{}' is version {found} but this Coyote writes version 1. {cause} It is cache: move the file aside to start fresh.",
                     path.display()

@@ -24,7 +24,7 @@ use crate::config::paths;
 use crate::mesh::grants::GrantStore;
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::notify::NoticeText;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::write_atomically;
@@ -46,8 +46,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const SHARES_FILE_VERSION: u64 = 1;
 /// The share list is the human's own decisions, so a refusal says what starting fresh costs.
-const SHARES_FILE_REMEDY: Remedy =
-    Remedy::UserFile("is the share list, and a fresh one shares nothing");
+const SHARES_STORE: Store = Store {
+    store: "share list",
+    record: "share list",
+    version: SHARES_FILE_VERSION,
+    remedy: Remedy::UserFile("is the share list, and a fresh one shares nothing"),
+};
 /// How many entries, files and directories alike, one listing visits before it stops
 /// and says it was cut short; a workspace with a `node_modules` under `**` would otherwise
 /// hash for minutes on a peer's request.
@@ -1851,43 +1855,29 @@ fn read_shares_file(path: &Path) -> Result<Option<SharesFile>> {
     }
 }
 
-/// Reads the version alone first so a file from a newer Coyote gets a precise message
-/// rather than an unknown-field error from whatever the newer layout added. A hand-edited
-/// pattern or override path the write path would have refused is refused here too, so
-/// neither is ever inert; a `peer` that is not canonical can only narrow an allow, so it
-/// loads and matches nobody.
+/// Refuses in place, setting nothing aside, a list it cannot read at this version or with an entry to fix.
 fn parse_shares_file(path: &Path, text: &str) -> Result<SharesFile> {
-    let probe: VersionProbe = serde_yaml::from_str(text).with_context(|| {
-        unversioned_refusal(
-            "share list",
-            path,
-            None,
-            SHARES_FILE_VERSION,
-            SHARES_FILE_REMEDY,
-        )
-    })?;
-    if probe.version != SHARES_FILE_VERSION {
-        bail!(version_refusal(
-            "share list",
-            path,
-            None,
-            probe.version,
-            SHARES_FILE_VERSION,
-            SHARES_FILE_REMEDY
-        ));
-    }
-    let file: SharesFile = serde_yaml::from_str(text).with_context(|| {
-        format!(
-            "Mesh share list '{}' could not be parsed as version {SHARES_FILE_VERSION}. {}",
-            path.display(),
-            SHARES_FILE_REMEDY.sentence()
-        )
-    })?;
+    let file: SharesFile = SHARES_STORE
+        .decode_versioned(text.as_bytes(), Format::Yaml)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                anyhow!(err).context(SHARES_STORE.unversioned_refusal(path, None))
+            }
+            Undecoded::Version(found) => anyhow!(SHARES_STORE.version_refusal(path, None, found)),
+            Undecoded::Malformed(err) => anyhow!(err).context(format!(
+                "Mesh share list '{}' could not be parsed as version {SHARES_FILE_VERSION}. {}",
+                path.display(),
+                SHARES_STORE.remedy.sentence()
+            )),
+        })?;
+    // A hand-edited pattern or override path the write path would have refused is refused
+    // here too, so neither is ever inert; a `peer` that is not canonical can only narrow an
+    // allow, so it loads and matches nobody.
     validate_entries(&file).with_context(|| {
         format!(
             "Mesh share list '{}' has an entry to fix or remove. {}",
             path.display(),
-            SHARES_FILE_REMEDY.sentence()
+            SHARES_STORE.remedy.sentence()
         )
     })?;
     Ok(file)
@@ -2247,6 +2237,145 @@ mod tests {
         );
         fx.file("docs/a.md");
         assert!(is_not_shared(&fetch(&set, "docs/a.md")));
+    }
+
+    /// The refusal a share list holding `bytes` poisons the set with, then the warning
+    /// the load gives for it, `{path}` standing for the file's path; the file is left as
+    /// it was.
+    fn load_refusal(tag: &str, bytes: &[u8]) -> (String, String) {
+        let fx = Fixture::new(tag);
+        let path = fx.locations().global;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let (set, warning) = ShareSet::load_quietly(fx.locations());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        let path_text = path.display().to_string();
+        let refusal = set.poisoned.unwrap().replace(&path_text, "{path}");
+        let warning = warning.unwrap().replace(&path_text, "{path}");
+        (refusal, warning)
+    }
+
+    #[test]
+    fn each_share_list_refusal_reads_in_full() {
+        const REMEDY: &str = "Fix the file or move the file aside to start fresh; it is the share list, and a fresh one shares nothing.";
+        let unversioned = format!(
+            "Mesh share list '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1. {REMEDY}"
+        );
+        let not_parsed =
+            format!("Mesh share list '{{path}}' could not be parsed as version 1. {REMEDY}");
+        let bad_entry =
+            format!("Mesh share list '{{path}}' has an entry to fix or remove. {REMEDY}");
+        let older = format!(
+            "Mesh share list '{{path}}' is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. {REMEDY}"
+        );
+        let newer = format!(
+            "Mesh share list '{{path}}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. {REMEDY}"
+        );
+        for (tag, bytes, outer, cause) in [
+            (
+                "shares-full-empty",
+                "",
+                &unversioned,
+                Some("missing field `version`"),
+            ),
+            (
+                "shares-full-unversioned",
+                "allow: []\n",
+                &unversioned,
+                Some("missing field `version`"),
+            ),
+            (
+                "shares-full-garbage",
+                "version: [\n",
+                &unversioned,
+                Some("version: invalid type: sequence, expected u64 at line 1 column 10"),
+            ),
+            ("shares-full-older", "version: 0\nallow: []\n", &older, None),
+            (
+                "shares-full-newer",
+                "version: 2\nallow: []\nfuture_section: {}\n",
+                &newer,
+                None,
+            ),
+            (
+                "shares-full-malformed",
+                "version: 1\nallow: [\n",
+                &unversioned,
+                Some(
+                    "did not find expected node content at line 3 column 1, while parsing a flow node",
+                ),
+            ),
+            (
+                "shares-full-wrong-type",
+                "version: 1\nallow: 7\n",
+                &not_parsed,
+                Some("allow: invalid type: integer `7`, expected a sequence at line 2 column 8"),
+            ),
+            (
+                "shares-full-unknown-field",
+                "version: 1\nallow:\n- pattern: docs/**\n  peers: everyone\n",
+                &not_parsed,
+                Some(
+                    "allow[0]: unknown field `peers`, expected `pattern` or `peer` at line 4 column 3",
+                ),
+            ),
+            (
+                "shares-full-bad-pattern",
+                "version: 1\nallow:\n- pattern: ../x\n",
+                &bad_entry,
+                Some(
+                    "Share pattern `../x` has an empty, `.` or `..` segment; name the path from the workspace root down, like `docs/**`.",
+                ),
+            ),
+            (
+                "shares-full-bad-override",
+                "version: 1\noverride:\n- path: '*.env'\n",
+                &bad_entry,
+                Some(
+                    "An override lifts the built-in deny for one exact file; `*.env` is a pattern. Name the file.",
+                ),
+            ),
+        ] {
+            let refusal = match cause {
+                Some(cause) => format!("{outer}: {cause}"),
+                None => outer.clone(),
+            };
+            assert_eq!(
+                load_refusal(tag, bytes.as_bytes()),
+                (refusal, format!("{outer} Nothing is shared until then.")),
+                "{tag}"
+            );
+        }
+        assert_eq!(
+            load_refusal("shares-full-not-utf8", b"version: 1\n# \xff\n"),
+            (
+                "Failed to read mesh share list '{path}': stream did not contain valid UTF-8"
+                    .to_string(),
+                "Failed to read mesh share list '{path}' Nothing is shared until then.".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_share_list_that_cannot_be_read_names_the_error() {
+        let fx = Fixture::new("shares-full-unreadable");
+        let path = fx.locations().global;
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        let (set, warning) = ShareSet::load_quietly(fx.locations());
+
+        let read = format!("Failed to read mesh share list '{}'", path.display());
+        assert_eq!(set.poisoned.unwrap(), format!("{read}: {cause}"));
+        assert_eq!(
+            warning.unwrap(),
+            format!("{read} Nothing is shared until then.")
+        );
+        assert!(path.is_dir(), "the path is left as it was");
     }
 
     #[test]

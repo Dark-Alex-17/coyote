@@ -174,6 +174,25 @@ impl Drop for TempDir {
     }
 }
 
+/// The first warning that starts `{subject} '<path>' `, whole, with `{path}` standing for
+/// `path` and `{aside}` for `path.with_extension("json.corrupt")`, where a cache store moves
+/// a file it cannot use.
+pub(crate) fn warning_naming(subject: &str, path: &Path) -> String {
+    let path_text = path.display().to_string();
+    let start = format!("{subject} '{path_text}' ");
+    let warns = crate::testing::warn_snapshot();
+    let warning = warns
+        .iter()
+        .find(|line| line.starts_with(&start))
+        .unwrap_or_else(|| panic!("no warning starts {start:?}: {warns:#?}"));
+    warning
+        .replace(
+            &path.with_extension("json.corrupt").display().to_string(),
+            "{aside}",
+        )
+        .replace(&path_text, "{path}")
+}
+
 /// The names in `path`'s directory, sorted, so a test can pin that an atomic write
 /// left nothing beside the file it replaced.
 pub(crate) fn siblings_of(path: &Path) -> Vec<String> {

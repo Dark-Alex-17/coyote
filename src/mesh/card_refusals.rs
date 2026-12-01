@@ -232,59 +232,9 @@ mod tests {
         assert_eq!(load_card_refusals(&path).unwrap().to_vec(), many[1..]);
     }
 
-    fn assert_refused_in_place(tag: &str, bytes: &[u8], says: &str) {
-        let tmp = TempDir::new(tag);
-        let path = path_in(&tmp);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, bytes).unwrap();
-        let err = format!("{:#}", load_card_refusals(&path).unwrap_err());
-        assert!(err.contains(&path.display().to_string()), "{err}");
-        assert!(err.contains(says), "{err}");
-        assert!(err.ends_with(&Remedy::Cache.sentence()), "{err}");
-        let words = err.replace(&path.display().to_string(), "").to_lowercase();
-        for word in ["peer", "owner", "node", "person"] {
-            assert!(
-                !words.contains(word),
-                "user-facing text says {word:?}: {err}"
-            );
-        }
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            bytes,
-            "the file is left untouched"
-        );
-    }
-
-    #[test]
-    fn a_corrupt_file_is_refused_in_place() {
-        assert_refused_in_place(
-            "card-refusals-corrupt",
-            b"{\"version\": 1, \"refused\": [",
-            "card-refusal list",
-        );
-        assert_refused_in_place(
-            "card-refusals-unknown-field",
-            b"{\"version\": 1, \"refused\": [], \"later\": true}",
-            "is not a version-1 card-refusal list",
-        );
-        assert_refused_in_place(
-            "card-refusals-unversioned",
-            b"{\"refused\": []}",
-            "has no readable `version` field",
-        );
-    }
-
-    #[test]
-    fn another_version_is_refused_in_place() {
-        assert_refused_in_place(
-            "card-refusals-newer",
-            b"{\"version\": 2, \"refused\": [\"dd\"]}",
-            "upgrade Coyote",
-        );
-    }
-
     /// The whole refusal `load_card_refusals` gives for `bytes`, with `{path}` standing
-    /// for the file's path; the file is left as it was.
+    /// for the file's path; the file is left as it was. None of it names the people or
+    /// nodes behind the refusals.
     fn refusal_of(tag: &str, bytes: &[u8]) -> String {
         let tmp = TempDir::new(tag);
         let path = path_in(&tmp);
@@ -296,7 +246,15 @@ mod tests {
             bytes,
             "the file is left untouched"
         );
-        err.replace(&path.display().to_string(), "{path}")
+        let err = err.replace(&path.display().to_string(), "{path}");
+        let words = err.to_lowercase();
+        for word in ["peer", "owner", "node", "person"] {
+            assert!(
+                !words.contains(word),
+                "user-facing text says {word:?}: {err}"
+            );
+        }
+        err
     }
 
     #[test]
@@ -309,6 +267,13 @@ mod tests {
         );
         assert_eq!(
             refusal_of("card-refusals-full-garbage", b"{not json"),
+            unversioned
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-truncated",
+                b"{\"version\": 1, \"refused\": ["
+            ),
             unversioned
         );
         assert_eq!(

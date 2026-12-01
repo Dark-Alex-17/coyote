@@ -168,10 +168,16 @@ impl Store {
         unversioned_refusal(self.store, path, line, self.version, self.remedy)
     }
 
+    /// The predicate for a document of this build's version that does not parse, for a
+    /// store that keeps the parser's error apart from it.
+    pub(crate) fn malformed_cause(&self) -> String {
+        format!("is not a version-{} {}", self.version, self.record)
+    }
+
     /// The predicate for a document of this build's version that does not parse, whether
     /// the store refuses it or sets the file aside with this as its cause.
     pub(crate) fn not_this_version(&self, err: &str) -> String {
-        format!("is not a version-{} {}: {err}", self.version, self.record)
+        format!("{}: {err}", self.malformed_cause())
     }
 
     pub(crate) fn malformed_refusal(&self, path: &Path, line: Option<usize>, err: &str) -> String {
@@ -179,6 +185,17 @@ impl Store {
             "{} {}. {}",
             subject(self.store, path, line),
             self.not_this_version(err),
+            self.remedy.sentence()
+        )
+    }
+
+    /// `malformed_refusal` without the parser's error, for a store that carries that
+    /// error as the cause beneath the refusal.
+    pub(crate) fn malformed_context(&self, path: &Path, line: Option<usize>) -> String {
+        format!(
+            "{} {}. {}",
+            subject(self.store, path, line),
+            self.malformed_cause(),
             self.remedy.sentence()
         )
     }
@@ -525,6 +542,113 @@ mod tests {
             unseen.is_empty(),
             "the scan reaches every pinned version's declaration; not seen: {unseen:?}"
         );
+    }
+
+    /// Every `Store` constant in the mesh, by file, name and the version constant it
+    /// reads at.
+    const STORES: &[(&str, &str, &str)] = &[
+        (
+            "card_refusals.rs",
+            "CARD_REFUSALS_STORE",
+            "CARD_REFUSALS_VERSION",
+        ),
+        (
+            "envoy_sessions.rs",
+            "ENVOY_SESSION_STORE",
+            "ENVOY_SESSION_VERSION",
+        ),
+        (
+            "envoy_sessions.rs",
+            "ENVOY_SESSION_INDEX_STORE",
+            "ENVOY_SESSION_INDEX_VERSION",
+        ),
+        (
+            "identity.rs",
+            "PREDECESSORS_STORE",
+            "PREDECESSOR_RECORD_VERSION",
+        ),
+        ("instances.rs", "INSTANCES_STORE", "INSTANCES_VERSION"),
+        ("peers.rs", "PEER_TABLE_STORE", "PEER_TABLE_VERSION"),
+        (
+            "propagation_fetch.rs",
+            "PROPAGATION_STORE",
+            "PROPAGATION_STORE_VERSION",
+        ),
+        (
+            "propagation_nodes.rs",
+            "PROPAGATION_NODE_TABLE_STORE",
+            "PROPAGATION_NODE_TABLE_VERSION",
+        ),
+        ("shares.rs", "SHARES_STORE", "SHARES_FILE_VERSION"),
+        ("trust.rs", "TRUST_STORE", "TRUST_FILE_VERSION"),
+    ];
+
+    /// Each `: Store =` constant the production code under `src/mesh` declares, as its
+    /// file, its name and the constant its `version` field names.
+    fn declared_stores() -> Vec<(String, String, String)> {
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let mut found = Vec::new();
+        for path in source_scan::rust_files(&[&mesh]) {
+            let file = source_scan::relative_to(&mesh, &path);
+            let code = source_scan::production_code(&path).join("\n");
+            for (at, _) in code.match_indices(": Store =") {
+                let name = code[..at].split_whitespace().last().unwrap_or_default();
+                let literal = at + ": Store = Store ".len();
+                let body = code
+                    .get(at..literal)
+                    .filter(|head| *head == ": Store = Store ")
+                    .and_then(|_| source_scan::braced_body(&code, literal))
+                    .unwrap_or_else(|| {
+                        panic!("src/mesh/{file} {name}: write the `Store` out as a literal")
+                    });
+                let version = body
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("version:"))
+                    .map(|version| version.trim().trim_end_matches(','))
+                    .unwrap_or_else(|| panic!("src/mesh/{file} {name} names no `version`"));
+                found.push((file.clone(), name.to_string(), version.to_string()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// A `Store` constant is a whole-file store: its file holds types read from disk, so
+    /// it is in `ON_DISK_STRUCTS`, and the version it reads at is pinned.
+    #[test]
+    fn every_store_constant_is_on_disk_and_pinned() {
+        let mut listed: Vec<(String, String, String)> = STORES
+            .iter()
+            .map(|(file, name, version)| (file.to_string(), name.to_string(), version.to_string()))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            declared_stores(),
+            listed,
+            "list every `Store` constant in STORES"
+        );
+        let schema =
+            source_scan::code(&Path::new(env!("CARGO_MANIFEST_DIR")).join(file!())).join("\n");
+        // The conformance vectors count the pin test's `fn` header in this module, so
+        // the header is not spelled out here.
+        let pin_test = "every_on_disk_store_version_is_pinned";
+        let pin = schema
+            .find(&format!("fn {pin_test}"))
+            .expect("the pin test is gone");
+        let open = pin + schema[pin..].find('{').expect("the pin test has no body");
+        let pinned = source_scan::braced_body(&schema, open).expect("the pin test never closes");
+        for (file, name, version) in STORES {
+            assert!(
+                ON_DISK_STRUCTS.iter().any(|(listed, _)| listed == file),
+                "src/mesh/{file} declares {name}, but ON_DISK_STRUCTS does not list the file"
+            );
+            assert!(
+                pinned.contains(&format!("\"{version}\"")),
+                "{name} reads at {version}, which {pin_test} does not pin"
+            );
+        }
     }
 
     #[test]
