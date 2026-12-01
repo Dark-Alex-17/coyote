@@ -64,7 +64,8 @@ use crate::mesh::message::{
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
 use crate::mesh::request::{
-    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RemoteRefusal, RequestError, short,
+    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, NoAnswer, RemoteRefusal, RequestError,
+    request_remedy, short,
 };
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{
@@ -4639,6 +4640,33 @@ fn the_pages_quote_the_past_cap_line_beside_its_cap_and_the_floor_it_skips() {
     report("past-cap quotes that differ from the code", &hits);
 }
 
+/// The Deployment page's "Moving between networks" section and the Commands page quote
+/// the network-change and reconnect greetings, each with its announced tail.
+/// `tests/mesh_wiki_docs.rs` holds `upstream_line` to this splice order.
+#[test]
+fn the_pages_quote_the_upstream_greeting_lines() {
+    let lines = [
+        format!("`[mesh:relay] {UPSTREAM_NETWORK_CHANGED}{UPSTREAM_ANNOUNCED_TAIL}`"),
+        format!("`[mesh:relay] <interface>{UPSTREAM_RECONNECTED_TAIL}{UPSTREAM_ANNOUNCED_TAIL}`"),
+    ];
+    assert_phrase_fixture(&lines);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let moving = section(
+        &wiki_page(&wiki, "Mesh-Deployment.md"),
+        "## Moving between networks",
+    )
+    .expect("Mesh-Deployment.md has a Moving between networks section");
+    let mut hits = phrase_hits(
+        "Mesh-Deployment.md's Moving between networks section",
+        &moving,
+        &lines,
+    );
+    let label = "Mesh-Commands.md";
+    hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &lines));
+    report("upstream greeting lines the pages do not quote", &hits);
+}
+
 /// The Commands and Deployment pages quote the reconnect idle lines for a failed
 /// announce and for a session that does not announce.
 #[test]
@@ -6523,6 +6551,122 @@ fn the_pages_quote_a_peers_refusal_with_the_side_that_has_to_act() {
         &action_fragments,
     ));
     report("peer refusal quotes that differ from the code", &hits);
+}
+
+/// The line a silent peer leaves opens on the session named `"<user> / <session>"` before
+/// its short hash and the pages that explain trust quote that opening; the line a busy
+/// peer sends back ends on the one-at-a-time rule the Commands page quotes.
+#[test]
+fn the_pages_quote_the_no_answer_and_throttled_lines_as_the_code_words_them() {
+    let destination = "ab".repeat(16);
+    let no_answer = NoAnswer::new(&destination, "<hash>".to_string())
+        .named(Some("<user> / <session>"))
+        .to_string()
+        .replacen(short(&destination), "<dest8>", 1);
+    let head = "no answer from \"<user> / <session>\" (<dest8>): most likely it has not trusted this session (<hash>).";
+    assert!(
+        no_answer.starts_with(head),
+        "NoAnswer no longer opens {head:?}: {no_answer:?}"
+    );
+    let throttled = SendError::Throttled {
+        destination: destination.clone(),
+    }
+    .to_string();
+    let tail = "refused it: it is already answering a message from you (one at a time per user). Try again in a minute.";
+    assert_eq!(
+        throttled.strip_prefix(short(&destination)),
+        Some(format!(" {tail}").as_str()),
+        "SendError::Throttled no longer names the session and says {tail:?}"
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let commands = wiki_page(&wiki, "Mesh-Commands.md");
+    let trust_model = wiki_page(&wiki, "Mesh-Trust-Model.md");
+    let mut hits = Vec::new();
+    for (label, text) in [
+        ("Mesh-Commands.md", &commands),
+        ("Mesh-Trust-Model.md", &trust_model),
+    ] {
+        require_phrase(&mut hits, label, text, head);
+    }
+    require_phrase(&mut hits, "Mesh-Commands.md", &commands, tail);
+    report(
+        "no-answer and throttled quotes that differ from the code",
+        &hits,
+    );
+}
+
+/// The Commands page quotes the line a send prints when its message left on a late link,
+/// the wait spelt `<n>`.
+#[test]
+fn the_commands_page_quotes_the_late_link_send_line() {
+    let line = SendError::MayHaveArrived {
+        destination: "ab".repeat(16),
+        who: "<user> / <session>".to_string(),
+        after: Duration::from_secs(30),
+    }
+    .to_string()
+    .replacen("within 30 s", "within <n> s", 1);
+    let quoted = format!("`{line}`");
+    assert_phrase_fixture(std::slice::from_ref(&quoted));
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    report(
+        "late-link send quotes that differ from the code",
+        &phrase_hits(label, &wiki_page(&wiki, label), &[quoted]),
+    );
+}
+
+/// The Commands page quotes what a far session's link timeout prints: the retry sentence
+/// `RequestError` words, then the remedy `request_remedy` gives it, the wait spelt `<n>`.
+#[test]
+fn the_commands_page_quotes_the_far_peer_error() {
+    let err = RequestError::LinkActivationTimeout {
+        path: String::new(),
+        after: Duration::from_secs(15),
+        recently_seen: false,
+        retried_to: Some("<user> / <session>".to_string()),
+    };
+    let sentence = err.to_string().replacen("within 15 s", "within <n> s", 1);
+    let quoted = format!("``{sentence}. {}.``", request_remedy(&err));
+    assert_phrase_fixture(std::slice::from_ref(&quoted));
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    report(
+        "far-peer error quotes that differ from the code",
+        &phrase_hits(label, &wiki_page(&wiki, label), &[quoted]),
+    );
+}
+
+/// The Configuration page quotes the refusal `MeshConfig::validate` gives a
+/// `propagation_nodes` entry that is not a node hash, the index and the value spelt `<i>`
+/// and `<value>`.
+#[test]
+fn the_configuration_page_quotes_the_propagation_nodes_refusal() {
+    let refusal = MeshConfig {
+        enabled: true,
+        propagation_nodes: vec!["<value>".to_string()],
+        ..Default::default()
+    }
+    .validate(true)
+    .expect_err("an entry that is not 32 hex characters is refused")
+    .to_string()
+    .replacen(
+        "mesh.propagation_nodes[0]",
+        "mesh.propagation_nodes[<i>]",
+        1,
+    );
+    let quoted = format!("`{refusal}`");
+    assert_phrase_fixture(std::slice::from_ref(&quoted));
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Configuration.md";
+    report(
+        "propagation_nodes refusals that differ from the code",
+        &phrase_hits(label, &wiki_page(&wiki, label), &[quoted]),
+    );
 }
 
 /// A first-time reader of `Mesh-Deployment.md` climbs rung 1 and the two-laptop walk as a

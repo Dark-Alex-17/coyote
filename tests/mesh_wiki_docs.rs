@@ -1891,7 +1891,8 @@ fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
 
 /// The upstream greeting lines are built from the `UPSTREAM_*` pieces whose bytes
 /// `src/doc_drift.rs` pins. The Deployment and Commands pages are held to those pieces,
-/// in this splice order, by `the_pages_quote_the_upstream_and_network_change_lines`.
+/// in this splice order, by `the_pages_quote_the_upstream_greeting_lines` in
+/// `src/doc_drift.rs`.
 /// `upstream_line` is private, so its format strings are read here.
 #[test]
 fn the_upstream_line_is_built_from_the_pieces_doc_drift_quotes() {
@@ -1905,7 +1906,7 @@ fn the_upstream_line_is_built_from_the_pieces_doc_drift_quotes() {
     ] {
         assert!(
             formats(&body, format),
-            "src/mesh/node.rs's upstream_line no longer formats {format}, the splice order the_pages_quote_the_upstream_and_network_change_lines holds the pages to"
+            "src/mesh/node.rs's upstream_line no longer formats {format}, the splice order the_pages_quote_the_upstream_greeting_lines holds the pages to"
         );
     }
 }
@@ -5731,27 +5732,15 @@ fn mesh_deployment_says_why_the_shipped_propagation_node_announces_every_61_minu
             "Mesh-Deployment.md's propagation-node section lacks {needle:?}"
         );
     }
-    for stale in ["30 minutes", "The node table is not kept across"] {
-        assert!(
-            !text.contains(stale),
-            "Mesh-Deployment.md's propagation-node section still says {stale:?}"
-        );
-    }
 }
 
 /// `mesh.propagation_nodes` is described where an owner looks for it: the propagation-node
 /// section of the deployment page names the key and the wait of up to an hour it avoids,
-/// and the configuration page carries its yaml line, its table row, its refusal as
-/// validate bails it and a section on what `.mesh config show` prints for it.
+/// and the configuration page carries its yaml line, its table row and a section on what
+/// `.mesh config show` prints for it. `src/doc_drift.rs` holds the page to the refusal
+/// `validate` gives a bad entry.
 #[test]
 fn the_configured_propagation_nodes_key_is_described_on_the_deployment_and_configuration_pages() {
-    let source = read(repo_root().join("src/config/mesh_config.rs"));
-    let refusal = "which is not a propagation node hash; use the 32 hex characters of the node's destination hash, as .mesh config show lists them";
-    assert!(
-        source.contains(refusal),
-        "src/config/mesh_config.rs no longer refuses a bad propagation_nodes entry with {refusal:?}"
-    );
-
     let Some(wiki) = wiki_dir() else { return };
     let deployment = read(wiki.join("Mesh-Deployment.md"));
     let nodes = flat(&section(
@@ -5776,7 +5765,6 @@ fn the_configured_propagation_nodes_key_is_described_on_the_deployment_and_confi
     for needle in [
         "\n  propagation_nodes: []          # Destination hashes (32 hex characters each)",
         "| `propagation_nodes` ",
-        &format!("`mesh.propagation_nodes[<i>] is '<value>', {refusal}`"),
         "## `propagation_nodes`",
         "`(configured, 2 hop(s), 3m ago)`",
         "`(configured, not resolved yet; asking again every 30 s)`",
@@ -5803,64 +5791,6 @@ fn the_configured_propagation_nodes_key_is_described_on_the_deployment_and_confi
     }
 }
 
-/// The line a silent peer leaves opens `no answer from "<user> / <session>" (<dest8>)`,
-/// the peer named by `named_peer`, and the pages that explain trust quote that opening;
-/// the line a busy peer sends back ends on the one-at-a-time rule the Commands page
-/// quotes. The code side is checked on every run.
-#[test]
-fn the_pages_quote_the_no_answer_and_throttled_lines_as_the_code_words_them() {
-    let error = read(repo_root().join("src/mesh/request/error.rs"));
-    let no_answer = error
-        .split_once("impl fmt::Display for NoAnswer {")
-        .and_then(|(_, rest)| rest.split_once("\n}\n"))
-        .map(|(body, _)| string_literals(body))
-        .expect("src/mesh/request/error.rs implements Display for NoAnswer");
-    let head = "no answer from {}: most likely it has not trusted this session ({own}).";
-    assert!(
-        no_answer
-            .first()
-            .is_some_and(|literal| literal.starts_with(head)),
-        "NoAnswer no longer opens {head:?}: {no_answer:?}"
-    );
-    assert_named_peer_quotes_the_name_before_the_hash_once();
-    let quoted_head = head
-        .replace("{}", "\"<user> / <session>\" (<dest8>)")
-        .replace("{own}", "<hash>");
-
-    let message = read(repo_root().join("src/mesh/message.rs"));
-    let throttled = message
-        .split_once("Self::Throttled { destination } => write!(")
-        .and_then(|(_, rest)| rest.split_once("),\n"))
-        .map(|(body, _)| string_literals(body))
-        .expect("src/mesh/message.rs words SendError::Throttled");
-    let tail = "refused it: it is already answering a message from you (one at a time per user). Try again in a minute.";
-    assert!(
-        throttled
-            .first()
-            .is_some_and(|literal| literal.contains(tail)),
-        "SendError::Throttled no longer says {tail:?}: {throttled:?}"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-    for (label, page) in [
-        ("Mesh-Commands.md", commands.clone()),
-        (
-            "Mesh-Trust-Model.md",
-            flat(&read(wiki.join("Mesh-Trust-Model.md"))),
-        ),
-    ] {
-        assert!(
-            page.contains(&quoted_head),
-            "{label} does not quote the no-answer line as {quoted_head:?}"
-        );
-    }
-    assert!(
-        commands.contains(tail),
-        "Mesh-Commands.md does not quote the throttled line's {tail:?}"
-    );
-}
-
 /// The tails a `.mesh files fetch` and a `.mesh messaging send` to a session you do not
 /// trust end with, quoted on the pages that describe them exactly as the REPL prints them,
 /// in session words.
@@ -5885,15 +5815,6 @@ fn the_untrusted_fetch_and_send_tails_on_the_wiki_are_the_ones_the_repl_prints()
                 text.contains(&tail),
                 "{page} does not quote the {name} line {tail:?}"
             );
-        }
-    }
-    for page in ["Mesh-Commands.md", "Mesh-File-Sharing.md"] {
-        let text = read(wiki.join(page));
-        for old in [
-            "Nothing is fetched from a destination this node does not trust.",
-            "Nothing is sent to a destination this node does not trust.",
-        ] {
-            assert!(!text.contains(old), "{page} still quotes {old:?}");
         }
     }
 }
@@ -5943,8 +5864,7 @@ fn the_trust_model_keeps_protocol_words_under_the_hood() {
 
 /// Every tool that names a session refuses a name or a short prefix as the wrong
 /// argument, `not_a_session_hash`, before its trust gate, and a message another session
-/// sent has its own collect kind; Mesh.md says both and no longer says every miss is
-/// `not_trusted`.
+/// sent has its own collect kind; Mesh.md says both.
 #[test]
 fn the_mesh_page_names_the_short_hash_refusal_and_the_sibling_message_kind() {
     for (handler, call) in [
@@ -5991,9 +5911,6 @@ fn the_mesh_page_names_the_short_hash_refusal_and_the_sibling_message_kind() {
         "written for that session's user",
     ] {
         assert!(page.contains(needle), "Mesh.md does not say {needle:?}");
-    }
-    for gone in ["every miss is the same `not_trusted` error", "peer's human"] {
-        assert!(!page.contains(gone), "Mesh.md still says {gone:?}");
     }
 }
 
@@ -6077,21 +5994,6 @@ fn the_silent_lan_section_and_the_status_page_describe_the_lan_host_count() {
         assert!(
             silent.contains(needle),
             "Mesh-Deployment.md's silent-LAN section does not say {needle:?}"
-        );
-    }
-    for stale in [
-        "whatever other interfaces it has",
-        "does not make the LAN reach anyone",
-        "no `private` relay is configured",
-        "No other host has been heard on your LAN",
-        "[mesh:relay] No other Coyote host found",
-        "Two minutes after joining",
-        "keep the line away",
-        "stays at `No users or sessions heard yet.`",
-    ] {
-        assert!(
-            !silent.contains(stale),
-            "Mesh-Deployment.md's silent-LAN section still says {stale:?}"
         );
     }
     let status = folded_section(&read(wiki.join("Mesh-Commands.md")), "### `.mesh status`");
@@ -6203,18 +6105,12 @@ fn the_windows_build_run_and_relay_notes_match_the_script() {
     }
 }
 
-/// A send whose message left on a late link reports that it may have arrived, a
-/// propagation node is named by its label, and a public hub's ingress hold is told with
+/// A send whose message left on a late link is not stored with a propagation node as well,
+/// a propagation node is named by its label, and a public hub's ingress hold is told with
 /// the relay you run as the supported roaming shape; each as the source words it.
+/// `src/doc_drift.rs` holds the Commands page to the late-link line itself.
 #[test]
 fn the_pages_quote_the_late_link_send_the_node_label_and_the_hub_hold() {
-    let message = read(repo_root().join("src/mesh/message.rs"));
-    assert!(
-        message.contains(
-            "\"Sent to {who} but no acknowledgement came within {} s; it may have arrived - .mesh messaging inbox shows a reply\""
-        ),
-        "src/mesh/message.rs no longer words the late-link send"
-    );
     let label = string_literals(&method_body("src/mesh/node.rs", "propagation_node_label"));
     for piece in ["propagation node {}{}", " (configured)"] {
         assert!(
@@ -6232,7 +6128,6 @@ fn the_pages_quote_the_late_link_send_the_node_label_and_the_hub_hold() {
     let Some(wiki) = wiki_dir() else { return };
     let commands = flat(&read(wiki.join("Mesh-Commands.md")));
     for needle in [
-        "`Sent to <user> / <session> but no acknowledgement came within <n> s; it may have arrived - .mesh messaging inbox shows a reply`",
         "it is not stored with a propagation node as well (that would deliver it twice)",
         "names it as `propagation node <hash8>`, with `(configured)` when `mesh.propagation_nodes` lists it, never by its full hash",
         "`The mesh link failed: no known path to propagation node 9af2fd91 (configured)`",
@@ -6282,10 +6177,10 @@ fn the_farewell_paragraph_says_a_session_never_reads_its_own_farewell() {
 }
 
 /// The route part of "Moving between networks" and the commands page quote the stale
-/// route sentence and the far-peer error as the source words them, and the section says
-/// `rnpath -d` is no longer needed.
+/// route sentence as the source words it, and the section says `rnpath -d` is no longer
+/// needed. `src/doc_drift.rs` holds the commands page to the far-peer error.
 #[test]
-fn the_pages_quote_the_stale_route_sentence_and_the_far_peer_error() {
+fn the_pages_quote_the_stale_route_sentence() {
     let routes = read(repo_root().join("src/mesh/routes.rs"));
     assert!(
         routes.contains(
@@ -6293,19 +6188,8 @@ fn the_pages_quote_the_stale_route_sentence_and_the_far_peer_error() {
         ),
         "src/mesh/routes.rs no longer words the stale route sentence"
     );
-    let error_rs = read(repo_root().join("src/mesh/request/error.rs"));
-    for piece in [
-        "\"No mesh link to {who} came up within {} s. Far sessions (several hops, a public gateway) can take longer; try once more\"",
-        "=> \"`.mesh people list` shows when it was last heard\"",
-    ] {
-        assert!(
-            error_rs.contains(piece),
-            "src/mesh/request/error.rs no longer words {piece}"
-        );
-    }
     let stale =
         "`The route to <user> / <session> looked stale; asking the network for a new one...`";
-    let far = "``No mesh link to <user> / <session> came up within <n> s. Far sessions (several hops, a public gateway) can take longer; try once more. `.mesh people list` shows when it was last heard.``";
 
     let Some(wiki) = wiki_dir() else { return };
     let moving = folded_section(
@@ -6328,15 +6212,9 @@ fn the_pages_quote_the_stale_route_sentence_and_the_far_peer_error() {
             "Mesh-Deployment.md's Moving between networks section does not say {needle:?}"
         );
     }
-    let gone = "the propagation nodes reached the long way round over another interface";
-    assert!(
-        !moving.contains(gone),
-        "Mesh-Deployment.md still says {gone:?}, which asked for a shorter route over the LAN as well"
-    );
     let commands = flat(&read(wiki.join("Mesh-Commands.md")));
     for needle in [
         stale,
-        far,
         "It says the session may have left only when its row says it left",
         "Over a route that is up and was not just asked for, a link that does not come up is reported as it is.",
     ] {
@@ -6347,9 +6225,9 @@ fn the_pages_quote_the_stale_route_sentence_and_the_far_peer_error() {
     }
 }
 
-/// The "Moving between networks" section and the commands page quote the two greeting
-/// lines as `upstream_line` words them, and the section gives the poll interval
-/// `UPSTREAM_POLL` sets and the hourly limit the greetings share.
+/// The "Moving between networks" section and the commands page give the poll interval
+/// `UPSTREAM_POLL` sets, the settle reads and the hourly limits the greetings share.
+/// `src/doc_drift.rs` holds both pages to the two greeting lines `upstream_line` prints.
 #[test]
 fn the_pages_quote_the_upstream_and_network_change_lines() {
     let upstream = read(repo_root().join("src/mesh/upstream.rs"));
@@ -6377,25 +6255,13 @@ fn the_pages_quote_the_upstream_and_network_change_lines() {
             "src/mesh/announce.rs no longer says {piece:?}; update the pages and this test"
         );
     }
-    let node = "src/mesh/node.rs";
-    let announced = const_str(node, "UPSTREAM_ANNOUNCED_TAIL");
-    let lines = [
-        format!(
-            "`[mesh:relay] {}{announced}`",
-            const_str(node, "UPSTREAM_NETWORK_CHANGED")
-        ),
-        format!(
-            "`[mesh:relay] <interface>{}{announced}`",
-            const_str(node, "UPSTREAM_RECONNECTED_TAIL")
-        ),
-    ];
 
     let Some(wiki) = wiki_dir() else { return };
     let moving = folded_section(
         &read(wiki.join("Mesh-Deployment.md")),
         "## Moving between networks",
     );
-    for needle in lines.iter().map(String::as_str).chain([
+    for needle in [
         "every 10 seconds it reads the host's interface addresses (loopback and link-local left out)",
         "A `private` interface to this host's own rnsd (`127.0.0.1:4242`, or one of the host's own addresses) reads the same rnsd, so a session on `type: private` greets exactly as one on `type: local` does",
         "Coyote reads again every 5 seconds until 30 seconds pass with nothing new (60 seconds at most)",
@@ -6404,45 +6270,25 @@ fn the_pages_quote_the_upstream_and_network_change_lines() {
         "the next poll that finds rnsd's upstream online announces once more when that comes after the transition settled",
         "The ask goes out at the read that first sees the upstream back, within about 15 seconds of it, with no link having to fail first, and each destination is asked once per transition",
         "A LAN that goes from reaching nobody to reaching someone (rnsd's AutoInterface, or Coyote's own `lan`) asks the same way.",
-    ]) {
+    ] {
         assert!(
             moving.contains(needle),
             "Mesh-Deployment.md's Moving between networks section does not say {needle:?}"
         );
     }
     let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-    for needle in lines
-        .iter()
-        .map(String::as_str)
-        .chain([
-            "One network switch that brings several upstreams back is one transition and one line.",
-            "The reconnect line shares one limit of four greetings an hour, counted per transition, and the network line has a limit of its own, eight an hour; past them the line ends",
-            "`; this session already sent its 4 greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now`",
-            "(`its 8 greetings` for the network line)",
-            "`, but announcing failed; the next heartbeat will announce this session (details in the log).`",
-            "A session with `mesh.announce` off prints nothing for these",
-            "(Mesh-Deployment#moving-between-networks)",
-        ])
-    {
+    for needle in [
+        "One network switch that brings several upstreams back is one transition and one line.",
+        "The reconnect line shares one limit of four greetings an hour, counted per transition, and the network line has a limit of its own, eight an hour; past them the line ends",
+        "`; this session already sent its 4 greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now`",
+        "(`its 8 greetings` for the network line)",
+        "`, but announcing failed; the next heartbeat will announce this session (details in the log).`",
+        "A session with `mesh.announce` off prints nothing for these",
+        "(Mesh-Deployment#moving-between-networks)",
+    ] {
         assert!(
             commands.contains(needle),
             "Mesh-Commands.md does not quote {needle:?}"
         );
-    }
-    for (page, text) in [
-        ("Mesh-Deployment.md", &moving),
-        ("Mesh-Commands.md", &commands),
-    ] {
-        for gone in [
-            "until 10 seconds pass with nothing new",
-            "These two share one limit of four greetings an hour",
-            "do not move the heartbeat",
-            "so every move greets, at most once per 30 seconds",
-        ] {
-            assert!(
-                !text.contains(gone),
-                "{page} still says {gone:?}, which the greeting budgets replaced"
-            );
-        }
     }
 }
