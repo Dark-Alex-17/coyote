@@ -2370,7 +2370,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         .map(|record| {
             let asked = match parse_rfc3339(&record.received_at) {
                 Some(when) => age_text(now, when),
-                None => "at an unknown time".to_string(),
+                None => PENDING_UNKNOWN_AGE.to_string(),
             };
             dismiss_all_row(
                 &record.id,

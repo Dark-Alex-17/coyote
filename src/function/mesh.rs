@@ -2089,7 +2089,7 @@ fn list_result(
     }
     match page.next {
         Some(next) if is_cursor_shaped(&next) => {
-            result["next_action"] = json!(format!("mesh__list --peer {peer} --cursor {next}"));
+            result["next_action"] = json!(format!("{LIST_PEER_CALL_LEAD}{peer} --cursor {next}"));
             result["next"] = json!(next);
             if page.entries.is_empty() {
                 result["message"] =

@@ -1707,34 +1707,6 @@ fn the_max_bytes_twins_name_the_setting_as_the_only_bound_on_a_served_file() {
     assert_eq!(cells[4], "1 to 4194304 when enabled", "{row}");
 }
 
-/// The text of a `format!` literal outside its `{...}` placeholders, each piece trimmed;
-/// pieces shorter than 12 characters are dropped as too common to check, except the first,
-/// which anchors the line. A literal with an escaped brace must be unescaped first.
-fn format_fragments(literal: &str) -> Vec<String> {
-    assert!(
-        !literal.contains("{{"),
-        "{literal:?} escapes a brace; unescape its doubled braces first"
-    );
-    let mut pieces = Vec::new();
-    let mut rest = literal;
-    while let Some(open) = rest.find('{') {
-        pieces.push(&rest[..open]);
-        let close = rest[open..]
-            .find('}')
-            .map(|offset| open + offset)
-            .unwrap_or_else(|| panic!("unclosed placeholder in {literal:?}"));
-        rest = &rest[close + 1..];
-    }
-    pieces.push(rest);
-    pieces
-        .into_iter()
-        .enumerate()
-        .map(|(index, piece)| (index, piece.trim()))
-        .filter(|(index, piece)| !piece.is_empty() && (*index == 0 || piece.chars().count() >= 12))
-        .map(|(_, piece)| piece.to_string())
-        .collect()
-}
-
 /// The source of `name` in `path`: from its `fn` line to the first `\n}\n` after it.
 fn fn_body(path: &str, name: &str) -> String {
     let source = read(repo_root().join(path));
@@ -1835,19 +1807,6 @@ fn method_body(path: &str, name: &str) -> String {
             panic!("{path}'s fn {name} does not end with `}}` indented by four spaces")
         });
     source[start..end].to_string()
-}
-
-/// `format_fragments` keeps the trimmed text around each placeholder and drops the
-/// pieces too short to tell a quote from prose.
-#[test]
-fn format_fragments_splits_a_literal_on_its_placeholders() {
-    assert_eq!(
-        format_fragments(
-            "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. tail here."
-        ),
-        ["Mesh relay", ") is unreachable:", ". tail here."],
-        "format_fragments does not split a literal on its placeholders"
-    );
 }
 
 /// A needle with no quote is matched squeezed alone; one whose quote never closes is a
@@ -2405,8 +2364,13 @@ fn doc_drift_splices_follow_the_producers_order() {
             "header.push_str(INBOX_NEW_MARK);",
         ),
         (
+            "via_text",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "PeerVia::Direct => VIA_DIRECT, PeerVia::StoreAndForward => VIA_STORE_AND_FORWARD,",
+        ),
+        (
             "answer_footer",
-            "the_messages_the_pages_quote_keep_their_wording",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
             "\"{ANSWER_FOOTER_LEAD}{group} {verb} {ANSWER_FOOTER_TAIL}\"",
         ),
         (
@@ -2421,12 +2385,12 @@ fn doc_drift_splices_follow_the_producers_order() {
         ),
         (
             "question_header",
-            "the_messages_the_pages_quote_keep_their_wording",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
             "\"{} . {} {age}{PENDING_ID_LEAD}\", hash_after(&row.name, &row.destination), row.when_label",
         ),
         (
             "question_header",
-            "the_messages_the_pages_quote_keep_their_wording",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
             "\"{PENDING_EXPIRES_IN_LEAD}{}\", span_text(left)",
         ),
         (
@@ -3752,26 +3716,20 @@ fn the_walkthroughs_show_a_messages_answer_as_a_reply_in_its_thread() {
     }
 }
 
-/// Every user-facing string the `.mesh messaging inbox` renderer, its header, row and
-/// disposition helpers, and the pending-lists / `.mesh envoy answer` block renderer with
-/// its header, footer, prompt and nothing-sent line build in place is ASCII, so no glyph
+/// Every user-facing string the `.mesh messaging inbox` renderer, its header and
+/// disposition helpers, and the pending-lists renderer build in place is ASCII, so no glyph
 /// the wiki could not quote as prose reaches the terminal; `src/doc_drift.rs` holds the
-/// fragments they splice in to the same rule. The `.mesh messaging inbox` arm hands the
+/// fragments they and the block's header, footer, prompt and nothing-sent line splice in
+/// to the same rule. The `.mesh messaging inbox` arm hands the
 /// renderer the terminal width and the colour switch; under `cargo test` stdout is never
 /// a terminal, so that plumbing is pinned by source. Checked on every run.
 #[test]
 fn the_inbox_renderer_carries_only_ascii_user_facing_strings() {
     for name in [
         "render_inbox",
-        "indented_rows",
         "inbox_header",
         "disposition_clause",
-        "render_question_block",
-        "question_header",
         "render_pending",
-        "answer_footer",
-        "nothing_sent",
-        "prompt_answer_text_with",
     ] {
         let body = fn_body("src/repl/mesh.rs", name);
         let literals = string_literals(&body);
@@ -4469,7 +4427,7 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
 /// so their shape is read here; the composed lines are pinned by the REPL test of the same
 /// rows.
 #[test]
-fn the_pending_section_names_the_session_another_sessions_question_came_from() {
+fn the_other_session_rows_are_built_from_the_pieces_doc_drift_quotes() {
     assert_eq!(
         const_str("src/repl/mesh.rs", "ENDED_SESSION_MARK"),
         " (ended)"
@@ -4589,21 +4547,25 @@ fn the_mesh_page_describes_the_per_session_sent_threads_list() {
 /// The value of the one `const NAME: &str = "...";` declaration in `path`, which rustfmt
 /// may wrap onto the next line.
 fn const_str(path: &str, name: &str) -> String {
-    let source = read(repo_root().join(path));
+    const_str_in(&read(repo_root().join(path)), name)
+}
+
+/// `const_str` over `source`, a file's text already read.
+fn const_str_in(source: &str, name: &str) -> String {
     let head = format!("const {name}: &str =");
     let start = source
         .find(&head)
-        .unwrap_or_else(|| panic!("{path} does not define const {name}"));
+        .unwrap_or_else(|| panic!("source does not define const {name}"));
     let end = source[start..]
         // Anchored at the line end: a value that opens with `;` puts `";` at its start.
         .find("\";\n")
-        .unwrap_or_else(|| panic!("{path} const {name} does not end with `\";`"));
+        .unwrap_or_else(|| panic!("const {name} does not end with `\";`"));
     let line = &source[start..=start + end];
     let mut literals = string_literals(line);
     assert_eq!(
         literals.len(),
         1,
-        "{path} const {name} is not one string literal whose declaration ends its line: {line:?}"
+        "const {name} is not one string literal whose declaration ends its line: {line:?}"
     );
     literals.pop().unwrap()
 }
@@ -4717,42 +4679,46 @@ fn printed_from(span: &str, pool: &[String]) -> bool {
 
 /// Every string literal the trust verbs `untrust`, `forget`, `block` and `unblock` print
 /// or bail with, placeholders blanked: the REPL emitters in src/repl/mesh.rs, the refusals
-/// in src/mesh/trust.rs, the words `UserWords` names a user with, the two confirmation
-/// constants and `plural`. A REPL literal that splices a const of src/repl/mesh.rs reads
-/// as the sentence it prints, the const's text in place of its name, and a const a REPL
-/// emitter prints or passes on as it stands is a fragment of its own.
+/// in src/mesh/trust.rs, the words `UserWords` names a user with and `plural`. A REPL
+/// literal that splices a const of src/repl/mesh.rs reads as the sentence it prints, the
+/// const's text in place of its name. The consts an emitter prints or passes on as they
+/// stand are listed beside it, so a const it only compares against is not a fragment.
 fn trust_verb_fragments() -> Vec<String> {
     let repl = "src/repl/mesh.rs";
     let trust = "src/mesh/trust.rs";
     let repl_source = read(repo_root().join(repl));
-    let emitters: Vec<String> = [
-        "untrust",
-        "untrusted_tail",
-        "untrust_identity",
-        "envoy_memory_sweep_line",
-        "unreadable_memory_stores",
-        "forget",
-        "block",
-        "block_identity",
-        "unblock",
-        "unblocked_standing",
-        "classify_untrust",
-        "classify_forget",
-        "confirmed_user_arg",
-    ]
-    .iter()
-    .map(|name| fn_body(repl, name))
-    .collect();
-    let mut fragments: Vec<String> = emitters
-        .iter()
-        .flat_map(|body| string_literals(body))
-        .map(|literal| with_consts_spliced(repl, &repl_source, &literal))
-        .collect();
-    fragments.extend(
-        emitters
-            .iter()
-            .flat_map(|body| consts_named_bare(repl, &repl_source, body)),
-    );
+    let emitters: [(&str, &[&str]); 13] = [
+        ("untrust", &["NOTHING_CHANGED", "DRY_RUN_NOTHING_CHANGED"]),
+        ("untrusted_tail", &["UNTRUSTED_REQUEST_LISTED"]),
+        ("untrust_identity", &[]),
+        ("envoy_memory_sweep_line", &[]),
+        ("unreadable_memory_stores", &[]),
+        ("forget", &["FORGET_CLAIMS_ONE", "FORGET_CLAIMS_MANY"]),
+        ("block", &["NOTHING_CHANGED"]),
+        ("block_identity", &["NOTHING_CHANGED"]),
+        ("unblock", &["NOTHING_CHANGED"]),
+        ("unblocked_standing", &[]),
+        ("classify_untrust", &[]),
+        ("classify_forget", &[]),
+        ("confirmed_user_arg", &[]),
+    ];
+    let mut fragments = Vec::new();
+    for (name, printed) in emitters {
+        let body = fn_body(repl, name);
+        fragments.extend(
+            string_literals(&body)
+                .iter()
+                .map(|literal| with_consts_spliced(&repl_source, literal)),
+        );
+        for constant in printed {
+            assert!(
+                body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|word| word == *constant),
+                "{repl}'s fn {name} no longer names {constant}; drop it from its printed consts"
+            );
+            fragments.push(const_str_in(&repl_source, constant));
+        }
+    }
     let mut sources: Vec<String> = [
         "untrust_destination",
         "untrust_identity",
@@ -4776,8 +4742,6 @@ fn trust_verb_fragments() -> Vec<String> {
     );
     sources.push(fn_body("src/mesh/idle.rs", "plural"));
     fragments.extend(sources.iter().flat_map(|source| string_literals(source)));
-    fragments.push(const_str(repl, "NOTHING_CHANGED"));
-    fragments.push(const_str(repl, "DRY_RUN_NOTHING_CHANGED"));
     fragments
         .iter()
         .map(|fragment| blank_placeholders(fragment))
@@ -4793,18 +4757,9 @@ fn names_str_const(source: &str, name: &str) -> bool {
         && source.contains(&format!("const {name}: &str ="))
 }
 
-/// The text of each `&str` const of `source`, the text of `path`, that `body` names
-/// outside a `{NAME}` placeholder.
-fn consts_named_bare(path: &str, source: &str, body: &str) -> Vec<String> {
-    body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|word| names_str_const(source, word) && !body.contains(&format!("{{{word}}}")))
-        .map(|word| const_str(path, word))
-        .collect()
-}
-
-/// `literal` with each `{NAME}` that names a `&str` const of `source`, the text of
-/// `path`, replaced by that const's text; every other brace is kept as written.
-fn with_consts_spliced(path: &str, source: &str, literal: &str) -> String {
+/// `literal` with each `{NAME}` that names a `&str` const of `source` replaced by that
+/// const's text; every other brace is kept as written.
+fn with_consts_spliced(source: &str, literal: &str) -> String {
     let mut out = String::with_capacity(literal.len());
     let mut rest = literal;
     while let Some(open) = rest.find('{') {
@@ -4816,7 +4771,7 @@ fn with_consts_spliced(path: &str, source: &str, literal: &str) -> String {
             .filter(|name| names_str_const(source, name));
         match name {
             Some(name) => {
-                out.push_str(&const_str(path, name));
+                out.push_str(&const_str_in(source, name));
                 rest = &after[name.len() + 1..];
             }
             None => {
@@ -5205,7 +5160,7 @@ fn both_fetch_sections_quote_the_fetch_lines_and_the_memory_checks() {
 /// The `mesh__fetch` results are built from the pieces `src/doc_drift.rs` holds both tool
 /// tables to: each `reason` word belongs to its `NotSharedReason`, the `not_shared` arm sets
 /// the keys that come with each and never the staged result's `staged_path`, and a spent
-/// attachment's answer names the `mesh__list` call. The producers in
+/// attachment's answer and a paged listing's `next_action` name the `mesh__list` call. The producers in
 /// `src/function/mesh.rs` are private, so their source is read here.
 #[test]
 fn the_fetch_tool_results_are_built_from_the_pieces_doc_drift_quotes() {
@@ -5229,6 +5184,10 @@ fn the_fetch_tool_results_are_built_from_the_pieces_doc_drift_quotes() {
         (
             "spent_attachment_result",
             "result[\"answered_from\"] = json!(ANSWERED_FROM_LOCAL_CLAIMS);",
+        ),
+        (
+            "list_result",
+            "result[\"next_action\"] = json!(format!(\"{LIST_PEER_CALL_LEAD}{peer} --cursor {next}\"));",
         ),
     ] {
         assert!(

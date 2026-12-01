@@ -4887,8 +4887,8 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
 /// numbered entries ending in `id <id8>` (a peer's with `expires in <span>`, this node's
 /// own led by `->`), the quoted question and `envoy asks:` indented under them, each
 /// section ending on its help pointer. The prose names the entry shapes, the titles and the
-/// outbound state words, and the `.mesh envoy answer` section quotes the nothing-sent line
-/// and the refusal a non-terminal gets. The answered state word is the private
+/// outbound state words, and the `.mesh envoy answer` section quotes the answer footer, the
+/// nothing-sent line and the refusal a non-terminal gets. The answered state word is the private
 /// `AWAITING_THE_MODEL`, so it is spelt here; tests/mesh_wiki_docs.rs holds that const to
 /// it.
 #[test]
@@ -4922,7 +4922,12 @@ fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
         format!("in the state `{OUTBOUND_NO_REPLY_YET}` until its reply arrives"),
     ];
     pending_needles.extend(sections.iter().map(|(title, _)| format!("`{title}`")));
+    assert_phrase_fixture(&pending_needles);
     let answer_needles = [
+        format!(
+            "`{ANSWER_FOOTER_LEAD}envoy answer {}`",
+            ANSWER_FOOTER_TAIL.replace("{id}", "<id>")
+        ),
         format!(
             "prints `{NOTHING_SENT_LEAD}envoy answer {}`, and the question stays open",
             NOTHING_SENT_TAIL.replace("{id}", "<id>")
@@ -5344,9 +5349,11 @@ fn the_sync_section_quotes_the_quiet_sync_lines() {
 
     let Some(wiki) = wiki_dir() else { return };
     let label = "Mesh-Commands.md";
+    let sync = section(&wiki_page(&wiki, label), "### `.mesh messaging sync`")
+        .expect("Mesh-Commands.md has a `.mesh messaging sync` section");
     report(
         "quiet sync lines the Commands page does not carry",
-        &phrase_hits(label, &wiki_page(&wiki, label), &quiet),
+        &phrase_hits(label, &sync, &quiet),
     );
 }
 
@@ -6110,8 +6117,9 @@ fn the_pages_quote_a_peers_refusal_with_the_side_that_has_to_act() {
                 "{label}: does not quote the peer's name in quotes before its short hash"
             ));
         }
-        let quotes: Vec<&str> = text
-            .split('`')
+        let quotes: Vec<&str> = code_spans(text)
+            .into_iter()
+            .map(|(_, span)| span)
             .filter(|span| span.contains(" refused the request: "))
             .collect();
         if quotes.is_empty() {
