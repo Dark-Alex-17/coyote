@@ -290,4 +290,81 @@ mod tests {
             "upgrade Coyote",
         );
     }
+
+    /// The whole refusal `load_card_refusals` gives for `bytes`, with `{path}` standing
+    /// for the file's path; the file is left as it was.
+    fn refusal_of(tag: &str, bytes: &[u8]) -> String {
+        let tmp = TempDir::new(tag);
+        let path = path_in(&tmp);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let err = format!("{:#}", load_card_refusals(&path).unwrap_err());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left untouched"
+        );
+        err.replace(&path.display().to_string(), "{path}")
+    }
+
+    #[test]
+    fn each_refusal_reads_in_full() {
+        let unversioned = "Mesh card-refusal list '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1. It is cache: move the file aside to start fresh.";
+        assert_eq!(refusal_of("card-refusals-full-empty", b""), unversioned);
+        assert_eq!(
+            refusal_of("card-refusals-full-unversioned", b"{\"refused\": []}"),
+            unversioned
+        );
+        assert_eq!(
+            refusal_of("card-refusals-full-garbage", b"{not json"),
+            unversioned
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-newer",
+                b"{\"version\": 2, \"refused\": []}"
+            ),
+            "Mesh card-refusal list '{path}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh."
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-older",
+                b"{\"version\": 0, \"refused\": []}"
+            ),
+            "Mesh card-refusal list '{path}' is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. It is cache: move the file aside to start fresh."
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-unknown-field",
+                b"{\"version\": 1, \"refused\": [], \"later\": true}"
+            ),
+            "Mesh card-refusal list '{path}' is not a version-1 card-refusal list: unknown field `later`, expected `version` or `refused` at line 1 column 37. It is cache: move the file aside to start fresh."
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-not-utf8",
+                b"{\"version\": 1, \"refused\": [\"\xff\"]}"
+            ),
+            "Mesh card-refusal list '{path}' is not a version-1 card-refusal list: invalid unicode code point at line 1 column 30. It is cache: move the file aside to start fresh."
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_refused() {
+        let tmp = TempDir::new("card-refusals-unreadable");
+        let path = path_in(&tmp);
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        let err = format!("{:#}", load_card_refusals(&path).unwrap_err());
+
+        assert_eq!(
+            err,
+            format!(
+                "Mesh card-refusal list '{}' could not be read: {cause}. It is cache: move the file aside to start fresh.",
+                path.display()
+            )
+        );
+        assert!(path.is_dir(), "the path is left as it was");
+    }
 }
