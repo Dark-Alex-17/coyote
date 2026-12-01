@@ -136,8 +136,9 @@ pub(crate) const PENDING_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// Both stores hold what other sessions asked and sent, so only their owner may read
-/// them; a write waits on another process's lock for as long as it is held.
+/// Both stores hold what other sessions asked and sent, so only their owner may read the
+/// data file; the directory and the lock file take the platform default. A write waits
+/// on another process's lock for as long as it is held.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
     file_mode: FileMode::OwnerOnly,
     dir_mode: DirMode::Default,
@@ -145,7 +146,6 @@ const STORE_OPTIONS: StoreOptions = StoreOptions {
 };
 
 impl StoreRecord for PendingRecord {
-    const VERSION: u64 = PENDING_RECORD_VERSION;
     // Spelled with its path because the schema scan takes every `: Store =` for a
     // literal; this one names the literal above, which the scan does read.
     const NAMES: crate::mesh::schema::Store = PENDING_STORE;
@@ -571,7 +571,6 @@ pub(crate) const INBOUND_STORE: Store = Store {
 };
 
 impl StoreRecord for InboundRecord {
-    const VERSION: u64 = INBOUND_RECORD_VERSION;
     const NAMES: crate::mesh::schema::Store = INBOUND_STORE;
 
     fn id(&self) -> &str {

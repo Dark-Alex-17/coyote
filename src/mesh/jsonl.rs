@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 /// One line of a `JsonlStore`.
 pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
-    const VERSION: u64;
     const NAMES: Store;
+    const VERSION: u64 = Self::NAMES.version;
 
     fn id(&self) -> &str;
 
@@ -100,13 +100,13 @@ impl<R: StoreRecord> JsonlStore<R> {
             if line.trim().is_empty() {
                 continue;
             }
-            let line_number = Some(index + 1);
+            let line_number = index + 1;
             // The version is read on its own first so a record from a newer Coyote is
             // named as such rather than failing on whatever field the newer layout added.
             let probe: VersionProbe = serde_json::from_str(line)
-                .with_context(|| R::NAMES.unversioned_refusal(&self.path, line_number))?;
+                .with_context(|| R::NAMES.unversioned_refusal(&self.path, Some(line_number)))?;
             if probe.version != R::VERSION {
-                bail!(R::NAMES.version_refusal(&self.path, line_number, probe.version));
+                bail!(R::NAMES.version_refusal(&self.path, Some(line_number), probe.version));
             }
             // Unlike `Store::malformed_context`, this text has never named the version.
             let record: R = serde_json::from_str(line).with_context(|| {
@@ -114,7 +114,7 @@ impl<R: StoreRecord> JsonlStore<R> {
                     "Mesh {} '{}' line {} is not a {}. {}",
                     R::NAMES.store,
                     self.path.display(),
-                    index + 1,
+                    line_number,
                     R::NAMES.record,
                     R::NAMES.remedy.sentence()
                 )
@@ -125,7 +125,7 @@ impl<R: StoreRecord> JsonlStore<R> {
                     "Mesh {} '{}' line {} has a `{field}` that is not an RFC 3339 timestamp. {}",
                     R::NAMES.store,
                     self.path.display(),
-                    index + 1,
+                    line_number,
                     R::NAMES.remedy.sentence()
                 );
             }
@@ -250,7 +250,7 @@ impl<R: StoreRecord> JsonlStore<R> {
     }
 }
 
-/// The lock files a writer is blocked on right now, so a test can tell a writer stuck on
+/// The lock files a writer has reached and not yet taken, so a test can tell a writer at
 /// the file lock from one that has not reached it yet.
 #[cfg(test)]
 pub(crate) mod lock_waits {
@@ -279,14 +279,14 @@ pub(crate) mod lock_waits {
         }
     }
 
-    /// Returns once a writer is blocked on `lock_path`, panicking if none is within
-    /// `within`.
+    /// Returns once a writer has reached the file lock at `lock_path`, panicking if none
+    /// has within `within`.
     pub(crate) fn wait_for_a_writer_on(lock_path: &Path, within: Duration) {
         let deadline = Instant::now() + within;
         while !WAITING.lock().iter().any(|path| path == lock_path) {
             assert!(
                 Instant::now() < deadline,
-                "no writer blocked on the file lock '{}' within {within:?}",
+                "no writer reached the file lock '{}' within {within:?}",
                 lock_path.display()
             );
             std::thread::sleep(Duration::from_millis(5));
