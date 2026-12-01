@@ -9,19 +9,18 @@
 //! to land. Every read parses the whole file and refuses it on the first bad line, as the
 //! pending store does, and the file is cache, so the remedy is to move it aside.
 
+use crate::mesh::jsonl::{DirMode, FileMode, JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{PEER_ID_MAX_CHARS, is_wire_id};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::shares::PeerRef;
 use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, rfc3339_utc};
-use crate::mesh::{mesh_cache_dir, parse_rfc3339, write_atomically};
+use crate::mesh::{mesh_cache_dir, parse_rfc3339};
 
 use anyhow::{Context, Result, bail};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 pub(crate) const GRANT_RECORD_VERSION: u64 = 1;
@@ -56,6 +55,53 @@ pub(crate) struct GrantedPath {
     /// How many uses the grant lent, the ceiling a `refund` may raise `uses_left` to.
     pub uses: u32,
     pub uses_left: u32,
+}
+
+const GRANT_STORE: Store = Store {
+    store: "grant store",
+    record: "grant",
+    version: GRANT_RECORD_VERSION,
+    remedy: Remedy::Cache,
+};
+
+/// The data file, its directory and the lock all take the platform default, and a write
+/// waits on another process's lock for as long as it is held.
+const STORE_OPTIONS: StoreOptions = StoreOptions {
+    file_mode: FileMode::Default,
+    dir_mode: DirMode::Default,
+    lock_wait: LockWait::Blocking,
+};
+
+/// A grant is keyed by its id and its peer together, so the store looks records up itself
+/// rather than through `KeyedRecord`.
+impl StoreRecord for GrantRecord {
+    // Spelled with its path because the schema scan takes every `: Store =` for a
+    // literal; this one names the literal above, which the scan does read.
+    const NAMES: crate::mesh::schema::Store = GRANT_STORE;
+    const STAMP_ARTICLE: &'static str = "an";
+
+    fn stamp(&self) -> (&'static str, &str) {
+        ("expires", &self.expires)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version != GRANT_RECORD_VERSION {
+            bail!(
+                "A grant record is version {} but this Coyote writes version {GRANT_RECORD_VERSION}; refusing to store it.",
+                self.version
+            );
+        }
+        Ok(())
+    }
+
+    /// A path holding more uses than it was lent would read as one a refund may keep
+    /// growing.
+    fn refuse_loaded(&self) -> Option<&'static str> {
+        self.paths
+            .iter()
+            .any(|granted| granted.uses_left > granted.uses)
+            .then_some("has a path with more uses left than were granted")
+    }
 }
 
 impl GrantRecord {
@@ -107,17 +153,16 @@ impl GrantRecord {
 /// The grants one instance has given, keyed by instance because a fork answers its own
 /// access requests and must not hand out the original's.
 pub(crate) struct GrantStore {
-    path: PathBuf,
-    /// Orders the read-modify-write of every mutation within this process; `file_lock`
-    /// does the same across processes.
-    write_lock: Mutex<()>,
+    file: JsonlStore<GrantRecord>,
 }
 
 impl GrantStore {
     pub(crate) fn new(cache_dir: &Path, instance_id: &str) -> Self {
         Self {
-            path: mesh_cache_dir(cache_dir).join(format!("grants-{instance_id}.jsonl")),
-            write_lock: Mutex::new(()),
+            file: JsonlStore::new(
+                mesh_cache_dir(cache_dir).join(format!("grants-{instance_id}.jsonl")),
+                STORE_OPTIONS,
+            ),
         }
     }
 
@@ -131,7 +176,7 @@ impl GrantStore {
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.file.path()
     }
 
     /// Records `paths` as fetchable by the instance at `peer_destination`, each
@@ -189,15 +234,14 @@ impl GrantStore {
             paths: granted,
             expires: rfc3339_utc(expires),
         };
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        records.retain(|existing| {
-            !(existing.is_expired(now)
-                || (existing.id == record.id && same_hash(&existing.peer, &record.peer)))
-        });
-        records.push(record.clone());
-        self.write_all(&records)?;
+        self.file.with_locked(|mut records| {
+            records.retain(|existing| {
+                !(existing.is_expired(now)
+                    || (existing.id == record.id && same_hash(&existing.peer, &record.peer)))
+            });
+            records.push(record.clone());
+            self.write_all(&records)
+        })?;
         Ok(record)
     }
 
@@ -207,19 +251,16 @@ impl GrantStore {
         let Some(peer) = canonical_hash(peer_destination) else {
             return Ok(false);
         };
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let before = records.len();
-        records.retain(|existing| !(existing.id == id && same_hash(&existing.peer, &peer)));
-        let revoked = records.len() < before;
-        if revoked {
-            self.write_all(&records)?;
-        }
-        Ok(revoked)
+        let revoked = self.file.with_locked_if_exists(|mut records| {
+            let before = records.len();
+            records.retain(|existing| !(existing.id == id && same_hash(&existing.peer, &peer)));
+            let revoked = records.len() < before;
+            if revoked {
+                self.write_all(&records)?;
+            }
+            Ok(revoked)
+        })?;
+        Ok(revoked.unwrap_or(false))
     }
 
     /// A preview of whether `peer` could fetch `path` right now: an unexpired grant for
@@ -232,18 +273,15 @@ impl GrantStore {
         path: &str,
         now: SystemTime,
     ) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        if evict(&mut records, now) > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(records
-            .iter()
-            .any(|record| record.is_for(peer) && record.has_use_for(path)))
+        let granted = self.file.with_locked_if_exists(|mut records| {
+            if evict(&mut records, now) > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(records
+                .iter()
+                .any(|record| record.is_for(peer) && record.has_use_for(path)))
+        })?;
+        Ok(granted.unwrap_or(false))
     }
 
     /// Reserves one use of `path` for `peer`, on the first unexpired grant that still has
@@ -251,21 +289,18 @@ impl GrantStore {
     /// is already spent; a caller serving on a grant must refuse the fetch on it. A grant
     /// whose every use is spent stays on file until it expires, so `refund` has a record.
     pub(crate) fn consume(&self, peer: &PeerRef<'_>, path: &str, now: SystemTime) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let swept = evict(&mut records, now);
-        let spent = records
-            .iter_mut()
-            .filter(|record| record.is_for(peer))
-            .any(|record| record.spend(path));
-        if spent || swept > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(spent)
+        let spent = self.file.with_locked_if_exists(|mut records| {
+            let swept = evict(&mut records, now);
+            let spent = records
+                .iter_mut()
+                .filter(|record| record.is_for(peer))
+                .any(|record| record.spend(path));
+            if spent || swept > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(spent)
+        })?;
+        Ok(spent.unwrap_or(false))
     }
 
     /// Hands back a use `consume` reserved, when the fetch it was reserved for could not
@@ -275,162 +310,43 @@ impl GrantStore {
     /// says nothing was restored, either because every grant already holds its full
     /// count or because the grant expired in between and the use went with it.
     pub(crate) fn refund(&self, peer: &PeerRef<'_>, path: &str, now: SystemTime) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let swept = evict(&mut records, now);
-        let restored = records
-            .iter_mut()
-            .filter(|record| record.is_for(peer))
-            .any(|record| record.restore(path));
-        if restored || swept > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(restored)
+        let restored = self.file.with_locked_if_exists(|mut records| {
+            let swept = evict(&mut records, now);
+            let restored = records
+                .iter_mut()
+                .filter(|record| record.is_for(peer))
+                .any(|record| record.restore(path));
+            if restored || swept > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(restored)
+        })?;
+        Ok(restored.unwrap_or(false))
     }
 
     pub(crate) fn prune(&self, now: SystemTime) -> Result<usize> {
-        // Nothing to prune means nothing to lock: taking the file lock would create the
-        // cache directory for a store that does not exist yet.
-        if !self.path.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let removed = evict(&mut records, now);
-        if removed > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(removed)
+        let removed = self.file.with_locked_if_exists(|mut records| {
+            let removed = evict(&mut records, now);
+            if removed > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(removed)
+        })?;
+        Ok(removed.unwrap_or(0))
     }
 
     #[cfg(test)]
     pub(crate) fn list(&self) -> Result<Vec<GrantRecord>> {
-        self.read_all()
+        self.file.list()
     }
 
-    /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
-    /// Coyote process of one identity shares the cache directory, and `write_atomically`
-    /// renames over the file itself, so the lock lives on a sibling that is never replaced.
-    fn file_lock(&self) -> Result<File> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
-        }
-        let lock_path = self.path.with_added_extension("lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| {
-                format!(
-                    "Failed to open mesh grant store lock '{}'",
-                    lock_path.display()
-                )
-            })?;
-        file.lock().with_context(|| {
-            format!(
-                "Failed to lock mesh grant store lock '{}'",
-                lock_path.display()
-            )
-        })?;
-        Ok(file)
-    }
-
-    /// Every record in the file, refusing the whole file on the first line that is not a
-    /// grant of this version with a readable expiry and no path holding more uses than
-    /// it was lent: a grant whose expiry does not parse would otherwise read as one that
-    /// never expires, and one with surplus uses as one a refund may keep growing.
-    fn read_all(&self) -> Result<Vec<GrantRecord>> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("Failed to read mesh grant store '{}'", self.path.display())
-                });
-            }
-        };
-        let mut records = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            // The version is read on its own first so a record from a newer Coyote is
-            // named as such rather than failing on whatever field the newer layout added.
-            let probe: VersionProbe = serde_json::from_str(line).with_context(|| {
-                unversioned_refusal(
-                    "grant store",
-                    &self.path,
-                    Some(index + 1),
-                    GRANT_RECORD_VERSION,
-                    Remedy::Cache,
-                )
-            })?;
-            if probe.version != GRANT_RECORD_VERSION {
-                bail!(version_refusal(
-                    "grant store",
-                    &self.path,
-                    Some(index + 1),
-                    probe.version,
-                    GRANT_RECORD_VERSION,
-                    Remedy::Cache
-                ));
-            }
-            let record: GrantRecord = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "Mesh grant store '{}' line {} is not a grant. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                )
-            })?;
-            if parse_rfc3339(&record.expires).is_none() {
-                bail!(
-                    "Mesh grant store '{}' line {} has an `expires` that is not an RFC 3339 timestamp. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                );
-            }
-            if record
-                .paths
-                .iter()
-                .any(|granted| granted.uses_left > granted.uses)
-            {
-                bail!(
-                    "Mesh grant store '{}' line {} has a path with more uses left than were granted. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                );
-            }
-            records.push(record);
-        }
-        Ok(records)
-    }
-
+    /// Refuses the whole write, before anything reaches the file, on a record the reader
+    /// would refuse by its version. The caller holds the store's locks, or is a test.
     fn write_all(&self, records: &[GrantRecord]) -> Result<()> {
-        let mut text = String::new();
         for record in records {
-            if record.version != GRANT_RECORD_VERSION {
-                bail!(
-                    "A grant record is version {} but this Coyote writes version {GRANT_RECORD_VERSION}; refusing to store it.",
-                    record.version
-                );
-            }
-            text.push_str(
-                &serde_json::to_string(record).context("Failed to serialize a mesh grant")?,
-            );
-            text.push('\n');
+            record.validate()?;
         }
-        write_atomically(&self.path, text.as_bytes())
+        self.file.write_all(records)
     }
 }
 
@@ -447,6 +363,7 @@ mod tests {
     use super::*;
     use crate::mesh::jsonl::lock_waits;
     use crate::mesh::test_support::{TempDir, fake_hash, siblings_of, t_epoch};
+    use std::fs;
 
     fn paths(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| (*text).to_string()).collect()
@@ -1361,7 +1278,8 @@ mod tests {
             .unwrap();
         let path = store.path().display().to_string();
         let remedy = "It is cache: move the file aside to start fresh.";
-        let edits: [(fn(&mut serde_json::Value), String); 6] = [
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(Edit, String); 6] = [
             (
                 |line| {
                     line.as_object_mut().unwrap().remove("version");

@@ -1,24 +1,26 @@
-//! A store kept as one JSON record per line, newest first, refused whole on the first
-//! line that is not a record of this build's version. Every read parses the whole file:
-//! a partial list would drop a record silently.
+//! A store kept as one JSON record per line, in the order its owner writes them, refused
+//! whole on the first line that is not a record of this build's version. Every read
+//! parses the whole file: a partial list would drop a record silently.
 
 use crate::mesh::parse_rfc3339;
 use crate::mesh::schema::{Store, VersionProbe};
-use crate::mesh::write_atomically_owner_only;
+use crate::mesh::{write_atomically, write_atomically_owner_only};
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
 use std::marker::PhantomData;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One line of a `JsonlStore`.
 pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
     const NAMES: Store;
     const VERSION: u64 = Self::NAMES.version;
-
-    fn id(&self) -> &str;
+    /// What a record that fails to serialize is called, "Failed to serialize a mesh {}".
+    const SERIALIZE_NOUN: &'static str = Self::NAMES.record;
+    /// The article before the timestamp field's name in a refusal, "has a `{field}`".
+    const STAMP_ARTICLE: &'static str = "a";
 
     /// The timestamp field's name and its text. A record whose time does not parse is
     /// refused on read rather than read as never expiring.
@@ -26,6 +28,17 @@ pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
 
     /// The refusals a write makes before the record reaches the file.
     fn validate(&self) -> Result<()>;
+
+    /// Why a record that parsed and has a readable stamp is still refused on read, as
+    /// the predicate of "Mesh {store} '<path>' line N {reason}"; `None` accepts it.
+    fn refuse_loaded(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// A record found by an id of its own, as `get`, `remove` and `upsert_with` look it up.
+pub(crate) trait KeyedRecord: StoreRecord {
+    fn id(&self) -> &str;
 }
 
 /// How the data file and its temp are created.
@@ -33,13 +46,25 @@ pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
 pub(crate) enum FileMode {
     /// Readable by the owner alone: `write_atomically_owner_only`.
     OwnerOnly,
+    /// Under the process umask: `write_atomically`.
+    Default,
 }
 
-/// How the store's directory is created when it is missing.
+/// How the store's directory is created when it is missing, by a write or by taking the
+/// file lock.
 #[derive(Clone, Copy)]
 pub(crate) enum DirMode {
     /// `fs::create_dir_all`, under the process umask.
     Default,
+}
+
+impl DirMode {
+    fn create(self, dir: &Path) -> Result<()> {
+        let created = match self {
+            Self::Default => fs::create_dir_all(dir),
+        };
+        created.with_context(|| format!("Failed to create directory '{}'", dir.display()))
+    }
 }
 
 /// How a mutation waits on `<path>.lock` while another process holds it.
@@ -122,7 +147,17 @@ impl<R: StoreRecord> JsonlStore<R> {
             let (field, at) = record.stamp();
             if parse_rfc3339(at).is_none() {
                 bail!(
-                    "Mesh {} '{}' line {} has a `{field}` that is not an RFC 3339 timestamp. {}",
+                    "Mesh {} '{}' line {} has {} `{field}` that is not an RFC 3339 timestamp. {}",
+                    R::NAMES.store,
+                    self.path.display(),
+                    line_number,
+                    R::STAMP_ARTICLE,
+                    R::NAMES.remedy.sentence()
+                );
+            }
+            if let Some(reason) = record.refuse_loaded() {
+                bail!(
+                    "Mesh {} '{}' line {} {reason}. {}",
                     R::NAMES.store,
                     self.path.display(),
                     line_number,
@@ -134,11 +169,6 @@ impl<R: StoreRecord> JsonlStore<R> {
         Ok(records)
     }
 
-    /// The record with `id`, read without taking any lock.
-    pub(crate) fn get(&self, id: &str) -> Result<Option<R>> {
-        Ok(self.list()?.into_iter().find(|record| record.id() == id))
-    }
-
     /// Replaces the file with `records`. The caller holds the store's locks, or is a
     /// test planting a file.
     pub(crate) fn write_all(&self, records: &[R]) -> Result<()> {
@@ -146,12 +176,14 @@ impl<R: StoreRecord> JsonlStore<R> {
         for record in records {
             text.push_str(
                 &serde_json::to_string(record)
-                    .with_context(|| format!("Failed to serialize a mesh {}", R::NAMES.record))?,
+                    .with_context(|| format!("Failed to serialize a mesh {}", R::SERIALIZE_NOUN))?,
             );
             text.push('\n');
         }
+        self.create_dir()?;
         match self.options.file_mode {
             FileMode::OwnerOnly => write_atomically_owner_only(&self.path, text.as_bytes()),
+            FileMode::Default => write_atomically(&self.path, text.as_bytes()),
         }
     }
 
@@ -174,6 +206,58 @@ impl<R: StoreRecord> JsonlStore<R> {
             return Ok(None);
         }
         self.with_locked(mutate).map(Some)
+    }
+
+    /// The store's directory, made per `DirMode` before `write_atomically*` or the file
+    /// lock would make it under the umask.
+    fn create_dir(&self) -> Result<()> {
+        match self.path.parent() {
+            Some(parent) => self.options.dir_mode.create(parent),
+            None => Ok(()),
+        }
+    }
+
+    /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
+    /// Coyote process of one identity shares the cache directory, and the write renames
+    /// over the file itself, so the lock lives on a sibling that is never replaced.
+    fn file_lock(&self) -> Result<File> {
+        self.create_dir()?;
+        let lock_path = self.path.with_added_extension("lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| {
+                format!(
+                    "Failed to open mesh {} lock '{}'",
+                    R::NAMES.store,
+                    lock_path.display()
+                )
+            })?;
+        let locked = match self.options.lock_wait {
+            LockWait::Blocking => {
+                #[cfg(test)]
+                lock_waits::arrive(&lock_path);
+                file.lock()
+            }
+        };
+        locked.with_context(|| {
+            format!(
+                "Failed to lock mesh {} lock '{}'",
+                R::NAMES.store,
+                lock_path.display()
+            )
+        })?;
+        Ok(file)
+    }
+}
+
+impl<R: KeyedRecord> JsonlStore<R> {
+    /// The record with `id`, read without taking any lock.
+    pub(crate) fn get(&self, id: &str) -> Result<Option<R>> {
+        Ok(self.list()?.into_iter().find(|record| record.id() == id))
     }
 
     /// `true` when a record with `id` was there to remove.
@@ -206,52 +290,12 @@ impl<R: StoreRecord> JsonlStore<R> {
             self.write_all(&records)
         })
     }
-
-    /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
-    /// Coyote process of one identity shares the cache directory, and the write renames
-    /// over the file itself, so the lock lives on a sibling that is never replaced.
-    fn file_lock(&self) -> Result<File> {
-        if let Some(parent) = self.path.parent() {
-            let created = match self.options.dir_mode {
-                DirMode::Default => fs::create_dir_all(parent),
-            };
-            created
-                .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
-        }
-        let lock_path = self.path.with_added_extension("lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| {
-                format!(
-                    "Failed to open mesh {} lock '{}'",
-                    R::NAMES.store,
-                    lock_path.display()
-                )
-            })?;
-        let locked = match self.options.lock_wait {
-            LockWait::Blocking => {
-                #[cfg(test)]
-                let _waiting = lock_waits::Waiting::on(&lock_path);
-                file.lock()
-            }
-        };
-        locked.with_context(|| {
-            format!(
-                "Failed to lock mesh {} lock '{}'",
-                R::NAMES.store,
-                lock_path.display()
-            )
-        })?;
-        Ok(file)
-    }
 }
 
-/// The lock files a writer has reached and not yet taken, so a test can tell a writer at
-/// the file lock from one that has not reached it yet.
+/// The lock files a writer has ever reached, so a test can tell a writer that got to the
+/// file lock from one that has not yet. Arrivals are never forgotten: a writer that took
+/// the lock and let it go before the test looked still counts, and every test store has a
+/// lock path of its own under its own temp directory.
 #[cfg(test)]
 pub(crate) mod lock_waits {
     use parking_lot::Mutex;
@@ -263,32 +307,17 @@ pub(crate) mod lock_waits {
     /// waiting this long is waiting without a bound.
     pub(crate) const WELL_PAST_ANY_BOUNDED_WAIT: Duration = Duration::from_secs(3);
 
-    static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static ARRIVED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-    /// Marks `lock_path` waited on until dropped.
-    pub(super) struct Waiting(PathBuf);
-
-    impl Waiting {
-        pub(super) fn on(lock_path: &Path) -> Self {
-            WAITING.lock().push(lock_path.to_path_buf());
-            Self(lock_path.to_path_buf())
-        }
+    pub(super) fn arrive(lock_path: &Path) {
+        ARRIVED.lock().push(lock_path.to_path_buf());
     }
 
-    impl Drop for Waiting {
-        fn drop(&mut self) {
-            let mut waiting = WAITING.lock();
-            if let Some(at) = waiting.iter().position(|path| *path == self.0) {
-                waiting.remove(at);
-            }
-        }
-    }
-
-    /// Returns once a writer has reached the file lock at `lock_path`, panicking if none
-    /// has within `within`.
+    /// Returns once a writer has reached the file lock at `lock_path`, now or earlier,
+    /// panicking if none has within `within`.
     pub(crate) fn wait_for_a_writer_on(lock_path: &Path, within: Duration) {
         let deadline = Instant::now() + within;
-        while !WAITING.lock().iter().any(|path| path == lock_path) {
+        while !ARRIVED.lock().iter().any(|path| path == lock_path) {
             assert!(
                 Instant::now() < deadline,
                 "no writer reached the file lock '{}' within {within:?}",
