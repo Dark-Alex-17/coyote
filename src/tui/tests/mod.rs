@@ -3640,8 +3640,13 @@ fn a_drafts_markdown_is_coloured_unless_the_setting_is_off() {
         tui_composer_markdown: false,
         ..(*plain_config()).clone()
     });
-    let mut plain = Harness::new(80, 24, config, FooterInfo::default());
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    let mut plain = Harness::new(80, 24, config, footer);
     plain.app.set_no_color(false);
+    assert!(plain.app.theme.composer_markdown.is_some());
     plain.type_text(DRAFT);
     plain.draw();
     assert!(row_text(&plain, COMPOSER_TEXT_ROW).starts_with(DRAFT));
