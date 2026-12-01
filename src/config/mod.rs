@@ -1876,6 +1876,7 @@ clients:
     fn config_template_documents_tui_composer_markdown() {
         let example = include_str!("../../config.example.yaml");
         for text in [CONFIG_TEMPLATE, example] {
+            let text = text.replace("\r\n", "\n");
             assert!(text.contains(
                 "\ntui_composer_markdown: true      # Colors the markdown in your draft as you type it in the TUI composer: `code`, **bold**,\n                                 # *italic*, headings, lists, links and ``` code blocks. The marks stay visible, just dimmed. Off when NO_COLOR is set\n"
             ));

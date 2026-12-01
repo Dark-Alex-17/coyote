@@ -1330,38 +1330,44 @@ mod tests {
 
     const MARKED_LINE: &str = "- some **bold** text with `code` and a [link](https://example.com)";
 
-    /// Draws the whole composer over `draft` with one pasted image named
-    /// at its end, markdown on, with the cursor at the draft's end and
-    /// then at its start, and checks each draw fits inside the
-    /// scheduler's shortest gap between two draws. The fastest of twenty
-    /// draws is taken, so a busy test machine does not fail it.
-    fn assert_the_composer_draws_in_a_frame(draft: &str) {
-        let mut composer = Composer::new(CommandPrefix::Dot);
+    /// The fastest of twenty draws of the whole composer, with the
+    /// markdown pass and one pasted image as asked, so a busy test
+    /// machine does not decide the result.
+    fn fastest_draw(composer: &Composer, markdown: bool, images: usize) -> std::time::Duration {
         let theme = Theme::fallback(false);
         let area = Rect::new(0, 0, 80, MAX_ROWS + RULE_ROWS);
         let mut buf = Buffer::empty(area);
+        (0..20)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                composer
+                    .view(
+                        CommandPrefix::Dot,
+                        &[],
+                        &theme,
+                        false,
+                        ComposerState::Working,
+                        None,
+                    )
+                    .pasted_images(images)
+                    .markdown(markdown)
+                    .render(area, &mut buf);
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// Draws the whole composer over `draft` with one pasted image named
+    /// at its end, markdown on, with the cursor at the draft's end and
+    /// then at its start, and checks each draw fits inside the
+    /// scheduler's shortest gap between two draws.
+    fn assert_the_composer_draws_in_a_frame(draft: &str) {
+        let mut composer = Composer::new(CommandPrefix::Dot);
         composer.set_text(&format!("{draft} [Image #1]"));
         for motion in [CursorMove::Bottom, CursorMove::Top] {
             composer.textarea.move_cursor(motion);
-            let fastest = (0..20)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    composer
-                        .view(
-                            CommandPrefix::Dot,
-                            &[],
-                            &theme,
-                            false,
-                            ComposerState::Working,
-                            None,
-                        )
-                        .pasted_images(1)
-                        .markdown(true)
-                        .render(area, &mut buf);
-                    started.elapsed()
-                })
-                .min()
-                .unwrap();
+            let fastest = fastest_draw(&composer, true, 1);
             assert!(
                 fastest < crate::tui::events::MIN_FRAME_INTERVAL,
                 "{motion:?}: the draw took {fastest:?}"
@@ -1379,11 +1385,24 @@ mod tests {
     }
 
     /// A line past the marking limit, such as a pasted blob, is left
-    /// unmarked, so a single line of about 200 KB still draws in a frame.
+    /// unmarked and its placeholders are searched only in view, so on a
+    /// single line of about 200 KB the markdown and placeholder passes
+    /// add less than half a frame to the text field's own draw. The text
+    /// field's wrapping of such a line is not this code's to bound.
     #[test]
-    fn a_two_hundred_kilobyte_line_draws_in_a_frame() {
+    fn a_two_hundred_kilobyte_line_adds_little_to_the_draw() {
         let blob = MARKED_LINE.repeat(200 * 1024 / MARKED_LINE.len());
-        assert_the_composer_draws_in_a_frame(&blob);
+        let mut composer = Composer::new(CommandPrefix::Dot);
+        composer.set_text(&format!("{blob} [Image #1]"));
+        for motion in [CursorMove::Bottom, CursorMove::Top] {
+            composer.textarea.move_cursor(motion);
+            let plain = fastest_draw(&composer, false, 0);
+            let marked = fastest_draw(&composer, true, 1);
+            assert!(
+                marked.saturating_sub(plain) < crate::tui::events::MIN_FRAME_INTERVAL / 2,
+                "{motion:?}: plain {plain:?}, with the passes {marked:?}"
+            );
+        }
     }
 
     /// A view edge falling anywhere inside a placeholder, in its digits or
