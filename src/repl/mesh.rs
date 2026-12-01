@@ -1549,29 +1549,29 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
     let inbox = ctx.app.mesh.peer_inbox();
     let view = inbox.human_view();
     if view.shown == 0 {
-        out_text("Inbox is empty; nothing to clear.");
+        out_text(INBOX_NOTHING_TO_CLEAR);
         return Ok(());
     }
     let messages = plural(view.shown, "message", "messages");
-    let mut question = format!("Clear {messages} from your inbox?");
+    let mut question = format!("{INBOX_CLEAR_LEAD}{messages}{INBOX_CLEAR_TAIL}");
     if view.unseen > 0 {
         let which = match (view.unseen, view.shown) {
             (1, 1) => "it".to_string(),
             (unseen, shown) if unseen == shown => "them".to_string(),
             (unseen, _) => format!("{unseen} of them"),
         };
-        question.push_str(&format!(" You have not seen {which} yet."));
+        question.push_str(&format!("{INBOX_UNSEEN_LEAD}{which}{INBOX_UNSEEN_TAIL}"));
     }
     if view.unread_by_model > 0 {
         question.push_str(&format!(" {}", kept_for_model_text(view.unread_by_model)));
     }
-    question.push_str(" This cannot be undone.");
+    question.push_str(INBOX_CLEAR_UNDONE);
     if !confirm_or_flag(&question, "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
     let kept = inbox.clear_for_human(&view);
-    let mut done = format!("Cleared {messages} from your inbox.");
+    let mut done = format!("{INBOX_CLEARED_LEAD}{messages}{INBOX_CLEARED_TAIL}");
     if kept > 0 {
         done.push_str(&format!(" {}", kept_for_model_text(kept)));
     }
@@ -1579,16 +1579,27 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const INBOX_NOTHING_TO_CLEAR: &str = "Inbox is empty; nothing to clear.";
+pub(crate) const INBOX_CLEAR_LEAD: &str = "Clear ";
+pub(crate) const INBOX_CLEAR_TAIL: &str = " from your inbox?";
+pub(crate) const INBOX_UNSEEN_LEAD: &str = " You have not seen ";
+pub(crate) const INBOX_UNSEEN_TAIL: &str = " yet.";
+pub(crate) const INBOX_CLEAR_UNDONE: &str = " This cannot be undone.";
+pub(crate) const INBOX_CLEARED_LEAD: &str = "Cleared ";
+pub(crate) const INBOX_CLEARED_TAIL: &str = " from your inbox.";
+
 fn kept_for_model_text(count: usize) -> String {
     if count == 1 {
-        "The model has not read 1 message yet; it stays for the model, out of your view."
-            .to_string()
+        KEPT_FOR_MODEL_ONE.to_string()
     } else {
         format!(
             "The model has not read {count} messages yet; they stay for the model, out of your view."
         )
     }
 }
+
+pub(crate) const KEPT_FOR_MODEL_ONE: &str =
+    "The model has not read 1 message yet; it stays for the model, out of your view.";
 
 /// How many staged paths a `--purge-files --dry-run` lists before counting the rest.
 const PURGE_PREVIEW_LINES: usize = 20;
@@ -5569,7 +5580,7 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let namer = trust_namer(ctx, &store);
             let who = namer.who(Some(&preview.identity), &destination);
             out_text(&format!(
-                "This revokes {who}: it can no longer message you, ask your envoy or fetch your files; {} stays known, so they can ask again and you will see the request. {}",
+                "{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}",
                 who.user,
                 untrusted_tail(&destination, preview.deny_stays)
             ));
@@ -5618,6 +5629,12 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const REVOKES_LEAD: &str = "This revokes ";
+pub(crate) const REVOKES_MIDDLE: &str =
+    ": it can no longer message you, ask your envoy or fetch your files; ";
+pub(crate) const REVOKES_TAIL: &str =
+    " stays known, so they can ask again and you will see the request. ";
+
 /// How a revoked session is treated from now on: a block that stands keeps its requests
 /// to be trusted out too, so the remedy is named in place of the request.
 fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
@@ -5626,9 +5643,12 @@ fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
             "It stays blocked, so its requests to be trusted are ignored; .mesh access unblock session {destination} lifts that."
         )
     } else {
-        "A request from it to be trusted is listed by .mesh access requests again.".to_string()
+        UNTRUSTED_REQUEST_LISTED.to_string()
     }
 }
+
+pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
+    "A request from it to be trusted is listed by .mesh access requests again.";
 
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
@@ -5764,7 +5784,7 @@ fn envoy_memory_sweep_line(
     let sentence = match after {
         Some(Ok(RememberedOf { threads: 0, .. })) | None => match before {
             Some(Ok(remembered)) if remembered.threads > 0 => Some(format!(
-                "Forgot the {} remembered of it.",
+                "{FORGOT_MEMORY_LEAD}{}{FORGOT_MEMORY_TAIL}",
                 plural(
                     remembered.threads,
                     "envoy conversation",
@@ -5792,6 +5812,9 @@ fn envoy_memory_sweep_line(
         (Some(sentence), Some(stores)) => Some(format!("{sentence} {stores}.")),
     }
 }
+
+pub(crate) const FORGOT_MEMORY_LEAD: &str = "Forgot the ";
+pub(crate) const FORGOT_MEMORY_TAIL: &str = " remembered of it.";
 
 /// What a revocation's disclosure says of the envoy memory stores whose index cannot be
 /// read: they may hold more of the identity, and only `.mesh envoy memory forget all` reaches
@@ -5856,9 +5879,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         None => false,
     };
     if preview.is_empty() && knocks == 0 && claims == 0 && !remembered {
-        bail!(
-            "{user} is a stranger already: no trust, block, request to be trusted, name, remembered attachment or envoy memory is recorded for them, so there is nothing to forget. .mesh envoy memory forget {identity} --dry-run lists what the envoy memory on disk holds of them."
-        );
+        bail!("{user}{STRANGER_ALREADY_LEAD}{identity}{STRANGER_ALREADY_TAIL}");
     }
     let expected = format!("forget-{}", short(&identity));
     if let Some(token) = &confirm
@@ -5915,12 +5936,8 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         }
         if claims > 0 {
             lines.push(format!(
-                "  {} from their sessions",
-                plural(
-                    claims,
-                    "remembered attachment, grant or access request",
-                    "remembered attachments, grants and access requests"
-                )
+                "  {}{FORGET_CLAIMS_TAIL}",
+                plural(claims, FORGET_CLAIMS_ONE, FORGET_CLAIMS_MANY)
             ));
         }
         lines
@@ -5962,9 +5979,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let knocks = runtime.knock_gate().forget_identity(&identity);
             let claims = runtime.memory().forget_identity(&identity);
             runtime.forget_card_cadence(&identity);
-            let mut lines = vec![format!(
-                "Forgot {user}: trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again."
-            )];
+            let mut lines = vec![format!("{FORGOT_LEAD}{user}{FORGOT_TAIL}")];
             lines.extend(erased(&forgotten, *knocks.as_ref().unwrap_or(&0), claims));
             lines.extend(envoy_memory_sweep_line(
                 &identity,
@@ -5981,6 +5996,15 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) const STRANGER_ALREADY_LEAD: &str = " is a stranger already: no trust, block, request to be trusted, name, remembered attachment or envoy memory is recorded for them, so there is nothing to forget. .mesh envoy memory forget ";
+pub(crate) const STRANGER_ALREADY_TAIL: &str =
+    " --dry-run lists what the envoy memory on disk holds of them.";
+pub(crate) const FORGET_CLAIMS_ONE: &str = "remembered attachment, grant or access request";
+pub(crate) const FORGET_CLAIMS_MANY: &str = "remembered attachments, grants and access requests";
+pub(crate) const FORGET_CLAIMS_TAIL: &str = " from their sessions";
+pub(crate) const FORGOT_LEAD: &str = "Forgot ";
+pub(crate) const FORGOT_TAIL: &str = ": trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again.";
 
 fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
@@ -10746,10 +10770,13 @@ fn answer_route(inbound: bool, outbound: bool) -> AnswerRoute {
 
 fn via_text(via: PeerVia) -> &'static str {
     match via {
-        PeerVia::Direct => "direct",
-        PeerVia::StoreAndForward => "store-and-forward",
+        PeerVia::Direct => VIA_DIRECT,
+        PeerVia::StoreAndForward => VIA_STORE_AND_FORWARD,
     }
 }
+
+pub(crate) const VIA_DIRECT: &str = "direct";
+pub(crate) const VIA_STORE_AND_FORWARD: &str = "store-and-forward";
 
 /// The progress line before an answer goes out, the session named `who`, its
 /// `<user> / <session>`, quoted as it stands with the short hash after it.
@@ -10790,10 +10817,11 @@ fn result_follows() {
 }
 
 fn dropped_warning(dropped: usize) -> String {
-    format!(
-        "WARNING: {dropped} message(s) were dropped before you read them because the inbox was full."
-    )
+    format!("{WARNING_LEAD}{dropped}{DROPPED_WARNING_TAIL}")
 }
+
+pub(crate) const DROPPED_WARNING_TAIL: &str =
+    " message(s) were dropped before you read them because the inbox was full.";
 
 /// Asks the human when nothing already said yes: `flag_given` skips the prompt, no
 /// terminal on stdin is an error naming the flag rather than a hang, and any prompt
@@ -10843,13 +10871,16 @@ const ANSWER_PROMPT: &str = "Your answer:";
 fn nothing_sent(route: AnswerRoute, id: &str) -> NoticeText {
     let (group, verb) = route.command();
     NoticeText::from_template(
-        &format!(
-            "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh {group} {verb} {{id}} \"<text>\"."
-        ),
+        &format!("{NOTHING_SENT_LEAD}{group} {verb} {NOTHING_SENT_TAIL}"),
         &[],
         &[("id", id)],
     )
 }
+
+pub(crate) const NOTHING_SENT_LEAD: &str =
+    "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh ";
+/// A template: `{id}` is filled with the question's full id.
+pub(crate) const NOTHING_SENT_TAIL: &str = "{id} \"<text>\".";
 
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
@@ -10874,13 +10905,17 @@ fn prompt_answer_text_with(
     if !stdin_is_tty {
         let (group, verb) = route.command();
         bail!(
-            "`.mesh {group} {verb} {id}` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
+            "{NO_TERMINAL_ANSWER_LEAD}{group} {verb} {id}{NO_TERMINAL_ANSWER_MIDDLE}{group} {verb} {id}{NO_TERMINAL_ANSWER_TAIL}"
         );
     }
     Ok(prompt(ANSWER_PROMPT)
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty()))
 }
+
+pub(crate) const NO_TERMINAL_ANSWER_LEAD: &str = "`.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_MIDDLE: &str = "` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_TAIL: &str = " \"<text>\"`.";
 
 pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
     stream_is_tty && !no_color
@@ -12436,9 +12471,7 @@ fn verb_help_note(group: &str, verb: &str) -> Option<&'static str> {
         ("access", "ask") => {
             "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides."
         }
-        ("messaging", "send") => {
-            "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox)."
-        }
+        ("messaging", "send") => REPLY_LANDS_NOTE,
         ("messaging", "broadcast") => {
             "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox."
         }
@@ -12501,6 +12534,8 @@ fn verb_help_note(group: &str, verb: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+pub(crate) const REPLY_LANDS_NOTE: &str = "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).";
 
 fn is_public(config: &MeshConfig) -> bool {
     config
@@ -12920,17 +12955,20 @@ fn own_session_name(session: &str) -> String {
 fn asked_by(verb: &str, asker: Option<&InstanceSession>) -> String {
     match asker {
         Some(InstanceSession::Running(session)) => {
-            format!("{verb} by {}", own_session_name(session))
+            format!("{verb}{ASKED_BY_JOIN}{}", own_session_name(session))
         }
         Some(InstanceSession::Gone(session)) => {
             format!(
-                "{verb} by {}{ENDED_SESSION_MARK}",
+                "{verb}{ASKED_BY_JOIN}{}{ENDED_SESSION_MARK}",
                 own_session_name(session)
             )
         }
-        None => format!("{verb} by another session"),
+        None => format!("{verb}{ASKED_BY_JOIN}{ANOTHER_SESSION_ASKER}"),
     }
 }
+
+pub(crate) const ASKED_BY_JOIN: &str = " by ";
+pub(crate) const ANOTHER_SESSION_ASKER: &str = "another session";
 
 /// A trust record's key-change mark with, when the peer table has heard it, the destination
 /// the same instance announces under the new identity, so the marker can name what to trust,
@@ -14192,11 +14230,11 @@ fn render_inbox(
             match part {
                 Part::Text { text } => {
                     let text = peer_line(Some(text), PEER_CONTENT_MAX_CHARS).unwrap_or_default();
-                    lines.extend(indented_rows("text: ", &text, width));
+                    lines.extend(indented_rows(INBOX_TEXT_LABEL, &text, width));
                 }
                 Part::Data { data } => {
                     let row = format!("{} bytes", data.to_string().len());
-                    lines.extend(indented_rows("data: ", &row, width));
+                    lines.extend(indented_rows(INBOX_DATA_LABEL, &row, width));
                 }
                 Part::File {
                     name,
@@ -14214,7 +14252,7 @@ fn render_inbox(
                     };
                     let name = shown(name);
                     let row = format!("{name} ({size} B) {location}");
-                    lines.extend(indented_rows("file: ", &row, width));
+                    lines.extend(indented_rows(INBOX_FILE_LABEL, &row, width));
                 }
             }
         }
@@ -14238,7 +14276,7 @@ fn render_inbox(
         };
         if let Some(disposition) = message.disposition {
             lines.extend(indented_rows(
-                "disposition: ",
+                INBOX_DISPOSITION_LABEL,
                 &format!(
                     "{} ({})",
                     disposition.wire_name(),
@@ -14249,7 +14287,7 @@ fn render_inbox(
         }
         if let Some(seconds) = message.retry_after {
             lines.extend(indented_rows(
-                "retry after: ",
+                INBOX_RETRY_AFTER_LABEL,
                 &format!("{seconds} s"),
                 width,
             ));
@@ -14269,6 +14307,12 @@ fn render_inbox(
     }
     blocks.join("\n\n")
 }
+
+pub(crate) const INBOX_TEXT_LABEL: &str = "text: ";
+pub(crate) const INBOX_DATA_LABEL: &str = "data: ";
+pub(crate) const INBOX_FILE_LABEL: &str = "file: ";
+pub(crate) const INBOX_DISPOSITION_LABEL: &str = "disposition: ";
+pub(crate) const INBOX_RETRY_AFTER_LABEL: &str = "retry after: ";
 
 /// How the inbox labels a reply to a question the model asked, until the model
 /// collects it.
@@ -14305,7 +14349,7 @@ fn inbox_header(row: &InboxRow) -> String {
             let name = if name.is_empty() { "unknown" } else { name };
             let thread = short(message.thread());
             let mut header = format!(
-                "{} . from {name} ({}) . {via} . {time} . thread {thread}",
+                "{}{INBOX_FROM}{name} ({}) . {via} . {time}{INBOX_THREAD}{thread}",
                 message.kind,
                 short(&message.source_destination),
             );
@@ -14314,23 +14358,30 @@ fn inbox_header(row: &InboxRow) -> String {
                 .as_deref()
                 .filter(|id| *id != message.thread())
             {
-                header.push_str(&format!(" . reply to {}", short(id)));
+                header.push_str(&format!("{INBOX_REPLY_TO}{}", short(id)));
             }
             header
         }
         InboxSender::ThisNode { answered } => {
             let id = short(message.in_reply_to.as_deref().unwrap_or(message.thread()));
             format!(
-                "you -> {answered} ({}) . {via} . {time} . answering {id}",
+                "{INBOX_OWN_LEAD}{answered} ({}) . {via} . {time}{INBOX_ANSWERING}{id}",
                 short(&message.destination),
             )
         }
     };
     if row.new {
-        header.push_str(" . new");
+        header.push_str(INBOX_NEW_MARK);
     }
     header
 }
+
+pub(crate) const INBOX_FROM: &str = " . from ";
+pub(crate) const INBOX_THREAD: &str = " . thread ";
+pub(crate) const INBOX_REPLY_TO: &str = " . reply to ";
+pub(crate) const INBOX_OWN_LEAD: &str = "you -> ";
+pub(crate) const INBOX_ANSWERING: &str = " . answering ";
+pub(crate) const INBOX_NEW_MARK: &str = " . new";
 
 /// What a reply's disposition means for the reader, after its wire name: from the
 /// sending session's side for its reply, from this node's for its own copy of what the
@@ -14406,12 +14457,15 @@ impl QuestionRow {
         let line = match record.kind {
             CorrelationKind::Ask => {
                 format!(
-                    "{} . collect it from that session",
-                    asked_by("asked", asker)
+                    "{} . {COLLECT_FROM_THAT_SESSION}",
+                    asked_by(ASKED_LABEL, asker)
                 )
             }
             CorrelationKind::Message => {
-                format!("{} . follow up from that session", asked_by("sent", asker))
+                format!(
+                    "{} . {FOLLOW_UP_FROM_THAT_SESSION}",
+                    asked_by(SENT_LABEL, asker)
+                )
             }
         };
         row.extra.push(("", line));
@@ -14427,16 +14481,16 @@ impl QuestionRow {
 
     fn outbound(record: &PendingRecord, name: String) -> Self {
         let state = match record.state {
-            PendingState::Open if record.kind == CorrelationKind::Message => "no reply yet",
-            PendingState::Open => "open",
-            PendingState::Escalated => "escalated: that session's user has been asked",
+            PendingState::Open if record.kind == CorrelationKind::Message => OUTBOUND_NO_REPLY_YET,
+            PendingState::Open => OUTBOUND_OPEN,
+            PendingState::Escalated => OUTBOUND_ESCALATED,
             PendingState::Answered => AWAITING_THE_MODEL,
         };
         Self {
             state,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "sent",
+            when_label: SENT_LABEL,
             when: parse_rfc3339(&record.sent_at),
             id: record.id.clone(),
             body: record.question.clone(),
@@ -14451,10 +14505,10 @@ impl QuestionRow {
 
     fn inbound(record: &InboundRecord, name: String, now: SystemTime) -> Self {
         Self {
-            state: "awaiting your answer",
+            state: INBOUND_AWAITING,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "asked",
+            when_label: ASKED_LABEL,
             when: parse_rfc3339(&record.received_at),
             id: record.id.clone(),
             body: record.question.clone(),
@@ -14469,10 +14523,10 @@ impl QuestionRow {
 
     fn access(record: &InboundRecord, name: String, now: SystemTime) -> Self {
         Self {
-            state: "access request",
+            state: ACCESS_REQUEST_STATE,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "asked",
+            when_label: ASKED_LABEL,
             when: parse_rfc3339(&record.received_at),
             id: record.id.clone(),
             body: String::new(),
@@ -14486,6 +14540,16 @@ impl QuestionRow {
     }
 }
 
+pub(crate) const COLLECT_FROM_THAT_SESSION: &str = "collect it from that session";
+pub(crate) const FOLLOW_UP_FROM_THAT_SESSION: &str = "follow up from that session";
+pub(crate) const OUTBOUND_NO_REPLY_YET: &str = "no reply yet";
+pub(crate) const OUTBOUND_OPEN: &str = "open";
+pub(crate) const OUTBOUND_ESCALATED: &str = "escalated: that session's user has been asked";
+pub(crate) const INBOUND_AWAITING: &str = "awaiting your answer";
+pub(crate) const ACCESS_REQUEST_STATE: &str = "access request";
+pub(crate) const ASKED_LABEL: &str = "asked";
+pub(crate) const SENT_LABEL: &str = "sent";
+
 /// What is left of `PENDING_TTL` for a record that arrived at `received_at`, zero once
 /// it has run out; `None` for a stamp that does not parse or that sits within
 /// `PENDING_TTL` of the platform's latest representable time.
@@ -14498,11 +14562,15 @@ fn time_left(received_at: &str, now: SystemTime) -> Option<Duration> {
 fn answer_footer(route: AnswerRoute, id: &str) -> NoticeText {
     let (group, verb) = route.command();
     NoticeText::from_template(
-        &format!("answer: .mesh {group} {verb} {{id}} \"<text>\""),
+        &format!("{ANSWER_FOOTER_LEAD}{group} {verb} {ANSWER_FOOTER_TAIL}"),
         &[],
         &[("id", id)],
     )
 }
+
+pub(crate) const ANSWER_FOOTER_LEAD: &str = "answer: .mesh ";
+/// A template: `{id}` is filled with the question's full id.
+pub(crate) const ANSWER_FOOTER_TAIL: &str = "{id} \"<text>\"";
 
 /// A question block in the `.mesh messaging inbox` shape: a header the colour paints, then the
 /// body, the envoy's framing and the extra rows, each indented and word-wrapped at
@@ -14528,7 +14596,7 @@ fn render_question_block(
         lines.extend(quoted_rows("", &body, width));
     }
     if let Some(question) = peer_line(Some(&row.envoy_question), INBOUND_ENVOY_QUESTION_MAX_CHARS) {
-        lines.extend(quoted_rows("envoy asks: ", &question, width));
+        lines.extend(quoted_rows(ENVOY_ASKS_LABEL, &question, width));
     }
     for (label, text) in &row.extra {
         lines.extend(
@@ -14541,27 +14609,33 @@ fn render_question_block(
     joined_text(lines, "\n")
 }
 
+pub(crate) const ENVOY_ASKS_LABEL: &str = "envoy asks: ";
+
 /// A question block's first line, dot-separated: state, peer, when it was asked or
 /// sent as a relative age, the short id, and the time left when that is known.
 fn question_header(row: &QuestionRow, now: SystemTime) -> NoticeText {
     let age = match row.when {
         Some(when) => age_text(now, when),
-        None => "at an unknown time".to_string(),
+        None => PENDING_UNKNOWN_AGE.to_string(),
     };
     let mut header = NoticeText::default()
         .frame(format!("{} . ", row.state))
         .peer(row.name.clone())
         .frame(format!(
-            "{} . {} {age} . id ",
+            "{} . {} {age}{PENDING_ID_LEAD}",
             hash_after(&row.name, &row.destination),
             row.when_label
         ))
         .peer(short(&row.id));
     if let Some(left) = row.expires_in {
-        header = header.frame(format!(" . expires in {}", span_text(left)));
+        header = header.frame(format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)));
     }
     header
 }
+
+pub(crate) const PENDING_UNKNOWN_AGE: &str = "at an unknown time";
+pub(crate) const PENDING_ID_LEAD: &str = " . id ";
+pub(crate) const PENDING_EXPIRES_IN_LEAD: &str = " . expires in ";
 
 /// `header` painted as `tool_name_text_forced` paints a line, its runs kept apart so the
 /// peer's part is still quoted as it stands.
@@ -14650,29 +14724,29 @@ fn render_pending(
     let sections = [
         (
             PendingList::Escalated,
-            "Waiting for YOU",
-            "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>",
+            PENDING_ESCALATED_TITLE,
+            PENDING_ESCALATED_COMMANDS,
             escalated.iter().collect::<Vec<_>>(),
             false,
         ),
         (
             PendingList::Access,
-            "Access requests",
-            "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>",
+            PENDING_ACCESS_TITLE,
+            PENDING_ACCESS_COMMANDS,
             access.iter().collect(),
             false,
         ),
         (
             PendingList::Asked,
-            "Asked by your sessions",
-            "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",
+            PENDING_ASKED_TITLE,
+            PENDING_ASKED_COMMANDS,
             questions,
             true,
         ),
         (
             PendingList::Asked,
-            "Sent by your sessions",
-            "follow up: .mesh messaging follow-up <id> \"<text>\"",
+            PENDING_SENT_TITLE,
+            PENDING_SENT_COMMANDS,
             messages,
             true,
         ),
@@ -14698,7 +14772,7 @@ fn render_pending(
             continue;
         }
         let header = if rows.is_empty() {
-            format!("{title}: none")
+            format!("{title}{PENDING_NONE_TAIL}")
         } else {
             format!("{:<column$}{commands}", format!("{title} ({})", rows.len()))
         };
@@ -14722,6 +14796,19 @@ fn render_pending(
     }
     joined_text(lines, "\n")
 }
+
+pub(crate) const PENDING_ESCALATED_TITLE: &str = "Waiting for YOU";
+pub(crate) const PENDING_ESCALATED_COMMANDS: &str =
+    "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>";
+pub(crate) const PENDING_ACCESS_TITLE: &str = "Access requests";
+pub(crate) const PENDING_ACCESS_COMMANDS: &str =
+    "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>";
+pub(crate) const PENDING_ASKED_TITLE: &str = "Asked by your sessions";
+pub(crate) const PENDING_ASKED_COMMANDS: &str = "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"";
+pub(crate) const PENDING_SENT_TITLE: &str = "Sent by your sessions";
+pub(crate) const PENDING_SENT_COMMANDS: &str =
+    "follow up: .mesh messaging follow-up <id> \"<text>\"";
+pub(crate) const PENDING_NONE_TAIL: &str = ": none";
 
 /// The three lists one after another, in the order the escalation, access and asked
 /// verbs are listed, for the rendering tests that check how the lists line up.
@@ -14780,7 +14867,7 @@ fn pending_entry(
 ) -> Vec<NoticeText> {
     let age = match row.when {
         Some(when) => age_text(now, when),
-        None => "at an unknown time".to_string(),
+        None => PENDING_UNKNOWN_AGE.to_string(),
     };
     let marker = format!("  {number}. ");
     let peer = NoticeText::default()
@@ -14790,19 +14877,20 @@ fn pending_entry(
     let head = if outbound {
         let left = row
             .peer_left
-            .map(|at| format!(" . session left {}", age_text(now, at)))
+            .map(|at| format!("{PENDING_SESSION_LEFT_LEAD}{}", age_text(now, at)))
             .unwrap_or_default();
-        NoticeText::from(format!("{marker}-> "))
+        NoticeText::from(format!("{marker}{PENDING_OWN_MARK}"))
             .then(peer)
-            .frame(format!(" {age} . {}{left} . id ", row.state))
+            .frame(format!(" {age} . {}{left}{PENDING_ID_LEAD}", row.state))
     } else {
         let expires = row
             .expires_in
-            .map(|left| format!(" . expires in {}", span_text(left)))
+            .map(|left| format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)))
             .unwrap_or_default();
-        NoticeText::from(marker.clone())
-            .then(peer)
-            .frame(format!(" {} {age}{expires} . id ", row.when_label))
+        NoticeText::from(marker.clone()).then(peer).frame(format!(
+            " {} {age}{expires}{PENDING_ID_LEAD}",
+            row.when_label
+        ))
     };
     let mut lines = vec![head.peer(id)];
     let indent = " ".repeat(marker.len() - 2);
@@ -14820,13 +14908,16 @@ fn pending_entry(
         push("", &format!("\"{body}\""), true);
     }
     if let Some(question) = peer_line(Some(&row.envoy_question), INBOUND_ENVOY_QUESTION_MAX_CHARS) {
-        push("envoy asks: ", &question, true);
+        push(ENVOY_ASKS_LABEL, &question, true);
     }
     for (label, text) in &row.extra {
         push(label, text, false);
     }
     lines
 }
+
+pub(crate) const PENDING_SESSION_LEFT_LEAD: &str = " . session left ";
+pub(crate) const PENDING_OWN_MARK: &str = "-> ";
 
 /// The `.mesh messaging broadcast` report: one row per recipient, named by `who` from its
 /// destination as every other line names a session, then the tally.

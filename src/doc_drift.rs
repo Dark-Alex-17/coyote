@@ -81,41 +81,56 @@ use crate::mesh::{
     UPSTREAM_RECONNECTED_TAIL, age_text, already_closed, dismiss_held_by_envoy, rfc3339_utc,
 };
 use crate::repl::mesh::{
-    ANNOUNCE_OFF_ROW, ANNOUNCE_WAIT_LEAD, ANNOUNCE_WAIT_TAIL, ASKING_LEAD, AUDIENCE_ROW_INDENT,
-    AUDIENCE_ROW_SEPARATOR, BRIEF_CARD_EMPTY_LABEL, BRIEF_CARD_LABEL, BRIEF_DIGEST_AS_OF_LEAD,
-    BRIEF_DIGEST_AS_OF_TAIL, BRIEF_DIGEST_NONE_YET_LABEL, BRIEF_DIGEST_UNUSED_LEAD,
-    BRIEF_DIGEST_UNUSED_TAIL, BRIEF_MODE_AUTO_LINE, BRIEF_MODE_MANUAL_LINE, BRIEF_MODE_OFF_LINE,
-    BRIEF_NOT_YET, BRIEF_NOTE_LABEL, BRIEF_NOTE_NONE_LABEL, BRIEF_OFF_BARE,
-    BRIEF_SECTION_SEPARATOR, BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL, COMMANDS,
+    ACCESS_REQUEST_STATE, ANNOUNCE_OFF_ROW, ANNOUNCE_WAIT_LEAD, ANNOUNCE_WAIT_TAIL,
+    ANOTHER_SESSION_ASKER, ANSWER_FOOTER_LEAD, ANSWER_FOOTER_TAIL, ASKED_BY_JOIN, ASKED_LABEL,
+    ASKING_LEAD, AUDIENCE_ROW_INDENT, AUDIENCE_ROW_SEPARATOR, BRIEF_CARD_EMPTY_LABEL,
+    BRIEF_CARD_LABEL, BRIEF_DIGEST_AS_OF_LEAD, BRIEF_DIGEST_AS_OF_TAIL,
+    BRIEF_DIGEST_NONE_YET_LABEL, BRIEF_DIGEST_UNUSED_LEAD, BRIEF_DIGEST_UNUSED_TAIL,
+    BRIEF_MODE_AUTO_LINE, BRIEF_MODE_MANUAL_LINE, BRIEF_MODE_OFF_LINE, BRIEF_NOT_YET,
+    BRIEF_NOTE_LABEL, BRIEF_NOTE_NONE_LABEL, BRIEF_OFF_BARE, BRIEF_SECTION_SEPARATOR,
+    BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL, COLLECT_FROM_THAT_SESSION, COMMANDS,
     CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL, DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL,
     DISCONNECTED_WARNING_TAIL, DISMISS_ALL_LEAD, DISMISS_ALL_SILENT_TAIL, DISMISS_ALL_TOLD_TAIL,
-    DISMISSED_SILENT_TEMPLATE, DISMISSED_TOLD_TEMPLATE, EARLIER_USER_HASHES_KEY,
-    EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_MEMORY_KEY, FETCH_ANSWERED_LOCALLY_TEMPLATE,
-    FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT,
-    FETCH_UNREACHABLE_TAIL, FOLLOW_UP_PROGRESS_TEMPLATE, GROUPS, HOURLY_CADENCE, INFO_TABLE_HEADER,
-    INTERFACE_ROW_GAP, INTERFACES_KEY, JOINED_KEY, JOINED_LEAD, JOINED_TAIL, KEY_CHANGED_LEAD,
-    KEY_CHANGES_KEY, KNOCK_PREVIEW_FIRST_CONTACT, KNOCK_PROGRESS_TAIL, KNOCK_REPORT_LEAD,
-    KNOCK_REPORT_TRUST, KNOCK_STORED_AFTER_SILENCE, KNOCK_UNREACHABLE_TAIL, KNOCKS_TABLE_HEADER,
-    LAN_AUDIENCE, LAN_UNREACHABLE_WARNING_TAIL, LAN_WARNING_LABEL, LAST_ANNOUNCE_KEY,
-    LEAVING_FOR_SESSION_EXIT, LEFT_STATE_LEAD, LEFT_STATE_TAIL, LIST_PROGRESS_TEMPLATE,
-    LIST_UNREACHABLE_TAIL, LOCAL_RNSD_AUDIENCE, LOCAL_UNREACHABLE_WARNING_TAIL,
-    LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL, LOOPBACK_UNREACHABLE_WARNING_TAIL,
-    LOST_CONNECTION_WARNING_LEAD, NOT_REACHABLE_WARNING_LEAD, NOTE_CLEARED_LINE, NOTE_HELD_LINE,
-    NOTE_SET_LINE, NOTHING_HELD_LEAD, OBJECTIVE_SET_LEAD, OBJECTIVE_SET_TAIL, OFF_LINE_ALREADY_OFF,
-    OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF, OFF_LINE_TAIL,
-    PEERS_TABLE_HEADER, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE, PROPAGATION_NODES_KEY,
+    DISMISSED_SILENT_TEMPLATE, DISMISSED_TOLD_TEMPLATE, DROPPED_WARNING_TAIL,
+    EARLIER_USER_HASHES_KEY, EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_ASKS_LABEL, ENVOY_MEMORY_KEY,
+    FETCH_ANSWERED_LOCALLY_TEMPLATE, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL,
+    FETCH_PROGRESS_WAIT, FETCH_UNREACHABLE_TAIL, FOLLOW_UP_FROM_THAT_SESSION,
+    FOLLOW_UP_PROGRESS_TEMPLATE, FORGET_CLAIMS_MANY, FORGET_CLAIMS_ONE, FORGET_CLAIMS_TAIL,
+    FORGOT_LEAD, FORGOT_MEMORY_LEAD, FORGOT_MEMORY_TAIL, FORGOT_TAIL, GROUPS, HOURLY_CADENCE,
+    INBOUND_AWAITING, INBOX_ANSWERING, INBOX_CLEAR_LEAD, INBOX_CLEAR_TAIL, INBOX_CLEAR_UNDONE,
+    INBOX_CLEARED_LEAD, INBOX_CLEARED_TAIL, INBOX_DATA_LABEL, INBOX_DISPOSITION_LABEL,
+    INBOX_FILE_LABEL, INBOX_FROM, INBOX_NEW_MARK, INBOX_NOTHING_TO_CLEAR, INBOX_OWN_LEAD,
+    INBOX_REPLY_TO, INBOX_RETRY_AFTER_LABEL, INBOX_TEXT_LABEL, INBOX_THREAD, INBOX_UNSEEN_LEAD,
+    INBOX_UNSEEN_TAIL, INFO_TABLE_HEADER, INTERFACE_ROW_GAP, INTERFACES_KEY, JOINED_KEY,
+    JOINED_LEAD, JOINED_TAIL, KEPT_FOR_MODEL_ONE, KEY_CHANGED_LEAD, KEY_CHANGES_KEY,
+    KNOCK_PREVIEW_FIRST_CONTACT, KNOCK_PROGRESS_TAIL, KNOCK_REPORT_LEAD, KNOCK_REPORT_TRUST,
+    KNOCK_STORED_AFTER_SILENCE, KNOCK_UNREACHABLE_TAIL, KNOCKS_TABLE_HEADER, LAN_AUDIENCE,
+    LAN_UNREACHABLE_WARNING_TAIL, LAN_WARNING_LABEL, LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT,
+    LEFT_STATE_LEAD, LEFT_STATE_TAIL, LIST_PROGRESS_TEMPLATE, LIST_UNREACHABLE_TAIL,
+    LOCAL_RNSD_AUDIENCE, LOCAL_UNREACHABLE_WARNING_TAIL, LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL,
+    LOOPBACK_UNREACHABLE_WARNING_TAIL, LOST_CONNECTION_WARNING_LEAD, NO_TERMINAL_ANSWER_LEAD,
+    NO_TERMINAL_ANSWER_MIDDLE, NO_TERMINAL_ANSWER_TAIL, NOT_REACHABLE_WARNING_LEAD,
+    NOTE_CLEARED_LINE, NOTE_HELD_LINE, NOTE_SET_LINE, NOTHING_HELD_LEAD, NOTHING_SENT_LEAD,
+    NOTHING_SENT_TAIL, OBJECTIVE_SET_LEAD, OBJECTIVE_SET_TAIL, OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD,
+    OFF_LINE_OFF, OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, OUTBOUND_ESCALATED,
+    OUTBOUND_NO_REPLY_YET, OUTBOUND_OPEN, PEERS_TABLE_HEADER, PENDING_ACCESS_COMMANDS,
+    PENDING_ACCESS_TITLE, PENDING_ASKED_COMMANDS, PENDING_ASKED_TITLE, PENDING_ESCALATED_COMMANDS,
+    PENDING_ESCALATED_TITLE, PENDING_EXPIRES_IN_LEAD, PENDING_ID_LEAD, PENDING_NONE_TAIL,
+    PENDING_OWN_MARK, PENDING_SENT_COMMANDS, PENDING_SENT_TITLE, PENDING_SESSION_LEFT_LEAD,
+    PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE, PROPAGATION_NODES_KEY,
     PUBLIC_RELAY_AUDIENCE, QUIET_SYNC_ALL_PROCESSED, QUIET_SYNC_LEAD, QUIET_SYNC_LISTED,
-    QUIET_SYNC_PROCESSED, REDIALING_WARNING_TAIL, RELAY_UNREACHABLE_WARNING_TAIL,
+    QUIET_SYNC_PROCESSED, REDIALING_WARNING_TAIL, RELAY_UNREACHABLE_WARNING_TAIL, REPLY_LANDS_NOTE,
     REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL, REQUEST_UNREACHABLE_TAIL,
-    ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SESSION_HASH_KEY,
-    SESSION_ID_KEY, SESSION_WORD, SESSIONS_WORD, SHARE_RULES_TABLE_HEADER,
-    SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED, SHARE_VERDICT_NOT_ALLOWED,
-    SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED, STALE_LEGEND_LEAD,
-    STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL, START_RNSD_WARNING_TAIL,
-    STATUS_PROGRESS_TEMPLATE, STATUS_UNREACHABLE_TAIL, SUPERSEDED_STATE_LEAD,
-    SUPERSEDED_STATE_TAIL, SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE,
-    UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNREACHABLE_WARNING_CLOSE,
-    UNREACHABLE_WARNING_LEAD, USER_HASH_KEY, WARNING_LEAD, interface_warnings, is_group,
+    REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT,
+    SENDING_PROGRESS_TEMPLATE, SENT_LABEL, SESSION_HASH_KEY, SESSION_ID_KEY, SESSION_WORD,
+    SESSIONS_WORD, SHARE_RULES_TABLE_HEADER, SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED,
+    SHARE_VERDICT_NOT_ALLOWED, SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED,
+    STALE_LEGEND_LEAD, STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL,
+    START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, STATUS_UNREACHABLE_TAIL,
+    STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD, SUPERSEDED_STATE_TAIL,
+    SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE, UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL,
+    UNREACHABLE_WARNING_CLOSE, UNREACHABLE_WARNING_LEAD, UNTRUSTED_REQUEST_LISTED, USER_HASH_KEY,
+    VIA_DIRECT, VIA_STORE_AND_FORWARD, WARNING_LEAD, interface_warnings, is_group,
 };
 use crate::supervisor::notification::mesh_notification;
 use crate::testing::EnvVarGuard;
@@ -4650,6 +4665,560 @@ fn the_pending_prose_names_the_short_destination_fallback_for_an_unheard_peer() 
     );
 }
 
+/// Every fragment the `.mesh messaging inbox` renderer and the pending-lists and `.mesh
+/// envoy answer` block renderer splice into a header, label, footer or refusal is ASCII,
+/// so the wiki can quote it as prose. tests/mesh_wiki_docs.rs scans the literals left in
+/// the renderers' bodies.
+#[test]
+fn the_inbox_and_pending_block_fragments_are_ascii() {
+    for text in [
+        INBOX_TEXT_LABEL,
+        INBOX_DATA_LABEL,
+        INBOX_FILE_LABEL,
+        INBOX_DISPOSITION_LABEL,
+        INBOX_RETRY_AFTER_LABEL,
+        INBOX_FROM,
+        INBOX_THREAD,
+        INBOX_REPLY_TO,
+        INBOX_OWN_LEAD,
+        INBOX_ANSWERING,
+        INBOX_NEW_MARK,
+        VIA_DIRECT,
+        VIA_STORE_AND_FORWARD,
+        OUTBOUND_NO_REPLY_YET,
+        OUTBOUND_OPEN,
+        OUTBOUND_ESCALATED,
+        INBOUND_AWAITING,
+        ACCESS_REQUEST_STATE,
+        ASKED_LABEL,
+        SENT_LABEL,
+        ANSWER_FOOTER_LEAD,
+        ANSWER_FOOTER_TAIL,
+        ENVOY_ASKS_LABEL,
+        PENDING_UNKNOWN_AGE,
+        PENDING_ID_LEAD,
+        PENDING_EXPIRES_IN_LEAD,
+        PENDING_SESSION_LEFT_LEAD,
+        PENDING_OWN_MARK,
+        PENDING_NONE_TAIL,
+        PENDING_ESCALATED_TITLE,
+        PENDING_ESCALATED_COMMANDS,
+        PENDING_ACCESS_TITLE,
+        PENDING_ACCESS_COMMANDS,
+        PENDING_ASKED_TITLE,
+        PENDING_ASKED_COMMANDS,
+        PENDING_SENT_TITLE,
+        PENDING_SENT_COMMANDS,
+        NOTHING_SENT_LEAD,
+        NOTHING_SENT_TAIL,
+        NO_TERMINAL_ANSWER_LEAD,
+        NO_TERMINAL_ANSWER_MIDDLE,
+        NO_TERMINAL_ANSWER_TAIL,
+    ] {
+        assert!(
+            text.is_ascii(),
+            "an inbox or pending block fragment is not ASCII: {text:?}"
+        );
+    }
+}
+
+/// The Commands page's `.mesh messaging inbox` sample shows the block shape the renderer
+/// prints: a dot-separated header naming the sender, route and thread, an indented `file:`
+/// line pointing at a home-relative staged path, a `you ->` block, a header marked
+/// ` . new` and the `answered, awaiting the model` tail, one blank line between blocks.
+/// The prose names every header segment, the two readers and `clear`, and quotes the clear
+/// and dropped-message lines as the code builds them; the `.mesh messaging send` section
+/// quotes its help note, and the pages that walk a first exchange quote the same shape.
+/// The tail is the private `AWAITING_THE_MODEL`, so it is spelt here;
+/// tests/mesh_wiki_docs.rs holds that const to it.
+#[test]
+fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
+    let awaiting = "answered, awaiting the model";
+    let segment = |lead: &str| lead.trim_start_matches(" . ").to_string();
+    let sample_needles = [
+        INBOX_FROM.to_string(),
+        format!(" . {VIA_DIRECT} . "),
+        format!(" . {VIA_STORE_AND_FORWARD} . "),
+        INBOX_THREAD.to_string(),
+        format!("{INBOX_NEW_MARK}\n"),
+        format!("\n  {awaiting}"),
+    ];
+    let prose_needles = [
+        format!("`{}<user> / <session> (<dest8>)`", segment(INBOX_FROM)),
+        format!("`{}<id8>`", segment(INBOX_THREAD)),
+        format!("`{}<id8>`", segment(INBOX_REPLY_TO)),
+        format!("`{}<id8>`", segment(INBOX_ANSWERING)),
+        "`from_self: true`".to_string(),
+        "marked when your session files them".to_string(),
+        format!("`{INBOX_OWN_LEAD}<user> / <session> (<dest8>)`"),
+        "you typed the answer with `.mesh envoy answer`".to_string(),
+        "`from unknown ()`".to_string(),
+        "continuation rows hanging under the label".to_string(),
+        format!("`{INBOX_DISPOSITION_LABEL}<word> (<what it means>)`"),
+        format!("`{INBOX_RETRY_AFTER_LABEL}N s`"),
+        format!("`{awaiting}`"),
+        "plain under `NO_COLOR`".to_string(),
+        format!("`{awaiting}: <id8>, ...`"),
+        format!("ends its header with `{INBOX_NEW_MARK}`"),
+        "returns only the messages the model has not read yet".to_string(),
+        "neither takes a message from the other".to_string(),
+        "`.mesh messaging inbox clear` empties the list".to_string(),
+        format!("`{VIA_DIRECT}`"),
+        format!("`{VIA_STORE_AND_FORWARD}`"),
+        format!("`{INBOX_NOTHING_TO_CLEAR}`"),
+        format!("`{INBOX_CLEAR_LEAD}N messages{INBOX_CLEAR_TAIL}{INBOX_CLEAR_UNDONE}`"),
+        format!(
+            "`{}N of them{INBOX_UNSEEN_TAIL}`",
+            INBOX_UNSEEN_LEAD.trim_start()
+        ),
+        format!("`{INBOX_CLEARED_LEAD}N messages{INBOX_CLEARED_TAIL} {KEPT_FOR_MODEL_ONE}`"),
+        format!("`{WARNING_LEAD}N{DROPPED_WARNING_TAIL}`"),
+    ];
+    assert_phrase_fixture(&prose_needles);
+    let send_needles = [format!("`{REPLY_LANDS_NOTE}`")];
+    let sibling_needles = [
+        (
+            "Mesh-File-Sharing.md",
+            format!("{INBOX_FILE_LABEL}<name> (<size> B) -> <path>"),
+        ),
+        ("Mesh-Platform-Support.md", INBOX_FROM.to_string()),
+        ("Mesh-Platform-Support.md", INBOX_OWN_LEAD.to_string()),
+        (
+            "Mesh-Platform-Support.md",
+            format!("{}<id8>", segment(INBOX_ANSWERING)),
+        ),
+        ("Mesh-Deployment.md", INBOX_FROM.to_string()),
+        ("Mesh-Deployment.md", INBOX_OWN_LEAD.to_string()),
+        (
+            "Mesh-Deployment.md",
+            format!("{}<id8>", segment(INBOX_ANSWERING)),
+        ),
+    ];
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let page = wiki_page(&wiki, label);
+    let inbox = section(&page, "### `.mesh messaging inbox`")
+        .expect("Mesh-Commands.md has a `.mesh messaging inbox` section");
+    let sample = *text_samples(&inbox)
+        .first()
+        .expect("the `.mesh messaging inbox` section opens with a text sample");
+    let mut hits: Vec<String> = sample_needles
+        .iter()
+        .filter(|needle| !sample.contains(needle.as_str()))
+        .map(|needle| format!("{label}: the `.mesh messaging inbox` sample lacks {needle:?}"))
+        .collect();
+    let lines: Vec<&str> = sample.lines().collect();
+    let file_row = format!("  {INBOX_FILE_LABEL}");
+    if !lines
+        .iter()
+        .any(|line| line.starts_with(&file_row) && line.contains(" -> ~/"))
+    {
+        hits.push(format!(
+            "{label}: the sample has no indented `file:` line pointing at a `~/` staged path"
+        ));
+    }
+    if !lines
+        .iter()
+        .any(|line| line.starts_with(INBOX_OWN_LEAD) && line.contains(INBOX_ANSWERING))
+    {
+        hits.push(format!("{label}: the sample has no `you -> ` block"));
+    }
+    let own_block: Vec<&str> = lines
+        .iter()
+        .copied()
+        .skip_while(|line| !line.starts_with(INBOX_OWN_LEAD))
+        .take_while(|line| !line.is_empty())
+        .collect();
+    if own_block.is_empty() || own_block.iter().any(|line| line.contains(awaiting)) {
+        hits.push(format!(
+            "{label}: the sample's `you -> ` block must not carry `{awaiting}`"
+        ));
+    }
+    let headers = lines
+        .iter()
+        .filter(|line| !line.is_empty() && !line.starts_with("  "))
+        .count();
+    let blank = lines.iter().filter(|line| line.is_empty()).count();
+    if headers < 3 || blank != headers - 1 {
+        hits.push(format!(
+            "{label}: the sample does not show one blank line between its blocks ({headers} headers, {blank} blank lines)"
+        ));
+    }
+    if let Some(line) = lines
+        .iter()
+        .find(|line| !line.is_empty() && !line.starts_with("  ") && !line.contains(" . "))
+    {
+        hits.push(format!(
+            "{label}: a sample line is neither a header nor indented: {line:?}"
+        ));
+    }
+    hits.extend(phrase_hits(
+        &format!("{label}'s `.mesh messaging inbox` section"),
+        &inbox,
+        &prose_needles,
+    ));
+    let send = section(&page, "### `.mesh messaging send`")
+        .expect("Mesh-Commands.md has a `.mesh messaging send` section");
+    hits.extend(phrase_hits(
+        &format!("{label}'s `.mesh messaging send` section"),
+        &send,
+        &send_needles,
+    ));
+    for (sibling, needle) in &sibling_needles {
+        require_phrase(&mut hits, sibling, &wiki_page(&wiki, sibling), needle);
+    }
+    report("inbox shapes and lines the pages do not quote", &hits);
+}
+
+/// The Commands page's pending-lists sample shows the sections `render_pending` prints in
+/// its order, each header carrying its title, its count and the commands it names, then
+/// numbered entries ending in `id <id8>` (a peer's with `expires in <span>`, this node's
+/// own led by `->`), the quoted question and `envoy asks:` indented under them, each
+/// section ending on its help pointer. The prose names the entry shapes, the titles and the
+/// outbound state words, and the `.mesh envoy answer` section quotes the nothing-sent line
+/// and the refusal a non-terminal gets. The answered state word is the private
+/// `AWAITING_THE_MODEL`, so it is spelt here; tests/mesh_wiki_docs.rs holds that const to
+/// it.
+#[test]
+fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
+    let sections = [
+        (PENDING_ESCALATED_TITLE, PENDING_ESCALATED_COMMANDS),
+        (PENDING_ACCESS_TITLE, PENDING_ACCESS_COMMANDS),
+        (PENDING_ASKED_TITLE, PENDING_ASKED_COMMANDS),
+        (PENDING_SENT_TITLE, PENDING_SENT_COMMANDS),
+    ];
+    let mut pending_needles = vec![
+        format!("`<title>{PENDING_NONE_TAIL}`"),
+        "`.mesh people list`".to_string(),
+        "the short hashes standing in for a user or session with no name".to_string(),
+        "`<user8> / <dest8> (<dest8>)`".to_string(),
+        format!(
+            "`<user> / <session> (<dest8>) {ASKED_LABEL} <age>{PENDING_EXPIRES_IN_LEAD}<span>{PENDING_ID_LEAD}<id8>`"
+        ),
+        format!(
+            "`{PENDING_OWN_MARK}<user> / <session> (<dest8>) <age> . <state>{PENDING_ID_LEAD}<id8>`"
+        ),
+        format!("`{}<age>`", PENDING_SESSION_LEFT_LEAD.trim_start()),
+        format!("`{ENVOY_ASKS_LABEL}<what the envoy wanted decided>`"),
+        "any 8 or more of an id's first characters".to_string(),
+        "plain under `NO_COLOR`".to_string(),
+        "word-wrapped to the terminal width".to_string(),
+        "the paths and the reason are never printed here".to_string(),
+        format!("`{OUTBOUND_OPEN}`"),
+        format!("`{OUTBOUND_ESCALATED}`"),
+        "`answered, awaiting the model`".to_string(),
+        format!("in the state `{OUTBOUND_NO_REPLY_YET}` until its reply arrives"),
+    ];
+    pending_needles.extend(sections.iter().map(|(title, _)| format!("`{title}`")));
+    let answer_needles = [
+        format!(
+            "prints `{NOTHING_SENT_LEAD}envoy answer {}`, and the question stays open",
+            NOTHING_SENT_TAIL.replace("{id}", "<id>")
+        ),
+        format!(
+            "{NO_TERMINAL_ANSWER_LEAD}envoy answer <id>{NO_TERMINAL_ANSWER_MIDDLE}envoy answer <id>{NO_TERMINAL_ANSWER_TAIL}"
+        ),
+    ];
+    assert_phrase_fixture(&answer_needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = wiki_page(&wiki, "Mesh-Commands.md");
+    let heading = "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`";
+    let pending = section(&page, heading)
+        .unwrap_or_else(|| panic!("Mesh-Commands.md has a {heading} section"));
+    let sample = *text_samples(&pending)
+        .first()
+        .expect("the pending-lists section opens with a text sample");
+    let lines: Vec<&str> = sample.lines().collect();
+    let pointers: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("`.mesh "))
+        .collect();
+    assert_eq!(
+        pointers,
+        [
+            "`.mesh envoy help` says what escalated questions and their states mean.",
+            "`.mesh files help` says what access requests and grants mean.",
+            "`.mesh messaging help` says what the states of a question mean.",
+        ],
+        "each section of the pending-lists sample ends on its help pointer:\n{sample}"
+    );
+    let lines: Vec<&str> = lines
+        .into_iter()
+        .filter(|line| !line.starts_with("`.mesh "))
+        .collect();
+    let headers: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| !line.starts_with("  "))
+        .collect();
+    assert_eq!(
+        headers.len(),
+        sections.len(),
+        "the pending-lists sample shows one header per section:\n{sample}"
+    );
+    let mut counts = Vec::new();
+    for (header, (title, commands)) in headers.iter().zip(&sections) {
+        let rest = header.strip_prefix(title).unwrap_or_else(|| {
+            panic!(
+                "the pending-lists sample shows the sections in order, {title:?} here: {header:?}"
+            )
+        });
+        let (count, after) = rest
+            .strip_prefix(" (")
+            .and_then(|rest| rest.split_once(')'))
+            .unwrap_or_else(|| {
+                panic!("the sample header {header:?} is not `{title} (<count>)  {commands}`")
+            });
+        assert!(
+            !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()),
+            "the sample header {header:?} counts its entries"
+        );
+        counts.push(count.parse::<usize>().unwrap());
+        assert_eq!(
+            after.trim_start(),
+            *commands,
+            "the sample header {header:?} names the commands render_pending prints"
+        );
+    }
+    let mut section_index = 0;
+    let mut entries = vec![0; headers.len()];
+    for line in &lines {
+        if let Some(index) = headers.iter().position(|header| header == line) {
+            section_index = index;
+            continue;
+        }
+        if line.starts_with("     ") {
+            continue;
+        }
+        let (_, head) = line
+            .strip_prefix("  ")
+            .and_then(|rest| rest.split_once(". "))
+            .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or_else(|| {
+                panic!("a pending-lists sample line is neither a header, a numbered entry nor indented under one: {line:?}")
+            });
+        entries[section_index] += 1;
+        let id8 = head.rsplit(PENDING_ID_LEAD).next().unwrap();
+        assert!(
+            head.contains(PENDING_ID_LEAD)
+                && id8.len() == 8
+                && id8.chars().all(|c| c.is_ascii_hexdigit()),
+            "the entry ends with an 8-hex id: {head:?}"
+        );
+        if section_index >= 2 {
+            assert!(
+                head.starts_with(PENDING_OWN_MARK) && !head.contains(PENDING_EXPIRES_IN_LEAD),
+                "this node's own question or message reads `-> <name> (<dest8>) <age> . <state> . id <id8>`: {head:?}"
+            );
+            continue;
+        }
+        let span = head
+            .split(PENDING_EXPIRES_IN_LEAD)
+            .nth(1)
+            .and_then(|rest| rest.split(" . ").next())
+            .unwrap_or_else(|| {
+                panic!("a peer's entry reads `<name> (<dest8>) asked <age> . expires in <span> . id <id8>`: {head:?}")
+            });
+        assert!(head.contains(&format!(") {ASKED_LABEL} ")), "{head:?}");
+        let (digits, unit) = span.split_at(span.len().saturating_sub(1));
+        assert!(
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && matches!(unit, "s" | "m" | "h" | "d"),
+            "the span is a whole number of s, m, h or d: {head:?}"
+        );
+    }
+    assert!(
+        entries.iter().all(|&count| count >= 1),
+        "the pending-lists sample has an entry in every section:\n{sample}"
+    );
+    assert_eq!(
+        entries, counts,
+        "each pending-lists sample header counts the entries under it:\n{sample}"
+    );
+    let indented = format!("     {ENVOY_ASKS_LABEL}");
+    assert!(
+        lines.iter().any(|line| line.starts_with(&indented)),
+        "the pending-lists sample has no `envoy asks:` row of its own:\n{sample}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("     \"") && line.ends_with('"')),
+        "the pending-lists sample quotes no question:\n{sample}"
+    );
+
+    let answer = section(
+        &page,
+        "### `.mesh envoy answer` and `.mesh messaging follow-up`",
+    )
+    .expect("Mesh-Commands.md has a `.mesh envoy answer` section");
+    let mut hits = phrase_hits(
+        "Mesh-Commands.md's pending-lists section",
+        &pending,
+        &pending_needles,
+    );
+    hits.extend(phrase_hits(
+        "Mesh-Commands.md's `.mesh envoy answer` section",
+        &answer,
+        &answer_needles,
+    ));
+    report(
+        "pending-list and answer phrases the Commands page does not carry",
+        &hits,
+    );
+}
+
+/// `.mesh messaging sent` lists the questions and messages the other sessions on the
+/// config dir sent, each with a line naming that session and saying to collect a question
+/// there or follow a message up there. The pending-lists section quotes the words the
+/// renderer uses for the three cases. The ended mark is the private `ENDED_SESSION_MARK`,
+/// so it is spelt here; tests/mesh_wiki_docs.rs holds that const to it.
+#[test]
+fn the_pending_section_names_the_session_another_sessions_question_came_from() {
+    let asked = format!("{ASKED_LABEL}{ASKED_BY_JOIN}");
+    let needles = [
+        format!("{asked}you / temp . {COLLECT_FROM_THAT_SESSION}"),
+        format!("`{asked}you / <session>`"),
+        format!("`{asked}you / <session> (ended)`"),
+        format!("`{asked}{ANOTHER_SESSION_ASKER}`"),
+        format!("`{COLLECT_FROM_THAT_SESSION}`"),
+        format!("`{SENT_LABEL}{ASKED_BY_JOIN}you / <session>`"),
+        format!("`{FOLLOW_UP_FROM_THAT_SESSION}`"),
+        "`.session <session>` and `.mesh on`".to_string(),
+    ];
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let heading = "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`";
+    let pending = section(&wiki_page(&wiki, "Mesh-Commands.md"), heading)
+        .unwrap_or_else(|| panic!("Mesh-Commands.md has a {heading} section"));
+    report(
+        "other-session words the pending-lists section does not quote",
+        &phrase_hits(
+            "Mesh-Commands.md's pending-lists section",
+            &pending,
+            &needles,
+        ),
+    );
+}
+
+/// The Commands page quotes the sentence `.mesh access revoke session` prints before it
+/// asks, and the line a confirmed `forget` adds for the envoy conversations it swept, as
+/// the code splices them, with `<who>`, `<user>` and `N` standing for the values.
+/// tests/mesh_wiki_docs.rs holds every other span of the trust-verb sections to the
+/// literals the verbs print.
+#[test]
+fn the_revoke_and_forget_sections_quote_the_preview_and_the_memory_sweep() {
+    let revoke = format!(
+        "{REVOKES_LEAD}<who>{REVOKES_MIDDLE}<user>{REVOKES_TAIL}{UNTRUSTED_REQUEST_LISTED}"
+    );
+    let swept = format!("{FORGOT_MEMORY_LEAD}N envoy conversations{FORGOT_MEMORY_TAIL}");
+    assert_eq!(
+        [revoke.as_str(), swept.as_str()],
+        [
+            "This revokes <who>: it can no longer message you, ask your envoy or fetch your files; <user> stays known, so they can ask again and you will see the request. A request from it to be trusted is listed by .mesh access requests again.",
+            "Forgot the N envoy conversations remembered of it.",
+        ]
+    );
+    let quotes = [
+        ("### `.mesh access revoke`", [format!("`{revoke}`")]),
+        ("### `.mesh access forget`", [format!("`{swept}`")]),
+    ];
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = wiki_page(&wiki, "Mesh-Commands.md");
+    let mut hits = Vec::new();
+    for (heading, needles) in &quotes {
+        let text = section(&page, heading)
+            .unwrap_or_else(|| panic!("Mesh-Commands.md has a {heading} section"));
+        hits.extend(phrase_hits(
+            &format!("Mesh-Commands.md's {heading} section"),
+            &text,
+            needles,
+        ));
+    }
+    report(
+        "trust-verb sentences the Commands page does not quote",
+        &hits,
+    );
+}
+
+/// The Commands page's `.mesh access forget` section quotes the confirmed headline, the
+/// stranger refusal and the remembered-claims row as `forget` prints them, with `<user>`,
+/// `<identity>` and `N` standing for the values, each as a code span of its own.
+#[test]
+fn the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them()
+ {
+    for (text, swept) in [
+        (FORGOT_TAIL, "remembered attachments"),
+        (STRANGER_ALREADY_LEAD, "remembered attachment"),
+    ] {
+        assert!(
+            text.contains(swept),
+            "{text:?} does not name the remembered attachments it sweeps"
+        );
+    }
+    for noun in ["attachments", "grants", "access requests"] {
+        assert!(
+            FORGET_CLAIMS_MANY.contains(noun),
+            "{FORGET_CLAIMS_MANY:?} lacks {noun}"
+        );
+    }
+    let expected = [
+        format!("{FORGOT_LEAD}<user>{FORGOT_TAIL}"),
+        format!("<user>{STRANGER_ALREADY_LEAD}<identity>{STRANGER_ALREADY_TAIL}"),
+        format!("  N {FORGET_CLAIMS_MANY}{FORGET_CLAIMS_TAIL}"),
+    ];
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let forget = section(&wiki_page(&wiki, label), "### `.mesh access forget`")
+        .expect("Mesh-Commands.md has a `.mesh access forget` section");
+    let spans: Vec<&str> = forget
+        .lines()
+        .flat_map(code_spans)
+        .map(|(_, span)| span)
+        .collect();
+    let hits: Vec<String> = expected
+        .iter()
+        .filter(|text| !spans.contains(&text.as_str()))
+        .map(|text| format!("{label}'s `.mesh access forget` section: does not quote {text:?}"))
+        .collect();
+    report("forget lines the Commands page does not quote", &hits);
+}
+
+/// The Commands page's `.mesh access forget` opening sentence names the three classes of
+/// remembered claim the verb sweeps, attachment references, grants and access requests,
+/// in the nouns the claims row counts them by, so the prose and the row agree.
+#[test]
+fn the_forget_entry_prose_names_every_remembered_claim_class_the_row_counts() {
+    let sentence =
+        "the attachment references, grants and access requests remembered from their sessions";
+    for counted in ["attachments", "grants", "access requests"] {
+        assert!(
+            FORGET_CLAIMS_MANY.contains(counted),
+            "{FORGET_CLAIMS_MANY:?} lacks {counted}"
+        );
+    }
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let forget = section(&wiki_page(&wiki, label), "### `.mesh access forget`")
+        .expect("Mesh-Commands.md has a `.mesh access forget` section");
+    let mut hits = Vec::new();
+    require_phrase(
+        &mut hits,
+        &format!("{label}'s `.mesh access forget` entry"),
+        &forget,
+        sentence,
+    );
+    report("claim classes the forget entry does not name", &hits);
+}
+
 /// What a sender is told when a propagation node holds a message, request or reply for a
 /// peer that had gone reads on the Commands and Mesh pages as `Departure::status` and the
 /// held-sentence pieces build it, and the Mesh page names the `departed` states. The
@@ -6147,6 +6716,188 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "Dismiss ",
             " without telling the askers?",
             "? Each asker hears that ",
+        ]
+    );
+    assert_eq!(
+        [
+            INBOX_TEXT_LABEL,
+            INBOX_DATA_LABEL,
+            INBOX_FILE_LABEL,
+            INBOX_DISPOSITION_LABEL,
+            INBOX_RETRY_AFTER_LABEL,
+            INBOX_FROM,
+            INBOX_THREAD,
+            INBOX_REPLY_TO,
+            INBOX_OWN_LEAD,
+            INBOX_ANSWERING,
+            INBOX_NEW_MARK,
+            VIA_DIRECT,
+            VIA_STORE_AND_FORWARD,
+        ],
+        [
+            "text: ",
+            "data: ",
+            "file: ",
+            "disposition: ",
+            "retry after: ",
+            " . from ",
+            " . thread ",
+            " . reply to ",
+            "you -> ",
+            " . answering ",
+            " . new",
+            "direct",
+            "store-and-forward",
+        ]
+    );
+    assert_eq!(
+        [
+            INBOX_NOTHING_TO_CLEAR,
+            INBOX_CLEAR_LEAD,
+            INBOX_CLEAR_TAIL,
+            INBOX_UNSEEN_LEAD,
+            INBOX_UNSEEN_TAIL,
+            INBOX_CLEAR_UNDONE,
+            INBOX_CLEARED_LEAD,
+            INBOX_CLEARED_TAIL,
+            KEPT_FOR_MODEL_ONE,
+            DROPPED_WARNING_TAIL,
+            REPLY_LANDS_NOTE,
+        ],
+        [
+            "Inbox is empty; nothing to clear.",
+            "Clear ",
+            " from your inbox?",
+            " You have not seen ",
+            " yet.",
+            " This cannot be undone.",
+            "Cleared ",
+            " from your inbox.",
+            "The model has not read 1 message yet; it stays for the model, out of your view.",
+            " message(s) were dropped before you read them because the inbox was full.",
+            "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).",
+        ]
+    );
+    assert_eq!(
+        [
+            OUTBOUND_NO_REPLY_YET,
+            OUTBOUND_OPEN,
+            OUTBOUND_ESCALATED,
+            INBOUND_AWAITING,
+            ACCESS_REQUEST_STATE,
+            ASKED_LABEL,
+            SENT_LABEL,
+            ANSWER_FOOTER_LEAD,
+            ANSWER_FOOTER_TAIL,
+            ENVOY_ASKS_LABEL,
+            PENDING_UNKNOWN_AGE,
+            PENDING_ID_LEAD,
+            PENDING_EXPIRES_IN_LEAD,
+            PENDING_SESSION_LEFT_LEAD,
+            PENDING_OWN_MARK,
+            PENDING_NONE_TAIL,
+        ],
+        [
+            "no reply yet",
+            "open",
+            "escalated: that session's user has been asked",
+            "awaiting your answer",
+            "access request",
+            "asked",
+            "sent",
+            "answer: .mesh ",
+            "{id} \"<text>\"",
+            "envoy asks: ",
+            "at an unknown time",
+            " . id ",
+            " . expires in ",
+            " . session left ",
+            "-> ",
+            ": none",
+        ]
+    );
+    assert_eq!(
+        [
+            PENDING_ESCALATED_TITLE,
+            PENDING_ESCALATED_COMMANDS,
+            PENDING_ACCESS_TITLE,
+            PENDING_ACCESS_COMMANDS,
+            PENDING_ASKED_TITLE,
+            PENDING_ASKED_COMMANDS,
+            PENDING_SENT_TITLE,
+            PENDING_SENT_COMMANDS,
+        ],
+        [
+            "Waiting for YOU",
+            "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>",
+            "Access requests",
+            "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>",
+            "Asked by your sessions",
+            "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",
+            "Sent by your sessions",
+            "follow up: .mesh messaging follow-up <id> \"<text>\"",
+        ]
+    );
+    assert_eq!(
+        [
+            NOTHING_SENT_LEAD,
+            NOTHING_SENT_TAIL,
+            NO_TERMINAL_ANSWER_LEAD,
+            NO_TERMINAL_ANSWER_MIDDLE,
+            NO_TERMINAL_ANSWER_TAIL,
+        ],
+        [
+            "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh ",
+            "{id} \"<text>\".",
+            "`.mesh ",
+            "` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh ",
+            " \"<text>\"`.",
+        ]
+    );
+    assert_eq!(
+        [
+            ASKED_BY_JOIN,
+            ANOTHER_SESSION_ASKER,
+            COLLECT_FROM_THAT_SESSION,
+            FOLLOW_UP_FROM_THAT_SESSION,
+        ],
+        [
+            " by ",
+            "another session",
+            "collect it from that session",
+            "follow up from that session",
+        ]
+    );
+    assert_eq!(
+        [
+            REVOKES_LEAD,
+            REVOKES_MIDDLE,
+            REVOKES_TAIL,
+            UNTRUSTED_REQUEST_LISTED,
+            FORGOT_MEMORY_LEAD,
+            FORGOT_MEMORY_TAIL,
+            STRANGER_ALREADY_LEAD,
+            STRANGER_ALREADY_TAIL,
+            FORGET_CLAIMS_ONE,
+            FORGET_CLAIMS_MANY,
+            FORGET_CLAIMS_TAIL,
+            FORGOT_LEAD,
+            FORGOT_TAIL,
+        ],
+        [
+            "This revokes ",
+            ": it can no longer message you, ask your envoy or fetch your files; ",
+            " stays known, so they can ask again and you will see the request. ",
+            "A request from it to be trusted is listed by .mesh access requests again.",
+            "Forgot the ",
+            " remembered of it.",
+            " is a stranger already: no trust, block, request to be trusted, name, remembered attachment or envoy memory is recorded for them, so there is nothing to forget. .mesh envoy memory forget ",
+            " --dry-run lists what the envoy memory on disk holds of them.",
+            "remembered attachment, grant or access request",
+            "remembered attachments, grants and access requests",
+            " from their sessions",
+            "Forgot ",
+            ": trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again.",
         ]
     );
     assert_eq!(

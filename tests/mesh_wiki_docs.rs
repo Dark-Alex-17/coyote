@@ -2354,6 +2354,151 @@ fn doc_drift_splices_follow_the_producers_order() {
             "the_dismiss_and_pending_sections_quote_the_node_refusals_and_the_expiry",
             "\"{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_TOLD_TAIL}{HUMAN_DECLINED}.\"",
         ),
+        (
+            "clear_inbox",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "\"{INBOX_CLEAR_LEAD}{messages}{INBOX_CLEAR_TAIL}\"",
+        ),
+        (
+            "clear_inbox",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "\"{INBOX_UNSEEN_LEAD}{which}{INBOX_UNSEEN_TAIL}\"",
+        ),
+        (
+            "clear_inbox",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "question.push_str(INBOX_CLEAR_UNDONE);",
+        ),
+        (
+            "clear_inbox",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "\"{INBOX_CLEARED_LEAD}{messages}{INBOX_CLEARED_TAIL}\"",
+        ),
+        (
+            "clear_inbox",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "done.push_str(&format!(\" {}\", kept_for_model_text(kept)));",
+        ),
+        (
+            "dropped_warning",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "\"{WARNING_LEAD}{dropped}{DROPPED_WARNING_TAIL}\"",
+        ),
+        (
+            "inbox_header",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "\"{}{INBOX_FROM}{name} ({}) . {via} . {time}{INBOX_THREAD}{thread}\", message.kind, short(&message.source_destination)",
+        ),
+        (
+            "inbox_header",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "\"{INBOX_REPLY_TO}{}\", short(id)",
+        ),
+        (
+            "inbox_header",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "\"{INBOX_OWN_LEAD}{answered} ({}) . {via} . {time}{INBOX_ANSWERING}{id}\", short(&message.destination)",
+        ),
+        (
+            "inbox_header",
+            "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
+            "header.push_str(INBOX_NEW_MARK);",
+        ),
+        (
+            "answer_footer",
+            "the_messages_the_pages_quote_keep_their_wording",
+            "\"{ANSWER_FOOTER_LEAD}{group} {verb} {ANSWER_FOOTER_TAIL}\"",
+        ),
+        (
+            "nothing_sent",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\"{NOTHING_SENT_LEAD}{group} {verb} {NOTHING_SENT_TAIL}\"",
+        ),
+        (
+            "prompt_answer_text_with",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\"{NO_TERMINAL_ANSWER_LEAD}{group} {verb} {id}{NO_TERMINAL_ANSWER_MIDDLE}{group} {verb} {id}{NO_TERMINAL_ANSWER_TAIL}\"",
+        ),
+        (
+            "question_header",
+            "the_messages_the_pages_quote_keep_their_wording",
+            "\"{} . {} {age}{PENDING_ID_LEAD}\", hash_after(&row.name, &row.destination), row.when_label",
+        ),
+        (
+            "question_header",
+            "the_messages_the_pages_quote_keep_their_wording",
+            "\"{PENDING_EXPIRES_IN_LEAD}{}\", span_text(left)",
+        ),
+        (
+            "render_pending",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\"{title}{PENDING_NONE_TAIL}\"",
+        ),
+        (
+            "pending_entry",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\"{PENDING_SESSION_LEFT_LEAD}{}\", age_text(now, at)",
+        ),
+        (
+            "pending_entry",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\"{marker}{PENDING_OWN_MARK}\"",
+        ),
+        (
+            "pending_entry",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\" {age} . {}{left}{PENDING_ID_LEAD}\", row.state",
+        ),
+        (
+            "pending_entry",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\"{PENDING_EXPIRES_IN_LEAD}{}\", span_text(left)",
+        ),
+        (
+            "pending_entry",
+            "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
+            "\" {} {age}{expires}{PENDING_ID_LEAD}\", row.when_label",
+        ),
+        (
+            "asked_by",
+            "the_pending_section_names_the_session_another_sessions_question_came_from",
+            "\"{verb}{ASKED_BY_JOIN}{}\", own_session_name(session)",
+        ),
+        (
+            "asked_by",
+            "the_pending_section_names_the_session_another_sessions_question_came_from",
+            "\"{verb}{ASKED_BY_JOIN}{}{ENDED_SESSION_MARK}\", own_session_name(session)",
+        ),
+        (
+            "asked_by",
+            "the_pending_section_names_the_session_another_sessions_question_came_from",
+            "\"{verb}{ASKED_BY_JOIN}{ANOTHER_SESSION_ASKER}\"",
+        ),
+        (
+            "untrust",
+            "the_revoke_and_forget_sections_quote_the_preview_and_the_memory_sweep",
+            "\"{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}\", who.user, untrusted_tail(&destination, preview.deny_stays)",
+        ),
+        (
+            "envoy_memory_sweep_line",
+            "the_revoke_and_forget_sections_quote_the_preview_and_the_memory_sweep",
+            "\"{FORGOT_MEMORY_LEAD}{}{FORGOT_MEMORY_TAIL}\"",
+        ),
+        (
+            "forget",
+            "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
+            "\"{user}{STRANGER_ALREADY_LEAD}{identity}{STRANGER_ALREADY_TAIL}\"",
+        ),
+        (
+            "forget",
+            "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
+            "\"  {}{FORGET_CLAIMS_TAIL}\", plural(claims, FORGET_CLAIMS_ONE, FORGET_CLAIMS_MANY)",
+        ),
+        (
+            "forget",
+            "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
+            "\"{FORGOT_LEAD}{user}{FORGOT_TAIL}\"",
+        ),
     ] {
         assert!(
             formats(&fn_body("src/repl/mesh.rs", producer), text),
@@ -3554,11 +3699,11 @@ fn the_walkthroughs_show_a_messages_answer_as_a_reply_in_its_thread() {
 
 /// Every user-facing string the `.mesh messaging inbox` renderer, its header, row and
 /// disposition helpers, and the pending-lists / `.mesh envoy answer` block renderer with
-/// its header, footer, prompt and nothing-sent line build is ASCII: the segments are
-/// joined by a dot with spaces around it, the staged path is pointed at with `->`, and
-/// no glyph the wiki could not quote as prose reaches the terminal. The `.mesh messaging inbox`
-/// arm hands the renderer the terminal width and the colour switch; under `cargo test`
-/// stdout is never a terminal, so that plumbing is pinned by source. Checked on every run.
+/// its header, footer, prompt and nothing-sent line build in place is ASCII, so no glyph
+/// the wiki could not quote as prose reaches the terminal; `src/doc_drift.rs` holds the
+/// fragments they splice in to the same rule. The `.mesh messaging inbox` arm hands the
+/// renderer the terminal width and the colour switch; under `cargo test` stdout is never
+/// a terminal, so that plumbing is pinned by source. Checked on every run.
 #[test]
 fn the_inbox_renderer_carries_only_ascii_user_facing_strings() {
     for name in [
@@ -3586,14 +3731,6 @@ fn the_inbox_renderer_carries_only_ascii_user_facing_strings() {
             );
         }
     }
-    let header = fn_body("src/repl/mesh.rs", "inbox_header");
-    assert!(
-        header.contains(" . from ")
-            && header.contains(" . thread ")
-            && header.contains("you -> ")
-            && header.contains("\" . new\""),
-        "inbox_header does not build the dot-separated peer header, the `you -> ` header and the ` . new` mark:\n{header}"
-    );
     let show = fn_body("src/repl/mesh.rs", "show_inbox");
     assert!(
         show.contains("terminal_width()") && show.contains("!*NO_COLOR"),
@@ -3601,247 +3738,39 @@ fn the_inbox_renderer_carries_only_ascii_user_facing_strings() {
     );
 }
 
-/// The Commands page's `.mesh messaging inbox` sample shows the block shape the renderer prints: a
-/// dot-separated header naming the sender, route and thread, an indented `file:` line
-/// pointing at a home-relative staged path, a `you ->` block, a header marked
-/// ` . new` and the `answered, awaiting the model` tail; the prose names every header
-/// segment, the two readers and `clear`, quotes the clear and dropped-message lines as
-/// the code builds them, and names the `from_self` key `mesh__check_inbox` adds, and
-/// says a `you ->` block is either
-/// the envoy's reply or one typed with `.mesh envoy answer`. The sibling pages that walk a
-/// first exchange quote the same shape. The code side, the labels `render_inbox` hands
-/// `indented_rows` and the route words, is checked on every run; `src/doc_drift.rs` holds
-/// the section to the disposition words.
+/// `render_inbox` hands `indented_rows` its row labels in the order the Commands page's
+/// `.mesh messaging inbox` sample shows them: the body rows, then the text, data and file
+/// parts, the dropped-parts count, the disposition and the retry wait. The renderer is
+/// private, so its order is read here on every run; `src/doc_drift.rs` holds the sample
+/// and the prose to the labels and the header fragments.
 #[test]
 fn the_commands_page_shows_the_inbox_block_shape() {
     let renderer = fn_body("src/repl/mesh.rs", "render_inbox");
-    let labels: Vec<String> = renderer
-        .match_indices("indented_rows(")
-        .map(|(at, call)| {
-            string_literals(&renderer[at + call.len()..])
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| {
-                    panic!("an indented_rows call in render_inbox has no label literal after it")
-                })
-        })
-        .collect();
-    assert_eq!(
-        labels,
-        [
-            "",
-            "text: ",
-            "data: ",
-            "file: ",
-            "",
-            "disposition: ",
-            "retry after: ",
+    assert_in_squeezed_source_order(
+        "render_inbox",
+        &renderer,
+        &[
+            "indented_rows(\"\", &text, width)",
+            "indented_rows(INBOX_TEXT_LABEL, &text, width)",
+            "indented_rows(INBOX_DATA_LABEL, &row, width)",
+            "indented_rows(INBOX_FILE_LABEL, &row, width)",
+            "indented_rows(\"\",",
+            "indented_rows(INBOX_DISPOSITION_LABEL,",
+            "indented_rows(INBOX_RETRY_AFTER_LABEL,",
         ],
-        "render_inbox's indented_rows labels, in row order, moved:\n{renderer}"
     );
-    let routes = string_literals(&fn_body("src/repl/mesh.rs", "via_text"));
-    assert_eq!(
-        routes,
-        ["direct", "store-and-forward"],
-        "via_text's words moved"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Commands.md"));
-    let inbox = section("Mesh-Commands.md", &page, "### `.mesh messaging inbox`");
-    let sample = inbox
-        .split("```text\n")
-        .nth(1)
-        .and_then(|block| block.split("\n```").next())
-        .expect("the `.mesh messaging inbox` section opens with a text sample");
-    for needle in [
-        " . from ",
-        " . direct . ",
-        " . store-and-forward . ",
-        " . thread ",
-        " . new\n",
-        "\n  answered, awaiting the model",
-    ] {
-        assert!(
-            sample.contains(needle),
-            "the `.mesh messaging inbox` sample lacks {needle:?}:\n{sample}"
-        );
-    }
-    let lines: Vec<&str> = sample.lines().collect();
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("  file: ") && line.contains(" -> ~/")),
-        "the `.mesh messaging inbox` sample has no indented `file:` line pointing at a `~/` staged path:\n{sample}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("you -> ") && line.contains(" . answering ")),
-        "the `.mesh messaging inbox` sample has no `you -> ` block:\n{sample}"
-    );
-    let own_block: Vec<&str> = lines
-        .iter()
-        .copied()
-        .skip_while(|line| !line.starts_with("you -> "))
-        .take_while(|line| !line.is_empty())
-        .collect();
-    assert!(
-        !own_block.is_empty()
-            && !own_block
-                .iter()
-                .any(|line| line.contains("answered, awaiting the model")),
-        "the sample's `you -> ` block must not carry `answered, awaiting the model`:\n{sample}"
-    );
-    let headers = lines
-        .iter()
-        .filter(|line| !line.is_empty() && !line.starts_with("  "))
-        .count();
-    let blank = lines.iter().filter(|line| line.is_empty()).count();
-    assert!(
-        headers >= 3 && blank == headers - 1,
-        "the `.mesh messaging inbox` sample does not show one blank line between its blocks ({headers} headers, {blank} blank lines):\n{sample}"
-    );
-    assert!(
-        lines
-            .iter()
-            .all(|line| line.is_empty() || line.starts_with("  ") || line.contains(" . ")),
-        "a sample line is neither a header nor indented:\n{sample}"
-    );
-
-    let prose = flat(&inbox);
-    for needle in [
-        "`from <user> / <session> (<dest8>)`",
-        "`thread <id8>`",
-        "`reply to <id8>`",
-        "`answering <id8>`",
-        "`from_self: true`",
-        "marked when your session files them",
-        "`you -> <user> / <session> (<dest8>)`",
-        "you typed the answer with `.mesh envoy answer`",
-        "`from unknown ()`",
-        "continuation rows hanging under the label",
-        "`disposition: <word> (<what it means>)`",
-        "`retry after: N s`",
-        "`answered, awaiting the model`",
-        "plain under `NO_COLOR`",
-        "`answered, awaiting the model: <id8>, ...`",
-        "ends its header with ` . new`",
-        "returns only the messages the model has not read yet",
-        "neither takes a message from the other",
-        "`.mesh messaging inbox clear` empties the list",
-        "`Inbox is empty; nothing to clear.`",
-        "were dropped before you read them because the inbox was full.`",
-    ] {
-        assert!(
-            prose.contains(needle),
-            "the `.mesh messaging inbox` prose does not name {needle}:\n{prose}"
-        );
-    }
-    for word in &routes {
-        assert!(
-            prose.contains(&format!("`{word}`")),
-            "the `.mesh messaging inbox` prose does not spell the word `{word}`:\n{prose}"
-        );
-    }
-    let clear = string_literals(&fn_body("src/repl/mesh.rs", "clear_inbox"));
-    let kept = string_literals(&fn_body("src/repl/mesh.rs", "kept_for_model_text"));
-    let dropped = string_literals(&fn_body("src/repl/mesh.rs", "dropped_warning"));
-    let send_note = string_literals(&fn_body("src/repl/mesh.rs", "verb_help_note"));
-    for (literals, code, wiki) in [
-        (
-            &clear,
-            "Inbox is empty; nothing to clear.",
-            "`Inbox is empty; nothing to clear.`",
-        ),
-        (
-            &clear,
-            "Clear {messages} from your inbox?",
-            "`Clear N messages from your inbox? This cannot be undone.`",
-        ),
-        (&clear, " This cannot be undone.", "This cannot be undone.`"),
-        (
-            &clear,
-            " You have not seen {which} yet.",
-            "`You have not seen N of them yet.`",
-        ),
-        (
-            &clear,
-            "Cleared {messages} from your inbox.",
-            "`Cleared N messages from your inbox. The model has not read 1 message yet; it stays for the model, out of your view.`",
-        ),
-        (
-            &kept,
-            "The model has not read 1 message yet; it stays for the model, out of your view.",
-            "The model has not read 1 message yet; it stays for the model, out of your view.`",
-        ),
-        (
-            &dropped,
-            "WARNING: {dropped} message(s) were dropped before you read them because the inbox was full.",
-            "`WARNING: N message(s) were dropped before you read them because the inbox was full.`",
-        ),
-    ] {
-        assert!(
-            literals.iter().any(|literal| literal == code),
-            "the code no longer builds {code:?}: {literals:?}"
-        );
-        assert!(
-            prose.contains(wiki),
-            "the `.mesh messaging inbox` prose does not quote {wiki}:\n{prose}"
-        );
-    }
-    let reply_lands = "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).";
-    assert!(
-        send_note.iter().any(|literal| literal == reply_lands),
-        "the `messaging send` help note moved: {send_note:?}"
-    );
-    let send = section("Mesh-Commands.md", &page, "### `.mesh messaging send`");
-    assert!(
-        flat(&send).contains(&format!("`{reply_lands}`")),
-        "the `.mesh messaging send` section does not quote the help note:\n{send}"
-    );
-
-    for (page, needle) in [
-        ("Mesh-File-Sharing.md", "file: <name> (<size> B) -> <path>"),
-        ("Mesh-Platform-Support.md", " . from "),
-        ("Mesh-Platform-Support.md", "you -> "),
-        ("Mesh-Platform-Support.md", "answering <id8>"),
-        ("Mesh-Deployment.md", " . from "),
-        ("Mesh-Deployment.md", "you -> "),
-        ("Mesh-Deployment.md", "answering <id8>"),
-    ] {
-        assert!(
-            flat(&read(wiki.join(page))).contains(needle),
-            "{page} does not quote the inbox shape {needle:?}"
-        );
-    }
 }
 
-/// The Commands page's pending-lists sample shows the three sections `render_pending`
-/// prints in its order, each header carrying its count and the commands it names once,
-/// then numbered entries ending in `id <id8>` (a peer's with `expires in <span>`, this
-/// node's own led by `->`), the quoted question and `envoy asks:` indented under them;
-/// the prose names the entry shapes, the titles and the outbound state words. The `.mesh
-/// answer` section says the block is printed first, that an id may be given by prefix,
-/// quotes the prompt, the nothing-sent line, the refusal a non-terminal gets and the
-/// completion row shape with its cut length. The Mesh page's envoy section says
-/// escalations reach the human only through the REPL. The code side (the state words,
-/// labels, titles, footer and header literals, the prompt, the nothing-sent line, the
-/// refusal, and the order `fn answer` does things in) is checked on every run;
-/// `src/doc_drift.rs` holds the section to the line a returning peer prints.
+/// The `.mesh envoy answer` section says the block is printed first, that an id may be
+/// given by prefix, and quotes the prompt and the completion row shape with its cut
+/// length. The Mesh page's envoy section says escalations reach the human only through
+/// the REPL. The private parts are read here on every run: the answered state word and
+/// the prompt, the order `render_pending` lists its sections in, the header shapes, the
+/// painting, and the order `fn answer` does things in. `src/doc_drift.rs` holds the
+/// pending-lists sample and prose to the titles, commands, state words and entry
+/// fragments, and the section to the line a returning peer prints.
 #[test]
 fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
-    let outbound = string_literals(&method_body("src/repl/mesh.rs", "outbound"));
-    assert_eq!(
-        outbound,
-        [
-            "no reply yet",
-            "open",
-            "escalated: that session's user has been asked",
-            "sent",
-        ],
-        "QuestionRow::outbound's state words (an open message's first) and label moved"
-    );
     assert!(
         method_body("src/repl/mesh.rs", "outbound")
             .contains("PendingState::Answered => AWAITING_THE_MODEL,"),
@@ -3849,136 +3778,69 @@ fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
     );
     let awaiting = const_str("src/repl/mesh.rs", "AWAITING_THE_MODEL");
     assert_eq!(awaiting, "answered, awaiting the model");
-    let outbound: Vec<String> = [outbound[1].clone(), outbound[2].clone(), awaiting]
-        .into_iter()
-        .collect();
-    let inbound = string_literals(&method_body("src/repl/mesh.rs", "inbound"));
-    assert_eq!(
-        inbound,
-        ["awaiting your answer", "asked"],
-        "QuestionRow::inbound's state word and label moved"
-    );
-    let access = string_literals(&method_body("src/repl/mesh.rs", "access"));
-    assert_eq!(
-        access,
-        ["access request", "asked", "", "path", "paths"],
-        "QuestionRow::access's state word, label and path count moved"
-    );
-    assert_eq!(
-        string_literals(&fn_body("src/repl/mesh.rs", "answer_footer")).first(),
-        Some(&"answer: .mesh {group} {verb} {{id}} \"<text>\"".to_string()),
-        "answer_footer's literal moved"
-    );
     assert!(
         fn_body("src/repl/mesh.rs", "answer_footer").contains("route.command()"),
         "answer_footer no longer names the command its route dispatches to"
     );
     let header_source = fn_body("src/repl/mesh.rs", "question_header");
-    let header = string_literals(&header_source);
-    assert_eq!(
-        header,
-        [
-            "at an unknown time",
-            "{} . ",
-            "{} . {} {age} . id ",
-            " . expires in {}",
-        ],
-        "question_header's literals moved"
-    );
     assert_in_source_order(
         "question_header",
         &header_source,
         &[
             r#""{} . ""#,
             ".peer(row.name.clone())",
-            r#""{} . {} {age} . id ""#,
+            r#""{} . {} {age}{PENDING_ID_LEAD}""#,
             "hash_after(&row.name, &row.destination),",
             ".peer(short(&row.id))",
         ],
     );
     let block = fn_body("src/repl/mesh.rs", "render_question_block");
-    let block_literals = string_literals(&block);
-    for needle in ["", "envoy asks: ", "  "] {
-        assert!(
-            block_literals.iter().any(|literal| literal == needle),
-            "render_question_block no longer prints {needle:?}:\n{block}"
-        );
-    }
+    assert_in_squeezed_source_order(
+        "render_question_block",
+        &block,
+        &[
+            "quoted_rows(\"\", &body, width)",
+            "quoted_rows(ENVOY_ASKS_LABEL, &question, width)",
+            "NoticeText::from(\"  \").then(answer_footer(row.route, &row.id))",
+        ],
+    );
     assert!(
         block.contains("painted_header(header)")
             && fn_body("src/repl/mesh.rs", "painted_header")
                 .contains("tool_name_text_forced(&plain)"),
         "render_question_block does not paint the header in the tool-call name colour:\n{block}"
     );
-    let pending_literals = string_literals(&fn_body("src/repl/mesh.rs", "render_pending"));
-    assert_eq!(
-        pending_literals,
-        [
-            "Waiting for YOU",
-            "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>",
-            "Access requests",
-            "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>",
-            "Asked by your sessions",
-            "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",
-            "Sent by your sessions",
-            "follow up: .mesh messaging follow-up <id> \"<text>\"",
-            "{title} ({})",
-            "{title}: none",
-            "{:<column$}{commands}",
-            "{title} ({})",
-            "envoy",
-            "escalated questions and their states",
-            "files",
-            "access requests and grants",
-            "messaging",
-            "the states of a question",
-            "\n",
-        ],
-        "render_pending's titles, commands and header shapes moved"
-    );
-    let sections: Vec<(&str, &str)> = pending_literals[..8]
-        .chunks(2)
-        .map(|pair| (pair[0].as_str(), pair[1].as_str()))
-        .collect();
-    let entry_literals = string_literals(&fn_body("src/repl/mesh.rs", "pending_entry"));
-    for needle in [
-        "{marker}-> ",
-        " {age} . {}{left} . id ",
-        " . session left {}",
-        " {} {age}{expires} . id ",
-        " . expires in {}",
-        "  {number}. ",
-        "\"{body}\"",
-        "envoy asks: ",
-    ] {
-        assert!(
-            entry_literals.iter().any(|literal| literal == needle),
-            "pending_entry no longer prints {needle:?}: {entry_literals:?}"
-        );
-    }
     let render = fn_body("src/repl/mesh.rs", "render_pending");
+    assert_in_squeezed_source_order(
+        "render_pending",
+        &render,
+        &[
+            "PendingList::Escalated, PENDING_ESCALATED_TITLE, PENDING_ESCALATED_COMMANDS,",
+            "PendingList::Access, PENDING_ACCESS_TITLE, PENDING_ACCESS_COMMANDS,",
+            "PendingList::Asked, PENDING_ASKED_TITLE, PENDING_ASKED_COMMANDS,",
+            "PendingList::Asked, PENDING_SENT_TITLE, PENDING_SENT_COMMANDS,",
+            "\"{:<column$}{commands}\", format!(\"{title} ({})\", rows.len())",
+            "help_pointer(\"envoy\", \"escalated questions and their states\")",
+            "help_pointer(\"files\", \"access requests and grants\")",
+            "help_pointer(\"messaging\", \"the states of a question\")",
+        ],
+    );
+    let entry = fn_body("src/repl/mesh.rs", "pending_entry");
+    assert_in_squeezed_source_order(
+        "pending_entry",
+        &entry,
+        &[
+            "let marker = format!(\"  {number}. \");",
+            "push(\"\", &format!(\"\\\"{body}\\\"\"), true);",
+            "push(ENVOY_ASKS_LABEL, &question, true);",
+        ],
+    );
     assert!(
         render.contains("tool_name_text_forced(&header)"),
         "render_pending does not paint the section headers in the tool-call name colour:\n{render}"
     );
     let prompt = const_str("src/repl/mesh.rs", "ANSWER_PROMPT");
     assert_eq!(prompt, "Your answer:");
-    let nothing_sent = string_literals(&fn_body("src/repl/mesh.rs", "nothing_sent"));
-    assert_eq!(
-        nothing_sent,
-        [
-            "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh {group} {verb} {{id}} \"<text>\".",
-            "id",
-        ]
-    );
-    let refusal = string_literals(&fn_body("src/repl/mesh.rs", "prompt_answer_text_with"))
-        .into_iter()
-        .find(|literal| literal.contains("not a terminal"))
-        .expect("prompt_answer_text_with refuses a non-terminal with one literal");
-    assert_eq!(
-        refusal,
-        "`.mesh {group} {verb} {id}` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
-    );
     let answer = fn_body("src/repl/mesh.rs", "answer");
     assert!(
         answer.contains("terminal_width()") && answer.contains("!*NO_COLOR"),
@@ -4022,161 +3884,6 @@ fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
 
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
-    let pending = section(
-        "Mesh-Commands.md",
-        &page,
-        "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`",
-    );
-    let sample = pending
-        .split("```text\n")
-        .nth(1)
-        .and_then(|block| block.split("\n```").next())
-        .expect("the pending-lists section opens with a text sample");
-    let lines: Vec<&str> = sample.lines().collect();
-    let pointers: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| line.starts_with("`.mesh "))
-        .collect();
-    assert_eq!(
-        pointers,
-        [
-            "`.mesh envoy help` says what escalated questions and their states mean.",
-            "`.mesh files help` says what access requests and grants mean.",
-            "`.mesh messaging help` says what the states of a question mean.",
-        ],
-        "each section of the pending-lists sample ends on its help pointer:\n{sample}"
-    );
-    let lines: Vec<&str> = lines
-        .into_iter()
-        .filter(|line| !line.starts_with("`.mesh "))
-        .collect();
-    let headers: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| !line.starts_with("  "))
-        .collect();
-    assert_eq!(
-        headers.len(),
-        sections.len(),
-        "the pending-lists sample shows one header per section:\n{sample}"
-    );
-    let mut counts = Vec::new();
-    for (header, (title, commands)) in headers.iter().zip(&sections) {
-        let rest = header.strip_prefix(title).unwrap_or_else(|| {
-            panic!(
-                "the pending-lists sample shows the sections in order, {title:?} here: {header:?}"
-            )
-        });
-        let (count, after) = rest
-            .strip_prefix(" (")
-            .and_then(|rest| rest.split_once(')'))
-            .unwrap_or_else(|| {
-                panic!("the sample header {header:?} is not `{title} (<count>)  {commands}`")
-            });
-        assert!(
-            !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()),
-            "the sample header {header:?} counts its entries"
-        );
-        counts.push(count.parse::<usize>().unwrap());
-        assert_eq!(
-            after.trim_start(),
-            *commands,
-            "the sample header {header:?} names the commands render_pending prints"
-        );
-    }
-    let mut section_index = 0;
-    let mut entries = vec![0; headers.len()];
-    for line in &lines {
-        if headers.contains(line) {
-            section_index = headers.iter().position(|header| header == line).unwrap();
-            continue;
-        }
-        if line.starts_with("     ") {
-            continue;
-        }
-        let (_, head) = line
-            .strip_prefix("  ")
-            .and_then(|rest| rest.split_once(". "))
-            .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-            .unwrap_or_else(|| {
-                panic!("a pending-lists sample line is neither a header, a numbered entry nor indented under one: {line:?}")
-            });
-        entries[section_index] += 1;
-        let id8 = head.rsplit(" . id ").next().unwrap();
-        assert!(
-            head.contains(" . id ") && id8.len() == 8 && id8.chars().all(|c| c.is_ascii_hexdigit()),
-            "the entry ends with an 8-hex id: {head:?}"
-        );
-        if section_index >= 2 {
-            assert!(
-                head.starts_with("-> ") && !head.contains(" . expires in "),
-                "this node's own question or message reads `-> <name> (<dest8>) <age> . <state> . id <id8>`: {head:?}"
-            );
-            continue;
-        }
-        let span = head
-            .split(" . expires in ")
-            .nth(1)
-            .and_then(|rest| rest.split(" . ").next())
-            .unwrap_or_else(|| {
-                panic!("a peer's entry reads `<name> (<dest8>) asked <age> . expires in <span> . id <id8>`: {head:?}")
-            });
-        assert!(head.contains(") asked "), "{head:?}");
-        let (digits, unit) = span.split_at(span.len().saturating_sub(1));
-        assert!(
-            !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && matches!(unit, "s" | "m" | "h" | "d"),
-            "the span is a whole number of s, m, h or d: {head:?}"
-        );
-    }
-    assert!(
-        entries.iter().all(|&count| count >= 1),
-        "the pending-lists sample has an entry in every section:\n{sample}"
-    );
-    assert_eq!(
-        entries, counts,
-        "each pending-lists sample header counts the entries under it:\n{sample}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("     envoy asks: ")),
-        "the pending-lists sample has no `envoy asks:` row of its own:\n{sample}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("     \"") && line.ends_with('"')),
-        "the pending-lists sample quotes no question:\n{sample}"
-    );
-
-    let prose = flat(&pending);
-    let mut needles = vec![
-        "`<title>: none`".to_string(),
-        "`.mesh people list`".to_string(),
-        "the short hashes standing in for a user or session with no name".to_string(),
-        "`<user8> / <dest8> (<dest8>)`".to_string(),
-        "`<user> / <session> (<dest8>) asked <age> . expires in <span> . id <id8>`".to_string(),
-        "`-> <user> / <session> (<dest8>) <age> . <state> . id <id8>`".to_string(),
-        "`. session left <age>`".to_string(),
-        "`envoy asks: <what the envoy wanted decided>`".to_string(),
-        "any 8 or more of an id's first characters".to_string(),
-        "plain under `NO_COLOR`".to_string(),
-        "word-wrapped to the terminal width".to_string(),
-        "the paths and the reason are never printed here".to_string(),
-    ];
-    needles.extend(outbound[..3].iter().map(|word| format!("`{word}`")));
-    needles.push("in the state `no reply yet` until its reply arrives".to_string());
-    needles.extend(sections.iter().map(|(title, _)| format!("`{title}`")));
-    for needle in &needles {
-        assert!(
-            prose.contains(needle.as_str()),
-            "the pending-lists prose does not name {needle}:\n{prose}"
-        );
-    }
-
     let answer_prose = flat(&section(
         "Mesh-Commands.md",
         &page,
@@ -4194,11 +3901,6 @@ fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
             .to_string(),
         "<id> leaves `.mesh files requests` when it expires".to_string(),
         format!("the prompt `{prompt}`"),
-        format!(
-            "prints `{}`, and the question stays open",
-            nothing_sent[0].replace("{group} {verb} {{id}}", "envoy answer <id>")
-        ),
-        refusal.replace("{group} {verb} {id}", "envoy answer <id>"),
         "An unknown id is refused before any block is printed".to_string(),
         "A refused attachment is reported before the block and before any prompt".to_string(),
         "`<id8> . <name> (<dest8>) . <age> . \"<question>\"`".to_string(),
@@ -4705,62 +4407,30 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
     }
 }
 
-/// `.mesh messaging sent` lists the questions and messages the other sessions on the
-/// config dir sent, each with a line naming that session and saying to collect a
-/// question there or follow a message up there. The renderer's words for the three
-/// cases and the Commands page's must agree; the composed lines are pinned by the REPL
-/// test of the same rows.
+/// `.mesh messaging sent` names the session another session's question or message came
+/// from as `.mesh people list` names a running session, marks an ended one with the
+/// private `ENDED_SESSION_MARK` that `src/doc_drift.rs` spells on the pending-lists
+/// section, and puts the collect or follow-up words after it. The renderers are private,
+/// so their shape is read here; the composed lines are pinned by the REPL test of the same
+/// rows.
 #[test]
 fn the_pending_section_names_the_session_another_sessions_question_came_from() {
-    let asked_by = string_literals(&fn_body("src/repl/mesh.rs", "asked_by"));
-    for needle in [
-        "{verb} by {}",
-        "{verb} by {}{ENDED_SESSION_MARK}",
-        "{verb} by another session",
-    ] {
-        assert!(
-            asked_by.iter().any(|literal| literal == needle),
-            "asked_by no longer prints {needle:?}: {asked_by:?}"
-        );
-    }
+    assert_eq!(
+        const_str("src/repl/mesh.rs", "ENDED_SESSION_MARK"),
+        " (ended)"
+    );
     assert!(
         fn_body("src/repl/mesh.rs", "asked_by").contains("own_session_name(session)"),
         "asked_by no longer names a running session as `.mesh people list` does"
     );
-    let other = string_literals(&method_body("src/repl/mesh.rs", "other_session"));
-    for needle in [
-        "{} . collect it from that session",
-        "asked",
-        "{} . follow up from that session",
-        "sent",
+    let other = method_body("src/repl/mesh.rs", "other_session");
+    for format in [
+        "\"{} . {COLLECT_FROM_THAT_SESSION}\", asked_by(ASKED_LABEL, asker)",
+        "\"{} . {FOLLOW_UP_FROM_THAT_SESSION}\", asked_by(SENT_LABEL, asker)",
     ] {
         assert!(
-            other.iter().any(|literal| literal == needle),
-            "QuestionRow::other_session no longer carries {needle:?}: {other:?}"
-        );
-    }
-
-    let Some(wiki) = wiki_dir() else { return };
-    let page = read(wiki.join("Mesh-Commands.md"));
-    let pending = section(
-        "Mesh-Commands.md",
-        &page,
-        "### `.mesh envoy questions`, `.mesh files requests` and `.mesh messaging sent`",
-    );
-    let prose = flat(&pending);
-    for needle in [
-        "asked by you / temp . collect it from that session",
-        "`asked by you / <session>`",
-        "`asked by you / <session> (ended)`",
-        "`asked by another session`",
-        "`collect it from that session`",
-        "`sent by you / <session>`",
-        "`follow up from that session`",
-        "`.session <session>` and `.mesh on`",
-    ] {
-        assert!(
-            prose.contains(needle),
-            "the pending-lists section does not show {needle:?}:\n{prose}"
+            formats(&other, format),
+            "QuestionRow::other_session no longer formats {format}, the order src/doc_drift.rs splices its parts in"
         );
     }
 }
@@ -4993,11 +4663,14 @@ fn printed_from(span: &str, pool: &[String]) -> bool {
 /// Every string literal the trust verbs `untrust`, `forget`, `block` and `unblock` print
 /// or bail with, placeholders blanked: the REPL emitters in src/repl/mesh.rs, the refusals
 /// in src/mesh/trust.rs, the words `UserWords` names a user with, the two confirmation
-/// constants and `plural`.
+/// constants and `plural`. A REPL literal that splices a const of src/repl/mesh.rs reads
+/// as the sentence it prints, the const's text in place of its name, and a const a REPL
+/// emitter prints or passes on as it stands is a fragment of its own.
 fn trust_verb_fragments() -> Vec<String> {
     let repl = "src/repl/mesh.rs";
     let trust = "src/mesh/trust.rs";
-    let mut sources: Vec<String> = [
+    let repl_source = read(repo_root().join(repl));
+    let emitters: Vec<String> = [
         "untrust",
         "untrusted_tail",
         "untrust_identity",
@@ -5015,20 +4688,29 @@ fn trust_verb_fragments() -> Vec<String> {
     .iter()
     .map(|name| fn_body(repl, name))
     .collect();
-    sources.extend(
-        [
-            "untrust_destination",
-            "untrust_identity",
-            "unblock_identity",
-            "undeny_destination",
-        ]
+    let mut fragments: Vec<String> = emitters
         .iter()
-        .map(|name| method_body(trust, name)),
+        .flat_map(|body| string_literals(body))
+        .map(|literal| with_consts_spliced(repl, &repl_source, &literal))
+        .collect();
+    fragments.extend(
+        emitters
+            .iter()
+            .flat_map(|body| consts_named_bare(repl, &repl_source, body)),
     );
+    let mut sources: Vec<String> = [
+        "untrust_destination",
+        "untrust_identity",
+        "unblock_identity",
+        "undeny_destination",
+    ]
+    .iter()
+    .map(|name| method_body(trust, name))
+    .collect();
     sources.push(fn_body(trust, "nothing_to_untrust"));
     sources.push(fn_body(trust, "nothing_to_untrust_identity"));
     sources.push(
-        read(repo_root().join(repl))
+        repl_source
             .split("\nimpl UserWords {")
             .nth(1)
             .expect("src/repl/mesh.rs implements UserWords")
@@ -5038,16 +4720,58 @@ fn trust_verb_fragments() -> Vec<String> {
             .to_string(),
     );
     sources.push(fn_body("src/mesh/idle.rs", "plural"));
-    let mut fragments: Vec<String> = sources
-        .iter()
-        .flat_map(|source| string_literals(source))
-        .collect();
+    fragments.extend(sources.iter().flat_map(|source| string_literals(source)));
     fragments.push(const_str(repl, "NOTHING_CHANGED"));
     fragments.push(const_str(repl, "DRY_RUN_NOTHING_CHANGED"));
     fragments
         .iter()
         .map(|fragment| blank_placeholders(fragment))
         .collect()
+}
+
+/// Whether `name` names a `&str` const declared in `source`.
+fn names_str_const(source: &str, name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && source.contains(&format!("const {name}: &str ="))
+}
+
+/// The text of each `&str` const of `source`, the text of `path`, that `body` names
+/// outside a `{NAME}` placeholder.
+fn consts_named_bare(path: &str, source: &str, body: &str) -> Vec<String> {
+    body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| names_str_const(source, word) && !body.contains(&format!("{{{word}}}")))
+        .map(|word| const_str(path, word))
+        .collect()
+}
+
+/// `literal` with each `{NAME}` that names a `&str` const of `source`, the text of
+/// `path`, replaced by that const's text; every other brace is kept as written.
+fn with_consts_spliced(path: &str, source: &str, literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    let mut rest = literal;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let name = after
+            .find('}')
+            .map(|close| &after[..close])
+            .filter(|name| names_str_const(source, name));
+        match name {
+            Some(name) => {
+                out.push_str(&const_str(path, name));
+                rest = &after[name.len() + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether a code span on the trust pages quotes something a verb prints: not a command,
@@ -5078,30 +4802,35 @@ fn quotes_verb_output(span: &str) -> bool {
 /// code prints: a literal of the emitting functions with its placeholders filled by the
 /// literals they splice in, `<dest8>`, `<identity>`, `N` and the like standing for the
 /// values. The pool is checked on every run; the pages behind the wiki gate.
+/// `src/doc_drift.rs` holds the revoke preview and the memory-sweep line to the consts
+/// they are spliced from.
 #[test]
 fn the_commands_page_quotes_the_trust_verb_sentences_as_the_code_prints_them() {
     let pool = trust_verb_fragments();
-    for (span, fragment) in [
+    let span = "<who> belongs to <user>, whom you trust for every session, so revoking this session alone would change nothing. To refuse just this session, run .mesh access block session <destination>. To take back the trust in the user and every session of theirs, run .mesh access revoke user <identity>.";
+    let fragment = "<> belongs to <>, whom you trust for every session";
+    assert!(
+        pool.iter().any(|literal| literal.starts_with(fragment)),
+        "no trust verb literal opens with {fragment:?}: {pool:?}"
+    );
+    assert!(
+        printed_from(&blank_placeholders(span), &pool),
+        "the pool no longer assembles {span:?}: {pool:?}"
+    );
+    for (spliced, sentence) in [
         (
-            "<who> belongs to <user>, whom you trust for every session, so revoking this session alone would change nothing. To refuse just this session, run .mesh access block session <destination>. To take back the trust in the user and every session of theirs, run .mesh access revoke user <identity>.",
-            "<> belongs to <>, whom you trust for every session",
-        ),
-        (
+            "This revokes <>: it can no longer message you",
             "This revokes <who>: it can no longer message you, ask your envoy or fetch your files; <user> stays known, so they can ask again and you will see the request. A request from it to be trusted is listed by .mesh access requests again.",
-            "This revokes <>:",
         ),
         (
-            "Forgot the N envoy conversations remembered of it.",
             "Forgot the <> remembered of it.",
+            "Forgot the N envoy conversations remembered of it.",
         ),
     ] {
         assert!(
-            pool.iter().any(|literal| literal.starts_with(fragment)),
-            "no trust verb literal opens with {fragment:?}: {pool:?}"
-        );
-        assert!(
-            printed_from(&blank_placeholders(span), &pool),
-            "the pool no longer assembles {span:?}: {pool:?}"
+            pool.iter().any(|literal| literal.starts_with(spliced))
+                && printed_from(&blank_placeholders(sentence), &pool),
+            "the pool does not read the spliced {spliced:?} as the sentence it prints: {pool:?}"
         );
     }
     assert!(
@@ -5168,98 +4897,6 @@ fn the_commands_page_quotes_the_trust_verb_sentences_as_the_code_prints_them() {
                 .iter()
                 .any(|span| span.starts_with(headline)),
             "{label}'s `{heading}` section does not quote the refusal opening {headline:?}"
-        );
-    }
-}
-
-/// The Commands page's `.mesh access forget` section quotes the confirmed headline, the
-/// stranger refusal and the remembered-claims row as `forget` prints them, with `<id8>`,
-/// `<identity>` and `N` standing for the values. The literals are pinned on every run;
-/// the page behind the wiki gate.
-#[test]
-fn the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them()
- {
-    let literals = string_literals(&fn_body("src/repl/mesh.rs", "forget"));
-    let headline = literals
-        .iter()
-        .find(|literal| literal.starts_with("Forgot {user}: "))
-        .expect("src/repl/mesh.rs's fn forget prints `Forgot {user}: ...`");
-    let refusal = literals
-        .iter()
-        .find(|literal| literal.starts_with("{user} is a stranger already: "))
-        .expect("src/repl/mesh.rs's fn forget bails with `{user} is a stranger already: ...`");
-    let claims_row = literals
-        .iter()
-        .find(|literal| literal.starts_with("  {} from their sessions"))
-        .expect("src/repl/mesh.rs's fn forget prints `  {} from their sessions`");
-    let claims_many = literals
-        .iter()
-        .find(|literal| literal.starts_with("remembered attachments, "))
-        .expect("src/repl/mesh.rs's fn forget pluralises the claims row");
-    for (literal, swept) in [
-        (headline, "remembered attachments"),
-        (refusal, "remembered attachment"),
-    ] {
-        assert!(
-            literal.contains(swept),
-            "{literal:?} does not name the remembered attachments it sweeps"
-        );
-    }
-    for noun in ["attachments", "grants", "access requests"] {
-        assert!(claims_many.contains(noun), "{claims_many:?} lacks {noun}");
-    }
-    let expected = [
-        headline.replace("{user}", "<user>"),
-        refusal
-            .replace("{user}", "<user>")
-            .replace("{identity}", "<identity>"),
-        claims_row.replacen("{}", &format!("N {claims_many}"), 1),
-    ];
-    for text in &expected {
-        assert!(!text.contains('{'), "a placeholder is left in {text:?}");
-    }
-
-    let Some(wiki) = wiki_dir() else { return };
-    let label = "Mesh-Commands.md";
-    let spans = code_spans(&section(
-        label,
-        &read(wiki.join(label)),
-        "### `.mesh access forget`",
-    ));
-    for text in &expected {
-        assert!(
-            spans.iter().any(|span| span == text),
-            "{label}'s `.mesh access forget` section does not quote {text:?}: {spans:?}"
-        );
-    }
-}
-
-/// The Commands page's `.mesh access forget` opening sentence names the three classes of
-/// remembered claim the verb sweeps - attachment references, grants and access requests -
-/// in the nouns the claims row counts them by, so the prose and the row agree.
-#[test]
-fn the_forget_entry_prose_names_every_remembered_claim_class_the_row_counts() {
-    let claims_many = string_literals(&fn_body("src/repl/mesh.rs", "forget"))
-        .into_iter()
-        .find(|literal| literal.starts_with("remembered attachments, "))
-        .expect("src/repl/mesh.rs's fn forget pluralises the claims row");
-    let Some(wiki) = wiki_dir() else { return };
-    let label = "Mesh-Commands.md";
-    let prose = flat(&section(
-        label,
-        &read(wiki.join(label)),
-        "### `.mesh access forget`",
-    ));
-    let sentence =
-        "the attachment references, grants and access requests remembered from their sessions";
-    assert!(
-        prose.contains(sentence),
-        "{label}'s `.mesh access forget` entry does not open with {sentence:?}:\n{prose}"
-    );
-    for counted in ["attachments", "grants", "access requests"] {
-        assert!(
-            claims_many.contains(counted),
-            "{claims_many:?} lacks {counted}"
         );
     }
 }
