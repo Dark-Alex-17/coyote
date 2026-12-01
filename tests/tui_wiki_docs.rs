@@ -41,6 +41,8 @@ const RECIPE: &str = "`COYOTE_WIKI_DIR=../coyote.wiki cargo test --test tui_wiki
 const PAGE: &str = "TUI.md";
 const CHARTS_HEADING: &str = "## Charts";
 const MATH_HEADING: &str = "## Math";
+const KEYS_HEADING: &str = "# Keys";
+const COMPOSER_HEADING: &str = "# Composer";
 const PROTOCOL_HEADING: &str = "## Prompting the user from a tool";
 const CHANNEL_HEADING: &str = "# The Prompt Channel";
 const ENV_HEADING: &str = "# UI and Prompt Related Variables";
@@ -803,6 +805,46 @@ fn tui_page_documents_every_math_delimiter() {
             "{PAGE} `{MATH_HEADING}` names {needle}"
         );
     }
+}
+
+/// The Transcript bullet of the key table's legend names the half-page
+/// keys beside the paging keys a tall question takes over.
+#[test]
+fn tui_page_says_a_tall_question_takes_the_half_page_keys() {
+    let Some(wiki) = wiki_dir() else { return };
+    let keys = flat(&section(PAGE, &read(wiki.join(PAGE)), KEYS_HEADING));
+    let bullet = keys
+        .split(" * ")
+        .find(|bullet| bullet.starts_with("**Transcript:**"))
+        .unwrap_or_else(|| panic!("{PAGE} `{KEYS_HEADING}` has a Transcript bullet"));
+    for needle in ["`PageUp`", "`PageDown`", "`Ctrl+D`", "`Ctrl+U`"] {
+        assert!(
+            bullet.contains(needle),
+            "{PAGE} Transcript bullet names {needle}: {bullet}"
+        );
+    }
+}
+
+/// The composer section says how to turn the draft's markdown colours off
+/// and that `NO_COLOR` does too, and the page names the setting's
+/// environment variable.
+#[test]
+fn tui_page_documents_the_composer_markdown_switch() {
+    assert_eq!(template_value("tui_composer_markdown"), "true");
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join(PAGE));
+    let composer = flat(&section(PAGE, &page, COMPOSER_HEADING));
+    assert!(
+        composer.contains(
+            "set `tui_composer_markdown: false` to do that. Under `NO_COLOR` it is off too."
+        ),
+        "{PAGE} `{COMPOSER_HEADING}` says how to turn the markdown colours off"
+    );
+    assert!(
+        flat(&page).contains("`COYOTE_TUI_COMPOSER_MARKDOWN`"),
+        "{PAGE} names `COYOTE_TUI_COMPOSER_MARKDOWN`"
+    );
 }
 
 #[test]
