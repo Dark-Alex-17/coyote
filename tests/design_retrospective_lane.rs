@@ -329,6 +329,7 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
         "`git add -A && git read-tree -u --reset <passing tree> && git reset -q`",
         "record the adopted items as FOLLOW-UPS",
         "`GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block",
+        "blocked and reverted, with the blockers verbatim",
     ] {
         assert!(
             retro.contains(anchor),

@@ -728,7 +728,8 @@ Handling the result:
   `git add -A && git read-tree -u --reset <passing tree> && git reset -q` restores the passing
   tree, new files included, and leaves nothing staged, so no untracked local file is ever
   committed. The snapshot command printing that same id confirms it.
-  Then record the adopted items as FOLLOW-UPS lines and finish.
+  Then record the adopted items as FOLLOW-UPS lines, note under `Design retrospective:` what was
+  adopted and that it was blocked and reverted, with the blockers verbatim, and finish.
   A `GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block: revert and record the
   follow-ups the same way, with no retry and no escalation, since the change already passed
   without the refactor.
