@@ -5743,7 +5743,9 @@ fn the_file_sharing_page_quotes_the_size_refusal_for_the_side_that_prints_it() {
 /// The `.mesh access trust` section of the Commands page quotes the destination-trust
 /// success line `trusted_destination_line` prints for a first grant and for a repeat grant,
 /// and the tail a user trusted for every session gets, each as a code span of its own,
-/// with `<who>` and `<user>` standing for the names.
+/// with `<who>` and `<user>` standing for the names. The change words come from the
+/// private `change_text`, so they are spelt here; tests/mesh_wiki_docs.rs holds that fn to
+/// them.
 #[test]
 fn the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it() {
     let line = |change: &str, known: &str| {

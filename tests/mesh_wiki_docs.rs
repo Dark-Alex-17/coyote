@@ -1757,9 +1757,8 @@ fn assert_in_squeezed_source_order(label: &str, source: &str, pieces: &[&str]) {
 }
 
 /// `text` with all whitespace dropped, so a source pin survives a rustfmt reflow. It drops
-/// the spacing inside string literals too, so the splice pins check a needle's quoted
-/// literals raw, through `formats` or `assert_in_squeezed_source_order`, and only squeeze
-/// the rest.
+/// the spacing inside string literals too, so its callers `formats` and
+/// `assert_in_squeezed_source_order` also check every quoted literal of a needle raw.
 fn squeezed(text: &str) -> String {
     text.split_whitespace().collect()
 }
@@ -1788,15 +1787,20 @@ fn quoted_literals(needle: &str) -> Vec<&str> {
     let mut rest = needle;
     while let Some(literal) = quoted_literal(rest) {
         literals.push(literal);
-        rest = &rest[rest.find('"').unwrap_or_default() + literal.len()..];
+        let open = rest
+            .find('"')
+            .expect("quoted_literal just returned a literal, which starts at the next quote");
+        rest = &rest[open + literal.len()..];
     }
     literals
 }
 
-/// Whether `body` formats `needle`: its quoted format literal byte for byte, and the whole
+/// Whether `body` formats `needle`: every quoted literal byte for byte, and the whole
 /// needle, arguments included, with whitespace dropped so a reflow of the arguments passes.
 fn formats(body: &str, needle: &str) -> bool {
-    quoted_literal(needle).is_none_or(|literal| body.contains(literal))
+    quoted_literals(needle)
+        .iter()
+        .all(|literal| body.contains(literal))
         && squeezed(body).contains(&squeezed(needle))
 }
 
@@ -2152,6 +2156,18 @@ fn the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells() {
         const_secs("src/mesh/propagation_fetch.rs", "FETCH_REQUEST_TIMEOUT"),
         60,
         "the page says `60 s` of the fetch request timeout; reword it, this pin and list_request_lines in src/doc_drift.rs with it"
+    );
+}
+
+/// `change_text` returns `added` for a first grant and `updated` for a repeat, the words
+/// doc_drift spells in the destination-trust success line it holds the Commands page to.
+/// The fn is private, so doc_drift cannot call it and this test reads its literals instead.
+#[test]
+fn the_trust_change_words_are_the_ones_doc_drift_spells() {
+    assert_eq!(
+        string_literals(&fn_body("src/repl/mesh.rs", "change_text")),
+        ["added", "updated"],
+        "src/repl/mesh.rs's change_text no longer returns exactly `added` then `updated`; reword the page, this pin and the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it in src/doc_drift.rs with it"
     );
 }
 
@@ -3754,6 +3770,8 @@ fn the_inbox_renderer_carries_only_ascii_user_facing_strings() {
         "inbox_header",
         "disposition_clause",
         "render_pending",
+        "question_header",
+        "nothing_sent",
     ] {
         let body = fn_body("src/repl/mesh.rs", name);
         let literals = string_literals(&body);
@@ -4571,25 +4589,25 @@ fn the_mesh_page_describes_the_per_session_sent_threads_list() {
 /// The value of the one `const NAME: &str = "...";` declaration in `path`, which rustfmt
 /// may wrap onto the next line.
 fn const_str(path: &str, name: &str) -> String {
-    const_str_in(&read(repo_root().join(path)), name)
+    const_str_in(path, &read(repo_root().join(path)), name)
 }
 
-/// `const_str` over `source`, a file's text already read.
-fn const_str_in(source: &str, name: &str) -> String {
+/// `const_str` over `source`, the text of the file `label` names, already read.
+fn const_str_in(label: &str, source: &str, name: &str) -> String {
     let head = format!("const {name}: &str =");
     let start = source
         .find(&head)
-        .unwrap_or_else(|| panic!("source does not define const {name}"));
+        .unwrap_or_else(|| panic!("{label} does not define const {name}"));
     let end = source[start..]
         // Anchored at the line end: a value that opens with `;` puts `";` at its start.
         .find("\";\n")
-        .unwrap_or_else(|| panic!("const {name} does not end with `\";`"));
+        .unwrap_or_else(|| panic!("{label}'s const {name} does not end with `\";`"));
     let line = &source[start..=start + end];
     let mut literals = string_literals(line);
     assert_eq!(
         literals.len(),
         1,
-        "const {name} is not one string literal whose declaration ends its line: {line:?}"
+        "{label}'s const {name} is not one string literal whose declaration ends its line: {line:?}"
     );
     literals.pop().unwrap()
 }
@@ -4732,15 +4750,16 @@ fn trust_verb_fragments() -> Vec<String> {
         fragments.extend(
             string_literals(&body)
                 .iter()
-                .map(|literal| with_consts_spliced(&repl_source, literal)),
+                .map(|literal| with_consts_spliced(repl, &repl_source, literal)),
         );
         for constant in printed {
             assert!(
                 body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|word| word == *constant),
-                "{repl}'s fn {name} no longer names {constant}; drop it from its printed consts"
+                    .any(|word| word == *constant)
+                    && !body.contains(&format!("{{{constant}}}")),
+                "{repl}'s fn {name} no longer names {constant} bare, outside a placeholder; drop it from its printed consts"
             );
-            fragments.push(const_str_in(&repl_source, constant));
+            fragments.push(const_str_in(repl, &repl_source, constant));
         }
     }
     let mut sources: Vec<String> = [
@@ -4781,9 +4800,9 @@ fn names_str_const(source: &str, name: &str) -> bool {
         && source.contains(&format!("const {name}: &str ="))
 }
 
-/// `literal` with each `{NAME}` that names a `&str` const of `source` replaced by that
-/// const's text; every other brace is kept as written.
-fn with_consts_spliced(source: &str, literal: &str) -> String {
+/// `literal` with each `{NAME}` that names a `&str` const of `source`, the text of the
+/// file `label` names, replaced by that const's text; every other brace is kept as written.
+fn with_consts_spliced(label: &str, source: &str, literal: &str) -> String {
     let mut out = String::with_capacity(literal.len());
     let mut rest = literal;
     while let Some(open) = rest.find('{') {
@@ -4795,7 +4814,7 @@ fn with_consts_spliced(source: &str, literal: &str) -> String {
             .filter(|name| names_str_const(source, name));
         match name {
             Some(name) => {
-                out.push_str(&const_str_in(source, name));
+                out.push_str(&const_str_in(label, source, name));
                 rest = &after[name.len() + 1..];
             }
             None => {
@@ -5244,7 +5263,7 @@ fn the_fetch_tool_results_are_built_from_the_pieces_doc_drift_quotes() {
         ],
     );
     assert!(
-        !not_shared_arm.contains("\"staged_path\""),
+        !not_shared_arm.contains("\"staged_path\"") && !not_shared_arm.contains("STAGED_PATH_KEY"),
         "fetch_result's not_shared arm sets staged_path, the staged result's key: {not_shared_arm}"
     );
 }
