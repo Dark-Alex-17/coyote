@@ -139,19 +139,24 @@ fn design_retrospective_prompt_carries_the_contract_and_the_core_question() {
     }
 }
 
-/// The subcommand of every `git` invocation in `script`: the first word
-/// after `git` that is not an option, skipping the argument `-C` takes.
+/// The subcommand of every `git` invocation in `script`, bare or opening a
+/// `$(git` or `(git` substitution: the first word after `git` that is not an
+/// option, skipping the argument `-C` or `-c` takes.
 fn git_subcommands(script: &str) -> Vec<String> {
     let mut subcommands = Vec::new();
     for line in script.lines().filter(|l| !l.trim_start().starts_with('#')) {
         let words: Vec<&str> = line.split_whitespace().collect();
-        for (i, _) in words.iter().enumerate().filter(|(_, w)| **w == "git") {
+        for (i, _) in words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w == "git" || w.ends_with("(git"))
+        {
             let mut rest = words[i + 1..].iter();
             while let Some(word) = rest.next() {
-                if *word == "-C" {
+                if *word == "-C" || *word == "-c" {
                     rest.next();
                 } else if !word.starts_with('-') {
-                    subcommands.push(word.trim_matches(['"', '\'']).to_string());
+                    subcommands.push(word.trim_matches(['"', '\'', ')']).to_string());
                     break;
                 }
             }
@@ -178,17 +183,29 @@ fn design_retrospective_git_tools_run_only_read_only_subcommands() {
         tools.contains("resolve_diff_base "),
         "design-retrospective/tools.sh must resolve --base through the shared resolve_diff_base"
     );
-    let subcommands = git_subcommands(&tools);
-    assert!(
-        !subcommands.is_empty(),
-        "design-retrospective/tools.sh should run git; found no git invocations"
-    );
-    for verb in MUTATING_GIT_VERBS {
+    let utils = agent_file(".shared/utils.sh");
+    for (path, script) in [
+        ("design-retrospective/tools.sh", tools.as_str()),
+        (".shared/utils.sh", utils.as_str()),
+    ] {
+        let subcommands = git_subcommands(script);
         assert!(
-            !subcommands.iter().any(|s| s == verb),
-            "design-retrospective/tools.sh must not run `git {verb}`, got {subcommands:?}"
+            !subcommands.is_empty(),
+            "{path} should run git; found no git invocations"
         );
+        for verb in MUTATING_GIT_VERBS {
+            assert!(
+                !subcommands.iter().any(|s| s == verb),
+                "{path} must not run `git {verb}`, got {subcommands:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn git_subcommands_reads_substitutions_and_skips_config_arguments() {
+    let script = "out=$(git commit -m x)\n(git push)\ngit -c core.pager=cat stash\ngit -C dir reset\n";
+    assert_eq!(git_subcommands(script), ["commit", "push", "stash", "reset"]);
 }
 
 #[test]
