@@ -606,6 +606,51 @@ fn round_red_targeted_command_leaves_the_impacted_commands_unrun() {
     assert_eq!(str_field(&round_lookup(&dir), "status"), "red");
 }
 
+/// A lap after a red one runs the red command again first, even when its
+/// own selection is empty, and a green lap carries nothing forward.
+#[test]
+fn round_lap_reruns_last_red_command_when_selection_is_empty() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("red-carry");
+    let dir = committed(&root.0);
+    let envs = round("true");
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, "true");
+    let red = "echo run >> runs.txt; printf 'test fresh ... FAILED\\n'; exit 101";
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[red], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    let mut state = lap_state(&dir, &base, &[], &[]);
+    state["red_carry"] = out["red_carry"].clone();
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert!(
+        !str_field(&out, "tests_output").contains("GATE NOT RUN"),
+        "{out}"
+    );
+    assert_eq!(lines(&dir.join("runs.txt")).len(), 2, "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    let mut state = lap_state(&dir, &base, &[], &["true"]);
+    state["red_carry"] = json!(["true"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    assert!(
+        str_field(&out, "tests_tier").starts_with("round: targeted `true`; impacted none;"),
+        "{out}"
+    );
+    assert_eq!(out["red_carry"], json!([]), "{out}");
+}
+
 /// A command narrower than the full suite passes red only when it names
 /// its failing tests and every one failed in the base suite.
 #[test]

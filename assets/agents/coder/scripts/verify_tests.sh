@@ -44,7 +44,8 @@ fi
 # demand) and the run stops at the first red that is not pre-existing. The
 # full suite and lint are left to the finalize gate. A selected command
 # holding a carriage return or line feed is dropped: one could forge a line
-# of the report.
+# of the report. The commands red in the previous lap (red_carry) run first
+# whatever this lap selected, so a red lap is never followed by a NOT RUN.
 if [[ "$tier" == "round" ]]; then
   shared="$(dirname "$0")/../../.shared"
   started=$SECONDS
@@ -54,11 +55,13 @@ if [[ "$tier" == "round" ]]; then
   (( budget > 0 )) || budget=3300
   selection=$(printf '%s' "$state" | jq -c '
     def picked: if type == "array" then map(strings | select(test("\\S")) | select(test("[\\r\\n]") | not)) else [] end;
-    {
-      targeted: (.targeted | picked),
-      impacted: (.impacted | picked),
+    (.red_carry | picked) as $carry
+    | {
+      targeted: ($carry + ((.targeted | picked) - $carry)),
+      impacted: ((.impacted | picked) - $carry),
       reason: ((.reason // "") | tostring | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")
         | if . == "" then "no reason given" else . end)
+        + (if ($carry | length) > 0 then "; the previous lap'"'"'s red commands run again" else "" end)
     }')
   ROUND_REASON=$(jq -r '.reason' <<<"$selection")
   export ROUND_REASON
@@ -71,6 +74,7 @@ if [[ "$tier" == "round" ]]; then
       "tests_verdict": ("NOT RUN: no targeted or impacted tests selected: " + env.ROUND_REASON),
       "tests_tier": "round: no targeted or impacted tests selected; full suite and lint deferred to the finalize gate",
       "baseline_report": ("\nBaseline mode: " + (.baseline_mode | if type == "string" and . != "" then . else "none" end)),
+      "red_carry": [],
       "_next": "self_review"
     }'
     exit 0
@@ -197,7 +201,8 @@ if [[ "$tier" == "round" ]]; then
   out_file=$(mktemp)
   sections_file=$(mktemp)
   results_file=$(mktemp)
-  trap 'rm -f "$out_file" "$sections_file" "$results_file"' EXIT
+  red_file=$(mktemp)
+  trap 'rm -f "$out_file" "$sections_file" "$results_file" "$red_file"' EXIT
   outcome=ok
   fail_rc=0
   accepted_rc=''
@@ -267,6 +272,7 @@ if [[ "$tier" == "round" ]]; then
           else
             outcome=failed
             fail_rc=$rc
+            printf '%s' "$raw" | jq -Rsc '.' >>"$red_file"
           fi
         fi
         {
@@ -356,6 +362,7 @@ if [[ "$tier" == "round" ]]; then
     --arg outcome "$outcome" \
     --argjson fail_rc "$fail_rc" \
     --arg accepted_rc "$accepted_rc" \
+    --slurpfile red "$red_file" \
     '(env.ROUND_ACCEPTED | split("\n") | map(select(. != ""))) as $accepted
     | {
         "tests_ok": ($outcome == "ok"),
@@ -371,6 +378,7 @@ if [[ "$tier" == "round" ]]; then
         "tests_tier": env.ROUND_TIER,
         "baseline_report": env.ROUND_REPORT,
         "baseline_mode": env.ROUND_MODE,
+        "red_carry": $red,
         "_next": (if $outcome == "timed_out" or $outcome == "infra_failure" then "end_failure"
           elif $outcome == "failed" then "fix_loop_gate" else "self_review" end)
       }

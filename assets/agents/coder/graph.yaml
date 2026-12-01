@@ -156,6 +156,7 @@ initial_state:
   targeted: []
   impacted: []
   reason: ''
+  red_carry: []
   selection_output: ''
   build_verdict: not run
   tests_verdict: not run
@@ -614,7 +615,7 @@ nodes:
   verify_tests:
     id: verify_tests
     type: script
-    description: Run test_command (or the detected test command) in project_dir, killed at test_timeout. Routes to self_review on pass, fix_loop_gate on failure, end_failure on a timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry). Against a red baseline a nonzero run passes when its exit code matches the baseline's and its failing tests are a subset of baseline_failures (or, when no test could be identified in either run, its failure output hashes alike); unidentified failures against an identified baseline fail. In the round tier it runs the selected targeted then impacted commands under one deadline, stops at the first red that is not pre-existing (judged against the base suite record, awaited or re-run at the base on demand), writes a round verification record for the worktree tree, and sets tests_tier; an empty selection is NOT RUN.
+    description: Run test_command (or the detected test command) in project_dir, killed at test_timeout. Routes to self_review on pass, fix_loop_gate on failure, end_failure on a timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry). Against a red baseline a nonzero run passes when its exit code matches the baseline's and its failing tests are a subset of baseline_failures (or, when no test could be identified in either run, its failure output hashes alike); unidentified failures against an identified baseline fail. In the round tier it runs the selected targeted then impacted commands under one deadline, stops at the first red that is not pre-existing (judged against the base suite record, awaited or re-run at the base on demand), writes a round verification record for the worktree tree, and sets tests_tier and red_carry (this lap's red commands, which the next lap runs first whatever it selects); an empty selection is NOT RUN.
     script: scripts/verify_tests.sh
     timeout: 3600
     fallback: fix_loop_gate
