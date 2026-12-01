@@ -70,7 +70,7 @@ flowchart TD
     self_review_fault{"self_review_fault<br/>script"} --> end_success
     self_review_fault -. "script crashed" .-> end_failure
     route_review_result{"route_review_result<br/>script"}
-    route_review_result -->|"clean or budget spent"| end_success
+    route_review_result -->|"clean, unreadable or budget spent"| end_success
     route_review_result -->|findings| implement
     route_review_result -. "script crashed" .-> end_failure
 

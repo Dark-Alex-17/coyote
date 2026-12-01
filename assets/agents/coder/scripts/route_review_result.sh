@@ -10,15 +10,10 @@ else
 fi
 
 # `//` treats false as absent; null-check keeps the boolean so findings actually route to implement.
-review_clean=$(echo "$state" | jq -r '.review_clean | if . == null then "true" else (. | tostring) end')
+review_clean=$(echo "$state" | jq -r '.review_clean | if . == null then "true" elif type == "boolean" then tostring else "unreadable" end')
 review_attempts=$(echo "$state" | jq -r '.review_attempts // 0')
 max_review_attempts=$(echo "$state" | jq -r '.max_review_attempts // 1')
 review_notes=$(echo "$state" | jq -r '.review_notes // ""')
-
-if [[ "$review_clean" != "true" && "$review_clean" != "false" ]]; then
-  echo "ERROR: review_clean must be boolean ('true'/'false'); got: $review_clean" >&2
-  exit 1
-fi
 
 if ! [[ "$review_attempts" =~ ^[0-9]+$ ]]; then
   echo "ERROR: review_attempts must be a non-negative integer; got: $review_attempts" >&2
@@ -35,7 +30,19 @@ fi
 # It also renders `Review: {{review_verdict}}`, so notes left unresolved when
 # the budget runs out ship in the report rather than vanishing. Each note line
 # is indented so none can pass for a `Design:` line or another report field,
-# and a missing review_clean is reported as no verdict, never as clean.
+# and a missing review_clean is reported as no verdict, never as clean. A
+# review_clean that is not a boolean decided nothing either: the gates were
+# green, so the run ends as unreviewed rather than failed or looped back on
+# findings nobody can read.
+if [[ "$review_clean" != "true" && "$review_clean" != "false" ]]; then
+  printf '%s' "$state" | jq -c '{
+    "_next": "end_success",
+    "review_verdict": ("NOT RUN: self-review verdict unreadable (review_clean=" + (.review_clean | @json) + ")"),
+    "design_notes": ((.design_notes // "") | tostring)
+  }'
+  exit 0
+fi
+
 if [[ "$review_clean" == "true" ]]; then
   printf '%s' "$state" | jq -c '{
     "_next": "end_success",

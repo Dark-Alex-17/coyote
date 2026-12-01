@@ -756,7 +756,7 @@ nodes:
   route_review_result:
     id: route_review_result
     type: script
-    description: Routes based on review_clean and review_attempts budget. End on clean or budget exhausted; loop to implement otherwise. A crash of this gate fails the run closed.
+    description: Routes based on review_clean and review_attempts budget. End on clean or budget exhausted; loop to implement otherwise. A review_clean that is not a boolean ends at end_success with a NOT RUN review_verdict. A crash of this gate fails the run closed.
     script: scripts/route_review_result.sh
     timeout: 5
     fallback: end_failure

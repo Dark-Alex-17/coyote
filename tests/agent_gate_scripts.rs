@@ -4924,6 +4924,32 @@ fn coder_route_review_result_does_not_coerce_false_review_clean_to_true() {
     }
 }
 
+/// A review_clean that is neither a boolean nor missing is a verdict nobody
+/// can read. The gates were green, so the run ends unreviewed with the
+/// value quoted, never failed and never read as clean or as findings.
+#[test]
+fn coder_route_review_result_reports_an_unreadable_verdict_as_not_run() {
+    if tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("route-review-unreadable");
+    for (value, quoted) in [
+        (Value::from("yes"), "\"yes\""),
+        (Value::from(1), "1"),
+        (Value::from("true"), "\"true\""),
+    ] {
+        let state = serde_json::json!({"review_clean": value, "design_notes": "n/a"});
+        let out = run_script_json("coder/scripts/route_review_result.sh", &dir.0, &state, &[]);
+        assert_eq!(str_field(&out, "_next"), "end_success", "{state}: {out}");
+        assert_eq!(
+            str_field(&out, "review_verdict"),
+            format!("NOT RUN: self-review verdict unreadable (review_clean={quoted})"),
+            "{state}: {out}"
+        );
+        assert_eq!(str_field(&out, "design_notes"), "n/a", "{state}: {out}");
+    }
+}
+
 /// end_success renders `Design: {{design_notes}}`, and the engine prints a
 /// JSON null as the literal word. Both end routes re-emit the self-review's
 /// value as a string (verbatim when present), and the loop back to implement

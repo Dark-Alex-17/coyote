@@ -343,9 +343,9 @@ const CODER_GRAPH: &str = "coder/graph.yaml";
 const CODER_SCRIPT: &str = "coder/scripts/route_review_result.sh";
 const CODER_ROUTES: &[&str] = &["end_failure", "end_success", "implement"];
 
-/// The coder twin: a non-boolean review_clean makes the shipped script exit
-/// 1, and the run ends on end_failure (it used to fall open to
-/// end_success) with the fallback marker on the trace line.
+/// The coder twin: a review_attempts that is not a whole number makes the
+/// shipped script exit 1, and the run ends on end_failure (it used to fall
+/// open to end_success) with the fallback marker on the trace line.
 #[test]
 #[serial]
 fn coder_route_review_result_crash_fails_closed_and_is_traced_as_a_fallback() {
@@ -359,8 +359,8 @@ fn coder_route_review_result_crash_fails_closed_and_is_traced_as_a_fallback() {
         CODER_SCRIPT,
         CODER_ROUTES,
         &json!({
-            "review_clean": "maybe",
-            "review_attempts": 0,
+            "review_clean": true,
+            "review_attempts": "x",
             "max_review_attempts": 1,
         }),
     );
