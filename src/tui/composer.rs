@@ -426,13 +426,18 @@ impl ComposerView<'_> {
     /// every text row in view, after the textarea has drawn and scrolled.
     /// A cell past the end of a row maps onto the next row's first
     /// character, so only cells before the row's end are painted. Only the
-    /// lines in view are searched, so a long draft costs no more per draw.
+    /// part of each line in view is searched, so a long draft or a long
+    /// pasted line costs no more per draw.
     fn paint_placeholders(&self, inner: Rect, buf: &mut Buffer) {
         let textarea = &self.composer.textarea;
         let lines = textarea.lines();
         let (top_row, top_col) = textarea.scroll_offset();
+        let last_in_view = textarea.screen_to_data(
+            (usize::from(top_row) + usize::from(inner.height)).saturating_sub(1),
+            usize::MAX,
+        );
         let mut previous_start = None;
-        let mut named: Option<(usize, Vec<Range<usize>>)> = None;
+        let mut named: Option<(usize, bool, Vec<Range<usize>>)> = None;
         for y in 0..inner.height {
             let row = usize::from(top_row) + usize::from(y);
             // A row past the draft's last clamps onto that last row, as in
@@ -442,22 +447,37 @@ impl ComposerView<'_> {
                 break;
             }
             previous_start = Some(start);
-            let DataCursor(line, _) = start;
-            if named.as_ref().is_none_or(|(at, _)| *at != line) {
+            let DataCursor(line, row_start) = start;
+            if named.as_ref().is_none_or(|(at, _, _)| *at != line) {
                 let text = &lines[line];
-                let chars = |at: usize| text[..at].chars().count();
-                let spans = recorded_placeholder_indices(text, self.pasted)
-                    .map(|(span, _)| chars(span.start)..chars(span.end))
+                let from = byte_offset(text, row_start);
+                let to = match last_in_view {
+                    DataCursor(last, at) if last == line => byte_offset(text, at),
+                    _ => text.len(),
+                };
+                let window = placeholder_window(text, from, to);
+                let window_start = row_start - text[window.start..from].chars().count();
+                let chars = |at: usize| window_start + text[window.start..at].chars().count();
+                let spans = recorded_placeholder_indices(&text[window.clone()], self.pasted)
+                    .map(|(span, _)| window.start + span.start..window.start + span.end)
+                    .map(|span| chars(span.start)..chars(span.end))
                     .collect();
-                named = Some((line, spans));
+                let narrow = text.is_ascii() && !text.contains('\t');
+                named = Some((line, narrow, spans));
             }
-            let Some((_, spans)) = named.as_ref().filter(|(_, spans)| !spans.is_empty()) else {
+            let Some((_, narrow, spans)) = named.as_ref().filter(|(_, _, spans)| !spans.is_empty())
+            else {
                 continue;
             };
             let row_end = textarea.screen_to_data(row, usize::MAX).1;
             for x in 0..inner.width {
-                let DataCursor(at_line, at) =
-                    textarea.screen_to_data(row, usize::from(top_col) + usize::from(x));
+                // As in `paint_markdown`, a line of one-cell characters
+                // steps along instead of walking the row for each cell.
+                let DataCursor(at_line, at) = if *narrow {
+                    DataCursor(line, row_start + usize::from(x))
+                } else {
+                    textarea.screen_to_data(row, usize::from(top_col) + usize::from(x))
+                };
                 if at_line == line && at < row_end && spans.iter().any(|span| span.contains(&at)) {
                     buf[(inner.x + x, inner.y + y)].set_style(self.theme.image_placeholder);
                 }
@@ -539,6 +559,47 @@ impl ComposerView<'_> {
             }
         }
     }
+}
+
+/// The byte offset of the character at `chars` in `text`, or its length
+/// past the last character.
+fn byte_offset(text: &str, chars: usize) -> usize {
+    if text.is_ascii() {
+        return chars.min(text.len());
+    }
+    text.char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(at, _)| at)
+}
+
+/// Widens the bytes `from..to` of `text` so that it holds every
+/// `[Image #N]` placeholder overlapping them. A placeholder is ASCII, so
+/// it reaches at most past its digits and the eight bytes of `[Image #`
+/// before them, and past `Image #`, its digits and `]` after. A wider
+/// window is harmless: the placeholder pattern has no anchors, so a match
+/// inside the window is one in the whole line.
+fn placeholder_window(text: &str, from: usize, to: usize) -> Range<usize> {
+    const LEAD: usize = "[Image #".len();
+    let bytes = text.as_bytes();
+    let digits_before = bytes[..from]
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let mut start = (from - digits_before).saturating_sub(LEAD);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (to + LEAD).min(text.len());
+    end += bytes[end..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    end = (end + 1).min(text.len());
+    while !text.is_char_boundary(end) {
+        end += 1;
+    }
+    start..end
 }
 
 fn mark_style(styles: &ComposerMarkdown, mark: Mark) -> Style {
@@ -1323,5 +1384,24 @@ mod tests {
     fn a_two_hundred_kilobyte_line_draws_in_a_frame() {
         let blob = MARKED_LINE.repeat(200 * 1024 / MARKED_LINE.len());
         assert_the_composer_draws_in_a_frame(&blob);
+    }
+
+    /// A view edge falling anywhere inside a placeholder, in its digits or
+    /// in the text around them, still leaves the whole placeholder in the
+    /// searched window.
+    #[test]
+    fn the_placeholder_window_holds_a_placeholder_cut_by_the_view() {
+        let text = "\u{4e16}ab [Image #123] cd\u{754c}";
+        let placeholder = text.find('[').unwrap()..text.find(']').unwrap() + 1;
+        for edge in placeholder.clone() {
+            let before = placeholder_window(text, edge, text.len() - 3);
+            let after = placeholder_window(text, 3, edge);
+            for window in [before, after] {
+                assert!(
+                    window.start <= placeholder.start && placeholder.end <= window.end,
+                    "{edge}: {window:?}"
+                );
+            }
+        }
     }
 }
