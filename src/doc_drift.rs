@@ -31,7 +31,11 @@ use crate::config::mesh_envoy::{
 use crate::config::paths::log_config;
 use crate::config::todo::TodoList;
 use crate::function::FunctionDeclaration;
-use crate::function::mesh::{MESH_FUNCTION_PREFIX, TRUST_LABELS, mesh_function_declarations};
+use crate::function::mesh::{
+    ALREADY_STAGED_AT_KEY, ALREADY_STAGED_PRESENT_KEY, ANSWERED_FROM_LOCAL_CLAIMS, EXPIRED_AT_KEY,
+    LIST_PEER_CALL_LEAD, MESH_FUNCTION_PREFIX, MESSAGE_ID_KEY, NOT_SHARED_ALREADY_FETCHED,
+    NOT_SHARED_GRANT_EXPIRED, NOT_SHARED_UNKNOWN, TRUST_LABELS, mesh_function_declarations,
+};
 use crate::hooks::HookEvent;
 use crate::mesh::brief::{Digest, assemble_brief};
 use crate::mesh::card::{
@@ -112,25 +116,32 @@ use crate::repl::mesh::{
     NO_TERMINAL_ANSWER_MIDDLE, NO_TERMINAL_ANSWER_TAIL, NOT_REACHABLE_WARNING_LEAD,
     NOTE_CLEARED_LINE, NOTE_HELD_LINE, NOTE_SET_LINE, NOTHING_HELD_LEAD, NOTHING_SENT_LEAD,
     NOTHING_SENT_TAIL, OBJECTIVE_SET_LEAD, OBJECTIVE_SET_TAIL, OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD,
-    OFF_LINE_OFF, OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, OUTBOUND_ESCALATED,
-    OUTBOUND_NO_REPLY_YET, OUTBOUND_OPEN, PEERS_TABLE_HEADER, PENDING_ACCESS_COMMANDS,
-    PENDING_ACCESS_TITLE, PENDING_ASKED_COMMANDS, PENDING_ASKED_TITLE, PENDING_ESCALATED_COMMANDS,
-    PENDING_ESCALATED_TITLE, PENDING_EXPIRES_IN_LEAD, PENDING_ID_LEAD, PENDING_NONE_TAIL,
-    PENDING_OWN_MARK, PENDING_SENT_COMMANDS, PENDING_SENT_TITLE, PENDING_SESSION_LEFT_LEAD,
-    PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE, PROPAGATION_NODES_KEY,
-    PUBLIC_RELAY_AUDIENCE, QUIET_SYNC_ALL_PROCESSED, QUIET_SYNC_LEAD, QUIET_SYNC_LISTED,
-    QUIET_SYNC_PROCESSED, REDIALING_WARNING_TAIL, RELAY_UNREACHABLE_WARNING_TAIL, REPLY_LANDS_NOTE,
-    REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL, REQUEST_UNREACHABLE_TAIL,
-    REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT,
+    OFF_LINE_OFF, OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, ONLY_THIS_SESSION_TAIL,
+    OUTBOUND_ESCALATED, OUTBOUND_NO_REPLY_YET, OUTBOUND_OPEN, PEERS_TABLE_HEADER,
+    PENDING_ACCESS_COMMANDS, PENDING_ACCESS_TITLE, PENDING_ASKED_COMMANDS, PENDING_ASKED_TITLE,
+    PENDING_ESCALATED_COMMANDS, PENDING_ESCALATED_TITLE, PENDING_EXPIRES_IN_LEAD, PENDING_ID_LEAD,
+    PENDING_NONE_TAIL, PENDING_OWN_MARK, PENDING_SENT_COMMANDS, PENDING_SENT_TITLE,
+    PENDING_SESSION_LEFT_LEAD, PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE,
+    PROPAGATION_NODES_KEY, PUBLIC_RELAY_AUDIENCE, QUIET_SYNC_ALL_PROCESSED, QUIET_SYNC_LEAD,
+    QUIET_SYNC_LISTED, QUIET_SYNC_PROCESSED, RATE_LIMITED_FROM, RATE_LIMITED_IN_THE_LAST,
+    RATE_LIMITED_LISTED_LEAD, RATE_LIMITED_LISTED_TAIL, RATE_LIMITED_NEXT_LEAD,
+    RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE, REDIALING_WARNING_TAIL,
+    RELAY_UNREACHABLE_WARNING_TAIL, REPLY_LANDS_NOTE, REQUEST_NOT_A_WIRE_PATH,
+    REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL, REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD,
+    REVOKES_MIDDLE, REVOKES_TAIL, ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT,
     SENDING_PROGRESS_TEMPLATE, SENT_LABEL, SESSION_HASH_KEY, SESSION_ID_KEY, SESSION_WORD,
     SESSIONS_WORD, SHARE_RULES_TABLE_HEADER, SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED,
     SHARE_VERDICT_NOT_ALLOWED, SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED,
     STALE_LEGEND_LEAD, STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL,
     START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, STATUS_UNREACHABLE_TAIL,
     STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD, SUPERSEDED_STATE_TAIL,
-    SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE, UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL,
-    UNREACHABLE_WARNING_CLOSE, UNREACHABLE_WARNING_LEAD, UNTRUSTED_REQUEST_LISTED, USER_HASH_KEY,
-    VIA_DIRECT, VIA_STORE_AND_FORWARD, WARNING_LEAD, interface_warnings, is_group,
+    SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE, TOO_LARGE_REFUSAL_TEMPLATE,
+    TRUSTED_CHANGE_LEAD, TRUSTED_CHANGE_TAIL, TRUSTED_FOR_EVERY_SESSION_TAIL, TRUSTED_LEAD,
+    UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNREACHABLE_WARNING_CLOSE,
+    UNREACHABLE_WARNING_LEAD, UNSERVABLE_LEAD, UNSERVABLE_REFUSE, UNSERVABLE_SIZE_LEAD,
+    UNSERVABLE_SIZE_LIMIT, UNSERVABLE_SIZE_TAIL, UNSERVABLE_TAIL, UNTRUSTED_REQUEST_LISTED,
+    USER_HASH_KEY, USER_KNOWN, USER_NOW_KNOWN, VIA_DIRECT, VIA_STORE_AND_FORWARD, WARNING_LEAD,
+    interface_warnings, is_group,
 };
 use crate::supervisor::notification::mesh_notification;
 use crate::testing::EnvVarGuard;
@@ -5665,6 +5676,194 @@ fn the_file_pages_quote_the_not_shared_sentences_and_the_local_answer() {
     report("not-shared fetch sentences the pages do not quote", &hits);
 }
 
+/// Both pages quote the next step `.mesh files fetch` gives a too-large refusal, the
+/// session standing as `<user> / <session> (<dest8>)`.
+#[test]
+fn the_too_large_refusal_is_quoted_with_its_next_step_on_both_pages() {
+    let at = TOO_LARGE_REFUSAL_TEMPLATE
+        .find(" Ask ")
+        .expect("the too-large refusal goes on to a next step opening ` Ask `");
+    let next_step =
+        TOO_LARGE_REFUSAL_TEMPLATE[at..].replace("{named}", "<user> / <session> (<dest8>)");
+    assert!(
+        !next_step.contains('{') && next_step.ends_with('.'),
+        "a placeholder of the too-large next step has no wiki stand-in, or the sentence is cut: {next_step:?}"
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for label in ["Mesh-Commands.md", "Mesh-File-Sharing.md"] {
+        require_phrase(&mut hits, label, &wiki_page(&wiki, label), &next_step);
+    }
+    report("too-large next steps the pages do not quote", &hits);
+}
+
+/// A size refusal blames the limit of the node that holds it: `.mesh files fetch` is the
+/// client, so its sentence names the session's limit; `.mesh files grant` judges a file
+/// against this node's own `mesh.fetch.max_bytes`, so its pre-flight names this node's. The
+/// File-Sharing page quotes both sentences in one blockquote, with
+/// `<user> / <session> (<dest8>)`, `<limit>`, `<size>` and `<id>` standing for the values.
+#[test]
+fn the_file_sharing_page_quotes_the_size_refusal_for_the_side_that_prints_it() {
+    let fetch_side = TOO_LARGE_REFUSAL_TEMPLATE
+        .replace("{named}", "<user> / <session> (<dest8>)")
+        .replace("{shown}", "docs/guide.md")
+        .replace("{limit}", "<limit>");
+    let grant_side = format!(
+        "`docs/big.bin`{UNSERVABLE_LEAD}{UNSERVABLE_SIZE_LEAD}<size>{UNSERVABLE_SIZE_LIMIT}<limit>{UNSERVABLE_SIZE_TAIL}{UNSERVABLE_REFUSE}<id>{UNSERVABLE_TAIL}"
+    );
+    let needles: Vec<String> = [fetch_side, grant_side]
+        .into_iter()
+        .map(|sentence| {
+            assert!(
+                !sentence.contains('{') && sentence.ends_with('.'),
+                "a placeholder of the size refusal has no wiki stand-in, or the sentence is cut: {sentence:?}"
+            );
+            format!("`` {sentence} ``")
+        })
+        .collect();
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-File-Sharing.md";
+    let note = strip_blockquote(&wiki_page(&wiki, label));
+    report(
+        "size refusals the File-Sharing page does not quote",
+        &phrase_hits(label, &note, &needles),
+    );
+}
+
+/// The `.mesh access trust` section of the Commands page quotes the destination-trust
+/// success line `trusted_destination_line` prints for a first grant and for a repeat grant,
+/// and the tail a user trusted for every session gets, each as a code span of its own,
+/// with `<who>` and `<user>` standing for the names.
+#[test]
+fn the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it() {
+    let line = |change: &str, known: &str| {
+        format!(
+            "{TRUSTED_LEAD}<who>{TRUSTED_CHANGE_LEAD}{change}{TRUSTED_CHANGE_TAIL} <user> {known}{ONLY_THIS_SESSION_TAIL}"
+        )
+    };
+    let expected = [
+        line("added", USER_NOW_KNOWN),
+        line("updated", USER_KNOWN),
+        format!("<user>{TRUSTED_FOR_EVERY_SESSION_TAIL}"),
+    ];
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let trust = section(&wiki_page(&wiki, label), "### `.mesh access trust`")
+        .expect("Mesh-Commands.md has a `.mesh access trust` section");
+    let spans: Vec<&str> = trust
+        .lines()
+        .flat_map(code_spans)
+        .map(|(_, span)| span)
+        .collect();
+    let hits: Vec<String> = expected
+        .iter()
+        .filter(|text| !spans.contains(&text.as_str()))
+        .map(|text| format!("{label}'s `.mesh access trust` section: does not quote {text:?}"))
+        .collect();
+    report(
+        "trust success lines the Commands page does not quote",
+        &hits,
+    );
+}
+
+/// The `.mesh access requests` sample on the Commands page carries the line `render_knocks`
+/// prints for a user whose requests the rate limit dropped: its pieces in order, the wait
+/// it names and the tail that points at the newest cached request. The prose quotes the
+/// tail a user with no cached request gets.
+#[test]
+fn the_mesh_knocks_section_quotes_the_rate_limit_drop_line_as_the_code_prints_it() {
+    let pieces = [
+        RATE_LIMITED_FROM.to_string(),
+        RATE_LIMITED_IN_THE_LAST.to_string(),
+        format!("{RATE_LIMITED_NOTE}{RATE_LIMITED_NEXT_LEAD}"),
+        format!("m){RATE_LIMITED_LISTED_LEAD}"),
+        RATE_LIMITED_LISTED_TAIL.to_string(),
+    ];
+    let none_on_file = RATE_LIMITED_NONE_ON_FILE.trim_start_matches("; ");
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let requests = section(&wiki_page(&wiki, label), "### `.mesh access requests`")
+        .expect("Mesh-Commands.md has a `.mesh access requests` section");
+    let mut hits = Vec::new();
+    match requests
+        .lines()
+        .find(|line| line.contains(RATE_LIMITED_IN_THE_LAST))
+    {
+        Some(quoted) => {
+            let mut at = 0;
+            for piece in &pieces {
+                match quoted[at..].find(piece.as_str()) {
+                    Some(found) => at += found + piece.len(),
+                    None => hits.push(format!(
+                        "{label}'s sample drop line: lacks {piece:?} after the pieces before it: {quoted}"
+                    )),
+                }
+            }
+        }
+        None => hits.push(format!(
+            "{label}'s `.mesh access requests` sample: has no drop line"
+        )),
+    }
+    require_phrase(&mut hits, label, &requests, none_on_file);
+    report(
+        "rate-limit drop lines the Commands page does not quote",
+        &hits,
+    );
+}
+
+/// Both tool tables' `mesh__fetch` rows name every `reason` word of a `not_shared` result,
+/// with the keys that come with each, the `next_action` and the local answer's
+/// `answered_from`.
+#[test]
+fn both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns() {
+    let list_tool = LIST_PEER_CALL_LEAD
+        .split_whitespace()
+        .next()
+        .expect("the spent-attachment next action names a tool");
+    let mut needles: Vec<String> = [
+        NOT_SHARED_ALREADY_FETCHED,
+        NOT_SHARED_GRANT_EXPIRED,
+        NOT_SHARED_UNKNOWN,
+    ]
+    .iter()
+    .map(|kind| format!("`{kind}`"))
+    .collect();
+    needles.extend([
+        "`not_shared` with `reason`".to_string(),
+        format!(
+            "`{NOT_SHARED_ALREADY_FETCHED}` with `{ALREADY_STAGED_AT_KEY}` + `{MESSAGE_ID_KEY}` and `{ALREADY_STAGED_PRESENT_KEY}`"
+        ),
+        format!("`{NOT_SHARED_GRANT_EXPIRED}` with `{EXPIRED_AT_KEY}`"),
+        "a `next_action` naming the `mesh__request_access` call".to_string(),
+        format!(
+            "`answered_from: {ANSWERED_FROM_LOCAL_CLAIMS}` and a `next_action` naming the `{list_tool}` call"
+        ),
+    ]);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for label in ["Mesh.md", "Mesh-File-Sharing.md"] {
+        let page = wiki_page(&wiki, label);
+        match page
+            .lines()
+            .find(|line| line.starts_with("| `mesh__fetch`"))
+        {
+            Some(row) => hits.extend(phrase_hits(
+                &format!("{label}'s `mesh__fetch` row"),
+                row,
+                &needles,
+            )),
+            None => hits.push(format!("{label}: has no `mesh__fetch` tool row")),
+        }
+    }
+    report("mesh__fetch row phrases the tool tables do not say", &hits);
+}
+
 /// `label: ...` unless `text` quotes the destination completion row and then every
 /// `TRUST_LABELS` word after it, in the code's order.
 fn tab_note_label_hits(label: &str, text: &str) -> Vec<String> {
@@ -6898,6 +7097,78 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             " from their sessions",
             "Forgot ",
             ": trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again.",
+        ]
+    );
+    assert_eq!(
+        [
+            TOO_LARGE_REFUSAL_TEMPLATE,
+            UNSERVABLE_SIZE_LEAD,
+            UNSERVABLE_SIZE_LIMIT,
+            UNSERVABLE_SIZE_TAIL,
+            UNSERVABLE_LEAD,
+            UNSERVABLE_REFUSE,
+            UNSERVABLE_TAIL,
+            TRUSTED_LEAD,
+            TRUSTED_CHANGE_LEAD,
+            TRUSTED_CHANGE_TAIL,
+            TRUSTED_FOR_EVERY_SESSION_TAIL,
+            USER_NOW_KNOWN,
+            USER_KNOWN,
+            ONLY_THIS_SESSION_TAIL,
+            RATE_LIMITED_FROM,
+            RATE_LIMITED_IN_THE_LAST,
+            RATE_LIMITED_NOTE,
+            RATE_LIMITED_NEXT_LEAD,
+            RATE_LIMITED_LISTED_LEAD,
+            RATE_LIMITED_LISTED_TAIL,
+            RATE_LIMITED_NONE_ON_FILE,
+        ],
+        [
+            "{named} serves files of at most {limit} bytes and `{shown}` is larger. Ask the user of {named} for a smaller copy, or for the file another way.",
+            "it is ",
+            " and you serve at most ",
+            " bytes",
+            " would not be served even once granted (",
+            "); refuse the request with `.mesh files refuse ",
+            "`, or lift the rule first.",
+            "Trusted ",
+            " - ",
+            ".",
+            " is trusted for every session, so all of theirs are trusted.",
+            "is now known",
+            "is known",
+            " - their other sessions may ask to be trusted - but only this session is trusted.",
+            " request(s) from ",
+            " dropped in the last ",
+            " (rate limit; ",
+            "next accepted in ",
+            "; their earlier requests are listed above, .mesh access trust session ",
+            " on one of them trusts it",
+            "; none of their requests is on file",
+        ]
+    );
+    assert_eq!(
+        [
+            NOT_SHARED_ALREADY_FETCHED,
+            NOT_SHARED_GRANT_EXPIRED,
+            NOT_SHARED_UNKNOWN,
+            ALREADY_STAGED_AT_KEY,
+            ALREADY_STAGED_PRESENT_KEY,
+            MESSAGE_ID_KEY,
+            EXPIRED_AT_KEY,
+            LIST_PEER_CALL_LEAD,
+            ANSWERED_FROM_LOCAL_CLAIMS,
+        ],
+        [
+            "already_fetched",
+            "grant_expired",
+            "unknown",
+            "already_staged_at",
+            "already_staged_present",
+            "message_id",
+            "expired_at",
+            "mesh__list --peer ",
+            "local_claims",
         ]
     );
     assert_eq!(

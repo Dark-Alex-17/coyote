@@ -2499,6 +2499,61 @@ fn doc_drift_splices_follow_the_producers_order() {
             "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
             "\"{FORGOT_LEAD}{user}{FORGOT_TAIL}\"",
         ),
+        (
+            "too_large_refusal",
+            "the_file_sharing_page_quotes_the_size_refusal_for_the_side_that_prints_it",
+            "NoticeText::from_template(TOO_LARGE_REFUSAL_TEMPLATE, &[(\"limit\", &limit.to_string())], &[(\"named\", named), (\"shown\", shown)],)",
+        ),
+        (
+            "refuse_unservable",
+            "the_file_sharing_page_quotes_the_size_refusal_for_the_side_that_prints_it",
+            "\"{UNSERVABLE_SIZE_LEAD}{}{UNSERVABLE_SIZE_LIMIT}{limit}{UNSERVABLE_SIZE_TAIL}\", human_size(size)",
+        ),
+        (
+            "unservable",
+            "the_file_sharing_page_quotes_the_size_refusal_for_the_side_that_prints_it",
+            ".peer(shown).frame(format!(\"{UNSERVABLE_LEAD}{why}{UNSERVABLE_REFUSE}\")).peer(id).frame(UNSERVABLE_TAIL)",
+        ),
+        (
+            "trusted_destination_line",
+            "the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it",
+            "\"{TRUSTED_LEAD}{who}{TRUSTED_CHANGE_LEAD}{}{TRUSTED_CHANGE_TAIL}\", change_text(outcome.change)",
+        ),
+        (
+            "trusted_destination_line",
+            "the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it",
+            "\"{head} {}{TRUSTED_FOR_EVERY_SESSION_TAIL}\", who.user",
+        ),
+        (
+            "trusted_destination_line",
+            "the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it",
+            "TrustChange::Added => USER_NOW_KNOWN, TrustChange::Updated => USER_KNOWN,",
+        ),
+        (
+            "trusted_destination_line",
+            "the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it",
+            "\"{head} {} {known}{ONLY_THIS_SESSION_TAIL}\", who.user",
+        ),
+        (
+            "render_knocks",
+            "the_mesh_knocks_section_quotes_the_rate_limit_drop_line_as_the_code_prints_it",
+            "\"{RATE_LIMITED_NEXT_LEAD}{}m\", drop.next_token_in.as_secs().div_ceil(60).max(1)",
+        ),
+        (
+            "render_knocks",
+            "the_mesh_knocks_section_quotes_the_rate_limit_drop_line_as_the_code_prints_it",
+            "\"{RATE_LIMITED_LISTED_LEAD}{}{RATE_LIMITED_LISTED_TAIL}\", knock.destination_hash",
+        ),
+        (
+            "render_knocks",
+            "the_mesh_knocks_section_quotes_the_rate_limit_drop_line_as_the_code_prints_it",
+            "None => RATE_LIMITED_NONE_ON_FILE.to_string(),",
+        ),
+        (
+            "render_knocks",
+            "the_mesh_knocks_section_quotes_the_rate_limit_drop_line_as_the_code_prints_it",
+            "\"{}{RATE_LIMITED_FROM}{}{RATE_LIMITED_IN_THE_LAST}{}{RATE_LIMITED_NOTE}{next}){serve}\", count, namer.user(Some(&drop.identity_hash)), period_text(KNOCK_BUCKET_REFILL_INTERVAL),",
+        ),
     ] {
         assert!(
             formats(&fn_body("src/repl/mesh.rs", producer), text),
@@ -5147,51 +5202,40 @@ fn both_fetch_sections_quote_the_fetch_lines_and_the_memory_checks() {
     }
 }
 
-/// Both pages quote the next step the REPL's `fetch` appends to a too-large refusal, the
-/// session standing as `<user> / <session> (<dest8>)`.
+/// The `mesh__fetch` results are built from the pieces `src/doc_drift.rs` holds both tool
+/// tables to: each `reason` word belongs to its `NotSharedReason`, the `not_shared` arm sets
+/// the keys that come with each and never the staged result's `staged_path`, and a spent
+/// attachment's answer names the `mesh__list` call. The producers in
+/// `src/function/mesh.rs` are private, so their source is read here.
 #[test]
-fn the_too_large_refusal_is_quoted_with_its_next_step_on_both_pages() {
-    let fetch = fn_body("src/repl/mesh.rs", "fetch");
-    assert!(
-        fetch.contains("return Err(too_large_refusal(&named, &shown, limit));"),
-        "fetch no longer refuses a too-large file with too_large_refusal:\n{fetch}"
-    );
-    let next_step = string_literals(&fn_body("src/repl/mesh.rs", "too_large_refusal"))
-        .into_iter()
-        .find_map(|literal| literal.find(" Ask ").map(|at| literal[at..].to_string()))
-        .expect("too_large_refusal builds the refusal with a next step opening ` Ask `");
-    assert!(
-        next_step.contains("{named}") && next_step.ends_with('.'),
-        "the too-large next step names the session and is a full sentence: {next_step:?}"
-    );
-    let expected = next_step.replace("{named}", "<user> / <session> (<dest8>)");
-    assert!(
-        !expected.contains('{'),
-        "a placeholder of the too-large next step has no wiki stand-in: {next_step:?}"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    for label in ["Mesh-Commands.md", "Mesh-File-Sharing.md"] {
-        let page = flat(&read(wiki.join(label)));
+fn the_fetch_tool_results_are_built_from_the_pieces_doc_drift_quotes() {
+    for (producer, text) in [
+        (
+            "not_shared_reason_kind",
+            "NotSharedReason::AlreadyFetched { .. } => NOT_SHARED_ALREADY_FETCHED,",
+        ),
+        (
+            "not_shared_reason_kind",
+            "NotSharedReason::GrantExpired { .. } => NOT_SHARED_GRANT_EXPIRED,",
+        ),
+        (
+            "not_shared_reason_kind",
+            "NotSharedReason::PeerWithoutFetch | NotSharedReason::Unknown => NOT_SHARED_UNKNOWN,",
+        ),
+        (
+            "spent_attachment_result",
+            "result[\"next_action\"] = json!(format!(\"{LIST_PEER_CALL_LEAD}{peer}\"));",
+        ),
+        (
+            "spent_attachment_result",
+            "result[\"answered_from\"] = json!(ANSWERED_FROM_LOCAL_CLAIMS);",
+        ),
+    ] {
         assert!(
-            page.contains(&expected),
-            "{label} does not quote the too-large next step {expected:?}"
+            formats(&fn_body("src/function/mesh.rs", producer), text),
+            "src/function/mesh.rs's {producer} no longer formats {text}, the pieces both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns in src/doc_drift.rs quotes"
         );
     }
-}
-
-/// Both tool tables' `mesh__fetch` rows name every `reason` word of a `not_shared`
-/// result as `not_shared_reason_kind` in src/function/mesh.rs spells them, with the
-/// keys that come with each, and `already_staged_at` rather than the staged result's
-/// `staged_path`.
-#[test]
-fn both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns() {
-    let kinds = string_literals(&fn_body("src/function/mesh.rs", "not_shared_reason_kind"));
-    assert_eq!(
-        kinds,
-        ["already_fetched", "grant_expired", "unknown"],
-        "not_shared_reason_kind's words"
-    );
     let not_shared_arm = {
         let body = fn_body("src/function/mesh.rs", "fetch_result");
         let start = body
@@ -5203,181 +5247,22 @@ fn both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns() {
             .expect("the InvalidPath arm follows");
         body[start..end].to_string()
     };
-    for key in [
-        "already_staged_at",
-        "already_staged_present",
-        "message_id",
-        "expired_at",
-    ] {
-        assert!(
-            not_shared_arm.contains(&format!("\"{key}\"")),
-            "fetch_result's not_shared arm no longer sets {key}: {not_shared_arm}"
-        );
-    }
+    assert_in_squeezed_source_order(
+        "fetch_result's not_shared arm",
+        &not_shared_arm,
+        &[
+            "\"reason\": not_shared_reason_kind(not_shared),",
+            "NotSharedReason::AlreadyFetched { message_id, staged } => {",
+            "result[ALREADY_STAGED_AT_KEY] = json!(staged);",
+            "result[ALREADY_STAGED_PRESENT_KEY] = json!(present);",
+            "result[MESSAGE_ID_KEY] = json!(message_id);",
+            "NotSharedReason::GrantExpired { expires } => {",
+            "result[EXPIRED_AT_KEY] = json!(rfc3339_utc(*expires));",
+        ],
+    );
     assert!(
         !not_shared_arm.contains("\"staged_path\""),
         "fetch_result's not_shared arm sets staged_path, the staged result's key: {not_shared_arm}"
-    );
-    let spent = fn_body("src/function/mesh.rs", "spent_attachment_result");
-    for needle in [
-        "result[\"answered_from\"] = json!(\"local_claims\")",
-        "mesh__list --peer",
-    ] {
-        assert!(
-            spent.contains(needle),
-            "spent_attachment_result no longer carries {needle:?}: {spent}"
-        );
-    }
-
-    let Some(wiki) = wiki_dir() else { return };
-    for label in ["Mesh.md", "Mesh-File-Sharing.md"] {
-        let page = read(wiki.join(label));
-        let row = page
-            .lines()
-            .find(|line| line.starts_with("| `mesh__fetch`"))
-            .unwrap_or_else(|| panic!("{label} has no `mesh__fetch` tool row"));
-        for kind in &kinds {
-            let quoted = format!("`{kind}`");
-            assert!(
-                row.contains(&quoted),
-                "{label}'s `mesh__fetch` row does not name the reason {quoted}: {row}"
-            );
-        }
-        for needle in [
-            "`not_shared` with `reason`",
-            "`already_fetched` with `already_staged_at` + `message_id` and `already_staged_present`",
-            "`grant_expired` with `expired_at`",
-            "a `next_action` naming the `mesh__request_access` call",
-            "`answered_from: local_claims` and a `next_action` naming the `mesh__list` call",
-        ] {
-            assert!(
-                row.contains(needle),
-                "{label}'s `mesh__fetch` row does not say {needle:?}: {row}"
-            );
-        }
-    }
-}
-
-/// The `.mesh access trust` section of the Commands page quotes the destination-trust success
-/// line as `src/repl/mesh.rs` prints it: every static piece of the `format!` literals
-/// appears in the quoted span for a first grant, and the section goes on to quote the
-/// tail a repeat grant prints and the one an identity trusted for all destinations gets.
-/// The literals' shapes are checked on every run.
-#[test]
-fn the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it() {
-    let literals = string_literals(&fn_body("src/repl/mesh.rs", "trusted_destination_line"));
-    let find = |prefix: &str| {
-        literals
-            .iter()
-            .find(|literal| literal.starts_with(prefix))
-            .unwrap_or_else(|| {
-                panic!("src/repl/mesh.rs's fn trusted_destination_line prints `{prefix}...`")
-            })
-            .clone()
-    };
-    let head = find("Trusted {who} - {}.");
-    let instance_only = find("{head} {} {known} - ");
-    let all_destinations = find("{head} {} is trusted for every session");
-    let now_known = find("is now known");
-    let known = find("is known");
-    let mut fragments = format_fragments(&head);
-    fragments.push(now_known);
-    fragments.extend(format_fragments(&instance_only));
-    assert!(
-        fragments.len() >= 3,
-        "the success line has no sentence after the change word: {head:?} {instance_only:?}"
-    );
-    let all_destinations = format_fragments(&all_destinations);
-    assert_eq!(all_destinations.len(), 1, "{all_destinations:?}");
-
-    let Some(wiki) = wiki_dir() else { return };
-    let label = "Mesh-Commands.md";
-    let trust_section = section(label, &read(wiki.join(label)), "### `.mesh access trust`");
-    let spans = code_spans(&trust_section);
-    let quoted = spans
-        .iter()
-        .find(|span| span.starts_with("Trusted <who> - added."))
-        .unwrap_or_else(|| {
-            panic!(
-                "{label}'s `.mesh access trust` section does not quote the success line: {spans:?}"
-            )
-        });
-    for fragment in fragments {
-        assert!(
-            quoted.contains(&fragment),
-            "{label}'s quoted success line lacks {fragment:?} from {head:?} {instance_only:?}: {quoted}"
-        );
-    }
-    let text = flat(&trust_section);
-    for (tail, variant) in [
-        (format!("- updated. <user> {known} - "), "repeat grant"),
-        (all_destinations[0].clone(), "all-destinations"),
-    ] {
-        assert!(
-            text.contains(&tail),
-            "{label}'s `.mesh access trust` section does not quote the {variant} tail {tail:?}"
-        );
-    }
-}
-
-/// The `.mesh access requests` sample on the Commands page carries the line `render_knocks` prints
-/// for an identity whose knocks the rate limit dropped, with every static piece of the
-/// `format!` literal, the wait it names and the tail that points at the newest cached
-/// knock; the prose quotes the tail an identity with no cached knock gets. `render_knocks`
-/// is private, so its literals are read here on every run; `src/doc_drift.rs` holds the
-/// pages to the rate limit the bucket sets.
-#[test]
-fn the_mesh_knocks_section_quotes_the_rate_limit_drop_line_as_the_code_prints_it() {
-    let literals = string_literals(&fn_body("src/repl/mesh.rs", "render_knocks"));
-    let drop_line = literals
-        .iter()
-        .find(|literal| literal.starts_with("{} request(s) from {} dropped in the last {}"))
-        .expect("src/repl/mesh.rs's fn render_knocks prints `{} request(s) from {} dropped in the last {}`");
-    let wait = literals
-        .iter()
-        .find(|literal| literal.starts_with("next accepted in {}"))
-        .expect("src/repl/mesh.rs's fn render_knocks prints `next accepted in {}m`");
-    let listed_above = literals
-        .iter()
-        .find(|literal| literal.starts_with("; their earlier requests are listed above"))
-        .expect("src/repl/mesh.rs's fn render_knocks ends a drop line with `; their earlier requests are listed above, ...`");
-    let none_on_file = literals
-        .iter()
-        .find(|literal| literal.starts_with("; none of their requests"))
-        .expect(
-            "src/repl/mesh.rs's fn render_knocks ends a drop line with `; none of their requests ...`",
-        );
-    let mut fragments = format_fragments(drop_line);
-    fragments.extend(format_fragments(wait));
-    fragments.extend(format_fragments(listed_above));
-    assert!(
-        fragments.len() >= 6,
-        "the drop line has lost its static pieces: {drop_line:?} {wait:?} {listed_above:?}"
-    );
-
-    let Some(wiki) = wiki_dir() else { return };
-    let label = "Mesh-Commands.md";
-    let sample = section(
-        label,
-        &read(wiki.join(label)),
-        "### `.mesh access requests`",
-    );
-    let quoted = sample
-        .lines()
-        .find(|line| line.contains("dropped in the last"))
-        .unwrap_or_else(|| {
-            panic!("{label}'s `.mesh access requests` sample has no drop line: {sample}")
-        });
-    for fragment in fragments {
-        assert!(
-            quoted.contains(&fragment),
-            "{label}'s sample drop line lacks {fragment:?} from {drop_line:?}: {quoted}"
-        );
-    }
-    let none_on_file = none_on_file.trim_start_matches("; ");
-    assert!(
-        flat(&sample).contains(none_on_file),
-        "{label}'s `.mesh access requests` section does not say {none_on_file:?}"
     );
 }
 
@@ -5453,91 +5338,27 @@ fn a_peers_refusal_opens_with_the_session_named_once() {
     assert_named_peer_quotes_the_name_before_the_hash_once();
 }
 
-/// A size refusal blames the limit of the node that holds it: `.mesh files fetch` is the client,
-/// so its sentence names the session's limit; `.mesh files grant` judges a file against this node's
-/// own `mesh.fetch.max_bytes`, so its pre-flight names this node's. The File-Sharing page
-/// quotes both sentences in one blockquote, with `<user> / <session> (<dest8>)`, `<limit>`,
-/// `<size>` and `<id>` standing for the values.
+/// The size refusals `src/doc_drift.rs` quotes are raised where the pages say: `.mesh files
+/// fetch` refuses a too-large file with `too_large_refusal`, and `.mesh files grant` judges
+/// a file against this node's own limit and hands the size reason to `unservable`. Both
+/// producers are private, so their source is read here.
 #[test]
-fn the_file_sharing_page_quotes_the_size_refusal_for_the_side_that_prints_it() {
+fn fetch_and_grant_raise_the_size_refusals_doc_drift_quotes() {
     let fetch = fn_body("src/repl/mesh.rs", "fetch");
     assert!(
         fetch.contains("return Err(too_large_refusal(&named, &shown, limit));"),
         "fetch no longer refuses a too-large file with too_large_refusal:\n{fetch}"
     );
-    let too_large = fn_body("src/repl/mesh.rs", "too_large_refusal");
-    assert!(
-        too_large.contains(r#"&[("limit", &limit.to_string())],"#)
-            && too_large.contains(r#"&[("named", named), ("shown", shown)],"#),
-        "too_large_refusal no longer frames the limit and quotes the session and the path:\n{too_large}"
-    );
-    let fetch_literal = string_literals(&too_large)
-        .into_iter()
-        .find(|literal| literal.contains("serves files of at most {limit} bytes"))
-        .expect("too_large_refusal builds the refusal naming the peer's limit");
-    assert!(
-        fetch_literal.starts_with("{named} "),
-        "the `.mesh files fetch` size refusal names the session first: {fetch_literal:?}"
-    );
-    let fetch_side = fetch_literal
-        .replace("{named}", "<user> / <session> (<dest8>)")
-        .replace("{shown}", "docs/guide.md")
-        .replace("{limit}", "<limit>");
-    let refuse = fn_body("src/repl/mesh.rs", "refuse_unservable");
     assert_in_source_order(
         "refuse_unservable",
-        &refuse,
+        &fn_body("src/repl/mesh.rs", "refuse_unservable"),
         &[
             "if size > limit",
             "unservable(",
             "shown,",
-            "you serve at most",
+            "{UNSERVABLE_SIZE_LEAD}",
         ],
     );
-    let size_reason = string_literals(&refuse)
-        .into_iter()
-        .find(|literal| literal.contains("you serve at most {limit} bytes"))
-        .expect("refuse_unservable formats the size pre-flight naming your limit");
-    let unservable = fn_body("src/repl/mesh.rs", "unservable");
-    assert_in_source_order(
-        "unservable",
-        &unservable,
-        &[
-            ".peer(shown)",
-            "({why})",
-            ".peer(id)",
-            "lift the rule first.",
-        ],
-    );
-    let unservable_frames = string_literals(&unservable);
-    let [reason_frame, closing_frame] = unservable_frames.as_slice() else {
-        panic!("unservable no longer frames its sentence in two runs: {unservable_frames:?}");
-    };
-    let grant_side = format!("{{shown}}{reason_frame}{{id}}{closing_frame}")
-        .replace("{why}", &size_reason)
-        .replace("{shown}", "`docs/big.bin`")
-        .replace("{}", "<size>")
-        .replace("{limit}", "<limit>")
-        .replace("{id}", "<id>");
-    for sentence in [&fetch_side, &grant_side] {
-        assert!(
-            !sentence.contains('{') && sentence.ends_with('.'),
-            "a placeholder of the size refusal has no wiki stand-in, or the sentence is cut: {sentence:?}"
-        );
-    }
-
-    let Some(wiki) = wiki_dir() else { return };
-    let note = flat(&blockquote_prose(&read(wiki.join("Mesh-File-Sharing.md"))));
-    for (side, sentence) in [
-        (".mesh files fetch", fetch_side),
-        (".mesh files grant", grant_side),
-    ] {
-        let quoted = format!("`` {sentence} ``");
-        assert!(
-            note.contains(&quoted),
-            "the File-Sharing page does not quote the `{side}` size refusal {quoted}:\n{note}"
-        );
-    }
 }
 
 /// A Rust source file line for line, so line numbers hold, with every `#[cfg(test)]`

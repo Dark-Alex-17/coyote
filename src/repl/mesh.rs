@@ -4595,11 +4595,13 @@ fn fetch_link_dropped_failure(
 
 fn too_large_refusal(named: &str, shown: &str, limit: u64) -> anyhow::Error {
     QuotingError::wrap(NoticeText::from_template(
-        "{named} serves files of at most {limit} bytes and `{shown}` is larger. Ask the user of {named} for a smaller copy, or for the file another way.",
+        TOO_LARGE_REFUSAL_TEMPLATE,
         &[("limit", &limit.to_string())],
         &[("named", named), ("shown", shown)],
     ))
 }
+
+pub(crate) const TOO_LARGE_REFUSAL_TEMPLATE: &str = "{named} serves files of at most {limit} bytes and `{shown}` is larger. Ask the user of {named} for a smaller copy, or for the file another way.";
 
 /// `named` is the session's `<user> / <session> (<dest8>)` name, quoted as peer text;
 /// the command names it by `peer`, its short hash.
@@ -7404,7 +7406,7 @@ fn refuse_unservable(
             return Err(unservable(
                 shown,
                 format!(
-                    "it is {} and you serve at most {limit} bytes",
+                    "{UNSERVABLE_SIZE_LEAD}{}{UNSERVABLE_SIZE_LIMIT}{limit}{UNSERVABLE_SIZE_TAIL}",
                     human_size(size)
                 ),
                 id,
@@ -7414,19 +7416,25 @@ fn refuse_unservable(
     Ok(())
 }
 
+pub(crate) const UNSERVABLE_SIZE_LEAD: &str = "it is ";
+pub(crate) const UNSERVABLE_SIZE_LIMIT: &str = " and you serve at most ";
+pub(crate) const UNSERVABLE_SIZE_TAIL: &str = " bytes";
+
 /// The requested path is the peer's text, quoted as it wrote it; the remedy is this
 /// node's own and follows the prefix.
 fn unservable(shown: String, why: impl std::fmt::Display, id: &str) -> anyhow::Error {
     QuotingError::wrap(
         NoticeText::default()
             .peer(shown)
-            .frame(format!(
-                " would not be served even once granted ({why}); refuse the request with `.mesh files refuse "
-            ))
+            .frame(format!("{UNSERVABLE_LEAD}{why}{UNSERVABLE_REFUSE}"))
             .peer(id)
-            .frame("`, or lift the rule first."),
+            .frame(UNSERVABLE_TAIL),
     )
 }
+
+pub(crate) const UNSERVABLE_LEAD: &str = " would not be served even once granted (";
+pub(crate) const UNSERVABLE_REFUSE: &str = "); refuse the request with `.mesh files refuse ";
+pub(crate) const UNSERVABLE_TAIL: &str = "`, or lift the rule first.";
 
 /// The pattern is the human's own text and the files are paths, both quoted as typed.
 fn no_share_rule(
@@ -10062,22 +10070,29 @@ fn change_text(change: TrustChange) -> &'static str {
 /// had every session trusted before and still has.
 fn trusted_destination_line(store: &TrustStore, namer: &Namer, outcome: &TrustOutcome) -> String {
     let who = namer.who(Some(&outcome.identity_hash), &outcome.destination_hash);
-    let head = format!("Trusted {who} - {}.", change_text(outcome.change));
+    let head = format!(
+        "{TRUSTED_LEAD}{who}{TRUSTED_CHANGE_LEAD}{}{TRUSTED_CHANGE_TAIL}",
+        change_text(outcome.change)
+    );
     if grants_all(store, &outcome.identity_hash) {
-        return format!(
-            "{head} {} is trusted for every session, so all of theirs are trusted.",
-            who.user
-        );
+        return format!("{head} {}{TRUSTED_FOR_EVERY_SESSION_TAIL}", who.user);
     }
     let known = match outcome.change {
-        TrustChange::Added => "is now known",
-        TrustChange::Updated => "is known",
+        TrustChange::Added => USER_NOW_KNOWN,
+        TrustChange::Updated => USER_KNOWN,
     };
-    format!(
-        "{head} {} {known} - their other sessions may ask to be trusted - but only this session is trusted.",
-        who.user
-    )
+    format!("{head} {} {known}{ONLY_THIS_SESSION_TAIL}", who.user)
 }
+
+pub(crate) const TRUSTED_LEAD: &str = "Trusted ";
+pub(crate) const TRUSTED_CHANGE_LEAD: &str = " - ";
+pub(crate) const TRUSTED_CHANGE_TAIL: &str = ".";
+pub(crate) const TRUSTED_FOR_EVERY_SESSION_TAIL: &str =
+    " is trusted for every session, so all of theirs are trusted.";
+pub(crate) const USER_NOW_KNOWN: &str = "is now known";
+pub(crate) const USER_KNOWN: &str = "is known";
+pub(crate) const ONLY_THIS_SESSION_TAIL: &str =
+    " - their other sessions may ask to be trusted - but only this session is trusted.";
 
 /// A trust record as the listings name it: an identity record by its user, a destination
 /// record as `<user> / <session>` under the identity it is bound to.
@@ -13863,7 +13878,7 @@ fn render_knocks(
             "the next one is accepted now".to_string()
         } else {
             format!(
-                "next accepted in {}m",
+                "{RATE_LIMITED_NEXT_LEAD}{}m",
                 drop.next_token_in.as_secs().div_ceil(60).max(1)
             )
         };
@@ -13877,13 +13892,13 @@ fn render_knocks(
             .find(|knock| knock.identity_hash == drop.identity_hash);
         let serve = match newest_cached {
             Some(knock) => format!(
-                "; their earlier requests are listed above, .mesh access trust session {} on one of them trusts it",
+                "{RATE_LIMITED_LISTED_LEAD}{}{RATE_LIMITED_LISTED_TAIL}",
                 knock.destination_hash
             ),
-            None => "; none of their requests is on file".to_string(),
+            None => RATE_LIMITED_NONE_ON_FILE.to_string(),
         };
         lines.push(NoticeText::from(format!(
-            "{} request(s) from {} dropped in the last {} (rate limit; {next}){serve}",
+            "{}{RATE_LIMITED_FROM}{}{RATE_LIMITED_IN_THE_LAST}{}{RATE_LIMITED_NOTE}{next}){serve}",
             count,
             namer.user(Some(&drop.identity_hash)),
             period_text(KNOCK_BUCKET_REFILL_INTERVAL),
@@ -13891,6 +13906,15 @@ fn render_knocks(
     }
     joined_text(lines, "\n")
 }
+
+pub(crate) const RATE_LIMITED_FROM: &str = " request(s) from ";
+pub(crate) const RATE_LIMITED_IN_THE_LAST: &str = " dropped in the last ";
+pub(crate) const RATE_LIMITED_NOTE: &str = " (rate limit; ";
+pub(crate) const RATE_LIMITED_NEXT_LEAD: &str = "next accepted in ";
+pub(crate) const RATE_LIMITED_LISTED_LEAD: &str =
+    "; their earlier requests are listed above, .mesh access trust session ";
+pub(crate) const RATE_LIMITED_LISTED_TAIL: &str = " on one of them trusts it";
+pub(crate) const RATE_LIMITED_NONE_ON_FILE: &str = "; none of their requests is on file";
 
 pub(crate) const KNOCKS_TABLE_HEADER: [&str; 6] =
     ["who", "name", "age", "intro", "user", "session"];
