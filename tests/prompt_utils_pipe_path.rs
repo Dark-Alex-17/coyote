@@ -614,6 +614,14 @@ mod other_shells {
             let status = child.wait().unwrap();
             let stderr = drain.join().unwrap();
             assert!(status.success(), "{ostype} {locale:?}: {:?}", text(&stderr));
+            // A host without the requested locale installed makes bash warn
+            // before the helper runs; that line is the host's, not the helper's.
+            let stderr: Vec<u8> = stderr
+                .split_inclusive(|&b| b == b'\n')
+                .filter(|line| !line.starts_with(b"bash: warning: setlocale: "))
+                .flatten()
+                .copied()
+                .collect();
             let expected = format!("first=0 [1]\nsecond=0 [{answer}]\nthird=0 [1]\n");
             assert_eq!(
                 stderr,
