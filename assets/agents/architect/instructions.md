@@ -1001,9 +1001,9 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
      completed tasks' `log.md` files (the pattern, the files it lives in, the call sites it
      touched); omit the section entirely when there are none,
    - a **`## Design retrospective`** section: one line saying whether step 2 ran or was skipped
-     and why, the refactor task id when one was created (its row also lands in the task
-     checklist), every `retro-declined:` line, and beside them every item step 2 deferred as
-     too large (its `Design retrospective:` follow-up line),
+     and why, the refactor task id when one was created (a closed one's row also lands in the
+     task checklist), every `retro-declined:` line, every `Design retrospective:` follow-up line, and
+     a reverted refactor task's id with its gauntlet blockers,
 <!-- when:escalation_policy=autonomous -->
    - a **`## Decisions taken autonomously`** section (only when `escalation_policy: autonomous`
      resolved anything): one line per self-resolved decision with its basis and what changed —

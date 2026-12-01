@@ -396,6 +396,31 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
     }
 }
 
+/// The PR body's retrospective section carries every follow-up line the step
+/// wrote and a reverted refactor task, not only the items too large to adopt.
+#[test]
+fn architect_pr_section_lists_every_retrospective_outcome() {
+    let text = agent_file("architect/instructions.md");
+    let pr_section = section(
+        &text,
+        "a **`## Design retrospective`** section",
+        "a **`## Follow-up / manual actions`** section",
+    );
+    for anchor in [
+        "every `Design retrospective:` follow-up line",
+        "a reverted refactor task's id with its gauntlet blockers",
+    ] {
+        assert!(
+            pr_section.contains(anchor),
+            "architect Design retrospective PR section lost anchor {anchor:?}"
+        );
+    }
+    assert!(
+        !pr_section.contains("deferred as"),
+        "architect Design retrospective PR section still lists only deferred items"
+    );
+}
+
 /// The agent README describes the same follow-ups-first rule its callers apply.
 #[test]
 fn design_retrospective_readme_describes_follow_ups_first() {
