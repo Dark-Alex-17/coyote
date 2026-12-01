@@ -285,6 +285,20 @@ mod tests {
         assert!(bottom.contains("Close the help"), "{bottom}");
     }
 
+    /// A half-page step moves by half the rows the last frame showed, and
+    /// the step back up returns to where it started.
+    #[test]
+    fn a_half_page_step_moves_by_half_the_rows_shown() {
+        let rows = 24 - CHROME_ROWS;
+        let mut help = Help::default();
+        draw(&mut help, 80, 24);
+        assert!(help.bottom() >= rows / 2, "{}", help.bottom());
+        help.half_page(1);
+        assert_eq!(help.top, rows / 2);
+        help.half_page(-1);
+        assert_eq!(help.top, 0);
+    }
+
     /// Steps past the end between two frames are not banked: the first
     /// step back up moves the text.
     #[test]
