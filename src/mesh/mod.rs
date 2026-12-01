@@ -1018,8 +1018,8 @@ mod tests {
     /// the impls append (`fields_remedy`, `propagation_remedy`, `request_remedy`,
     /// `refusal_remedy`): they are free functions, so their literals sit outside the
     /// `impl` block this walk brackets. The doc_drift sweep
-    /// `no_user_facing_mesh_string_spells_the_banned_vocabulary_of_the_message_standard` reads
-    /// those files whole, with only their test modules blanked, and so covers both.
+    /// `no_user_facing_mesh_string_spells_the_banned_vocabulary_of_the_message_standard`
+    /// reads those files whole, with only their test modules blanked, and so covers both.
     #[test]
     fn no_user_facing_mesh_string_carries_banned_vocabulary() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
