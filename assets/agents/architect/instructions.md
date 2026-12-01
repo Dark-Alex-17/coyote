@@ -874,6 +874,9 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
      stays out of both because the task bookkeeping there changes in between. Then turn the task
      into a follow-up (`type: followup`, `status: pending`, the gauntlet blockers logged verbatim
      in its `log.md`) so step 6 rolls it up, and go on to step 3.
+     A `GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block: revert and record
+     the follow-up the same way, with no retry and no escalation, since the run already passed
+     without the refactor.
    - **Changes the plan's agreed interface or scope** -> escalate to the user; never
      self-answered.
    - **`DESIGN_RETROSPECTIVE: CLEAN`, or the step was skipped** -> no task; one line in the

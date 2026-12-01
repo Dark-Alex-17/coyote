@@ -729,6 +729,9 @@ Handling the result:
   tree, new files included, and leaves nothing staged, so no untracked local file is ever
   committed. The snapshot command printing that same id confirms it.
   Then record the adopted items as FOLLOW-UPS lines and finish.
+  A `GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block: revert and record the
+  follow-ups the same way, with no retry and no escalation, since the change already passed
+  without the refactor.
 - **Declined** -> one line `retro-declined: <item> -- <reason>` in your final report. No bare
   declines.
 - **Would restructure code outside the task's scope** -> put it to the user as a

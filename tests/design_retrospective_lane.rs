@@ -323,6 +323,7 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
         "--no-edit` any commits it made",
         "`git add -A && git read-tree -u --reset <passing tree> && git reset -q`",
         "record the adopted items as FOLLOW-UPS",
+        "`GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block",
     ] {
         assert!(
             retro.contains(anchor),
@@ -361,6 +362,7 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
         "`TASK-NNN-run-hygiene`",
         "git write-tree",
         "git rm -r -q --cached --ignore-unmatch -- <plans rel>",
+        "`GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block",
     ] {
         assert!(
             retro.contains(anchor),
