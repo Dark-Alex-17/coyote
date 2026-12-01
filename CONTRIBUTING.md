@@ -58,8 +58,8 @@ cz commit
 
 ### Running tests
 CI runs the suite with [cargo-nextest](https://nexte.st) as `cargo nextest run --all --profile ci`: the suites that
-drive the binary on a pseudo-terminal run in a `pty` test group capped at two at a time, and a failing test from that
-group gets one retry (see `.config/nextest.toml`). `cargo test` still works locally.
+drive the binary on a pseudo-terminal run in a `pty` test group, eight at a time locally and two at a time on CI, and
+a failing test from that group gets one retry on CI (see `.config/nextest.toml`). `cargo test` still works locally.
 
 For a quicker loop, `just test-fast` runs the unit tests and every suite outside the `pty` group, and
 `just test-pty <area>` runs only the pty suites whose binary name contains `<area>`, for example `just test-pty modals`
