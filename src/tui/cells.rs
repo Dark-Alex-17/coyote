@@ -541,6 +541,9 @@ pub(super) enum Cell {
         /// As `User::opened`.
         opened: bool,
         rewind_barrier: Option<RewindBarrier>,
+        /// For a `!` line, whose output folds like a tool row's, whether
+        /// it is open; None for a command that never folds.
+        fold: Option<bool>,
         cache: LineCache,
     },
     /// Dim lines: tool output that belongs to no tool row, such as a
@@ -831,6 +834,7 @@ impl Cell {
             output: String::new(),
             opened: false,
             rewind_barrier: None,
+            fold: None,
             cache: LineCache::default(),
         }
     }
@@ -932,7 +936,10 @@ impl Cell {
     pub(super) fn collapsible(&self) -> bool {
         match self {
             Cell::Tool { bookkeeping, .. } => !bookkeeping,
-            Cell::Job { .. } | Cell::Agent { .. } | Cell::Node { .. } => true,
+            Cell::Job { .. }
+            | Cell::Agent { .. }
+            | Cell::Node { .. }
+            | Cell::Command { fold: Some(_), .. } => true,
             _ => false,
         }
     }
@@ -942,6 +949,11 @@ impl Cell {
             Cell::Tool {
                 expanded,
                 bookkeeping: false,
+                cache,
+                ..
+            }
+            | Cell::Command {
+                fold: Some(expanded),
                 cache,
                 ..
             } => {
@@ -993,6 +1005,11 @@ impl Cell {
             Cell::Tool {
                 expanded,
                 bookkeeping: false,
+                cache,
+                ..
+            }
+            | Cell::Command {
+                fold: Some(expanded),
                 cache,
                 ..
             }
@@ -1117,6 +1134,10 @@ impl Cell {
     pub(super) fn expanded(&self) -> bool {
         match self {
             Cell::Tool { expanded, .. }
+            | Cell::Command {
+                fold: Some(expanded),
+                ..
+            }
             | Cell::Job {
                 row: TaskRow { expanded, .. },
                 ..
@@ -1133,14 +1154,24 @@ impl Cell {
         }
     }
 
-    /// The whole output of a tool, job, agent or node row as Alt+C copies
-    /// it; None for every other cell.
+    /// The whole output of a tool, job, agent, node or `!` row as Alt+C
+    /// copies it; None for every other cell.
     pub(super) fn copied_output(&self) -> Option<CopiedOutput> {
         match self {
             Cell::Tool { name, tail, .. } => Some(CopiedOutput {
                 from: name.clone(),
                 text: render::plain_text(tail.full.text()),
                 dropped: tail.full.dropped(),
+            }),
+            Cell::Command {
+                name,
+                output,
+                fold: Some(_),
+                ..
+            } => Some(CopiedOutput {
+                from: render::plain_text(name),
+                text: render::plain_text(output),
+                dropped: 0,
             }),
             Cell::Job { tool, row, .. } => Some(row_output(format!("job {tool}"), &row.calls)),
             Cell::Agent { name, row, .. } => Some(row_output(format!("agent {name}"), &row.calls)),
@@ -1301,12 +1332,26 @@ impl Cell {
             Cell::Command {
                 name,
                 output,
+                fold,
                 cache,
                 ..
             } => cache.get(width, || {
                 // The header is the typed line; scrubbed like a User
                 // cell's, so a pasted escape cannot paint through it.
                 let header = render::plain_text(&format!("> {name}"));
+                if let Some(open) = *fold {
+                    let arrow = if open {
+                        EXPANDED_ARROW
+                    } else {
+                        COLLAPSED_ARROW
+                    };
+                    let mut lines =
+                        vec![Line::from(Span::styled(format!("{arrow}{header}"), faded))];
+                    if open {
+                        lines.extend(shell_output_tail(output));
+                    }
+                    return lines;
+                }
                 let mut lines = vec![Line::from(Span::styled(header, faded))];
                 if !output.is_empty() {
                     lines.extend(render::preformatted_lines(output));
@@ -1469,9 +1514,9 @@ impl Cell {
 
     /// The cell as the pager shows it: a tool, job or agent row open,
     /// with everything its calls printed rather than the inline tail, and
-    /// all of a stray call's output, a divider as its text alone, and a
-    /// reply with its rich blocks shown as source. Every other cell reads
-    /// as it does in the transcript.
+    /// all of a stray call's output and of a `!` line's, a divider as its
+    /// text alone, and a reply with its rich blocks shown as source. Every
+    /// other cell reads as it does in the transcript.
     pub(super) fn full_lines(&mut self, width: u16, renderer: &mut Renderer) -> Vec<Line<'static>> {
         if let Cell::Assistant {
             source,
@@ -1487,6 +1532,17 @@ impl Cell {
         }
         if let Cell::Divider { text, .. } = self {
             return render::plain_lines(text, width, renderer.faded);
+        }
+        if let Cell::Command {
+            name,
+            output,
+            fold: Some(_),
+            ..
+        } = self
+        {
+            let mut lines = render::plain_lines(&format!("> {name}"), width, renderer.faded);
+            lines.extend(render::preformatted_lines(output));
+            return lines;
         }
         let tick = Some(renderer.tick);
         let Some(header) = self.summary_line(tick) else {
@@ -1792,6 +1848,19 @@ fn output_lines(lines: &[String]) -> Vec<Line<'static>> {
         return Vec::new();
     }
     render::preformatted_lines(&lines.join("\n"))
+}
+
+/// The last `TOOL_OUTPUT_TAIL` lines of a `!` line's output, under a
+/// note of how many came before them; the pager shows them all.
+fn shell_output_tail(output: &str) -> Vec<Line<'static>> {
+    let mut lines = render::preformatted_lines(output);
+    let earlier = lines.len().saturating_sub(TOOL_OUTPUT_TAIL);
+    if earlier > 0 {
+        lines.drain(..earlier);
+        let note = format!("[... {earlier} earlier lines]");
+        lines.insert(0, Line::from(Span::styled(note, DIM)));
+    }
+    lines
 }
 
 /// A rule across `width` with ` text ` in its middle; text too wide for
@@ -3192,6 +3261,68 @@ mod tests {
             }
         ));
         assert_eq!(cell.lines(80, &mut renderer).len(), 1);
+    }
+
+    /// A `!` line's cell folds like a tool row: open it shows the tail
+    /// of its output under a note of what came before, closed only its
+    /// header; the pager and Alt+C get all of the output.
+    #[test]
+    fn a_bang_row_folds_its_output_to_a_tail() {
+        let mut renderer = renderer();
+        let output: String = (1..=TOOL_OUTPUT_TAIL + 5)
+            .map(|n| format!("\x1b[31mline {n:02}\x1b[0m\n"))
+            .collect();
+        let mut cell = Cell::command("!seq 25");
+        if let Cell::Command {
+            output: kept, fold, ..
+        } = &mut cell
+        {
+            *kept = output.clone();
+            *fold = Some(true);
+        }
+        assert!(cell.collapsible());
+        assert!(cell.expanded());
+        let lines: Vec<String> = cell
+            .lines(80, &mut renderer)
+            .iter()
+            .map(Line::to_string)
+            .collect();
+        assert_eq!(lines[0], format!("{EXPANDED_ARROW}> !seq 25"));
+        assert_eq!(lines[1], "[... 5 earlier lines]");
+        assert_eq!(lines[2], "line 06");
+        assert_eq!(lines.len(), 2 + TOOL_OUTPUT_TAIL, "{lines:?}");
+
+        let full: Vec<String> = cell
+            .full_lines(80, &mut renderer)
+            .iter()
+            .map(Line::to_string)
+            .collect();
+        assert_eq!(full[1], "line 01");
+        assert_eq!(full.len(), 1 + TOOL_OUTPUT_TAIL + 5, "{full:?}");
+
+        let copied = cell.copied_output().expect("a `!` row copies its output");
+        assert_eq!(copied.from, "!seq 25");
+        assert!(copied.text.starts_with("line 01\n"), "{:?}", copied.text);
+
+        cell.toggle();
+        assert!(!cell.expanded());
+        let folded: Vec<String> = cell
+            .lines(80, &mut renderer)
+            .iter()
+            .map(Line::to_string)
+            .collect();
+        assert_eq!(folded, [format!("{COLLAPSED_ARROW}> !seq 25")]);
+    }
+
+    /// Any other command's cell stays as it was: never folded, never
+    /// copied.
+    #[test]
+    fn a_dot_command_row_does_not_fold() {
+        let mut cell = Cell::command(".info");
+        assert!(!cell.collapsible());
+        cell.toggle();
+        assert!(!cell.expanded());
+        assert!(cell.copied_output().is_none());
     }
 
     /// The pager is the whole log, so a bookkeeping row's output shows

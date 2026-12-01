@@ -413,6 +413,7 @@ impl App {
                 output,
                 opened,
                 rewind_barrier: barrier,
+                fold,
                 ..
             }) = self.transcript.cell_mut(index)
             else {
@@ -420,6 +421,9 @@ impl App {
             };
             *output = outcome.captured.clone();
             *opened = turn.requested;
+            if name.starts_with('!') {
+                *fold = Some(true);
+            }
             // A command that failed before asking the model changed
             // nothing the picker has to stop at; a macro that failed at a
             // later step already recorded the exchanges before it.
