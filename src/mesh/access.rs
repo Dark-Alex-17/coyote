@@ -2795,18 +2795,14 @@ mod tests {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh");
-        let production = source_scan::module_files(&mesh, "access")
-            .iter()
-            .flat_map(|path| source_scan::production_code(path))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let needle = ["eq_ignore_", "ascii_case"].concat();
+        let production = source_scan::module_text(&mesh, "access");
+        let needle = "eq_ignore_ascii_case";
         assert!(
             production.contains("same_hash(&record.peer_identity"),
             "the scan does not reach the per-identity rate rule"
         );
         assert!(
-            !production.contains(&needle),
+            !production.contains(needle),
             "the serving path compares identities and destinations with same_hash, not {needle}"
         );
 

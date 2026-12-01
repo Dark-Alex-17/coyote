@@ -72,14 +72,10 @@ fn rust_files_under(root: &Path, dir: &str) -> std::io::Result<Vec<(String, Stri
     rust_files(&root.join(dir))?
         .into_iter()
         .map(|path| {
-            let relative = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            Ok((relative, std::fs::read_to_string(&path)?))
+            Ok((
+                crate::source_scan::relative_to(root, &path),
+                std::fs::read_to_string(&path)?,
+            ))
         })
         .collect()
 }
@@ -105,11 +101,11 @@ mod tests {
         message, node, peers, pending, propagation, propagation_fetch, propagation_nodes, protocol,
         request, shares, trust, wire_path,
     };
+    use crate::source_scan::{self, needles};
     use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use rmpv::Value;
     use rns_transport::hash::ADDRESS_HASH_SIZE;
     use rns_transport::resource::MAX_EFFICIENT_SIZE;
-    use std::collections::HashSet;
     use std::time::Duration;
 
     const EXPECTED_LITERALS: &str = r#"1,1,10,16,262144,"/knock","/status","/message",30,10,20,16,0xf0,0xf1,0xf3,0xf4,0xf5,0xf6,0xfd,0xfe,"SCOPE",64,300,4,3600,60,3660,3,5,10980,7320,1024,"scope.knock/1",200,15,10,256,3,600,16,256,16,1,0,1,2,64,280,64,64,280,"scope.peer/1",1,120,4000,64,4096,8,15,10,604800,256,3600,120,256,1,60,100000,120,26,60,2,60,1024,64,240,131072,112,4096,15552000,4096,86400,3,3660,256,0,32,86400,0xfb,0xfc,8,64,256,64,8,2,2,2,2,1,2,1,1,8,106496,98304,65536,"/list","/fetch",1024,64,1000,200,100000,64,2048,120,4194304,4194304,4198400,200,16,32,64,"/access","scope.access/1",16,500,5,900,1,1,1,16,32768,1048575,4096,1,1,256,16,40,65536,168,3600,86400,2,5"#;
@@ -575,13 +571,9 @@ mod tests {
             paragraph.contains(SCOPE_TAGLINE),
             "the mesh section lacks the tagline: {paragraph:?}"
         );
-        // Assembled at runtime so the mesh source guard does not match this test's text.
-        let name = ["Coy", "ote"].concat();
-        let reference = format!(
-            "{name} is the reference implementation of SCOPE, and \"mesh\" is {name}'s name for its SCOPE feature."
-        );
+        let reference = "Coyote is the reference implementation of SCOPE, and \"mesh\" is Coyote's name for its SCOPE feature.";
         assert!(
-            paragraph.contains(&reference),
+            paragraph.contains(reference),
             "the mesh section lacks {reference:?}: {paragraph:?}"
         );
     }
@@ -591,13 +583,13 @@ mod tests {
     /// The needles carry their backtick so file names like the log and config do not trip.
     #[test]
     fn readme_never_spells_the_pre_scope_wire_vocabulary() {
-        // Assembled at runtime so the mesh source guard does not match this test's text.
-        let needles = [
-            ["COY", "M"].concat(),
-            ["`coy", "ote.mesh"].concat(),
-            ["`coy", "ote.peer/"].concat(),
-            ["`coy", "ote.knock/"].concat(),
-        ];
+        let needles: Vec<String> = std::iter::once(needles::PRE_SCOPE_MAGIC.to_string())
+            .chain(
+                needles::PRE_SCOPE_NAMES
+                    .iter()
+                    .map(|name| format!("`{name}")),
+            )
+            .collect();
         let scan = |text: &str| -> Vec<String> {
             text.lines()
                 .enumerate()
@@ -772,42 +764,29 @@ mod tests {
 
     /// A line that cites a planning artefact (a task id, a lettered review criterion, a
     /// review round, a ruling, a commit, a letter-dash-number plan label in a comment)
-    /// instead of the behaviour it tests, in any letter case. The needles are assembled at
-    /// runtime so this file does not spell them. A label quoted inside a code span or a
-    /// string literal is fixture input, not a citation (the lint tests feed such strings to
-    /// their scanners on purpose), and a line that names the `ILLUSTRATIVE_IDS` list is the
-    /// fixture that keeps one such id on purpose.
+    /// instead of the behaviour it tests, in any letter case. A label quoted inside a code
+    /// span or a string literal is fixture input, not a citation (the lint tests feed such
+    /// strings to their scanners on purpose), and a line that names the `ILLUSTRATIVE_IDS`
+    /// list is the fixture that keeps one such id on purpose.
     fn cites_a_plan_label(line: &str) -> bool {
         if line.contains("ILLUSTRATIVE_IDS") {
             return false;
         }
         let line = line.to_ascii_lowercase();
-        let task = ["task", "-"].concat();
+        let task = "task-";
         let lettered = [
-            "criterion".to_string(),
-            "acceptance".to_string(),
-            "spec".to_string(),
-            ["usage", " probe"].concat(),
-            "amendment".to_string(),
+            "criterion",
+            "acceptance",
+            "spec",
+            "usage probe",
+            "amendment",
         ];
-        let lettered_numbered = [
-            ["b", "-"].concat(),
-            ["g", "-"].concat(),
-            ["t", "-"].concat(),
-        ];
-        let rounds = [
-            ["probe,", " round "].concat(),
-            ["review", " round "].concat(),
-            ["criteria", " "].concat(),
-        ];
-        let ruling = ["ruling", " "].concat();
+        let lettered_numbered = ["b-", "g-", "t-"];
+        let rounds = ["probe, round ", "review round ", "criteria "];
+        let ruling = "ruling ";
         let shorthand = "(r";
-        let round_dash = ["round", "-"].concat();
-        let plain = [
-            ["plan", " criterion"].concat(),
-            ["plan", " ruling"].concat(),
-            ["user", " ruling"].concat(),
-        ];
+        let round_dash = "round-";
+        let plain = ["plan criterion", "plan ruling", "user ruling"];
         let commit = [" fix", " commit"];
         let letter_in_parens = |rest: &[u8]| {
             rest.first() == Some(&b'(')
@@ -856,7 +835,7 @@ mod tests {
             .map(|text| text.trim_start_matches('/').trim_start());
         let starts_with_digit = |rest: &[u8]| rest.first().is_some_and(u8::is_ascii_digit);
         let unquoted = without_quoted(&line);
-        follows(&unquoted, &task, starts_with_digit)
+        follows(&unquoted, task, starts_with_digit)
             || lettered
                 .iter()
                 .any(|needle| follows_word(&unquoted, needle, after_optional_round))
@@ -870,12 +849,10 @@ mod tests {
                 .iter()
                 .chain(std::iter::once(&ruling))
                 .any(|needle| follows(&unquoted, needle, starts_with_digit))
-            || plain
-                .iter()
-                .any(|needle| unquoted.contains(needle.as_str()))
+            || plain.iter().any(|needle| unquoted.contains(needle))
             || comment_text.is_some_and(|text| follows(text, shorthand, round_shorthand))
             || comment_text.is_some_and(ruling_shorthand_at_start)
-            || follows(&unquoted, &round_dash, starts_with_digit)
+            || follows(&unquoted, round_dash, starts_with_digit)
             || commit.iter().any(|needle| {
                 unquoted
                     .match_indices(needle)
@@ -908,6 +885,11 @@ mod tests {
 
     #[test]
     fn plan_label_scanner_trips_each_shape_and_spares_prose() {
+        // A fixture spelling a label that a line-oriented vocabulary lint flags is
+        // assembled, so no line of this file spells one, as `hygiene_pins` spells its own
+        // needles. Neither scan in this crate would read it: the walk skips this file and
+        // the hygiene comment scan skips string literals. The plain ones are shapes only
+        // this scanner flags: a bare enumerator and a commit hash.
         for hit in [
             ["// see TASK", "-118 for why"].concat(),
             ["// see task", "-118 for why"].concat(),
@@ -930,12 +912,8 @@ mod tests {
             ["// ---- usage probe (r", "4) ----"].concat(),
             ["// settled (r", "2 (b)): the reply"].concat(),
             ["// criteria", " 3+4 hold"].concat(),
-            ["// the 3a3d1d1", " fix narrowed it"].concat(),
-            [
-                "// after 0123456789abcdef0123456789abcdef01234567",
-                " commit",
-            ]
-            .concat(),
+            "// the 3a3d1d1 fix narrowed it".to_string(),
+            "// after 0123456789abcdef0123456789abcdef01234567 commit".to_string(),
             ["// the preview prints first (B", "-40)"].concat(),
             ["/// g", "-12 covers the relay"].concat(),
             ["// per t", "-3 the cap holds"].concat(),
@@ -983,7 +961,7 @@ mod tests {
             ["\"let title = \\\"TASK", "-99 in a string\\\";\","].concat(),
             ["code.push(\"// the plan", " ruling kept it\".to_string());"].concat(),
             ["\"/// criterion", " (b) quoted\","].concat(),
-            ["\"the 3a3d1d1", " fix commit\","].concat(),
+            "\"the 3a3d1d1 fix commit\",".to_string(),
         ] {
             assert!(!cites_a_plan_label(&miss), "{miss:?}");
         }
@@ -994,6 +972,17 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files: Vec<(String, String)> = rust_source_files(root).unwrap();
         files.extend(rust_files_under(root, "tests").unwrap());
+        for reached in [
+            "src/main.rs",
+            "src/mesh/node.rs",
+            "tests/mesh_autostart_repl.rs",
+        ] {
+            assert!(
+                files.iter().any(|(path, _)| path == reached),
+                "the scan does not reach {reached}: {} files read",
+                files.len()
+            );
+        }
         let hits: Vec<String> = files
             .iter()
             .flat_map(|(path, source)| {
@@ -1011,72 +1000,191 @@ mod tests {
         );
     }
 
-    /// `source` line for line, so line numbers hold, with every `#[cfg(test)]`-attributed
-    /// inline module and every plain `//` comment line blanked. Doc comments (`///`,
-    /// `//!`) stay: they render as rustdoc and as `clap` help. A top-level module closes
-    /// at the first `}` on a line of its own, as rustfmt lays it out.
-    fn lines_outside_test_modules(source: &str) -> Vec<&str> {
-        let mut lines: Vec<&str> = source.lines().collect();
-        let mut at = 0;
-        while at < lines.len() {
-            let opens_test_module = lines[at] == "#[cfg(test)]"
-                && lines.get(at + 1).is_some_and(|opener| {
-                    opener.ends_with('{')
-                        && (opener.starts_with("mod ") || opener.starts_with("pub(crate) mod "))
-                });
-            if opens_test_module {
-                while at < lines.len() && lines[at] != "}" {
-                    lines[at] = "";
-                    at += 1;
-                }
-            } else if is_a_plain_comment(lines[at]) {
-                lines[at] = "";
-            }
-            at += 1;
-        }
-        lines
+    /// A module of the crate, as the directory declaring it and its name, so a pin keyed
+    /// by it reads `<dir>/<name>.rs` and every file under `<dir>/<name>/`, and a function
+    /// moved into a child file of its module is still the one the pin reads.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Module {
+        ReplMesh,
+        ReplPrinter,
+        Render,
+        MeshAccess,
+        MeshFetch,
+        MeshKnock,
+        MeshNode,
+        MeshNotify,
+        MeshPending,
+        MeshShares,
     }
 
-    fn is_a_plain_comment(line: &str) -> bool {
-        let rest = line.trim_start().strip_prefix("//");
-        rest.is_some_and(|rest| !rest.starts_with('/') && !rest.starts_with('!'))
+    impl Module {
+        /// The components of the declaring directory under the crate root, and the name.
+        fn key(self) -> (&'static [&'static str], &'static str) {
+            const REPL: &[&str] = &["src", "repl"];
+            const MESH: &[&str] = &["src", "mesh"];
+            match self {
+                Self::ReplMesh => (REPL, "mesh"),
+                Self::ReplPrinter => (REPL, "printer"),
+                Self::Render => (&["src"], "render"),
+                Self::MeshAccess => (MESH, "access"),
+                Self::MeshFetch => (MESH, "fetch"),
+                Self::MeshKnock => (MESH, "knock"),
+                Self::MeshNode => (MESH, "node"),
+                Self::MeshNotify => (MESH, "notify"),
+                Self::MeshPending => (MESH, "pending"),
+                Self::MeshShares => (MESH, "shares"),
+            }
+        }
+
+        /// The module's files in the crate at `root`.
+        fn files(self, root: &Path) -> Vec<PathBuf> {
+            let (dir, name) = self.key();
+            let dir = dir
+                .iter()
+                .fold(root.to_path_buf(), |dir, part| dir.join(part));
+            source_scan::module_files(&dir, name)
+        }
+
+        fn label(self) -> String {
+            let (dir, name) = self.key();
+            format!("{}/{name}", dir.join("/"))
+        }
+    }
+
+    /// The one production `fn name` in `module` of the crate at `root`. A module that
+    /// defines the name in no file or in several is an error naming every candidate, so
+    /// the pin fails rather than reading the wrong definition.
+    fn resolve(root: &Path, module: Module, name: &str) -> Result<source_scan::Function, String> {
+        let files = module.files(root);
+        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let mut found = source_scan::function_definitions_named(name, &roots);
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => Err(format!("{}: no `fn {name}`", module.label())),
+            count => Err(format!(
+                "{}: `fn {name}` is defined {count} times: {}",
+                module.label(),
+                found
+                    .iter()
+                    .map(|function| format!(
+                        "{}:{}",
+                        source_scan::relative_to(root, &function.path),
+                        function.line
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// A function keeps resolving when it moves from a module's file into a child file
+    /// under the module's directory, and a second definition anywhere in the module is
+    /// an error rather than a pick.
+    #[test]
+    fn a_module_keyed_function_resolves_wherever_it_lives_in_its_module() {
+        let tmp = crate::mesh::test_support::TempDir::new("pins-resolve");
+        let mover = "pub(crate) fn mover() {\n    tick();\n}\n";
+        let write = |files: &[(&[&str], &str)]| {
+            let src = tmp.path.join("src");
+            if src.exists() {
+                std::fs::remove_dir_all(&src).unwrap();
+            }
+            for (parts, contents) in files {
+                let path = parts
+                    .iter()
+                    .fold(tmp.path.clone(), |dir, part| dir.join(part));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+        };
+        let resolved = |module: Module| {
+            resolve(&tmp.path, module, "mover").map(|function| {
+                (
+                    source_scan::relative_to(&tmp.path, &function.path),
+                    function.line,
+                    function.text,
+                )
+            })
+        };
+        let stays = format!("fn stays() {{}}\n{mover}");
+        for (module, parent, child) in [
+            (
+                Module::ReplMesh,
+                ["src", "repl", "mesh.rs"],
+                ["src", "repl", "mesh", "child.rs"],
+            ),
+            (
+                Module::MeshNode,
+                ["src", "mesh", "node.rs"],
+                ["src", "mesh", "node", "child.rs"],
+            ),
+        ] {
+            let (parent, child) = (&parent[..], &child[..]);
+            let expected_text = mover.trim_end().to_string();
+            write(&[(parent, stays.as_str())]);
+            assert_eq!(
+                resolved(module),
+                Ok((parent.join("/"), 2, expected_text.clone()))
+            );
+            write(&[(parent, "mod child;\nfn stays() {}\n"), (child, mover)]);
+            assert_eq!(
+                resolved(module),
+                Ok((child.join("/"), 1, expected_text.clone()))
+            );
+            write(&[(parent, stays.as_str()), (child, mover)]);
+            let ambiguous = resolved(module).unwrap_err();
+            assert_eq!(
+                ambiguous,
+                format!(
+                    "{}: `fn mover` is defined 2 times: {}:2, {}:1",
+                    module.label(),
+                    parent.join("/"),
+                    child.join("/")
+                )
+            );
+            write(&[(parent, "fn stays() {}\n")]);
+            assert_eq!(
+                resolved(module).unwrap_err(),
+                format!("{}: no `fn mover`", module.label())
+            );
+        }
     }
 
     mod mesh_text_sinks {
         use super::*;
         use std::collections::BTreeMap;
 
-        /// The functions that put mesh text on the terminal or render it for one, by file:
-        /// the free sinks in `src/repl/mesh.rs`, the prompt printer, the stderr fallback
-        /// of `MeshSlot::notify`, the span renderer every line those two print goes
-        /// through, and the REPL's two error printers. Each must call a renderer unless it
-        /// is an unrendered sink.
-        const SINKS: [(&str, &str); 9] = [
-            ("src/repl/mesh.rs", "out_text"),
-            ("src/repl/mesh.rs", "err_text"),
-            ("src/repl/mesh.rs", "out_path_text"),
-            ("src/repl/mesh.rs", "err_path_text"),
-            ("src/repl/printer.rs", "notify"),
-            ("src/mesh/node.rs", "notify"),
-            ("src/mesh/notify.rs", "render_span"),
-            ("src/render/mod.rs", "render_error"),
-            ("src/render/mod.rs", "render_command_error"),
+        /// The functions that put mesh text on the terminal or render it for one, by
+        /// module: the free sinks of the REPL's mesh module, the prompt printer, the stderr
+        /// fallback of `MeshSlot::notify`, the span renderer every line those two print
+        /// goes through, and the REPL's two error printers. Each must call a renderer
+        /// unless it is an unrendered sink.
+        const SINKS: [(Module, &str); 9] = [
+            (Module::ReplMesh, "out_text"),
+            (Module::ReplMesh, "err_text"),
+            (Module::ReplMesh, "out_path_text"),
+            (Module::ReplMesh, "err_path_text"),
+            (Module::ReplPrinter, "notify"),
+            (Module::MeshNode, "notify"),
+            (Module::MeshNotify, "render_span"),
+            (Module::Render, "render_error"),
+            (Module::Render, "render_command_error"),
         ];
 
         /// Sinks that print byte for byte, each with the reason it must not render hints.
-        const UNRENDERED_SINKS: [(&str, &str, &str); 3] = [
+        const UNRENDERED_SINKS: [(Module, &str, &str); 3] = [
             (
-                "src/repl/mesh.rs",
+                Module::ReplMesh,
                 "out_path_text",
                 "prints paths and share patterns, and `.vault` would become `/vault`",
             ),
             (
-                "src/repl/mesh.rs",
+                Module::ReplMesh,
                 "err_path_text",
                 "the stderr twin of out_path_text, for refusals that quote patterns",
             ),
             (
-                "src/render/mod.rs",
+                Module::Render,
                 "render_error",
                 "prints errors raised outside the mesh verb, which carry no mesh hint",
             ),
@@ -1132,7 +1240,7 @@ mod tests {
         }
 
         /// The name of the function `code` opens, when it opens one with a body.
-        pub(super) fn fn_name(code: &str) -> Option<&str> {
+        fn fn_name(code: &str) -> Option<&str> {
             if code.ends_with(';') {
                 return None;
             }
@@ -1145,20 +1253,22 @@ mod tests {
             rest.split(['(', '<']).next()
         }
 
-        /// Every direct print outside a sink, and every sink without a renderer call that
-        /// is not an unrendered sink; plus the sinks `source` defines. A sink is a free
-        /// function or a method one level into an `impl`.
-        fn scan(path: &str, source: &str) -> (Vec<String>, Vec<String>) {
+        /// Every direct print in the production `lines` of the file at `path` outside a
+        /// sink, and every sink without a renderer call that is not an unrendered sink;
+        /// plus the sinks among `sinks` the file defines. A sink is a free function or a
+        /// method one level into an `impl`.
+        fn scan(
+            path: &str,
+            lines: &[String],
+            sinks: &[(Module, &'static str)],
+        ) -> (Vec<String>, Vec<(Module, &'static str)>) {
             let mut hits = Vec::new();
-            let mut rendered: BTreeMap<&str, bool> = BTreeMap::new();
-            let mut item: Option<(&str, usize)> = None;
+            let mut rendered: BTreeMap<(Module, &str), bool> = BTreeMap::new();
+            let mut item: Option<((Module, &str), usize)> = None;
             let mut opened_write = String::new();
-            for (index, line) in lines_outside_test_modules(source).into_iter().enumerate() {
+            for (index, line) in lines.iter().enumerate() {
                 let code = line.trim_start();
                 let indent = line.len() - code.len();
-                if code.starts_with("//") {
-                    continue;
-                }
                 if let Some((_, open)) = item
                     && indent == open
                     && code.starts_with('}')
@@ -1168,28 +1278,26 @@ mod tests {
                 }
                 if item.is_none() && (indent == 0 || indent == 4) {
                     let sink = fn_name(code)
-                        .filter(|name| SINKS.contains(&(path, *name)))
-                        .map(|name| (name, indent));
-                    if let Some((name, _)) = sink {
-                        rendered.entry(name).or_insert(false);
+                        .and_then(|name| sinks.iter().find(|(_, sink)| *sink == name))
+                        .map(|sink| (*sink, indent));
+                    if let Some((found, _)) = sink {
+                        rendered.entry(found).or_insert(false);
                         item = sink;
                         continue;
                     }
                 }
-                let uncommented = code.split("//").next().unwrap_or(code);
                 // rustfmt puts a long `writeln!(` target on the next line, so an opened
                 // call is read together with the line after it.
                 let joined = format!("{opened_write}{code}");
                 opened_write.clear();
-                if uncommented.trim_end().ends_with("write!(")
-                    || uncommented.trim_end().ends_with("writeln!(")
-                {
-                    opened_write = uncommented.trim_end().to_string();
+                let code = code.trim_end();
+                if code.ends_with("write!(") || code.ends_with("writeln!(") {
+                    opened_write = code.to_string();
                     continue;
                 }
                 match item {
-                    Some((name, _)) if RENDERERS.iter().any(|r| uncommented.contains(r)) => {
-                        rendered.insert(name, true);
+                    Some((sink, _)) if RENDERERS.iter().any(|r| code.contains(r)) => {
+                        rendered.insert(sink, true);
                     }
                     Some(_) => {}
                     None if prints_directly(&joined) => {
@@ -1198,22 +1306,31 @@ mod tests {
                     None => {}
                 }
             }
-            for (name, rendered) in &rendered {
+            for ((module, name), rendered) in &rendered {
                 let unrendered = UNRENDERED_SINKS
                     .iter()
-                    .any(|(file, sink, _)| *file == path && sink == name);
+                    .any(|(listed, sink, _)| listed == module && sink == name);
                 if !rendered && !unrendered {
                     hits.push(format!("{path}: `{name}` prints without a renderer"));
                 }
             }
-            (hits, rendered.into_keys().map(str::to_string).collect())
+            (hits, rendered.into_keys().collect())
         }
 
         #[test]
         fn sink_scanner_trips_each_shape_and_spares_the_sinks() {
-            const REPL: &str = "src/repl/mesh.rs";
-            const NODE: &str = "src/mesh/node.rs";
-            for (path, red, expected) in [
+            const REPL: Option<Module> = Some(Module::ReplMesh);
+            const NODE: Option<Module> = Some(Module::MeshNode);
+            const RENDER: Option<Module> = Some(Module::Render);
+            let scan = |module: Option<Module>, source: &str| {
+                let sinks: Vec<(Module, &str)> = SINKS
+                    .iter()
+                    .filter(|(listed, _)| Some(*listed) == module)
+                    .copied()
+                    .collect();
+                scan("fixture.rs", &source_scan::production_lines(source), &sinks)
+            };
+            for (module, red, expected) in [
                 (REPL, "fn show() {\n    println!(\"x\");\n}\n", 1),
                 (REPL, "fn show() {\n    eprint!(\"x\");\n}\n", 1),
                 (REPL, "fn show() {\n    let _ = 1; print!(\"x\");\n}\n", 1),
@@ -1284,15 +1401,15 @@ mod tests {
                     1,
                 ),
                 (
-                    "src/fixture.rs",
+                    None,
                     "impl Node {\n    fn out_text(&self) {\n        println!(\"x\");\n    }\n}\n",
                     1,
                 ),
             ] {
-                let (hits, _) = scan(path, red);
+                let (hits, _) = scan(module, red);
                 assert_eq!(hits.len(), expected, "{red:?}: {hits:?}");
             }
-            for (path, green) in [
+            for (module, green) in [
                 (
                     REPL,
                     "pub(crate) fn out_text(text: &str) {\n    println!(\"{}\", live_prefix().render_hints(text));\n}\n",
@@ -1323,7 +1440,7 @@ mod tests {
                     "use crate::utils::stderr_error_text;\nfn quiet() {}\n",
                 ),
                 (
-                    "src/render/mod.rs",
+                    RENDER,
                     "pub fn render_error(err: anyhow::Error) {\n    eprintln!(\"{}\", pretty_error(&err));\n}\n",
                 ),
                 (
@@ -1343,52 +1460,65 @@ mod tests {
                     "fn shown(err: Error, prefix: CommandPrefix) {\n    render_command_error(err, prefix);\n}\n",
                 ),
             ] {
-                let (hits, _) = scan(path, green);
+                let (hits, _) = scan(module, green);
                 assert!(hits.is_empty(), "{green:?}: {hits:?}");
             }
         }
 
         /// Mesh text reaches the terminal only through the sinks, so every line follows
-        /// the configured command prefix and paths are printed as they are. The
-        /// conformance and fuzz harnesses print reports, not mesh text, and the test-only
-        /// fixture directory prints nothing a user sees.
+        /// the configured command prefix and paths are printed as they are. The scan reads
+        /// `src/mesh`, the REPL's mesh, printer and idle modules, the envoy config module
+        /// and the file of each sink, production code only: the conformance and fuzz
+        /// harnesses print reports, not mesh text, and the test-only fixture directory
+        /// prints nothing a user sees.
         #[test]
         fn mesh_text_is_printed_only_through_the_sinks() {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let mut files = rust_files_under(root, "src/mesh").unwrap();
-            files.retain(|(path, _)| {
-                !path.starts_with("src/mesh/conformance/")
-                    && !path.starts_with("src/mesh/fuzz/")
-                    && !crate::mesh::test_support::is_test_support_path(&root.join(path))
-            });
-            for extra in [
-                "src/repl/mesh.rs",
-                "src/repl/printer.rs",
-                "src/render/mod.rs",
-                "src/repl/idle.rs",
-                "src/config/mesh_envoy.rs",
-            ] {
-                files.push((
-                    extra.to_string(),
-                    std::fs::read_to_string(root.join(extra)).unwrap(),
-                ));
+            let mut unresolved = Vec::new();
+            let mut resolved: Vec<(PathBuf, (Module, &str))> = Vec::new();
+            for sink in SINKS {
+                match resolve(root, sink.0, sink.1) {
+                    Ok(function) => resolved.push((function.path, sink)),
+                    Err(error) => unresolved.push(error),
+                }
             }
+            assert!(
+                unresolved.is_empty(),
+                "every listed sink is defined once in its module:\n{}",
+                unresolved.join("\n")
+            );
+            let src = root.join("src");
+            let mut files = source_scan::rust_files(&[&src.join("mesh")]);
+            for (dir, name) in [
+                (src.join("repl"), "mesh"),
+                (src.join("repl"), "printer"),
+                (src.join("repl"), "idle"),
+                (src.join("config"), "mesh_envoy"),
+            ] {
+                files.extend(source_scan::module_files(&dir, name));
+            }
+            files.extend(resolved.iter().map(|(path, _)| path.clone()));
+            files.sort();
+            files.dedup();
             let mut hits = Vec::new();
-            let mut found: Vec<(String, String)> = Vec::new();
-            for (path, source) in &files {
-                let (file_hits, sinks) = scan(path, source);
+            let mut found = Vec::new();
+            for path in &files {
+                let sinks: Vec<(Module, &str)> = resolved
+                    .iter()
+                    .filter(|(file, _)| file == path)
+                    .map(|(_, sink)| *sink)
+                    .collect();
+                let lines = source_scan::production_code(path);
+                let (file_hits, defined) = scan(&source_scan::crate_relative(path), &lines, &sinks);
                 hits.extend(file_hits);
-                found.extend(sinks.into_iter().map(|sink| (path.clone(), sink)));
+                found.extend(defined);
             }
             found.sort();
-            let mut expected: Vec<(String, String)> = SINKS
-                .iter()
-                .map(|(path, name)| (path.to_string(), name.to_string()))
-                .collect();
+            let mut expected = SINKS.to_vec();
             expected.sort();
             assert_eq!(
                 found, expected,
-                "every listed sink must exist where it is listed"
+                "every listed sink is a free function or a method one level into an impl in its module"
             );
             assert!(
                 hits.is_empty(),
@@ -1399,7 +1529,7 @@ mod tests {
     }
 
     mod peer_text_sites {
-        use super::mesh_text_sinks::{at_word_boundary, fn_name};
+        use super::mesh_text_sinks::at_word_boundary;
         use super::*;
 
         /// What a listed function does with text a peer chose or a human typed.
@@ -1416,74 +1546,74 @@ mod tests {
         /// be respelled, so none of them may hand its text to `out_text`, `err_text` or
         /// `render_hints`, which respell every dotted word; an error builder has to quote
         /// through `QuotingError::wrap` or `NoticeText` runs.
-        const SITES: &[(&str, &str, Kind)] = &[
-            ("src/repl/mesh.rs", "pending", Kind::Text),
-            ("src/repl/mesh.rs", "knocks", Kind::Text),
-            ("src/repl/mesh.rs", "render_pending", Kind::Text),
-            ("src/repl/mesh.rs", "pending_entry", Kind::Text),
-            ("src/repl/mesh.rs", "render_question_block", Kind::Text),
-            ("src/repl/mesh.rs", "question_header", Kind::Text),
-            ("src/repl/mesh.rs", "quoted_rows", Kind::Text),
-            ("src/repl/mesh.rs", "answer_footer", Kind::Text),
-            ("src/repl/mesh.rs", "nothing_sent", Kind::Text),
-            ("src/repl/mesh.rs", "pending_clear_clause", Kind::Text),
-            ("src/repl/mesh.rs", "render_knocks", Kind::Text),
-            ("src/repl/mesh.rs", "render_peer_detail", Kind::Text),
-            ("src/repl/mesh.rs", "not_shared_refusal", Kind::Text),
-            ("src/repl/mesh.rs", "send_confirmation", Kind::Text),
-            ("src/repl/mesh.rs", "knock_confirmation", Kind::Text),
-            ("src/repl/mesh.rs", "dismiss_one", Kind::Text),
-            ("src/repl/mesh.rs", "dismiss_all", Kind::Text),
-            ("src/repl/mesh.rs", "dismissed_line", Kind::Text),
-            ("src/repl/mesh.rs", "dismiss_all_row", Kind::Text),
-            ("src/repl/mesh.rs", "dismiss_all_summary", Kind::Text),
-            ("src/repl/mesh.rs", "answered_line", Kind::Text),
-            ("src/repl/mesh.rs", "reply_sent_line", Kind::Text),
-            ("src/repl/mesh.rs", "fetch", Kind::Text),
-            ("src/repl/mesh.rs", "info", Kind::Text),
-            ("src/repl/mesh.rs", "knock", Kind::Text),
-            ("src/repl/mesh.rs", "message", Kind::Text),
-            ("src/repl/mesh.rs", "request", Kind::Text),
-            ("src/repl/mesh.rs", "send_request", Kind::Text),
-            ("src/mesh/knock.rs", "notice", Kind::Text),
-            ("src/mesh/fetch.rs", "not_shared_sentence", Kind::Text),
-            ("src/repl/mesh.rs", "resolve_pending_id", Kind::Error),
-            ("src/repl/mesh.rs", "whole_id_refusal", Kind::Error),
-            ("src/repl/mesh.rs", "quoted_peer_side", Kind::Error),
-            ("src/repl/mesh.rs", "quoted_status_failure", Kind::Error),
-            ("src/repl/mesh.rs", "quoted_send_failure", Kind::Error),
-            ("src/repl/mesh.rs", "quoted_access_failure", Kind::Error),
-            ("src/repl/mesh.rs", "quoted_fetch_failure", Kind::Error),
-            ("src/repl/mesh.rs", "no_open_access_request", Kind::Error),
-            ("src/repl/mesh.rs", "no_open_question", Kind::Error),
-            ("src/repl/mesh.rs", "asked_by_this_node", Kind::Error),
-            ("src/repl/mesh.rs", "resolve_hash", Kind::Error),
-            ("src/repl/mesh.rs", "invalid_path_refusal", Kind::Error),
-            ("src/repl/mesh.rs", "too_large_refusal", Kind::Error),
-            ("src/repl/mesh.rs", "undelivered_refusal", Kind::Error),
-            ("src/mesh/pending.rs", "access_not_a_question", Kind::Error),
+        const SITES: &[(Module, &str, Kind)] = &[
+            (Module::ReplMesh, "pending", Kind::Text),
+            (Module::ReplMesh, "knocks", Kind::Text),
+            (Module::ReplMesh, "render_pending", Kind::Text),
+            (Module::ReplMesh, "pending_entry", Kind::Text),
+            (Module::ReplMesh, "render_question_block", Kind::Text),
+            (Module::ReplMesh, "question_header", Kind::Text),
+            (Module::ReplMesh, "quoted_rows", Kind::Text),
+            (Module::ReplMesh, "answer_footer", Kind::Text),
+            (Module::ReplMesh, "nothing_sent", Kind::Text),
+            (Module::ReplMesh, "pending_clear_clause", Kind::Text),
+            (Module::ReplMesh, "render_knocks", Kind::Text),
+            (Module::ReplMesh, "render_peer_detail", Kind::Text),
+            (Module::ReplMesh, "not_shared_refusal", Kind::Text),
+            (Module::ReplMesh, "send_confirmation", Kind::Text),
+            (Module::ReplMesh, "knock_confirmation", Kind::Text),
+            (Module::ReplMesh, "dismiss_one", Kind::Text),
+            (Module::ReplMesh, "dismiss_all", Kind::Text),
+            (Module::ReplMesh, "dismissed_line", Kind::Text),
+            (Module::ReplMesh, "dismiss_all_row", Kind::Text),
+            (Module::ReplMesh, "dismiss_all_summary", Kind::Text),
+            (Module::ReplMesh, "answered_line", Kind::Text),
+            (Module::ReplMesh, "reply_sent_line", Kind::Text),
+            (Module::ReplMesh, "fetch", Kind::Text),
+            (Module::ReplMesh, "info", Kind::Text),
+            (Module::ReplMesh, "knock", Kind::Text),
+            (Module::ReplMesh, "message", Kind::Text),
+            (Module::ReplMesh, "request", Kind::Text),
+            (Module::ReplMesh, "send_request", Kind::Text),
+            (Module::MeshKnock, "notice", Kind::Text),
+            (Module::MeshFetch, "not_shared_sentence", Kind::Text),
+            (Module::ReplMesh, "resolve_pending_id", Kind::Error),
+            (Module::ReplMesh, "whole_id_refusal", Kind::Error),
+            (Module::ReplMesh, "quoted_peer_side", Kind::Error),
+            (Module::ReplMesh, "quoted_status_failure", Kind::Error),
+            (Module::ReplMesh, "quoted_send_failure", Kind::Error),
+            (Module::ReplMesh, "quoted_access_failure", Kind::Error),
+            (Module::ReplMesh, "quoted_fetch_failure", Kind::Error),
+            (Module::ReplMesh, "no_open_access_request", Kind::Error),
+            (Module::ReplMesh, "no_open_question", Kind::Error),
+            (Module::ReplMesh, "asked_by_this_node", Kind::Error),
+            (Module::ReplMesh, "resolve_hash", Kind::Error),
+            (Module::ReplMesh, "invalid_path_refusal", Kind::Error),
+            (Module::ReplMesh, "too_large_refusal", Kind::Error),
+            (Module::ReplMesh, "undelivered_refusal", Kind::Error),
+            (Module::MeshPending, "access_not_a_question", Kind::Error),
             (
-                "src/mesh/pending.rs",
+                Module::MeshPending,
                 "question_not_an_access_request",
                 Kind::Error,
             ),
-            ("src/mesh/node.rs", "open_question", Kind::Error),
-            ("src/mesh/node.rs", "runtime_to_answer", Kind::Error),
-            ("src/mesh/node.rs", "already_closed", Kind::Error),
-            ("src/mesh/node.rs", "dismiss_held_by_envoy", Kind::Error),
-            ("src/mesh/node.rs", "answer_held_by_envoy", Kind::Error),
-            ("src/mesh/node.rs", "refuse_held_by_envoy", Kind::Error),
-            ("src/mesh/node.rs", "decline_not_told", Kind::Error),
-            ("src/mesh/node.rs", "dismiss_inbound", Kind::Error),
-            ("src/mesh/access.rs", "pending", Kind::Error),
-            ("src/mesh/access.rs", "standing_shares", Kind::Error),
-            ("src/mesh/access.rs", "standing_write_failed", Kind::Error),
-            ("src/mesh/access.rs", "grant_once", Kind::Error),
-            ("src/mesh/access.rs", "put_back", Kind::Error),
-            ("src/mesh/access.rs", "revoke_failed", Kind::Error),
-            ("src/mesh/access.rs", "no_share_root", Kind::Error),
-            ("src/mesh/shares.rs", "refused_at_load", Kind::Error),
-            ("src/mesh/shares.rs", "quoted_share_write", Kind::Error),
+            (Module::MeshNode, "open_question", Kind::Error),
+            (Module::MeshNode, "runtime_to_answer", Kind::Error),
+            (Module::MeshNode, "already_closed", Kind::Error),
+            (Module::MeshNode, "dismiss_held_by_envoy", Kind::Error),
+            (Module::MeshNode, "answer_held_by_envoy", Kind::Error),
+            (Module::MeshNode, "refuse_held_by_envoy", Kind::Error),
+            (Module::MeshNode, "decline_not_told", Kind::Error),
+            (Module::MeshNode, "dismiss_inbound", Kind::Error),
+            (Module::MeshAccess, "pending", Kind::Error),
+            (Module::MeshAccess, "standing_shares", Kind::Error),
+            (Module::MeshAccess, "standing_write_failed", Kind::Error),
+            (Module::MeshAccess, "grant_once", Kind::Error),
+            (Module::MeshAccess, "put_back", Kind::Error),
+            (Module::MeshAccess, "revoke_failed", Kind::Error),
+            (Module::MeshAccess, "no_share_root", Kind::Error),
+            (Module::MeshShares, "refused_at_load", Kind::Error),
+            (Module::MeshShares, "quoted_share_write", Kind::Error),
         ];
 
         /// Calls that respell every dotted word in the text they are given.
@@ -1549,36 +1679,6 @@ mod tests {
             found
         }
 
-        /// The code of every function named `name` in `source` outside its test modules,
-        /// a free function or a method one level into an `impl`, from its opening line to
-        /// its closing brace, comment lines left out.
-        fn bodies(source: &str, name: &str) -> Vec<String> {
-            let mut found = Vec::new();
-            let mut open: Option<(usize, String)> = None;
-            for line in lines_outside_test_modules(source) {
-                let code = line.trim_start();
-                let indent = line.len() - code.len();
-                if code.starts_with("//") {
-                    continue;
-                }
-                match open.as_mut() {
-                    Some((at, body)) => {
-                        body.push_str(code);
-                        body.push('\n');
-                        if indent == *at && code.starts_with('}') {
-                            found.push(std::mem::take(body));
-                            open = None;
-                        }
-                    }
-                    None if (indent == 0 || indent == 4) && fn_name(code) == Some(name) => {
-                        open = Some((indent, format!("{code}\n")));
-                    }
-                    None => {}
-                }
-            }
-            found
-        }
-
         /// Whether the body of `name` routes its error through another error builder
         /// listed here, as a dispatcher that picks which refusal to quote does.
         fn hands_to_an_error_site(body: &str, name: &str) -> bool {
@@ -1589,93 +1689,112 @@ mod tests {
             })
         }
 
-        /// What is wrong with `name` in `source` for its kind, one line per fault.
-        fn faults(path: &str, source: &str, name: &str, kind: Kind) -> Vec<String> {
-            let found = bodies(source, name);
-            if found.is_empty() {
-                return vec![format!(
-                    "{path}: `{name}` is gone; list the function that now builds its text"
-                )];
-            }
+        /// What is wrong with `name` in `module` of the crate at `root` for its kind, one
+        /// line per fault: the faults of its production body, or the error when the module
+        /// does not define it exactly once.
+        fn site_faults(root: &Path, module: Module, name: &str, kind: Kind) -> Vec<String> {
+            let function = match resolve(root, module, name) {
+                Ok(function) => function,
+                Err(error) => {
+                    return vec![format!(
+                        "{error}; list the one function that now builds its text"
+                    )];
+                }
+            };
+            let at = format!(
+                "{}:{}",
+                source_scan::relative_to(root, &function.path),
+                function.line
+            );
+            let body = function.text.as_str();
             let mut faults = Vec::new();
-            for body in &found {
-                for call in RESPELLERS {
-                    if at_word_boundary(body, call).next().is_some() {
-                        faults.push(format!(
-                            "{path}: `{name}` calls `{call}`, which respells the peer's words"
-                        ));
-                    }
-                }
-                let quotes = body.contains("QuotingError::wrap")
-                    || body.contains("NoticeText")
-                    || hands_to_an_error_site(body, name);
-                if kind == Kind::Error && !quotes {
+            for call in RESPELLERS {
+                if at_word_boundary(body, call).next().is_some() {
                     faults.push(format!(
-                        "{path}: `{name}` builds its error without QuotingError::wrap or NoticeText runs"
+                        "{at}: `{name}` calls `{call}`, which respells the peer's words"
                     ));
                 }
-                for slot in framed_peer_slots(body) {
-                    faults.push(format!(
-                        "{path}: `{name}` fills the template slot `{slot}` from its frames, which respell it; pass it among the quoted values"
-                    ));
-                }
+            }
+            let quotes = body.contains("QuotingError::wrap")
+                || body.contains("NoticeText")
+                || hands_to_an_error_site(body, name);
+            if kind == Kind::Error && !quotes {
+                faults.push(format!(
+                    "{at}: `{name}` builds its error without QuotingError::wrap or NoticeText runs"
+                ));
+            }
+            for slot in framed_peer_slots(body) {
+                faults.push(format!(
+                    "{at}: `{name}` fills the template slot `{slot}` from its frames, which respell it; pass it among the quoted values"
+                ));
             }
             faults
         }
 
         #[test]
         fn the_site_checker_flags_a_reverted_body_and_a_lost_name() {
+            let tmp = crate::mesh::test_support::TempDir::new("pins-site-checker");
+            let repl = tmp.path.join("src").join("repl");
+            std::fs::create_dir_all(&repl).unwrap();
+            let faults = |source: &str, name: &str, kind: Kind| {
+                std::fs::write(repl.join("mesh.rs"), source).unwrap();
+                site_faults(&tmp.path, Module::ReplMesh, name, kind)
+            };
             let reverted_error = "fn no_open_question(id: &str) -> anyhow::Error {\n    anyhow!(format!(\"No open question has id {id}.\"))\n}\n";
             assert_eq!(
-                faults("f.rs", reverted_error, "no_open_question", Kind::Error).len(),
+                faults(reverted_error, "no_open_question", Kind::Error).len(),
                 1
             );
             let reverted_bail = "fn asked_by_this_node(id: &str) -> Result<()> {\n    bail!(format!(\"{id} was asked by this node.\"))\n}\n";
             assert_eq!(
-                faults("f.rs", reverted_bail, "asked_by_this_node", Kind::Error).len(),
+                faults(reverted_bail, "asked_by_this_node", Kind::Error).len(),
                 1
             );
             let printed = "fn knocks(ctx: &Ctx) -> Result<()> {\n    out_text(&format!(\"{}\", render_knocks()));\n    Ok(())\n}\n";
-            assert_eq!(faults("f.rs", printed, "knocks", Kind::Text).len(), 1);
+            assert_eq!(faults(printed, "knocks", Kind::Text).len(), 1);
             let respelled = "impl Slot {\n    fn pending(&self) -> Result<()> {\n        bail!(\"{}\", live_prefix().render_hints(&text));\n    }\n}\n";
-            assert_eq!(faults("f.rs", respelled, "pending", Kind::Error).len(), 2);
+            assert_eq!(faults(respelled, "pending", Kind::Error).len(), 2);
+            assert_eq!(faults(printed, "render_knocks", Kind::Text).len(), 1);
+            let twice = "fn knocks() {}\nimpl Slot {\n    fn knocks(&self) {}\n}\n";
             assert_eq!(
-                faults("f.rs", printed, "render_knocks", Kind::Text).len(),
-                1
+                faults(twice, "knocks", Kind::Text),
+                [
+                    "src/repl/mesh: `fn knocks` is defined 2 times: src/repl/mesh.rs:1, src/repl/mesh.rs:3; list the one function that now builds its text"
+                ]
             );
 
             let quoted = "fn no_open_question(id: &str) -> anyhow::Error {\n    // out_text( is not called here\n    QuotingError::wrap(NoticeText::default().peer(id))\n}\n";
-            assert!(faults("f.rs", quoted, "no_open_question", Kind::Error).is_empty());
+            assert!(faults(quoted, "no_open_question", Kind::Error).is_empty());
             let printed_path = "fn knocks(ctx: &Ctx) -> Result<()> {\n    out_path_text(&render_knocks().render(live_prefix()));\n    Ok(())\n}\n";
-            assert!(faults("f.rs", printed_path, "knocks", Kind::Text).is_empty());
+            assert!(faults(printed_path, "knocks", Kind::Text).is_empty());
             let in_tests = "#[cfg(test)]\nmod tests {\n    fn knocks() {\n        out_text(\"x\");\n    }\n}\n";
-            assert_eq!(faults("f.rs", in_tests, "knocks", Kind::Text).len(), 1);
+            assert_eq!(faults(in_tests, "knocks", Kind::Text).len(), 1);
 
             let framed_id = "fn answered_line(id: &str) -> NoticeText {\n    NoticeText::from_template(\"Answered {id}, (\\\"{peer}\\\").\", &[(\"peer\", p), (\"id\", short(id))], &[])\n}\n";
             assert_eq!(
-                faults("f.rs", framed_id, "answered_line", Kind::Text),
+                faults(framed_id, "answered_line", Kind::Text),
                 [
-                    "f.rs: `answered_line` fills the template slot `id` from its frames, which respell it; pass it among the quoted values"
+                    "src/repl/mesh.rs:1: `answered_line` fills the template slot `id` from its frames, which respell it; pass it among the quoted values"
                 ]
             );
             let framed_by_variable = "fn dismissed_line(id: &str, name: &str) -> NoticeText {\n    NoticeText::from_template(\n        template,\n        &[(\"name\", name)],\n        &[(\"id\", id)],\n    )\n}\n";
             assert_eq!(
-                faults("f.rs", framed_by_variable, "dismissed_line", Kind::Text).len(),
+                faults(framed_by_variable, "dismissed_line", Kind::Text).len(),
                 1
             );
             let quoted_slots = "fn dismissed_line(id: &str, name: &str) -> NoticeText {\n    NoticeText::from_template(\n        template,\n        &[(\"declined\", HUMAN_DECLINED)],\n        &[(\"id\", id), (\"name\", name)],\n    )\n}\n";
-            assert!(faults("f.rs", quoted_slots, "dismissed_line", Kind::Text).is_empty());
+            assert!(faults(quoted_slots, "dismissed_line", Kind::Text).is_empty());
         }
 
         /// A peer's `.vault` or `.mesh trust x` reads as the peer wrote it under every
-        /// prefix, so each listed function keeps building its text as runs.
+        /// prefix, so each listed function keeps building its text as runs. Each is found
+        /// by name anywhere in its module, and a name its module defines twice fails.
         #[test]
         fn peer_text_never_reaches_a_respelling_call() {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));
             let mut faults_found = Vec::new();
-            for (path, name, kind) in SITES {
-                let source = std::fs::read_to_string(root.join(path)).unwrap();
-                faults_found.extend(faults(path, &source, name, *kind));
+            for (module, name, kind) in SITES {
+                faults_found.extend(site_faults(root, *module, name, *kind));
             }
             assert!(
                 faults_found.is_empty(),
@@ -1697,11 +1816,10 @@ mod tests {
     /// identifier, so `.coyote_password` and `.coyote-case-probe` are other names.
     #[test]
     fn only_the_paths_helper_spells_the_workspace_config_dir_name() {
-        // Assembled at runtime so the scan does not match this test's own text.
-        let constant = ["WORKSPACE_", "COYOTE_DIR_NAME"].concat();
-        let name = [".coy", "ote"].concat();
+        let constant = "WORKSPACE_COYOTE_DIR_NAME";
+        let name = ".coyote";
         let spells_the_name = |line: &str| {
-            line.match_indices(&name).any(|(at, _)| {
+            line.match_indices(name).any(|(at, _)| {
                 // The name is a whole word: whatever precedes it is not part of an
                 // identifier, and neither is whatever follows, so `.coyote_password` and
                 // `.coyote-case-probe` are other names while `\.coyote\` and `=.coyote` are
@@ -1717,43 +1835,31 @@ mod tests {
                         .is_some_and(part_of_a_word)
             })
         };
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let files = rust_source_files(root).unwrap();
-        let test_modules: HashSet<String> = files
-            .iter()
-            .flat_map(|(_, source)| {
-                source
-                    .lines()
-                    .zip(source.lines().skip(1))
-                    .filter_map(|(attribute, item)| {
-                        (attribute.trim() == "#[cfg(test)]")
-                            .then(|| item.trim().trim_start_matches("pub(crate) "))
-                            .and_then(|item| item.strip_prefix("mod "))
-                            .and_then(|item| item.strip_suffix(';'))
-                            .map(str::to_string)
-                    })
-            })
-            .collect();
-        let is_test_file = |path: &str| {
-            path.split('/')
-                .any(|part| test_modules.contains(part.strip_suffix(".rs").unwrap_or(part)))
+        let defines_the_constant = |path: &str, line: &str| {
+            path == "src/config/mod.rs"
+                && line
+                    .trim_start()
+                    .starts_with(&format!("pub(crate) const {constant}"))
         };
-        let scan = |path: &str, source: &str| -> Vec<String> {
-            if path == "src/config/paths.rs" || is_test_file(path) {
+        let scan = |path: &str, lines: &[String]| -> Vec<String> {
+            if path == "src/config/paths.rs" {
                 return Vec::new();
             }
-            lines_outside_test_modules(source)
+            lines
                 .iter()
                 .enumerate()
                 .filter(|(_, line)| {
-                    let defines_the_constant = path == "src/config/mod.rs"
-                        && line
-                            .trim_start()
-                            .starts_with(&format!("pub(crate) const {constant}"));
-                    !defines_the_constant && (line.contains(&constant) || spells_the_name(line))
+                    !defines_the_constant(path, line)
+                        && (line.contains(constant) || spells_the_name(line))
                 })
                 .map(|(index, line)| format!("{path}:{}: {}", index + 1, line.trim()))
                 .collect()
+        };
+        let fixture = |source: &str| {
+            scan(
+                "src/fixture.rs",
+                &source_scan::production_lines_with_docs(source),
+            )
         };
         for red in [
             format!(
@@ -1769,7 +1875,7 @@ mod tests {
             format!("let entry = \"target/\\n{name}/memory/\\n\";\n"),
             format!("/// e.g. COYOTE_WORKSPACE_CONFIG_DIR={name}\n"),
         ] {
-            let control = scan("src/fixture.rs", &red);
+            let control = fixture(&red);
             assert_eq!(
                 control.len(),
                 1,
@@ -1781,16 +1887,39 @@ mod tests {
             format!("let file = home.join(\"{name}_password\");\n"),
             format!("// a {name} comment is not help\n"),
         ] {
-            let control = scan("src/fixture.rs", &green);
+            let control = fixture(&green);
             assert!(
                 control.is_empty(),
                 "the scan goes red on {green:?}: {control:?}"
             );
         }
-        let hits: Vec<String> = files
-            .iter()
-            .flat_map(|(path, source)| scan(path, source))
-            .collect();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut hits, mut definitions, mut doc_lines) = (Vec::new(), 0, 0);
+        for path in source_scan::rust_files(&[&root.join("src")]) {
+            if source_scan::is_test_file(&path) {
+                continue;
+            }
+            let shown = source_scan::crate_relative(&path);
+            let source = std::fs::read_to_string(&path).unwrap();
+            let lines = source_scan::production_lines_with_docs(&source);
+            definitions += lines
+                .iter()
+                .filter(|line| defines_the_constant(&shown, line))
+                .count();
+            doc_lines += lines
+                .iter()
+                .filter(|line| line.trim_start().starts_with("///"))
+                .count();
+            hits.extend(scan(&shown, &lines));
+        }
+        assert_eq!(
+            definitions, 1,
+            "the scan reaches the constant's one definition, in src/config/mod.rs"
+        );
+        assert!(
+            doc_lines > 1000,
+            "the scan reaches doc comments, which render as rustdoc and clap help: {doc_lines} read"
+        );
         assert!(
             hits.is_empty(),
             "spell the workspace config directory through paths::workspace_config_dir_name \
@@ -1833,44 +1962,46 @@ mod tests {
     /// sends, and the test listener that stands in for the node registers its paths the
     /// same way. The adapter sends nothing itself: a settled reply is handed back for the
     /// library to send under that same flag, so there is no second send site to keep in
-    /// step.
+    /// step. Each module is read whole, test code included and comments left out.
     #[test]
     fn every_response_resource_is_sent_with_compression_on() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let files = rust_source_files(root).unwrap();
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         // Whitespace and the commas before a closing parenthesis go, so the needles hold
         // whichever way rustfmt lays an argument list out.
-        let flattened = |name: &str| -> String {
-            let (_, source) = files
+        let flattened = |dir: &Path, name: &str| -> String {
+            source_scan::module_files(dir, name)
                 .iter()
-                .find(|(path, _)| path == name)
-                .unwrap_or_else(|| panic!("{name} is not under src"));
-            source
+                .flat_map(|path| source_scan::code(path))
+                .collect::<Vec<_>>()
+                .join("\n")
                 .split_whitespace()
                 .collect::<String>()
                 .replace(",)", ")")
         };
-        for (name, adapter) in [
-            ("src/mesh/node.rs", "request_handler"),
-            ("src/mesh/test_support/mod.rs", "adapter"),
-        ] {
-            let source = flattened(name);
+        for (name, adapter) in [("node", "request_handler"), ("test_support", "adapter")] {
+            let source = flattened(&mesh, name);
             let registration =
                 format!(".register_request_handler(path,{adapter}.clone(),RequestAllow::All,true)");
             assert_eq!(
                 source.matches(".register_request_handler(").count(),
                 1,
-                "{name} registers request paths at one site"
+                "src/mesh/{name} registers request paths at one site"
             );
             assert!(
                 source.contains(&registration),
-                "{registration} is not in {name}"
+                "{registration} is not in src/mesh/{name}"
             );
         }
-        let handler = flattened("src/mesh/request/handler.rs");
+        let handler = flattened(&mesh.join("request"), "handler");
+        assert!(
+            handler.contains("implLibraryHandler{"),
+            "the scan does not reach the library handler"
+        );
         assert!(
             !handler.contains("Transport") && !handler.contains(".send_"),
-            "handler.rs reaches the transport or sends something itself; the adapter can only hand a value back for the library to send"
+            "src/mesh/request/handler reaches the transport or sends something itself; the adapter can only hand a value back for the library to send"
         );
     }
 }

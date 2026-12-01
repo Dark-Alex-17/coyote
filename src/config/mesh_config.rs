@@ -2383,7 +2383,14 @@ mod tests {
 
     #[test]
     fn mesh_config_has_no_platform_conditional_code() {
-        let source = include_str!("mesh_config.rs");
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("config");
+        let production = crate::source_scan::module_text(&config, "mesh_config");
+        assert!(
+            production.contains("pub struct MeshConfig {"),
+            "the scan does not reach the MeshConfig declaration"
+        );
         for marker in [
             "cfg(target_os",
             "cfg(unix",
@@ -2391,8 +2398,11 @@ mod tests {
             "cfg!(",
             "target_family",
         ] {
-            let occurrences = source.matches(marker).count();
-            assert_eq!(occurrences, 1, "{marker} appears outside this test");
+            assert_eq!(
+                production.matches(marker).count(),
+                0,
+                "the mesh_config module's production code must be platform-neutral, but it spells {marker}"
+            );
         }
     }
 }

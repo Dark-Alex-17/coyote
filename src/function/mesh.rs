@@ -3890,7 +3890,7 @@ mod tests {
                         .iter()
                         .any(|line| line.contains("mesh_tools_available(")),
                     "{}:{} appends the mesh tools without the predicate:\n{}",
-                    path.display(),
+                    source_scan::crate_relative(&path),
                     index + 1,
                     preceding.join("\n")
                 );
@@ -3900,11 +3900,7 @@ mod tests {
             sites >= 4,
             "expected at least four append sites, found {sites}"
         );
-        let agents = source_scan::module_files(&src.join("function"), "agents")
-            .iter()
-            .flat_map(|path| source_scan::production_code(path))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let agents = source_scan::module_text(&src.join("function"), "agents");
         assert!(
             agents.contains("append_mcp_meta_functions("),
             "the scan does not reach the spawned child's function assembly"

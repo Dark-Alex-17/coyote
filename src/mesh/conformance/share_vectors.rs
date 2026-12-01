@@ -1141,21 +1141,14 @@ fn the_module_never_reads_the_current_directory() -> Result<(), String> {
     let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("mesh");
-    let production = source_scan::module_files(&mesh, "shares")
-        .iter()
-        .flat_map(|path| source_scan::production_code(path))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let production = source_scan::module_text(&mesh, "shares");
     ensure(
         production.contains("impl ShareSet"),
         "the scan does not reach the ShareSet implementation",
     )?;
-    for needle in [
-        ["current", "_dir"].concat(),
-        ["workspace_config", "_dir()"].concat(),
-    ] {
+    for needle in ["current_dir", "workspace_config_dir()"] {
         ensure(
-            !production.contains(&needle),
+            !production.contains(needle),
             format!("production code uses {needle}"),
         )?;
     }
