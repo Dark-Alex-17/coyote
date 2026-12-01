@@ -821,6 +821,7 @@ enum PeerFileParse {
     Corrupt(String),
 }
 
+/// `Version` for a table the caller refuses; `Corrupt` for one it sets aside or replaces.
 fn parse_peer_file(bytes: &[u8]) -> Result<Vec<PeerRecord>, PeerFileParse> {
     let file: PeerTableFile = PEER_TABLE_STORE
         .decode_versioned(bytes, Format::Json)
@@ -1034,10 +1035,9 @@ mod public_key_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{TempDir, siblings_of, t_epoch};
+    use super::super::test_support::{TempDir, siblings_of, t_epoch, warning_naming};
     use super::*;
     use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
-    use crate::mesh::schema::unversioned_cause;
     use crate::testing::{install_log_collector, warn_snapshot};
 
     fn sighting(hash: &str, name: Option<&str>) -> PeerSighting {
@@ -2181,24 +2181,6 @@ mod tests {
         );
     }
 
-    /// A table of another version that appeared on disk after this node loaded its own
-    /// is refused on write and left as it is.
-    #[test]
-    fn persist_refuses_to_overwrite_a_table_of_another_version() {
-        let (table, _tmp) = table("peers-persist-version");
-        let t0 = SystemTime::now();
-        table.observe(sighting("aa", None), t0);
-        let mut newer = file_of(Vec::new());
-        newer["version"] = serde_json::json!(PEER_TABLE_VERSION + 1);
-        let bytes = serde_json::to_vec(&newer).unwrap();
-        fs::create_dir_all(table.path.parent().unwrap()).unwrap();
-        fs::write(&table.path, &bytes).unwrap();
-
-        let err = table.persist_if_dirty().unwrap_err().to_string();
-        assert!(err.contains("upgrade Coyote"), "{err}");
-        assert_eq!(fs::read(&table.path).unwrap(), bytes);
-    }
-
     #[test]
     fn load_of_missing_file_is_empty_and_creates_nothing() {
         let tmp = TempDir::new("peers-missing");
@@ -2213,95 +2195,6 @@ mod tests {
         let written: PeerTableFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(written.version, PEER_TABLE_VERSION);
         assert_eq!(written.peers, Vec::new());
-    }
-
-    /// `bytes` is what a previous unclean run left behind; the load must warn naming the
-    /// path with `what`, keep the bytes at `peers.json.corrupt` and start empty.
-    fn assert_corrupt_file_is_set_aside(tag: &str, bytes: &[u8], what: &str) {
-        install_log_collector();
-        let tmp = TempDir::new(tag);
-        let path = tmp.path.join("peers.json");
-        let aside = tmp.path.join("peers.json.corrupt");
-        fs::write(&path, bytes).unwrap();
-        fs::write(&aside, "older corrupt copy").unwrap();
-
-        let table = PeerTable::load(path.clone(), SystemTime::now())
-            .expect("a corrupt table must not block the load");
-
-        assert!(table.snapshot().is_empty());
-        assert!(!path.exists(), "the corrupt file must be moved aside");
-        assert_eq!(
-            fs::read(&aside).unwrap(),
-            bytes,
-            "the corrupt bytes must survive at peers.json.corrupt"
-        );
-        let path_text = path.display().to_string();
-        let warns = warn_snapshot();
-        assert!(
-            warns.iter().any(|message| message.contains(&path_text)
-                && message.contains(what)
-                && message.contains(&aside.display().to_string())),
-            "no warning names {path_text}; captured: {warns:#?}"
-        );
-    }
-
-    #[test]
-    fn load_sets_aside_garbage_file_and_starts_empty() {
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-garbage",
-            b"{not json",
-            &unversioned_cause(PEER_TABLE_VERSION),
-        );
-    }
-
-    #[test]
-    fn load_sets_aside_empty_file_and_starts_empty() {
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-empty",
-            b"",
-            &unversioned_cause(PEER_TABLE_VERSION),
-        );
-    }
-
-    /// A table written before the file carried a version is a bare array: its shape is
-    /// unknown to this build, so it is set aside like any other unreadable file.
-    #[test]
-    fn load_sets_aside_an_unversioned_table_and_starts_empty() {
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let bare = serde_json::to_vec(&vec![record("aa", 1, t0)]).unwrap();
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unversioned",
-            &bare,
-            &unversioned_cause(PEER_TABLE_VERSION),
-        );
-    }
-
-    #[test]
-    fn load_sets_aside_a_current_table_with_an_unknown_field() {
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let cause = format!("is not a version-{PEER_TABLE_VERSION} table of heard sessions");
-        let mut file = file_of(vec![record("aa", 1, t0)]);
-        file["peers"][0]["later"] = serde_json::json!(true);
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unknown-field",
-            &serde_json::to_vec(&file).unwrap(),
-            &cause,
-        );
-        let mut file = file_of(vec![record("aa", 1, t0)]);
-        file["later"] = serde_json::json!(true);
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unknown-envelope-field",
-            &serde_json::to_vec(&file).unwrap(),
-            &cause,
-        );
-        let mut file = file_of(vec![record("aa", 1, t0)]);
-        file["peers"][0]["compatibility"] =
-            serde_json::json!({"incompatible": {"found": 2, "later": 1}});
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unknown-compatibility-field",
-            &serde_json::to_vec(&file).unwrap(),
-            &cause,
-        );
     }
 
     #[test]
@@ -2349,16 +2242,6 @@ mod tests {
         assert!(!tmp.path.join("peers.json.corrupt").exists());
     }
 
-    #[test]
-    fn load_refuses_a_newer_table_version_naming_the_path() {
-        assert_version_is_refused("peers-newer", PEER_TABLE_VERSION + 1, "upgrade Coyote");
-    }
-
-    #[test]
-    fn load_refuses_a_pre_baseline_table_version_as_having_no_migration() {
-        assert_version_is_refused("peers-older", 0, "no migration");
-    }
-
     /// A well-formed version-1 `peers.json` (its destination hashes derived from the
     /// pre-SCOPE application name) is refused with a clear message, not loaded as an
     /// empty table.
@@ -2372,35 +2255,19 @@ mod tests {
     }
 
     /// The whole warning a load of `bytes` sets the file aside with, `{path}` standing for
-    /// the table's path and `{aside}` for where it was moved.
+    /// the table's path and `{aside}` for where it was moved, over any earlier copy there.
     fn set_aside_warning(tag: &str, bytes: &[u8]) -> String {
         install_log_collector();
         let tmp = TempDir::new(tag);
         let path = tmp.path.join("peers.json");
+        let aside = tmp.path.join("peers.json.corrupt");
         fs::write(&path, bytes).unwrap();
+        fs::write(&aside, "older corrupt copy").unwrap();
         let table = PeerTable::load(path.clone(), SystemTime::now()).unwrap();
         assert!(table.snapshot().is_empty());
-        assert_eq!(
-            fs::read(tmp.path.join("peers.json.corrupt")).unwrap(),
-            bytes
-        );
-        warning_naming(&path)
-    }
-
-    fn warning_naming(path: &Path) -> String {
-        let path_text = path.display().to_string();
-        let start = format!("Mesh peer table '{path_text}' ");
-        let warns = warn_snapshot();
-        let warning = warns
-            .iter()
-            .find(|line| line.starts_with(&start))
-            .unwrap_or_else(|| panic!("no warning names {path_text}: {warns:#?}"));
-        warning
-            .replace(
-                &path.with_extension("json.corrupt").display().to_string(),
-                "{aside}",
-            )
-            .replace(&path_text, "{path}")
+        assert!(!path.exists(), "the unusable file is moved aside");
+        assert_eq!(fs::read(&aside).unwrap(), bytes);
+        warning_naming("Mesh peer table", &path)
     }
 
     fn set_aside_text(what: &str) -> String {
@@ -2439,6 +2306,41 @@ mod tests {
                 "is not a version-2 table of heard sessions: unknown field `later`, expected `version` or `peers` at line 1 column 35"
             )
         );
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let bare = serde_json::to_vec(&vec![record("aa", 1, t0)]).unwrap();
+        let mut row_field = file_of(vec![record("aa", 1, t0)]);
+        row_field["peers"][0]["later"] = serde_json::json!(true);
+        let mut compatibility_field = file_of(vec![record("aa", 1, t0)]);
+        compatibility_field["peers"][0]["compatibility"] =
+            serde_json::json!({"incompatible": {"found": 2, "later": 1}});
+        let said: Vec<String> = [
+            ("peers-full-bare-rows", bare),
+            (
+                "peers-full-unknown-row-field",
+                serde_json::to_vec(&row_field).unwrap(),
+            ),
+            (
+                "peers-full-unknown-compatibility-field",
+                serde_json::to_vec(&compatibility_field).unwrap(),
+            ),
+        ]
+        .iter()
+        .map(|(tag, bytes)| set_aside_warning(tag, bytes))
+        .collect();
+        assert_eq!(
+            said,
+            [
+                set_aside_text(&format!(
+                    "{unversioned}: invalid type: map, expected u64 at line 1 column 1"
+                )),
+                set_aside_text(
+                    "is not a version-2 table of heard sessions: unknown field `later`, expected one of `destination_hash`, `identity_hash`, `name_hash`, `public_key`, `display_name`, `protocol_version`, `compatibility`, `hops`, `first_seen`, `last_seen`, `left_at`, `served_instances` at line 1 column 318"
+                ),
+                set_aside_text(
+                    "is not a version-2 table of heard sessions: unknown field `later`, expected `found` at line 1 column 202"
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -2454,8 +2356,41 @@ mod tests {
         assert!(table.snapshot().is_empty());
         assert!(tmp.path.join("peers.json.corrupt").is_dir());
         assert_eq!(
-            warning_naming(&path),
+            warning_naming("Mesh peer table", &path),
             set_aside_text(&format!("could not be read: {cause}"))
+        );
+    }
+
+    /// A rename that fails leaves the file where it was, warned about, and the table
+    /// still starts empty.
+    #[test]
+    fn a_failed_move_aside_warning_reads_in_full() {
+        install_log_collector();
+        let tmp = TempDir::new("peers-full-stuck");
+        let path = tmp.path.join("peers.json");
+        let aside = tmp.path.join("peers.json.corrupt");
+        fs::create_dir_all(aside.join("occupied")).unwrap();
+        let probe = tmp.path.join("probe");
+        fs::write(&probe, b"").unwrap();
+        let cause = fs::rename(&probe, &aside)
+            .expect_err("renaming a file onto a non-empty directory must fail");
+        fs::write(&path, b"{not json").unwrap();
+
+        let table = PeerTable::load(path.clone(), SystemTime::now()).unwrap();
+
+        assert!(table.snapshot().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+        assert_eq!(
+            warning_naming("Mesh peer table", &path),
+            set_aside_text(
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 2: key must be a string at line 1 column 2"
+            )
+        );
+        assert_eq!(
+            warning_naming("Failed to move the unusable mesh peer table", &path),
+            format!(
+                "Failed to move the unusable mesh peer table '{{path}}' to '{{aside}}': {cause}"
+            )
         );
     }
 
@@ -2467,10 +2402,15 @@ mod tests {
                 1,
                 "It predates this layout and no migration exists for versions before 2.",
             ),
+            (
+                0,
+                "It predates this layout and no migration exists for versions before 2.",
+            ),
         ] {
             let tmp = TempDir::new("peers-full-version");
             let path = tmp.path.join("peers.json");
-            fs::write(&path, format!("{{\"version\": {found}, \"peers\": []}}")).unwrap();
+            let bytes = format!("{{\"version\": {found}, \"peers\": []}}");
+            fs::write(&path, &bytes).unwrap();
 
             let err = match PeerTable::load(path.clone(), SystemTime::now()) {
                 Ok(_) => panic!("a version {found} table must be refused"),
@@ -2484,6 +2424,12 @@ mod tests {
                     path.display()
                 )
             );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                bytes,
+                "a refused file is left as it was"
+            );
+            assert!(!tmp.path.join("peers.json.corrupt").exists());
         }
     }
 
@@ -2520,7 +2466,8 @@ mod tests {
         let (table, _tmp) = table("peers-persist-version-full");
         table.observe(sighting("aa", None), SystemTime::now());
         fs::create_dir_all(table.path.parent().unwrap()).unwrap();
-        fs::write(&table.path, b"{\"version\": 3, \"peers\": []}").unwrap();
+        let bytes = b"{\"version\": 3, \"peers\": []}";
+        fs::write(&table.path, bytes).unwrap();
 
         let err = table.persist_if_dirty().unwrap_err().to_string();
 
@@ -2531,12 +2478,16 @@ mod tests {
                 table.path.display()
             )
         );
+        assert_eq!(fs::read(&table.path).unwrap(), bytes);
     }
 
     /// The write reads the disk only once it holds the table's lock, so a file another
     /// writer finished while this one waited is what it merges with or refuses.
     #[test]
     fn persist_reads_the_disk_only_once_it_holds_the_lock() {
+        // The writer gives no sign once it waits on the lock, so it is given this long to
+        // get there; a read taken before the lock lands well inside it.
+        const REACH_THE_LOCK: Duration = Duration::from_millis(200);
         let (table, _tmp) = table("peers-persist-lock-order");
         table.observe(sighting("aa", None), SystemTime::now());
         let held = acquire_mesh_lock(
@@ -2553,13 +2504,21 @@ mod tests {
         let written = std::thread::scope(|scope| {
             let writer = scope.spawn(|| table.persist_if_dirty());
             starting.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(REACH_THE_LOCK);
+            assert!(
+                !writer.is_finished(),
+                "the writer returned within {REACH_THE_LOCK:?} while the lock was held"
+            );
             fs::write(&table.path, newer).unwrap();
             drop(held);
             writer.join().unwrap()
         });
 
-        let err = written.expect_err("the file written under the held lock is read and refused");
+        let Err(err) = written else {
+            panic!(
+                "the version 3 file written {REACH_THE_LOCK:?} into the writer's wait, under the held lock, was not read and refused"
+            );
+        };
         assert!(err.to_string().contains("upgrade Coyote"), "{err}");
         assert_eq!(fs::read(&table.path).unwrap(), newer);
     }

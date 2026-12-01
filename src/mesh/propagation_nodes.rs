@@ -597,6 +597,7 @@ impl ConfiguredPropagationNodes {
     }
 }
 
+/// `Version` for a table the caller refuses; `Corrupt` for one it sets aside.
 fn parse_node_file(bytes: &[u8]) -> Result<Vec<StoredNode>, NodeFileParse> {
     let file: PropagationNodeFile = PROPAGATION_NODE_TABLE_STORE
         .decode_versioned(bytes, Format::Json)
@@ -639,7 +640,7 @@ fn set_aside_corrupt(path: &Path, what_happened: String) -> Vec<StoredNode> {
 
 #[cfg(test)]
 mod persisted_table_tests {
-    use super::super::test_support::{TempDir, hex, node, t_recent};
+    use super::super::test_support::{TempDir, hex, node, t_recent, warning_naming};
     use super::*;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
@@ -747,93 +748,6 @@ mod persisted_table_tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    #[test]
-    fn another_version_is_refused_and_left_in_place() {
-        let tmp = TempDir::new("pn-table-version");
-        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "version": PROPAGATION_NODE_TABLE_VERSION + 1,
-            "nodes": [],
-        }))
-        .unwrap();
-        fs::write(path_in(&tmp), &bytes).unwrap();
-
-        let err = match load_now(&tmp) {
-            Ok(_) => panic!("a newer table must be refused"),
-            Err(err) => err.to_string(),
-        };
-
-        assert!(err.contains("Mesh propagation node table"), "{err}");
-        assert!(err.contains(&path_in(&tmp).display().to_string()), "{err}");
-        assert!(err.contains("upgrade Coyote"), "{err}");
-        assert!(err.contains("move the file aside"), "{err}");
-        assert_eq!(fs::read(path_in(&tmp)).unwrap(), bytes);
-    }
-
-    #[test]
-    fn an_unreadable_file_is_set_aside_and_the_table_starts_empty() {
-        install_log_collector();
-        let tmp = TempDir::new("pn-table-corrupt");
-        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
-        let aside = path_in(&tmp).with_extension("json.corrupt");
-        for bytes in [
-            b"{not json".to_vec(),
-            serde_json::to_vec(&serde_json::json!({
-                "version": PROPAGATION_NODE_TABLE_VERSION,
-                "nodes": [],
-                "later": true,
-            }))
-            .unwrap(),
-        ] {
-            fs::write(path_in(&tmp), &bytes).unwrap();
-
-            let table = load_now(&tmp).unwrap();
-
-            assert!(table.snapshot().is_empty());
-            assert!(!path_in(&tmp).exists());
-            assert_eq!(fs::read(&aside).unwrap(), bytes);
-        }
-        let start = format!("Mesh propagation node table '{}' ", path_in(&tmp).display());
-        let outcome = format!(
-            ", so it was moved to '{aside}' and the mesh starts with no propagation nodes; they re-appear as they announce. Nothing needs doing; keep '{aside}' for a bug report or delete it.",
-            aside = aside.display()
-        );
-        let warns = warn_snapshot();
-        assert!(
-            warns
-                .iter()
-                .any(|line| line.starts_with(&start) && line.ends_with(&outcome)),
-            "no warning {start:?}...{outcome:?} in {warns:?}"
-        );
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_moved_aside_says_to_move_or_remove_it_by_hand() {
-        install_log_collector();
-        let tmp = TempDir::new("pn-table-stuck");
-        let aside = path_in(&tmp).with_extension("json.corrupt");
-        // A non-empty directory where the set-aside copy goes makes the rename fail.
-        fs::create_dir_all(aside.join("occupied")).unwrap();
-        fs::write(path_in(&tmp), b"{not json").unwrap();
-
-        let table = load_now(&tmp).unwrap();
-
-        assert!(table.snapshot().is_empty());
-        let start = format!("Mesh propagation node table '{}' ", path_in(&tmp).display());
-        let moving = format!(", and moving it to '{}' failed: ", aside.display());
-        let next = format!(
-            ". The mesh starts with no propagation nodes and the next save overwrites the file. Move '{}' aside by hand to keep it for a bug report, or remove it.",
-            path_in(&tmp).display()
-        );
-        let warns = warn_snapshot();
-        assert!(
-            warns.iter().any(|line| line.starts_with(&start)
-                && line.contains(&moving)
-                && line.ends_with(&next)),
-            "no warning {start:?}...{moving:?}...{next:?} in {warns:?}"
-        );
-    }
-
     /// A record whose key does not derive its stored hash is dropped on load; the rest of
     /// the file still loads.
     #[test]
@@ -904,24 +818,6 @@ mod persisted_table_tests {
         );
     }
 
-    /// The whole warning naming `path`, `{path}` standing for the table's path and
-    /// `{aside}` for where it goes.
-    fn warning_naming(path: &Path) -> String {
-        let path_text = path.display().to_string();
-        let start = format!("Mesh propagation node table '{path_text}' ");
-        let warns = warn_snapshot();
-        let warning = warns
-            .iter()
-            .find(|line| line.starts_with(&start))
-            .unwrap_or_else(|| panic!("no warning names {path_text}: {warns:#?}"));
-        warning
-            .replace(
-                &path.with_extension("json.corrupt").display().to_string(),
-                "{aside}",
-            )
-            .replace(&path_text, "{path}")
-    }
-
     fn moved_aside_text(what: &str) -> String {
         format!(
             "Mesh propagation node table '{{path}}' {what}, so it was moved to '{{aside}}' and the mesh starts with no propagation nodes; they re-appear as they announce. Nothing needs doing; keep '{{aside}}' for a bug report or delete it."
@@ -952,15 +848,18 @@ mod persisted_table_tests {
             let tmp = TempDir::new(tag);
             fs::create_dir_all(tmp.path.join("mesh")).unwrap();
             fs::write(path_in(&tmp), bytes).unwrap();
+            let aside = path_in(&tmp).with_extension("json.corrupt");
+            fs::write(&aside, "older corrupt copy").unwrap();
 
             let table = load_now(&tmp).unwrap();
 
             assert!(table.snapshot().is_empty());
+            assert!(!path_in(&tmp).exists(), "the unusable file is moved aside");
+            assert_eq!(fs::read(&aside).unwrap(), bytes);
             assert_eq!(
-                fs::read(path_in(&tmp).with_extension("json.corrupt")).unwrap(),
-                bytes
+                warning_naming("Mesh propagation node table", &path_in(&tmp)),
+                moved_aside_text(&what)
             );
-            assert_eq!(warning_naming(&path_in(&tmp)), moved_aside_text(&what));
         }
     }
 
@@ -976,7 +875,7 @@ mod persisted_table_tests {
         assert!(table.snapshot().is_empty());
         assert!(path_in(&tmp).with_extension("json.corrupt").is_dir());
         assert_eq!(
-            warning_naming(&path_in(&tmp)),
+            warning_naming("Mesh propagation node table", &path_in(&tmp)),
             moved_aside_text(&format!("could not be read: {cause}"))
         );
     }
@@ -993,10 +892,11 @@ mod persisted_table_tests {
             .expect_err("renaming a file onto a non-empty directory must fail");
         fs::write(path_in(&tmp), b"{not json").unwrap();
 
-        load_now(&tmp).unwrap();
+        let table = load_now(&tmp).unwrap();
 
+        assert!(table.snapshot().is_empty());
         assert_eq!(
-            warning_naming(&path_in(&tmp)),
+            warning_naming("Mesh propagation node table", &path_in(&tmp)),
             format!(
                 "Mesh propagation node table '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1: key must be a string at line 1 column 2, and moving it to '{{aside}}' failed: {cause}. The mesh starts with no propagation nodes and the next save overwrites the file. Move '{{path}}' aside by hand to keep it for a bug report, or remove it."
             )

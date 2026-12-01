@@ -82,7 +82,7 @@ use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::peers::{PeerRecord, PeerTable};
 use crate::mesh::people::{self, Namer, People, PersonEntry, Slot};
 use crate::mesh::request::NAME_HASH_LEN;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::{
     canonical_hash, decode_hex, destination_address, hex_lower, mesh_config_dir, parse_rfc3339,
     redact_hashes, rfc3339_utc, short, write_atomically,
@@ -129,8 +129,12 @@ const TRUST_FILE_HEADER: &str = "\
 #   a destination names its identity, key_changed on a destination records the other\n\
 #   identity its name was heard under, and label marks the grant your own identity holds.\n";
 /// The trust list is the human's own decisions, so a refusal says what starting fresh costs.
-const TRUST_FILE_REMEDY: Remedy =
-    Remedy::UserFile("is the trust list, and a fresh one trusts nobody");
+const TRUST_STORE: Store = Store {
+    store: "trust list",
+    record: "trust list",
+    version: TRUST_FILE_VERSION,
+    remedy: Remedy::UserFile("is the trust list, and a fresh one trusts nobody"),
+};
 
 pub(crate) const MESH_OFF: &str =
     "Mesh is off, so the trust list cannot be changed. Run `.mesh on` first.";
@@ -3494,35 +3498,23 @@ impl State {
     }
 }
 
-/// Reads the version alone first so a file from a newer Coyote gets a precise message
-/// rather than an unknown-field error from whatever the newer layout added.
+/// Refuses, naming the file and setting nothing aside, a list with no readable version,
+/// of another version, that does not parse at this version, or with a key that is not
+/// canonical or a destination bound to an identity it does not list.
 fn parse_trust_file(path: &Path, text: &str) -> Result<TrustFile> {
-    let probe: VersionProbe = serde_yaml::from_str(text).with_context(|| {
-        unversioned_refusal(
-            "trust list",
-            path,
-            None,
-            TRUST_FILE_VERSION,
-            TRUST_FILE_REMEDY,
-        )
-    })?;
-    if probe.version != TRUST_FILE_VERSION {
-        bail!(version_refusal(
-            "trust list",
-            path,
-            None,
-            probe.version,
-            TRUST_FILE_VERSION,
-            TRUST_FILE_REMEDY
-        ));
-    }
-    let mut file: TrustFile = serde_yaml::from_str(text).with_context(|| {
-        format!(
-            "Mesh trust list '{}' could not be parsed as version {TRUST_FILE_VERSION}. {}",
-            path.display(),
-            TRUST_FILE_REMEDY.sentence()
-        )
-    })?;
+    let mut file: TrustFile = TRUST_STORE
+        .decode_versioned(text.as_bytes(), Format::Yaml)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                anyhow!(err).context(TRUST_STORE.unversioned_refusal(path, None))
+            }
+            Undecoded::Version(found) => anyhow!(TRUST_STORE.version_refusal(path, None, found)),
+            Undecoded::Malformed(err) => anyhow!(err).context(format!(
+                "Mesh trust list '{}' could not be parsed as version {TRUST_FILE_VERSION}. {}",
+                path.display(),
+                TRUST_STORE.remedy.sentence()
+            )),
+        })?;
     refuse_non_canonical_keys(path, &file)?;
     refuse_dangling_identities(path, &file)?;
     migrate_labels(&mut file);

@@ -24,7 +24,7 @@ use crate::config::paths;
 use crate::mesh::grants::GrantStore;
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::notify::NoticeText;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::write_atomically;
@@ -46,8 +46,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const SHARES_FILE_VERSION: u64 = 1;
 /// The share list is the human's own decisions, so a refusal says what starting fresh costs.
-const SHARES_FILE_REMEDY: Remedy =
-    Remedy::UserFile("is the share list, and a fresh one shares nothing");
+const SHARES_STORE: Store = Store {
+    store: "share list",
+    record: "share list",
+    version: SHARES_FILE_VERSION,
+    remedy: Remedy::UserFile("is the share list, and a fresh one shares nothing"),
+};
 /// How many entries, files and directories alike, one listing visits before it stops
 /// and says it was cut short; a workspace with a `node_modules` under `**` would otherwise
 /// hash for minutes on a peer's request.
@@ -1851,43 +1855,30 @@ fn read_shares_file(path: &Path) -> Result<Option<SharesFile>> {
     }
 }
 
-/// Reads the version alone first so a file from a newer Coyote gets a precise message
-/// rather than an unknown-field error from whatever the newer layout added. A hand-edited
-/// pattern or override path the write path would have refused is refused here too, so
-/// neither is ever inert; a `peer` that is not canonical can only narrow an allow, so it
-/// loads and matches nobody.
+/// Refuses, naming the file and setting nothing aside, a list with no readable version,
+/// of another version, that does not parse at this version or that holds an entry to
+/// fix. A hand-edited pattern or override path the write path would have refused is
+/// refused here too, so neither is ever inert; a `peer` that is not canonical can only
+/// narrow an allow, so it loads and matches nobody.
 fn parse_shares_file(path: &Path, text: &str) -> Result<SharesFile> {
-    let probe: VersionProbe = serde_yaml::from_str(text).with_context(|| {
-        unversioned_refusal(
-            "share list",
-            path,
-            None,
-            SHARES_FILE_VERSION,
-            SHARES_FILE_REMEDY,
-        )
-    })?;
-    if probe.version != SHARES_FILE_VERSION {
-        bail!(version_refusal(
-            "share list",
-            path,
-            None,
-            probe.version,
-            SHARES_FILE_VERSION,
-            SHARES_FILE_REMEDY
-        ));
-    }
-    let file: SharesFile = serde_yaml::from_str(text).with_context(|| {
-        format!(
-            "Mesh share list '{}' could not be parsed as version {SHARES_FILE_VERSION}. {}",
-            path.display(),
-            SHARES_FILE_REMEDY.sentence()
-        )
-    })?;
+    let file: SharesFile = SHARES_STORE
+        .decode_versioned(text.as_bytes(), Format::Yaml)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                anyhow!(err).context(SHARES_STORE.unversioned_refusal(path, None))
+            }
+            Undecoded::Version(found) => anyhow!(SHARES_STORE.version_refusal(path, None, found)),
+            Undecoded::Malformed(err) => anyhow!(err).context(format!(
+                "Mesh share list '{}' could not be parsed as version {SHARES_FILE_VERSION}. {}",
+                path.display(),
+                SHARES_STORE.remedy.sentence()
+            )),
+        })?;
     validate_entries(&file).with_context(|| {
         format!(
             "Mesh share list '{}' has an entry to fix or remove. {}",
             path.display(),
-            SHARES_FILE_REMEDY.sentence()
+            SHARES_STORE.remedy.sentence()
         )
     })?;
     Ok(file)

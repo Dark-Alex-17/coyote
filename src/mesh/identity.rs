@@ -1,12 +1,12 @@
 use crate::config::paths;
 use crate::mesh::lock::open_mesh_lock_file;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::{mesh_config_dir, redact_hashes, refuse_symlink, rfc3339_utc, short};
 use crate::utils::fs::{holder_suffix, read_holder_pid, write_holder_pid};
 #[cfg(windows)]
 use crate::utils::windows_acl;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use lxmf_core::identity::PrivateIdentity;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
@@ -23,8 +23,14 @@ pub(crate) const PREDECESSORS_FILE: &str = "identity.predecessors.jsonl";
 /// version 1.
 pub(crate) const PREDECESSOR_RECORD_VERSION: u64 = 1;
 /// The file is the user's history, not cache, but a cheap one: a refusal says so.
-const PREDECESSORS_REMEDY: Remedy =
-    Remedy::UserFile("records only retired public hashes, so nothing secret is lost by editing it");
+const PREDECESSORS_STORE: Store = Store {
+    store: "identity predecessors file",
+    record: "record",
+    version: PREDECESSOR_RECORD_VERSION,
+    remedy: Remedy::UserFile(
+        "records only retired public hashes, so nothing secret is lost by editing it",
+    ),
+};
 
 pub(crate) fn identity_path() -> PathBuf {
     mesh_config_dir(&paths::config_dir()).join("identity.key")
@@ -339,33 +345,19 @@ pub(crate) fn predecessors(identity_path: &Path) -> Result<Vec<Predecessor>> {
         if line.trim().is_empty() {
             continue;
         }
-        let probe: VersionProbe = serde_json::from_str(&line).with_context(|| {
-            unversioned_refusal(
-                "identity predecessors file",
-                &path,
-                Some(index + 1),
-                PREDECESSOR_RECORD_VERSION,
-                PREDECESSORS_REMEDY,
-            )
-        })?;
-        if probe.version != PREDECESSOR_RECORD_VERSION {
-            bail!(version_refusal(
-                "identity predecessors file",
-                &path,
-                Some(index + 1),
-                probe.version,
-                PREDECESSOR_RECORD_VERSION,
-                PREDECESSORS_REMEDY
-            ));
-        }
-        let predecessor: Predecessor = serde_json::from_str(&line).with_context(|| {
-            format!(
-                "Mesh identity predecessors file '{}' line {} is not a version-{PREDECESSOR_RECORD_VERSION} record. {}",
-                path.display(),
-                index + 1,
-                PREDECESSORS_REMEDY.sentence()
-            )
-        })?;
+        let line_number = Some(index + 1);
+        let predecessor: Predecessor =
+            PREDECESSORS_STORE
+                .decode_versioned(line.as_bytes(), Format::Json)
+                .map_err(|undecoded| match undecoded {
+                    Undecoded::Unversioned(err) => anyhow!(err)
+                        .context(PREDECESSORS_STORE.unversioned_refusal(&path, line_number)),
+                    Undecoded::Version(found) => {
+                        anyhow!(PREDECESSORS_STORE.version_refusal(&path, line_number, found))
+                    }
+                    Undecoded::Malformed(err) => anyhow!(err)
+                        .context(PREDECESSORS_STORE.malformed_context(&path, line_number)),
+                })?;
         out.push(predecessor);
     }
     Ok(out)

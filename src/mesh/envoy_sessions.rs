@@ -13,9 +13,7 @@
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{ExistingInstanceLock, InstanceLock};
-use crate::mesh::schema::{
-    Format, Remedy, VersionProbe, parse_document, unversioned_refusal, version_refusal,
-};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
@@ -39,6 +37,21 @@ pub(crate) const ENVOY_SESSION_VERSION: u64 = 1;
 pub(crate) const ENVOY_SESSION_INDEX_VERSION: u64 = 1;
 
 const STORE_NAME: &str = "envoy memory";
+
+const ENVOY_SESSION_STORE: Store = Store {
+    store: STORE_NAME,
+    record: "envoy memory record",
+    version: ENVOY_SESSION_VERSION,
+    remedy: Remedy::Cache,
+};
+
+const ENVOY_SESSION_INDEX_STORE: Store = Store {
+    store: STORE_NAME,
+    record: "envoy memory index",
+    version: ENVOY_SESSION_INDEX_VERSION,
+    remedy: Remedy::Cache,
+};
+
 const INDEX_FILE: &str = "index.json";
 const RECORD_EXTENSION: &str = "yaml";
 
@@ -1280,16 +1293,15 @@ impl EnvoySessions {
     }
 
     fn read_index(&self) -> Result<EnvoySessionIndex, EnvoyMemoryError> {
-        Ok(read_versioned(
-            &self.index_path(),
-            Format::Json,
-            ENVOY_SESSION_INDEX_VERSION,
-        )?
-        .unwrap_or(EnvoySessionIndex {
-            version: ENVOY_SESSION_INDEX_VERSION,
-            entries: Vec::new(),
-            store_last_used: None,
-        }))
+        Ok(
+            read_versioned(&self.index_path(), Format::Json, ENVOY_SESSION_INDEX_STORE)?.unwrap_or(
+                EnvoySessionIndex {
+                    version: ENVOY_SESSION_INDEX_VERSION,
+                    entries: Vec::new(),
+                    store_last_used: None,
+                },
+            ),
+        )
     }
 
     fn write_index(&self, index: &EnvoySessionIndex) -> Result<(), EnvoyMemoryError> {
@@ -1302,7 +1314,7 @@ impl EnvoySessions {
     }
 
     fn read_record(&self, key: &str) -> Result<Option<EnvoySessionFile>, EnvoyMemoryError> {
-        read_versioned(&self.record_path(key), Format::Yaml, ENVOY_SESSION_VERSION)
+        read_versioned(&self.record_path(key), Format::Yaml, ENVOY_SESSION_STORE)
     }
 
     fn write_record(&self, key: &str, record: &EnvoySessionFile) -> Result<(), EnvoyMemoryError> {
@@ -1542,15 +1554,15 @@ fn create_dirs_owner_only(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-/// One whole-file document of `expected` version, or `None` when the file is not there.
-/// The version is read on its own first so a file from a newer Coyote is named as such
-/// rather than failing on whatever field the newer layout added; the document is then
-/// read whole and refused on any field this build does not know. Nothing is moved aside
-/// or migrated: a refused file stays where it is.
+/// One whole-file document of `store`, or `None` when the file is not there. The version
+/// is judged before the shape, so a file from a newer Coyote is named as such rather than
+/// failing on whatever field the newer layout added; the document is refused on any
+/// field this build does not know. Nothing is moved aside or migrated: a refused file
+/// stays where it is.
 fn read_versioned<T: DeserializeOwned>(
     path: &Path,
     format: Format,
-    expected: u64,
+    store: Store,
 ) -> Result<Option<T>, EnvoyMemoryError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -1562,23 +1574,21 @@ fn read_versioned<T: DeserializeOwned>(
             });
         }
     };
-    let probe: VersionProbe =
-        parse_document(text.as_bytes(), format).map_err(|_| EnvoyMemoryError::Unversioned {
-            path: path.to_path_buf(),
-            expected,
-        })?;
-    if probe.version != expected {
-        return Err(EnvoyMemoryError::Version {
-            path: path.to_path_buf(),
-            found: probe.version,
-            expected,
-        });
-    }
-    parse_document(text.as_bytes(), format)
+    store
+        .decode_versioned(text.as_bytes(), format)
         .map(Some)
-        .map_err(|cause| EnvoyMemoryError::NotARecord {
-            path: path.to_path_buf(),
-            cause,
+        .map_err(|undecoded| {
+            let path = path.to_path_buf();
+            let expected = store.version;
+            match undecoded {
+                Undecoded::Unversioned(_) => EnvoyMemoryError::Unversioned { path, expected },
+                Undecoded::Version(found) => EnvoyMemoryError::Version {
+                    path,
+                    found,
+                    expected,
+                },
+                Undecoded::Malformed(cause) => EnvoyMemoryError::NotARecord { path, cause },
+            }
         })
 }
 

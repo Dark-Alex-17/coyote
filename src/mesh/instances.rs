@@ -1,6 +1,6 @@
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::peers::PEER_TTL;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 use crate::utils::process::ProcessStamp;
@@ -14,6 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub(crate) const INSTANCES_VERSION: u64 = 2;
+
+const INSTANCES_STORE: Store = Store {
+    store: "instance registry",
+    record: "instance registry",
+    version: INSTANCES_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// The whole registry: the version first, then each node by its instance id.
 /// Rejects unknown fields, so any change to the layout bumps `INSTANCES_VERSION`.
@@ -258,14 +265,7 @@ fn rewrite(path: &Path, change: impl FnOnce(&mut BTreeMap<String, InstanceRow>))
 }
 
 fn refusal(path: &Path, found: u64) -> String {
-    version_refusal(
-        "instance registry",
-        path,
-        None,
-        found,
-        INSTANCES_VERSION,
-        Remedy::Cache,
-    )
+    INSTANCES_STORE.version_refusal(path, None, found)
 }
 
 enum RegistryRead {
@@ -329,24 +329,24 @@ fn read_rows(path: &Path) -> Result<BTreeMap<String, InstanceRow>, RegistryRead>
     Ok(parse_instances(&bytes)?.instances)
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
+/// Judges a file by its version before its shape, so a file from another layout is
+/// refused or set aside by its version rather than as corrupt for whatever field that
+/// layout added or dropped.
 fn parse_instances(bytes: &[u8]) -> Result<InstancesFile, RegistryRead> {
-    let probe: VersionProbe =
-        serde_json::from_slice(bytes).map_err(|err| RegistryRead::Corrupt {
-            cause: unversioned_cause(INSTANCES_VERSION),
-            error: err.to_string(),
-        })?;
-    if probe.version < INSTANCES_VERSION {
-        return Err(RegistryRead::Older(probe.version));
-    }
-    if probe.version != INSTANCES_VERSION {
-        return Err(RegistryRead::Version(probe.version));
-    }
-    serde_json::from_slice(bytes).map_err(|err| RegistryRead::Corrupt {
-        cause: format!("is not a version-{INSTANCES_VERSION} instance registry"),
-        error: err.to_string(),
-    })
+    INSTANCES_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(error) => RegistryRead::Corrupt {
+                cause: INSTANCES_STORE.unversioned_cause(),
+                error,
+            },
+            Undecoded::Version(found) if found < INSTANCES_VERSION => RegistryRead::Older(found),
+            Undecoded::Version(found) => RegistryRead::Version(found),
+            Undecoded::Malformed(error) => RegistryRead::Corrupt {
+                cause: INSTANCES_STORE.malformed_cause(),
+                error,
+            },
+        })
 }
 
 /// Where a registry an older Coyote wrote is moved: `instances.json.v<found>`.
@@ -876,7 +876,7 @@ mod tests {
         let warns = warn_snapshot();
         assert!(
             warns.iter().any(|message| message.contains(&path_text)
-                && message.contains(&unversioned_cause(INSTANCES_VERSION))
+                && message.contains(&INSTANCES_STORE.unversioned_cause())
                 && message.contains("Starting it afresh")),
             "no warning names {path_text}; captured: {warns:#?}"
         );
