@@ -255,8 +255,13 @@ impl<R: StoreRecord> JsonlStore<R> {
 #[cfg(test)]
 pub(crate) mod lock_waits {
     use parking_lot::Mutex;
+    use std::fs::{self, File, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
+
+    /// Longer than any bounded wait a mesh store gives up after, so a writer still
+    /// waiting this long is waiting without a bound.
+    pub(crate) const WELL_PAST_ANY_BOUNDED_WAIT: Duration = Duration::from_secs(3);
 
     static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -291,5 +296,21 @@ pub(crate) mod lock_waits {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Locks `<store_path>.lock` as another process would, until the returned file is
+    /// unlocked or dropped.
+    pub(crate) fn hold_file_lock(store_path: &Path) -> File {
+        let lock_path = store_path.with_added_extension("lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        held
     }
 }

@@ -445,7 +445,8 @@ fn evict(records: &mut Vec<GrantRecord>, now: SystemTime) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
+    use crate::mesh::jsonl::lock_waits;
+    use crate::mesh::test_support::{TempDir, fake_hash, siblings_of, t_epoch};
 
     fn paths(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| (*text).to_string()).collect()
@@ -481,6 +482,7 @@ mod tests {
                 .unwrap()
         );
         assert!(!store.consume(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
+        assert!(!store.refund(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
         assert!(!store.revoke("req", &destination).unwrap());
         assert_eq!(store.prune(t_epoch(1_000)).unwrap(), 0);
         assert!(!mesh_cache_dir(&tmp.path).exists());
@@ -1295,5 +1297,332 @@ mod tests {
         let err = format!("{:#}", store.list().unwrap_err());
         assert!(err.contains("line 2"), "{err}");
         assert!(err.contains("no readable `version` field"), "{err}");
+    }
+
+    const GOLDEN_GRANTS: &str = concat!(
+        r#"{"version":1,"id":"req-2","peer":"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b","paths":[{"path":"src/x.rs","uses":1,"uses_left":1}],"expires":"1970-01-01T00:17:40Z"}"#,
+        "\n",
+        r#"{"version":1,"id":"req-1","peer":"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b","paths":[{"path":"docs/c.md","uses":1,"uses_left":1},{"path":"docs/d.md","uses":1,"uses_left":1}],"expires":"1970-01-01T00:31:40Z"}"#,
+        "\n",
+    );
+
+    /// The bytes on disk, field order and trailing newline included. A new grant goes
+    /// last, and one replacing its own id and peer leaves its old place and goes last too.
+    #[test]
+    fn the_grant_store_writes_these_exact_bytes_and_a_new_grant_goes_last() {
+        let (store, _tmp) = store("grants-golden");
+        let destination = fake_hash(0x2b);
+        store
+            .grant(
+                "req-1",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap();
+        store
+            .grant(
+                "req-2",
+                &destination,
+                &paths(&["src/x.rs"]),
+                Some(Duration::from_secs(60)),
+                t_epoch(1_000),
+            )
+            .unwrap();
+        let ids: Vec<String> = store.list().unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["req-1", "req-2"]);
+
+        store
+            .grant(
+                "req-1",
+                &destination,
+                &paths(&["docs/c.md", "docs/d.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), GOLDEN_GRANTS);
+    }
+
+    /// Each line the reader refuses, by the whole text of its refusal.
+    #[test]
+    fn every_load_refusal_is_pinned_word_for_word() {
+        let (store, _tmp) = store("grants-refusal-text");
+        let record = store
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap();
+        let path = store.path().display().to_string();
+        let remedy = "It is cache: move the file aside to start fresh.";
+        let edits: [(fn(&mut serde_json::Value), String); 6] = [
+            (
+                |line| {
+                    line.as_object_mut().unwrap().remove("version");
+                },
+                format!(
+                    "Mesh grant store '{path}' line 1 has no readable `version` field, so its shape is unknown; this Coyote writes version 1. {remedy}"
+                ),
+            ),
+            (
+                |line| line["version"] = serde_json::json!(2),
+                format!(
+                    "Mesh grant store '{path}' line 1 is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. {remedy}"
+                ),
+            ),
+            (
+                |line| line["version"] = serde_json::json!(0),
+                format!(
+                    "Mesh grant store '{path}' line 1 is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. {remedy}"
+                ),
+            ),
+            (
+                |line| line["note"] = serde_json::json!("hand edited"),
+                format!("Mesh grant store '{path}' line 1 is not a grant. {remedy}"),
+            ),
+            (
+                |line| line["expires"] = serde_json::json!("tomorrow"),
+                format!(
+                    "Mesh grant store '{path}' line 1 has an `expires` that is not an RFC 3339 timestamp. {remedy}"
+                ),
+            ),
+            (
+                |line| line["paths"][0]["uses_left"] = serde_json::json!(2),
+                format!(
+                    "Mesh grant store '{path}' line 1 has a path with more uses left than were granted. {remedy}"
+                ),
+            ),
+        ];
+        for (edit, expected) in edits {
+            let mut line = serde_json::to_value(&record).unwrap();
+            edit(&mut line);
+            write_line(&store, &line);
+            assert_eq!(store.list().unwrap_err().to_string(), expected);
+        }
+
+        fs::remove_file(store.path()).unwrap();
+        fs::create_dir(store.path()).unwrap();
+        assert_eq!(
+            store.list().unwrap_err().to_string(),
+            format!("Failed to read mesh grant store '{path}'")
+        );
+    }
+
+    #[test]
+    fn the_writer_refusal_is_pinned_word_for_word() {
+        let (store, _tmp) = store("grants-writer-text");
+        let record = GrantRecord {
+            version: GRANT_RECORD_VERSION + 1,
+            id: "req".into(),
+            peer: fake_hash(0x2b),
+            paths: vec![GrantedPath {
+                path: "docs/a.md".into(),
+                uses: 1,
+                uses_left: 1,
+            }],
+            expires: rfc3339_utc(t_epoch(2_000)),
+        };
+
+        let err = store.write_all(&[record]).unwrap_err().to_string();
+
+        assert_eq!(
+            err,
+            "A grant record is version 2 but this Coyote writes version 1; refusing to store it."
+        );
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_opened_is_named() {
+        let (store, _tmp) = store("grants-lock-open");
+        let lock_path = store.path().with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+
+        let err = store
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            err,
+            format!(
+                "Failed to open mesh grant store lock '{}'",
+                lock_path.display()
+            )
+        );
+    }
+
+    /// Every argument `grant` refuses, by the whole text, each one refused while every
+    /// argument checked after it is bad too, so the order of the checks is pinned.
+    fn grant_refusals(store: &GrantStore) -> Vec<String> {
+        let good = fake_hash(0x2b);
+        let cases: [(&str, &str, Vec<String>, Option<Duration>); 5] = [
+            ("req 1", "bob", Vec::new(), Some(Duration::MAX)),
+            ("req", "bob", Vec::new(), Some(Duration::MAX)),
+            ("req", &good, Vec::new(), Some(Duration::MAX)),
+            (
+                "req",
+                &good,
+                paths(&["docs/a.md", "../x"]),
+                Some(Duration::MAX),
+            ),
+            ("req", &good, paths(&["docs/a.md"]), Some(Duration::MAX)),
+        ];
+        cases
+            .into_iter()
+            .map(|(id, peer, paths, ttl)| {
+                store
+                    .grant(id, peer, &paths, ttl, t_epoch(1_000))
+                    .unwrap_err()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    const GRANT_REFUSALS: [&str; 5] = [
+        "A grant answers an access request by its id, 1 to 64 characters from `[0-9A-Za-z_.:-]`; refusing to store one under any other id.",
+        "A grant names its session by a 32-hex destination hash; refusing to store it.",
+        "A grant covers between 1 and 16 paths, not 0; refusing to store it.",
+        "Granted path 2 of 2 is not a wire path",
+        "A grant's expiry lies beyond what a timestamp can hold; refusing to store it.",
+    ];
+
+    /// A refused grant is refused before the lock: it creates no directory, and it does
+    /// not wait on a lock another process holds.
+    #[test]
+    fn grant_refuses_its_arguments_word_for_word_before_taking_the_lock() {
+        let (store, tmp) = store("grants-refused-before-lock");
+
+        assert_eq!(grant_refusals(&store), GRANT_REFUSALS);
+        assert!(!mesh_cache_dir(&tmp.path).exists());
+
+        let store = std::sync::Arc::new(store);
+        let held = lock_waits::hold_file_lock(store.path());
+        let (sent, refusals) = std::sync::mpsc::channel();
+        let refuser = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || sent.send(grant_refusals(&store)).unwrap()
+        });
+        let refused = refusals.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        refuser.join().unwrap();
+
+        assert_eq!(
+            refused.expect("a refused grant waited on the lock"),
+            GRANT_REFUSALS
+        );
+        assert!(!store.path().exists());
+    }
+
+    /// A bad line is found by a reader that already holds the lock, so a check on a
+    /// corrupt store waits for the holder before it refuses.
+    #[test]
+    fn a_check_on_a_corrupt_store_waits_for_the_lock_before_refusing() {
+        let (store, _tmp) = store("grants-corrupt-under-lock");
+        let destination = fake_hash(0x2b);
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), "not json\n").unwrap();
+        let store = std::sync::Arc::new(store);
+        let held = lock_waits::hold_file_lock(store.path());
+        let checker = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || {
+                let peer = PeerRef {
+                    identity: &destination,
+                    destination: &destination,
+                };
+                store.consume(&peer, "docs/a.md", t_epoch(1_000))
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(500));
+        let waiting = !checker.is_finished();
+        drop(held);
+        let err = checker.join().unwrap().unwrap_err().to_string();
+
+        assert!(waiting, "{err}");
+        assert!(err.contains("no readable `version` field"), "{err}");
+    }
+
+    /// A grant waits on the file lock for as long as another process holds it, well
+    /// past the bounded wait other stores give up after, and lands once it is let go.
+    #[test]
+    fn a_grant_waits_on_the_file_lock_without_a_bound() {
+        let (store, _tmp) = store("grants-unbounded-lock-wait");
+        let store = std::sync::Arc::new(store);
+        let held = lock_waits::hold_file_lock(store.path());
+        let writer = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || {
+                store.grant(
+                    "req",
+                    &fake_hash(0x2b),
+                    &paths(&["docs/a.md"]),
+                    None,
+                    t_epoch(1_000),
+                )
+            }
+        });
+
+        std::thread::sleep(lock_waits::WELL_PAST_ANY_BOUNDED_WAIT);
+        let waiting = !writer.is_finished();
+        drop(held);
+        let granted = writer.join().unwrap().unwrap();
+
+        assert!(waiting);
+        assert_eq!(store.list().unwrap(), [granted]);
+    }
+
+    /// The data file is the temp file renamed into place, created under the umask like
+    /// the directory and the lock file, so umask 0 leaves all three whole.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_data_file_directory_and_lock_take_the_default_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+        let _umask = crate::testing::UmaskGuard::zero();
+        let (store, _tmp) = store("grants-modes");
+        let dir = store.path().parent().unwrap().to_path_buf();
+        let lock_path = store.path().with_added_extension("lock");
+        let grant = |id: &str| {
+            store
+                .grant(
+                    id,
+                    &fake_hash(0x2b),
+                    &paths(&["docs/a.md"]),
+                    None,
+                    t_epoch(1_000),
+                )
+                .unwrap();
+        };
+        assert!(!dir.exists());
+
+        grant("req-1");
+
+        assert_eq!(mode(store.path()), 0o666);
+        assert_eq!(mode(&dir), 0o777);
+        assert_eq!(mode(&lock_path), 0o666);
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        grant("req-2");
+        assert_eq!(mode(store.path()), 0o666, "after a rewrite");
+        assert_eq!(
+            siblings_of(store.path()),
+            ["grants-inst.jsonl", "grants-inst.jsonl.lock"],
+            "the atomic write leaves no temp file behind"
+        );
     }
 }
