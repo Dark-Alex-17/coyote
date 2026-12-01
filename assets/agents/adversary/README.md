@@ -353,6 +353,12 @@ the worktree tree as `run_checks` finds it, where a tree that differs from a rec
 
 Any other value executes nothing and records a `PIPELINE-FAULT`.
 
+A record counts only when it was written with the run's `baseline_floor` (default `''`), which
+`review-gauntlet` forwards: the floor is resolved with `git rev-parse --verify -q
+<floor>^{commit}` the way `.shared/finalize_gate.sh` records it, and an empty floor or one that
+names no commit is none. A record written with another floor reads as missing, so a gate run
+that judged the suite against a different base never passes this review.
+
 ### Tools
 
 - The graph's `diff_facts` script resolves the diff itself (staged → unstaged → `HEAD~1`, or an explicit ref/range named in the prompt) — there is no `get_diff` tool anymore.

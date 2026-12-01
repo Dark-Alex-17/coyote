@@ -172,7 +172,10 @@ run-wide lint), and its runs come first in `exec_results`. With
 `review_tree` set, that is the record for exactly that tree
 (`verify_record.lookup_exact`) and no `debris_exclude` match applies; with it
 empty, the fallback is the worktree tree as it stands (`verify_record.lookup`,
-a tree differing only under `debris_exclude` matching too). There is one
+a tree differing only under `debris_exclude` matching too). Either way the
+record counts only when its `floor` equals `baseline_floor` as
+finalize_gate.sh records it: `git rev-parse --verify -q <floor>^{commit}`,
+or '' when that is empty or names no commit. There is one
 run per record result that ran, each with `source:
 "finalize record <tree> @ <recorded_at>"`, its pre-existing failures as a
 pre-existing baseline and its other reds as a regression (or not-run when
@@ -1022,6 +1025,18 @@ def failing_results(record, passing):
     return "; ".join(parts) or "no green or pre-existing test result"
 
 
+def resolved_floor(proj, floor, timeout):
+    """`floor` as the commit id finalize_gate.sh records for it, "" when it is empty or
+    names no commit."""
+    floor = floor.strip() if isinstance(floor, str) else ""
+    if not floor:
+        return ""
+    try:
+        return git_text(["rev-parse", "--verify", "-q", f"{floor}^{{commit}}"], proj, timeout)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return ""
+
+
 def finalize_record_runs(state):
     """exec_results and full_suite_record from the finalize record of the reviewed tree, at
     the final tier. Nothing here runs: the finalize gate already ran the full suite on this
@@ -1051,6 +1066,7 @@ def finalize_record_runs(state):
     review_tree = state.get("review_tree")
     review_tree = review_tree.strip() if isinstance(review_tree, str) else ""
     if review_tree:
+        tree = review_tree
         try:
             _, record = verify_record.lookup_exact(proj, "finalize", review_tree)
         except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -1064,6 +1080,14 @@ def finalize_record_runs(state):
         _, record = verify_record.lookup(proj, "finalize", excludes)
         if record is None:
             return missing(tree, f"no finalize record for the worktree tree {tree}")
+    floor = resolved_floor(proj, state.get("baseline_floor"), verify_record.TREE_SECS)
+    recorded_floor = record.get("floor") or ""
+    if recorded_floor != floor:
+        return missing(
+            tree,
+            f"the finalize record for the tree {tree} was written with floor {recorded_floor or '(none)'}, "
+            f"not the baseline_floor {floor or '(none)'}",
+        )
     source = f"finalize record {record['tree']} @ {record.get('recorded_at') or '?'}"
     runs = [
         recorded_run(r, source, state)

@@ -3107,6 +3107,12 @@ fn agent_graph(rel: &str) -> serde_yaml::Value {
 
 /// Writes the finalize record of the worktree tree of `dir` holding `results`.
 fn write_finalize(dir: &Path, results: Value) {
+    write_finalize_with_floor(dir, results, "");
+}
+
+/// Writes the finalize record of the worktree tree of `dir` holding `results`,
+/// measured from `floor`.
+fn write_finalize_with_floor(dir: &Path, results: Value, floor: &str) {
     let mut child = scrubbed(Path::new("python3"))
         .arg(asset(".shared/verify_record.py"))
         .args([
@@ -3117,6 +3123,8 @@ fn write_finalize(dir: &Path, results: Value) {
             "finalize",
             "--writer",
             "verify-tiers",
+            "--floor",
+            floor,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -3331,6 +3339,70 @@ fn final_tier_adversary_looks_up_the_named_review_tree() {
     assert_eq!(
         gauntlet["nodes"]["run_adversary"]["inputs"]["review_tree"].as_str(),
         Some("{{review_tree_before}}")
+    );
+}
+
+/// A finalize record counts only when it was written with the baseline
+/// floor the review runs with, resolved to a commit; a floor that names no
+/// commit is none, as the finalize gate records it.
+#[test]
+fn final_tier_adversary_reuses_a_record_only_for_the_same_floor() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("adversary-floor");
+    let dir = committed(&root.0);
+    let first = git(&dir, &["rev-parse", "HEAD"]);
+    let head = commit_file(&dir, "later.txt");
+    write_finalize_with_floor(&dir, test_result("run-suite", 0, "green", ""), &first);
+    let tree = worktree_tree(&dir);
+    let lock = dir.with_file_name("review-stack.lock");
+    let checks_for = |review_tree: &str, floor: &str| {
+        let state = json!({
+            "project_dir": path_str(&dir),
+            "verification_tier": "final",
+            "review_tree": review_tree,
+            "baseline_floor": floor,
+            "verification_commands": "[]",
+            "criteria": [{"id": "c1", "text": SUITE_CRITERION}],
+        });
+        run_py(
+            RUN_CHECKS,
+            &dir,
+            &state,
+            &[("ADVERSARY_STACK_LOCK_PATH", path_str(&lock))],
+        )
+    };
+
+    for review_tree in ["", tree.as_str()] {
+        let unfloored = checks_for(review_tree, "");
+        assert_eq!(
+            str_field(&unfloored["full_suite_record"], "line"),
+            format!(
+                "FULL-SUITE RECORD MISSING: the finalize record for the tree {tree} was written \
+                 with floor {first}, not the baseline_floor (none)"
+            ),
+            "{unfloored}"
+        );
+        let other = checks_for(review_tree, &head);
+        assert_eq!(other["full_suite_record"]["status"], "missing", "{other}");
+        for floor in [first.as_str(), "HEAD~1"] {
+            let same = checks_for(review_tree, floor);
+            assert_eq!(same["full_suite_record"]["status"], "green", "{same}");
+        }
+    }
+
+    write_finalize(&dir, test_result("run-suite", 0, "green", ""));
+    let unresolvable = checks_for("", "no-such-ref");
+    assert_eq!(
+        unresolvable["full_suite_record"]["status"], "green",
+        "{unresolvable}"
+    );
+
+    let gauntlet = agent_graph("review-gauntlet/graph.yaml");
+    assert_eq!(
+        gauntlet["nodes"]["run_adversary"]["inputs"]["baseline_floor"].as_str(),
+        Some("{{baseline_floor}}")
     );
 }
 

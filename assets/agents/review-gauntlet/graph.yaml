@@ -482,6 +482,7 @@ nodes:
       carried_failures: '{{carried_failures}}'
       verification_tier: '{{verification_tier}}'
       review_tree: '{{review_tree_before}}'
+      baseline_floor: '{{baseline_floor}}'
     prompt: |
       Adversarial plan-conformance review in {{project_dir}}.
 
