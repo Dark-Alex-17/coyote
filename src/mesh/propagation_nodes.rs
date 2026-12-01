@@ -11,7 +11,7 @@ use crate::mesh::propagation::{
 };
 use crate::mesh::propagation_fetch::FetchError;
 use crate::mesh::request::{redact_hashes, short};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::write_atomically_owner_only;
 
 use anyhow::{Context, Result, bail};
@@ -38,6 +38,13 @@ pub(crate) const PROPAGATION_NODE_TABLE_MAX_ENTRIES: usize = 32;
 pub(crate) const PROPAGATION_NODE_TTL: Duration = Duration::from_secs(4 * 360 * 60);
 
 pub(crate) const PROPAGATION_NODE_TABLE_VERSION: u64 = 1;
+
+const PROPAGATION_NODE_TABLE_STORE: Store = Store {
+    store: "propagation node table",
+    record: "propagation node table",
+    version: PROPAGATION_NODE_TABLE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 pub(crate) const PROPAGATION_NODE_TABLE_FILE: &str = "propagation-nodes.json";
 /// The shortest gap between two rounds of path requests for the configured propagation
@@ -192,14 +199,9 @@ impl PropagationNodeTable {
         let stored = match fs::read(&path) {
             Ok(bytes) => match parse_node_file(&bytes) {
                 Ok(stored) => stored,
-                Err(NodeFileParse::Version(found)) => bail!(version_refusal(
-                    "propagation node table",
-                    &path,
-                    None,
-                    found,
-                    PROPAGATION_NODE_TABLE_VERSION,
-                    Remedy::Cache
-                )),
+                Err(NodeFileParse::Version(found)) => {
+                    bail!(PROPAGATION_NODE_TABLE_STORE.version_refusal(&path, None, found))
+                }
                 Err(NodeFileParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -595,23 +597,18 @@ impl ConfiguredPropagationNodes {
     }
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
 fn parse_node_file(bytes: &[u8]) -> Result<Vec<StoredNode>, NodeFileParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        NodeFileParse::Corrupt(format!(
-            "{}: {err}",
-            unversioned_cause(PROPAGATION_NODE_TABLE_VERSION)
-        ))
-    })?;
-    if probe.version != PROPAGATION_NODE_TABLE_VERSION {
-        return Err(NodeFileParse::Version(probe.version));
-    }
-    let file: PropagationNodeFile = serde_json::from_slice(bytes).map_err(|err| {
-        NodeFileParse::Corrupt(format!(
-            "is not a version-{PROPAGATION_NODE_TABLE_VERSION} propagation node table: {err}"
-        ))
-    })?;
+    let file: PropagationNodeFile = PROPAGATION_NODE_TABLE_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                NodeFileParse::Corrupt(PROPAGATION_NODE_TABLE_STORE.unversioned_cause_with(&err))
+            }
+            Undecoded::Version(found) => NodeFileParse::Version(found),
+            Undecoded::Malformed(err) => {
+                NodeFileParse::Corrupt(PROPAGATION_NODE_TABLE_STORE.not_this_version(&err))
+            }
+        })?;
     Ok(file.nodes)
 }
 
@@ -904,6 +901,194 @@ mod persisted_table_tests {
         assert!(
             !kept.contains(&hex(&nodes[0])),
             "the oldest is the one left out"
+        );
+    }
+
+    /// The whole warning naming `path`, `{path}` standing for the table's path and
+    /// `{aside}` for where it goes.
+    fn warning_naming(path: &Path) -> String {
+        let path_text = path.display().to_string();
+        let start = format!("Mesh propagation node table '{path_text}' ");
+        let warns = warn_snapshot();
+        let warning = warns
+            .iter()
+            .find(|line| line.starts_with(&start))
+            .unwrap_or_else(|| panic!("no warning names {path_text}: {warns:#?}"));
+        warning
+            .replace(
+                &path.with_extension("json.corrupt").display().to_string(),
+                "{aside}",
+            )
+            .replace(&path_text, "{path}")
+    }
+
+    fn moved_aside_text(what: &str) -> String {
+        format!(
+            "Mesh propagation node table '{{path}}' {what}, so it was moved to '{{aside}}' and the mesh starts with no propagation nodes; they re-appear as they announce. Nothing needs doing; keep '{{aside}}' for a bug report or delete it."
+        )
+    }
+
+    #[test]
+    fn each_set_aside_warning_reads_in_full() {
+        install_log_collector();
+        let unversioned = "has no readable `version` field, so its shape is unknown; this Coyote writes version 1";
+        for (tag, bytes, what) in [
+            (
+                "pn-table-full-empty",
+                b"".as_slice(),
+                format!("{unversioned}: EOF while parsing a value at line 1 column 0"),
+            ),
+            (
+                "pn-table-full-garbage",
+                b"{not json",
+                format!("{unversioned}: key must be a string at line 1 column 2"),
+            ),
+            (
+                "pn-table-full-unknown-field",
+                b"{\"version\": 1, \"nodes\": [], \"later\": true}",
+                "is not a version-1 propagation node table: unknown field `later`, expected `version` or `nodes` at line 1 column 35".to_string(),
+            ),
+        ] {
+            let tmp = TempDir::new(tag);
+            fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+            fs::write(path_in(&tmp), bytes).unwrap();
+
+            let table = load_now(&tmp).unwrap();
+
+            assert!(table.snapshot().is_empty());
+            assert_eq!(
+                fs::read(path_in(&tmp).with_extension("json.corrupt")).unwrap(),
+                bytes
+            );
+            assert_eq!(warning_naming(&path_in(&tmp)), moved_aside_text(&what));
+        }
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_set_aside_naming_the_error() {
+        install_log_collector();
+        let tmp = TempDir::new("pn-table-full-unreadable");
+        fs::create_dir_all(path_in(&tmp)).unwrap();
+        let cause = fs::read(path_in(&tmp)).unwrap_err();
+
+        let table = load_now(&tmp).unwrap();
+
+        assert!(table.snapshot().is_empty());
+        assert!(path_in(&tmp).with_extension("json.corrupt").is_dir());
+        assert_eq!(
+            warning_naming(&path_in(&tmp)),
+            moved_aside_text(&format!("could not be read: {cause}"))
+        );
+    }
+
+    #[test]
+    fn a_failed_move_aside_warning_reads_in_full() {
+        install_log_collector();
+        let tmp = TempDir::new("pn-table-full-stuck");
+        let aside = path_in(&tmp).with_extension("json.corrupt");
+        fs::create_dir_all(aside.join("occupied")).unwrap();
+        let probe = tmp.path.join("probe");
+        fs::write(&probe, b"").unwrap();
+        let cause = fs::rename(&probe, &aside)
+            .expect_err("renaming a file onto a non-empty directory must fail");
+        fs::write(path_in(&tmp), b"{not json").unwrap();
+
+        load_now(&tmp).unwrap();
+
+        assert_eq!(
+            warning_naming(&path_in(&tmp)),
+            format!(
+                "Mesh propagation node table '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1: key must be a string at line 1 column 2, and moving it to '{{aside}}' failed: {cause}. The mesh starts with no propagation nodes and the next save overwrites the file. Move '{{path}}' aside by hand to keep it for a bug report, or remove it."
+            )
+        );
+    }
+
+    #[test]
+    fn each_version_refusal_reads_in_full() {
+        for (found, cause) in [
+            (2, "A newer Coyote wrote it: upgrade Coyote to read it."),
+            (
+                0,
+                "It predates this layout and no migration exists for versions before 1.",
+            ),
+        ] {
+            let tmp = TempDir::new("pn-table-full-version");
+            fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+            let bytes = format!("{{\"version\": {found}, \"nodes\": []}}");
+            fs::write(path_in(&tmp), &bytes).unwrap();
+
+            let err = match load_now(&tmp) {
+                Ok(_) => panic!("a version {found} table must be refused"),
+                Err(err) => err.to_string(),
+            };
+
+            assert_eq!(
+                err,
+                format!(
+                    "Mesh propagation node table '{}' is version {found} but this Coyote writes version 1. {cause} It is cache: move the file aside to start fresh.",
+                    path_in(&tmp).display()
+                )
+            );
+            assert_eq!(fs::read_to_string(path_in(&tmp)).unwrap(), bytes);
+        }
+    }
+
+    /// The version is read before the shape, so a table from a later layout is refused by
+    /// its version, not set aside for the field that layout added.
+    #[test]
+    fn a_foreign_shaped_newer_table_is_refused_by_its_version() {
+        let tmp = TempDir::new("pn-table-full-foreign-shape");
+        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+        let bytes = r#"{"version": 2, "later": true}"#;
+        fs::write(path_in(&tmp), bytes).unwrap();
+
+        let err = match load_now(&tmp) {
+            Ok(_) => panic!("a version 2 table must be refused"),
+            Err(err) => err.to_string(),
+        };
+
+        assert_eq!(
+            err,
+            format!(
+                "Mesh propagation node table '{}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+                path_in(&tmp).display()
+            )
+        );
+        assert_eq!(fs::read_to_string(path_in(&tmp)).unwrap(), bytes);
+    }
+
+    /// A record whose key is not a key is dropped on load; the rest of the file loads.
+    #[test]
+    fn a_record_whose_key_is_not_a_key_is_dropped() {
+        install_log_collector();
+        let tmp = TempDir::new("pn-table-not-a-key");
+        let table = load_now(&tmp).unwrap();
+        let kept = node(true);
+        let broken = node(true);
+        table.observe(kept.clone(), 1, t_recent(1));
+        table.observe(broken.clone(), 1, t_recent(2));
+        table.persist_if_dirty().unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&fs::read(path_in(&tmp)).unwrap()).unwrap();
+        for stored in file["nodes"].as_array_mut().unwrap() {
+            if stored["destination_hash"] == serde_json::json!(hex(&broken)) {
+                stored["public_key"] = serde_json::json!("not hex");
+            }
+        }
+        fs::write(path_in(&tmp), serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let reloaded = load_now(&tmp).unwrap();
+
+        let hashes: Vec<String> = reloaded.snapshot().iter().map(|r| hex(&r.node)).collect();
+        assert_eq!(hashes, vec![hex(&kept)]);
+        assert!(path_in(&tmp).exists(), "the file is not set aside");
+        let dropped = format!(
+            "Dropped stored propagation node {}: its public key is not a key",
+            short(&hex(&broken))
+        );
+        assert!(
+            debug_snapshot().iter().any(|line| line == &dropped),
+            "no debug line {dropped:?}"
         );
     }
 

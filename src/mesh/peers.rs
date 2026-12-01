@@ -2,7 +2,7 @@ use crate::mesh::announce::{HEARTBEAT_PERIOD_SECS, PEER_MISSED_HEARTBEATS_BEFORE
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::protocol::Compatibility;
 use crate::mesh::request::NAME_HASH_LEN;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{InstancePresence, PresenceRow};
 use crate::mesh::{decode_hex, destination_address, redact_hashes, short, write_atomically};
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
@@ -33,6 +33,13 @@ pub(crate) const PEER_TTL: Duration =
 pub(crate) const PEER_STALE_AFTER: Duration = Duration::from_secs(2 * HEARTBEAT_PERIOD_SECS);
 
 pub(crate) const PEER_TABLE_VERSION: u64 = 2;
+
+const PEER_TABLE_STORE: Store = Store {
+    store: "table of heard sessions",
+    record: "table of heard sessions",
+    version: PEER_TABLE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// How many of a row's latest announce blobs are remembered to know a replay by.
 const SEEN_ANNOUNCE_BLOBS: usize = 32;
@@ -360,14 +367,9 @@ impl PeerTable {
         let records = match fs::read(&path) {
             Ok(bytes) => match parse_peer_file(&bytes) {
                 Ok(records) => records,
-                Err(PeerFileParse::Version(found)) => bail!(version_refusal(
-                    "table of heard sessions",
-                    &path,
-                    None,
-                    found,
-                    PEER_TABLE_VERSION,
-                    Remedy::Cache
-                )),
+                Err(PeerFileParse::Version(found)) => {
+                    bail!(PEER_TABLE_STORE.version_refusal(&path, None, found))
+                }
                 Err(PeerFileParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -775,14 +777,9 @@ impl PeerTable {
         )?;
         let on_disk = match fs::read(&self.path).map(|bytes| parse_peer_file(&bytes)) {
             Ok(Ok(records)) => records,
-            Ok(Err(PeerFileParse::Version(found))) => bail!(version_refusal(
-                "table of heard sessions",
-                &self.path,
-                None,
-                found,
-                PEER_TABLE_VERSION,
-                Remedy::Cache
-            )),
+            Ok(Err(PeerFileParse::Version(found))) => {
+                bail!(PEER_TABLE_STORE.version_refusal(&self.path, None, found))
+            }
             Ok(Err(PeerFileParse::Corrupt(_))) | Err(_) => Vec::new(),
         };
         let mut marks_on_disk: BTreeMap<String, BTreeSet<String>> = on_disk
@@ -824,20 +821,18 @@ enum PeerFileParse {
     Corrupt(String),
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
 fn parse_peer_file(bytes: &[u8]) -> Result<Vec<PeerRecord>, PeerFileParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        PeerFileParse::Corrupt(format!("{}: {err}", unversioned_cause(PEER_TABLE_VERSION)))
-    })?;
-    if probe.version != PEER_TABLE_VERSION {
-        return Err(PeerFileParse::Version(probe.version));
-    }
-    let file: PeerTableFile = serde_json::from_slice(bytes).map_err(|err| {
-        PeerFileParse::Corrupt(format!(
-            "is not a version-{PEER_TABLE_VERSION} table of heard sessions: {err}"
-        ))
-    })?;
+    let file: PeerTableFile = PEER_TABLE_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                PeerFileParse::Corrupt(PEER_TABLE_STORE.unversioned_cause_with(&err))
+            }
+            Undecoded::Version(found) => PeerFileParse::Version(found),
+            Undecoded::Malformed(err) => {
+                PeerFileParse::Corrupt(PEER_TABLE_STORE.not_this_version(&err))
+            }
+        })?;
     Ok(file.peers)
 }
 
@@ -1042,6 +1037,7 @@ mod tests {
     use super::super::test_support::{TempDir, siblings_of, t_epoch};
     use super::*;
     use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
+    use crate::mesh::schema::unversioned_cause;
     use crate::testing::{install_log_collector, warn_snapshot};
 
     fn sighting(hash: &str, name: Option<&str>) -> PeerSighting {
@@ -2373,6 +2369,199 @@ mod tests {
             "the SCOPE wire rename bumps the peer table 1 -> 2"
         );
         assert_version_is_refused("peers-pre-scope-v1", 1, "no migration");
+    }
+
+    /// The whole warning a load of `bytes` sets the file aside with, `{path}` standing for
+    /// the table's path and `{aside}` for where it was moved.
+    fn set_aside_warning(tag: &str, bytes: &[u8]) -> String {
+        install_log_collector();
+        let tmp = TempDir::new(tag);
+        let path = tmp.path.join("peers.json");
+        fs::write(&path, bytes).unwrap();
+        let table = PeerTable::load(path.clone(), SystemTime::now()).unwrap();
+        assert!(table.snapshot().is_empty());
+        assert_eq!(
+            fs::read(tmp.path.join("peers.json.corrupt")).unwrap(),
+            bytes
+        );
+        warning_naming(&path)
+    }
+
+    fn warning_naming(path: &Path) -> String {
+        let path_text = path.display().to_string();
+        let start = format!("Mesh peer table '{path_text}' ");
+        let warns = warn_snapshot();
+        let warning = warns
+            .iter()
+            .find(|line| line.starts_with(&start))
+            .unwrap_or_else(|| panic!("no warning names {path_text}: {warns:#?}"));
+        warning
+            .replace(
+                &path.with_extension("json.corrupt").display().to_string(),
+                "{aside}",
+            )
+            .replace(&path_text, "{path}")
+    }
+
+    fn set_aside_text(what: &str) -> String {
+        format!(
+            "Mesh peer table '{{path}}' {what}. Starting with an empty peer table; peers re-appear as they announce. The file is kept at '{{aside}}'."
+        )
+    }
+
+    #[test]
+    fn each_set_aside_warning_reads_in_full() {
+        let unversioned = "has no readable `version` field, so its shape is unknown; this Coyote writes version 2";
+        assert_eq!(
+            set_aside_warning("peers-full-empty", b""),
+            set_aside_text(&format!(
+                "{unversioned}: EOF while parsing a value at line 1 column 0"
+            ))
+        );
+        assert_eq!(
+            set_aside_warning("peers-full-garbage", b"{not json"),
+            set_aside_text(&format!(
+                "{unversioned}: key must be a string at line 1 column 2"
+            ))
+        );
+        assert_eq!(
+            set_aside_warning("peers-full-bare-array", b"[]"),
+            set_aside_text(&format!(
+                "{unversioned}: invalid length 0, expected struct VersionProbe with 1 element at line 1 column 2"
+            ))
+        );
+        assert_eq!(
+            set_aside_warning(
+                "peers-full-unknown-field",
+                b"{\"version\": 2, \"peers\": [], \"later\": true}"
+            ),
+            set_aside_text(
+                "is not a version-2 table of heard sessions: unknown field `later`, expected `version` or `peers` at line 1 column 35"
+            )
+        );
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_set_aside_naming_the_error() {
+        install_log_collector();
+        let tmp = TempDir::new("peers-full-unreadable");
+        let path = tmp.path.join("peers.json");
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        let table = PeerTable::load(path.clone(), SystemTime::now()).unwrap();
+
+        assert!(table.snapshot().is_empty());
+        assert!(tmp.path.join("peers.json.corrupt").is_dir());
+        assert_eq!(
+            warning_naming(&path),
+            set_aside_text(&format!("could not be read: {cause}"))
+        );
+    }
+
+    #[test]
+    fn each_version_refusal_reads_in_full() {
+        for (found, cause) in [
+            (3, "A newer Coyote wrote it: upgrade Coyote to read it."),
+            (
+                1,
+                "It predates this layout and no migration exists for versions before 2.",
+            ),
+        ] {
+            let tmp = TempDir::new("peers-full-version");
+            let path = tmp.path.join("peers.json");
+            fs::write(&path, format!("{{\"version\": {found}, \"peers\": []}}")).unwrap();
+
+            let err = match PeerTable::load(path.clone(), SystemTime::now()) {
+                Ok(_) => panic!("a version {found} table must be refused"),
+                Err(err) => err.to_string(),
+            };
+
+            assert_eq!(
+                err,
+                format!(
+                    "Mesh table of heard sessions '{}' is version {found} but this Coyote writes version 2. {cause} It is cache: move the file aside to start fresh.",
+                    path.display()
+                )
+            );
+        }
+    }
+
+    /// On write, a file this build cannot read holds nothing to merge: it is replaced
+    /// with this table, not set aside and not refused.
+    #[test]
+    fn persist_replaces_a_table_it_cannot_read() {
+        for bytes in [
+            b"{not json".as_slice(),
+            b"",
+            b"{\"version\": 2, \"peers\": [], \"later\": true}",
+        ] {
+            let (table, _tmp) = table("peers-persist-corrupt");
+            table.observe(sighting("aa", None), SystemTime::now());
+            fs::create_dir_all(table.path.parent().unwrap()).unwrap();
+            fs::write(&table.path, bytes).unwrap();
+
+            table.persist_if_dirty().unwrap();
+
+            let written: PeerTableFile =
+                serde_json::from_slice(&fs::read(&table.path).unwrap()).unwrap();
+            let destinations: Vec<String> = written
+                .peers
+                .into_iter()
+                .map(|record| record.destination_hash)
+                .collect();
+            assert_eq!(destinations, ["aa"]);
+            assert!(!table.path.with_extension("json.corrupt").exists());
+        }
+    }
+
+    #[test]
+    fn persist_refusal_of_another_version_reads_in_full() {
+        let (table, _tmp) = table("peers-persist-version-full");
+        table.observe(sighting("aa", None), SystemTime::now());
+        fs::create_dir_all(table.path.parent().unwrap()).unwrap();
+        fs::write(&table.path, b"{\"version\": 3, \"peers\": []}").unwrap();
+
+        let err = table.persist_if_dirty().unwrap_err().to_string();
+
+        assert_eq!(
+            err,
+            format!(
+                "Mesh table of heard sessions '{}' is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+                table.path.display()
+            )
+        );
+    }
+
+    /// The write reads the disk only once it holds the table's lock, so a file another
+    /// writer finished while this one waited is what it merges with or refuses.
+    #[test]
+    fn persist_reads_the_disk_only_once_it_holds_the_lock() {
+        let (table, _tmp) = table("peers-persist-lock-order");
+        table.observe(sighting("aa", None), SystemTime::now());
+        let held = acquire_mesh_lock(
+            &table.path.with_added_extension("lock"),
+            "test",
+            EXCLUSIVE_LOCK_WAIT,
+        )
+        .unwrap();
+        let (started, starting) = std::sync::mpsc::channel();
+        let started = Mutex::new(started);
+        table.set_persist_hook(move || started.lock().send(()).unwrap());
+        let newer = b"{\"version\": 3, \"peers\": []}";
+
+        let written = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| table.persist_if_dirty());
+            starting.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            fs::write(&table.path, newer).unwrap();
+            drop(held);
+            writer.join().unwrap()
+        });
+
+        let err = written.expect_err("the file written under the held lock is read and refused");
+        assert!(err.to_string().contains("upgrade Coyote"), "{err}");
+        assert_eq!(fs::read(&table.path).unwrap(), newer);
     }
 
     /// The presence query the trust store asks for identity-tier rotation returns only

@@ -16,7 +16,7 @@ use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, Deadline, MAX_REQUEST_PAYLOAD_BYTES, RefusalCode, RequestError, link_to,
     redact_hashes, request_on_link, short,
 };
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{IdentityStanding, TrustStore};
 use crate::mesh::{
     PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, parse_rfc3339, rfc3339_utc, write_atomically,
@@ -125,6 +125,13 @@ pub(crate) const MAX_SOURCE_ASKS_PER_FETCH: usize = 4;
 const SOURCE_ASK_HEADROOM: Duration = Duration::from_secs(1);
 
 pub(crate) const PROPAGATION_STORE_VERSION: u64 = 1;
+
+const PROPAGATION_STORE: Store = Store {
+    store: "propagation fetch state",
+    record: "propagation fetch state",
+    version: PROPAGATION_STORE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// The delivery stamp cost this node demands of a fetched message. It announces no
 /// delivery stamp cost, so nothing is demanded and the supplied value is only logged. The
@@ -319,14 +326,9 @@ impl fmt::Display for FetchError {
                 f,
                 "The propagation node answered the get request with something other than a list of message bodies: {reason}"
             ),
-            Self::StoreVersion { path, found } => f.write_str(&version_refusal(
-                "propagation fetch state",
-                path,
-                None,
-                *found,
-                PROPAGATION_STORE_VERSION,
-                Remedy::Cache,
-            )),
+            Self::StoreVersion { path, found } => {
+                f.write_str(&PROPAGATION_STORE.version_refusal(path, None, *found))
+            }
             Self::Store(reason) => {
                 write!(
                     f,
@@ -1111,23 +1113,18 @@ fn is_past_horizon(recorded_at: SystemTime, now: SystemTime) -> bool {
     now.duration_since(recorded_at).unwrap_or_default() >= DEDUP_HORIZON
 }
 
-/// Reads the version alone first so a file from a newer Coyote gets a precise refusal
-/// rather than an unknown-field error from whatever the newer layout added.
 fn parse_store_file(bytes: &[u8]) -> Result<Loaded, StoreParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        StoreParse::Corrupt(format!(
-            "{}: {err}",
-            unversioned_cause(PROPAGATION_STORE_VERSION)
-        ))
-    })?;
-    if probe.version != PROPAGATION_STORE_VERSION {
-        return Err(StoreParse::Version(probe.version));
-    }
-    let file: StoreFile = serde_json::from_slice(bytes).map_err(|err| {
-        StoreParse::Corrupt(format!(
-            "is not a version-{PROPAGATION_STORE_VERSION} propagation fetch state: {err}"
-        ))
-    })?;
+    let file: StoreFile = PROPAGATION_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                StoreParse::Corrupt(PROPAGATION_STORE.unversioned_cause_with(&err))
+            }
+            Undecoded::Version(found) => StoreParse::Version(found),
+            Undecoded::Malformed(err) => {
+                StoreParse::Corrupt(PROPAGATION_STORE.not_this_version(&err))
+            }
+        })?;
     let seen = file
         .seen
         .iter()
@@ -2051,6 +2048,7 @@ mod tests {
     use crate::mesh::pending::{InboundKind, InboundStore};
     use crate::mesh::propagation::{OutboundMessage, build_signed_message};
     use crate::mesh::request::{OriginName, request_frame};
+    use crate::mesh::schema::unversioned_cause;
     use crate::mesh::session_destination_name;
     use crate::mesh::test_support::{
         TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch,
@@ -3620,6 +3618,143 @@ mod tests {
             br#"{"version": 1, "seen": [], "delivered": [], "deferred": [], "cursor": null, "later": true}"#,
             "is not a version-1 propagation fetch state",
         );
+    }
+
+    /// The whole warning naming `path`, `{path}` standing for the store's path and
+    /// `{aside}` for where it was moved.
+    fn warning_naming(path: &Path) -> String {
+        let path_text = path.display().to_string();
+        let start = format!("Propagation fetch state '{path_text}' ");
+        let warns = warn_snapshot();
+        let warning = warns
+            .iter()
+            .find(|line| line.starts_with(&start))
+            .unwrap_or_else(|| panic!("no warning names {path_text}: {warns:#?}"));
+        warning
+            .replace(
+                &path.with_extension("json.corrupt").display().to_string(),
+                "{aside}",
+            )
+            .replace(&path_text, "{path}")
+    }
+
+    fn set_aside_text(what: &str) -> String {
+        format!(
+            "Propagation fetch state '{{path}}' {what}. Starting with an empty store; already fetched messages may be delivered again. The file is kept at '{{aside}}'."
+        )
+    }
+
+    #[test]
+    fn each_set_aside_warning_reads_in_full() {
+        install_log_collector();
+        let unversioned = "has no readable `version` field, so its shape is unknown; this Coyote writes version 1";
+        for (tag, bytes, what) in [
+            (
+                "fetch-store-full-empty",
+                b"".as_slice(),
+                format!("{unversioned}: EOF while parsing a value at line 1 column 0"),
+            ),
+            (
+                "fetch-store-full-unversioned",
+                br#"{"seen": []}"#,
+                format!("{unversioned}: missing field `version` at line 1 column 12"),
+            ),
+            (
+                "fetch-store-full-unknown-field",
+                br#"{"version": 1, "seen": [], "delivered": [], "deferred": [], "cursor": null, "later": true}"#,
+                "is not a version-1 propagation fetch state: unknown field `later`, expected one of `version`, `seen`, `delivered`, `deferred`, `cursor` at line 1 column 83".to_string(),
+            ),
+            (
+                "fetch-store-full-bad-id",
+                br#"{"version": 1, "seen": [{"transient_id": "zz", "seen_at": "1970-01-01T00:00:01Z"}], "delivered": [], "deferred": [], "cursor": null}"#,
+                "holds a transient id that is not 64 hex digits: 'zz'".to_string(),
+            ),
+            (
+                "fetch-store-full-bad-cursor-time",
+                br#"{"version": 1, "seen": [], "delivered": [], "deferred": [], "cursor": {"node": "n", "last_synced_at": "later", "last_received": 0}}"#,
+                "holds a last_synced_at that is not RFC 3339: 'later'".to_string(),
+            ),
+        ] {
+            let tmp = TempDir::new(tag);
+            let path = tmp.path.join("propagation.json");
+            fs::write(&path, bytes).unwrap();
+
+            let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+            assert_eq!(store.len(), 0);
+            assert_eq!(fs::read(path.with_extension("json.corrupt")).unwrap(), bytes);
+            assert_eq!(warning_naming(&path), set_aside_text(&what));
+        }
+    }
+
+    /// One bad record makes the whole file unusable: the good records beside it are not
+    /// kept.
+    #[test]
+    fn a_bad_record_sets_the_whole_store_aside() {
+        install_log_collector();
+        let tmp = TempDir::new("fetch-store-one-bad-record");
+        let path = tmp.path.join("propagation.json");
+        let good = "1".repeat(64);
+        fs::write(
+            &path,
+            format!(
+                r#"{{"version": 1, "seen": [{{"transient_id": "{good}", "seen_at": "1970-01-01T00:00:01Z"}}, {{"transient_id": "zz", "seen_at": "1970-01-01T00:00:01Z"}}], "delivered": [], "deferred": [], "cursor": null}}"#
+            ),
+        )
+        .unwrap();
+
+        let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+        assert_eq!(store.len(), 0);
+        assert!(!store.contains(&[0x11; 32]));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_set_aside_naming_the_error() {
+        install_log_collector();
+        let tmp = TempDir::new("fetch-store-full-unreadable");
+        let path = tmp.path.join("propagation.json");
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+        assert_eq!(store.len(), 0);
+        assert!(path.with_extension("json.corrupt").is_dir());
+        assert_eq!(
+            warning_naming(&path),
+            set_aside_text(&format!("could not be read: {cause}"))
+        );
+    }
+
+    #[test]
+    fn each_version_refusal_reads_in_full() {
+        for (found, cause) in [
+            (2, "A newer Coyote wrote it: upgrade Coyote to read it."),
+            (
+                0,
+                "It predates this layout and no migration exists for versions before 1.",
+            ),
+        ] {
+            let tmp = TempDir::new("fetch-store-full-version");
+            let path = tmp.path.join("propagation.json");
+            fs::write(&path, format!(r#"{{"version": {found}}}"#)).unwrap();
+
+            let err = match FetchStore::load(path.clone(), t_epoch(1)) {
+                Ok(_) => panic!("a version {found} store must be refused"),
+                Err(err) => err.to_string(),
+            };
+
+            assert_eq!(
+                err,
+                format!(
+                    "Mesh propagation fetch state '{}' is version {found} but this Coyote writes version 1. {cause} It is cache: move the file aside to start fresh.",
+                    path.display()
+                )
+            );
+            assert!(path.exists(), "a refused file is left where it is");
+        }
     }
 
     #[test]
