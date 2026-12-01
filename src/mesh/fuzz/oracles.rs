@@ -4499,7 +4499,7 @@ impl JsonlGen {
     }
 }
 
-/// The file rule of `read_jsonl`: every non-blank line is a current-version pending record
+/// The file rule of `JsonlStore::list`: every non-blank line is a current-version pending record
 /// with an RFC 3339 `sent_at`, or the whole file is refused naming the first line that is not.
 fn expect_pending(text: &str) -> Result<Vec<PendingRecord>, usize> {
     text.lines()

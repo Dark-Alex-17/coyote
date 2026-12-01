@@ -6,22 +6,23 @@
 //! peer's reply can never be matched against one.
 
 use crate::mesh::access::{ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS};
+use crate::mesh::jsonl::{DirMode, FileMode, JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{Disposition, PEER_ID_MAX_CHARS, PeerMessage};
 use crate::mesh::notify::NoticeText;
 use crate::mesh::request::{redact_hashes, short};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::sent_threads::instances_holding_thread;
 use crate::mesh::wire_path::WirePath;
-use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339, write_atomically_owner_only};
+use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339};
 use crate::render::QuotingError;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
@@ -128,66 +129,49 @@ pub(crate) struct PendingRecord {
     pub kind: CorrelationKind,
 }
 
-/// How a store's errors name itself and one of its lines.
-#[derive(Clone, Copy)]
-struct StoreNames {
-    store: &'static str,
-    record: &'static str,
-}
-
-const PENDING_NAMES: StoreNames = StoreNames {
+pub(crate) const PENDING_STORE: Store = Store {
     store: "pending store",
     record: "pending question",
+    version: PENDING_RECORD_VERSION,
+    remedy: Remedy::Cache,
 };
 
-/// Open questions, newest first, in `<cache_dir>/mesh/pending-<instance_id>.jsonl`. Keyed
-/// by instance because a fork asks its own questions and must not collect the original's.
-/// Every read parses the whole file and refuses it on the first bad line: a partial list
-/// would drop a question silently, and the file is cache, so the remedy is to move it aside.
-pub(crate) struct PendingStore {
-    path: PathBuf,
-    /// Orders the read-modify-write of every mutation within this process; `file_lock`
-    /// does the same across processes.
-    write_lock: Mutex<()>,
-}
+/// Both stores hold what other sessions asked and sent, so only their owner may read
+/// them; a write waits on another process's lock for as long as it is held.
+const STORE_OPTIONS: StoreOptions = StoreOptions {
+    file_mode: FileMode::OwnerOnly,
+    dir_mode: DirMode::Default,
+    lock_wait: LockWait::Blocking,
+};
 
-impl PendingStore {
-    pub(crate) fn new(cache_dir: &Path, instance_id: &str) -> Self {
-        Self {
-            path: mesh_cache_dir(cache_dir).join(format!("pending-{instance_id}.jsonl")),
-            write_lock: Mutex::new(()),
-        }
+impl StoreRecord for PendingRecord {
+    const VERSION: u64 = PENDING_RECORD_VERSION;
+    // Spelled with its path because the schema scan takes every `: Store =` for a
+    // literal; this one names the literal above, which the scan does read.
+    const NAMES: crate::mesh::schema::Store = PENDING_STORE;
+
+    fn id(&self) -> &str {
+        &self.id
     }
 
-    #[cfg(test)]
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    fn stamp(&self) -> (&'static str, &str) {
+        ("sent_at", &self.sent_at)
     }
 
-    /// Newest first, with expired questions left out; the file is not touched.
-    pub(crate) fn list(&self, now: SystemTime) -> Result<Vec<PendingRecord>> {
-        let mut records = self.read_all()?;
-        records.retain(|record| !is_expired(record, now));
-        Ok(records)
-    }
-
-    /// Refuses, with the file untouched, anything `read_all` would refuse on the way back.
-    pub(crate) fn upsert(&self, record: PendingRecord, now: SystemTime) -> Result<()> {
-        if record.version != PENDING_RECORD_VERSION {
+    /// Refuses anything the reader would refuse on the way back.
+    fn validate(&self) -> Result<()> {
+        if self.version != PENDING_RECORD_VERSION {
             bail!(
                 "A pending question is version {} but this Coyote writes version {PENDING_RECORD_VERSION}; refusing to store it.",
-                record.version
+                self.version
             );
         }
-        if record.id.is_empty() || record.id.chars().count() > PEER_ID_MAX_CHARS {
+        if self.id.is_empty() || self.id.chars().count() > PEER_ID_MAX_CHARS {
             bail!(
                 "A pending question's id is empty or longer than {PEER_ID_MAX_CHARS} characters; refusing to store it."
             );
         }
-        for (field, text) in [
-            ("sent_at", &record.sent_at),
-            ("timeout_at", &record.timeout_at),
-        ] {
+        for (field, text) in [("sent_at", &self.sent_at), ("timeout_at", &self.timeout_at)] {
             if parse_rfc3339(text).is_none() {
                 bail!(
                     "A pending question's `{field}` is not an RFC 3339 timestamp; refusing to store it."
@@ -195,8 +179,8 @@ impl PendingStore {
             }
         }
         for (field, hash) in [
-            ("peer_destination", &record.peer_destination),
-            ("peer_identity", &record.peer_identity),
+            ("peer_destination", &self.peer_destination),
+            ("peer_identity", &self.peer_identity),
         ] {
             if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
                 bail!(
@@ -204,54 +188,67 @@ impl PendingStore {
                 );
             }
         }
-        if record.question.chars().count() > PENDING_QUESTION_MAX_CHARS {
+        if self.question.chars().count() > PENDING_QUESTION_MAX_CHARS {
             bail!(
                 "A pending question is longer than {PENDING_QUESTION_MAX_CHARS} characters; refusing to store it."
             );
         }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        match records.iter_mut().find(|existing| existing.id == record.id) {
-            Some(existing) => *existing = record,
-            None => records.insert(0, record),
+        Ok(())
+    }
+}
+
+/// Open questions, newest first, in `<cache_dir>/mesh/pending-<instance_id>.jsonl`. Keyed
+/// by instance because a fork asks its own questions and must not collect the original's.
+/// Every read parses the whole file and refuses it on the first bad line: a partial list
+/// would drop a question silently, and the file is cache, so the remedy is to move it aside.
+pub(crate) struct PendingStore {
+    file: JsonlStore<PendingRecord>,
+}
+
+impl PendingStore {
+    pub(crate) fn new(cache_dir: &Path, instance_id: &str) -> Self {
+        Self {
+            file: JsonlStore::new(
+                mesh_cache_dir(cache_dir).join(format!("pending-{instance_id}.jsonl")),
+                STORE_OPTIONS,
+            ),
         }
-        evict(&mut records, now);
-        self.write_all(&records)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    /// Newest first, with expired questions left out; the file is not touched.
+    pub(crate) fn list(&self, now: SystemTime) -> Result<Vec<PendingRecord>> {
+        let mut records = self.file.list()?;
+        records.retain(|record| !is_expired(record, now));
+        Ok(records)
+    }
+
+    /// Refuses, with the file untouched, anything the reader would refuse on the way back.
+    pub(crate) fn upsert(&self, record: PendingRecord, now: SystemTime) -> Result<()> {
+        self.file.upsert_with(record, |records| {
+            evict(records, now);
+        })
     }
 
     /// `true` when a record with `id` was there to remove.
     pub(crate) fn remove(&self, id: &str) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let before = records.len();
-        records.retain(|record| record.id != id);
-        if records.len() == before {
-            return Ok(false);
-        }
-        self.write_all(&records)?;
-        Ok(true)
+        self.file.remove(id)
     }
 
     #[cfg(test)]
     pub(crate) fn prune(&self, now: SystemTime) -> Result<usize> {
-        // Nothing to prune means nothing to lock: taking the file lock would create the
-        // cache directory for a store that does not exist yet.
-        if !self.path.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let removed = evict(&mut records, now);
-        if removed > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(removed)
+        let removed = self.file.with_locked_if_exists(|mut records| {
+            let removed = evict(&mut records, now);
+            if removed > 0 {
+                self.file.write_all(&records)?;
+            }
+            Ok(removed)
+        })?;
+        Ok(removed.unwrap_or(0))
     }
 
     /// The questions this store still has something to do with, newest first, after
@@ -260,36 +257,17 @@ impl PendingStore {
     /// to show, so it is dropped from the file in the same pass. The file is left as it
     /// was when anything fails.
     pub(crate) fn load_pending(&self, now: SystemTime) -> Result<Vec<PendingRecord>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let before = records.len();
-        evict(&mut records, now);
-        records.retain(|record| record.state != PendingState::Answered || record.reply.is_some());
-        if records.len() != before {
-            self.write_all(&records)?;
-        }
-        Ok(records)
-    }
-
-    fn file_lock(&self) -> Result<File> {
-        file_lock(&self.path, PENDING_NAMES)
-    }
-
-    fn read_all(&self) -> Result<Vec<PendingRecord>> {
-        read_jsonl(
-            &self.path,
-            PENDING_NAMES,
-            PENDING_RECORD_VERSION,
-            |record: &PendingRecord| ("sent_at", &record.sent_at),
-        )
-    }
-
-    fn write_all(&self, records: &[PendingRecord]) -> Result<()> {
-        write_jsonl(&self.path, records, PENDING_NAMES)
+        let pending = self.file.with_locked_if_exists(|mut records| {
+            let before = records.len();
+            evict(&mut records, now);
+            records
+                .retain(|record| record.state != PendingState::Answered || record.reply.is_some());
+            if records.len() != before {
+                self.file.write_all(&records)?;
+            }
+            Ok(records)
+        })?;
+        Ok(pending.unwrap_or_default())
     }
 }
 
@@ -585,10 +563,65 @@ mod session_thread_serde_tests {
     }
 }
 
-const INBOUND_NAMES: StoreNames = StoreNames {
+pub(crate) const INBOUND_STORE: Store = Store {
     store: "inbound store",
     record: "inbound question",
+    version: INBOUND_RECORD_VERSION,
+    remedy: Remedy::Cache,
 };
+
+impl StoreRecord for InboundRecord {
+    const VERSION: u64 = INBOUND_RECORD_VERSION;
+    const NAMES: crate::mesh::schema::Store = INBOUND_STORE;
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn stamp(&self) -> (&'static str, &str) {
+        ("received_at", &self.received_at)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version != INBOUND_RECORD_VERSION {
+            bail!(
+                "An inbound question is version {} but this Coyote writes version {INBOUND_RECORD_VERSION}; refusing to store it.",
+                self.version
+            );
+        }
+        if self.id.is_empty() || self.id.chars().count() > PEER_ID_MAX_CHARS {
+            bail!(
+                "An inbound question's id is empty or longer than {PEER_ID_MAX_CHARS} characters; refusing to store it."
+            );
+        }
+        if parse_rfc3339(&self.received_at).is_none() {
+            bail!(
+                "An inbound question's `received_at` is not an RFC 3339 timestamp; refusing to store it."
+            );
+        }
+        for (field, hash) in [
+            ("peer_destination", &self.peer_destination),
+            ("peer_identity", &self.peer_identity),
+        ] {
+            if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
+                bail!(
+                    "An inbound question's {field} is not 32 lowercase hex characters; refusing to store it."
+                );
+            }
+        }
+        if self.question.chars().count() > PENDING_QUESTION_MAX_CHARS {
+            bail!(
+                "An inbound question is longer than {PENDING_QUESTION_MAX_CHARS} characters; refusing to store it."
+            );
+        }
+        if self.envoy_question.chars().count() > INBOUND_ENVOY_QUESTION_MAX_CHARS {
+            bail!(
+                "An inbound question's envoy question is longer than {INBOUND_ENVOY_QUESTION_MAX_CHARS} characters; refusing to store it."
+            );
+        }
+        validate_kind_shape(self)
+    }
+}
 
 /// What one `adopt_from` merge did: how many rows came over, and this store's expired
 /// rows whose ids they took, handed back so the caller can announce them.
@@ -603,21 +636,22 @@ pub(crate) struct Adopted {
 /// `Correlations` never sees these ids: a peer reply naming one must not read as the
 /// answer to a question of ours. Same file discipline as `PendingStore`.
 pub(crate) struct InboundStore {
-    path: PathBuf,
-    write_lock: Mutex<()>,
+    file: JsonlStore<InboundRecord>,
 }
 
 impl InboundStore {
     pub(crate) fn new(cache_dir: &Path, instance_id: &str) -> Self {
         Self {
-            path: mesh_cache_dir(cache_dir).join(format!("inbound-{instance_id}.jsonl")),
-            write_lock: Mutex::new(()),
+            file: JsonlStore::new(
+                mesh_cache_dir(cache_dir).join(format!("inbound-{instance_id}.jsonl")),
+                STORE_OPTIONS,
+            ),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.file.path()
     }
 
     /// Refuses, with the file untouched, anything the reader would refuse on the way
@@ -649,18 +683,17 @@ impl InboundStore {
         now: SystemTime,
         refused_by: impl FnOnce(&[InboundRecord]) -> Option<E>,
     ) -> Result<Result<Option<InboundRecord>, E>> {
-        let _guard = self.write_lock.lock();
-        let _file_lock = file_lock(&self.path, INBOUND_NAMES)?;
-        let mut records = self.read_all()?;
-        let live: Vec<InboundRecord> = records
-            .iter()
-            .filter(|record| !record.is_expired(now))
-            .cloned()
-            .collect();
-        if let Some(refusal) = refused_by(&live) {
-            return Ok(Err(refusal));
-        }
-        self.insert_under_lock(&mut records, record, now).map(Ok)
+        self.file.with_locked(|mut records| {
+            let live: Vec<InboundRecord> = records
+                .iter()
+                .filter(|record| !record.is_expired(now))
+                .cloned()
+                .collect();
+            if let Some(refusal) = refused_by(&live) {
+                return Ok(Err(refusal));
+            }
+            self.insert_under_lock(&mut records, record, now).map(Ok)
+        })
     }
 
     /// The expired row whose id `record` took, if any, is handed back rather than
@@ -671,43 +704,7 @@ impl InboundStore {
         record: InboundRecord,
         now: SystemTime,
     ) -> Result<Option<InboundRecord>> {
-        if record.version != INBOUND_RECORD_VERSION {
-            bail!(
-                "An inbound question is version {} but this Coyote writes version {INBOUND_RECORD_VERSION}; refusing to store it.",
-                record.version
-            );
-        }
-        if record.id.is_empty() || record.id.chars().count() > PEER_ID_MAX_CHARS {
-            bail!(
-                "An inbound question's id is empty or longer than {PEER_ID_MAX_CHARS} characters; refusing to store it."
-            );
-        }
-        if parse_rfc3339(&record.received_at).is_none() {
-            bail!(
-                "An inbound question's `received_at` is not an RFC 3339 timestamp; refusing to store it."
-            );
-        }
-        for (field, hash) in [
-            ("peer_destination", &record.peer_destination),
-            ("peer_identity", &record.peer_identity),
-        ] {
-            if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
-                bail!(
-                    "An inbound question's {field} is not 32 lowercase hex characters; refusing to store it."
-                );
-            }
-        }
-        if record.question.chars().count() > PENDING_QUESTION_MAX_CHARS {
-            bail!(
-                "An inbound question is longer than {PENDING_QUESTION_MAX_CHARS} characters; refusing to store it."
-            );
-        }
-        if record.envoy_question.chars().count() > INBOUND_ENVOY_QUESTION_MAX_CHARS {
-            bail!(
-                "An inbound question's envoy question is longer than {INBOUND_ENVOY_QUESTION_MAX_CHARS} characters; refusing to store it."
-            );
-        }
-        validate_kind_shape(&record)?;
+        record.validate()?;
         let displaced = match records.iter().position(|existing| existing.id == record.id) {
             // An expired row's id is free again; the fresh filing goes to the head so
             // the file stays newest first.
@@ -740,35 +737,23 @@ impl InboundStore {
             }
         };
         records.truncate(INBOUND_MAX_ENTRIES);
-        write_jsonl(&self.path, records, INBOUND_NAMES)?;
+        self.file.write_all(records)?;
         Ok(displaced)
     }
 
     /// The record with `id`, expired or not; the file is not touched.
     pub(crate) fn get(&self, id: &str) -> Result<Option<InboundRecord>> {
-        Ok(self.read_all()?.into_iter().find(|record| record.id == id))
+        self.file.get(id)
     }
 
     /// `true` when a record with `id` was there to remove.
     pub(crate) fn remove(&self, id: &str) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = file_lock(&self.path, INBOUND_NAMES)?;
-        let mut records = self.read_all()?;
-        let before = records.len();
-        records.retain(|record| record.id != id);
-        if records.len() == before {
-            return Ok(false);
-        }
-        write_jsonl(&self.path, &records, INBOUND_NAMES)?;
-        Ok(true)
+        self.file.remove(id)
     }
 
     /// Newest first, with expired questions left out; the file is not touched.
     pub(crate) fn list(&self, now: SystemTime) -> Result<Vec<InboundRecord>> {
-        let mut records = self.read_all()?;
+        let mut records = self.file.list()?;
         records.retain(|record| !record.is_expired(now));
         Ok(records)
     }
@@ -777,19 +762,16 @@ impl InboundStore {
     /// them back, newest first, so the caller can say what went; the file is rewritten
     /// only when something did. A store with no file yet has nothing to expire.
     pub(crate) fn prune_expired(&self, now: SystemTime) -> Result<Vec<InboundRecord>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = file_lock(&self.path, INBOUND_NAMES)?;
-        let (kept, expired): (Vec<InboundRecord>, Vec<InboundRecord>) = self
-            .read_all()?
-            .into_iter()
-            .partition(|record| !record.is_expired(now));
-        if !expired.is_empty() {
-            write_jsonl(&self.path, &kept, INBOUND_NAMES)?;
-        }
-        Ok(expired)
+        let expired = self.file.with_locked_if_exists(|records| {
+            let (kept, expired): (Vec<InboundRecord>, Vec<InboundRecord>) = records
+                .into_iter()
+                .partition(|record| !record.is_expired(now));
+            if !expired.is_empty() {
+                self.file.write_all(&kept)?;
+            }
+            Ok(expired)
+        })?;
+        Ok(expired.unwrap_or_default())
     }
 
     /// Copies `other`'s unexpired questions into this store under one lock and one write;
@@ -802,40 +784,30 @@ impl InboundStore {
         if incoming.is_empty() {
             return Ok(Adopted::default());
         }
-        let _guard = self.write_lock.lock();
-        let _file_lock = file_lock(&self.path, INBOUND_NAMES)?;
-        let records = self.read_all()?;
-        let adopted: Vec<InboundRecord> = incoming
-            .into_iter()
-            .filter(|record| {
-                !records
-                    .iter()
-                    .any(|existing| existing.id == record.id && !existing.is_expired(now))
-            })
-            .collect();
-        let count = adopted.len();
-        if count == 0 {
-            return Ok(Adopted::default());
-        }
-        // Only an expired row can share an id with an adopted one: live twins were
-        // filtered out above.
-        let (displaced, mut records): (Vec<InboundRecord>, Vec<InboundRecord>) = records
-            .into_iter()
-            .partition(|existing| adopted.iter().any(|record| record.id == existing.id));
-        records.extend(adopted);
-        records.sort_by(|a, b| b.received_at.cmp(&a.received_at));
-        records.truncate(INBOUND_MAX_ENTRIES);
-        write_jsonl(&self.path, &records, INBOUND_NAMES)?;
-        Ok(Adopted { count, displaced })
-    }
-
-    fn read_all(&self) -> Result<Vec<InboundRecord>> {
-        read_jsonl(
-            &self.path,
-            INBOUND_NAMES,
-            INBOUND_RECORD_VERSION,
-            |record: &InboundRecord| ("received_at", &record.received_at),
-        )
+        self.file.with_locked(|records| {
+            let adopted: Vec<InboundRecord> = incoming
+                .into_iter()
+                .filter(|record| {
+                    !records
+                        .iter()
+                        .any(|existing| existing.id == record.id && !existing.is_expired(now))
+                })
+                .collect();
+            let count = adopted.len();
+            if count == 0 {
+                return Ok(Adopted::default());
+            }
+            // Only an expired row can share an id with an adopted one: live twins were
+            // filtered out above.
+            let (displaced, mut records): (Vec<InboundRecord>, Vec<InboundRecord>) = records
+                .into_iter()
+                .partition(|existing| adopted.iter().any(|record| record.id == existing.id));
+            records.extend(adopted);
+            records.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+            records.truncate(INBOUND_MAX_ENTRIES);
+            self.file.write_all(&records)?;
+            Ok(Adopted { count, displaced })
+        })
     }
 }
 
@@ -887,114 +859,6 @@ fn validate_kind_shape(record: &InboundRecord) -> Result<()> {
 /// or more before `now`. A stamp in the future (clock stepped back) reads as just made.
 fn is_stale(stamp: &str, now: SystemTime) -> bool {
     parse_rfc3339(stamp).is_some_and(|at| now.duration_since(at).unwrap_or_default() >= PENDING_TTL)
-}
-
-/// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
-/// Coyote process of one identity shares the cache directory, and `write_atomically`
-/// renames over the file itself, so the lock lives on a sibling that is never replaced.
-fn file_lock(path: &Path, names: StoreNames) -> Result<File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
-    }
-    let lock_path = path.with_added_extension("lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| {
-            format!(
-                "Failed to open mesh {} lock '{}'",
-                names.store,
-                lock_path.display()
-            )
-        })?;
-    file.lock().with_context(|| {
-        format!(
-            "Failed to lock mesh {} lock '{}'",
-            names.store,
-            lock_path.display()
-        )
-    })?;
-    Ok(file)
-}
-
-/// Every record in the file, refusing the whole file on the first line that is not one
-/// of `version`. `stamp` names the record's timestamp field and its text, so a record
-/// whose time does not parse is refused here rather than read as never expiring.
-fn read_jsonl<T: DeserializeOwned>(
-    path: &Path,
-    names: StoreNames,
-    version: u64,
-    stamp: impl Fn(&T) -> (&'static str, &str),
-) -> Result<Vec<T>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("Failed to read mesh {} '{}'", names.store, path.display())
-            });
-        }
-    };
-    let mut records = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let not_a_record = || {
-            format!(
-                "Mesh {} '{}' line {} is not a {}. {}",
-                names.store,
-                path.display(),
-                index + 1,
-                names.record,
-                Remedy::Cache.sentence()
-            )
-        };
-        // The version is read on its own first so a record from a newer Coyote is
-        // named as such rather than failing on whatever field the newer layout added.
-        let probe: VersionProbe = serde_json::from_str(line).with_context(|| {
-            unversioned_refusal(names.store, path, Some(index + 1), version, Remedy::Cache)
-        })?;
-        if probe.version != version {
-            bail!(version_refusal(
-                names.store,
-                path,
-                Some(index + 1),
-                probe.version,
-                version,
-                Remedy::Cache
-            ));
-        }
-        let record: T = serde_json::from_str(line).with_context(not_a_record)?;
-        let (field, at) = stamp(&record);
-        if parse_rfc3339(at).is_none() {
-            bail!(
-                "Mesh {} '{}' line {} has a `{field}` that is not an RFC 3339 timestamp. {}",
-                names.store,
-                path.display(),
-                index + 1,
-                Remedy::Cache.sentence()
-            );
-        }
-        records.push(record);
-    }
-    Ok(records)
-}
-
-fn write_jsonl<T: Serialize>(path: &Path, records: &[T], names: StoreNames) -> Result<()> {
-    let mut text = String::new();
-    for record in records {
-        text.push_str(
-            &serde_json::to_string(record)
-                .with_context(|| format!("Failed to serialize a mesh {}", names.record))?,
-        );
-        text.push('\n');
-    }
-    write_atomically_owner_only(path, text.as_bytes())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1351,9 +1215,11 @@ impl Correlations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::jsonl::lock_waits;
     use crate::mesh::message::PeerKind;
     use crate::mesh::test_support::{TempDir, t_epoch};
     use crate::mesh::{hex_lower, rfc3339_utc};
+    use std::path::PathBuf;
 
     fn record(id: &str, sent_at: SystemTime, state: PendingState) -> PendingRecord {
         PendingRecord {
@@ -1493,7 +1359,7 @@ mod tests {
                 let correlations = Arc::clone(&correlations);
                 move || step(&correlations)
             });
-            std::thread::sleep(Duration::from_millis(200));
+            lock_waits::wait_for_a_writer_on(&lock_path, Duration::from_secs(10));
             let (read, answered) = std::sync::mpsc::channel();
             let reader = std::thread::spawn({
                 let correlations = Arc::clone(&correlations);
@@ -1569,7 +1435,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ids(&old.read_all().unwrap()),
+            ids(&old.file.list().unwrap()),
             ["old-expired", "old-answered"]
         );
         let broken = mesh_cache_dir(&tmp.path).join("pending-broken.jsonl");
@@ -1788,7 +1654,7 @@ mod tests {
             t_epoch(base - 3_600 * 24 * 8),
             PendingState::Open,
         ));
-        store.write_all(&records).unwrap();
+        store.file.write_all(&records).unwrap();
 
         assert_eq!(store.prune(t_epoch(base + 10_000)).unwrap(), 3);
         let listed = store.list(t_epoch(base + 10_000)).unwrap();
@@ -2152,7 +2018,7 @@ mod tests {
             .rev()
             .map(|n| inbound(&format!("q{n}"), t_epoch(base + n as u64)))
             .collect();
-        write_jsonl(store.path(), &records, INBOUND_NAMES).unwrap();
+        store.file.write_all(&records).unwrap();
         store
             .upsert(
                 inbound("latest", t_epoch(base + 10_000)),
@@ -2972,7 +2838,7 @@ mod tests {
             .rev()
             .map(|n| inbound(&format!("q{n}"), base + Duration::from_secs(n as u64 * 2)))
             .collect();
-        write_jsonl(store.path(), &full, INBOUND_NAMES).unwrap();
+        store.file.write_all(&full).unwrap();
         let expired_before = store.list(now).unwrap().len();
         assert!(
             expired_before < INBOUND_MAX_ENTRIES,
@@ -3579,7 +3445,7 @@ mod tests {
         };
         records.push(record("escalated", t_epoch(base), PendingState::Escalated));
         assert_eq!(records.len(), PENDING_MAX_ENTRIES + 1);
-        store.write_all(&records).unwrap();
+        store.file.write_all(&records).unwrap();
 
         assert_eq!(store.prune(t_epoch(base + 10_000)).unwrap(), 1);
 
@@ -3618,7 +3484,7 @@ mod tests {
         };
         records.push(record("oldest-question", t_epoch(base), PendingState::Open));
         assert_eq!(records.len(), PENDING_MAX_ENTRIES + 1);
-        store.write_all(&records).unwrap();
+        store.file.write_all(&records).unwrap();
 
         assert_eq!(store.prune(t_epoch(base + 10_000)).unwrap(), 1);
 
