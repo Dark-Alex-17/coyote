@@ -882,6 +882,87 @@ mod tests {
         );
     }
 
+    /// When `instances.json.corrupt` cannot be replaced, here by a directory that is not
+    /// empty, the write warns that it replaces the registry in place and still files the row.
+    #[test]
+    fn a_corrupt_registry_that_cannot_be_moved_aside_is_replaced_in_place() {
+        install_log_collector();
+        let tmp = TempDir::new("instances-corrupt-stuck");
+        let path = write_raw(&tmp, b"{not json");
+        let aside = path.with_extension("json.corrupt");
+        fs::create_dir_all(aside.join("kept")).unwrap();
+        fs::write(aside.join("kept").join("file"), b"kept").unwrap();
+        let err = redact_hashes(&fs::rename(&path, &aside).unwrap_err().to_string());
+
+        assert!(live(&tmp.path).is_empty());
+        register(&tmp.path, ID_A, row(&"aa".repeat(16), "temp"));
+
+        assert_eq!(
+            lines_naming(warn_snapshot(), &path),
+            vec![
+                "Mesh instance registry '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2 (key must be a string at line 1 column 2). `.mesh people list` and `mesh__peers` name none of your sessions until the next `.mesh on` moves the file aside.".to_string(),
+                "Mesh instance registry '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2 (key must be a string at line 1 column 2). Starting it afresh, so `.mesh people list` and `mesh__peers` name your other running sessions only once each runs `.mesh on` again. Nothing else needs to be done; delete '{path}.corrupt' once you no longer need it.".to_string(),
+                format!(
+                    "Mesh instance registry '{{path}}' could not be moved to '{{path}}.corrupt' ({err}), so it is replaced in place. Remove the file at '{{path}}' if this warning repeats."
+                ),
+            ]
+        );
+        let file = written(&tmp);
+        assert_eq!(file.version, INSTANCES_VERSION);
+        assert_eq!(
+            file.instances.keys().collect::<Vec<_>>(),
+            vec![ID_A],
+            "the registry is replaced in place"
+        );
+        assert_eq!(
+            fs::read(aside.join("kept").join("file")).unwrap(),
+            b"kept",
+            "the directory in the way is left as it was"
+        );
+    }
+
+    /// When `instances.json.v1` cannot be replaced, here by a directory that is not
+    /// empty, the write logs at debug level only that it replaces the registry in place.
+    #[test]
+    fn an_older_registry_that_cannot_be_moved_aside_is_replaced_in_place() {
+        install_log_collector();
+        let tmp = TempDir::new("instances-older-stuck");
+        let path = write_raw(&tmp, br#"{"version":1,"instances":{}}"#);
+        let aside = path.with_extension("json.v1");
+        fs::create_dir_all(aside.join("kept")).unwrap();
+        fs::write(aside.join("kept").join("file"), b"kept").unwrap();
+        let err = redact_hashes(&fs::rename(&path, &aside).unwrap_err().to_string());
+
+        register(&tmp.path, ID_A, row(&"aa".repeat(16), "temp"));
+
+        assert_eq!(
+            lines_naming(crate::testing::debug_snapshot(), &path),
+            vec![
+                "Mesh instance registry '{path}' is version 1, written by an earlier Coyote; moving it to '{path}.v1' and starting afresh at version 2".to_string(),
+                format!(
+                    "Mesh instance registry '{{path}}' could not be moved to '{{path}}.v1' ({err}), so it is replaced in place"
+                ),
+            ]
+        );
+        assert_eq!(
+            lines_naming(warn_snapshot(), &path),
+            Vec::<String>::new(),
+            "an older registry is replaced quietly"
+        );
+        let file = written(&tmp);
+        assert_eq!(file.version, INSTANCES_VERSION);
+        assert_eq!(
+            file.instances.keys().collect::<Vec<_>>(),
+            vec![ID_A],
+            "only the new row is filed"
+        );
+        assert_eq!(
+            fs::read(aside.join("kept").join("file")).unwrap(),
+            b"kept",
+            "the directory in the way is left as it was"
+        );
+    }
+
     /// Every line logged about the registry at `path`, `{path}` standing for it.
     fn lines_naming(lines: Vec<String>, path: &Path) -> Vec<String> {
         let path_text = path.display().to_string();

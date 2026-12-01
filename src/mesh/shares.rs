@@ -1855,11 +1855,7 @@ fn read_shares_file(path: &Path) -> Result<Option<SharesFile>> {
     }
 }
 
-/// Refuses, naming the file and setting nothing aside, a list with no readable version,
-/// of another version, that does not parse at this version or that holds an entry to
-/// fix. A hand-edited pattern or override path the write path would have refused is
-/// refused here too, so neither is ever inert; a `peer` that is not canonical can only
-/// narrow an allow, so it loads and matches nobody.
+/// Refuses in place, setting nothing aside, a list it cannot read at this version or with an entry to fix.
 fn parse_shares_file(path: &Path, text: &str) -> Result<SharesFile> {
     let file: SharesFile = SHARES_STORE
         .decode_versioned(text.as_bytes(), Format::Yaml)
@@ -1874,6 +1870,9 @@ fn parse_shares_file(path: &Path, text: &str) -> Result<SharesFile> {
                 SHARES_STORE.remedy.sentence()
             )),
         })?;
+    // A hand-edited pattern or override path the write path would have refused is refused
+    // here too, so neither is ever inert; a `peer` that is not canonical can only narrow an
+    // allow, so it loads and matches nobody.
     validate_entries(&file).with_context(|| {
         format!(
             "Mesh share list '{}' has an entry to fix or remove. {}",

@@ -3498,9 +3498,7 @@ impl State {
     }
 }
 
-/// Refuses, naming the file and setting nothing aside, a list with no readable version,
-/// of another version, that does not parse at this version, or with a key that is not
-/// canonical or a destination bound to an identity it does not list.
+/// Refuses in place, setting nothing aside, a list it cannot read at this version or with an entry to fix.
 fn parse_trust_file(path: &Path, text: &str) -> Result<TrustFile> {
     let mut file: TrustFile = TRUST_STORE
         .decode_versioned(text.as_bytes(), Format::Yaml)
@@ -3515,6 +3513,8 @@ fn parse_trust_file(path: &Path, text: &str) -> Result<TrustFile> {
                 TRUST_STORE.remedy.sentence()
             )),
         })?;
+    // An entry to fix is a key that is not canonical or a destination bound to an identity
+    // the list does not hold.
     refuse_non_canonical_keys(path, &file)?;
     refuse_dangling_identities(path, &file)?;
     migrate_labels(&mut file);

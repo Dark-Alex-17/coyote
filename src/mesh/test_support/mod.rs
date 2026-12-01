@@ -174,8 +174,9 @@ impl Drop for TempDir {
     }
 }
 
-/// The whole warning that starts `{subject} '<path>' `, `{path}` standing for `path` and
-/// `{aside}` for `<path>.corrupt`, where a cache store moves a file it cannot use.
+/// The first warning that starts `{subject} '<path>' `, whole, with `{path}` standing for
+/// `path` and `{aside}` for `path.with_extension("json.corrupt")`, where a cache store moves
+/// a file it cannot use.
 pub(crate) fn warning_naming(subject: &str, path: &Path) -> String {
     let path_text = path.display().to_string();
     let start = format!("{subject} '{path_text}' ");

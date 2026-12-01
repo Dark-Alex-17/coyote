@@ -1113,7 +1113,7 @@ fn is_past_horizon(recorded_at: SystemTime, now: SystemTime) -> bool {
     now.duration_since(recorded_at).unwrap_or_default() >= DEDUP_HORIZON
 }
 
-/// `Version` for a store the caller refuses; `Corrupt`, one bad record will do, to set aside.
+/// `Version` for a store the caller refuses; `Corrupt` for one it sets aside, which one bad record is enough to make.
 fn parse_store_file(bytes: &[u8]) -> Result<Loaded, StoreParse> {
     let file: StoreFile = PROPAGATION_STORE
         .decode_versioned(bytes, Format::Json)
