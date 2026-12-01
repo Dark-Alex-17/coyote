@@ -1095,15 +1095,10 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
 
 /// The `.mesh people list` sample names your running and your ended session and a named
 /// user's named session the way the code does (`you` and the session name, ` (ended)`
-/// after an ended one).
+/// after an ended one). `the_other_session_rows_are_built_from_the_pieces_doc_drift_quotes`
+/// holds `ENDED_SESSION_MARK` to ` (ended)`.
 #[test]
 fn the_mesh_pages_name_sessions_and_labels_as_the_code_formats_them() {
-    let repl = read(repo_root().join("src/repl/mesh.rs"));
-    assert!(
-        repl.contains("const ENDED_SESSION_MARK: &str = \" (ended)\";"),
-        "an ended session of yours is no longer marked ` (ended)`"
-    );
-
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let peers_section = section("Mesh-Commands.md", &page, "### `.mesh people list`");
@@ -1864,12 +1859,12 @@ fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
         (
             "loopback_hint",
             "\"{LOOPBACK_HINT_LEAD}{endpoint}{LOOPBACK_HINT_TAIL}\"",
-            "",
+            "{LOOPBACK_HINT_LEAD}",
         ),
         (
             "lan_bind_failure_message",
             "\"{LAN_BIND_FAILURE_LEAD}{err}{LAN_BIND_FAILURE_TAIL}\"",
-            "",
+            "{LAN_BIND_FAILURE_LEAD}",
         ),
     ] {
         let body = fn_body("src/mesh/node.rs", producer);
@@ -3811,7 +3806,10 @@ fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
         ],
     );
     let awaiting = const_str("src/repl/mesh.rs", "AWAITING_THE_MODEL");
-    assert_eq!(awaiting, "answered, awaiting the model");
+    assert_eq!(
+        awaiting, "answered, awaiting the model",
+        "AWAITING_THE_MODEL is private, so src/doc_drift.rs spells it in the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines and the_pending_lists_section_shows_the_block_shape_render_pending_prints; reword both with it"
+    );
     assert!(
         fn_body("src/repl/mesh.rs", "answer_footer").contains("route.command()"),
         "answer_footer no longer names the command its route dispatches to"
@@ -4451,7 +4449,8 @@ fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
 fn the_other_session_rows_are_built_from_the_pieces_doc_drift_quotes() {
     assert_eq!(
         const_str("src/repl/mesh.rs", "ENDED_SESSION_MARK"),
-        " (ended)"
+        " (ended)",
+        "an ended session of yours is no longer marked ` (ended)`, as the `.mesh people list` sample and the pending-lists section show it"
     );
     assert!(
         fn_body("src/repl/mesh.rs", "asked_by").contains("own_session_name(session)"),
@@ -4704,6 +4703,9 @@ fn printed_from(span: &str, pool: &[String]) -> bool {
 /// literal that splices a const of src/repl/mesh.rs reads as the sentence it prints, the
 /// const's text in place of its name. The consts an emitter prints or passes on as they
 /// stand are listed beside it, so a const it only compares against is not a fragment.
+/// Every other `&str` const an emitter names bare goes on `compared_only` as (emitter,
+/// const, why it is read but not printed), so a const the emitter starts printing cannot
+/// stay off the pool unnoticed.
 fn trust_verb_fragments() -> Vec<String> {
     let repl = "src/repl/mesh.rs";
     let trust = "src/mesh/trust.rs";
@@ -4723,9 +4725,25 @@ fn trust_verb_fragments() -> Vec<String> {
         ("classify_forget", &[]),
         ("confirmed_user_arg", &[]),
     ];
+    let compared_only: [(&str, &str, &str); 0] = [];
     let mut fragments = Vec::new();
+    let mut unlisted = Vec::new();
     for (name, printed) in emitters {
         let body = fn_body(repl, name);
+        let words: Vec<&str> = body
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        for word in &words {
+            let bare = words.iter().filter(|other| *other == word).count()
+                > body.matches(&format!("{{{word}}}")).count();
+            let listed = printed.contains(word)
+                || compared_only
+                    .iter()
+                    .any(|(emitter, constant, _)| *emitter == name && constant == word);
+            if bare && !listed && names_str_const(&repl_source, word) {
+                unlisted.push(format!("{name}: {word}"));
+            }
+        }
         fragments.extend(
             string_literals(&body)
                 .iter()
@@ -4741,6 +4759,12 @@ fn trust_verb_fragments() -> Vec<String> {
             fragments.push(const_str_in(repl, &repl_source, constant));
         }
     }
+    unlisted.sort();
+    unlisted.dedup();
+    assert!(
+        unlisted.is_empty(),
+        "these emitters name a &str const of {repl} bare without listing it as printed or compared only: {unlisted:?}"
+    );
     let mut sources: Vec<String> = [
         "untrust_destination",
         "untrust_identity",

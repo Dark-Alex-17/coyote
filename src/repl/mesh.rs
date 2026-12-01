@@ -12267,6 +12267,14 @@ const OTHER_LABEL: &str = "this node";
                 .any(|(path, _)| path.contains("conformance") || path.ends_with("pins.rs")),
             "the scan read a test-only module"
         );
+        let mesh_shown: usize = mesh_sources
+            .iter()
+            .map(|(_, code)| shown_literals(code).len())
+            .sum();
+        assert!(
+            mesh_shown >= 1_000,
+            "the scan reads only {mesh_shown} shown literals under src/mesh, so a blanked or empty read would pass it with no hit"
+        );
         let mut sources = Vec::new();
         for (dir, name) in [
             ("repl", "mesh"),
