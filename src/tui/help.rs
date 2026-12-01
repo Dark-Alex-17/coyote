@@ -238,7 +238,8 @@ mod tests {
             let theme = Theme::fallback(false);
             let mut help = Help::default();
             let mut seen = String::new();
-            loop {
+            let mut reached_the_end = false;
+            for _ in 0..200 {
                 terminal
                     .draw(|frame| frame.render_widget(help.view(&theme), frame.area()))
                     .unwrap();
@@ -246,9 +247,14 @@ mod tests {
                 let top = help.top;
                 help.page(1);
                 if help.top == top {
+                    reached_the_end = true;
                     break;
                 }
             }
+            assert!(
+                reached_the_end,
+                "{width}x{height}: paging did not reach the end in 200 pages"
+            );
             let body_width = width - CHROME_COLUMNS;
             let text: Vec<String> = lines(body_width, Style::new())
                 .iter()

@@ -48,8 +48,10 @@ pub const FULL_HOTKEY_IDLE: (&str, &str) = (HOTKEY_IDLE_ENV, "1000");
 /// The settle after the full gate, for the tests that pass
 /// [`FULL_HOTKEY_IDLE`].
 pub const FULL_HOTKEY_GAP: Duration = Duration::from_millis(1200);
-/// A debug binary's hook adding whole seconds to every elapsed time the
-/// UI shows, so a test can read minutes without waiting one out.
+/// A debug binary's hook adding whole seconds to the elapsed times redrawn
+/// on every frame (running rows, the Working status, the roster; not a
+/// settled row's duration), so a test can read minutes without waiting one
+/// out.
 pub const ELAPSED_OFFSET_ENV: &str = "COYOTE_TUI_ELAPSED_OFFSET_SECS";
 
 pub struct TempDirGuard(pub PathBuf);
@@ -1374,12 +1376,15 @@ pub fn read_repaint(pty: &mut Pty, from: usize, settle: Duration) {
 /// the UI clears the screen, then paints every cell in one
 /// synchronized-update frame, so the frame is whole at the first
 /// `CSI ? 2026 l` after the clear. Returns those bytes, from the Ctrl+L
-/// on, or everything read by [`PTY_DEADLINE`] if the frame never closes.
-/// Unlike a fixed settle, a throbber repainting on every tick cannot keep
-/// the read open or append its diff frames to the result.
+/// on, and panics with everything read if the frame has not closed by
+/// [`PTY_DEADLINE`]. Unlike a fixed settle, a throbber repainting on every
+/// tick cannot keep the read open or append its diff frames to the result.
 pub fn ctrl_l_frame(pty: &mut Pty) -> String {
     const CLEAR: &[u8] = b"\x1b[2J";
     const SYNC_END: &[u8] = b"\x1b[?2026l";
+    // Drained first so a clear still in flight from an earlier repaint
+    // lands before `at` and is not taken for this one.
+    pty.read_for(Duration::from_millis(50));
     let at = pty.raw().len();
     pty.send(b"\x0c").unwrap();
     let deadline = Instant::now() + PTY_DEADLINE;
@@ -1389,9 +1394,11 @@ pub fn ctrl_l_frame(pty: &mut Pty) -> String {
         if let Some(end) = end {
             return String::from_utf8_lossy(&raw[at..end + SYNC_END.len()]).into_owned();
         }
-        if Instant::now() >= deadline {
-            return String::from_utf8_lossy(&raw[at..]).into_owned();
-        }
+        assert!(
+            Instant::now() < deadline,
+            "Ctrl+L painted no closed frame within {PTY_DEADLINE:?}; read since it:\n{:?}",
+            String::from_utf8_lossy(&raw[at..])
+        );
         pty.read_for(Duration::from_millis(20));
     }
 }
@@ -1760,6 +1767,15 @@ pub fn repaint_until_the_composer_reads(
     toggle: &mut bool,
 ) -> String {
     let sigil = typed.chars().next();
+    // A row is led by the sigil, or for a sub-verb listed by verb alone
+    // (`mcp-server  Show ...` under `.info mcp-server`) by the typed word.
+    let leads = [
+        sigil,
+        typed
+            .rsplit(' ')
+            .next()
+            .and_then(|word| word.chars().next()),
+    ];
     let deadline = Instant::now() + PTY_DEADLINE;
     loop {
         *toggle = !*toggle;
@@ -1771,15 +1787,26 @@ pub fn repaint_until_the_composer_reads(
         let reads_typed = composer
             .trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && Some(c) != sigil)
             == typed;
-        let band_drawn =
-            palette_band(&screen).is_some_and(|band| band.iter().any(|row| !row.is_empty()));
-        if reads_typed && band_drawn {
+        let band = match palette_band(&screen) {
+            None => Err("the frame has no band between the transcript and the composer"),
+            Some(band)
+                if !band.iter().any(|row| {
+                    let row = row.trim_start();
+                    leads.iter().flatten().any(|&lead| row.starts_with(lead))
+                }) =>
+            {
+                Err("the band holds no row led by the sigil or the word being typed")
+            }
+            Some(_) => Ok(()),
+        };
+        if reads_typed && band.is_ok() {
             return frame;
         }
         assert!(
             Instant::now() < deadline,
             "the composer did not read {typed:?} under a drawn palette band within \
-             {PTY_DEADLINE:?}:\n{frame}"
+             {PTY_DEADLINE:?} (composer read {composer:?}; {}):\n{frame}",
+            band.err().unwrap_or("the band was drawn")
         );
     }
 }
