@@ -3,7 +3,8 @@
 //! baseline run on the diff base or rerun on a snapshot of a dirty tree, red
 //! runs judged by the pass condition their criterion states, the run_checks
 //! deadline starting after the review-stack lock, holistic complaint severity
-//! plus the criterion format-failure fallback, the diff base and repository
+//! plus the criterion format-failure fallback, plan-culprit complaints folded
+//! into the criterion diverging at the same spot, the diff base and repository
 //! facts diff_facts.py records, execution criteria no recorded run covers,
 //! and replays of two recorded reviews' deterministic evidence. Each test
 //! spawns the real script with a JSON state file and skips when python3 (or
@@ -1194,6 +1195,177 @@ fn holistic_severity_and_criterion_format_fallback() {
         text.contains("Partial") && text.contains("no test"),
         "{text}"
     );
+}
+
+/// A replayed field run: criterion c1 diverges at resolve.go:47 and the
+/// holistic pass blames the plan at the same line.
+fn diverged_seats() -> Value {
+    json!({"id": "c1", "text": "seats limit is the larger of the override and the purchased seats",
+           "status": "DIVERGED", "evidence": "",
+           "complaint": "The diff takes the larger of the override and the purchased seats capped by \
+    the catalog limit (resolve.go:37-40, 47).",
+           "no_test_reason": ""})
+}
+
+fn plan_culprit(location: &str) -> Value {
+    json!({"kind": "The plan itself is the culprit", "location": location,
+           "violation": "c1 contradicts c2 and c3", "fix": "the plan owner settles the rule",
+           "blocking": true})
+}
+
+/// Rendered complaint lines: the numbered lines under "Complaints:".
+fn complaint_lines(text: &str) -> Vec<&str> {
+    let body = text.split("Complaints:\n").nth(1).unwrap_or("");
+    body.lines()
+        .take_while(|l| !l.is_empty())
+        .filter(|l| {
+            l.split_once(". ")
+                .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+        })
+        .collect()
+}
+
+#[test]
+fn plan_culprit_at_a_diverged_criterion_spot_is_one_complaint() {
+    if missing(&["python3"]) {
+        return;
+    }
+    let dir = fixture_dir("plan-culprit-fold");
+    let mut state = verdict_state(json!([diverged_seats(), met("c2")]));
+    state["extra_complaints"] = json!([plan_culprit("internal/entitlement/resolve.go:47")]);
+    let text = report(&dir.0, "fold", &state);
+    assert!(text.starts_with("ADVERSARIAL_REVIEW: DIVERGES"), "{text}");
+    let lines = complaint_lines(&text);
+    assert_eq!(lines.len(), 1, "one divergence, one complaint: {text}");
+    let folded = " -- plan named as the root cause: The plan itself is the culprit -- \
+                  internal/entitlement/resolve.go:47 -- c1 contradicts c2 and c3 -- the plan \
+                  owner settles the rule";
+    assert_eq!(
+        lines[0],
+        format!(
+            "1. Acceptance criterion \"seats limit is the larger of the override and the \
+             purchased seats\" \u{2014} Diverged \u{2014} The diff takes the larger of the \
+             override and the purchased seats capped by the catalog limit \
+             (resolve.go:37-40, 47).{folded}"
+        ),
+        "both texts kept on one line: {text}"
+    );
+
+    let mut twice = state.clone();
+    twice["extra_complaints"] = json!([
+        plan_culprit("internal/entitlement/resolve.go:47"),
+        plan_culprit("internal/entitlement/resolve.go:38")
+    ]);
+    let text = report(&dir.0, "fold-twice", &twice);
+    let lines = complaint_lines(&text);
+    assert_eq!(lines.len(), 1, "{text}");
+    assert_eq!(
+        lines[0].matches("plan named as the root cause").count(),
+        2,
+        "{text}"
+    );
+
+    let mut faulted = state.clone();
+    faulted["pipeline_faults"] = json!(["PIPELINE-FAULT: x"]);
+    let text = report(&dir.0, "fold-faulted", &faulted);
+    assert_eq!(
+        complaint_lines(&text).len(),
+        2,
+        "fault plus one criterion: {text}"
+    );
+}
+
+#[test]
+fn plan_culprit_elsewhere_or_of_another_kind_stays_separate() {
+    if missing(&["python3"]) {
+        return;
+    }
+    let dir = fixture_dir("plan-culprit-separate");
+    let absence = json!({"kind": "Absence", "location": "internal/entitlement/resolve.go:47",
+                         "violation": "no audit line", "fix": "add it", "blocking": true});
+    let at_spot = |status: &str, evidence: &str| {
+        json!({"id": "c1", "text": "seats limit", "status": status,
+               "evidence": format!("{evidence}internal/entitlement/resolve.go:47"),
+               "complaint": "see resolve.go:47", "no_test_reason": "no test applies"})
+    };
+    let culprit_here = plan_culprit("internal/entitlement/resolve.go:47");
+    // (label, verdicts, holistic complaints, numbered complaints expected)
+    let cases = [
+        (
+            "other-spot",
+            json!([diverged_seats(), met("c2")]),
+            json!([plan_culprit("plans/tasks/TASK-1/index.md:17")]),
+            2,
+        ),
+        (
+            "other-line",
+            json!([diverged_seats(), met("c2")]),
+            json!([plan_culprit("internal/entitlement/resolve.go:90")]),
+            2,
+        ),
+        (
+            "other-file",
+            json!([diverged_seats(), met("c2")]),
+            json!([plan_culprit("internal/other/resolve_test.go:47")]),
+            2,
+        ),
+        (
+            "other-kind",
+            json!([diverged_seats(), met("c2")]),
+            json!([absence]),
+            2,
+        ),
+        (
+            "criterion-met",
+            json!([met("c1"), met("c2")]),
+            json!([plan_culprit("src/x.rs:1")]),
+            1,
+        ),
+        (
+            "criterion-inspected",
+            json!([at_spot("INSPECTED", ""), met("c2")]),
+            json!([culprit_here.clone()]),
+            1,
+        ),
+        (
+            "criterion-unverified",
+            json!([at_spot("UNVERIFIED", ""), met("c2")]),
+            json!([culprit_here.clone()]),
+            2,
+        ),
+        (
+            "criterion-died",
+            json!([
+                at_spot("UNMET", "PIPELINE-FAULT: criterion c1 died at "),
+                met("c2")
+            ]),
+            json!([culprit_here.clone()]),
+            2,
+        ),
+    ];
+    for (label, verdicts, extra, want) in cases {
+        let kind = extra[0]["kind"].as_str().unwrap().to_string();
+        let mut state = verdict_state(verdicts);
+        state["extra_complaints"] = extra;
+        let text = report(&dir.0, label, &state);
+        assert!(
+            text.starts_with("ADVERSARIAL_REVIEW: DIVERGES"),
+            "{label}: {text}"
+        );
+        let lines = complaint_lines(&text);
+        assert_eq!(lines.len(), want, "{label}: {text}");
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .starts_with(&format!("{want}. {kind} \u{2014} ")),
+            "the holistic complaint keeps its own number ({label}): {text}"
+        );
+        assert!(
+            !text.contains("plan named as the root cause"),
+            "{label}: {text}"
+        );
+    }
 }
 
 /// The two holistic complaints a field run blocked on: scope drift whose

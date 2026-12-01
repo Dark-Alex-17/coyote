@@ -51,6 +51,10 @@ first run complaint.
 Holistic complaints block unless they carry `blocking: false`, or are scope
 drift whose every location path lies under the configured `debris_exclude`
 dirs (the run's own planning files); both are reported as non-blocking. A
+blocking "the plan itself is the culprit" complaint whose location cites a
+file:line that a not-met criterion's complaint or evidence also cites is
+folded into that criterion's complaint line, its text intact, so one
+divergence is one complaint. A
 criterion whose check output stayed unreadable (UNVERIFIED) takes the
 holistic pass's format ruling for it when one exists
 and passes the same contract crit_gate.py enforces (crit_contract.py), and
@@ -92,6 +96,12 @@ SCOPE_DRIFT_KIND_RE = re.compile(r"scope drift|out-of-scope", re.I)
 BARE_LINE_REF_RE = re.compile(r":\d+(?:[-:]\d+)*")
 LINE_ANCHOR_RE = re.compile(r"(?::L?\d+(?:[-:]L?\d+)*|#L\d+(?:-L?\d+)?)$")
 FILE_NAME_RE = re.compile(r"[\w.-]*\w\.\w+")
+PLAN_CULPRIT_KIND_RE = re.compile(r"\bplan\b.*\bculprit\b|self-contradict", re.I)
+# A comma entry followed by a word is a count in prose ("f.go:47, 3 callers"), not a line.
+CITATION_RE = re.compile(
+    r"([\w./-]*\w\.\w+)(?::L?|#L)"
+    r"(\d+(?:\s*-\s*L?\d+)?(?:\s*,\s*L?\d+(?:\s*-\s*L?\d+)?(?![\d-]|\s*[A-Za-z]))*)"
+)
 
 
 def died(v):
@@ -339,10 +349,13 @@ def collect_pipeline_faults(state):
 def append_criterion_complaints(lines, verdicts, extra, start):
     """Numbered complaints for not-met verdicts and blocking holistic extras.
 
-    UNVERIFIED verdicts are left out: they are already pipeline faults.
+    UNVERIFIED verdicts are left out: they are already pipeline faults. A
+    plan-culprit extra at a not-met criterion's spot is rendered on that
+    criterion's line (fold_plan_culprits).
     """
+    extra, folded = fold_plan_culprits(verdicts, extra)
     i = start
-    for v in verdicts:
+    for n, v in enumerate(verdicts):
         if v.get("status") in ("MET", "INSPECTED", "UNVERIFIED") and not died(v):
             continue
         i += 1
@@ -355,17 +368,73 @@ def append_criterion_complaints(lines, verdicts, extra, start):
                 complaint = f"{DIED_MARKER} — {complaint}" if complaint else DIED_MARKER
             lines.append(f'{i}. Acceptance criterion "{text}" — {complaint}')
         else:
+            suffix = "".join(
+                f" -- plan named as the root cause: {c.get('kind', 'violation')} -- "
+                f"{c.get('location', '?')} -- {c.get('violation', '')} -- {c.get('fix', '')}"
+                for c in folded.pop(n, [])
+            )
             lines.append(
                 f'{i}. Acceptance criterion "{text}" — {v.get("status", "?").title()} — '
-                f"{complaint}"
+                f"{complaint}{suffix}"
             )
-    for c in extra:
+    # A fold whose criterion line was not rendered stays its own complaint.
+    for c in extra + [c for cs in folded.values() for c in cs]:
         i += 1
         lines.append(
             f"{i}. {c.get('kind', 'violation')} — {c.get('location', '?')} — "
             f"{c.get('violation', '')} — {c.get('fix', '')}"
         )
     return i
+
+
+def citations(text):
+    """(path, first line, last line) per file:line citation in `text`; a comma
+    list after one path (`f.go:37-40, 47`) cites each entry under that path."""
+    out = []
+    for m in CITATION_RE.finditer(text if isinstance(text, str) else ""):
+        for part in m.group(2).split(","):
+            nums = [int(x) for x in re.findall(r"\d+", part)]
+            out.append((m.group(1), min(nums), max(nums)))
+    return out
+
+
+def same_spot(a, b):
+    """Same file (one path a `/`-suffix of the other) and overlapping lines."""
+    (pa, lo_a, hi_a), (pb, lo_b, hi_b) = a, b
+    same_file = pa == pb or pa.endswith("/" + pb) or pb.endswith("/" + pa)
+    return same_file and lo_a <= hi_b and lo_b <= hi_a
+
+
+def fold_plan_culprits(verdicts, extra):
+    """(extra left to number, {verdict index: [plan-culprit complaints folded in]}).
+
+    The holistic pass may restate a criterion's divergence as "the plan itself
+    is the culprit" at the same file:line. That is one divergence seen from the
+    plan's side, so it goes on the criterion's line instead of being counted
+    again. Only a criterion rendered as not met can take one; the verdict never
+    changes, since that criterion already blocks. A plan-culprit complaint at a
+    spot no such criterion cites stays its own complaint.
+    """
+    targets = [
+        (n, citations(f"{str_field(v, 'complaint')} {str_field(v, 'evidence')}"))
+        for n, v in enumerate(verdicts)
+        if v.get("status") not in ("MET", "INSPECTED", "UNVERIFIED") and not died(v)
+    ]
+    kept, folded = [], {}
+    for c in extra:
+        kind = c.get("kind")
+        spots = citations(c.get("location"))
+        match = None
+        if isinstance(kind, str) and PLAN_CULPRIT_KIND_RE.search(kind):
+            match = next(
+                (n for n, cited in targets if any(same_spot(s, t) for s in spots for t in cited)),
+                None,
+            )
+        if match is None:
+            kept.append(c)
+        else:
+            folded.setdefault(match, []).append(c)
+    return kept, folded
 
 
 def declared_nonempty(declared):

@@ -136,6 +136,10 @@ the `Debris:` line echoes the lint's summary as evidence that it ran.
 - Holistic complaints carry a required `blocking` flag. `blocking: false` complaints (for example
   spec-endorsed waste, whose criterion stays MET) are listed under
   `Non-blocking holistic complaints:` in either verdict.
+- A blocking "the plan itself is the culprit" complaint whose location cites a file:line that a
+  not-met criterion's complaint or evidence also cites is rendered on that criterion's complaint
+  line, after `-- plan named as the root cause:`, so one divergence is one complaint. Elsewhere it
+  keeps its own number.
 - The changed files under the configured `debris_exclude` dirs reach the criterion checks and the
   holistic pass as `bookkeeping_files`, the run's own planning files (deleted ones included); the
   diff and the changed-file list still include them. A scope-drift complaint (kind containing
