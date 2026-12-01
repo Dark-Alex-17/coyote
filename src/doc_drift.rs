@@ -7912,27 +7912,6 @@ mod mesh_docs {
             .replace("\r\n", "\n")
     }
 
-    /// The cells of a markdown table row, split on unescaped pipes and trimmed.
-    fn table_cells(row: &str) -> Vec<String> {
-        let mut cells = vec![String::new()];
-        let mut chars = row.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' if chars.peek() == Some(&'|') => {
-                    chars.next();
-                    cells.last_mut().unwrap().push('|');
-                }
-                '|' => cells.push(String::new()),
-                c => cells.last_mut().unwrap().push(c),
-            }
-        }
-        let outer = cells.len() - 1;
-        cells
-            .drain(1..outer)
-            .map(|cell| cell.trim().to_string())
-            .collect()
-    }
-
     #[test]
     fn the_spec_repository_link_appears_before_the_first_section_heading_on_the_pages_that_describe_the_wire()
      {
