@@ -1745,36 +1745,59 @@ pub fn repaint_showing(pty: &mut Pty, rows: u16, cols: u16, markers: &[&str]) ->
 }
 
 /// Repaints at `rows` by `cols` (or `cols + 1`, flipped on `toggle` so
-/// every resize is real) until a screen row reads `typed` alone past the
-/// prompt bar, or [`PTY_DEADLINE`] lapses. That row is the composer once
-/// every typed key is handled; the UI rebuilds the palette band after
-/// each key and paints it above the composer, so the band in that frame
-/// is the one for the whole of `typed`, rows or none.
+/// every resize is real) until the composer reads `typed` alone past the
+/// prompt bar and the palette band above it is drawn, and returns that
+/// frame's screen, rows joined by newlines. The UI rebuilds the band after
+/// each key, so the band in that frame is the one for the whole of
+/// `typed`. The band has no border, title or no-match row, so a `typed`
+/// nothing matches never ends the wait: it panics with the last frame at
+/// [`PTY_DEADLINE`].
 pub fn repaint_until_the_composer_reads(
     pty: &mut Pty,
     typed: &str,
     rows: u16,
     cols: u16,
     toggle: &mut bool,
-) {
+) -> String {
     let sigil = typed.chars().next();
-    let reads_typed = |line: &String| {
-        line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && Some(c) != sigil)
-            .trim_end()
-            == typed
-    };
     let deadline = Instant::now() + PTY_DEADLINE;
     loop {
         *toggle = !*toggle;
         let cols = if *toggle { cols + 1 } else { cols };
         let at = repaint(pty, rows, cols);
-        let shown = screen_after(pty.raw(), at, rows, cols)
-            .iter()
-            .any(reads_typed);
-        if shown || Instant::now() >= deadline {
-            return;
+        let screen = screen_after(pty.raw(), at, rows, cols);
+        let frame = screen.join("\n");
+        let composer = composer_row(&frame);
+        let reads_typed = composer
+            .trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && Some(c) != sigil)
+            == typed;
+        let band_drawn =
+            palette_band(&screen).is_some_and(|band| band.iter().any(|row| !row.is_empty()));
+        if reads_typed && band_drawn {
+            return frame;
         }
+        assert!(
+            Instant::now() < deadline,
+            "the composer did not read {typed:?} under a drawn palette band within \
+             {PTY_DEADLINE:?}:\n{frame}"
+        );
     }
+}
+
+/// The rows of a screen the palette band takes: between the status row
+/// under the transcript's closing rule and the composer's top rule, the
+/// last three rows holding a rule. None when the screen has fewer.
+fn palette_band(screen: &[String]) -> Option<&[String]> {
+    let rules: Vec<usize> = screen
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("\u{2500}\u{2500}"))
+        .map(|(at, _)| at)
+        .collect();
+    let [.., closing, top, _bottom] = rules[..] else {
+        return None;
+    };
+    screen.get(closing + 2..top)
 }
 
 /// A fresh full frame on every call: the width alternates so the resize

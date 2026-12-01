@@ -502,90 +502,13 @@ mod palette_and_rewind {
         out
     }
 
-    /// The screen `raw` leaves behind, replayed cell by cell. The painter
-    /// moves the cursor (`CSI r;c H`) and writes only the cells that changed,
-    /// so the stripped stream runs a row's name into its description; the
-    /// replayed screen keeps the padding between them, in the shape the REPL
-    /// completer paints its menu.
-    fn painted_screen(raw: &[u8]) -> String {
-        let chars: Vec<char> = String::from_utf8_lossy(raw).chars().collect();
-        let mut rows: Vec<Vec<char>> = Vec::new();
-        let (mut row, mut col) = (0usize, 0usize);
-        let mut i = 0;
-        while i < chars.len() {
-            match chars[i] {
-                '\x1b' if chars.get(i + 1) == Some(&'[') => {
-                    let start = i + 2;
-                    let mut end = start;
-                    while matches!(chars.get(end), Some(c) if ('\x20'..='\x3f').contains(c)) {
-                        end += 1;
-                    }
-                    let params: String = chars[start..end].iter().collect();
-                    match chars.get(end) {
-                        Some('H') => {
-                            let mut at = params.split(';').map(|n| n.parse::<usize>().unwrap_or(1));
-                            row = at.next().unwrap_or(1).saturating_sub(1);
-                            col = at.next().unwrap_or(1).saturating_sub(1);
-                        }
-                        Some('J') if params == "2" => rows.clear(),
-                        Some('K') => {
-                            if let Some(line) = rows.get_mut(row) {
-                                line.truncate(col);
-                            }
-                        }
-                        _ => {}
-                    }
-                    i = end + 1;
-                }
-                '\x1b' if matches!(chars.get(i + 1), Some(']' | 'P' | '_' | '^' | 'X')) => {
-                    i += 2;
-                    while !matches!(chars.get(i), None | Some('\x07' | '\x1b')) {
-                        i += 1;
-                    }
-                    i += if chars.get(i) == Some(&'\x1b') { 2 } else { 1 };
-                }
-                '\x1b' if matches!(chars.get(i + 1), Some(c) if ('\x20'..='\x2f').contains(c)) => {
-                    i += 3
-                }
-                '\x1b' => i += 2,
-                '\r' => {
-                    col = 0;
-                    i += 1;
-                }
-                '\n' => {
-                    row += 1;
-                    i += 1;
-                }
-                c => {
-                    if !c.is_control() {
-                        if rows.len() <= row {
-                            rows.resize(row + 1, Vec::new());
-                        }
-                        let line = &mut rows[row];
-                        if line.len() <= col {
-                            line.resize(col + 1, ' ');
-                        }
-                        line[col] = c;
-                        col += 1;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        let lines: Vec<String> = rows.iter().map(|line| line.iter().collect()).collect();
-        lines.join("\n")
-    }
-
     /// Types `<sigil>name` into an idle composer, repaints until the
-    /// composer holds all of it, then closes the band and clears the draft.
-    /// Returns the screen as painted from the typing on (see
-    /// `painted_screen`).
+    /// composer holds all of it under a drawn band, then closes the band
+    /// and clears the draft. Returns that repainted screen.
     fn palette_frame_for(pty: &mut Pty, sigil: char, name: &str, toggle: &mut bool) -> String {
-        let typed_at = pty.raw().len();
         let typed = format!("{sigil}{name}");
         pty.send(typed.as_bytes()).unwrap();
-        repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
-        let frame = painted_screen(&pty.raw()[typed_at..]);
+        let frame = repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
         pty.send(b"\x1b").unwrap();
         pty.read_for(Duration::from_millis(200));
         pty.send(b"\x03").unwrap();
@@ -1711,14 +1634,12 @@ mod hidden_verbs_history_and_barriers {
     }
 
     /// Types `<sigil><head>` into an idle composer, repaints until the
-    /// composer holds all of it, then closes the band and clears the draft.
-    /// Returns every printable byte written from the typing on.
+    /// composer holds all of it under a drawn band, then closes the band
+    /// and clears the draft. Returns that repainted screen.
     fn palette_frame_for(pty: &mut Pty, sigil: char, head: &str, toggle: &mut bool) -> String {
-        let typed_at = pty.raw().len();
         let typed = format!("{sigil}{head}");
         pty.send(typed.as_bytes()).unwrap();
-        repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
-        let frame = since(pty, typed_at);
+        let frame = repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
         pty.send(b"\x1b").unwrap();
         pty.read_for(Duration::from_millis(200));
         pty.send(b"\x03").unwrap();
