@@ -4606,13 +4606,11 @@ mod binary_threads {
         }
         let frame =
             repainted_frame_showing(&mut pty, "Thread: root thread", "the pager did not survive");
+        let start = pty.raw().len();
         pty.send(b"q").unwrap();
         pty.read_for(Duration::from_millis(400));
-        pty.send(b"\x04").unwrap();
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
-        assert!(!transcript.contains("panicked"), "{transcript}\n{frame}");
-        assert_eq!(exit_code(&transcript), 0, "{transcript}");
-        assert_tty_restored(&transcript);
+        let transcript = quit_since(&mut pty, start);
+        assert_eq!(exit_code(&transcript), 0, "{transcript}\n{frame}");
     }
 
     // ---------------------------------------------------------------------------
