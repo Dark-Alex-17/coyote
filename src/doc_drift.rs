@@ -8065,21 +8065,24 @@ mod mesh_docs {
             control.is_empty(),
             "a full hash or a placeholder is not a short peer directory: {control:?}"
         );
+        let readme_path = repo_root().join("README.md");
+        let readme = read(&readme_path);
+        let hits = short_peer_directory_hits(&readme_path.display().to_string(), &readme);
+        assert!(hits.is_empty(), "{}", hits.join("\n"));
 
         let Some(wiki) = wiki_dir() else { return };
-        let mut pages = mesh_pages(&wiki);
-        pages.push(repo_root().join("README.md"));
+        let pages = mesh_pages(&wiki);
         let hits: Vec<String> = pages
             .iter()
             .flat_map(|path| short_peer_directory_hits(&path.display().to_string(), &read(path)))
             .collect();
         assert!(hits.is_empty(), "{}", hits.join("\n"));
-        let documented = pages
-            .iter()
-            .any(|path| read(path).contains("inbox/<instance_id>/<peer-dest32>/"));
+        let layout = "inbox/<instance_id>/<peer-dest32>/";
+        let documented =
+            readme.contains(layout) || pages.iter().any(|path| read(path).contains(layout));
         assert!(
             documented,
-            "no Mesh*.md page documents the `inbox/<instance_id>/<peer-dest32>/` layout"
+            "neither README.md nor any Mesh*.md page documents the `inbox/<instance_id>/<peer-dest32>/` layout"
         );
     }
 
