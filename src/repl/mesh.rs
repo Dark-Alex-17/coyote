@@ -1251,7 +1251,7 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 .mesh
                 .set_objective_override(Some(objective.to_string()));
             out_text(&ctx.render_hints(&format!(
-                "Objective set to \"{objective}\" for this session; sessions that ask see it in your status card; unless brief mode is off, your envoy also answers from it. `.mesh status clear` removes it."
+                "{OBJECTIVE_SET_LEAD}{objective}{OBJECTIVE_SET_TAIL}"
             )));
         }
         StatusArg::Clear => {
@@ -1262,6 +1262,9 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) const OBJECTIVE_SET_LEAD: &str = "Objective set to \"";
+pub(crate) const OBJECTIVE_SET_TAIL: &str = "\" for this session; sessions that ask see it in your status card; unless brief mode is off, your envoy also answers from it. `.mesh status clear` removes it.";
 
 /// Only a single unquoted word names a peer; anything `classify_status` reads as this
 /// node's own status prints the usage.
@@ -1299,7 +1302,7 @@ async fn peer_status(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {STATUS_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&peer), SystemTime::now())
             );
@@ -1342,6 +1345,9 @@ async fn peer_status(
 
 pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
     "Asking {who}{hash} for its status card; Ctrl-C cancels...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh people status` finds
+/// no route.
+pub(crate) const STATUS_UNREACHABLE_TAIL: &str = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
 
 fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     match classify_brief(rest) {
@@ -1354,11 +1360,9 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
                     brief.render_for_human()
                 ),
                 None if mode == MeshBrief::Off => format!(
-                    "brief mode: {mode}\nNo brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on."
+                    "brief mode: {mode}\n{BRIEF_OFF_BARE}"
                 ),
-                None => format!(
-                    "brief mode: {mode}\nNo brief is assembled yet: it is built at the first turn boundary after the mesh is on."
-                ),
+                None => format!("brief mode: {mode}\n{BRIEF_NOT_YET}"),
             };
             out_text(&ctx.render_hints(&text));
         }
@@ -1367,17 +1371,15 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
             // Under off the bare verb shows no sections, so the next command is the mode
             // that will carry the note, not `.mesh envoy brief`.
             let line = if ctx.app.config.mesh.brief != MeshBrief::Off {
-                "Note set; your envoy includes it the next time it answers another session (with the card and, in auto mode, the digest). Run `.mesh envoy brief` to see what your envoy answers from."
+                NOTE_SET_LINE
             } else {
-                "Note set, but brief mode is off, so your envoy does not include it until `.mesh envoy brief auto` or `.mesh envoy brief manual`; then it goes with the card (and, in auto mode, the digest)."
+                NOTE_HELD_LINE
             };
             out_text(&ctx.render_hints(line));
         }
         BriefArg::NoteClear => {
             ctx.app.mesh.set_user_brief(None);
-            out_text(&ctx.render_hints(
-                "Note cleared; your envoy answers other sessions without it from now on. `.mesh envoy brief note \"text\"` sets a new one.",
-            ));
+            out_text(&ctx.render_hints(NOTE_CLEARED_LINE));
         }
         BriefArg::Mode(mode) => {
             ctx.set_mesh_brief_for_session(mode);
@@ -1394,21 +1396,26 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const BRIEF_OFF_BARE: &str = "No brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on.";
+pub(crate) const BRIEF_NOT_YET: &str =
+    "No brief is assembled yet: it is built at the first turn boundary after the mesh is on.";
+pub(crate) const NOTE_SET_LINE: &str = "Note set; your envoy includes it the next time it answers another session (with the card and, in auto mode, the digest). Run `.mesh envoy brief` to see what your envoy answers from.";
+pub(crate) const NOTE_HELD_LINE: &str = "Note set, but brief mode is off, so your envoy does not include it until `.mesh envoy brief auto` or `.mesh envoy brief manual`; then it goes with the card (and, in auto mode, the digest).";
+pub(crate) const NOTE_CLEARED_LINE: &str = "Note cleared; your envoy answers other sessions without it from now on. `.mesh envoy brief note \"text\"` sets a new one.";
+
 /// The confirmation for `.mesh envoy brief auto|manual|off`: what the envoy answers peers from
 /// under the new mode, and the command that shows or reverses it.
 fn brief_mode_line(mode: MeshBrief) -> &'static str {
     match mode {
-        MeshBrief::Auto => {
-            "Brief mode is auto for this session: your envoy answers other sessions from the status card, the session digest, your note and the todo list (the digest is model-written, so it spends tokens). config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections."
-        }
-        MeshBrief::Manual => {
-            "Brief mode is manual for this session: your envoy answers other sessions from the status card, your note and the todo list; no model spend. config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections."
-        }
-        MeshBrief::Off => {
-            "Brief mode is off for this session: no brief is assembled, so your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. config.yaml is not changed; the change applies at the next turn boundary. .mesh envoy brief auto or .mesh envoy brief manual turns the brief back on."
-        }
+        MeshBrief::Auto => BRIEF_MODE_AUTO_LINE,
+        MeshBrief::Manual => BRIEF_MODE_MANUAL_LINE,
+        MeshBrief::Off => BRIEF_MODE_OFF_LINE,
     }
 }
+
+pub(crate) const BRIEF_MODE_AUTO_LINE: &str = "Brief mode is auto for this session: your envoy answers other sessions from the status card, the session digest, your note and the todo list (the digest is model-written, so it spends tokens). config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections.";
+pub(crate) const BRIEF_MODE_MANUAL_LINE: &str = "Brief mode is manual for this session: your envoy answers other sessions from the status card, your note and the todo list; no model spend. config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections.";
+pub(crate) const BRIEF_MODE_OFF_LINE: &str = "Brief mode is off for this session: no brief is assembled, so your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. config.yaml is not changed; the change applies at the next turn boundary. .mesh envoy brief auto or .mesh envoy brief manual turns the brief back on.";
 
 /// One label per section the brief is assembled from, present or not, so the user sees
 /// what the envoy answers from and what `.mesh envoy brief note` would add. `mode` is the
@@ -1416,27 +1423,44 @@ fn brief_mode_line(mode: MeshBrief) -> &'static str {
 fn brief_sections(brief: &Brief, mode: MeshBrief) -> String {
     let has = |source| brief.sources.contains(&source);
     let card = if has(BriefSource::Card) {
-        "card"
+        BRIEF_CARD_LABEL
     } else {
-        "card (empty)"
+        BRIEF_CARD_EMPTY_LABEL
     };
     let digest = match brief.digest_generated_at {
-        Some(generated_at) => format!("digest (as of {})", rfc3339_utc(generated_at)),
-        _ if mode == MeshBrief::Auto => "digest (none yet)".to_string(),
-        _ => format!("digest (not used in {mode} mode)"),
+        Some(generated_at) => format!(
+            "{BRIEF_DIGEST_AS_OF_LEAD}{}{BRIEF_DIGEST_AS_OF_TAIL}",
+            rfc3339_utc(generated_at)
+        ),
+        _ if mode == MeshBrief::Auto => BRIEF_DIGEST_NONE_YET_LABEL.to_string(),
+        _ => format!("{BRIEF_DIGEST_UNUSED_LEAD}{mode}{BRIEF_DIGEST_UNUSED_TAIL}"),
     };
     let note = if has(BriefSource::UserBrief) {
-        "your note"
+        BRIEF_NOTE_LABEL
     } else {
-        "your note (none; .mesh envoy brief note \"text\" sets it)"
+        BRIEF_NOTE_NONE_LABEL
     };
     let todo = if has(BriefSource::Todo) {
-        "todo"
+        BRIEF_TODO_LABEL
     } else {
-        "todo (empty)"
+        BRIEF_TODO_EMPTY_LABEL
     };
-    [card, &digest, note, todo].join(" . ")
+    [card, &digest, note, todo].join(BRIEF_SECTION_SEPARATOR)
 }
+
+pub(crate) const BRIEF_CARD_LABEL: &str = "card";
+pub(crate) const BRIEF_CARD_EMPTY_LABEL: &str = "card (empty)";
+pub(crate) const BRIEF_DIGEST_AS_OF_LEAD: &str = "digest (as of ";
+pub(crate) const BRIEF_DIGEST_AS_OF_TAIL: &str = ")";
+pub(crate) const BRIEF_DIGEST_NONE_YET_LABEL: &str = "digest (none yet)";
+pub(crate) const BRIEF_DIGEST_UNUSED_LEAD: &str = "digest (not used in ";
+pub(crate) const BRIEF_DIGEST_UNUSED_TAIL: &str = " mode)";
+pub(crate) const BRIEF_NOTE_LABEL: &str = "your note";
+pub(crate) const BRIEF_NOTE_NONE_LABEL: &str =
+    "your note (none; .mesh envoy brief note \"text\" sets it)";
+pub(crate) const BRIEF_TODO_LABEL: &str = "todo";
+pub(crate) const BRIEF_TODO_EMPTY_LABEL: &str = "todo (empty)";
+pub(crate) const BRIEF_SECTION_SEPARATOR: &str = " . ";
 
 fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
@@ -1525,29 +1549,29 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
     let inbox = ctx.app.mesh.peer_inbox();
     let view = inbox.human_view();
     if view.shown == 0 {
-        out_text("Inbox is empty; nothing to clear.");
+        out_text(INBOX_NOTHING_TO_CLEAR);
         return Ok(());
     }
     let messages = plural(view.shown, "message", "messages");
-    let mut question = format!("Clear {messages} from your inbox?");
+    let mut question = format!("{INBOX_CLEAR_LEAD}{messages}{INBOX_CLEAR_TAIL}");
     if view.unseen > 0 {
         let which = match (view.unseen, view.shown) {
             (1, 1) => "it".to_string(),
             (unseen, shown) if unseen == shown => "them".to_string(),
             (unseen, _) => format!("{unseen} of them"),
         };
-        question.push_str(&format!(" You have not seen {which} yet."));
+        question.push_str(&format!("{INBOX_UNSEEN_LEAD}{which}{INBOX_UNSEEN_TAIL}"));
     }
     if view.unread_by_model > 0 {
         question.push_str(&format!(" {}", kept_for_model_text(view.unread_by_model)));
     }
-    question.push_str(" This cannot be undone.");
+    question.push_str(INBOX_CLEAR_UNDONE);
     if !confirm_or_flag(&question, "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
     let kept = inbox.clear_for_human(&view);
-    let mut done = format!("Cleared {messages} from your inbox.");
+    let mut done = format!("{INBOX_CLEARED_LEAD}{messages}{INBOX_CLEARED_TAIL}");
     if kept > 0 {
         done.push_str(&format!(" {}", kept_for_model_text(kept)));
     }
@@ -1555,16 +1579,27 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const INBOX_NOTHING_TO_CLEAR: &str = "Inbox is empty; nothing to clear.";
+pub(crate) const INBOX_CLEAR_LEAD: &str = "Clear ";
+pub(crate) const INBOX_CLEAR_TAIL: &str = " from your inbox?";
+pub(crate) const INBOX_UNSEEN_LEAD: &str = " You have not seen ";
+pub(crate) const INBOX_UNSEEN_TAIL: &str = " yet.";
+pub(crate) const INBOX_CLEAR_UNDONE: &str = " This cannot be undone.";
+pub(crate) const INBOX_CLEARED_LEAD: &str = "Cleared ";
+pub(crate) const INBOX_CLEARED_TAIL: &str = " from your inbox.";
+
 fn kept_for_model_text(count: usize) -> String {
     if count == 1 {
-        "The model has not read 1 message yet; it stays for the model, out of your view."
-            .to_string()
+        KEPT_FOR_MODEL_ONE.to_string()
     } else {
         format!(
             "The model has not read {count} messages yet; they stay for the model, out of your view."
         )
     }
 }
+
+pub(crate) const KEPT_FOR_MODEL_ONE: &str =
+    "The model has not read 1 message yet; it stays for the model, out of your view.";
 
 /// How many staged paths a `--purge-files --dry-run` lists before counting the rest.
 const PURGE_PREVIEW_LINES: usize = 20;
@@ -2286,9 +2321,9 @@ async fn dismiss_one(ctx: &RequestContext, id: &str, silent: bool) -> Result<()>
 /// they stand, since a peer chose them.
 fn dismissed_line(id: &str, name: &str, silent: bool) -> NoticeText {
     let template = if silent {
-        "Dismissed {id} without telling {name}. .mesh envoy questions shows what is still open."
+        DISMISSED_SILENT_TEMPLATE
     } else {
-        "Dismissed {id}; {name} hears that {declined}. .mesh envoy questions shows what is still open."
+        DISMISSED_TOLD_TEMPLATE
     };
     NoticeText::from_template(
         template,
@@ -2296,6 +2331,11 @@ fn dismissed_line(id: &str, name: &str, silent: bool) -> NoticeText {
         &[("id", short(id)), ("name", name)],
     )
 }
+
+pub(crate) const DISMISSED_SILENT_TEMPLATE: &str =
+    "Dismissed {id} without telling {name}. .mesh envoy questions shows what is still open.";
+pub(crate) const DISMISSED_TOLD_TEMPLATE: &str =
+    "Dismissed {id}; {name} hears that {declined}. .mesh envoy questions shows what is still open.";
 
 /// Every open escalated question is listed first, one row each, so the person sees what
 /// goes before confirming; a send that fails or a hold the envoy has on the question
@@ -2330,7 +2370,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         .map(|record| {
             let asked = match parse_rfc3339(&record.received_at) {
                 Some(when) => age_text(now, when),
-                None => "at an unknown time".to_string(),
+                None => PENDING_UNKNOWN_AGE.to_string(),
             };
             dismiss_all_row(
                 &record.id,
@@ -2351,9 +2391,9 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     let count = questions.len();
     let open_questions = plural(count, "open question", "open questions");
     let question = if silent {
-        format!("Dismiss {open_questions} without telling the askers?")
+        format!("{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_SILENT_TAIL}")
     } else {
-        format!("Dismiss {open_questions}? Each asker hears that {HUMAN_DECLINED}.")
+        format!("{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_TOLD_TAIL}{HUMAN_DECLINED}.")
     };
     if !confirm_or_flag(&question, "--yes", yes)? {
         out_path_text(&NoticeText::from(NOTHING_CHANGED).render(live_prefix()));
@@ -2391,6 +2431,10 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     out_path_text(&dismiss_all_summary(dismissed, &held, &stayed, silent).render(live_prefix()));
     Ok(())
 }
+
+pub(crate) const DISMISS_ALL_LEAD: &str = "Dismiss ";
+pub(crate) const DISMISS_ALL_SILENT_TAIL: &str = " without telling the askers?";
+pub(crate) const DISMISS_ALL_TOLD_TAIL: &str = "? Each asker hears that ";
 
 /// One question `--all` lists before it asks, carrying the full id `.mesh envoy dismiss <id>`
 /// takes. The id and the asker's name are quoted as they stand, since a peer chose them.
@@ -4012,7 +4056,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+                "{}{} {KNOCK_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&peer), SystemTime::now())
             );
@@ -4048,6 +4092,9 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
 /// Opens the progress line of `.mesh access ask` and of `.mesh files request`.
 pub(crate) const ASKING_LEAD: &str = "Asking ";
 pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh access ask` finds no
+/// route.
+pub(crate) const KNOCK_UNREACHABLE_TAIL: &str = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.";
 
 /// The line `.mesh access ask` shows before it asks to send, naming the session as
 /// `.mesh messaging send` does. The name and the intro the human typed are quoted as they
@@ -4066,8 +4113,12 @@ fn knock_confirmation(name: &str, destination: &str, trust: &str, intro: &str) -
             short(destination)
         ))
         .then(intro_label)
-        .frame("; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.")
+        .frame(format!(
+            "; if the session is unreachable the request is held on a propagation node. {KNOCK_PREVIEW_FIRST_CONTACT}"
+        ))
 }
+
+pub(crate) const KNOCK_PREVIEW_FIRST_CONTACT: &str = "Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.";
 
 /// The line `.mesh access ask` ends with for a request that was delivered somewhere. A
 /// link that came up and drew no reply is the mark of a session whose owner does not know
@@ -4081,19 +4132,21 @@ fn knock_report(who: &str, outcome: &KnockOutcome) -> NoticeText {
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             fallback: Some(KnockFallback::Unanswered),
-        } => format!(
-            "; no answer over the link, so a propagation node holds the request until the session fetches it. {KNOCK_IS_NOT_FIRST_CONTACT}"
-        ),
+        } => format!("{KNOCK_STORED_AFTER_SILENCE}{KNOCK_IS_NOT_FIRST_CONTACT}"),
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             ..
         } => " via store-and-forward; a propagation node holds the request until the session fetches it.".to_string(),
     };
     NoticeText::default()
-        .frame("Asked ")
+        .frame(KNOCK_REPORT_LEAD)
         .peer(who)
-        .frame(format!(" to trust you{tail}"))
+        .frame(format!("{KNOCK_REPORT_TRUST}{tail}"))
 }
+
+pub(crate) const KNOCK_REPORT_LEAD: &str = "Asked ";
+pub(crate) const KNOCK_REPORT_TRUST: &str = " to trust you";
+pub(crate) const KNOCK_STORED_AFTER_SILENCE: &str = "; no answer over the link, so a propagation node holds the request until the session fetches it. ";
 
 /// The rule a request to a session you do not trust is refused by, naming the command
 /// that trusts it. A blocked user outranks a trust record for their session, so they have
@@ -4187,7 +4240,7 @@ async fn send_request(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.",
+                "{}{} {REQUEST_UNREACHABLE_TAIL}",
                 unreachable_head(destination),
                 left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now())
             );
@@ -4262,6 +4315,8 @@ async fn send_request(
 
 pub(crate) const REQUEST_PROGRESS_FOR: &str = " for ";
 pub(crate) const REQUEST_PROGRESS_TAIL: &str = " path(s); Ctrl-C cancels...";
+pub(crate) const REQUEST_UNREACHABLE_TAIL: &str =
+    "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.";
 
 /// The line `.mesh files request` ends with. A grant names a path, so the line is printed
 /// byte for byte and its hints are rendered in `prefix` here.
@@ -4396,7 +4451,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         return Err(QuotingError::wrap(
             not_shared_refusal(&named, peer, &shown, &args.path, &reason).then(
                 NoticeText::from_template(
-                    " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.",
+                    FETCH_ANSWERED_LOCALLY_TEMPLATE,
                     &[],
                     &[("peer", &named)],
                 ),
@@ -4407,7 +4462,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {FETCH_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&record), SystemTime::now())
             );
@@ -4505,6 +4560,12 @@ pub(crate) const FETCH_PROGRESS_LEAD: &str = "Fetching `";
 pub(crate) const FETCH_PROGRESS_FROM: &str = "` from ";
 pub(crate) const FETCH_PROGRESS_WAIT: &str = " over the mesh (up to ";
 pub(crate) const FETCH_PROGRESS_TAIL: &str = " s)...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh files fetch` finds no
+/// route.
+pub(crate) const FETCH_UNREACHABLE_TAIL: &str = "A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
+/// Follows the not-shared refusal of a spent attachment `.mesh files fetch` answers
+/// without asking the session.
+pub(crate) const FETCH_ANSWERED_LOCALLY_TEMPLATE: &str = " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.";
 
 /// The fetched path is quoted as it stands in each fetch refusal, since a `.vault` is a
 /// file name there and not a command.
@@ -4534,11 +4595,13 @@ fn fetch_link_dropped_failure(
 
 fn too_large_refusal(named: &str, shown: &str, limit: u64) -> anyhow::Error {
     QuotingError::wrap(NoticeText::from_template(
-        "{named} serves files of at most {limit} bytes and `{shown}` is larger. Ask the user of {named} for a smaller copy, or for the file another way.",
+        TOO_LARGE_REFUSAL_TEMPLATE,
         &[("limit", &limit.to_string())],
         &[("named", named), ("shown", shown)],
     ))
 }
+
+pub(crate) const TOO_LARGE_REFUSAL_TEMPLATE: &str = "{named} serves files of at most {limit} bytes and `{shown}` is larger. Ask the user of {named} for a smaller copy, or for the file another way.";
 
 /// `named` is the session's `<user> / <session> (<dest8>)` name, quoted as peer text;
 /// the command names it by `peer`, its short hash.
@@ -5058,17 +5121,17 @@ fn render_sync(report: &FetchReport) -> String {
         if left > 0 {
             let processed = report.listed.saturating_sub(left);
             let processed = if processed > 0 {
-                format!("{processed} already processed, ")
+                format!("{processed}{QUIET_SYNC_PROCESSED}")
             } else {
                 String::new()
             };
             return format!(
-                "Nothing new held for you at propagation node {node}: {} listed, {processed}{left} {LEFT_FOR_ANOTHER_SESSION}.",
+                "{QUIET_SYNC_LEAD}{node}: {}{QUIET_SYNC_LISTED}{processed}{left} {LEFT_FOR_ANOTHER_SESSION}.",
                 report.listed
             );
         }
         return format!(
-            "Nothing new held for you at propagation node {node}: {} listed, all already processed.",
+            "{QUIET_SYNC_LEAD}{node}: {}{QUIET_SYNC_LISTED}{QUIET_SYNC_ALL_PROCESSED}",
             report.listed
         );
     }
@@ -5087,7 +5150,7 @@ fn render_sync(report: &FetchReport) -> String {
         return line;
     }
     if report.received == 0 {
-        return format!("Nothing held for you at propagation node {node}.");
+        return format!("{NOTHING_HELD_LEAD}{node}.");
     }
     let presence = if report.presence > 0 {
         format!(", {} presence", report.presence)
@@ -5116,6 +5179,12 @@ fn render_sync(report: &FetchReport) -> String {
     }
     format!("{line}\n{}", help_pointer("messaging", "the sync counts"))
 }
+
+pub(crate) const QUIET_SYNC_LEAD: &str = "Nothing new held for you at propagation node ";
+pub(crate) const QUIET_SYNC_LISTED: &str = " listed, ";
+pub(crate) const QUIET_SYNC_PROCESSED: &str = " already processed, ";
+pub(crate) const QUIET_SYNC_ALL_PROCESSED: &str = "all already processed.";
+pub(crate) const NOTHING_HELD_LEAD: &str = "Nothing held for you at propagation node ";
 
 #[cfg(test)]
 mod sync_ask_line_tests {
@@ -5513,7 +5582,7 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let namer = trust_namer(ctx, &store);
             let who = namer.who(Some(&preview.identity), &destination);
             out_text(&format!(
-                "This revokes {who}: it can no longer message you, ask your envoy or fetch your files; {} stays known, so they can ask again and you will see the request. {}",
+                "{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}",
                 who.user,
                 untrusted_tail(&destination, preview.deny_stays)
             ));
@@ -5562,6 +5631,12 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const REVOKES_LEAD: &str = "This revokes ";
+pub(crate) const REVOKES_MIDDLE: &str =
+    ": it can no longer message you, ask your envoy or fetch your files; ";
+pub(crate) const REVOKES_TAIL: &str =
+    " stays known, so they can ask again and you will see the request. ";
+
 /// How a revoked session is treated from now on: a block that stands keeps its requests
 /// to be trusted out too, so the remedy is named in place of the request.
 fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
@@ -5570,9 +5645,12 @@ fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
             "It stays blocked, so its requests to be trusted are ignored; .mesh access unblock session {destination} lifts that."
         )
     } else {
-        "A request from it to be trusted is listed by .mesh access requests again.".to_string()
+        UNTRUSTED_REQUEST_LISTED.to_string()
     }
 }
+
+pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
+    "A request from it to be trusted is listed by .mesh access requests again.";
 
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
@@ -5708,7 +5786,7 @@ fn envoy_memory_sweep_line(
     let sentence = match after {
         Some(Ok(RememberedOf { threads: 0, .. })) | None => match before {
             Some(Ok(remembered)) if remembered.threads > 0 => Some(format!(
-                "Forgot the {} remembered of it.",
+                "{FORGOT_MEMORY_LEAD}{}{FORGOT_MEMORY_TAIL}",
                 plural(
                     remembered.threads,
                     "envoy conversation",
@@ -5736,6 +5814,9 @@ fn envoy_memory_sweep_line(
         (Some(sentence), Some(stores)) => Some(format!("{sentence} {stores}.")),
     }
 }
+
+pub(crate) const FORGOT_MEMORY_LEAD: &str = "Forgot the ";
+pub(crate) const FORGOT_MEMORY_TAIL: &str = " remembered of it.";
 
 /// What a revocation's disclosure says of the envoy memory stores whose index cannot be
 /// read: they may hold more of the identity, and only `.mesh envoy memory forget all` reaches
@@ -5800,9 +5881,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         None => false,
     };
     if preview.is_empty() && knocks == 0 && claims == 0 && !remembered {
-        bail!(
-            "{user} is a stranger already: no trust, block, request to be trusted, name, remembered attachment or envoy memory is recorded for them, so there is nothing to forget. .mesh envoy memory forget {identity} --dry-run lists what the envoy memory on disk holds of them."
-        );
+        bail!("{user}{STRANGER_ALREADY_LEAD}{identity}{STRANGER_ALREADY_TAIL}");
     }
     let expected = format!("forget-{}", short(&identity));
     if let Some(token) = &confirm
@@ -5859,12 +5938,8 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         }
         if claims > 0 {
             lines.push(format!(
-                "  {} from their sessions",
-                plural(
-                    claims,
-                    "remembered attachment, grant or access request",
-                    "remembered attachments, grants and access requests"
-                )
+                "  {}{FORGET_CLAIMS_TAIL}",
+                plural(claims, FORGET_CLAIMS_ONE, FORGET_CLAIMS_MANY)
             ));
         }
         lines
@@ -5906,9 +5981,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let knocks = runtime.knock_gate().forget_identity(&identity);
             let claims = runtime.memory().forget_identity(&identity);
             runtime.forget_card_cadence(&identity);
-            let mut lines = vec![format!(
-                "Forgot {user}: trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again."
-            )];
+            let mut lines = vec![format!("{FORGOT_LEAD}{user}{FORGOT_TAIL}")];
             lines.extend(erased(&forgotten, *knocks.as_ref().unwrap_or(&0), claims));
             lines.extend(envoy_memory_sweep_line(
                 &identity,
@@ -5925,6 +5998,15 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) const STRANGER_ALREADY_LEAD: &str = " is a stranger already: no trust, block, request to be trusted, name, remembered attachment or envoy memory is recorded for them, so there is nothing to forget. .mesh envoy memory forget ";
+pub(crate) const STRANGER_ALREADY_TAIL: &str =
+    " --dry-run lists what the envoy memory on disk holds of them.";
+pub(crate) const FORGET_CLAIMS_ONE: &str = "remembered attachment, grant or access request";
+pub(crate) const FORGET_CLAIMS_MANY: &str = "remembered attachments, grants and access requests";
+pub(crate) const FORGET_CLAIMS_TAIL: &str = " from their sessions";
+pub(crate) const FORGOT_LEAD: &str = "Forgot ";
+pub(crate) const FORGOT_TAIL: &str = ": trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again.";
 
 fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
@@ -6928,7 +7010,7 @@ async fn list_remote(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {LIST_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&record), SystemTime::now())
             );
@@ -6940,12 +7022,8 @@ async fn list_remote(
         }
     };
     out_path_text(
-        &NoticeText::from_template(
-            "Asking {named} which files it shares with you; Ctrl-C cancels...",
-            &[],
-            &[("named", &named)],
-        )
-        .render(live_prefix()),
+        &NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[("named", &named)])
+            .render(live_prefix()),
     );
     result_follows();
     let outcome = tokio::select! {
@@ -6999,6 +7077,10 @@ async fn list_remote(
     out_path_text(&listed_page(&page, &named, &spelled, prefix).render(live_prefix()));
     Ok(())
 }
+
+pub(crate) const LIST_PROGRESS_TEMPLATE: &str =
+    "Asking {named} which files it shares with you; Ctrl-C cancels...";
+pub(crate) const LIST_UNREACHABLE_TAIL: &str = "A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
 
 /// The session as a command this REPL suggests spells it: as the user typed it when that
 /// was a name the command takes as one word, else the short hash, so a hash typed in full
@@ -7324,7 +7406,7 @@ fn refuse_unservable(
             return Err(unservable(
                 shown,
                 format!(
-                    "it is {} and you serve at most {limit} bytes",
+                    "{UNSERVABLE_SIZE_LEAD}{}{UNSERVABLE_SIZE_LIMIT}{limit}{UNSERVABLE_SIZE_TAIL}",
                     human_size(size)
                 ),
                 id,
@@ -7334,19 +7416,25 @@ fn refuse_unservable(
     Ok(())
 }
 
+pub(crate) const UNSERVABLE_SIZE_LEAD: &str = "it is ";
+pub(crate) const UNSERVABLE_SIZE_LIMIT: &str = " and you serve at most ";
+pub(crate) const UNSERVABLE_SIZE_TAIL: &str = " bytes";
+
 /// The requested path is the peer's text, quoted as it wrote it; the remedy is this
 /// node's own and follows the prefix.
 fn unservable(shown: String, why: impl std::fmt::Display, id: &str) -> anyhow::Error {
     QuotingError::wrap(
         NoticeText::default()
             .peer(shown)
-            .frame(format!(
-                " would not be served even once granted ({why}); refuse the request with `.mesh files refuse "
-            ))
+            .frame(format!("{UNSERVABLE_LEAD}{why}{UNSERVABLE_REFUSE}"))
             .peer(id)
-            .frame("`, or lift the rule first."),
+            .frame(UNSERVABLE_TAIL),
     )
 }
+
+pub(crate) const UNSERVABLE_LEAD: &str = " would not be served even once granted (";
+pub(crate) const UNSERVABLE_REFUSE: &str = "); refuse the request with `.mesh files refuse ";
+pub(crate) const UNSERVABLE_TAIL: &str = "`, or lift the rule first.";
 
 /// The pattern is the human's own text and the files are paths, both quoted as typed.
 fn no_share_rule(
@@ -9982,22 +10070,29 @@ fn change_text(change: TrustChange) -> &'static str {
 /// had every session trusted before and still has.
 fn trusted_destination_line(store: &TrustStore, namer: &Namer, outcome: &TrustOutcome) -> String {
     let who = namer.who(Some(&outcome.identity_hash), &outcome.destination_hash);
-    let head = format!("Trusted {who} - {}.", change_text(outcome.change));
+    let head = format!(
+        "{TRUSTED_LEAD}{who}{TRUSTED_CHANGE_LEAD}{}{TRUSTED_CHANGE_TAIL}",
+        change_text(outcome.change)
+    );
     if grants_all(store, &outcome.identity_hash) {
-        return format!(
-            "{head} {} is trusted for every session, so all of theirs are trusted.",
-            who.user
-        );
+        return format!("{head} {}{TRUSTED_FOR_EVERY_SESSION_TAIL}", who.user);
     }
     let known = match outcome.change {
-        TrustChange::Added => "is now known",
-        TrustChange::Updated => "is known",
+        TrustChange::Added => USER_NOW_KNOWN,
+        TrustChange::Updated => USER_KNOWN,
     };
-    format!(
-        "{head} {} {known} - their other sessions may ask to be trusted - but only this session is trusted.",
-        who.user
-    )
+    format!("{head} {} {known}{ONLY_THIS_SESSION_TAIL}", who.user)
 }
+
+pub(crate) const TRUSTED_LEAD: &str = "Trusted ";
+pub(crate) const TRUSTED_CHANGE_LEAD: &str = " - ";
+pub(crate) const TRUSTED_CHANGE_TAIL: &str = ".";
+pub(crate) const TRUSTED_FOR_EVERY_SESSION_TAIL: &str =
+    " is trusted for every session, so all of theirs are trusted.";
+pub(crate) const USER_NOW_KNOWN: &str = "is now known";
+pub(crate) const USER_KNOWN: &str = "is known";
+pub(crate) const ONLY_THIS_SESSION_TAIL: &str =
+    " - their other sessions may ask to be trusted - but only this session is trusted.";
 
 /// A trust record as the listings name it: an identity record by its user, a destination
 /// record as `<user> / <session>` under the identity it is bound to.
@@ -10690,10 +10785,13 @@ fn answer_route(inbound: bool, outbound: bool) -> AnswerRoute {
 
 fn via_text(via: PeerVia) -> &'static str {
     match via {
-        PeerVia::Direct => "direct",
-        PeerVia::StoreAndForward => "store-and-forward",
+        PeerVia::Direct => VIA_DIRECT,
+        PeerVia::StoreAndForward => VIA_STORE_AND_FORWARD,
     }
 }
+
+pub(crate) const VIA_DIRECT: &str = "direct";
+pub(crate) const VIA_STORE_AND_FORWARD: &str = "store-and-forward";
 
 /// The progress line before an answer goes out, the session named `who`, its
 /// `<user> / <session>`, quoted as it stands with the short hash after it.
@@ -10734,10 +10832,11 @@ fn result_follows() {
 }
 
 fn dropped_warning(dropped: usize) -> String {
-    format!(
-        "WARNING: {dropped} message(s) were dropped before you read them because the inbox was full."
-    )
+    format!("{WARNING_LEAD}{dropped}{DROPPED_WARNING_TAIL}")
 }
+
+pub(crate) const DROPPED_WARNING_TAIL: &str =
+    " message(s) were dropped before you read them because the inbox was full.";
 
 /// Asks the human when nothing already said yes: `flag_given` skips the prompt, no
 /// terminal on stdin is an error naming the flag rather than a hang, and any prompt
@@ -10787,13 +10886,16 @@ const ANSWER_PROMPT: &str = "Your answer:";
 fn nothing_sent(route: AnswerRoute, id: &str) -> NoticeText {
     let (group, verb) = route.command();
     NoticeText::from_template(
-        &format!(
-            "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh {group} {verb} {{id}} \"<text>\"."
-        ),
+        &format!("{NOTHING_SENT_LEAD}{group} {verb} {NOTHING_SENT_TAIL}"),
         &[],
         &[("id", id)],
     )
 }
+
+pub(crate) const NOTHING_SENT_LEAD: &str =
+    "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh ";
+/// A template: `{id}` is filled with the question's full id.
+pub(crate) const NOTHING_SENT_TAIL: &str = "{id} \"<text>\".";
 
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
@@ -10818,13 +10920,17 @@ fn prompt_answer_text_with(
     if !stdin_is_tty {
         let (group, verb) = route.command();
         bail!(
-            "`.mesh {group} {verb} {id}` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
+            "{NO_TERMINAL_ANSWER_LEAD}{group} {verb} {id}{NO_TERMINAL_ANSWER_MIDDLE}{group} {verb} {id}{NO_TERMINAL_ANSWER_TAIL}"
         );
     }
     Ok(prompt(ANSWER_PROMPT)
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty()))
 }
+
+pub(crate) const NO_TERMINAL_ANSWER_LEAD: &str = "`.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_MIDDLE: &str = "` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_TAIL: &str = " \"<text>\"`.";
 
 pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
     stream_is_tty && !no_color
@@ -12086,78 +12192,6 @@ mod tests {
             .collect()
     }
 
-    /// The names `#[cfg(test)]` declares as `mod name;` in `source`: the files of those
-    /// modules hold no text a user reads.
-    fn test_only_modules(source: &str) -> Vec<String> {
-        let tokens = tokens(source);
-        let punct = |at: usize, wanted: char| matches!(tokens.get(at), Some((_, Token::Punct(c))) if *c == wanted);
-        let word = |at: usize| match tokens.get(at) {
-            Some((_, Token::Word(word))) => word.as_str(),
-            _ => "",
-        };
-        let mut names = Vec::new();
-        for at in 0..tokens.len() {
-            let cfg_test = punct(at, '#')
-                && punct(at + 1, '[')
-                && word(at + 2) == "cfg"
-                && punct(at + 3, '(')
-                && word(at + 4) == "test"
-                && punct(at + 5, ')')
-                && punct(at + 6, ']');
-            if !cfg_test {
-                continue;
-            }
-            let mut item = at + 7;
-            if word(item) == "pub" {
-                item += 1;
-                if punct(item, '(') {
-                    item += 3;
-                }
-            }
-            if word(item) == "mod" && punct(item + 2, ';') {
-                names.push(word(item + 1).to_string());
-            }
-        }
-        names
-    }
-
-    /// Every `.rs` file under `dir` that the build compiles outside tests, as
-    /// `(path, source)`, sorted by path. A module `dir/mod.rs` declares under
-    /// `#[cfg(test)]` is left out with everything under it.
-    fn non_test_sources(dir: &std::path::Path) -> Vec<(String, String)> {
-        let test_only = std::fs::read_to_string(dir.join("mod.rs"))
-            .map(|parent| test_only_modules(&parent))
-            .unwrap_or_default();
-        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()))
-            .map(|entry| entry.expect("a directory entry reads").path())
-            .collect();
-        entries.sort();
-        let mut sources = Vec::new();
-        for path in entries {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if test_only.iter().any(|name| name == stem) {
-                continue;
-            }
-            if path.is_dir() {
-                sources.extend(non_test_sources(&path));
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-                let shown = path
-                    .strip_prefix(env!("CARGO_MANIFEST_DIR"))
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                sources.push((shown, source));
-            }
-        }
-        sources
-    }
-
     /// Every help, result and tool line speaks of users, sessions and envoys: no literal
     /// a user or a model reads in the REPL mesh module, in src/mesh, in the mesh tools or
     /// in the untrusted-content fence markers says peer, owner, person or node outside a
@@ -12198,16 +12232,21 @@ const OTHER_LABEL: &str = "this node";
             ],
             "the scan misreads its fixture"
         );
-        assert_eq!(
-            test_only_modules(
-                "#[cfg(test)]\npub(crate) mod conformance;\nmod fetch;\n#[cfg(test)]\nmod fuzz;\n#[cfg(test)]\nmod tests {}\n"
-            ),
-            ["conformance", "fuzz"],
-            "the scan misreads which modules are test-only"
-        );
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mesh_sources = non_test_sources(&root.join("src/mesh"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mesh_sources: Vec<(String, String)> =
+            source_scan::rust_files(&[&root.join("src").join("mesh")])
+                .into_iter()
+                .filter(|path| !source_scan::is_test_file(path))
+                .map(|path| {
+                    let shown = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    (shown, source_scan::production_code(&path).join("\n"))
+                })
+                .collect();
         for kept in [
             "request/error.rs",
             "fetch.rs",
@@ -12447,9 +12486,7 @@ fn verb_help_note(group: &str, verb: &str) -> Option<&'static str> {
         ("access", "ask") => {
             "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides."
         }
-        ("messaging", "send") => {
-            "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox)."
-        }
+        ("messaging", "send") => REPLY_LANDS_NOTE,
         ("messaging", "broadcast") => {
             "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox."
         }
@@ -12512,6 +12549,8 @@ fn verb_help_note(group: &str, verb: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+pub(crate) const REPLY_LANDS_NOTE: &str = "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).";
 
 fn is_public(config: &MeshConfig) -> bool {
     config
@@ -12696,20 +12735,15 @@ fn render_on_preview(
         ),
         None => "  display name: none".to_string(),
     });
+    lines.push(STATUS_CARD_PREVIEW_ROW.to_string());
     lines.push(
-        "  status card: this session's objective, state, repo and todo, served to trusted sessions on request".to_string(),
+        match config.brief {
+            MeshBrief::Auto => BRIEF_AUTO_PREVIEW_ROW,
+            MeshBrief::Manual => BRIEF_MANUAL_PREVIEW_ROW,
+            MeshBrief::Off => BRIEF_OFF_PREVIEW_ROW,
+        }
+        .to_string(),
     );
-    lines.push(match config.brief {
-        MeshBrief::Auto => {
-            "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such".to_string()
-        }
-        MeshBrief::Manual => {
-            "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such".to_string()
-        }
-        MeshBrief::Off => {
-            "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on".to_string()
-        }
-    });
     if let Some(shared) = shared.filter(|shared| shared.files > 0) {
         let n = match shared {
             MatchCount { capped: true, .. } => format!("{LIST_PAGE_SIZE} or more"),
@@ -12742,6 +12776,10 @@ fn render_on_preview(
 
 pub(crate) const AUDIENCE_ROW_INDENT: &str = "  ";
 pub(crate) const AUDIENCE_ROW_SEPARATOR: &str = ": ";
+pub(crate) const STATUS_CARD_PREVIEW_ROW: &str = "  status card: this session's objective, state, repo and todo, served to trusted sessions on request";
+pub(crate) const BRIEF_AUTO_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such";
+pub(crate) const BRIEF_MANUAL_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such";
+pub(crate) const BRIEF_OFF_PREVIEW_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
 
 fn on_question(config: &MeshConfig) -> String {
     if is_public(config) {
@@ -12931,17 +12969,20 @@ fn own_session_name(session: &str) -> String {
 fn asked_by(verb: &str, asker: Option<&InstanceSession>) -> String {
     match asker {
         Some(InstanceSession::Running(session)) => {
-            format!("{verb} by {}", own_session_name(session))
+            format!("{verb}{ASKED_BY_JOIN}{}", own_session_name(session))
         }
         Some(InstanceSession::Gone(session)) => {
             format!(
-                "{verb} by {}{ENDED_SESSION_MARK}",
+                "{verb}{ASKED_BY_JOIN}{}{ENDED_SESSION_MARK}",
                 own_session_name(session)
             )
         }
-        None => format!("{verb} by another session"),
+        None => format!("{verb}{ASKED_BY_JOIN}{ANOTHER_SESSION_ASKER}"),
     }
 }
+
+pub(crate) const ASKED_BY_JOIN: &str = " by ";
+pub(crate) const ANOTHER_SESSION_ASKER: &str = "another session";
 
 /// A trust record's key-change mark with, when the peer table has heard it, the destination
 /// the same instance announces under the new identity, so the marker can name what to trust,
@@ -13836,7 +13877,7 @@ fn render_knocks(
             "the next one is accepted now".to_string()
         } else {
             format!(
-                "next accepted in {}m",
+                "{RATE_LIMITED_NEXT_LEAD}{}m",
                 drop.next_token_in.as_secs().div_ceil(60).max(1)
             )
         };
@@ -13850,13 +13891,13 @@ fn render_knocks(
             .find(|knock| knock.identity_hash == drop.identity_hash);
         let serve = match newest_cached {
             Some(knock) => format!(
-                "; their earlier requests are listed above, .mesh access trust session {} on one of them trusts it",
+                "{RATE_LIMITED_LISTED_LEAD}{}{RATE_LIMITED_LISTED_TAIL}",
                 knock.destination_hash
             ),
-            None => "; none of their requests is on file".to_string(),
+            None => RATE_LIMITED_NONE_ON_FILE.to_string(),
         };
         lines.push(NoticeText::from(format!(
-            "{} request(s) from {} dropped in the last {} (rate limit; {next}){serve}",
+            "{}{RATE_LIMITED_FROM}{}{RATE_LIMITED_IN_THE_LAST}{}{RATE_LIMITED_NOTE}{next}){serve}",
             count,
             namer.user(Some(&drop.identity_hash)),
             period_text(KNOCK_BUCKET_REFILL_INTERVAL),
@@ -13864,6 +13905,15 @@ fn render_knocks(
     }
     joined_text(lines, "\n")
 }
+
+pub(crate) const RATE_LIMITED_FROM: &str = " request(s) from ";
+pub(crate) const RATE_LIMITED_IN_THE_LAST: &str = " dropped in the last ";
+pub(crate) const RATE_LIMITED_NOTE: &str = " (rate limit; ";
+pub(crate) const RATE_LIMITED_NEXT_LEAD: &str = "next accepted in ";
+pub(crate) const RATE_LIMITED_LISTED_LEAD: &str =
+    "; their earlier requests are listed above, .mesh access trust session ";
+pub(crate) const RATE_LIMITED_LISTED_TAIL: &str = " on one of them trusts it";
+pub(crate) const RATE_LIMITED_NONE_ON_FILE: &str = "; none of their requests is on file";
 
 pub(crate) const KNOCKS_TABLE_HEADER: [&str; 6] =
     ["who", "name", "age", "intro", "user", "session"];
@@ -14203,11 +14253,11 @@ fn render_inbox(
             match part {
                 Part::Text { text } => {
                     let text = peer_line(Some(text), PEER_CONTENT_MAX_CHARS).unwrap_or_default();
-                    lines.extend(indented_rows("text: ", &text, width));
+                    lines.extend(indented_rows(INBOX_TEXT_LABEL, &text, width));
                 }
                 Part::Data { data } => {
                     let row = format!("{} bytes", data.to_string().len());
-                    lines.extend(indented_rows("data: ", &row, width));
+                    lines.extend(indented_rows(INBOX_DATA_LABEL, &row, width));
                 }
                 Part::File {
                     name,
@@ -14225,7 +14275,7 @@ fn render_inbox(
                     };
                     let name = shown(name);
                     let row = format!("{name} ({size} B) {location}");
-                    lines.extend(indented_rows("file: ", &row, width));
+                    lines.extend(indented_rows(INBOX_FILE_LABEL, &row, width));
                 }
             }
         }
@@ -14249,7 +14299,7 @@ fn render_inbox(
         };
         if let Some(disposition) = message.disposition {
             lines.extend(indented_rows(
-                "disposition: ",
+                INBOX_DISPOSITION_LABEL,
                 &format!(
                     "{} ({})",
                     disposition.wire_name(),
@@ -14260,7 +14310,7 @@ fn render_inbox(
         }
         if let Some(seconds) = message.retry_after {
             lines.extend(indented_rows(
-                "retry after: ",
+                INBOX_RETRY_AFTER_LABEL,
                 &format!("{seconds} s"),
                 width,
             ));
@@ -14280,6 +14330,12 @@ fn render_inbox(
     }
     blocks.join("\n\n")
 }
+
+pub(crate) const INBOX_TEXT_LABEL: &str = "text: ";
+pub(crate) const INBOX_DATA_LABEL: &str = "data: ";
+pub(crate) const INBOX_FILE_LABEL: &str = "file: ";
+pub(crate) const INBOX_DISPOSITION_LABEL: &str = "disposition: ";
+pub(crate) const INBOX_RETRY_AFTER_LABEL: &str = "retry after: ";
 
 /// How the inbox labels a reply to a question the model asked, until the model
 /// collects it.
@@ -14316,7 +14372,7 @@ fn inbox_header(row: &InboxRow) -> String {
             let name = if name.is_empty() { "unknown" } else { name };
             let thread = short(message.thread());
             let mut header = format!(
-                "{} . from {name} ({}) . {via} . {time} . thread {thread}",
+                "{}{INBOX_FROM}{name} ({}) . {via} . {time}{INBOX_THREAD}{thread}",
                 message.kind,
                 short(&message.source_destination),
             );
@@ -14325,23 +14381,30 @@ fn inbox_header(row: &InboxRow) -> String {
                 .as_deref()
                 .filter(|id| *id != message.thread())
             {
-                header.push_str(&format!(" . reply to {}", short(id)));
+                header.push_str(&format!("{INBOX_REPLY_TO}{}", short(id)));
             }
             header
         }
         InboxSender::ThisNode { answered } => {
             let id = short(message.in_reply_to.as_deref().unwrap_or(message.thread()));
             format!(
-                "you -> {answered} ({}) . {via} . {time} . answering {id}",
+                "{INBOX_OWN_LEAD}{answered} ({}) . {via} . {time}{INBOX_ANSWERING}{id}",
                 short(&message.destination),
             )
         }
     };
     if row.new {
-        header.push_str(" . new");
+        header.push_str(INBOX_NEW_MARK);
     }
     header
 }
+
+pub(crate) const INBOX_FROM: &str = " . from ";
+pub(crate) const INBOX_THREAD: &str = " . thread ";
+pub(crate) const INBOX_REPLY_TO: &str = " . reply to ";
+pub(crate) const INBOX_OWN_LEAD: &str = "you -> ";
+pub(crate) const INBOX_ANSWERING: &str = " . answering ";
+pub(crate) const INBOX_NEW_MARK: &str = " . new";
 
 /// What a reply's disposition means for the reader, after its wire name: from the
 /// sending session's side for its reply, from this node's for its own copy of what the
@@ -14417,12 +14480,15 @@ impl QuestionRow {
         let line = match record.kind {
             CorrelationKind::Ask => {
                 format!(
-                    "{} . collect it from that session",
-                    asked_by("asked", asker)
+                    "{} . {COLLECT_FROM_THAT_SESSION}",
+                    asked_by(ASKED_LABEL, asker)
                 )
             }
             CorrelationKind::Message => {
-                format!("{} . follow up from that session", asked_by("sent", asker))
+                format!(
+                    "{} . {FOLLOW_UP_FROM_THAT_SESSION}",
+                    asked_by(SENT_LABEL, asker)
+                )
             }
         };
         row.extra.push(("", line));
@@ -14438,16 +14504,16 @@ impl QuestionRow {
 
     fn outbound(record: &PendingRecord, name: String) -> Self {
         let state = match record.state {
-            PendingState::Open if record.kind == CorrelationKind::Message => "no reply yet",
-            PendingState::Open => "open",
-            PendingState::Escalated => "escalated: that session's user has been asked",
+            PendingState::Open if record.kind == CorrelationKind::Message => OUTBOUND_NO_REPLY_YET,
+            PendingState::Open => OUTBOUND_OPEN,
+            PendingState::Escalated => OUTBOUND_ESCALATED,
             PendingState::Answered => AWAITING_THE_MODEL,
         };
         Self {
             state,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "sent",
+            when_label: SENT_LABEL,
             when: parse_rfc3339(&record.sent_at),
             id: record.id.clone(),
             body: record.question.clone(),
@@ -14462,10 +14528,10 @@ impl QuestionRow {
 
     fn inbound(record: &InboundRecord, name: String, now: SystemTime) -> Self {
         Self {
-            state: "awaiting your answer",
+            state: INBOUND_AWAITING,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "asked",
+            when_label: ASKED_LABEL,
             when: parse_rfc3339(&record.received_at),
             id: record.id.clone(),
             body: record.question.clone(),
@@ -14480,10 +14546,10 @@ impl QuestionRow {
 
     fn access(record: &InboundRecord, name: String, now: SystemTime) -> Self {
         Self {
-            state: "access request",
+            state: ACCESS_REQUEST_STATE,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "asked",
+            when_label: ASKED_LABEL,
             when: parse_rfc3339(&record.received_at),
             id: record.id.clone(),
             body: String::new(),
@@ -14497,6 +14563,16 @@ impl QuestionRow {
     }
 }
 
+pub(crate) const COLLECT_FROM_THAT_SESSION: &str = "collect it from that session";
+pub(crate) const FOLLOW_UP_FROM_THAT_SESSION: &str = "follow up from that session";
+pub(crate) const OUTBOUND_NO_REPLY_YET: &str = "no reply yet";
+pub(crate) const OUTBOUND_OPEN: &str = "open";
+pub(crate) const OUTBOUND_ESCALATED: &str = "escalated: that session's user has been asked";
+pub(crate) const INBOUND_AWAITING: &str = "awaiting your answer";
+pub(crate) const ACCESS_REQUEST_STATE: &str = "access request";
+pub(crate) const ASKED_LABEL: &str = "asked";
+pub(crate) const SENT_LABEL: &str = "sent";
+
 /// What is left of `PENDING_TTL` for a record that arrived at `received_at`, zero once
 /// it has run out; `None` for a stamp that does not parse or that sits within
 /// `PENDING_TTL` of the platform's latest representable time.
@@ -14509,11 +14585,15 @@ fn time_left(received_at: &str, now: SystemTime) -> Option<Duration> {
 fn answer_footer(route: AnswerRoute, id: &str) -> NoticeText {
     let (group, verb) = route.command();
     NoticeText::from_template(
-        &format!("answer: .mesh {group} {verb} {{id}} \"<text>\""),
+        &format!("{ANSWER_FOOTER_LEAD}{group} {verb} {ANSWER_FOOTER_TAIL}"),
         &[],
         &[("id", id)],
     )
 }
+
+pub(crate) const ANSWER_FOOTER_LEAD: &str = "answer: .mesh ";
+/// A template: `{id}` is filled with the question's full id.
+pub(crate) const ANSWER_FOOTER_TAIL: &str = "{id} \"<text>\"";
 
 /// A question block in the `.mesh messaging inbox` shape: a header the colour paints, then the
 /// body, the envoy's framing and the extra rows, each indented and word-wrapped at
@@ -14539,7 +14619,7 @@ fn render_question_block(
         lines.extend(quoted_rows("", &body, width));
     }
     if let Some(question) = peer_line(Some(&row.envoy_question), INBOUND_ENVOY_QUESTION_MAX_CHARS) {
-        lines.extend(quoted_rows("envoy asks: ", &question, width));
+        lines.extend(quoted_rows(ENVOY_ASKS_LABEL, &question, width));
     }
     for (label, text) in &row.extra {
         lines.extend(
@@ -14552,27 +14632,33 @@ fn render_question_block(
     joined_text(lines, "\n")
 }
 
+pub(crate) const ENVOY_ASKS_LABEL: &str = "envoy asks: ";
+
 /// A question block's first line, dot-separated: state, peer, when it was asked or
 /// sent as a relative age, the short id, and the time left when that is known.
 fn question_header(row: &QuestionRow, now: SystemTime) -> NoticeText {
     let age = match row.when {
         Some(when) => age_text(now, when),
-        None => "at an unknown time".to_string(),
+        None => PENDING_UNKNOWN_AGE.to_string(),
     };
     let mut header = NoticeText::default()
         .frame(format!("{} . ", row.state))
         .peer(row.name.clone())
         .frame(format!(
-            "{} . {} {age} . id ",
+            "{} . {} {age}{PENDING_ID_LEAD}",
             hash_after(&row.name, &row.destination),
             row.when_label
         ))
         .peer(short(&row.id));
     if let Some(left) = row.expires_in {
-        header = header.frame(format!(" . expires in {}", span_text(left)));
+        header = header.frame(format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)));
     }
     header
 }
+
+pub(crate) const PENDING_UNKNOWN_AGE: &str = "at an unknown time";
+pub(crate) const PENDING_ID_LEAD: &str = " . id ";
+pub(crate) const PENDING_EXPIRES_IN_LEAD: &str = " . expires in ";
 
 /// `header` painted as `tool_name_text_forced` paints a line, its runs kept apart so the
 /// peer's part is still quoted as it stands.
@@ -14661,29 +14747,29 @@ fn render_pending(
     let sections = [
         (
             PendingList::Escalated,
-            "Waiting for YOU",
-            "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>",
+            PENDING_ESCALATED_TITLE,
+            PENDING_ESCALATED_COMMANDS,
             escalated.iter().collect::<Vec<_>>(),
             false,
         ),
         (
             PendingList::Access,
-            "Access requests",
-            "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>",
+            PENDING_ACCESS_TITLE,
+            PENDING_ACCESS_COMMANDS,
             access.iter().collect(),
             false,
         ),
         (
             PendingList::Asked,
-            "Asked by your sessions",
-            "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",
+            PENDING_ASKED_TITLE,
+            PENDING_ASKED_COMMANDS,
             questions,
             true,
         ),
         (
             PendingList::Asked,
-            "Sent by your sessions",
-            "follow up: .mesh messaging follow-up <id> \"<text>\"",
+            PENDING_SENT_TITLE,
+            PENDING_SENT_COMMANDS,
             messages,
             true,
         ),
@@ -14709,7 +14795,7 @@ fn render_pending(
             continue;
         }
         let header = if rows.is_empty() {
-            format!("{title}: none")
+            format!("{title}{PENDING_NONE_TAIL}")
         } else {
             format!("{:<column$}{commands}", format!("{title} ({})", rows.len()))
         };
@@ -14733,6 +14819,19 @@ fn render_pending(
     }
     joined_text(lines, "\n")
 }
+
+pub(crate) const PENDING_ESCALATED_TITLE: &str = "Waiting for YOU";
+pub(crate) const PENDING_ESCALATED_COMMANDS: &str =
+    "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>";
+pub(crate) const PENDING_ACCESS_TITLE: &str = "Access requests";
+pub(crate) const PENDING_ACCESS_COMMANDS: &str =
+    "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>";
+pub(crate) const PENDING_ASKED_TITLE: &str = "Asked by your sessions";
+pub(crate) const PENDING_ASKED_COMMANDS: &str = "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"";
+pub(crate) const PENDING_SENT_TITLE: &str = "Sent by your sessions";
+pub(crate) const PENDING_SENT_COMMANDS: &str =
+    "follow up: .mesh messaging follow-up <id> \"<text>\"";
+pub(crate) const PENDING_NONE_TAIL: &str = ": none";
 
 /// The three lists one after another, in the order the escalation, access and asked
 /// verbs are listed, for the rendering tests that check how the lists line up.
@@ -14791,7 +14890,7 @@ fn pending_entry(
 ) -> Vec<NoticeText> {
     let age = match row.when {
         Some(when) => age_text(now, when),
-        None => "at an unknown time".to_string(),
+        None => PENDING_UNKNOWN_AGE.to_string(),
     };
     let marker = format!("  {number}. ");
     let peer = NoticeText::default()
@@ -14801,19 +14900,20 @@ fn pending_entry(
     let head = if outbound {
         let left = row
             .peer_left
-            .map(|at| format!(" . session left {}", age_text(now, at)))
+            .map(|at| format!("{PENDING_SESSION_LEFT_LEAD}{}", age_text(now, at)))
             .unwrap_or_default();
-        NoticeText::from(format!("{marker}-> "))
+        NoticeText::from(format!("{marker}{PENDING_OWN_MARK}"))
             .then(peer)
-            .frame(format!(" {age} . {}{left} . id ", row.state))
+            .frame(format!(" {age} . {}{left}{PENDING_ID_LEAD}", row.state))
     } else {
         let expires = row
             .expires_in
-            .map(|left| format!(" . expires in {}", span_text(left)))
+            .map(|left| format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)))
             .unwrap_or_default();
-        NoticeText::from(marker.clone())
-            .then(peer)
-            .frame(format!(" {} {age}{expires} . id ", row.when_label))
+        NoticeText::from(marker.clone()).then(peer).frame(format!(
+            " {} {age}{expires}{PENDING_ID_LEAD}",
+            row.when_label
+        ))
     };
     let mut lines = vec![head.peer(id)];
     let indent = " ".repeat(marker.len() - 2);
@@ -14831,13 +14931,16 @@ fn pending_entry(
         push("", &format!("\"{body}\""), true);
     }
     if let Some(question) = peer_line(Some(&row.envoy_question), INBOUND_ENVOY_QUESTION_MAX_CHARS) {
-        push("envoy asks: ", &question, true);
+        push(ENVOY_ASKS_LABEL, &question, true);
     }
     for (label, text) in &row.extra {
         push(label, text, false);
     }
     lines
 }
+
+pub(crate) const PENDING_SESSION_LEFT_LEAD: &str = " . session left ";
+pub(crate) const PENDING_OWN_MARK: &str = "-> ";
 
 /// The `.mesh messaging broadcast` report: one row per recipient, named by `who` from its
 /// destination as every other line names a session, then the tally.
@@ -20828,11 +20931,7 @@ mod tests {
         let repl = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("repl");
-        let production = source_scan::module_files(&repl, "mesh")
-            .iter()
-            .flat_map(|path| source_scan::production_code(path))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let production = source_scan::module_text(&repl, "mesh");
         let eprintln_count = production.matches("eprintln!(").count();
         let println_count = production.matches("println!(").count() - eprintln_count;
         assert_eq!(println_count, 1, "stdout is written by out_text alone");

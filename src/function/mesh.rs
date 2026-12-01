@@ -2089,7 +2089,7 @@ fn list_result(
     }
     match page.next {
         Some(next) if is_cursor_shaped(&next) => {
-            result["next_action"] = json!(format!("mesh__list --peer {peer} --cursor {next}"));
+            result["next_action"] = json!(format!("{LIST_PEER_CALL_LEAD}{peer} --cursor {next}"));
             result["next"] = json!(next);
             if page.entries.is_empty() {
                 result["message"] =
@@ -2125,12 +2125,15 @@ async fn spent_attachment_result(
     spent: &NotSharedReason,
 ) -> Value {
     let mut result = fetch_result(peer, who, path, Ok(Fetched::NotShared), spent).await;
-    let present = result["already_staged_present"] == true;
+    let present = result[ALREADY_STAGED_PRESENT_KEY] == true;
     result["message"] = json!(spent_attachment_tool_message(who, path, present));
-    result["next_action"] = json!(format!("mesh__list --peer {peer}"));
-    result["answered_from"] = json!("local_claims");
+    result["next_action"] = json!(format!("{LIST_PEER_CALL_LEAD}{peer}"));
+    result["answered_from"] = json!(ANSWERED_FROM_LOCAL_CLAIMS);
     result
 }
+
+pub(crate) const LIST_PEER_CALL_LEAD: &str = "mesh__list --peer ";
+pub(crate) const ANSWERED_FROM_LOCAL_CLAIMS: &str = "local_claims";
 
 /// The fetch as the model reads it. A staged file is named by its path and hash and,
 /// when small and valid UTF-8, carried inline as fenced text; the bytes themselves
@@ -2183,15 +2186,15 @@ async fn fetch_result(
             match not_shared {
                 NotSharedReason::AlreadyFetched { message_id, staged } => {
                     let present = staged.is_file();
-                    result["already_staged_at"] = json!(staged);
-                    result["already_staged_present"] = json!(present);
-                    result["message_id"] = json!(message_id);
+                    result[ALREADY_STAGED_AT_KEY] = json!(staged);
+                    result[ALREADY_STAGED_PRESENT_KEY] = json!(present);
+                    result[MESSAGE_ID_KEY] = json!(message_id);
                     if !present {
                         message.push_str(GONE_COPY_TAIL);
                     }
                 }
                 NotSharedReason::GrantExpired { expires } => {
-                    result["expired_at"] = json!(rfc3339_utc(*expires));
+                    result[EXPIRED_AT_KEY] = json!(rfc3339_utc(*expires));
                 }
                 NotSharedReason::PeerWithoutFetch | NotSharedReason::Unknown => {}
             }
@@ -2215,6 +2218,11 @@ async fn fetch_result(
         Err(err) => fetch_error(&err, FetchVerb::Fetch),
     }
 }
+
+pub(crate) const ALREADY_STAGED_AT_KEY: &str = "already_staged_at";
+pub(crate) const ALREADY_STAGED_PRESENT_KEY: &str = "already_staged_present";
+pub(crate) const MESSAGE_ID_KEY: &str = "message_id";
+pub(crate) const EXPIRED_AT_KEY: &str = "expired_at";
 
 /// The read is bounded on its own: `size` is the peer's claim.
 async fn inline_text(staged: &Path, size: u64) -> Option<String> {
@@ -2250,11 +2258,15 @@ async fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
 /// `not_shared` answer, so it has no word of its own.
 fn not_shared_reason_kind(reason: &NotSharedReason) -> &'static str {
     match reason {
-        NotSharedReason::AlreadyFetched { .. } => "already_fetched",
-        NotSharedReason::GrantExpired { .. } => "grant_expired",
-        NotSharedReason::PeerWithoutFetch | NotSharedReason::Unknown => "unknown",
+        NotSharedReason::AlreadyFetched { .. } => NOT_SHARED_ALREADY_FETCHED,
+        NotSharedReason::GrantExpired { .. } => NOT_SHARED_GRANT_EXPIRED,
+        NotSharedReason::PeerWithoutFetch | NotSharedReason::Unknown => NOT_SHARED_UNKNOWN,
     }
 }
+
+pub(crate) const NOT_SHARED_ALREADY_FETCHED: &str = "already_fetched";
+pub(crate) const NOT_SHARED_GRANT_EXPIRED: &str = "grant_expired";
+pub(crate) const NOT_SHARED_UNKNOWN: &str = "unknown";
 
 fn fetch_error_kind(err: &FileFetchError) -> &'static str {
     match err {
