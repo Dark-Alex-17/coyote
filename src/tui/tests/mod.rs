@@ -1,6 +1,7 @@
 mod child_live;
 mod command_timing;
 mod control;
+mod half_page;
 mod image_paste;
 mod key_help;
 mod lend;
