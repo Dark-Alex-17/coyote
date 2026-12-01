@@ -8673,7 +8673,7 @@ mod mesh_docs {
             .trim_end_matches(';')
             .parse()
             .expect("PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT is a literal");
-        let age_out = hours_text(period * missed);
+        let age_out = hours_text(Duration::from_secs(period * missed));
 
         let mesh = "src/repl/mesh.rs";
         let stale_marker = format!(
@@ -8925,16 +8925,6 @@ mod mesh_docs {
                 }
             })
             .sum()
-    }
-
-    /// A period of an hour or more as `period_text` in `src/repl/mesh.rs` renders it: `N h`
-    /// on the hour, else `about N h` to the nearest hour.
-    fn hours_text(secs: u64) -> String {
-        if secs.is_multiple_of(3600) {
-            format!("{} h", secs / 3600)
-        } else {
-            format!("about {} h", (secs + 1800) / 3600)
-        }
     }
 
     /// Mesh-Configuration.md promises the budget and timer semantics the code enforces. The
