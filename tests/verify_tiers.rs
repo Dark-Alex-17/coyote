@@ -1386,6 +1386,59 @@ fn head_key(dir: &Path, cmd: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// With no floor, or one naming HEAD, the round tier's base is the nearest
+/// commit on HEAD's first-parent chain with a base record, and the note says
+/// the implicit rule chose it.
+#[test]
+fn round_baseline_with_an_implicit_floor_takes_the_nearest_recorded_base() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("implicit-floor");
+    let dir = committed(&root.0);
+    let cmd = "true";
+    let recorded = git(&dir, &["rev-parse", "HEAD"]);
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    settle_base(&dir, &first, cmd);
+    let head = commit_file(&dir, "later.txt");
+    for floor in ["", head.as_str()] {
+        let mut envs = round(cmd);
+        envs.push(("LLM_AGENT_VAR_BASELINE_FLOOR", floor));
+        let out = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+        assert_eq!(str_field(&out, "baseline_base"), recorded, "{floor}: {out}");
+        assert_eq!(str_field(&out, "baseline_mode"), "reused", "{out}");
+        assert!(
+            str_field(&out, "baseline_note").ends_with(&format!(
+                "No baseline_floor named this run's base, so the base is {}, the nearest commit on HEAD's first-parent chain with a base suite record or job, 1 commit(s) before HEAD.",
+                &recorded[..7]
+            )),
+            "{out}"
+        );
+    }
+}
+
+/// The implicit base keeps the date rule: past a commit older than the base
+/// record, the base is HEAD.
+#[test]
+fn round_baseline_with_an_implicit_floor_stays_on_head_past_an_older_commit() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("implicit-floor-older");
+    let dir = committed(&root.0);
+    let cmd = "true";
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    settle_base(&dir, &first, cmd);
+    let head = commit_file_dated_2001(&dir, "old.txt");
+    let out = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    assert_eq!(str_field(&out, "baseline_base"), head, "{out}");
+    assert!(
+        !str_field(&out, "baseline_note").contains("No baseline_floor named"),
+        "{out}"
+    );
+    settle_base(&dir, &out, cmd);
+}
+
 /// A red command is judged against the base baseline_tests fixed, even
 /// after HEAD moves: a failure the change committed is not pre-existing.
 #[test]

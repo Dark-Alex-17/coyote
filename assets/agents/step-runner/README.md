@@ -199,7 +199,10 @@ is made absolute by `resolve_step`, and `implement` and
 `implement` seats the coder at its round tier (`inputs: verify_tier: 'round'`,
 see the coder's [Verify tiers](../coder/README.md#verify-tiers)), with
 `baseline_floor` set to the HEAD `resolve_step` found when the step started,
-so the coder's base suite stays anchored there. Each coder lap runs only the
+so the coder's base suite stays anchored there. While that floor is still
+HEAD, the coder treats it as implicit and may take its base from the nearest
+recorded commit on HEAD's first-parent chain (see the coder's
+[Baseline tests](../coder/README.md#baseline-tests)). Each coder lap runs only the
 targeted and impacted tests its change can break; the full suite and lint run
 once per step, at this graph's own format/lint, build and test gates, which
 act as the step's finalize gate. Before them, `verify_format_lint` cancels

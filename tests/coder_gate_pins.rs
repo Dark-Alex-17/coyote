@@ -2255,24 +2255,15 @@ fn baseline_tests_reuses_an_ancestor_record_above_the_floor() {
     assert_eq!(stored_records(&dir).len(), 1, "a reuse stores nothing");
 }
 
-/// The ancestor record is not reused without a floor, when the floor is not
-/// an ancestor of the record's commit, across a merge, or past a commit
-/// dated before the record: each of those runs the suite as before.
+/// The ancestor record is not reused when the floor is not an ancestor of
+/// the record's commit, across a merge, or past a commit dated before the
+/// record: each of those runs the suite as before.
 #[test]
 fn baseline_tests_runs_the_suite_when_an_ancestor_record_cannot_be_trusted() {
     if tools_missing() {
         return;
     }
     let root = temp_dir("baseline-floor-refused");
-
-    let (dir, _, cmd) = recorded_project(&root.0, "no-floor");
-    commit_file(&dir, "one.txt");
-    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
-    assert_eq!(
-        suite_runs(&root.0, "no-floor"),
-        2,
-        "no floor reuses nothing"
-    );
 
     let (dir, _, cmd) = recorded_project(&root.0, "above");
     let one = commit_file(&dir, "one.txt");
@@ -2317,6 +2308,87 @@ fn baseline_tests_runs_the_suite_when_an_ancestor_record_cannot_be_trusted() {
         &project_state(&dir),
         &[("TEST_CMD", &cmd), ("LLM_AGENT_VAR_BASELINE_FLOOR", &floor)],
     );
+    assert_eq!(
+        suite_runs(&root.0, "older"),
+        2,
+        "a commit older than the record reuses nothing"
+    );
+}
+
+/// With no floor, or a floor naming HEAD itself, a clean tree whose HEAD has
+/// no record reuses the nearest ancestor record, and the note says the
+/// implicit rule chose it.
+#[test]
+fn baseline_tests_reuses_an_ancestor_record_with_an_implicit_floor() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("baseline-floor-implicit");
+    for (name, floor_is_head) in [("empty", false), ("head", true)] {
+        let (dir, recorded, cmd) = recorded_project(&root.0, name);
+        let head = commit_file(&dir, "one.txt");
+        let floor = if floor_is_head {
+            head.clone()
+        } else {
+            String::new()
+        };
+        let out = run_script(
+            BASELINE,
+            &dir,
+            &project_state(&dir),
+            &[("TEST_CMD", &cmd), ("LLM_AGENT_VAR_BASELINE_FLOOR", &floor)],
+        );
+        assert_eq!(suite_runs(&root.0, name), 1, "the suite ran again: {out}");
+        assert_eq!(baseline_ids(&out), ["known"], "{out}");
+        let stored: Value =
+            serde_json::from_str(&fs::read_to_string(&stored_records(&dir)[0]).unwrap()).unwrap();
+        let note = str_field(&out, "baseline_note");
+        assert!(
+            note.ends_with(&format!(
+                "\n\nNo baseline_floor named this run's base, so the nearest stored baseline on HEAD's first-parent chain was reused: it was recorded on {} ({}), 1 commit(s) before HEAD {} ({}), all made after it; the suite was not run again.",
+                &recorded[..7],
+                str_field(&stored, "recorded_at"),
+                &head[..7],
+                &head[..7]
+            )),
+            "{name}: {note}"
+        );
+        assert_eq!(
+            str_field(&out, "baseline_reused_from"),
+            format!("{}, 1 commit(s) before HEAD {}", &recorded[..7], &head[..7]),
+            "{out}"
+        );
+        assert_eq!(stored_records(&dir).len(), 1, "a reuse stores nothing");
+    }
+}
+
+/// The implicit rule keeps the merge and date conditions: with no floor, a
+/// merge or a commit dated before the record runs the suite.
+#[test]
+fn baseline_tests_implicit_floor_runs_the_suite_across_a_merge_or_an_older_commit() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("baseline-floor-implicit-refused");
+
+    let (dir, _, cmd) = recorded_project(&root.0, "merge");
+    git(&dir, &["checkout", "-q", "-b", "side"]);
+    commit_file(&dir, "side.txt");
+    git(&dir, &["checkout", "-q", "main"]);
+    commit_file(&dir, "one.txt");
+    git(&dir, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(suite_runs(&root.0, "merge"), 2, "a merge reuses nothing");
+
+    let (dir, _, cmd) = recorded_project(&root.0, "older");
+    fs::write(dir.join("old.txt"), "old").unwrap();
+    git(&dir, &["add", "-A"]);
+    git_with_env(
+        &dir,
+        &["commit", "-q", "-m", "old"],
+        &[("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")],
+    );
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
     assert_eq!(
         suite_runs(&root.0, "older"),
         2,
@@ -2372,7 +2444,16 @@ fn baseline_tests_reuses_the_nearest_record_above_the_floor() {
     let root = temp_dir("baseline-floor-nearest");
     let (dir, floor, cmd) = recorded_project(&root.0, "nearest");
     let mid = commit_file(&dir, "one.txt");
-    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    // A floor naming no commit reuses nothing, so the suite runs on mid.
+    run_script(
+        BASELINE,
+        &dir,
+        &project_state(&dir),
+        &[
+            ("TEST_CMD", &cmd),
+            ("LLM_AGENT_VAR_BASELINE_FLOOR", "no-such-commit"),
+        ],
+    );
     assert_eq!(suite_runs(&root.0, "nearest"), 2);
     let two = commit_file(&dir, "two.txt");
     let three = commit_file(&dir, "three.txt");

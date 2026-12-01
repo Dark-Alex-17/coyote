@@ -59,6 +59,7 @@ HEARTBEAT_SECS = 10
 STALE_SECS = 300
 CLAIM_GRACE_SECS = 60
 AWAIT_POLL_SECS = 2
+CHAIN = 50
 LIVE = ("claimed", "running")
 KILLED_ERROR = "the job process is gone and left no record"
 NO_GROUPS_ERROR = "this platform has no process groups, so the base suite cannot run as a background job"
@@ -366,16 +367,34 @@ def commit_of(root, rev):
     return git(root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}")
 
 
-def resolve_base(root, floor):
+def resolve_base(root, floor, cmd):
+    """(base commit, commits it lies before HEAD when no floor chose it, else 0).
+
+    A floor that is a strict ancestor of HEAD is the base. With no floor, or
+    one naming HEAD, the base is the nearest commit on HEAD's first-parent
+    chain with a record or a live job that nearest() lets stand for HEAD's,
+    so a resumed run that already committed is not judged against its own
+    edits. Anything else is HEAD."""
     head = commit_of(root, "HEAD")
+    floor_sha = ""
     if floor:
         try:
             floor_sha = commit_of(root, floor)
-            git(root, "merge-base", "--is-ancestor", floor_sha, head)
-            return floor_sha
         except RuntimeError:
-            pass
-    return head
+            return head, 0
+    if floor_sha and floor_sha != head:
+        try:
+            git(root, "merge-base", "--is-ancestor", floor_sha, head)
+            return floor_sha, 0
+        except RuntimeError:
+            return head, 0
+    if find_record(root, record_key(head, rel_dir(root), cmd))[1]:
+        return head, 0
+    found = nearest(root, cmd, CHAIN)
+    base = found.get("base")
+    if not found["found"] or base == head or not (found["record"] or job_alive(found["job"] or {})):
+        return head, 0
+    return base, int(git(root, "rev-list", "--count", f"{base}..HEAD"))
 
 
 def attach(root, key, base):
@@ -420,9 +439,13 @@ def new_status(root, key, base, cmd, timeout, state):
 def start(root, cmd, floor="", timeout=0, base=""):
     top = toplevel(root)
     rel = rel_dir(root)
-    base = commit_of(root, base) if base else resolve_base(root, floor)
+    depth = 0
+    if base:
+        base = commit_of(root, base)
+    else:
+        base, depth = resolve_base(root, floor, cmd)
     key = record_key(base, rel, cmd)
-    out = {"key": key, "base": base}
+    out = {"key": key, "base": base, **({"implicit_depth": depth} if depth else {})}
     sweep(root)
     record, corrupt = find_record(root, key)
     if record:
@@ -801,7 +824,7 @@ def main(argv=None):
     p.add_argument("--root", required=True)
     p.add_argument("--key", default="")
     p.add_argument("--cmd", default="")
-    p.add_argument("--chain", type=int, default=50)
+    p.add_argument("--chain", type=int, default=CHAIN)
     p.add_argument("--floor", default="")
     p = sub.add_parser("await")
     p.add_argument("--root", required=True)
@@ -824,8 +847,9 @@ def main(argv=None):
     if args.action == "start":
         out = start(args.root, args.cmd, args.floor, args.timeout, args.base)
     elif args.action == "resolve":
-        base = resolve_base(args.root, args.floor)
-        out = {"base": base, "key": record_key(base, rel_dir(args.root), args.cmd)}
+        base, depth = resolve_base(args.root, args.floor, args.cmd)
+        out = {"base": base, "key": record_key(base, rel_dir(args.root), args.cmd),
+               **({"implicit_depth": depth} if depth else {})}
     elif args.action == "status":
         if args.key:
             out = status_of(args.root, args.key)

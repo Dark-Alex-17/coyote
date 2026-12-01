@@ -80,8 +80,12 @@ variables:
       baseline for HEAD on a clean tree, baseline_tests reuses the nearest
       record on HEAD's first-parent chain (at most 50 commits back) when the
       floor is an ancestor of that record's commit and every commit since is
-      a non-merge commit made after the record. Empty (the default) never
-      looks past HEAD.
+      a non-merge commit made after the record. Empty (the default), or a
+      floor naming HEAD itself, is implicit: the nearest record is reused
+      under the same merge and date rules, with no ancestor bound, so a
+      resumed run that already committed is not baselined on its own edits.
+      The round tier picks its base commit the same way. The baseline note
+      says when the implicit rule chose the base.
     default: ''
   - name: verify_tier
     description: |

@@ -184,12 +184,15 @@ stored so a later run on the same commit reuses it:
   written.
 - A stored record is reused whether or not the tree has changed since; the
   suite is not run again.
-- With no record for HEAD on a clean tree and a `baseline_floor` commit set,
-  the nearest record on HEAD's first-parent chain (at most 50 commits back)
-  is reused when the floor is an ancestor of that record's commit, no merge
-  commit lies between it and HEAD, and every commit since was made after the
-  record. The note names the record's commit and the commits since. Without
-  a floor only HEAD's own record counts. With a floor, failures introduced by
+- With no record for HEAD on a clean tree, the nearest record on HEAD's
+  first-parent chain (at most 50 commits back) is reused when no merge
+  commit lies between it and HEAD and every commit since was made after the
+  record. A `baseline_floor` naming a commit before HEAD must also be an
+  ancestor of that record's commit. With no floor, or one naming HEAD
+  itself, the rule is implicit, so a run resumed after it already committed
+  is not baselined on its own edits; the note then says the implicit rule
+  chose the record. A floor that names no commit reuses nothing. The note
+  names the record's commit and the commits since. Failures introduced by
   the calling run's own later commits count as this run's to fix: the record
   taken before them is the baseline. Such a reuse sets
   `baseline_reused_from` to `<record commit>, N commit(s) before HEAD <head>`,
@@ -255,8 +258,11 @@ the untouched tree and the whole test command every lap.
 
 - `baseline_tests` returns at once. It starts the base suite as a background
   job (`.shared/base_suite.py`) in a temporary detached worktree of the base
-  commit (`baseline_floor` when it is an ancestor of HEAD, else HEAD), so
-  edits in the live tree never reach it and the live tree is never touched.
+  commit (`baseline_floor` when it is a strict ancestor of HEAD; with no
+  floor, or one naming HEAD, the nearest commit on HEAD's first-parent chain
+  with a base suite record or a live job under the merge and date rules
+  above, said in the note; else HEAD), so edits in the live tree never reach
+  it and the live tree is never touched.
   The job outlives the node that started it, a second start attaches to the
   running job instead of starting another, and a stored record for the same
   commit, directory and command (including one a `full` run stored) is
@@ -399,8 +405,9 @@ working directory; each gate's transcript names the directory on its
 
 - `baseline_floor` (default empty): the commit a calling run started from.
   It lets `baseline_tests` reuse a record taken on one of that run's own
-  earlier commits instead of running the suite again on a later one (see
-  [Baseline tests](#baseline-tests)).
+  earlier commits instead of running the suite again on a later one. Empty,
+  or naming HEAD, the nearest record on HEAD's first-parent chain is reused
+  under the same merge and date rules (see [Baseline tests](#baseline-tests)).
 - `verify_tier` (default `full`): `full` or `round` (see
   [Verify tiers](#verify-tiers)).
 
