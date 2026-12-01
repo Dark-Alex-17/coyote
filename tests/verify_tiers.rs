@@ -3406,6 +3406,61 @@ fn final_tier_adversary_reuses_a_record_only_for_the_same_floor() {
     );
 }
 
+/// A record lookup that the file system fails is a missing record naming
+/// the error, not a runner error. The dangling link in the store fails the
+/// scan for a record that differs only under debris_exclude.
+#[cfg(unix)]
+#[test]
+fn final_tier_adversary_reports_a_failed_record_lookup_as_missing() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("adversary-lookup-error");
+    let dir = committed(&root.0);
+    let gated = worktree_tree(&dir);
+    write_finalize(&dir, test_result("run-suite", 0, "green", ""));
+    let common = git(
+        &dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let store = Path::new(&common).join("coyote-verification");
+    let record = fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with("-finalize.json"))
+        .unwrap();
+    let suffix = record.strip_prefix(gated.as_str()).unwrap();
+    std::os::unix::fs::symlink(
+        root.0.join("gone.json"),
+        store.join(format!("dangling{suffix}")),
+    )
+    .unwrap();
+    fs::write(dir.join("src/widget.txt"), "changed after the gate\n").unwrap();
+    let tree = worktree_tree(&dir);
+    let lock = dir.with_file_name("review-stack.lock");
+    let state = json!({
+        "project_dir": path_str(&dir),
+        "verification_tier": "final",
+        "debris_exclude": "[\"plans\"]",
+        "verification_commands": "[]",
+        "criteria": [{"id": "c1", "text": SUITE_CRITERION}],
+    });
+    let checks = run_py(
+        RUN_CHECKS,
+        &dir,
+        &state,
+        &[("ADVERSARY_STACK_LOCK_PATH", path_str(&lock))],
+    );
+    assert_eq!(checks["full_suite_record"]["status"], "missing", "{checks}");
+    assert_eq!(str_field(&checks["full_suite_record"], "tree"), tree);
+    assert!(
+        str_field(&checks["full_suite_record"], "line").starts_with(
+            "FULL-SUITE RECORD MISSING: the finalize record lookup failed: [Errno 2] "
+        ),
+        "{checks}"
+    );
+}
+
 /// A record with a new failure diverges with the RED line; one whose only
 /// failures already failed on the base passes.
 #[test]

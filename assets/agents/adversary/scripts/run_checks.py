@@ -175,7 +175,8 @@ empty, the fallback is the worktree tree as it stands (`verify_record.lookup`,
 a tree differing only under `debris_exclude` matching too). Either way the
 record counts only when its `floor` equals `baseline_floor` as
 finalize_gate.sh records it: `git rev-parse --verify -q <floor>^{commit}`,
-or '' when that is empty or names no commit. There is one
+or '' when that is empty or names no commit. A lookup that git or the file
+system fails reads as missing, with the error in its line. There is one
 run per record result that ran, each with `source:
 "finalize record <tree> @ <recorded_at>"`, its pre-existing failures as a
 pre-existing baseline and its other reds as a regression (or not-run when
@@ -1077,7 +1078,12 @@ def finalize_record_runs(state):
         tree = verify_record.worktree_tree(proj)
         if not tree:
             return missing("", "git could not write a tree of the worktree")
-        _, record = verify_record.lookup(proj, "finalize", excludes)
+        try:
+            _, record = verify_record.lookup_exact(proj, "finalize", tree)
+            if record is None and excludes:
+                _, record = verify_record.lookup(proj, "finalize", excludes)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            return missing(tree, f"the finalize record lookup failed: {e}")
         if record is None:
             return missing(tree, f"no finalize record for the worktree tree {tree}")
     floor = resolved_floor(proj, state.get("baseline_floor"), verify_record.TREE_SECS)
