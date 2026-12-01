@@ -189,14 +189,15 @@ fn wiki_dir() -> Option<PathBuf> {
 }
 
 /// The file at `path`, CRLF line endings normalised so line scans hold on any checkout.
-fn read(path: &Path) -> String {
+fn read(path: impl AsRef<Path>) -> String {
+    let path = path.as_ref();
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
         .replace("\r\n", "\n")
 }
 
 fn wiki_page(wiki: &Path, name: &str) -> String {
-    read(&wiki.join(name))
+    read(wiki.join(name))
 }
 
 /// Every `*.md` page of the wiki checkout as (file name, text), by name.
@@ -1120,7 +1121,7 @@ fn source_wiki_links(root: &Path) -> Vec<(String, usize, String, String, String)
         if !(file.starts_with("src/") && file.ends_with(".rs")) {
             continue;
         }
-        let source = read(&root.join(&file));
+        let source = read(root.join(&file));
         for (index, line) in source.lines().enumerate() {
             for (at, _) in line.match_indices(URL_PATH) {
                 let link: String = line[at + URL_PATH.len()..]
@@ -2684,7 +2685,7 @@ fn the_docs_count_and_name_the_hook_events_the_code_registers() {
     require_phrase(
         &mut hits,
         "README.md",
-        &read(&repo_root().join("README.md")),
+        &read(repo_root().join("README.md")),
         &parenthetical,
     );
     report("repo docs that miscount the hook events", &hits);
@@ -2830,7 +2831,7 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
     let mut hits = Vec::new();
 
     for label in ["config.example.yaml", "assets/config-template.yaml"] {
-        let entries = envoy_memory_yaml(label, &read(&repo_root().join(label)));
+        let entries = envoy_memory_yaml(label, &read(repo_root().join(label)));
         let documented: BTreeMap<String, (usize, String)> = entries
             .iter()
             .map(|(key, (line, value, _))| (key.clone(), (*line, value.clone())))
@@ -2847,7 +2848,7 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
             }
         }
     }
-    let readme = read(&repo_root().join("README.md"));
+    let readme = read(repo_root().join("README.md"));
     default_hits(
         &mut hits,
         "README.md",
@@ -2964,7 +2965,7 @@ fn the_config_yamls_state_the_memory_defaults_the_code_uses() {
     ] {
         hits.extend(yaml_memory_default_hits(
             label,
-            &read(&repo_root().join(label)),
+            &read(repo_root().join(label)),
             &yaml_memory_defaults(ttl_lead),
         ));
     }
@@ -3296,7 +3297,7 @@ fn the_docs_say_envoy_behaviour_varies_by_model_and_what_a_refusal_sends() {
     for label in ["assets/config-template.yaml", "config.example.yaml"] {
         hits.extend(envoy_model_comment_hits(
             label,
-            &read(&repo_root().join(label)),
+            &read(repo_root().join(label)),
         ));
     }
     report(
@@ -3687,7 +3688,7 @@ fn the_timer_comments_name_the_floor_and_range_the_code_enforces() {
 
     let mut hits = Vec::new();
     for label in ["assets/config-template.yaml", "config.example.yaml"] {
-        hits.extend(timer_comment_hits(label, &read(&repo_root().join(label))));
+        hits.extend(timer_comment_hits(label, &read(repo_root().join(label))));
     }
     report("timer comments that differ from the code", &hits);
 
@@ -7899,19 +7900,6 @@ mod mesh_docs {
             .collect()
     }
 
-    fn repo_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-    }
-
-    fn read(path: impl AsRef<Path>) -> String {
-        let path = path.as_ref();
-        // Line endings are normalised so the `\n`-anchored block and heading searches below
-        // hold on a CRLF checkout.
-        fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-            .replace("\r\n", "\n")
-    }
-
     #[test]
     fn the_spec_repository_link_appears_before_the_first_section_heading_on_the_pages_that_describe_the_wire()
      {
@@ -9554,6 +9542,7 @@ mod mesh_docs {
 
     /// The text under `heading`, an `## ` or `### ` line of `page`, up to the next heading of
     /// the same or a higher level.
+    /// Unlike the outer `section` it panics on a missing heading and does not skip fences.
     fn section(label: &str, page: &str, heading: &str) -> String {
         let marker = format!("\n{heading}\n");
         let at = page
@@ -9605,6 +9594,7 @@ mod mesh_docs {
     }
 
     /// Every heading line of `page` outside its fenced code blocks.
+    /// Unlike the outer `headings` it drops line numbers and takes any line opening with `#`.
     fn headings(page: &str) -> Vec<&str> {
         let mut fenced = false;
         page.lines()
