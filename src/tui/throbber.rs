@@ -37,7 +37,9 @@ impl Tick {
     }
 
     pub(super) fn elapsed(self, since: Instant) -> Duration {
-        self.now.saturating_duration_since(since) + debug_timing::elapsed_offset()
+        self.now
+            .saturating_duration_since(since)
+            .saturating_add(debug_timing::elapsed_offset())
     }
 }
 

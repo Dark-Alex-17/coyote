@@ -8,7 +8,7 @@ use crate::tui::modal::{CUSTOM_CHOICE_ROW, LOCKED_HINT, confirm_hint};
 #[test]
 fn typing_a_confirm_ignores_keeps_the_hotkey_gate_armed() {
     let mut harness = Harness::standalone(80, 24);
-    harness.clock.advance(10 * HOTKEY_IDLE);
+    harness.clock.advance(10 * debug_timing::hotkey_idle());
     let asker = ask_on_a_thread(&mut harness, confirm_request(None));
     for _ in 0..5 {
         harness.clock.advance(Duration::from_millis(200));
@@ -21,7 +21,7 @@ fn typing_a_confirm_ignores_keeps_the_hotkey_gate_armed() {
         1,
         "a hotkey right after ignored typing answered the modal"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -40,7 +40,7 @@ fn confirm_modal_hotkeys_answer_the_asking_thread() {
         let mut harness = Harness::standalone(80, 24);
         let asker = ask_on_a_thread(&mut harness, confirm_request(None));
         // The gate counts from the modal's appearance.
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(key), None);
         assert_eq!(asker.join().unwrap().unwrap(), expected, "{key:?}");
         assert!(harness.app.prompts.is_empty());
@@ -65,7 +65,7 @@ fn enter_on_a_tool_confirm_answers_no_unless_the_tool_defaults_to_yes() {
             ..confirm_request(Some("fs_write"))
         };
         let asker = ask_on_a_thread(&mut harness, req);
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(KeyCode::Enter), None);
         assert_eq!(asker.join().unwrap().unwrap(), expected, "{default:?}");
     }
@@ -79,12 +79,12 @@ fn enter_on_a_tool_confirm_answers_no_unless_the_tool_defaults_to_yes() {
 fn keys_typed_before_a_tool_confirm_do_not_answer_it() {
     for key in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('a')] {
         let mut harness = Harness::standalone(80, 24);
-        harness.clock.advance(10 * HOTKEY_IDLE);
+        harness.clock.advance(10 * debug_timing::hotkey_idle());
         harness.press(KeyCode::Char('y'));
         let asker = ask_on_a_thread(&mut harness, confirm_request(Some("fs_write")));
         assert_eq!(harness.press(key), None);
         assert_eq!(harness.app.prompts.len(), 1, "{key:?} answered");
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert!(!asker.is_finished(), "{key:?}");
         assert_eq!(harness.press(KeyCode::Char('n')), None);
         assert_eq!(
@@ -98,11 +98,11 @@ fn keys_typed_before_a_tool_confirm_do_not_answer_it() {
 /// A user idle for longer than the gate who taps a hotkey just as the
 /// modal comes up has not seen it: the gate counts from the modal's
 /// appearance, so the tap is dropped and the same key answers once
-/// the modal has been up for `HOTKEY_IDLE`. Esc stays exempt.
+/// the modal has been up for the hotkey gate. Esc stays exempt.
 #[test]
 fn a_hotkey_as_the_modal_appears_is_not_an_answer() {
     let mut harness = Harness::standalone(80, 24);
-    harness.clock.advance(10 * HOTKEY_IDLE);
+    harness.clock.advance(10 * debug_timing::hotkey_idle());
     let asker = ask_on_a_thread(&mut harness, confirm_request(None));
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
@@ -111,7 +111,7 @@ fn a_hotkey_as_the_modal_appears_is_not_an_answer() {
         "the undrawn modal was answered"
     );
     assert!(!asker.is_finished());
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -119,7 +119,7 @@ fn a_hotkey_as_the_modal_appears_is_not_an_answer() {
     );
 
     let mut harness = Harness::standalone(80, 24);
-    harness.clock.advance(10 * HOTKEY_IDLE);
+    harness.clock.advance(10 * debug_timing::hotkey_idle());
     let asker = ask_on_a_thread(&mut harness, confirm_request(None));
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
@@ -139,7 +139,7 @@ fn a_hotkey_right_after_typing_is_not_an_answer() {
     harness.clock.advance(Duration::from_millis(800));
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(harness.app.prompts.len(), 1);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -190,7 +190,7 @@ fn checklist_8_typeahead_and_idle_gate_guard_the_modal() {
     ];
     for (kind, request, typed, key, expected) in cases {
         let mut harness = Harness::standalone(80, 24);
-        harness.clock.advance(10 * HOTKEY_IDLE);
+        harness.clock.advance(10 * debug_timing::hotkey_idle());
         assert_eq!(harness.press(key), None, "{kind}");
         let asker = ask_on_a_thread(&mut harness, request());
         harness.type_text(typed);
@@ -202,7 +202,7 @@ fn checklist_8_typeahead_and_idle_gate_guard_the_modal() {
         assert!(!asker.is_finished(), "{kind}");
         harness
             .clock
-            .advance(HOTKEY_IDLE - Duration::from_millis(1));
+            .advance(debug_timing::hotkey_idle() - Duration::from_millis(1));
         assert_eq!(harness.press(key), None);
         assert_eq!(
             harness.app.prompts.len(),
@@ -210,15 +210,15 @@ fn checklist_8_typeahead_and_idle_gate_guard_the_modal() {
             "{kind}: answered a millisecond early"
         );
         assert!(!asker.is_finished(), "{kind}");
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(key), None);
         assert_eq!(asker.join().unwrap().unwrap(), expected, "{kind}");
 
         let mut harness = Harness::standalone(80, 24);
-        harness.clock.advance(10 * HOTKEY_IDLE);
+        harness.clock.advance(10 * debug_timing::hotkey_idle());
         let asker = ask_on_a_thread(&mut harness, request());
         harness.type_text(typed);
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(key), None);
         assert_eq!(
             asker.join().unwrap().unwrap(),
@@ -230,17 +230,17 @@ fn checklist_8_typeahead_and_idle_gate_guard_the_modal() {
     // A checkbox's Space is held to the same gate: typed ahead it
     // ticks nothing and re-arms, after the idle second it ticks.
     let mut harness = Harness::standalone(80, 24);
-    harness.clock.advance(10 * HOTKEY_IDLE);
+    harness.clock.advance(10 * debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char(' ')), None);
     let asker = ask_on_a_thread(&mut harness, list_request(PromptAction::Checkbox, None));
     assert_eq!(harness.press(KeyCode::Char(' ')), None);
     assert!(harness.draw().contains("[ ] alpha"));
     harness
         .clock
-        .advance(HOTKEY_IDLE - Duration::from_millis(1));
+        .advance(debug_timing::hotkey_idle() - Duration::from_millis(1));
     assert_eq!(harness.press(KeyCode::Char(' ')), None);
     assert!(harness.draw().contains("[ ] alpha"));
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char(' ')), None);
     assert!(harness.draw().contains("[x] alpha"));
     assert_eq!(harness.press(KeyCode::Enter), None);
@@ -259,7 +259,7 @@ fn a_hotkey_right_after_answering_does_not_answer_the_next_queued_prompt() {
     let second = ask_on_a_thread(&mut harness, confirm_request(Some("fs_write")));
     assert_eq!(harness.app.prompts.len(), 2);
 
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         first.join().unwrap().unwrap(),
@@ -271,7 +271,7 @@ fn a_hotkey_right_after_answering_does_not_answer_the_next_queued_prompt() {
     assert_eq!(harness.app.prompts.len(), 1);
     assert!(!second.is_finished());
 
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         second.join().unwrap().unwrap(),
@@ -286,7 +286,7 @@ fn a_hotkey_right_after_answering_does_not_answer_the_next_queued_prompt() {
 fn enter_right_after_submitting_does_not_answer_a_fresh_confirm() {
     let mut harness = Harness::standalone(80, 24);
     harness.type_text("call the tool");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert!(matches!(
         harness.press(KeyCode::Enter),
         Some(Command::Submit(..))
@@ -295,7 +295,7 @@ fn enter_right_after_submitting_does_not_answer_a_fresh_confirm() {
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(harness.app.prompts.len(), 1);
     assert!(!asker.is_finished());
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -315,7 +315,7 @@ fn a_paste_under_a_confirm_is_dropped() {
         .handle_input(TermInput::Paste("pasted-p3x".to_string()));
     assert_eq!(harness.app.composer_text(), "draft");
     assert_eq!(harness.app.prompts.len(), 1);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Esc);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
@@ -328,13 +328,13 @@ fn a_paste_under_a_confirm_is_dropped() {
 fn enter_ignored_during_a_turn_still_arms_the_idle_gate_for_a_fresh_confirm() {
     let mut harness = Harness::standalone(80, 24);
     harness.type_text("call the tool");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert!(matches!(
         harness.press(KeyCode::Enter),
         Some(Command::Submit(..))
     ));
     harness.app.begin_turn("call the tool", false);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
 
     harness.clock.advance(Duration::from_millis(200));
@@ -343,7 +343,7 @@ fn enter_ignored_during_a_turn_still_arms_the_idle_gate_for_a_fresh_confirm() {
     assert_eq!(harness.app.prompts.len(), 1);
     assert!(!asker.is_finished());
 
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -358,7 +358,7 @@ fn yes_for_this_session_answers_and_is_remembered_for_the_tool() {
     assert_eq!(harness.app.prompt_memory.auto_answer(&req), None);
     let asker = ask_on_a_thread(&mut harness, req.clone());
     assert!(harness.draw().contains("fs_write asks:"));
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('a')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -397,7 +397,7 @@ fn yes_for_this_session_is_remembered_for_the_raw_question() {
     let asker = ask_on_a_thread(&mut harness, req.clone());
     let rendered = harness.draw();
     assert!(rendered.contains("echo hi\\x1b]0;x\\x07"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('a')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -434,7 +434,7 @@ fn an_input_modal_types_into_its_own_field_and_sends_it() {
     assert!(!asker.is_finished());
     harness
         .clock
-        .advance(HOTKEY_IDLE - Duration::from_millis(1));
+        .advance(debug_timing::hotkey_idle() - Duration::from_millis(1));
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert!(!asker.is_finished());
     harness.type_text(" two");
@@ -470,7 +470,7 @@ fn a_select_modal_moves_its_marker_and_sends_the_row() {
     assert!(frame.contains(CUSTOM_CHOICE_ROW), "{frame}");
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert!(!asker.is_finished());
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -485,7 +485,7 @@ fn a_select_modal_moves_its_marker_and_sends_the_row() {
 fn a_select_digit_chooses_the_row_outright() {
     let mut harness = Harness::standalone(80, 24);
     let asker = ask_on_a_thread(&mut harness, list_request(PromptAction::Select, None));
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('4')), None);
     assert!(!asker.is_finished());
     assert_eq!(harness.press(KeyCode::Char('3')), None);
@@ -503,7 +503,7 @@ fn a_select_digit_chooses_the_row_outright() {
 fn the_custom_row_of_a_select_opens_a_field_whose_text_is_the_selection() {
     let mut harness = Harness::standalone(80, 24);
     let asker = ask_on_a_thread(&mut harness, list_request(PromptAction::Select, None));
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('k')), None);
     for _ in 0..5 {
         assert_eq!(harness.press(KeyCode::Down), None);
@@ -520,7 +520,7 @@ fn the_custom_row_of_a_select_opens_a_field_whose_text_is_the_selection() {
     assert_welcome_snapshot("select_custom_field_80x24", &frame);
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert!(!asker.is_finished());
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -536,18 +536,18 @@ fn a_checkbox_modal_ticks_rows_and_sends_them_in_order() {
     let asker = ask_on_a_thread(&mut harness, list_request(PromptAction::Checkbox, None));
     assert_eq!(harness.press(KeyCode::Down), None);
     assert_eq!(harness.press(KeyCode::Down), None);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char(' ')), None);
     assert_eq!(harness.press(KeyCode::Up), None);
     assert_eq!(harness.press(KeyCode::Up), None);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char(' ')), None);
     let frame = harness.draw();
     assert_welcome_snapshot("checkbox_modal_80x24", &frame);
     assert!(frame.contains("[x] alpha"), "{frame}");
     assert!(frame.contains("[ ] beta"), "{frame}");
     assert!(!frame.contains(CUSTOM_CHOICE_ROW), "{frame}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -567,7 +567,7 @@ fn a_password_modal_masks_its_field() {
     assert_welcome_snapshot("password_modal_80x24", &frame);
     assert!(!frame.contains("hunter2"), "{frame}");
     assert!(frame.contains("*******"), "{frame}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -591,7 +591,7 @@ fn confirm_and_password_modals_draw_their_help_under_the_question() {
         frame.contains("Reinstalling overwrites every bundled macro."),
         "{frame}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 
@@ -603,7 +603,7 @@ fn confirm_and_password_modals_draw_their_help_under_the_question() {
     let frame = harness.draw();
     assert!(frame.contains("Token:"), "{frame}");
     assert!(frame.contains("Stored encrypted in the vault."), "{frame}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
@@ -658,7 +658,7 @@ fn an_input_modal_shows_its_default_as_a_placeholder_and_typing_replaces_it() {
         frame.contains("Where your secrets live (e.g. us-east-1, eu-west-2)"),
         "{frame}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -671,7 +671,7 @@ fn an_input_modal_shows_its_default_as_a_placeholder_and_typing_replaces_it() {
     };
     let asker = ask_on_a_thread(&mut harness, req);
     harness.type_text("yz");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -691,7 +691,7 @@ fn an_input_modal_offers_a_numeric_default_as_text() {
     let asker = ask_on_a_thread(&mut harness, req);
     let frame = harness.draw();
     assert!(frame.contains("1000"), "{frame}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -714,7 +714,7 @@ fn an_input_modal_draws_its_default_without_escapes() {
     assert!(frame.contains("keep-me"), "{frame}");
     assert!(!frame.contains('\x1b'), "{frame:?}");
     assert!(!frame.contains("title"), "{frame:?}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -739,7 +739,7 @@ fn a_closed_select_modal_has_no_custom_row() {
     assert_welcome_snapshot("prompt_modal_closed_select_no_custom_row", &frame);
     assert!(!frame.contains(CUSTOM_CHOICE_ROW), "{frame}");
     assert_eq!(harness.app.prompts.front().unwrap().list_len(), 3);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -759,7 +759,7 @@ fn an_empty_closed_select_modal_is_cancelled_on_enter() {
         ..list_request(PromptAction::Select, None)
     };
     let asker = ask_on_a_thread(&mut harness, req);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
     assert!(harness.app.prompts.is_empty());
@@ -891,13 +891,13 @@ fn a_prompt_is_cancelled_when_its_asker_ends() {
     assert_eq!(harness.app.prompts.len(), 2);
     assert_eq!(third.join().unwrap().unwrap(), PromptAnswer::Cancelled);
     assert!(!front.is_finished());
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.app.handle_msg(tool_finished("call-1"));
     assert_eq!(front.join().unwrap().unwrap(), PromptAnswer::Cancelled);
     assert_eq!(harness.app.prompts.len(), 1);
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert!(!queued.is_finished());
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         queued.join().unwrap().unwrap(),
@@ -1024,7 +1024,7 @@ fn a_clipped_question_shows_a_marker_and_cannot_be_approved() {
     );
     assert!(!rendered.contains("y = yes"), "{rendered}");
     for key in [KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Enter] {
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(key), None);
         assert_eq!(
             harness.app.prompts.len(),
@@ -1041,7 +1041,7 @@ fn a_clipped_question_shows_a_marker_and_cannot_be_approved() {
         squeezed(&rendered).contains(&squeezed(&question)),
         "{rendered}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1074,7 +1074,7 @@ fn a_confirm_whose_help_outgrows_a_short_frame_offers_only_esc() {
     );
     assert!(!rendered.contains("y = yes"), "{rendered}");
     for key in [KeyCode::Char('y'), KeyCode::Enter] {
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(key), None);
         assert_eq!(
             harness.app.prompts.len(),
@@ -1092,7 +1092,7 @@ fn a_confirm_whose_help_outgrows_a_short_frame_offers_only_esc() {
         "{rendered}"
     );
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1139,7 +1139,7 @@ fn press_ctrl(harness: &mut Harness, c: char) -> Option<Command> {
 /// key comes after an idle second, so the read gate is the one tested.
 fn assert_refused(harness: &mut Harness, asker: &Asker) {
     for key in [KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Enter] {
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(key), None);
         assert_eq!(
             harness.app.prompts.len(),
@@ -1208,7 +1208,7 @@ fn a_tall_question_is_answered_once_scrolled_to_its_end() {
         "PgUp did not move the view:\n{rendered}"
     );
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1270,7 +1270,7 @@ fn ctrl_d_to_the_end_of_a_tall_confirm_unlocks_answering() {
         "{rendered}"
     );
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1314,7 +1314,7 @@ fn a_tall_question_is_answered_once_read_in_the_pager() {
 
         let rendered = harness.draw();
         assert!(rendered.contains("y = yes"), "{rendered}");
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(KeyCode::Char('y')), None);
         assert_eq!(
             asker.join().unwrap().unwrap(),
@@ -1367,7 +1367,7 @@ fn a_question_fitting_the_pager_counts_as_read_on_its_first_frame() {
     assert!(harness.app.overlay.is_none());
     let rendered = harness.draw();
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1388,7 +1388,7 @@ fn a_question_pager_closed_by_a_new_question_does_not_count_as_read() {
     assert!(harness.app.overlay.is_none());
     let rendered = harness.draw();
     assert!(rendered.contains("step 1 of the plan"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Char('y'));
     assert_eq!(
         harness.app.prompts.len(),
@@ -1511,7 +1511,7 @@ fn assert_burst_then_hold_unlocks(mut step: impl FnMut(&mut Harness)) {
     hold_until_step_sixty(&mut harness, &asker, &mut step);
     let rendered = harness.draw();
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1541,7 +1541,7 @@ fn paging_faster_than_frames_never_skips_an_unread_line() {
     page_to_step_sixty(&mut harness);
     let rendered = harness.draw();
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1592,7 +1592,7 @@ fn shrinking_the_screen_keeps_a_scrolled_through_question_read() {
     let rendered = harness.draw();
     assert!(!rendered.contains("step 60 of the plan"), "{rendered}");
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1621,7 +1621,7 @@ fn shrinking_the_screen_keeps_a_question_that_fit_read() {
     let rendered = harness.draw();
     assert!(rendered.contains(" of 8"), "{rendered}");
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1700,7 +1700,7 @@ fn a_width_change_before_the_end_reads_the_question_again_from_the_top() {
     }
     let rendered = harness.draw();
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1724,7 +1724,7 @@ fn a_width_change_after_the_end_keeps_the_question_read() {
     let rendered = harness.draw();
     assert!(line_marker(&rendered).is_some(), "{rendered}");
     assert!(rendered.contains("y = yes"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1748,7 +1748,7 @@ fn a_question_squeezed_by_a_tiny_frame_cannot_be_approved() {
     harness.draw();
     let given = harness.app.question_area.expect("the modal was drawn");
     assert!(given.height < 3, "{given:?}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     for key in [KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Enter] {
         assert_eq!(harness.press(key), None);
         assert_eq!(
@@ -1762,7 +1762,7 @@ fn a_question_squeezed_by_a_tiny_frame_cannot_be_approved() {
     harness.resize(40, 24);
     let rendered = harness.draw();
     assert!(rendered.contains("line 3 of the question"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1786,7 +1786,7 @@ fn a_tool_question_is_never_answerable_without_its_origin_row() {
             let asker = ask_on_a_thread(&mut harness, req);
             let rendered = harness.draw();
             let labelled = rendered.contains("ask_x7x asks:");
-            harness.clock.advance(HOTKEY_IDLE);
+            harness.clock.advance(debug_timing::hotkey_idle());
             let keys: &[KeyCode] = match action {
                 PromptAction::Confirm => &[KeyCode::Char('y')],
                 _ => &[KeyCode::Char('p'), KeyCode::Enter],
@@ -1828,7 +1828,7 @@ fn a_tool_name_is_drawn_without_escape_sequences() {
     let rendered = harness.draw();
     assert!(rendered.contains("ask_x7x asks:"), "{rendered}");
     assert!(!rendered.contains("title-x7x"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Esc);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
@@ -1856,7 +1856,7 @@ fn a_question_with_format_characters_shows_them_spelled_out() {
             "{hidden:?} reached the frame:\n{rendered}"
         );
     }
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
@@ -1888,7 +1888,7 @@ fn a_long_path_in_the_confirm_question_is_shown_whole() {
         squeezed(&rendered).contains(&squeezed(&question)),
         "{rendered}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Char('y')), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -1937,7 +1937,7 @@ fn enter_on_a_question_answers_it_through_the_modal() {
             custom_field_open: false
         })
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Esc);
     assert!(queue.has_pending(), "Esc answered the question");
     assert!(reply.try_recv().is_err());
@@ -1945,7 +1945,7 @@ fn enter_on_a_question_answers_it_through_the_modal() {
     harness.app.handle_key(alt(KeyCode::Char('t')));
     harness.draw();
     harness.press(KeyCode::Enter);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.app.handle_key(ctrl(KeyCode::Char('c')));
     harness.draw();
     assert!(queue.has_pending(), "Ctrl-C answered the question");
@@ -1954,7 +1954,7 @@ fn enter_on_a_question_answers_it_through_the_modal() {
     harness.app.handle_key(alt(KeyCode::Char('t')));
     harness.draw();
     harness.press(KeyCode::Enter);
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Down);
     harness.press(KeyCode::Enter);
     assert_eq!(reply.try_recv().as_deref(), Ok("dev"));
@@ -1977,7 +1977,7 @@ fn a_question_without_options_takes_typed_text() {
         Some(ModalKind::Input)
     );
     harness.type_text("release");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Enter);
     assert_eq!(reply.try_recv().as_deref(), Ok("release"));
 }
@@ -1997,7 +1997,7 @@ fn answering_a_question_whose_asker_is_gone_shows_a_warning() {
     harness.press(KeyCode::Enter);
     drop(reply);
     harness.type_text("release");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Enter);
     assert!(matches!(
         harness.app.transcript.cells().last(),
@@ -2049,7 +2049,7 @@ fn a_confirm_escalation_relays_yes() {
     let frame = harness.draw();
     assert!(frame.contains("Ship it? c4f"), "{frame}");
     assert!(!frame.contains("[confirm]"), "{frame}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Char('y'));
     assert_eq!(reply.try_recv().as_deref(), Ok("yes"));
 }
@@ -2207,7 +2207,7 @@ fn a_long_option_wraps_under_its_text() {
 fn the_other_field_wraps_its_text() {
     let mut harness = Harness::standalone(40, 24);
     let asker = ask_on_a_thread(&mut harness, list_request(PromptAction::Select, None));
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     for _ in 0..3 {
         harness.press(KeyCode::Down);
     }
@@ -2251,7 +2251,7 @@ fn a_long_answer_never_cuts_the_question_it_answers() {
         assert!(frame.contains(line), "{line:?} is cut:\n{frame}");
     }
     assert_eq!(line_marker(&frame), None, "{frame}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -2283,7 +2283,7 @@ fn long_options_never_cut_the_question_they_answer() {
         assert!(frame.contains(line), "{line:?} is cut:\n{frame}");
     }
     assert_eq!(line_marker(&frame), None, "{frame}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -2382,7 +2382,7 @@ fn a_tall_select_keeps_its_arrows_and_answers_once_read() {
         "Down scrolled the question instead of moving the list\n{rendered}"
     );
     for key in [KeyCode::Char('1'), KeyCode::Enter] {
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         harness.press(key);
         assert_eq!(harness.app.prompts.len(), 1, "{key:?} chose unread");
     }
@@ -2404,7 +2404,7 @@ fn a_tall_select_keeps_its_arrows_and_answers_once_read() {
         rendered.contains("> beta"),
         "the list scrolled away\n{rendered}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Char('2'));
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -2428,7 +2428,7 @@ fn a_tall_checkbox_ticks_and_answers_only_once_read() {
     assert!(rendered.contains("lines 1-"), "{rendered}");
     assert!(rendered.contains("> [ ] beta"), "{rendered}");
     for key in [KeyCode::Char(' '), KeyCode::Enter] {
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         harness.press(key);
         assert_eq!(harness.app.prompts.len(), 1, "{key:?} answered unread");
     }
@@ -2445,11 +2445,11 @@ fn a_tall_checkbox_ticks_and_answers_only_once_read() {
         presses += 1;
         assert!(presses < 60, "PgDn never reached the end");
     }
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Char(' '));
     let rendered = harness.draw();
     assert!(rendered.contains("> [x] beta"), "{rendered}");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Enter);
     assert_eq!(
         asker.join().unwrap().unwrap(),
@@ -2466,7 +2466,7 @@ fn a_tall_input_takes_typing_and_sends_once_read_in_the_pager() {
     let asker = tall_tool_request(&mut harness, PromptAction::Input);
     harness.draw();
     harness.type_text("ab");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Enter);
     assert_eq!(harness.app.prompts.len(), 1, "Enter sent unread");
     assert!(!asker.is_finished());
@@ -2484,7 +2484,7 @@ fn a_tall_input_takes_typing_and_sends_once_read_in_the_pager() {
         rendered.contains("ab"),
         "the typed text was lost\n{rendered}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Enter);
     assert_eq!(
         asker.join().unwrap().unwrap(),
