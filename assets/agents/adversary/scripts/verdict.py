@@ -90,6 +90,7 @@ RULED_MARKER = "(ruled by holistic: output format failed)"
 ENVIRONMENT_PREFIX = "ENVIRONMENT:"
 DEFERRED_PREFIX = "DEFERRED: full suite runs at the final gate"
 FULL_SUITE_PREFIX = "FULL-SUITE RECORD "
+FINALIZE_RECORD_NOTE = "finalize record"
 DECLARE_RE = re.compile(r"^declare\s+(.+?)\s+via the verification_commands variable", re.S)
 PLANNING_DRIFT_NOTE = "not blocking: scope drift confined to the run's planning files"
 SCOPE_DRIFT_KIND_RE = re.compile(r"scope drift|out-of-scope", re.I)
@@ -668,7 +669,11 @@ def skipped_note(exec_results):
     """Header note counting deadline-skipped commands; they never block."""
     if not isinstance(exec_results, list):
         return ""
-    skipped = sum(1 for r in exec_results if isinstance(r, dict) and r.get("skipped"))
+    skipped = sum(
+        1
+        for r in exec_results
+        if isinstance(r, dict) and r.get("skipped") and r.get("skipped") != FINALIZE_RECORD_NOTE
+    )
     if not skipped:
         return ""
     return f"{skipped} declared command(s) not run (deadline), judged by the criterion checks"
@@ -684,7 +689,8 @@ def render_exec_results(exec_results):
 
     exec_results is a list of {cmd, exit, duration_s, tail} records (or
     {cmd, skipped} for commands the runner's total deadline left no budget
-    for) from run_checks.py, or a string marker ("none declared ..." /
+    for, or one {skipped: "finalize record", note} saying why no finalize
+    record counts) from run_checks.py, or a string marker ("none declared ..." /
     "ENVIRONMENT: ..."), or empty when the run never reached the stage.
     A red record may carry a `baseline` object; a pre-existing failure's
     tail is rendered in its own section instead of here.
@@ -693,6 +699,9 @@ def render_exec_results(exec_results):
         out = []
         for r in exec_results:
             if not isinstance(r, dict):
+                continue
+            if r.get("skipped") == FINALIZE_RECORD_NOTE:
+                out.append(f"- {str_field(r, 'note')}")
                 continue
             if r.get("skipped"):
                 out.append(

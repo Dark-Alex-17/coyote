@@ -182,7 +182,10 @@ run per record result that ran, each with `source:
 pre-existing baseline and its other reds as a regression (or not-run when
 the gate could not classify them). `full_suite_record` gets {status:
 green|red|missing, tree, line}; verdict.py forces DIVERGES on its
-`FULL-SUITE RECORD MISSING|RED: <detail>` line unless it is green. Carried
+`FULL-SUITE RECORD MISSING|RED: <detail>` line unless it is green. When no
+record counts and commands are declared, `exec_results` starts with
+{"cmd": "", "skipped": "finalize record", "note": <the MISSING line>} ahead
+of their runs; it is not a run. Carried
 failures are matched only against the declared runs at this tier: the
 record keeps only output tails.
 """
@@ -233,6 +236,7 @@ UNKNOWN_TREE_NOTE = ", candidate tree state unknown"
 UNKNOWN_CHANGE_NOTE = ", candidate tree dirty, whether the declared commands modified it is unknown"
 MODIFIED_TREE_NOTE = ", the declared commands modified the tree"
 FULL_SUITE_PREFIX = "FULL-SUITE RECORD "
+FINALIZE_RECORD_NOTE = "finalize record"
 UNCLASSIFIED_NOTE = "not classified:"
 TIER_NOTES = {
     "": "",
@@ -1194,7 +1198,9 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
     out = {"exec_results": results}
     if recorded is not None:
-        runs = recorded["exec_results"] if isinstance(recorded["exec_results"], list) else []
+        runs = recorded["exec_results"]
+        if isinstance(runs, str):
+            runs = [{"cmd": "", "skipped": FINALIZE_RECORD_NOTE, "note": runs}]
         out = {"exec_results": runs + results, "full_suite_record": recorded["full_suite_record"]}
     if carried_error:
         out["carried_error"] = carried_error

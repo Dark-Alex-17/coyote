@@ -3211,7 +3211,8 @@ fn report_line(report: &str, n: usize) -> &str {
 }
 
 /// At the final tier a worktree tree with no finalize record diverges, even
-/// with every criterion met and the declared command run green.
+/// with every criterion met and the declared command run green. The reason
+/// leads exec_results as a note that is not a run.
 #[test]
 fn final_tier_adversary_without_a_finalize_record_diverges_with_every_criterion_met() {
     if tools_missing() {
@@ -3228,8 +3229,14 @@ fn final_tier_adversary_without_a_finalize_record_diverges_with_every_criterion_
         format!("FULL-SUITE RECORD MISSING: no finalize record for the worktree tree {tree}"),
         "{checks}"
     );
-    assert_eq!(checks["exec_results"][0]["cmd"], "true", "{checks}");
-    assert_eq!(checks["exec_results"][0]["exit"], 0, "{checks}");
+    let note = format!("{line}; the finalize gate writes this record");
+    assert_eq!(
+        checks["exec_results"][0],
+        json!({"cmd": "", "skipped": "finalize record", "note": note}),
+        "{checks}"
+    );
+    assert_eq!(checks["exec_results"][1]["cmd"], "true", "{checks}");
+    assert_eq!(checks["exec_results"][1]["exit"], 0, "{checks}");
 
     let met = verdict_of("MET", "the recorded run exits 0", "");
     let report = adversary_report(&dir, &checks, met.clone(), "final");
@@ -3240,6 +3247,8 @@ fn final_tier_adversary_without_a_finalize_record_diverges_with_every_criterion_
     );
     assert_eq!(report_line(&report, 2), line, "{report}");
     assert!(report.contains(&format!("\n1. {line}\n")), "{report}");
+    assert!(report.contains(&format!("\n- {note}\n")), "{report}");
+    assert!(!report.contains("not run (deadline)"), "{report}");
 
     let unchecked = adversary_report(&dir, &json!({}), met, "final");
     assert!(
