@@ -1718,6 +1718,39 @@ pub fn repaint_showing(pty: &mut Pty, rows: u16, cols: u16, markers: &[&str]) ->
     })
 }
 
+/// Repaints at `rows` by `cols` (or `cols + 1`, flipped on `toggle` so
+/// every resize is real) until a screen row reads `typed` alone past the
+/// prompt bar, or [`PTY_DEADLINE`] lapses. That row is the composer once
+/// every typed key is handled; the UI rebuilds the palette band after
+/// each key and paints it above the composer, so the band in that frame
+/// is the one for the whole of `typed`, rows or none.
+pub fn repaint_until_the_composer_reads(
+    pty: &mut Pty,
+    typed: &str,
+    rows: u16,
+    cols: u16,
+    toggle: &mut bool,
+) {
+    let sigil = typed.chars().next();
+    let reads_typed = |line: &String| {
+        line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && Some(c) != sigil)
+            .trim_end()
+            == typed
+    };
+    let deadline = Instant::now() + PTY_DEADLINE;
+    loop {
+        *toggle = !*toggle;
+        let cols = if *toggle { cols + 1 } else { cols };
+        let at = repaint(pty, rows, cols);
+        let shown = screen_after(pty.raw(), at, rows, cols)
+            .iter()
+            .any(reads_typed);
+        if shown || Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
 /// A fresh full frame on every call: the width alternates so the resize
 /// is never coalesced away.
 pub fn next_frame(pty: &mut Pty, toggle: &mut bool) -> String {

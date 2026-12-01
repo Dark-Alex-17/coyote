@@ -576,15 +576,15 @@ mod palette_and_rewind {
         lines.join("\n")
     }
 
-    /// Types `<sigil>name` into an idle composer, nudges the width for a
-    /// repaint, then closes the band and clears the draft. Returns the screen
-    /// as painted from the typing on (see `painted_screen`).
+    /// Types `<sigil>name` into an idle composer, repaints until the
+    /// composer holds all of it, then closes the band and clears the draft.
+    /// Returns the screen as painted from the typing on (see
+    /// `painted_screen`).
     fn palette_frame_for(pty: &mut Pty, sigil: char, name: &str, toggle: &mut bool) -> String {
         let typed_at = pty.raw().len();
-        pty.send(format!("{sigil}{name}").as_bytes()).unwrap();
-        pty.read_for(Duration::from_millis(400));
-        *toggle = !*toggle;
-        repainted_frame_after_resize(pty, 60, if *toggle { 141 } else { 140 });
+        let typed = format!("{sigil}{name}");
+        pty.send(typed.as_bytes()).unwrap();
+        repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
         let frame = painted_screen(&pty.raw()[typed_at..]);
         pty.send(b"\x1b").unwrap();
         pty.read_for(Duration::from_millis(200));
@@ -655,15 +655,9 @@ mod palette_and_rewind {
 
         let mut missing = Vec::new();
         for c in &listed {
-            // Keys typed in one write are handled one per loop iteration and
-            // the band can be painted mid-word; one retry separates a
-            // torn frame from a row that is not offered.
-            let offered = (0..2).any(|_| {
-                let frame = palette_frame_for(&mut pty, sigil, &c.name, &mut toggle);
-                painted.extend(palette_rows(&frame, sigil, &c.name));
-                offers(&frame, sigil, c)
-            });
-            if !offered {
+            let frame = palette_frame_for(&mut pty, sigil, &c.name, &mut toggle);
+            painted.extend(palette_rows(&frame, sigil, &c.name));
+            if !offers(&frame, sigil, c) {
                 missing.push(c.name.clone());
             }
         }
@@ -1716,14 +1710,14 @@ mod hidden_verbs_history_and_barriers {
         repainted_frame_after_resize(pty, 60, if *toggle { 141 } else { 140 })
     }
 
-    /// Types `<sigil><head>` into an idle composer, repaints, then closes the
-    /// band and clears the draft. Returns every printable byte written from
-    /// the typing on.
+    /// Types `<sigil><head>` into an idle composer, repaints until the
+    /// composer holds all of it, then closes the band and clears the draft.
+    /// Returns every printable byte written from the typing on.
     fn palette_frame_for(pty: &mut Pty, sigil: char, head: &str, toggle: &mut bool) -> String {
         let typed_at = pty.raw().len();
-        pty.send(format!("{sigil}{head}").as_bytes()).unwrap();
-        pty.read_for(Duration::from_millis(400));
-        next_wide_frame(pty, toggle);
+        let typed = format!("{sigil}{head}");
+        pty.send(typed.as_bytes()).unwrap();
+        repaint_until_the_composer_reads(pty, &typed, 60, 140, toggle);
         let frame = since(pty, typed_at);
         pty.send(b"\x1b").unwrap();
         pty.read_for(Duration::from_millis(200));
