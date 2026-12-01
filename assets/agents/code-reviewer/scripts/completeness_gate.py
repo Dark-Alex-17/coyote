@@ -14,6 +14,11 @@ import os
 import re
 import sys
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from domain_fault import FAULT_MARKER  # noqa: E402
+
 # State, diffs and reports carry emoji and non-ASCII paths; never decode them
 # with the platform default (cp1252 on Windows).
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -89,7 +94,25 @@ def main():
     print(json.dumps({"domain_report": banner + report}))
 
 
+def incoming_report():
+    """The domain_report in state, or "" when the state cannot be read."""
+    try:
+        state = load_state()
+    except (OSError, ValueError):
+        return ""
+    report = state.get("domain_report") if isinstance(state, dict) else None
+    return report if isinstance(report, str) else ""
+
+
 try:
     main()
-except Exception as e:  # noqa: BLE001 — a gate crash must never sink the map
-    print(json.dumps({"domain_report": f"> ⚠️ COMPLETENESS GATE ERROR: {e}\n\n(report unavailable)"}))
+except Exception as e:  # noqa: BLE001 - a gate crash must never sink the map
+    report = incoming_report()
+    print(
+        json.dumps(
+            {
+                "domain_report": f"{FAULT_MARKER}completeness gate crashed: {e}\n\n"
+                + (report or "(report unavailable)")
+            }
+        )
+    )

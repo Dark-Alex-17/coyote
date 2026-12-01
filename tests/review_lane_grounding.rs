@@ -1643,6 +1643,39 @@ fn anchor_gate_marks_unanchored_findings_and_keeps_them_whole() {
     );
 }
 
+/// A completeness gate that crashes leaves a report verdict.py counts as a
+/// faulted lane, so the slice never reads as reviewed.
+#[test]
+fn completeness_gate_crash_counts_as_pipeline_fault() {
+    if !python_available() {
+        return;
+    }
+    let crashed = run_script(
+        "code-reviewer/scripts/completeness_gate.py",
+        &json!(["not an object"]),
+    );
+    let report = crashed["domain_report"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{crashed}"));
+    assert!(
+        report.starts_with("> ⚠️ PIPELINE-FAULT: completeness gate crashed: "),
+        "{report}"
+    );
+    let state = json!({
+        "changed_files": ["a.go"],
+        "domain_reports": [report, "clean report. DOMAIN_REVIEW_COMPLETE"],
+        "findings": [],
+        "verifier_output": "[]",
+        "anchor_checked": true
+    });
+    let verdict = run_script("code-reviewer/scripts/verdict.py", &state)["verdict_out"].clone();
+    assert_eq!(verdict["verdict"], "NEEDS-HUMAN", "{verdict}");
+    assert!(
+        verdict.to_string().contains("1 of 2 domain review lane(s)"),
+        "{verdict}"
+    );
+}
+
 /// A gate that never ran (state still at its seeded false) or crashed is a
 /// pipeline fault, never an unchecked pass; an unanchored critical is listed
 /// under "Not anchored in the diff" and still counts and blocks.
