@@ -125,12 +125,17 @@ fn design_retrospective_prompt_carries_the_contract_and_the_core_question() {
         "Never modify repository files.",
         "Never ask the user",
         "Read every changed file IN FULL",
+        "follow-ups by default; it adopts only the ones it judges small and safe",
     ] {
         assert!(
             text.contains(anchor),
             "design-retrospective/instructions.md lost anchor {anchor:?}"
         );
     }
+    assert!(
+        !text.contains("under its own review gates"),
+        "design-retrospective/instructions.md still says the caller implements adopted items under its own review gates"
+    );
     for file in ["instructions.md", "README.md", "config.yaml", "tools.sh"] {
         assert!(
             agent_file(&format!("design-retrospective/{file}")).is_ascii(),
@@ -441,6 +446,14 @@ fn design_retrospective_readme_describes_follow_ups_first() {
     assert!(
         !callers.contains("implemented like any other task"),
         "design-retrospective README still says adopted items are implemented like any other task"
+    );
+    assert!(
+        text.contains("items default to follow-ups; the caller adopts only small and safe ones"),
+        "design-retrospective README lost anchor on the follow-up default"
+    );
+    assert!(
+        !text.contains("implements the adopted ones itself"),
+        "design-retrospective README still says the caller implements the adopted items itself"
     );
 }
 
