@@ -198,7 +198,11 @@ fn dot_keys_lists_ctrl_chords_and_no_function_key_scrolls_and_closes_on_every_cl
         "Ctrl+D closed the key help"
     );
     let down = harness.draw();
-    assert_ne!(down, up, "Ctrl+D did not scroll the key help");
+    assert_eq!(
+        &down,
+        pages.last().unwrap(),
+        "Ctrl+D did not scroll the key help back to its last page"
+    );
 
     assert_eq!(harness.press(KeyCode::Char('q')), None);
     assert_help_closed(&mut harness, "q");

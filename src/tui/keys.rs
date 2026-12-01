@@ -4586,6 +4586,10 @@ mod tests {
             );
         }
         assert_eq!(map_key(ctrl('d'), &INPUT), Action::ModalInput(ctrl('d')));
+        assert_eq!(
+            map_key(ctrl('d'), &OVERFLOW_INPUT),
+            Action::ModalInput(ctrl('d'))
+        );
     }
 
     /// Alt+C copies wherever the transcript keys reach and over a child's
