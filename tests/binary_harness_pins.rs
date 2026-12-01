@@ -348,3 +348,56 @@ fn the_ci_test_steps_split_every_binary_on_the_pty_group_and_the_group_lists_eve
         "the pty step must run whether or not the main test step passed"
     );
 }
+
+/// `cargo test` exits 0 when its filter matches nothing, so the CI step
+/// proving the debug-only hooks are off in a build without debug
+/// assertions proves something only while a test under that filter
+/// exists in that build.
+#[test]
+fn the_ci_nodebug_step_runs_and_its_filter_still_names_a_nodebug_test() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = read(&root.join(".github/workflows/ci.yaml"));
+    let step = workflow
+        .split("- name: Test (debug-only hooks off without debug assertions)")
+        .nth(1)
+        .and_then(|rest| rest.split("- name:").next())
+        .expect("ci.yaml has a `Test (debug-only hooks off without debug assertions)` step");
+    let lines: Vec<&str> = step
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let filter = "debug_timing";
+    let run = format!("run: cargo test --profile nodebug --bin coyote {filter}");
+    assert_eq!(
+        lines,
+        [
+            "if: (success() || failure()) && runner.os == 'Linux'",
+            run.as_str(),
+        ],
+        "the nodebug step must run on the Linux leg whether or not the earlier steps passed"
+    );
+
+    let tui_mod = read(&root.join("src/tui/mod.rs"));
+    assert!(
+        tui_mod
+            .lines()
+            .any(|line| line.trim() == format!("mod {filter};")),
+        "src/tui/mod.rs must declare `mod {filter};` so its tests' paths hold the CI filter"
+    );
+    let source = read(&root.join(format!("src/tui/{filter}.rs")));
+    let nodebug_module = source
+        .split("#[cfg(all(test, not(debug_assertions)))]")
+        .nth(1)
+        .filter(|rest| rest.trim_start().starts_with("mod "))
+        .unwrap_or_else(|| {
+            panic!(
+                "src/tui/{filter}.rs must hold a `#[cfg(all(test, not(debug_assertions)))]` test \
+                 module"
+            )
+        });
+    assert!(
+        nodebug_module.contains("#[test]") && nodebug_module.contains("fn "),
+        "the nodebug module in src/tui/{filter}.rs declares no test, so the CI step runs 0 tests"
+    );
+}
