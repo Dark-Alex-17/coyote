@@ -2401,7 +2401,7 @@ mod tests {
             assert_eq!(
                 production.matches(marker).count(),
                 0,
-                "the mesh_config module's production code is platform-neutral: it spells {marker}"
+                "the mesh_config module's production code must be platform-neutral, but it spells {marker}"
             );
         }
     }

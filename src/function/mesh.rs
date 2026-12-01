@@ -3878,7 +3878,7 @@ mod tests {
                         .iter()
                         .any(|line| line.contains("mesh_tools_available(")),
                     "{}:{} appends the mesh tools without the predicate:\n{}",
-                    path.display(),
+                    source_scan::crate_relative(&path),
                     index + 1,
                     preceding.join("\n")
                 );
