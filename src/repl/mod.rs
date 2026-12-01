@@ -39,8 +39,8 @@ use crate::utils::{
     AbortSignal, ClipboardContent, IMAGE_SLOT, IS_STDOUT_TERMINAL, SHELL, UserInterrupt,
     abortable_run_with_spinner, abortable_run_with_spinner_on, create_abort_signal, dimmed_text,
     drain_stale_tty_input, hex_encode, image_marker, is_supported_image_path, read_for_paste,
-    resolve_home_dir, resync_cursor_queries, run_command, set_text, sniff_supported_image,
-    strip_image_slots, temp_file,
+    resolve_home_dir, resync_cursor_queries, run_command, run_shell_captured, set_text,
+    sniff_supported_image, strip_image_slots, temp_file, wait_abort_signal,
 };
 
 use crate::sandbox::SANDBOX_ENV_FLAG;
@@ -1829,7 +1829,7 @@ async fn dispatch_repl_line(
         },
         None => {
             if let Some(cmd) = try_extract_shell_command(line) {
-                handle_shell_passthrough(cmd)?;
+                handle_shell_passthrough(cmd, &abort_signal).await?;
             } else if let Some(route) = route_image_line(ctx, line) {
                 handle_image_route(ctx, abort_signal.clone(), route).await?;
             } else {
@@ -2344,15 +2344,25 @@ fn try_extract_shell_command(line: &str) -> Option<&str> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "calls run_command, which borrows the terminal from the TUI"
+    reason = "outside the TUI the shell runs on the terminal through run_command"
 )]
-fn handle_shell_passthrough(cmd: &str) -> Result<()> {
+async fn handle_shell_passthrough(cmd: &str, abort_signal: &AbortSignal) -> Result<()> {
     if cmd.is_empty() {
         eprintln!("Usage: !<command>");
         return Ok(());
     }
 
-    let status = run_command(&SHELL.cmd, &[&SHELL.arg, cmd], None)?;
+    // Under the TUI the output goes to the turn's capture and so into
+    // the transcript. The command gets no terminal, so an interactive
+    // program is run from the shell Ctrl+Z suspends to.
+    let status = if crate::tui::active() {
+        tokio::select! {
+            status = run_shell_captured(cmd) => status?,
+            () = wait_abort_signal(abort_signal) => bail!("Aborted."),
+        }
+    } else {
+        run_command(&SHELL.cmd, &[&SHELL.arg, cmd], None)?
+    };
     if status != 0 {
         eprintln!("[exit {status}]");
     }

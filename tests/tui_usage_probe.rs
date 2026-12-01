@@ -1626,7 +1626,7 @@ mod wait_race {
 
 mod mouse {
     //! Mouse reports, drags included, come back on when the screen comes
-    //! back from a `!` command.
+    //! back from an editor the terminal was lent to.
     use std::time::Duration;
 
     use super::common::tui_harness::*;
@@ -1634,26 +1634,31 @@ mod mouse {
 
     #[test]
     #[serial]
-    fn the_mouse_reports_come_back_after_a_bang_command() {
-        let dir = fresh_config_dir("mouse-after-bang");
+    fn the_mouse_reports_come_back_after_a_lent_editor() {
+        let dir = fresh_config_dir("mouse-after-lend");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config(&dir);
-        let mut pty = spawn_tui(&dir, &[]);
+        let editor = if std::path::Path::new("/usr/bin/true").exists() {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        };
+        let mut pty = spawn_tui(&dir, &[("EDITOR", editor), ("VISUAL", editor)]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.read_for(HOTKEY_GAP);
 
-        let bang_at = pty.raw().len();
-        pty.send(b"!echo bang-mouse-m5b\r").unwrap();
+        let edit_at = pty.raw().len();
+        pty.send(b".edit config\r").unwrap();
         let left = pty
-            .wait_for_raw(LEAVE_ALT, bang_at, PTY_DEADLINE)
-            .expect("`!echo` did not release the terminal");
+            .wait_for_raw(LEAVE_ALT, edit_at, PTY_DEADLINE)
+            .expect("`.edit config` did not release the terminal");
         let re_entered = wait_for_re_entry(&mut pty, left);
         pty.read_for(Duration::from_millis(800));
         let back = String::from_utf8_lossy(&pty.raw()[re_entered..]).into_owned();
         for mode in ["\x1b[?1000h", "\x1b[?1002h", "\x1b[?1006h"] {
             assert!(
                 back.contains(mode),
-                "the return from `!` did not ask for {mode:?}: {back:?}"
+                "the return from the editor did not ask for {mode:?}: {back:?}"
             );
         }
         quit_and_check(&mut pty);

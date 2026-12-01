@@ -5428,13 +5428,12 @@ mod binary {
         assert_tty_restored(&transcript);
     }
 
-    /// A `!shell` line is a command, not a message for the model: it runs on
-    /// the lent terminal (alternate screen left, the child's output on the
-    /// normal screen, alternate screen re-entered) and the fake model is
-    /// never asked.
+    /// A `!shell` line is a command, not a message for the model: it runs
+    /// with its output captured into the transcript, the alternate screen
+    /// never left, and the fake model is never asked.
     #[test]
     #[serial]
-    fn a_bang_shell_line_runs_on_the_lent_terminal_and_never_reaches_the_model() {
+    fn a_bang_shell_line_shows_its_output_in_the_transcript_and_never_reaches_the_model() {
         let dir = fresh_config_dir("bang-shell");
         let _guard = TempDirGuard(dir.clone());
         let fake = FakeLlm::start(vec![Reply::Text(
@@ -5446,22 +5445,20 @@ mod binary {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(300));
         let before = pty.raw().len();
-        pty.send(b"!echo bang-probe-q9d\r").unwrap();
-        let left = pty
-            .wait_for_raw(LEAVE_ALT, before, PTY_DEADLINE)
-            .expect("`!echo` did not release the terminal for the shell");
-        let re_entered = wait_for_re_entry(&mut pty, left);
-        // The typed line echoes in the composer before the send, so only the
-        // window between the leave and the re-entry can hold the child's own
-        // output.
-        let on_the_normal_screen =
-            strip_ansi(&String::from_utf8_lossy(&pty.raw()[left..re_entered]));
-        assert!(
-            on_the_normal_screen.contains("bang-probe-q9d"),
-            "the shell's output did not land on the normal screen:\n{on_the_normal_screen}"
+        // The shell expands what the typed line only spells out, so the
+        // marker is the child's output and not the echo of the line.
+        pty.send(b"!echo bang-$((6*7))-q9d\r").unwrap();
+        wait_until_idle(&mut pty, "the turn of the `!shell` line");
+        repainted_frame_showing(
+            &mut pty,
+            "bang-42-q9d",
+            "the shell's output is not on screen after its turn",
         );
-        pty.read_for(Duration::from_millis(800));
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[before..]));
+        assert!(
+            find(pty.raw(), LEAVE_ALT, before).is_none(),
+            "`!echo` left the alternate screen:\n{since}"
+        );
         assert_eq!(
             fake.served(),
             0,
@@ -5472,13 +5469,32 @@ mod binary {
             "the model's reply landed for a `!shell` line:\n{since}"
         );
 
-        wait_until_idle(&mut pty, "the turn of the `!shell` line");
+        let exit_at = pty.raw().len();
+        pty.send(b"!sh -c 'exit 3'\r").unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "[exit 3]",
+            exit_at,
+            "a failing `!` line did not show its exit code",
+        );
+        wait_until_idle(&mut pty, "the turn of the failing `!` line");
+        let usage_at = pty.raw().len();
+        pty.send(b"!\r").unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "Usage: !<command>",
+            usage_at,
+            "a bare `!` did not show its usage",
+        );
+        wait_until_idle(&mut pty, "the turn of the bare `!`");
+
+        let after = pty.raw().len();
         pty.send(b".info\r").unwrap();
         wait_for_painted_after(
             &mut pty,
             "log_path",
-            re_entered,
-            "keys were not handled after the shell returned",
+            after,
+            "keys were not handled after the shell line",
         );
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();

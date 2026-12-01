@@ -83,12 +83,12 @@ mod palette_and_rewind {
     }
 
     // ---------------------------------------------------------------------
-    // The terminal lender survives a second lend in one session.
+    // `!cmd` lines run captured, never lending the terminal.
     // ---------------------------------------------------------------------
 
-    /// `!cmd` shell passthrough runs through the terminal lender. Regression
-    /// target: the second lend deadlocked on the reader lock. Two `!true`
-    /// lines in one session must both come back to a composer that takes keys.
+    /// `!cmd` shell passthrough runs with its output captured, so two
+    /// `!true` lines in one session both come back to a composer that
+    /// takes keys, and only the final exit leaves the alternate screen.
     #[test]
     #[serial]
     fn two_bang_lines_in_one_session_both_return_to_the_composer() {
@@ -102,25 +102,25 @@ mod palette_and_rewind {
 
         let first = pty.raw().len();
         pty.send(b"!true\r").unwrap();
-        let back = wait_for_lend_and_return(&mut pty, first, "the first `!true`");
-        assert_composer_takes_keys(&mut pty, back, "the first `!true`");
+        wait_until_idle(&mut pty, "the first `!true`");
+        assert_composer_takes_keys(&mut pty, first, "the first `!true`");
 
         let second = pty.raw().len();
         pty.send(b"!true\r").unwrap();
-        let back = wait_for_lend_and_return(&mut pty, second, "the second `!true`");
-        assert_composer_takes_keys(&mut pty, back, "the second `!true`");
+        wait_until_idle(&mut pty, "the second `!true`");
+        assert_composer_takes_keys(&mut pty, second, "the second `!true`");
 
         let transcript = quit_and_check(&mut pty);
         assert_eq!(
             count(pty.raw(), LEAVE_ALT),
-            3,
-            "expected two lends and the final exit to leave the alternate screen:\n{transcript}"
+            1,
+            "expected only the final exit to leave the alternate screen:\n{transcript}"
         );
     }
 
     /// `.edit`-style editor shell-outs run through the lender like Ctrl+O.
     /// `.edit config` with `EDITOR=true` returns to the composer, and a
-    /// `!true` straight after (lend after lend) returns too.
+    /// captured `!true` straight after the lend returns too.
     #[test]
     #[serial]
     fn dot_edit_then_a_bang_line_both_return_to_the_composer() {
@@ -144,10 +144,15 @@ mod palette_and_rewind {
 
         let bang_at = pty.raw().len();
         pty.send(b"!true\r").unwrap();
-        let back = wait_for_lend_and_return(&mut pty, bang_at, "`!true` after `.edit`");
-        assert_composer_takes_keys(&mut pty, back, "`!true` after `.edit`");
+        wait_until_idle(&mut pty, "`!true` after `.edit`");
+        assert_composer_takes_keys(&mut pty, bang_at, "`!true` after `.edit`");
 
-        quit_and_check(&mut pty);
+        let transcript = quit_and_check(&mut pty);
+        assert_eq!(
+            count(pty.raw(), LEAVE_ALT),
+            2,
+            "expected the editor's lend and the final exit to leave the alternate screen:\n{transcript}"
+        );
     }
 
     // ---------------------------------------------------------------------

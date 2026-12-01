@@ -550,6 +550,82 @@ fn a_command_turn_becomes_one_preformatted_cell() {
     });
 }
 
+/// A `!` line's output lands in its cell, open under the echo row. The
+/// owner seated here has no loop to lend the terminal from, so a line
+/// that asked for the terminal would fail the turn instead.
+#[test]
+#[serial]
+fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-bang");
+        let _tui_on = OwnerGuard::tui_for_test();
+        let mut ctx = chat_ctx();
+        let (tx, mut rx) = seat_tui(&mut ctx);
+        let mut harness = Harness::for_ctx(&ctx);
+        let line = "!printf 'a\\nb\\n'";
+        harness.app.begin_turn(line, true);
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), tx)
+            .await
+            .unwrap();
+        while let Ok(msg) = rx.try_recv() {
+            harness.app.handle_msg(msg);
+        }
+        assert_eq!(outcome.error, None);
+        harness.app.end_turn(true, &outcome);
+
+        let Some(Cell::Command { output, fold, .. }) = harness.app.transcript.cells().last() else {
+            panic!("the `!` turn left no Command cell");
+        };
+        // Other tests' result lines reach fd 1 while the turn holds it,
+        // so the capture may hold more than the command printed.
+        assert!(output.contains("a\nb\n"), "{output:?}");
+        assert_eq!(*fold, Some(true));
+        harness.resize(200, 60);
+        let rendered = harness.draw();
+        let rows: Vec<&str> = rendered
+            .lines()
+            .map(|row| row.trim_matches('"').trim_end())
+            .collect();
+        let echo = rows
+            .iter()
+            .position(|row| row.ends_with(&format!("> {line}")))
+            .unwrap_or_else(|| panic!("no echo row:\n{rendered}"));
+        assert!(
+            rows[echo + 1..].windows(2).any(|pair| pair == ["a", "b"]),
+            "{rendered}"
+        );
+    });
+}
+
+/// An abort ends a `!` line's turn at once instead of waiting on the
+/// command.
+#[test]
+#[serial]
+fn an_aborted_bang_line_ends_its_turn_promptly() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-bang-abort");
+        let _tui_on = OwnerGuard::tui_for_test();
+        let mut ctx = chat_ctx();
+        let (tx, _rx) = seat_tui(&mut ctx);
+        let abort = create_abort_signal();
+        let turn = spawn_turn(ctx, abort.clone(), "!sleep 30".to_string(), tx);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let aborted_at = std::time::Instant::now();
+        abort.set_ctrlc();
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("the turn waited on the command after the abort")
+            .unwrap();
+        assert!(
+            aborted_at.elapsed() < Duration::from_secs(2),
+            "the abort took {:?}",
+            aborted_at.elapsed()
+        );
+        let error = outcome.error.expect("an aborted turn reports it");
+        assert!(error.contains("Aborted"), "{error}");
+    });
+}
+
 /// The `.info` listing reaches its cell as printed: label column,
 /// value column, model row first. (Under libtest the turn's `print!`
 /// never reaches the fd capture, so the listing is taken from the

@@ -109,6 +109,24 @@ pub fn run_command<T: AsRef<OsStr>>(
     wait_for_status(cmd, args, envs, Stdio::inherit())
 }
 
+/// Runs `cmd` in the user's shell with stdin at /dev/null and stdout and
+/// stderr on the inherited descriptors, which during a TUI turn are the
+/// turn's capture pipe, and returns its exit code. A caller that drops
+/// this future kills everything the line started, not just the shell.
+pub async fn run_shell_captured(cmd: &str) -> Result<i32> {
+    let mut command = Command::new(&SHELL.cmd);
+    command.args([SHELL.arg.as_str(), cmd]).stdin(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = GroupKillOnDrop(Some(command.spawn()?));
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(exit_code(status));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn wait_for_status<T: AsRef<OsStr>>(
     cmd: &str,
     args: &[T],
@@ -173,6 +191,41 @@ impl Drop for KillOnDrop {
         // Both fail only when the child is already reaped.
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// A shell that leads its own process group and does not outlive the
+/// future waiting on it: the drop signals the whole group. The child is
+/// taken out once reaped, since from then on its pid, and so the group
+/// id, may belong to another process.
+struct GroupKillOnDrop(Option<Child>);
+
+impl GroupKillOnDrop {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.0 = None;
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            // SAFETY: killpg has no memory-safety preconditions. The
+            // shell is not reaped yet, so its pid still names its group.
+            let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -553,5 +606,45 @@ mod tests {
     fn a_status_with_a_code_keeps_it() {
         let status = Command::new("sh").args(["-c", "exit 3"]).status().unwrap();
         assert_eq!(exit_code(status), 3);
+    }
+
+    /// A shell line reports its exit code, and reads EOF from stdin
+    /// rather than waiting on the keyboard.
+    #[tokio::test]
+    async fn a_shell_line_reports_its_code_and_reads_eof_from_stdin() {
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_shell_captured("cat > /dev/null; exit 3"),
+        )
+        .await
+        .expect("the shell line waited on stdin")
+        .unwrap();
+        assert_eq!(status, 3);
+    }
+
+    /// Dropping the wait on a shell line kills everything the line
+    /// started, not just the shell: a background child of it is gone too.
+    #[tokio::test]
+    async fn a_dropped_shell_line_takes_its_background_children_with_it() {
+        let started = temp_file("-bang-started-", "");
+        let survived = temp_file("-bang-survived-", "");
+        let line = format!(
+            "(sleep 1; touch '{}') & echo started > '{}'; wait",
+            survived.display(),
+            started.display()
+        );
+        tokio::select! {
+            _ = run_shell_captured(&line) => panic!("the shell line ended on its own"),
+            () = async {
+                while !matches!(std::fs::metadata(&started), Ok(meta) if meta.len() > 0) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        std::fs::remove_file(&started).unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let outlived = survived.exists();
+        let _ = std::fs::remove_file(&survived);
+        assert!(!outlived, "the line's background child outlived it");
     }
 }
