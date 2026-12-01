@@ -618,15 +618,28 @@ mod tests {
     }
 
     fn completer_names(ctx: RequestContext, line: &str) -> HashSet<String> {
+        completer_candidates(ctx, line)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// The completer's suggestions for `line` as name and description.
+    fn completer_candidates(ctx: RequestContext, line: &str) -> Vec<(String, String)> {
         let mut completer = ReplCompleter::new(Arc::new(RwLock::new(ctx)));
         completer
             .suggestions_for(line, line.len())
             .into_iter()
-            .map(|s| s.value.trim_end().to_string())
+            .map(|s| {
+                (
+                    s.value.trim_end().to_string(),
+                    s.description.unwrap_or_default(),
+                )
+            })
             .collect()
     }
 
-    fn palette_names(ctx: &RequestContext, line: &str) -> HashSet<String> {
+    fn palette_for(ctx: &RequestContext, line: &str) -> Option<PaletteState> {
         let macros: Vec<(String, String)> = ctx
             .visible_macro_completions()
             .into_iter()
@@ -639,14 +652,18 @@ mod tests {
             &macros,
             Some(ctx),
         )
-        .map(|palette| {
-            palette
-                .rows
-                .into_iter()
-                .map(|row| row.value.trim_end().to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+    }
+
+    fn palette_names(ctx: &RequestContext, line: &str) -> HashSet<String> {
+        palette_for(ctx, line)
+            .map(|palette| {
+                palette
+                    .rows
+                    .into_iter()
+                    .map(|row| row.value.trim_end().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The palette and the rustyline completer offer the same command
@@ -690,6 +707,146 @@ mod tests {
                     } else {
                         assert!(palette.is_empty(), "{prefix} {sigil:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Under each prefix and the sigils it accepts, every command the
+    /// completer offers for the bare sigil is a palette row with the same
+    /// description once its name is typed (as `<sigil>name`, or by verb
+    /// alone once the space puts the palette at a group's sub-verbs), every
+    /// command row the palette lists bare or while a name is typed is a
+    /// completer candidate, and the bare band's rows shown plus its
+    /// `(+N more)` tail add up to the completer's count.
+    #[test]
+    #[serial]
+    fn every_completer_command_is_a_palette_row_once_its_name_is_typed() {
+        let _guard = TestConfigDirGuard::new("palette-typed-names");
+        let path = crate::config::paths::macro_file("seeded-macro-t7n");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "isolated: false\nsteps:\n  - \".info\"\n").unwrap();
+        for (prefix, sigil) in [
+            (CommandPrefix::Slash, "/"),
+            (CommandPrefix::Both, "/"),
+            (CommandPrefix::Both, "."),
+            (CommandPrefix::Dot, "."),
+        ] {
+            for function_calling in [false, true] {
+                let ctx = ctx_with(prefix, function_calling);
+                let listed = completer_candidates(ctx_with(prefix, function_calling), sigil);
+                assert!(!listed.is_empty(), "{prefix} {sigil:?}");
+                let names: HashSet<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
+                let mut strangers = Vec::new();
+                let mut note_strangers = |palette: &PaletteState| {
+                    strangers.extend(
+                        palette
+                            .rows
+                            .iter()
+                            .map(|row| row.value.trim_end().to_string())
+                            .filter(|value| {
+                                value.starts_with(sigil) && !names.contains(value.as_str())
+                            }),
+                    );
+                };
+
+                let bare = palette_for(&ctx, sigil).expect("the bare sigil lists rows");
+                note_strangers(&bare);
+                let (_, lines) = rendered(&bare, bare.band_rows());
+                let more: usize = lines
+                    .iter()
+                    .find_map(|line| {
+                        line.strip_prefix("(+")?
+                            .strip_suffix(" more)")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let shown = lines.iter().filter(|line| line.starts_with(sigil)).count();
+                assert_eq!(
+                    shown + more,
+                    listed.len(),
+                    "{prefix} fc={function_calling} {sigil:?}: {lines:?}"
+                );
+
+                let mut missing = Vec::new();
+                for (name, description) in &listed {
+                    let verb = name.split_once(' ').map(|(_, verb)| verb);
+                    let palette = palette_for(&ctx, name);
+                    let offered = palette.as_ref().is_some_and(|palette| {
+                        palette.rows.iter().any(|row| {
+                            let value = row.value.trim_end();
+                            (value == name || Some(value) == verb)
+                                && row.description == *description
+                        })
+                    });
+                    if !offered {
+                        missing.push(name.clone());
+                    }
+                    if let Some(palette) = &palette {
+                        note_strangers(palette);
+                    }
+                }
+                assert!(
+                    missing.is_empty(),
+                    "{prefix} fc={function_calling} {sigil:?}: typing these names offers no row \
+                     for them: {missing:?}"
+                );
+                strangers.sort();
+                strangers.dedup();
+                assert!(
+                    strangers.is_empty(),
+                    "{prefix} fc={function_calling} {sigil:?}: the palette lists rows the \
+                     completer does not offer: {strangers:?}"
+                );
+            }
+        }
+    }
+
+    /// The verbs whose prompts go through the prompter (`rag`, `vault`,
+    /// `install`, `uninstall`, `update`) are offered by the palette for
+    /// their typed heads with and without function calling, a role or an
+    /// agent, except `rag`, which the command table withholds while an
+    /// agent is active. Typing `ses` offering `session` is the control.
+    #[test]
+    fn formerly_hidden_verbs_are_rows_for_their_heads_in_every_state() {
+        const HEADS: [(&str, &str); 5] = [
+            ("ra", "rag"),
+            ("va", "vault"),
+            ("ins", "install"),
+            ("unin", "uninstall"),
+            ("upd", "update"),
+        ];
+        let states = [
+            StateFlags::empty(),
+            StateFlags::FUNCTION_CALLING,
+            StateFlags::ROLE,
+            StateFlags::ROLE | StateFlags::FUNCTION_CALLING,
+            StateFlags::AGENT | StateFlags::FUNCTION_CALLING,
+        ];
+        for (prefix, sigil) in [(CommandPrefix::Slash, '/'), (CommandPrefix::Dot, '.')] {
+            for state in states {
+                let snapshot = PaletteSnapshot {
+                    state,
+                    model_has_reasoning: false,
+                };
+                let offers = |head: &str, verb: &str| {
+                    PaletteState::build(&format!("{sigil}{head}"), prefix, snapshot, &[], None)
+                        .is_some_and(|palette| {
+                            palette
+                                .rows
+                                .iter()
+                                .any(|row| row.value.trim_end() == format!("{sigil}{verb}"))
+                        })
+                };
+                assert!(offers("ses", "session"), "{prefix} {state:?}");
+                for (head, verb) in HEADS {
+                    let expected = !(state.contains(StateFlags::AGENT) && verb == "rag");
+                    assert_eq!(
+                        offers(head, verb),
+                        expected,
+                        "{prefix} {state:?}: `{sigil}{head}` and {verb}"
+                    );
                 }
             }
         }

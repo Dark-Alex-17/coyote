@@ -697,24 +697,10 @@ mod palette_and_rewind {
         );
     }
 
-    #[test]
-    #[serial]
-    fn palette_set_equals_the_repl_completer_set_under_slash() {
-        assert_palette_matches_completer("command_prefix: slash\n", '/', "palette-slash");
-    }
-
-    #[test]
-    #[serial]
-    fn palette_set_equals_the_repl_completer_set_under_both() {
-        assert_palette_matches_completer("command_prefix: both\n", '/', "palette-both");
-    }
-
-    #[test]
-    #[serial]
-    fn palette_set_equals_the_repl_completer_set_under_both_with_a_dot() {
-        assert_palette_matches_completer("command_prefix: both\n", '.', "palette-both-dot");
-    }
-
+    /// The other prefixes and sigils are checked over the data by
+    /// `every_completer_command_is_a_palette_row_once_its_name_is_typed`
+    /// in `src/tui/bottom_pane.rs`; this one runs the whole path through
+    /// the real REPL menu and the painted band.
     #[test]
     #[serial]
     fn palette_set_equals_the_repl_completer_set_under_dot() {
@@ -1868,20 +1854,14 @@ mod hidden_verbs_history_and_barriers {
         );
     }
 
+    /// The slash prefix and every state the palette is built from are
+    /// checked over the data by
+    /// `formerly_hidden_verbs_are_rows_for_their_heads_in_every_state` in
+    /// `src/tui/bottom_pane.rs`; this one drives the real state changes.
     #[test]
     #[serial]
     fn formerly_hidden_verbs_are_listed_in_the_palette_cold_and_warm_under_dot() {
         assert_formerly_hidden_verbs_are_listed("", '.', "listed-warm-dot");
-    }
-
-    #[test]
-    #[serial]
-    fn formerly_hidden_verbs_are_listed_in_the_palette_cold_and_warm_under_slash() {
-        assert_formerly_hidden_verbs_are_listed(
-            "command_prefix: slash\n",
-            '/',
-            "listed-warm-slash",
-        );
     }
 
     /// A formerly hidden verb typed in full still runs: `.rag`, `.vault` and
