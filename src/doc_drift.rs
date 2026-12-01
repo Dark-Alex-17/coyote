@@ -352,6 +352,85 @@ mod source_reads {
         literals.pop().unwrap()
     }
 
+    /// The one line of `source` that declares `const NAME: `. A second declaration, a cfg
+    /// twin or one in a test module, fails rather than one being picked.
+    fn const_line<'a>(label: &str, source: &'a str, name: &str) -> &'a str {
+        let head = format!("const {name}: ");
+        let lines: Vec<&str> = source.lines().filter(|line| line.contains(&head)).collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "{label} does not declare exactly one const {name}: {lines:?}"
+        );
+        lines[0]
+    }
+
+    /// The `from_secs(N)` of the one `const NAME: Duration` declaration in `path`, read
+    /// from its code with comments gone; `N` is a literal or a `*` product of literals.
+    pub(super) fn const_secs(path: &str, name: &str) -> u64 {
+        const_secs_in(
+            path,
+            &source_scan::code(&repo_root().join(path)).join("\n"),
+            name,
+        )
+    }
+
+    /// `const_secs` over `source`, the text of the file `label` names, already read.
+    pub(super) fn const_secs_in(label: &str, source: &str, name: &str) -> u64 {
+        let line = const_line(label, source, name);
+        let (_, rest) = line
+            .split_once(&format!("const {name}: Duration = Duration::from_secs("))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{label}'s const {name} is not a `Duration::from_secs` on one line: {line:?}"
+                )
+            });
+        rest.split(')')
+            .next()
+            .unwrap()
+            .split(" * ")
+            .map(|factor| {
+                factor
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or_else(|e| panic!("{label} {name}: {e}"))
+            })
+            .product()
+    }
+
+    /// The value of the one `const NAME: <unsigned integer> = ...;` declaration in `path`,
+    /// read from its code with comments gone: a literal, an alias to another constant in
+    /// the same file, or a `+` sum of those.
+    pub(super) fn const_u64(path: &str, name: &str) -> u64 {
+        const_u64_in(
+            path,
+            &source_scan::code(&repo_root().join(path)).join("\n"),
+            name,
+        )
+    }
+
+    /// `const_u64` over `source`, the text of the file `label` names, already read.
+    pub(super) fn const_u64_in(label: &str, source: &str, name: &str) -> u64 {
+        let line = const_line(label, source, name);
+        let (_, value) = line
+            .split_once(" = ")
+            .unwrap_or_else(|| panic!("{label}'s const {name} has no ` = ` on its line: {line:?}"));
+        value
+            .trim()
+            .trim_end_matches(';')
+            .split(" + ")
+            .map(|term| {
+                if term.starts_with(|c: char| c.is_ascii_digit()) {
+                    term.replace('_', "")
+                        .parse()
+                        .unwrap_or_else(|e| panic!("{label} {name}: {e}"))
+                } else {
+                    const_u64_in(label, source, term)
+                }
+            })
+            .sum()
+    }
+
     /// Asserts every piece occurs in `source`, each after the one before it: the order a
     /// span-level builder chains its runs in is the order the line reads.
     pub(super) fn assert_in_source_order(label: &str, source: &str, pieces: &[&str]) {
@@ -524,6 +603,43 @@ mod source_reads {
     #[should_panic(expected = "fixture does not define const C")]
     fn const_str_refuses_a_const_the_source_lacks() {
         const_str_in("fixture", "const A: &str = \"a\";\n", "C");
+    }
+
+    #[test]
+    fn const_u64_and_const_secs_read_literals_aliases_sums_and_products() {
+        assert_eq!(
+            const_u64("src/mesh/announce.rs", "HEARTBEAT_PERIOD_SECS"),
+            HEARTBEAT_PERIOD_SECS
+        );
+        let source = "const A: u32 = 1_000;\nconst B: u64 = A + 2;\nconst D: Duration = Duration::from_secs(2 * 30);\n";
+        assert_eq!(const_u64_in("fixture", source, "B"), 1002);
+        assert_eq!(const_secs_in("fixture", source, "D"), 60);
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture does not declare exactly one const A")]
+    fn const_u64_refuses_a_second_declaration_of_the_name() {
+        const_u64_in(
+            "fixture",
+            "const A: u32 = 1;\n#[cfg(test)]\nmod tests {\n    const A: u32 = 2;\n}\n",
+            "A",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture does not declare exactly one const C")]
+    fn const_secs_refuses_a_const_the_source_lacks() {
+        const_secs_in("fixture", "const A: u32 = 1;\n", "C");
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a `Duration::from_secs` on one line")]
+    fn const_secs_refuses_a_duration_built_another_way() {
+        const_secs_in(
+            "fixture",
+            "const D: Duration = Duration::from_millis(5);\n",
+            "D",
+        );
     }
 
     #[test]
@@ -8853,53 +8969,6 @@ mod mesh_docs {
                 "the `.mesh people list` sample has no {user} / {session} row: {names:?}"
             );
         }
-    }
-
-    /// The `from_secs(N)` of the one `const NAME: Duration` line in `path`; `N` is a literal
-    /// or a `*` product of literals.
-    fn const_secs(path: &str, name: &str) -> u64 {
-        let source = read(repo_root().join(path));
-        let line = source
-            .lines()
-            .find(|line| line.contains(&format!("const {name}: Duration = Duration::from_secs(")))
-            .unwrap_or_else(|| panic!("{path} does not define const {name}"));
-        let (_, rest) = line.split_once("from_secs(").unwrap();
-        rest.split(')')
-            .next()
-            .unwrap()
-            .split(" * ")
-            .map(|factor| {
-                factor
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or_else(|e| panic!("{path} {name}: {e}"))
-            })
-            .product()
-    }
-
-    /// The value of the one `const NAME: <unsigned integer> = ...;` line in `path`: a
-    /// literal, an alias to another constant in the same file, or a `+` sum of those.
-    fn const_u64(path: &str, name: &str) -> u64 {
-        let source = read(repo_root().join(path));
-        let line = source
-            .lines()
-            .find(|line| line.contains(&format!("const {name}: ")) && line.contains(" = "))
-            .unwrap_or_else(|| panic!("{path} does not define const {name}"));
-        let (_, value) = line.split_once(" = ").unwrap();
-        value
-            .trim()
-            .trim_end_matches(';')
-            .split(" + ")
-            .map(|term| {
-                if term.starts_with(|c: char| c.is_ascii_digit()) {
-                    term.replace('_', "")
-                        .parse()
-                        .unwrap_or_else(|e| panic!("{path} {name}: {e}"))
-                } else {
-                    const_u64(path, term)
-                }
-            })
-            .sum()
     }
 
     /// Mesh-Configuration.md promises the budget and timer semantics the code enforces. The
