@@ -360,21 +360,31 @@ mod binary_menus {
             "the typed value in the Input modal",
         );
         pty.send(b"\r").unwrap();
-        pty.read_for(Duration::from_millis(1500));
+        wait_until_idle(
+            &mut pty,
+            "the agent coming up after the Input modal was answered",
+        );
 
         // The agent is up with the value: `.info agent` exports its
         // variables and the interpolated instructions, and the question is
         // no longer on screen. The export runs to well over a hundred rows
         // (the built-in tool guidance is appended to the instructions), so
         // the window is made tall enough to show it whole.
-        pty.resize(300, 120).unwrap();
-        pty.read_for(Duration::from_millis(800));
+        repaint(&mut pty, 300, 120);
         let info_at = pty.raw().len();
         pty.send(b".info agent\r").unwrap();
-        pty.wait_for_after("config_file", info_at, PTY_DEADLINE)
-            .expect("`.info agent` never rendered after the modal was answered");
-        pty.read_for(Duration::from_millis(800));
-        let info = strip_ansi(&String::from_utf8_lossy(&pty.raw()[info_at..]));
+        wait_for_squeezed_after(
+            &mut pty,
+            "assistant for typed-user-g4r",
+            info_at,
+            "the interpolated instructions in `.info agent`",
+        );
+        let info = wait_for_squeezed_after(
+            &mut pty,
+            "username: typed-user-g4r",
+            info_at,
+            "the variable typed into the Input modal in `.info agent`",
+        );
         let flat = squeezed(&info);
         assert!(
             flat.contains("username:typed-user-g4r"),
@@ -510,7 +520,12 @@ mod binary_menus {
 
         pty.read_for(HOTKEY_GAP);
         pty.send(b"y").unwrap();
-        pty.read_for(Duration::from_millis(1500));
+        // Ctrl+L is read after the `y`, so its frame shows what the `y` did.
+        let after_y = strip_ansi(&ctrl_l_frame(&mut pty));
+        assert!(
+            squeezed(&after_y).contains("PgDn=readon"),
+            "`y` closed a question the 40x5 frame could not show whole:\n{after_y}"
+        );
         assert!(
             !out.exists(),
             "`y` answered a question the 40x5 frame could not show whole: the tool recorded {:?}",
@@ -839,7 +854,8 @@ mod binary_menus {
         pty.send(b"call the confirm tool\ry\r").unwrap();
         pty.wait_for_after("q9d-q", asked_at, PTY_DEADLINE)
             .expect("the tool's confirm question never reached the terminal");
-        pty.read_for(Duration::from_millis(1500));
+        // No settle: a stale `y` taken later still reaches the tool before the
+        // Enter below, and the recorded answer then fails the `0` check.
         let shown = strip_ansi(&String::from_utf8_lossy(&pty.raw()[asked_at..]));
         assert!(
             fs::read_to_string(&out).is_err(),
@@ -914,7 +930,8 @@ mod binary_menus {
         pty.send(b".install macros\ry\r").unwrap();
         pty.wait_for_after("(y/N)", before, PTY_DEADLINE)
             .expect("`.install macros` did not ask `Continue?` with its `(y/N)` legend");
-        let after = pty.read_for(Duration::from_millis(1500));
+        // No settle: a stale `y` taken later answers before the Enter below,
+        // so `Continue? No` and its "No files were changed" never show.
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[before..]));
         let flat = squeezed(&since);
         assert!(
@@ -923,7 +940,7 @@ mod binary_menus {
                 && !flat.contains("Aborted")
                 && !flat.contains("Installed")
                 && !flat.contains("Reinstalled"),
-            "the `y` and Enter typed ahead of `Continue?` were taken as its answer:\n{after}"
+            "the `y` and Enter typed ahead of `Continue?` were taken as its answer:\n{since}"
         );
         assert_eq!(
             walk(&macros_dir),

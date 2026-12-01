@@ -645,7 +645,8 @@ mod binary_lifecycle {
         pty.send(b"\r").unwrap();
         let re_entered = wait_for_re_entry(&mut pty, left);
         assert_repainted_after(&mut pty, re_entered, "the interrupted editor");
-        pty.read_for(Duration::from_millis(1500));
+        // A repaint read after the Enter shows whether that Enter quit.
+        ctrl_l_frame(&mut pty);
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[re_entered..]));
         assert!(
             !since.contains("exit="),
@@ -1675,7 +1676,7 @@ mod suspend_and_signals {
         pty.read_for(Duration::from_millis(300));
         let typed_at = pty.raw().len();
         pty.send(b"draft-r12-d\r").unwrap();
-        let after_enter = pty.read_for(Duration::from_millis(1000));
+        let after_enter = strip_ansi(&ctrl_l_frame(&mut pty));
         assert!(
             !since(&pty, typed_at).contains("exit=")
                 && find(pty.raw(), LEAVE_ALT, typed_at).is_none(),
@@ -1808,8 +1809,22 @@ mod suspend_and_signals {
         // Ctrl+D leaves at once. Both must end clean.
         let quit_at = pty.raw().len();
         pty.send(b"\x04").unwrap();
-        pty.read_for(Duration::from_millis(1500));
-        if since(&pty, quit_at).contains("Save session?") {
+        let deadline = Instant::now() + PTY_DEADLINE;
+        let asked = loop {
+            pty.read_for(Duration::from_millis(100));
+            let after_quit = since(&pty, quit_at);
+            if after_quit.contains("Save session?") {
+                break true;
+            }
+            if after_quit.contains("tty-probe-done") {
+                break false;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Ctrl+D neither asked to save nor quit:\n{after_quit}"
+            );
+        };
+        if asked {
             pty.read_for(HOTKEY_GAP);
             pty.send(b"n").unwrap();
         }
@@ -2255,7 +2270,7 @@ mod suspend_and_signals {
         // Esc as CSI 27u on the empty composer: no quit.
         let esc_at = pty.raw().len();
         pty.send(b"\x1b[27u").unwrap();
-        pty.read_for(Duration::from_millis(1000));
+        ctrl_l_frame(&mut pty);
         let after_esc = since(&pty, esc_at);
         assert!(
             !after_esc.contains("exit=") && find(pty.raw(), LEAVE_ALT, esc_at).is_none(),
@@ -2353,7 +2368,7 @@ mod suspend_and_signals {
         pty.send(&paste).unwrap();
         pty.wait_for_after("r12-last", pasted_at, PTY_DEADLINE)
             .expect("the last pasted line never reached the composer");
-        let settled = pty.read_for(Duration::from_millis(1200));
+        let settled = strip_ansi(&ctrl_l_frame(&mut pty));
         let after_paste = since(&pty, pasted_at);
         assert!(
             !after_paste.contains("Working"),
@@ -3051,7 +3066,7 @@ mod interrupt_and_paste {
         pty.read_for(Duration::from_millis(500));
         let enter_at = pty.raw().len();
         pty.send(b"\r").unwrap();
-        pty.read_for(Duration::from_millis(1000));
+        ctrl_l_frame(&mut pty);
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[enter_at..]));
         assert!(
             !since.contains("Working"),
@@ -3427,10 +3442,9 @@ mod interrupt_and_paste {
 
         let undo_at = pty.raw().len();
         pty.send(b".undo\r").unwrap();
-        pty.read_for(Duration::from_millis(1500));
+        wait_until_idle(&mut pty, "the .undo command turn");
         // Force a whole repaint so the settled transcript is observable.
-        pty.resize(24, 90).unwrap();
-        pty.read_for(Duration::from_millis(1000));
+        repaint(&mut pty, 24, 90);
         let after = strip_ansi(&String::from_utf8_lossy(&pty.raw()[undo_at..]));
         assert!(
             !after.contains("panicked"),

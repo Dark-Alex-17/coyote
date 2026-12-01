@@ -115,13 +115,10 @@ mod transcript {
 
     const CHIP: &str = "End=follow";
 
-    /// Ctrl+L clears the screen and repaints everything, so the bytes after it
-    /// are the whole visible frame as it stands. Returns that frame squeezed.
+    /// Ctrl+L clears the screen and repaints everything, so its closed frame
+    /// is the whole visible screen as it stands. Returns that frame squeezed.
     fn ctrl_l_repaint(pty: &mut Pty) -> String {
-        let at = pty.raw().len();
-        pty.send(CTRL_L).unwrap();
-        read_repaint(pty, at, Duration::from_secs(1));
-        squeezed(&strip_ansi(&String::from_utf8_lossy(&pty.raw()[at..])))
+        squeezed(&strip_ansi(&ctrl_l_frame(pty)))
     }
 
     /// Ctrl+L, then the frame split into screen rows by following the
