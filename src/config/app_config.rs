@@ -747,6 +747,9 @@ impl AppConfig {
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_composer_markdown")) {
             self.tui_composer_markdown = v;
         }
+        if *NO_COLOR {
+            self.tui_composer_markdown = false;
+        }
         if let Some(v) = super::read_env_value::<String>(&get_env_name("left_prompt")) {
             self.left_prompt = v;
         }
@@ -1354,13 +1357,22 @@ mod tests {
 
         let on = crate::testing::EnvVarGuard::set(&env_name, "true");
         app.load_envs();
-        assert!(app.tui_composer_markdown);
+        assert_eq!(app.tui_composer_markdown, !*NO_COLOR);
         drop(on);
 
         let _unset = crate::testing::EnvVarGuard::unset(&env_name);
         app.tui_composer_markdown = false;
         app.load_envs();
         assert!(!app.tui_composer_markdown);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_reports_tui_composer_markdown_off_under_no_color() {
+        let _unset = crate::testing::EnvVarGuard::unset(get_env_name("tui_composer_markdown"));
+        let mut app = AppConfig::default();
+        app.load_envs();
+        assert_eq!(app.tui_composer_markdown, !*NO_COLOR);
     }
 
     #[test]
