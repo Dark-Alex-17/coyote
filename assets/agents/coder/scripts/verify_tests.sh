@@ -73,7 +73,7 @@ if [[ "$tier" == "round" ]]; then
     }')
   ROUND_REASON=$(jq -r '.reason' <<<"$selection")
   ROUND_DROPPED=$(jq -r 'if (.dropped | length) > 0
-    then "Dropped: " + (.dropped | map(tojson) | join(", ")) + " (a selected command holding a line break never runs)"
+    then "Dropped: " + (.dropped | map(@json) | join(", ")) + " (a selected command holding a line break never runs)"
     else "" end' <<<"$selection")
   export ROUND_REASON ROUND_DROPPED
   count=$(jq '(.targeted + .impacted) | length' <<<"$selection")
