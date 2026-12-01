@@ -248,8 +248,9 @@ fn assert_fails_at_graph_load(label: &str, output: &Output, expected: &[&str]) {
     );
 }
 
-/// Runs `check` on every case at once, since each is a cold start of the
-/// binary, then fails naming every case whose check panicked; each panic's
+/// Runs `check` on the cases side by side, since each is a cold start of
+/// the binary, eight at a time so a long table does not start every binary
+/// at once, then fails naming every case whose check panicked; each panic's
 /// own message is printed above. `check` gets the case's index so its
 /// config dir name is unique even when two threads read the same clock.
 fn check_each_concurrently<C: Sync>(
@@ -257,18 +258,23 @@ fn check_each_concurrently<C: Sync>(
     label: impl Fn(&C) -> &str,
     check: impl Fn(usize, &C) + Sync,
 ) {
-    let failed: Vec<&str> = std::thread::scope(|scope| {
-        let check = &check;
-        let runs: Vec<_> = cases
-            .iter()
-            .enumerate()
-            .map(|(index, case)| scope.spawn(move || check(index, case)))
-            .collect();
-        runs.into_iter()
-            .zip(cases)
-            .filter_map(|(run, case)| run.join().is_err().then(|| label(case)))
-            .collect()
-    });
+    const AT_ONCE: usize = 8;
+    let mut failed: Vec<&str> = Vec::new();
+    for (chunk, batch) in cases.chunks(AT_ONCE).enumerate() {
+        std::thread::scope(|scope| {
+            let check = &check;
+            let runs: Vec<_> = batch
+                .iter()
+                .enumerate()
+                .map(|(offset, case)| scope.spawn(move || check(chunk * AT_ONCE + offset, case)))
+                .collect();
+            failed.extend(
+                runs.into_iter()
+                    .zip(batch)
+                    .filter_map(|(run, case)| run.join().is_err().then(|| label(case))),
+            );
+        });
+    }
     assert!(
         failed.is_empty(),
         "these cases failed, each with its message above: {failed:?}"

@@ -388,66 +388,69 @@ mod other_shells {
 
     /// The path the helper tried to open, read off the shell's own
     /// redirection error (`<file>: line N: <path>: No such file or directory`).
-    fn opened_path(out: &Output) -> String {
+    fn opened_path(out: &Output) -> Option<String> {
         let stderr = text(&out.stderr);
-        let line = stderr
+        let body = stderr
             .lines()
-            .find(|l| l.ends_with(": No such file or directory"))
-            .unwrap_or_else(|| panic!("no redirection error in {stderr:?}"));
-        let body = line.trim_end_matches(": No such file or directory");
-        let (_, path) = body
-            .split_once(": line ")
-            .map(|(_, rest)| rest.split_once(": ").unwrap())
-            .unwrap_or_else(|| panic!("unexpected error shape: {line:?}"));
-        path.to_owned()
+            .find_map(|l| l.strip_suffix(": No such file or directory"))?;
+        let (_, rest) = body.split_once(": line ")?;
+        let (_, path) = rest.split_once(": ")?;
+        Some(path.to_owned())
     }
 
     /// Each case is its own shell process, and most of a case's time is
-    /// the helper waiting on the reply path, so the cases run side by side
-    /// and every failing one is reported.
+    /// the helper waiting on the reply path, so one flavour's cases run
+    /// side by side (a flavour at a time, to bound the processes alive at
+    /// once) and every failing one is reported.
     #[test]
     fn every_shell_flavour_opens_the_reply_path_as_given() {
         let script = "v=\"$(confirm 'Go? sh-x7x')\"; echo \"rc=$? v=[$v]\"";
-        let flavours = shell_flavours();
-        let mut cases = Vec::new();
-        for (program, args) in &flavours {
+        let mut failures = Vec::new();
+        for (program, args) in &shell_flavours() {
+            let mut cases = Vec::new();
             for ostype in ["msys", "cygwin", "darwin24.0", "linux-gnu", ""] {
                 for spelling in LOOKALIKES {
-                    cases.push((*program, args.as_slice(), ostype, *spelling));
+                    cases.push((ostype, *spelling));
                 }
             }
-        }
-        let failures: Vec<String> = thread::scope(|scope| {
-            let runs: Vec<_> = cases
-                .iter()
-                .map(|&(program, args, ostype, spelling)| {
-                    scope.spawn(move || {
-                        let out = shell(program, args, ostype, spelling, script);
+            thread::scope(|scope| {
+                let runs: Vec<_> = cases
+                    .iter()
+                    .map(|&(ostype, spelling)| {
                         let case = format!("{program} {args:?} OSTYPE={ostype:?} {spelling:?}");
-                        let stdout = text(&out.stdout);
-                        let stderr = text(&out.stderr);
-                        let mut problems = Vec::new();
-                        let opened = opened_path(&out);
-                        if opened != spelling {
-                            problems.push(format!("{case}: opened {opened:?}, not as given"));
-                        }
-                        if !stdout.contains("rc=1 v=[]") {
-                            problems.push(format!("{case}: stdout {stdout:?}"));
-                        }
-                        if stderr.matches("prompt reply channel closed").count() != 1 {
-                            problems.push(format!("{case}: stderr {stderr:?}"));
-                        }
-                        problems
+                        let named = case.clone();
+                        let run = scope.spawn(move || {
+                            let case = named;
+                            let out = shell(program, args, ostype, spelling, script);
+                            let stdout = text(&out.stdout);
+                            let stderr = text(&out.stderr);
+                            let mut problems = Vec::new();
+                            match opened_path(&out) {
+                                Some(opened) if opened == spelling => {}
+                                Some(opened) => problems
+                                    .push(format!("{case}: opened {opened:?}, not as given")),
+                                None => problems
+                                    .push(format!("{case}: no redirection error in {stderr:?}")),
+                            }
+                            if !stdout.contains("rc=1 v=[]") {
+                                problems.push(format!("{case}: stdout {stdout:?}"));
+                            }
+                            if stderr.matches("prompt reply channel closed").count() != 1 {
+                                problems.push(format!("{case}: stderr {stderr:?}"));
+                            }
+                            problems
+                        });
+                        (case, run)
                     })
-                })
-                .collect();
-            runs.into_iter()
-                .flat_map(|run| {
-                    run.join()
-                        .unwrap_or_else(|_| vec!["a case panicked; its message is above".into()])
-                })
-                .collect()
-        });
+                    .collect();
+                for (case, run) in runs {
+                    match run.join() {
+                        Ok(problems) => failures.extend(problems),
+                        Err(_) => failures.push(format!("{case}: panicked; its message is above")),
+                    }
+                }
+            });
+        }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
@@ -493,8 +496,8 @@ mod other_shells {
                 ". \"$PROMPT_UTILS\"; v=\"$(confirm 'Twice? sh-x7x')\"; echo \"rc=$? v=[$v]\"",
             );
             assert_eq!(
-                opened_path(&out),
-                REAL_PIPE,
+                opened_path(&out).as_deref(),
+                Some(REAL_PIPE),
                 "{program} {args:?}: sourcing twice keeps the path as given"
             );
         }
