@@ -12985,134 +12985,93 @@ mod mesh_docs {
         );
     }
 
-    /// A Rust source file line for line, so line numbers hold, with every `#[cfg(test)]`
-    /// module blanked from the attribute through its closing brace, so a sweep over
-    /// user-facing strings never reads a fixture or an assertion. A `#[cfg(test)]` on a
-    /// function, an impl or an inline block stays, as does everything after a test module:
-    /// the idle and notification lines some files build below their test support are
-    /// production text too. Comments and raw strings stay as written, which is why this is
-    /// not `source_scan::production_code`: the sweep counts their quotes.
-    fn production_text(path: &Path) -> String {
-        let source = read(path);
-        let mut lines: Vec<&str> = source.lines().collect();
-        let mut at = 0;
-        while at < lines.len() {
-            if lines[at].trim() != "#[cfg(test)]" {
-                at += 1;
-                continue;
-            }
-            let opener = (at + 1..lines.len())
-                .find(|&i| !lines[i].trim().is_empty())
-                .filter(|&i| {
-                    let opener = lines[i].trim();
-                    opener.ends_with('{')
-                        && (opener.starts_with("mod ") || opener.starts_with("pub(crate) mod "))
-                });
-            let Some(opener) = opener else {
-                at += 1;
-                continue;
-            };
-            let rest = lines[opener..].join("\n");
-            let open = rest.find('{').unwrap();
-            let close = matching_brace(&rest, open).unwrap_or_else(|| {
-                panic!(
-                    "{}:{}: no closing brace for the test module",
-                    path.display(),
-                    opener + 1
-                )
-            });
-            let end = opener + rest[..=close].matches('\n').count();
-            for line in &mut lines[at..=end] {
-                *line = "";
-            }
-            at = end + 1;
-        }
-        lines.join("\n")
-    }
-
-    /// The index of the `}` closing the `{` at `open` in `text`, read past string and char
-    /// literals, raw strings and `//` comments so a brace inside any of them does not count.
-    /// `source_scan::braced_body` wants comment-free text with raw strings made plain, and
-    /// `production_text` hands this the file as written.
-    fn matching_brace(text: &str, open: usize) -> Option<usize> {
-        let bytes = text.as_bytes();
-        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        let mut depth = 0usize;
-        let mut at = open;
-        while at < bytes.len() {
-            match bytes[at] {
-                b'"' => {
-                    at += 1;
-                    while at < bytes.len() && bytes[at] != b'"' {
-                        at += if bytes[at] == b'\\' { 2 } else { 1 };
-                    }
-                }
-                b'\'' if bytes.get(at + 2) == Some(&b'\'') => at += 2,
-                b'\'' if bytes.get(at + 1) == Some(&b'\\') && bytes.get(at + 3) == Some(&b'\'') => {
-                    at += 3
-                }
-                b'/' if bytes.get(at + 1) == Some(&b'/') => {
-                    while at < bytes.len() && bytes[at] != b'\n' {
-                        at += 1;
-                    }
-                    continue;
-                }
-                b'r' if at.checked_sub(1).is_none_or(|p| {
-                    !is_ident(bytes[p])
-                        || (matches!(bytes[p], b'b' | b'c')
-                            && p.checked_sub(1).is_none_or(|q| !is_ident(bytes[q])))
-                }) =>
-                {
-                    let hashes = bytes[at + 1..].iter().take_while(|b| **b == b'#').count();
-                    if bytes.get(at + 1 + hashes) == Some(&b'"') {
-                        let mut closer = vec![b'"'];
-                        closer.resize(hashes + 1, b'#');
-                        let body = at + 2 + hashes;
-                        at = (body..bytes.len()).find(|&i| bytes[i..].starts_with(&closer))?
-                            + closer.len();
-                        continue;
-                    }
-                }
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(at);
-                    }
-                }
-                _ => {}
-            }
-            at += 1;
-        }
-        None
-    }
-
-    /// Every Rust source under `src/mesh` that is product code: the test-only trees
-    /// (conformance vectors, fuzz oracles, the request test module, test support, pins and
-    /// the vector fixtures) are not user-facing surfaces.
+    /// Every Rust source under `src/mesh` that is product code: a file its parent declares
+    /// under a test gate (the conformance vectors, fuzz oracles, wire goldens, pins, test
+    /// support and the request test module) is not a user-facing surface.
     fn mesh_product_sources() -> Vec<PathBuf> {
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-            for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_string_lossy().to_string();
-                if path.is_dir() {
-                    if !matches!(name.as_str(), "conformance" | "fuzz" | "test_support") {
-                        walk(&path, out);
+        crate::source_scan::rust_files(&[&repo_root().join("src").join("mesh")])
+            .into_iter()
+            .filter(|path| !crate::source_scan::is_test_file(path))
+            .collect()
+    }
+
+    /// The wire codes a user-facing mesh string may carry only inside parentheses.
+    const SWEPT_CODES: [&str; 8] = [
+        "0xf0", "0xf1", "0xf3", "0xf4", "0xf5", "0xf6", "0xfd", "0xfe",
+    ];
+
+    /// The byte offset of the string literal still open at the end of `prefix`, if any.
+    fn inside_literal(prefix: &str) -> Option<usize> {
+        let mut open: Option<usize> = None;
+        let mut escaped = false;
+        for (i, c) in prefix.char_indices() {
+            match c {
+                '\\' if open.is_some() => escaped = !escaped,
+                '"' if !escaped => open = if open.is_some() { None } else { Some(i) },
+                _ => escaped = false,
+            }
+        }
+        open
+    }
+
+    /// `text`'s lines with each `\`-continued literal joined onto the line that opened
+    /// it, numbered at that opener. The char literal `'"'` is not a string's quote and
+    /// is blanked before counting.
+    fn joined_lines(text: &str) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let mut pending: Option<(usize, String)> = None;
+        for (n, line) in text.lines().enumerate() {
+            let (start, mut joined) = pending.take().unwrap_or((n + 1, String::new()));
+            joined.push_str(&line.replace("'\"'", "'_'"));
+            let trailing_backslashes = joined.len() - joined.trim_end_matches('\\').len();
+            if inside_literal(&joined).is_some() && trailing_backslashes % 2 == 1 {
+                pending = Some((start, joined));
+            } else {
+                out.push((start, joined));
+            }
+        }
+        out.extend(pending);
+        out
+    }
+
+    /// Sweeps `text`, pushing each hit as `shown:line`, and returns how many quote pairs
+    /// it read.
+    fn sweep(shown: &str, text: &str, hits: &mut Vec<String>) -> usize {
+        let mut literals_seen = 0usize;
+        for (n, line) in joined_lines(text) {
+            let line = line.as_str();
+            literals_seen += line.matches('"').count() / 2;
+            for needle in crate::source_scan::needles::BANNED_WORDS {
+                for (at, _) in line.match_indices(needle) {
+                    if inside_literal(&line[..at]).is_some() {
+                        hits.push(format!("{shown}:{n} {needle:?} in {}", line.trim()));
                     }
-                } else if path.extension().is_some_and(|ext| ext == "rs")
-                    && !name.contains("tests")
-                    && !name.contains("vectors")
-                    && name != "pins.rs"
-                {
-                    out.push(path);
+                }
+            }
+            for code in SWEPT_CODES {
+                for (at, _) in line.match_indices(code) {
+                    let Some(open) = inside_literal(&line[..at]) else {
+                        continue;
+                    };
+                    if !line[open..at].contains('(') {
+                        hits.push(format!("{shown}:{n} bare {code} in {}", line.trim()));
+                    }
                 }
             }
         }
-        let mut out = Vec::new();
-        walk(&repo_root().join("src").join("mesh"), &mut out);
-        out.sort();
-        out
+        literals_seen
+    }
+
+    /// What the sweep reads of `source`: its production lines with doc comments kept, test
+    /// modules blanked and raw strings made plain, joined so line numbers hold. A `#[test]`
+    /// left in that text means a module of tests escaped the blanking, so it panics.
+    fn swept_text(shown: &str, source: &str) -> String {
+        let text = crate::source_scan::production_lines_with_docs(source).join("\n");
+        assert!(
+            !text.contains("#[test]"),
+            "the sweep over {shown} reads a test module"
+        );
+        text
     }
 
     /// The mesh message standard, as a grep over the three user-facing areas: no string literal in the
@@ -13123,79 +13082,20 @@ mod mesh_docs {
     /// precedes it on its line, so the `Rule::DefaultClosed` enum arms and `0xf1` constants in
     /// code are not hits. A literal continued with a trailing `\` is read as one line,
     /// numbered at its opener, so its later lines are swept too. The plain nouns "trust
-    /// record" and "destination record" are user vocabulary and are not swept. The in-crate pin
+    /// record" and "destination record" are user vocabulary and are not swept. Each file is
+    /// read through `swept_text`, so a doc comment is swept and a plain comment is not, since
+    /// rustdoc and `clap` help reach a user. The in-crate pin
     /// `no_user_facing_mesh_string_carries_banned_vocabulary` (src/mesh/mod.rs) reads only the
     /// `Display` impls under `src/mesh`; what this sweep adds is the rest of those files'
     /// production literals, the idle and notification lines built outside any `Display`.
     #[test]
     fn no_user_facing_mesh_string_spells_the_banned_vocabulary_of_the_message_standard() {
-        const CODES: [&str; 8] = [
-            "0xf0", "0xf1", "0xf3", "0xf4", "0xf5", "0xf6", "0xfd", "0xfe",
-        ];
-
-        fn inside_literal(prefix: &str) -> Option<usize> {
-            let mut open: Option<usize> = None;
-            let mut escaped = false;
-            for (i, c) in prefix.char_indices() {
-                match c {
-                    '\\' if open.is_some() => escaped = !escaped,
-                    '"' if !escaped => open = if open.is_some() { None } else { Some(i) },
-                    _ => escaped = false,
-                }
-            }
-            open
-        }
-
-        /// `text`'s lines with each `\`-continued literal joined onto the line that opened
-        /// it, numbered at that opener. The char literal `'"'` is not a string's quote and
-        /// is blanked before counting.
-        fn joined_lines(text: &str) -> Vec<(usize, String)> {
-            let mut out = Vec::new();
-            let mut pending: Option<(usize, String)> = None;
-            for (n, line) in text.lines().enumerate() {
-                let (start, mut joined) = pending.take().unwrap_or((n + 1, String::new()));
-                joined.push_str(&line.replace("'\"'", "'_'"));
-                let trailing_backslashes = joined.len() - joined.trim_end_matches('\\').len();
-                if inside_literal(&joined).is_some() && trailing_backslashes % 2 == 1 {
-                    pending = Some((start, joined));
-                } else {
-                    out.push((start, joined));
-                }
-            }
-            out.extend(pending);
-            out
-        }
-
-        /// Sweeps `text`, pushing each hit as `shown:line`, and returns how many literals it read.
-        fn sweep(shown: &str, text: &str, hits: &mut Vec<String>) -> usize {
-            let mut literals_seen = 0usize;
-            for (n, line) in joined_lines(text) {
-                let line = line.as_str();
-                literals_seen += line.matches('"').count() / 2;
-                for needle in crate::source_scan::needles::BANNED_WORDS {
-                    for (at, _) in line.match_indices(needle) {
-                        if inside_literal(&line[..at]).is_some() {
-                            hits.push(format!("{shown}:{n} {needle:?} in {}", line.trim()));
-                        }
-                    }
-                }
-                for code in CODES {
-                    for (at, _) in line.match_indices(code) {
-                        let Some(open) = inside_literal(&line[..at]) else {
-                            continue;
-                        };
-                        if !line[open..at].contains('(') {
-                            hits.push(format!("{shown}:{n} bare {code} in {}", line.trim()));
-                        }
-                    }
-                }
-            }
-            literals_seen
-        }
-
         let mut control = Vec::new();
-        let read = sweep("control", "\"abc \\\nrecord-less\"", &mut control);
-        assert_eq!(read, 1, "the continued literal is read as one string");
+        let quote_pairs = sweep("control", "\"abc \\\nrecord-less\"", &mut control);
+        assert_eq!(
+            quote_pairs, 1,
+            "the continued literal is read as one string"
+        );
         assert_eq!(
             control,
             ["control:1 \"record-less\" in \"abc \\record-less\""],
@@ -13234,38 +13134,76 @@ mod mesh_docs {
                 &["fn render_pending(", "fn answer_footer("][..],
             ),
         ] {
-            let text = production_text(&repo_root().join(file));
+            let text = swept_text(file, &read(repo_root().join(file)));
             for marker in markers {
                 assert!(
                     text.contains(marker),
                     "the sweep over {file} does not reach `{marker}`"
                 );
             }
-            assert!(
-                !text.contains("#[test]"),
-                "the sweep over {file} reads a test module"
-            );
         }
 
         let mut hits = Vec::new();
         let mut literals_seen = 0usize;
         for path in &files {
-            let text = production_text(path);
             let shown = path
                 .strip_prefix(repo_root())
                 .unwrap()
                 .display()
                 .to_string();
+            let text = swept_text(&shown, &read(path));
             literals_seen += sweep(&shown, &text, &mut hits);
         }
         assert!(
             literals_seen > 1000,
-            "the sweep read too few strings: {literals_seen}"
+            "the sweep read only {literals_seen} quote pairs"
         );
         assert!(
             hits.is_empty(),
             "user-facing mesh strings spell the banned vocabulary:\n{}",
             hits.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_banned_vocabulary_sweep_blanks_a_gated_module_and_reads_past_an_escaped_quote_char() {
+        let source = "#[cfg(test)]\n#[allow(dead_code)]\nmod x {\n    const C: char = '\\'';\n    const S: &str = \"} DefaultClosed\";\n}\nfn f() -> (char, &'static str) {\n    ('\\'', \"record-less\")\n}\n";
+        let text = swept_text("fixture", source);
+        assert!(
+            text.lines().take(6).all(str::is_empty),
+            "the gated module is blanked through its second attribute:\n{text}"
+        );
+        let mut hits = Vec::new();
+        sweep("fixture", &text, &mut hits);
+        assert_eq!(
+            hits,
+            ["fixture:8 \"record-less\" in ('\\'', \"record-less\")"],
+            "only the production literal after the `'\\''` char is a hit"
+        );
+    }
+
+    #[test]
+    fn the_banned_vocabulary_sweep_reads_an_ungated_module_of_tests_as_production() {
+        let source = "pub mod tests {\n    #[test]\n    fn t() {\n        let _ = \"DefaultClosed\";\n    }\n}\n";
+        let mut hits = Vec::new();
+        sweep(
+            "fixture",
+            &crate::source_scan::production_lines_with_docs(source).join("\n"),
+            &mut hits,
+        );
+        assert_eq!(
+            hits,
+            ["fixture:4 \"DefaultClosed\" in let _ = \"DefaultClosed\";"],
+            "a module not gated on test is swept"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the sweep over fixture reads a test module")]
+    fn the_banned_vocabulary_sweep_refuses_a_test_left_in_its_read() {
+        swept_text(
+            "fixture",
+            "pub mod tests {\n    #[test]\n    fn t() {\n        let _ = \"DefaultClosed\";\n    }\n}\n",
         );
     }
 
