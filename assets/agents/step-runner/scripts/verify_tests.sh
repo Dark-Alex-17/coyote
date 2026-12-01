@@ -37,6 +37,7 @@ if [[ -z "$cmd" || "$cmd" == "null" ]]; then
   jq -nc '{
     "tests_ok": true,
     "tests_output": "(GATE NOT RUN: no test command configured or detected. This is NOT evidence that tests passed — set TEST_CMD, and never report the suite as green.)",
+    "tests_status": "NOT RUN (no test command configured or detected)",
     "_next": "debt_scan"
   }'
   exit 0
@@ -56,6 +57,7 @@ if [[ -n "$tree" ]]; then
       "tests_output": ("Reused the finalize record " + .path + " (tree " + .record.tree + ", recorded "
         + .record.recorded_at + " by " + .record.writer + "); the suite was not run again.\n\n"
         + ([.record.results[] | "- " + .role + " `" + .cmd + "`: " + .verdict] | join("\n"))),
+      "tests_status": "passed (finalize record for this tree reused; the suite was not run again)",
       "_next": "debt_scan"
     }' <<<"$lookup"
     exit 0
@@ -82,6 +84,7 @@ if [[ -n "$infra_line" ]]; then
     '{
       "tests_ok": false,
       "tests_output": ("Ran: " + $cmd + "\nINFRA FAILURE: " + env.GATE_INFRA_LINE + "\n\n" + .),
+      "tests_status": "NOT RUN (infra failure)",
       "gate_error": ("verify_tests INFRA FAILURE: " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
       "_next": "end_failure"
     }'
@@ -91,6 +94,7 @@ elif (( exit_code == 0 )); then
     '{
       "tests_ok": true,
       "tests_output": ("Ran: " + $cmd + "\n\n" + .),
+      "tests_status": "passed (full suite at the step gate)",
       "_next": "debt_scan"
     }'
 else
@@ -100,6 +104,7 @@ else
     '{
       "tests_ok": false,
       "tests_output": ("Ran: " + $cmd + "\nExit code: " + ($rc | tostring) + "\n\n" + .),
+      "tests_status": ("failed (exit " + ($rc | tostring) + ")"),
       "_next": "fix_loop_gate"
     }'
 fi

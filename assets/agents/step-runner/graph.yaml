@@ -107,10 +107,12 @@ initial_state:
   format_output: ''
   lint_ok: true
   lint_output: ''
+  lint_status: 'NOT RUN (the lint gate did not run)'
   build_ok: true
   build_output: ''
   tests_ok: true
   tests_output: ''
+  tests_status: 'NOT RUN (the test gate did not run)'
   gate_retries: 0
   gate_error: ''
   last_script_error: ''
@@ -743,7 +745,7 @@ nodes:
       Step: {{step_number}} ({{step_title}})
       Plan: {{step_plan_path}}
       Handoff: {{handoff_path}}
-      Build: passed | Tests: passed (full suite and lint at the step gate; the coder ran targeted and impacted tests per lap) | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
+      Build: passed | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
 
       {{step_summary}}
 

@@ -4102,11 +4102,18 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     let output = graph["nodes"]["end_success"]["output"].as_str().unwrap();
     assert!(
         output.contains(
-            "\nBuild: passed | Tests: passed (full suite and lint at the step gate; the coder ran \
-             targeted and impacted tests per lap)"
+            "\nBuild: passed | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: "
         ),
         "{output}"
     );
+    for key in ["tests_status", "lint_status"] {
+        assert!(
+            graph["initial_state"][key]
+                .as_str()
+                .is_some_and(|s| s.starts_with("NOT RUN")),
+            "{key} must default to NOT RUN"
+        );
+    }
 
     if tools_missing() {
         return;
@@ -4141,6 +4148,10 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     let first = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &suite)]);
     assert_eq!(first["tests_ok"], Value::Bool(true), "{first}");
     assert_eq!(str_field(&first, "_next"), "debt_scan", "{first}");
+    assert_eq!(
+        str_field(&first, "tests_status"),
+        "passed (full suite at the step gate)"
+    );
     assert!(
         str_field(&first, "tests_output").starts_with("Ran: "),
         "{first}"
@@ -4159,6 +4170,10 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     assert!(
         str_field(&second, "tests_output").starts_with("Reused the finalize record "),
         "{second}"
+    );
+    assert_eq!(
+        str_field(&second, "tests_status"),
+        "passed (finalize record for this tree reused; the suite was not run again)"
     );
     assert_eq!(lines(&runs).len(), 1, "a record hit ran the suite again");
 
@@ -4184,11 +4199,26 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     let known = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &failing)]);
     assert_eq!(known["tests_ok"], Value::Bool(false), "{known}");
     assert_eq!(str_field(&known, "_next"), "fix_loop_gate", "{known}");
+    assert_eq!(str_field(&known, "tests_status"), "failed (exit 1)");
     assert_eq!(
         lines(&runs).len(),
         3,
         "a record green only through pre-existing failures was reused"
     );
+
+    for (lint, status) in [
+        ("true", "passed"),
+        ("exit 3", "failed (exit 3)"),
+        ("", "NOT RUN (no lint command configured or detected)"),
+    ] {
+        let gate = run_script(
+            "step-runner/scripts/verify_format_lint.sh",
+            &dir,
+            &project_state(&dir),
+            &[("FORMAT_CMD", "true"), ("LINT_CMD", lint)],
+        );
+        assert_eq!(str_field(&gate, "lint_status"), status, "{lint}: {gate}");
+    }
 }
 
 /// Without a floor the gate cannot tell a committed misformatted file from

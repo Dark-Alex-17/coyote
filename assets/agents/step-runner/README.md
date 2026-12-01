@@ -218,8 +218,11 @@ is not reused. A record green only because its failures matched the base
 suite is not reused, since this gate fails any suite that exits non-zero.
 It writes no record: a finalize record counts only when
 `.shared/finalize_gate.sh` wrote it, since only that gate runs fmt, check,
-lint and the suite together on one tree. `STEP_COMPLETE` reports `Tests: passed (full suite and lint at the
-step gate; the coder ran targeted and impacted tests per lap)`.
+lint and the suite together on one tree. `STEP_COMPLETE` reports
+`Tests: <tests_status> | Lint: <lint_status>` as these gates set them: for
+example `passed (full suite at the step gate)`, `passed (finalize record for
+this tree reused; ...)` or `NOT RUN (no lint command configured or
+detected)`. Each coder lap ran only targeted and impacted tests.
 
 ## Tuning
 
