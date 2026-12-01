@@ -68,7 +68,7 @@ or `just test-pty tui_tools`. Both need `cargo-nextest`.
 A debug build of Coyote reads two variables that exist only for those suites: `COYOTE_TUI_HOTKEY_IDLE_MS` replaces the
 one-second hotkey gate on modals (the pty harness sets it short, and a test that pins the gate passes `1000`), and
 `COYOTE_TUI_ELAPSED_OFFSET_SECS` adds whole seconds to every elapsed time the UI shows. A release build ignores both;
-CI proves it with `cargo test --profile nodebug --bin coyote debug_timing`.
+CI's Linux leg proves it with `cargo test --profile nodebug --bin coyote debug_timing`.
 
 ### Windows cross-check
 The `cfg(windows)` code can be type-checked and linted from a Linux host through the gnu target.

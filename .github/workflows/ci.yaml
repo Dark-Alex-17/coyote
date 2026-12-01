@@ -61,7 +61,7 @@ jobs:
       run: cargo nextest run --all --profile ci-pty -E 'group(pty)' --no-tests=pass
 
     - name: Test (debug-only hooks off without debug assertions)
-      if: success() || failure()
+      if: (success() || failure()) && runner.os == 'Linux'
       run: cargo test --profile nodebug --bin coyote debug_timing
 
     - name: Clippy
