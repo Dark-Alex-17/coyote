@@ -425,38 +425,40 @@ impl ComposerView<'_> {
     /// Repaints the cells of each placeholder naming a pasted image, on
     /// every text row in view, after the textarea has drawn and scrolled.
     /// A cell past the end of a row maps onto the next row's first
-    /// character, so only cells before the row's end are painted.
+    /// character, so only cells before the row's end are painted. Only the
+    /// lines in view are searched, so a long draft costs no more per draw.
     fn paint_placeholders(&self, inner: Rect, buf: &mut Buffer) {
         let textarea = &self.composer.textarea;
         let lines = textarea.lines();
-        let placeholders: Vec<(usize, Range<usize>)> = lines
-            .iter()
-            .enumerate()
-            .flat_map(|(row, line)| {
-                recorded_placeholder_indices(line, self.pasted).map(move |(span, _)| {
-                    let chars = |at: usize| line[..at].chars().count();
-                    (row, chars(span.start)..chars(span.end))
-                })
-            })
-            .collect();
-        if placeholders.is_empty() {
-            return;
-        }
         let (top_row, top_col) = textarea.scroll_offset();
-        let rows = wrapped_rows(lines, inner.width, None);
+        let mut previous_start = None;
+        let mut named: Option<(usize, Vec<Range<usize>>)> = None;
         for y in 0..inner.height {
             let row = usize::from(top_row) + usize::from(y);
-            if row >= rows {
+            // A row past the draft's last clamps onto that last row, as in
+            // `paint_markdown`.
+            let start = textarea.screen_to_data(row, usize::from(top_col));
+            if previous_start == Some(start) {
                 break;
             }
+            previous_start = Some(start);
+            let DataCursor(line, _) = start;
+            if named.as_ref().is_none_or(|(at, _)| *at != line) {
+                let text = &lines[line];
+                let chars = |at: usize| text[..at].chars().count();
+                let spans = recorded_placeholder_indices(text, self.pasted)
+                    .map(|(span, _)| chars(span.start)..chars(span.end))
+                    .collect();
+                named = Some((line, spans));
+            }
+            let Some((_, spans)) = named.as_ref().filter(|(_, spans)| !spans.is_empty()) else {
+                continue;
+            };
             let row_end = textarea.screen_to_data(row, usize::MAX).1;
             for x in 0..inner.width {
-                let DataCursor(line, at) =
+                let DataCursor(at_line, at) =
                     textarea.screen_to_data(row, usize::from(top_col) + usize::from(x));
-                let named = placeholders
-                    .iter()
-                    .any(|(row, chars)| *row == line && chars.contains(&at));
-                if at < row_end && named {
+                if at_line == line && at < row_end && spans.iter().any(|span| span.contains(&at)) {
                     buf[(inner.x + x, inner.y + y)].set_style(self.theme.image_placeholder);
                 }
             }
@@ -488,6 +490,7 @@ impl ComposerView<'_> {
             |at: (usize, usize)| selection.is_some_and(|(start, end)| start <= at && at < end);
         let DataCursor(cursor_line, cursor_at) = textarea.cursor();
         let mut previous_start = None;
+        let mut narrow_line = None;
         for y in 0..inner.height {
             let row = usize::from(top_row) + usize::from(y);
             // A row past the draft's last clamps onto that last row, and
@@ -505,9 +508,19 @@ impl ComposerView<'_> {
                 marks.push(line_marks(source, in_fence));
                 in_fence ^= is_fence(source);
             }
+            if (line == 0 && self.command.is_some()) || marks[line - first].is_empty() {
+                continue;
+            }
             // Each lookup walks the row from its start, so a line whose
             // characters are all one cell wide steps along instead.
-            let narrow = lines[line].is_ascii() && !lines[line].contains('\t');
+            let narrow = match narrow_line {
+                Some((at, narrow)) if at == line => narrow,
+                _ => {
+                    let narrow = lines[line].is_ascii() && !lines[line].contains('\t');
+                    narrow_line = Some((line, narrow));
+                    narrow
+                }
+            };
             let row_end = textarea.screen_to_data(row, usize::MAX).1;
             for x in 0..inner.width {
                 let at = if narrow {
@@ -517,11 +530,7 @@ impl ComposerView<'_> {
                         .screen_to_data(row, usize::from(top_col) + usize::from(x))
                         .1
                 };
-                if at >= row_end
-                    || (line == 0 && self.command.is_some())
-                    || selected((line, at))
-                    || (line, at) == (cursor_line, cursor_at)
-                {
+                if at >= row_end || selected((line, at)) || (line, at) == (cursor_line, cursor_at) {
                     continue;
                 }
                 if let Some(mark) = marks[line - first].get(at).copied().flatten() {
@@ -1258,48 +1267,61 @@ mod tests {
         );
     }
 
-    /// The markdown pass tokenizes only the lines in view plus one scan
-    /// of the line starts above them, so on a long draft it fits inside
-    /// the scheduler's shortest gap between two draws. The draft sits at
-    /// its end, the most lines above the view, and at its start. A
-    /// single line of about 200 KB, a pasted blob, fits as well. The
-    /// fastest of twenty passes is taken, so a busy test machine does not
-    /// fail it.
-    #[test]
-    fn the_markdown_pass_on_a_two_thousand_line_draft_fits_in_a_frame() {
-        let line = "- some **bold** text with `code` and a [link](https://example.com)";
-        let blob = line.repeat(200 * 1024 / line.len());
+    const MARKED_LINE: &str = "- some **bold** text with `code` and a [link](https://example.com)";
+
+    /// Draws the whole composer over `draft` with one pasted image named
+    /// at its end, markdown on, with the cursor at the draft's end and
+    /// then at its start, and checks each draw fits inside the
+    /// scheduler's shortest gap between two draws. The fastest of twenty
+    /// draws is taken, so a busy test machine does not fail it.
+    fn assert_the_composer_draws_in_a_frame(draft: &str) {
         let mut composer = Composer::new(CommandPrefix::Dot);
         let theme = Theme::fallback(false);
         let area = Rect::new(0, 0, 80, MAX_ROWS + RULE_ROWS);
-        let inner = Rect::new(0, 1, 80, MAX_ROWS);
-        for (name, draft) in [("lines", vec![line; 2000].join("\n")), ("blob", blob)] {
-            composer.set_text(&draft);
-            for motion in [CursorMove::Bottom, CursorMove::Top] {
-                composer.textarea.move_cursor(motion);
-                let mut buf = render_markdown_in(&composer, area, false, true);
-                let view = composer.view(
-                    CommandPrefix::Dot,
-                    &[],
-                    &theme,
-                    false,
-                    ComposerState::Working,
-                    None,
-                );
-                let view = view.markdown(true);
-                let fastest = (0..20)
-                    .map(|_| {
-                        let started = std::time::Instant::now();
-                        view.paint_markdown(inner, &mut buf);
-                        started.elapsed()
-                    })
-                    .min()
-                    .unwrap();
-                assert!(
-                    fastest < crate::tui::events::MIN_FRAME_INTERVAL,
-                    "{name}, {motion:?}: the pass took {fastest:?}"
-                );
-            }
+        let mut buf = Buffer::empty(area);
+        composer.set_text(&format!("{draft} [Image #1]"));
+        for motion in [CursorMove::Bottom, CursorMove::Top] {
+            composer.textarea.move_cursor(motion);
+            let fastest = (0..20)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    composer
+                        .view(
+                            CommandPrefix::Dot,
+                            &[],
+                            &theme,
+                            false,
+                            ComposerState::Working,
+                            None,
+                        )
+                        .pasted_images(1)
+                        .markdown(true)
+                        .render(area, &mut buf);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
+            assert!(
+                fastest < crate::tui::events::MIN_FRAME_INTERVAL,
+                "{motion:?}: the draw took {fastest:?}"
+            );
         }
+    }
+
+    /// The markdown pass tokenizes only the lines in view plus one scan
+    /// of the line starts above them, so a long draft under a command
+    /// line still draws in a frame.
+    #[test]
+    fn a_two_thousand_line_draft_draws_in_a_frame() {
+        let draft = format!(".info\n{}", vec![MARKED_LINE; 2000].join("\n"));
+        assert_the_composer_draws_in_a_frame(&draft);
+    }
+
+    /// A line past the marking limit, such as a pasted blob, is left
+    /// unmarked, so a single line of about 200 KB still draws in a frame.
+    #[test]
+    fn a_two_hundred_kilobyte_line_draws_in_a_frame() {
+        let blob = MARKED_LINE.repeat(200 * 1024 / MARKED_LINE.len());
+        assert_the_composer_draws_in_a_frame(&blob);
     }
 }
