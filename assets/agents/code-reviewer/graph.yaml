@@ -444,13 +444,6 @@ nodes:
           the consuming repo + file:line as evidence in the description;
         - repo-level linter residue that maps to no single file → a finding under the
           owning surface (severity per the linter's own level; buf breaking = 🔴).
-      - **Anchor every finding you can in the diff.** `file` is a changed file of this
-        diff, relative to the checkout, and `lines` is a range inside or next to a changed
-        hunk, copied from the domain report. Never invent or widen a line range. A finding
-        about code outside the diff (a caller or consumer the change breaks, missing code,
-        an unchanged twin) is legitimate: keep it, citing the location it is about. A
-        script notes each finding that does not anchor for the verifier and lists it under
-        "Not anchored in the diff"; it never drops one. Generated files are not reviewed.
       - **Prior-art and incident notes are context, not requirements.** An incident, alert
         or prior-PR note from the operational-history lane never becomes a "guard that must
         remain intact", a finding or an attention flag on its own; it does only when the
