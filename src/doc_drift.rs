@@ -8064,7 +8064,6 @@ mod mesh_docs {
 
     #[test]
     fn every_staged_path_example_names_the_peer_directory_by_the_full_destination_hash() {
-        let Some(wiki) = wiki_dir() else { return };
         let short = format!(
             "inbox/<instance id>/5e6f7a8b/ci.log\n\
              inbox/<instance id>/5e6f7a8b\u{2026}/ci.log\n\
@@ -8088,6 +8087,7 @@ mod mesh_docs {
             "a full hash or a placeholder is not a short peer directory: {control:?}"
         );
 
+        let Some(wiki) = wiki_dir() else { return };
         let mut pages = mesh_pages(&wiki);
         pages.push(repo_root().join("README.md"));
         let hits: Vec<String> = pages
@@ -8112,7 +8112,6 @@ mod mesh_docs {
     /// `.mesh messaging inbox` example) so the check never passes vacuously.
     #[test]
     fn the_peer_directory_scan_judges_each_literal_and_reads_crlf_alike() {
-        let Some(wiki) = wiki_dir() else { return };
         let full = "5e6f7a8b".repeat(4);
         let thirty_one = &full[..31];
         let text = format!(
@@ -8155,6 +8154,7 @@ mod mesh_docs {
         crlf_hits.sort();
         assert_eq!(crlf_hits, hits);
 
+        let Some(wiki) = wiki_dir() else { return };
         // The real wiki carries a literal, full-hash staged path example, so the lint judges
         // at least one concrete example rather than only placeholders.
         let markers = ["inbox/<instance id>/", "inbox/<instance_id>/"];
@@ -8242,7 +8242,6 @@ mod mesh_docs {
     /// `inbox_dir` paragraph), so that marker is not a dead branch.
     #[test]
     fn every_root_spelling_and_segment_terminator_judges_the_peer_segment_alike() {
-        let Some(wiki) = wiki_dir() else { return };
         let full = "5e6f7a8b".repeat(4);
         let roots = [
             "inbox/<instance id>/",
@@ -8317,6 +8316,7 @@ mod mesh_docs {
             ]
         );
 
+        let Some(wiki) = wiki_dir() else { return };
         // The wiki really uses the `<inbox_dir>/<instance id>/` spelling in a scanned page, so
         // that marker is exercised by the lint rather than only by this fixture.
         let inbox_dir_examples: Vec<String> = mesh_pages(&wiki)
@@ -8486,7 +8486,6 @@ mod mesh_docs {
     /// rows and the Configuration page's yaml line.
     #[test]
     fn every_ttl_hours_twin_counts_from_the_last_written_exchange() {
-        let Some(wiki) = wiki_dir() else { return };
         const WORDING: &str = "after its last written exchange";
 
         let yaml_line = |label: &str, text: &str| -> String {
@@ -8501,8 +8500,14 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("{label} has no `{head}` row"))
                 .to_string()
         };
+        let says_the_wording = |label: &str, text: &str| {
+            assert!(
+                text.contains(WORDING),
+                "{label} does not say `{WORDING}`: {text}"
+            );
+        };
 
-        let twins = [
+        let repo_twins = [
             (
                 "assets/config-template.yaml",
                 yaml_line(
@@ -8518,6 +8523,21 @@ mod mesh_docs {
                 ),
             ),
             (
+                "README.md table",
+                table_row(
+                    "README.md",
+                    &read(repo_root().join("README.md")),
+                    "| `mesh.envoy_memory.ttl_hours`",
+                ),
+            ),
+        ];
+        for (label, text) in &repo_twins {
+            says_the_wording(label, text);
+        }
+
+        let Some(wiki) = wiki_dir() else { return };
+        let wiki_twins = [
+            (
                 "Mesh-Configuration.md yaml",
                 yaml_line(
                     "Mesh-Configuration.md",
@@ -8532,20 +8552,9 @@ mod mesh_docs {
                     "| `envoy_memory.ttl_hours`",
                 ),
             ),
-            (
-                "README.md table",
-                table_row(
-                    "README.md",
-                    &read(repo_root().join("README.md")),
-                    "| `mesh.envoy_memory.ttl_hours`",
-                ),
-            ),
         ];
-        for (label, text) in &twins {
-            assert!(
-                text.contains(WORDING),
-                "{label} does not say `{WORDING}`: {text}"
-            );
+        for (label, text) in &wiki_twins {
+            says_the_wording(label, text);
         }
     }
 
@@ -8955,8 +8964,6 @@ mod mesh_docs {
     /// comments that say they never lower a deadline.
     #[test]
     fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enforces() {
-        let Some(wiki) = wiki_dir() else { return };
-        let page = read(wiki.join("Mesh-Configuration.md"));
         let template = read(repo_root().join("assets/config-template.yaml"));
         let example = read(repo_root().join("config.example.yaml"));
         let readme = read(repo_root().join("README.md"));
@@ -8973,43 +8980,45 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("README.md has no `mesh.{key}` row"))
                 .to_string()
         };
-        let wiki_row = |key: &str| -> String {
-            page.lines()
-                .find(|line| line.starts_with(&format!("| `{key}`")))
-                .unwrap_or_else(|| panic!("Mesh-Configuration.md has no `{key}` table row"))
-                .to_string()
+        let unlimited_comment = |label: &str, key: &str, line: String| {
+            assert!(
+                line.ends_with("0 = unlimited)"),
+                "{label}'s `{key}` comment does not end with `0 = unlimited)`: {line}"
+            );
         };
-
-        for key in [
+        let unlimited_row = |label: &str, key: &str, row: String| {
+            assert!(
+                row.contains("`0` = unlimited"),
+                "{label}'s `{key}` row does not say `0` = unlimited: {row}"
+            );
+        };
+        let null_timer = |label: &str, key: &str, line: String| {
+            let comment = comment_text(&line);
+            assert!(
+                line.trim_start().starts_with(&format!("{key}: null ")),
+                "{label} does not document `{key}: null`: {line}"
+            );
+            assert!(comment.contains("never lowers"), "{label}: {line}");
+        };
+        let budget_keys = [
             "peer_max_concurrent",
             "peer_max_messages_per_hour",
             "peer_max_tokens_per_hour",
-        ] {
-            for (label, line) in [
-                (
-                    "Mesh-Configuration.md",
-                    yaml_line("Mesh-Configuration.md", &page, key),
-                ),
-                (
-                    "assets/config-template.yaml",
-                    yaml_line("template", &template, key),
-                ),
-                ("config.example.yaml", yaml_line("example", &example, key)),
-            ] {
-                assert!(
-                    line.ends_with("0 = unlimited)"),
-                    "{label}'s `{key}` comment does not end with `0 = unlimited)`: {line}"
-                );
-            }
-            for (label, row) in [
-                ("README.md", readme_row(key)),
-                ("Mesh-Configuration.md", wiki_row(key)),
-            ] {
-                assert!(
-                    row.contains("`0` = unlimited"),
-                    "{label}'s `{key}` row does not say `0` = unlimited: {row}"
-                );
-            }
+        ];
+        let timer_keys = ["request_timeout_secs", "link_timeout_secs"];
+
+        for key in budget_keys {
+            unlimited_comment(
+                "assets/config-template.yaml",
+                key,
+                yaml_line("template", &template, key),
+            );
+            unlimited_comment(
+                "config.example.yaml",
+                key,
+                yaml_line("example", &example, key),
+            );
+            unlimited_row("README.md", key, readme_row(key));
         }
         for (label, line) in [
             (
@@ -9027,33 +9036,48 @@ mod mesh_docs {
                 "{label}'s knock_retention_hours no longer says must be 1 or more: {line}"
             );
         }
+        let sweep = const_secs("src/function/mesh.rs", "STATUS_REQUEST_TIMEOUT");
+        for key in timer_keys {
+            null_timer(
+                "assets/config-template.yaml",
+                key,
+                yaml_line("template", &template, key),
+            );
+            null_timer(
+                "config.example.yaml",
+                key,
+                yaml_line("example", &example, key),
+            );
+            assert!(readme_row(key).contains("| `null`"), "{}", readme_row(key));
+        }
+
+        let Some(wiki) = wiki_dir() else { return };
+        let page = read(wiki.join("Mesh-Configuration.md"));
+        let wiki_row = |key: &str| -> String {
+            page.lines()
+                .find(|line| line.starts_with(&format!("| `{key}`")))
+                .unwrap_or_else(|| panic!("Mesh-Configuration.md has no `{key}` table row"))
+                .to_string()
+        };
+        for key in budget_keys {
+            unlimited_comment(
+                "Mesh-Configuration.md",
+                key,
+                yaml_line("Mesh-Configuration.md", &page, key),
+            );
+            unlimited_row("Mesh-Configuration.md", key, wiki_row(key));
+        }
         assert!(
             wiki_row("knock_retention_hours").contains(">= 1"),
             "{}",
             wiki_row("knock_retention_hours")
         );
-
-        let sweep = const_secs("src/function/mesh.rs", "STATUS_REQUEST_TIMEOUT");
-        for key in ["request_timeout_secs", "link_timeout_secs"] {
-            for (label, line) in [
-                (
-                    "Mesh-Configuration.md",
-                    yaml_line("Mesh-Configuration.md", &page, key),
-                ),
-                (
-                    "assets/config-template.yaml",
-                    yaml_line("template", &template, key),
-                ),
-                ("config.example.yaml", yaml_line("example", &example, key)),
-            ] {
-                let comment = comment_text(&line);
-                assert!(
-                    line.trim_start().starts_with(&format!("{key}: null ")),
-                    "{label} does not document `{key}: null`: {line}"
-                );
-                assert!(comment.contains("never lowers"), "{label}: {line}");
-            }
-            assert!(readme_row(key).contains("| `null`"), "{}", readme_row(key));
+        for key in timer_keys {
+            null_timer(
+                "Mesh-Configuration.md",
+                key,
+                yaml_line("Mesh-Configuration.md", &page, key),
+            );
         }
 
         let heading = "\n## Timers\n";
@@ -9082,8 +9106,6 @@ mod mesh_docs {
     /// condition says when set.
     #[test]
     fn every_envoy_memory_key_is_documented_on_every_surface() {
-        let Some(wiki) = wiki_dir() else { return };
-        let page = read(wiki.join("Mesh-Configuration.md"));
         let template = read(repo_root().join("assets/config-template.yaml"));
         let example = read(repo_root().join("config.example.yaml"));
         let readme = read(repo_root().join("README.md"));
@@ -9107,7 +9129,6 @@ mod mesh_docs {
         };
         let template_block = block("assets/config-template.yaml", &template);
         let example_block = block("config.example.yaml", &example);
-        let page_block = block("Mesh-Configuration.md", &page);
         let yaml_line = |label: &str, block: &str, key: &str| -> String {
             commented_entry(
                 label,
@@ -9123,13 +9144,11 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("README.md has no `mesh.envoy_memory.{key}` row"))
                 .to_string()
         };
-        let wiki_row = |key: &str| -> String {
-            page.lines()
-                .find(|line| line.starts_with(&format!("| `envoy_memory.{key}`")))
-                .unwrap_or_else(|| {
-                    panic!("Mesh-Configuration.md has no `envoy_memory.{key}` table row")
-                })
-                .to_string()
+        let off_by_default = |label: &str, row: String| {
+            assert!(
+                row.contains("off by default"),
+                "{label}'s `envoy_memory.enabled` row does not say the memory is off by default: {row}"
+            );
         };
 
         let keys = [
@@ -9149,21 +9168,8 @@ mod mesh_docs {
                 template_line,
                 "config.example.yaml's `envoy_memory.{key}` line differs from the template"
             );
-            assert_eq!(
-                yaml_line("Mesh-Configuration.md", &page_block, key),
-                template_line,
-                "Mesh-Configuration.md's `envoy_memory.{key}` line differs from the template"
-            );
             if key == "enabled" {
-                for (label, row) in [
-                    ("README.md", readme_row(key)),
-                    ("Mesh-Configuration.md", wiki_row(key)),
-                ] {
-                    assert!(
-                        row.contains("off by default"),
-                        "{label}'s `envoy_memory.enabled` row does not say the memory is off by default: {row}"
-                    );
-                }
+                off_by_default("README.md", readme_row(key));
             } else {
                 assert!(
                     template_line.ends_with("must be 1 or more)"),
@@ -9174,6 +9180,30 @@ mod mesh_docs {
                     "{}",
                     readme_row(key)
                 );
+            }
+        }
+
+        let Some(wiki) = wiki_dir() else { return };
+        let page = read(wiki.join("Mesh-Configuration.md"));
+        let page_block = block("Mesh-Configuration.md", &page);
+        let wiki_row = |key: &str| -> String {
+            page.lines()
+                .find(|line| line.starts_with(&format!("| `envoy_memory.{key}`")))
+                .unwrap_or_else(|| {
+                    panic!("Mesh-Configuration.md has no `envoy_memory.{key}` table row")
+                })
+                .to_string()
+        };
+        for key in keys {
+            let template_line = yaml_line("assets/config-template.yaml", &template_block, key);
+            assert_eq!(
+                yaml_line("Mesh-Configuration.md", &page_block, key),
+                template_line,
+                "Mesh-Configuration.md's `envoy_memory.{key}` line differs from the template"
+            );
+            if key == "enabled" {
+                off_by_default("Mesh-Configuration.md", wiki_row(key));
+            } else {
                 assert_eq!(
                     table_cells(&wiki_row(key)).last().map(String::as_str),
                     Some(if key == "prune_unused_after_days" {
@@ -10220,13 +10250,13 @@ mod mesh_docs {
     /// is one text on the Mesh and Deployment pages.
     #[test]
     fn the_decision_tree_is_byte_identical_on_the_mesh_and_deployment_pages() {
-        let Some(wiki) = wiki_dir() else { return };
         let fixture = "intro\n**Which setup?** lead\n1. one\n\nconfigured in rnsd and\nreached through the local rnsd.\nAll of it is elsewhere.\n";
         assert_eq!(
             decision_tree("fixture", fixture),
             "**Which setup?** lead\n1. one\n\nconfigured in rnsd and\nreached through the local rnsd.",
             "decision_tree does not stop at the first `reached through the local rnsd.` line"
         );
+        let Some(wiki) = wiki_dir() else { return };
         let mesh = decision_tree("Mesh.md", &read(wiki.join("Mesh.md")));
         let deployment =
             decision_tree("Mesh-Deployment.md", &read(wiki.join("Mesh-Deployment.md")));
@@ -11156,7 +11186,6 @@ mod mesh_docs {
 
     #[test]
     fn every_mesh_doc_prose_line_is_ascii() {
-        let Some(wiki) = wiki_dir() else { return };
         let dash = char::from_u32(0x2014).expect("an em dash");
         let fixture = format!(
             "plain prose\n```\nfenced {dash}\n```\nspan `{dash}` only\nprose {dash} here\n~~~\n{dash}\n~~~\n"
@@ -11173,6 +11202,7 @@ mod mesh_docs {
             "a clean fixture is not a hit: {control:?}"
         );
 
+        let Some(wiki) = wiki_dir() else { return };
         let hits = non_ascii_hits(&mesh_doc_prose(&wiki));
         assert!(hits.is_empty(), "{}", hits.join("\n"));
     }
@@ -11181,7 +11211,6 @@ mod mesh_docs {
     /// never trips on this test's own text.
     #[test]
     fn no_mesh_doc_prose_spells_planning_vocabulary() {
-        let Some(wiki) = wiki_dir() else { return };
         let needles = [
             ["bake", "-off"].concat(),
             ["bake", " off"].concat(),
@@ -11219,6 +11248,7 @@ mod mesh_docs {
             "only the prose line outside fences and spans is a hit"
         );
 
+        let Some(wiki) = wiki_dir() else { return };
         let hits = vocabulary_hits(&mesh_doc_prose(&wiki), &needles, &numbered);
         assert!(hits.is_empty(), "{}", hits.join("\n"));
     }
@@ -12094,6 +12124,17 @@ mod mesh_docs {
             collect.contains("\"asked_by_another_session\""),
             "mesh__collect's refusal kind moved:\n{collect}"
         );
+        for twin in [
+            "README.md",
+            "config.example.yaml",
+            "assets/config-template.yaml",
+        ] {
+            let text = flat(&read(repo_root().join(twin)));
+            assert!(
+                text.contains("per (sender identity, sending destination, thread)"),
+                "{twin} does not key the envoy memory by the sending destination"
+            );
+        }
 
         let Some(wiki) = wiki_dir() else { return };
         let page = read(wiki.join("Mesh.md"));
@@ -12138,17 +12179,6 @@ mod mesh_docs {
             assert!(
                 configuration.contains(needle),
                 "Mesh-Configuration.md does not say {needle:?}"
-            );
-        }
-        for twin in [
-            "README.md",
-            "config.example.yaml",
-            "assets/config-template.yaml",
-        ] {
-            let text = flat(&read(repo_root().join(twin)));
-            assert!(
-                text.contains("per (sender identity, sending destination, thread)"),
-                "{twin} does not key the envoy memory by the sending destination"
             );
         }
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
@@ -13471,19 +13501,24 @@ mod mesh_docs {
     /// in session words.
     #[test]
     fn the_untrusted_fetch_and_send_tails_on_the_wiki_are_the_ones_the_repl_prints() {
-        let Some(wiki) = wiki_dir() else { return };
-        for (name, pages) in [
+        let tails = [
             (
                 "FETCH_REFUSAL_TAIL",
                 &["Mesh-Commands.md", "Mesh-File-Sharing.md"][..],
             ),
             ("MESSAGE_REFUSAL_TAIL", &["Mesh-Commands.md"][..]),
-        ] {
+        ];
+        for (name, _) in tails {
             let tail = const_str("src/repl/mesh.rs", name);
             assert!(
                 !tail.contains("this node") && !tail.contains("destination"),
                 "{name} speaks of nodes or destinations: {tail:?}"
             );
+        }
+
+        let Some(wiki) = wiki_dir() else { return };
+        for (name, pages) in tails {
+            let tail = const_str("src/repl/mesh.rs", name);
             for page in pages {
                 let text = read(wiki.join(page));
                 assert!(
