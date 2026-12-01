@@ -4118,22 +4118,15 @@ mod tests {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh");
-        let production = source_scan::module_files(&mesh, "shares")
-            .iter()
-            .flat_map(|path| source_scan::production_code(path))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let production = source_scan::module_text(&mesh, "shares");
 
         assert!(
             production.contains("impl ShareSet"),
             "the scan does not reach the ShareSet implementation"
         );
-        for needle in [
-            ["current", "_dir"].concat(),
-            ["workspace_config", "_dir()"].concat(),
-        ] {
+        for needle in ["current_dir", "workspace_config_dir()"] {
             assert!(
-                !production.contains(&needle),
+                !production.contains(needle),
                 "production code uses {needle}"
             );
         }

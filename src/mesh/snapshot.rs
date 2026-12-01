@@ -294,27 +294,10 @@ mod tests {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh");
-        let production = source_scan::module_files(&mesh, "snapshot")
-            .iter()
-            .flat_map(|path| source_scan::production_code(path))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let production = source_scan::module_text(&mesh, "snapshot");
         let header = "pub(crate) struct MeshSnapshot {";
         let open = production.find(header).expect("MeshSnapshot is defined") + header.len() - 1;
-        let mut depth = 0usize;
-        let close = production[open..]
-            .char_indices()
-            .find(|&(_, c)| {
-                match c {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-                depth == 0
-            })
-            .map(|(at, _)| open + at)
-            .expect("the struct body closes");
-        let body = &production[open..close];
+        let body = source_scan::braced_body(&production, open).expect("the struct body closes");
         assert!(
             body.contains("captured_at"),
             "the scan does not reach the MeshSnapshot fields"

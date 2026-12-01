@@ -1497,17 +1497,6 @@ pub(crate) fn rust_sources() -> Vec<PathBuf> {
     sources
 }
 
-/// Whether `path` is in this test-only directory, `src/mesh/test_support`, which a scan
-/// of production code over `rust_sources` skips.
-pub(crate) fn is_test_support_path(path: &Path) -> bool {
-    path.starts_with(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("mesh")
-            .join("test_support"),
-    )
-}
-
 /// A source file with its line endings normalised to `\n`, so the marker searches
 /// the scanning tests do (`"#[cfg(test)]\nmod tests"` and the like) hold on a CRLF
 /// checkout as well.

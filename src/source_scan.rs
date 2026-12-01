@@ -71,7 +71,7 @@ pub(crate) fn production_code(path: &Path) -> Vec<String> {
     if is_test_file(path) {
         return vec![String::new(); source.lines().count()];
     }
-    production_from(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    production_from(&source, Comments::Drop).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 /// `source` line for line, so line numbers hold, with comments removed, raw strings read
@@ -79,13 +79,28 @@ pub(crate) fn production_code(path: &Path) -> Vec<String> {
 /// gating attribute through the line of its closing brace or `;`. A test module whose
 /// closing brace is missing is a scanner fault, so it panics rather than scanning a guess.
 pub(crate) fn production_lines(source: &str) -> Vec<String> {
-    production_from(source).unwrap_or_else(|e| panic!("{e}"))
+    production_from(source, Comments::Drop).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn production_from(source: &str) -> Result<Vec<String>, String> {
+/// `production_lines` with the doc comments (`///`, `//!`, `/** */`, `/*! */`) kept in
+/// place, for a scan that holds rendered text to a rule: rustdoc and `clap` help are
+/// read by a user, a plain comment is not.
+/// A kept doc comment is copied verbatim, its quotes and raw strings not tokenized, so the
+/// output is for line scans only, never for `braced_body`, `attributes_start` or the
+/// function finders.
+pub(crate) fn production_lines_with_docs(source: &str) -> Vec<String> {
+    production_from(source, Comments::KeepDocs).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn production_from(source: &str, comments: Comments) -> Result<Vec<String>, String> {
     let code = rewrite(source, Comments::Drop);
-    let mut lines: Vec<String> = code.lines().map(str::to_string).collect();
-    for module in test_modules(&code)? {
+    let modules = test_modules(&code)?;
+    let text = match comments {
+        Comments::Drop => code,
+        kept => rewrite(source, kept),
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for module in modules {
         for line in &mut lines[module.lines] {
             line.clear();
         }
@@ -183,15 +198,38 @@ pub(crate) fn module_files(dir: &Path, name: &str) -> Vec<PathBuf> {
     files
 }
 
+/// The production code of every file of the module `name` declared in `dir`, in
+/// `module_files` order, each beside its path for a failure message.
+pub(crate) fn module_code(dir: &Path, name: &str) -> Vec<(PathBuf, Vec<String>)> {
+    module_files(dir, name)
+        .into_iter()
+        .map(|path| {
+            let lines = production_code(&path);
+            (path, lines)
+        })
+        .collect()
+}
+
+/// `module_code` as one text, its files joined in order, for a scan that finds or counts
+/// a needle anywhere in the module.
+pub(crate) fn module_text(dir: &Path, name: &str) -> String {
+    module_code(dir, name)
+        .into_iter()
+        .flat_map(|(_, lines)| lines)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The one `fn name` with a body in the production code under `roots`. A name defined in
 /// several places is an error listing every candidate as `path:line`, so the caller
-/// narrows `roots` rather than scanning the wrong definition.
+/// narrows `roots` rather than scanning the wrong definition. The error prints each path
+/// as `crate_relative` does.
 pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, String> {
     let mut found = function_definitions_named(name, roots);
     let shown_roots = || {
         roots
             .iter()
-            .map(|root| root.display().to_string())
+            .map(|root| crate_relative(root))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -206,10 +244,28 @@ pub(crate) fn functions_named(name: &str, roots: &[&Path]) -> Result<Function, S
             shown_roots(),
             found
                 .iter()
-                .map(|function| format!("{}:{}", function.path.display(), function.line))
+                .map(|function| format!("{}:{}", crate_relative(&function.path), function.line))
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
+    }
+}
+
+/// `path` relative to this crate's root, `/`-joined, as a failure message prints it. A
+/// path outside the crate is printed whole.
+pub(crate) fn crate_relative(path: &Path) -> String {
+    relative_to(Path::new(env!("CARGO_MANIFEST_DIR")), path)
+}
+
+/// `path` relative to `root`, `/`-joined. A path outside `root` is printed whole.
+pub(crate) fn relative_to(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(relative) => relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => path.display().to_string(),
     }
 }
 
@@ -262,12 +318,13 @@ fn read(path: &Path) -> String {
 /// The text of comment-free `code` from the `{` at `open` through its closing `}`,
 /// skipping braces inside string and char literals. Raw strings must already be plain, as
 /// the `code` reader and `production_lines` leave them. `None` when `open` is not a `{` or
-/// the brace never closes.
+/// is one inside a literal, or the brace never closes.
 pub(crate) fn braced_body(code: &str, open: usize) -> Option<&str> {
-    if code.as_bytes().get(open) != Some(&b'{') {
+    let literal = literal_mask(code);
+    if code.as_bytes().get(open) != Some(&b'{') || literal[open] {
         return None;
     }
-    let close = closing(code.as_bytes(), &literal_mask(code), open, (b'{', b'}'))?;
+    let close = closing(code.as_bytes(), &literal, open, (b'{', b'}'))?;
     Some(&code[open..=close])
 }
 
@@ -295,20 +352,22 @@ fn declaring_file(path: &Path) -> Option<(PathBuf, String)> {
 #[derive(Clone, Copy, PartialEq)]
 enum Comments {
     Keep,
+    KeepDocs,
     Drop,
 }
 
 /// `source` with raw strings made plain (see `plain_strings`) and, under `Comments::Drop`,
-/// every comment removed but its line breaks. String and char literals are tracked across
-/// lines so a `//` or `/*` inside one is not a comment.
+/// every comment removed but its line breaks, or under `Comments::KeepDocs` every comment
+/// but a doc comment. String and char literals are tracked across lines so a `//` or `/*`
+/// inside one is not a comment.
 fn rewrite(source: &str, comments: Comments) -> String {
     enum State {
         Code,
         Str,
         RawStr(usize),
-        Block(usize),
+        Block(usize, bool),
     }
-    let keep = comments == Comments::Keep;
+    let keeps = |doc: bool| comments == Comments::Keep || (doc && comments == Comments::KeepDocs);
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut state = State::Code;
@@ -320,15 +379,20 @@ fn rewrite(source: &str, comments: Comments) -> String {
                 let rest = &bytes[at..];
                 if rest.starts_with(b"//") {
                     let end = at + rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
-                    if keep {
+                    let doc = rest.starts_with(b"//!")
+                        || (rest.starts_with(b"///") && !rest.starts_with(b"////"));
+                    if keeps(doc) {
                         out.extend_from_slice(&bytes[at..end]);
                     }
                     at = end;
                 } else if rest.starts_with(b"/*") {
+                    let doc = rest.starts_with(b"/*!")
+                        || (rest.starts_with(b"/**") && !matches!(rest.get(3), Some(b'*' | b'/')));
+                    let keep = keeps(doc);
                     if keep {
                         out.extend_from_slice(b"/*");
                     }
-                    state = State::Block(1);
+                    state = State::Block(1, keep);
                     at += 2;
                 } else if byte == b'"' {
                     out.push(byte);
@@ -379,16 +443,16 @@ fn rewrite(source: &str, comments: Comments) -> String {
                     at += 1;
                 }
             }
-            State::Block(depth) => {
+            State::Block(depth, keep) => {
                 let rest = &bytes[at..];
                 let step = if rest.starts_with(b"/*") {
-                    state = State::Block(depth + 1);
+                    state = State::Block(depth + 1, keep);
                     2
                 } else if rest.starts_with(b"*/") {
                     state = if depth == 1 {
                         State::Code
                     } else {
-                        State::Block(depth - 1)
+                        State::Block(depth - 1, keep)
                     };
                     2
                 } else {
@@ -478,7 +542,8 @@ fn literal_mask(code: &str) -> Vec<bool> {
     mask
 }
 
-/// The index of the `pair.1` closing the `pair.0` at `open`, outside literals.
+/// The index of the `pair.1` closing the `pair.0` at `open`, outside literals. `None` when
+/// it never closes, or a `pair.1` comes before any `pair.0`.
 fn closing(bytes: &[u8], literal: &[bool], open: usize, pair: (u8, u8)) -> Option<usize> {
     let mut depth = 0usize;
     for at in open..bytes.len() {
@@ -488,7 +553,7 @@ fn closing(bytes: &[u8], literal: &[bool], open: usize, pair: (u8, u8)) -> Optio
         if bytes[at] == pair.0 {
             depth += 1;
         } else if bytes[at] == pair.1 {
-            depth -= 1;
+            depth = depth.checked_sub(1)?;
             if depth == 0 {
                 return Some(at);
             }
@@ -497,7 +562,8 @@ fn closing(bytes: &[u8], literal: &[bool], open: usize, pair: (u8, u8)) -> Optio
     None
 }
 
-/// The index of the `pair.0` opening the `pair.1` at `close`, outside literals.
+/// The index of the `pair.0` opening the `pair.1` at `close`, outside literals. `None`
+/// when it never opens, or the walk back meets a `pair.0` before any `pair.1`.
 fn opening(bytes: &[u8], literal: &[bool], close: usize, pair: (u8, u8)) -> Option<usize> {
     let mut depth = 0usize;
     for at in (0..=close).rev() {
@@ -507,7 +573,7 @@ fn opening(bytes: &[u8], literal: &[bool], close: usize, pair: (u8, u8)) -> Opti
         if bytes[at] == pair.1 {
             depth += 1;
         } else if bytes[at] == pair.0 {
-            depth -= 1;
+            depth = depth.checked_sub(1)?;
             if depth == 0 {
                 return Some(at);
             }
@@ -1339,6 +1405,101 @@ mod tests {
     }
 
     #[test]
+    fn braced_body_refuses_a_brace_inside_a_literal_and_never_underflows() {
+        let in_string = "let s = \"{\"; }";
+        assert_eq!(braced_body(in_string, in_string.find('{').unwrap()), None);
+        let in_string_then_block = "let s = \"{\"; { }";
+        assert_eq!(
+            braced_body(
+                in_string_then_block,
+                in_string_then_block.find('{').unwrap()
+            ),
+            None
+        );
+        let in_char = "let c = '{'; }";
+        assert_eq!(braced_body(in_char, in_char.find('{').unwrap()), None);
+        assert_eq!(braced_body("} {", 0), None);
+        let unbalanced = b"} {";
+        let literal = [false; 3];
+        assert_eq!(closing(unbalanced, &literal, 0, (b'{', b'}')), None);
+        assert_eq!(opening(b"[ ]", &literal, 0, (b'[', b']')), None);
+    }
+
+    #[test]
+    fn production_lines_with_docs_keep_doc_comments_outside_test_modules() {
+        let source = lines(&[
+            "/// outer doc",
+            "//! inner doc",
+            "// plain",
+            "//// four slashes",
+            "fn a() {} /// trailing doc",
+            "/** block doc */ /*! inner block */ /* plain */ /**/ /*** stars */",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    /// doc in a test module",
+            "}",
+        ]);
+        assert_eq!(
+            production_lines_with_docs(&source),
+            [
+                "/// outer doc",
+                "//! inner doc",
+                "",
+                "",
+                "fn a() {} /// trailing doc",
+                "/** block doc */ /*! inner block */   ",
+                "",
+                "",
+                "",
+                "",
+            ]
+        );
+        assert_eq!(
+            production_lines(&source)
+                .iter()
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>(),
+            ["fn a() {} "]
+        );
+    }
+
+    #[test]
+    fn module_code_reads_every_file_of_the_module_as_production_code() {
+        let tmp = TempDir::new("source-scan-module-code");
+        let src = tmp.path.join("src");
+        tree(
+            &src,
+            &[
+                (
+                    "m.rs",
+                    "mod part;\nfn kept() {} // gone\n#[cfg(test)]\nmod tests {\n    fn hidden() {}\n}\n",
+                ),
+                ("m/part.rs", "fn moved() {}\n"),
+                ("other.rs", "fn other() {}\n"),
+            ],
+        );
+        assert_eq!(
+            module_code(&src, "m"),
+            [
+                (
+                    src.join("m.rs"),
+                    ["mod part;", "fn kept() {} ", "", "", "", ""]
+                        .map(String::from)
+                        .to_vec()
+                ),
+                (
+                    src.join("m").join("part.rs"),
+                    vec!["fn moved() {}".to_string()]
+                ),
+            ]
+        );
+        assert_eq!(
+            module_text(&src, "m"),
+            "mod part;\nfn kept() {} \n\n\n\n\nfn moved() {}"
+        );
+    }
+
+    #[test]
     fn a_file_declared_under_a_test_gate_is_test_code_with_everything_below_it() {
         let tmp = TempDir::new("source-scan-test-files");
         let root = tmp.path.as_path();
@@ -1484,6 +1645,25 @@ mod tests {
         let real = functions_named("without_verbatim_disk", &[&crate_path("src/mesh")])
             .expect("defined once under src/mesh");
         assert!(real.path.ends_with("src/mesh/mod.rs"), "{real:?}");
+    }
+
+    #[test]
+    fn crate_relative_paths_are_slash_joined_and_outside_paths_print_whole() {
+        assert_eq!(
+            crate_relative(&crate_path("src").join("mesh").join("node.rs")),
+            "src/mesh/node.rs"
+        );
+        let outside = std::env::temp_dir().join("elsewhere.rs");
+        assert_eq!(crate_relative(&outside), outside.display().to_string());
+        assert_eq!(
+            relative_to(&outside, &outside.join("a").join("b.rs")),
+            "a/b.rs"
+        );
+        let error = functions_named("absent", &[&crate_path("src/mesh")]).unwrap_err();
+        assert_eq!(
+            error,
+            "no `fn absent` in the production code under src/mesh"
+        );
     }
 
     #[test]
