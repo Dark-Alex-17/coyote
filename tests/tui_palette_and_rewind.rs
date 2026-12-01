@@ -4440,16 +4440,10 @@ mod zombie_hold_editor_parity_and_creation_barriers {
     use super::common::tui_harness::*;
     use serial_test::serial;
 
-    /// Quit from a composer that may hold a draft: Ctrl+C clears a draft (or
-    /// quits an idle empty composer); Ctrl+D follows if still up.
+    /// [`quit_clearing_any_draft`], then checks the terminal came back and
+    /// nothing panicked on the way.
     fn quit_clearing_any_draft_and_check(pty: &mut Pty) -> String {
-        pty.send(CTRL_C).unwrap();
-        let after = pty.read_for(HOTKEY_GAP);
-        if !after.contains("tty-probe-done") {
-            pty.send(CTRL_D).unwrap();
-        }
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
-        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+        let transcript = quit_clearing_any_draft(pty);
         assert_tty_restored(&transcript);
         assert!(
             !transcript.contains("panicked"),
