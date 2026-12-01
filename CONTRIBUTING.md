@@ -76,8 +76,8 @@ cz commit
 7. Create a PR
 
 `src/doc_drift.rs` lints the project wiki against the source when pointed at a checkout of it:
-`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`. Without the variable it prints
-`skipping:` and passes.
+`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`. Without the variable its wiki halves
+print `skipping:` and the repo-only checks still run.
 
 ### CI/CD Testing with Act
 If you also are planning on testing out your changes before pushing them with [Act](https://github.com/nektos/act), you will need to set up `act`,
