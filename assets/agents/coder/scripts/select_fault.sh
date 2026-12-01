@@ -18,9 +18,11 @@ fi
 # the full test command is the selection and the reason says why. A crash of
 # impact_facts leaves its error in last_script_error, named after the node;
 # select_checks leaves its error in selection_output. The error goes on one
-# capped line, so it cannot start a line that reads as a report field.
+# capped line, so it cannot start a line that reads as a report field. The
+# command loses its trailing whitespace, as verify_tests strips it too.
 project_dir=$(gate_workdir "$state")
 cmd=$(gate_test_command "$project_dir")
+cmd=${cmd%"${cmd##*[![:space:]]}"}
 export SELECT_CMD="$cmd"
 
 printf '%s' "$state" | jq -c '

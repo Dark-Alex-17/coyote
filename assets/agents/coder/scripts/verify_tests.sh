@@ -42,9 +42,11 @@ fi
 # order, targeted then impacted, under one shared deadline. A red command is
 # judged against the base suite (reused, awaited, or re-run at the base on
 # demand) and the run stops at the first red that is not pre-existing. The
-# full suite and lint are left to the finalize gate. A selected command
-# holding a carriage return or line feed is dropped: one could forge a line
-# of the report. The commands red in the previous lap (red_carry) run first
+# full suite and lint are left to the finalize gate. Trailing whitespace is
+# stripped from each selected command; one still holding a carriage return
+# or line feed could forge a line of the report, so it is dropped and named,
+# JSON-quoted, on a Dropped: line. The configured full test command is never
+# dropped. The commands red in the previous lap (red_carry) run first
 # whatever this lap selected, so a red lap is never followed by a NOT RUN.
 if [[ "$tier" == "round" ]]; then
   shared="$(dirname "$0")/../../.shared"
@@ -53,24 +55,34 @@ if [[ "$tier" == "round" ]]; then
   pinned_base=$(printf '%s' "$state" | jq -r '.baseline_base // "" | strings')
   budget=$deadline
   (( budget > 0 )) || budget=3300
+  ROUND_FULL=$(gate_test_command "$project_dir")
+  export ROUND_FULL
   selection=$(printf '%s' "$state" | jq -c '
-    def picked: if type == "array" then map(strings | select(test("\\S")) | select(test("[\\r\\n]") | not)) else [] end;
+    (env.ROUND_FULL | sub("\\s+\\z"; "")) as $full
+    | def cleaned: if type == "array" then map(strings | sub("\\s+\\z"; "") | select(test("\\S"))) else [] end;
+    def picked: cleaned | map(select((test("[\\r\\n]") | not) or . == $full));
+    def dropped: cleaned | map(select(test("[\\r\\n]") and . != $full));
     (.red_carry | picked) as $carry
     | {
       targeted: ($carry + ((.targeted | picked) - $carry)),
       impacted: ((.impacted | picked) - $carry),
+      dropped: [(.red_carry, .targeted, .impacted) | dropped[]],
       reason: ((.reason // "") | tostring | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")
         | if . == "" then "no reason given" else . end)
         + (if ($carry | length) > 0 then "; the previous lap'"'"'s red commands run again" else "" end)
     }')
   ROUND_REASON=$(jq -r '.reason' <<<"$selection")
-  export ROUND_REASON
+  ROUND_DROPPED=$(jq -r 'if (.dropped | length) > 0
+    then "Dropped: " + (.dropped | map(tojson) | join(", ")) + " (a selected command holding a line break never runs)"
+    else "" end' <<<"$selection")
+  export ROUND_REASON ROUND_DROPPED
   count=$(jq '(.targeted + .impacted) | length' <<<"$selection")
   ntargeted=$(jq '.targeted | length' <<<"$selection")
   if (( count == 0 )); then
     printf '%s' "$state" | jq -c '{
       "tests_ok": true,
-      "tests_output": ("(GATE NOT RUN: no targeted or impacted tests were selected (" + env.ROUND_REASON + "). This is NOT evidence that tests passed, and never report the tests as green.)"),
+      "tests_output": ("(GATE NOT RUN: no targeted or impacted tests were selected (" + env.ROUND_REASON + "). This is NOT evidence that tests passed, and never report the tests as green.)"
+        + (if env.ROUND_DROPPED == "" then "" else "\n" + env.ROUND_DROPPED end)),
       "tests_verdict": ("NOT RUN: no targeted or impacted tests selected: " + env.ROUND_REASON),
       "tests_tier": "round: no targeted or impacted tests selected; full suite and lint deferred to the finalize gate",
       "baseline_report": ("\nBaseline mode: " + (.baseline_mode | if type == "string" and . != "" then . else "none" end)),
@@ -203,6 +215,9 @@ if [[ "$tier" == "round" ]]; then
   results_file=$(mktemp)
   red_file=$(mktemp)
   trap 'rm -f "$out_file" "$sections_file" "$results_file" "$red_file"' EXIT
+  if [[ -n "$ROUND_DROPPED" ]]; then
+    printf '%s\n\n' "$ROUND_DROPPED" >"$sections_file"
+  fi
   outcome=ok
   fail_rc=0
   accepted_rc=''

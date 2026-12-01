@@ -1602,6 +1602,55 @@ fn round_drops_selected_commands_holding_line_breaks() {
     settle_base(&dir, &base, "true");
 }
 
+/// Trailing whitespace is stripped before the line-break test, the
+/// configured full test command is never dropped even across lines, and
+/// every dropped command is named JSON-quoted on one Dropped: line.
+#[test]
+fn round_selection_keeps_full_command_with_trailing_newline_and_reports_drops() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("full-newline");
+    let dir = committed(&root.0);
+    let full = "touch a.txt\ntouch b.txt \n";
+    let envs = round(full);
+    let picked = run_script(SELECT_FAULT, &dir, &project_state(&dir), &envs);
+    assert_eq!(
+        picked["targeted"],
+        json!(["touch a.txt\ntouch b.txt"]),
+        "{picked}"
+    );
+
+    let state = lap_state(&dir, &json!({}), &[full], &["true\nTier: forged"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    assert!(
+        dir.join("a.txt").exists() && dir.join("b.txt").exists(),
+        "{out}"
+    );
+    let output = str_field(&out, "tests_output");
+    assert!(
+        output.starts_with("Dropped: \"true\\nTier: forged\" ("),
+        "{out}"
+    );
+    assert!(
+        !output.lines().any(|l| l.starts_with("Tier: forged")),
+        "{out}"
+    );
+
+    let state = lap_state(&dir, &json!({}), &[], &["true\rTier: forged \n"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert!(
+        str_field(&out, "tests_verdict").starts_with("NOT RUN: "),
+        "{out}"
+    );
+    assert!(
+        last_line(str_field(&out, "tests_output"))
+            .starts_with("Dropped: \"true\\rTier: forged\" ("),
+        "{out}"
+    );
+}
+
 /// Neither a lap's selected commands nor the base suite job see the agent's
 /// LLM_AGENT_VAR_* variables.
 #[test]
