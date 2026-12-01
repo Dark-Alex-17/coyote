@@ -4162,23 +4162,31 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     );
     assert_eq!(lines(&runs).len(), 1, "a record hit ran the suite again");
 
+    write_finalize(&dir, test_result("another-suite", 0, "green", ""));
+    let other = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &suite)]);
+    assert!(
+        str_field(&other, "tests_output").starts_with("Ran: "),
+        "a record of another test command must not be reused: {other}"
+    );
+    assert_eq!(lines(&runs).len(), 2);
+
     fs::write(dir.join("src/widget.txt"), "known failure\n").unwrap();
+    let failing = format!("{suite}; exit 1");
     write_finalize(
         &dir,
         test_result(
-            "run-suite",
+            &failing,
             101,
             "pre-existing",
             "pre-existing failures: known",
         ),
     );
-    let failing = format!("{suite}; exit 1");
     let known = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &failing)]);
     assert_eq!(known["tests_ok"], Value::Bool(false), "{known}");
     assert_eq!(str_field(&known, "_next"), "fix_loop_gate", "{known}");
     assert_eq!(
         lines(&runs).len(),
-        2,
+        3,
         "a record green only through pre-existing failures was reused"
     );
 }

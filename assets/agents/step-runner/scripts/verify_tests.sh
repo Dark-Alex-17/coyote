@@ -2,8 +2,9 @@
 set -uo pipefail
 
 # The step's finalize gate, with verify_format_lint and verify_build before
-# it: a finalize record for the worktree tree whose every test exited 0 is
-# reused instead of running the suite again. A record green only through
+# it: a finalize record for the worktree tree whose every test ran this
+# step's test command and exited 0 is reused instead of running the suite
+# again. A record green only through
 # pre-existing failures is not reused: this gate fails any suite that exits
 # non-zero. It writes no record: a finalize record counts only when
 # .shared/finalize_gate.sh wrote it, and these step gates are not that gate.
@@ -11,6 +12,8 @@ set -uo pipefail
 shared="$(dirname "$0")/../../.shared"
 # shellcheck disable=SC1091
 source "$shared/utils.sh"
+# shellcheck disable=SC1091
+source "$shared/../coder/scripts/gate_lib.sh"
 
 if [[ -n "${GRAPH_STATE_FILE:-}" ]]; then
   state=$(cat "$GRAPH_STATE_FILE")
@@ -42,9 +45,12 @@ fi
 tree=$(python3 "$shared/verify_record.py" tree --root "$project_dir" 2>/dev/null) || tree=''
 if [[ -n "$tree" ]]; then
   lookup=$(python3 "$shared/verify_record.py" lookup --root "$project_dir" --tier finalize 2>/dev/null) || lookup=''
-  if jq -e '.status == "green"
+  # The finalize gate records the command in the form it ran it.
+  bare=$(gate_strip_prefix "$cmd")
+  if REUSE_BARE=$bare REUSE_RUN=$(gate_test_command_for_run "$bare") jq -e '.status == "green"
     and ([.record.results[] | select(.role == "test")] | length > 0
-      and all(.verdict == "green" and .exit == 0))' >/dev/null 2>&1 <<<"$lookup"; then
+      and all(.verdict == "green" and .exit == 0 and (.cmd == env.REUSE_BARE or .cmd == env.REUSE_RUN)))' \
+    >/dev/null 2>&1 <<<"$lookup"; then
     jq -c '{
       "tests_ok": true,
       "tests_output": ("Reused the finalize record " + .path + " (tree " + .record.tree + ", recorded "

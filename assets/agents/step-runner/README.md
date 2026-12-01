@@ -212,8 +212,9 @@ worktrees removed) and names them at the top of `format_output`: these gates
 fail any red suite, so they never need that base, and a job holding
 `build_lock` would make them wait. `verify_tests` reuses a finalize record
 (`.shared/verify_record.py`) for the worktree tree whose every test result is
-green with exit 0 instead of running the suite again, saying so in
-`tests_output`. A record green only because its failures matched the base
+green with exit 0 and ran this step's test command instead of running the
+suite again, saying so in `tests_output`. A record of another test command
+is not reused. A record green only because its failures matched the base
 suite is not reused, since this gate fails any suite that exits non-zero.
 It writes no record: a finalize record counts only when
 `.shared/finalize_gate.sh` wrote it, since only that gate runs fmt, check,
