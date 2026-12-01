@@ -658,7 +658,7 @@ fn exit_session_asks_to_save_through_the_modal() {
         );
         insta::assert_snapshot!("exit_session_save_modal", harness.draw());
 
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         assert_eq!(harness.press(KeyCode::Char('y')), None);
         assert!(harness.app.prompts.is_empty());
         let (_returned, outcome) = handle.await.unwrap();
@@ -2604,7 +2604,7 @@ fn a_tool_row_stays_open_while_its_own_confirm_waits() {
             "{call_id:?}\n{frame}"
         );
 
-        harness.clock.advance(HOTKEY_IDLE);
+        harness.clock.advance(debug_timing::hotkey_idle());
         harness.press(KeyCode::Char('n'));
         assert_eq!(
             asker.join().unwrap().unwrap(),
@@ -5842,7 +5842,7 @@ fn the_interrupt_hint_yields_to_an_open_modal() {
         rendered.contains("y = yes  n = no  Enter = yes  Esc = cancel"),
         "{rendered}"
     );
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Esc);
     let _asker = ask_on_a_thread(&mut harness, confirm_request(Some("fs_write")));
     assert!(
@@ -7585,7 +7585,7 @@ fn an_answer_after_a_repaint_saw_the_asker_go_says_not_delivered() {
     harness.draw();
     harness.draw();
     harness.type_text("v1");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Enter);
     harness.draw();
     let warning = last_warning(&harness);
@@ -7615,7 +7615,7 @@ fn only_the_live_question_is_listed_and_answered() {
     assert!(!frame.contains("d2d"), "{frame}");
     harness.press(KeyCode::Enter);
     harness.type_text("ok");
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     harness.press(KeyCode::Enter);
     assert_eq!(live.try_recv().as_deref(), Ok("ok"));
     assert!(!queue.has_pending());

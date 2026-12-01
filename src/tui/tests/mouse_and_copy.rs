@@ -570,7 +570,7 @@ fn alt_c_under_a_password_modal_copies_the_tool_row_not_the_field() {
     };
     assert!(!text.contains("hunter2"));
 
-    harness.clock.advance(HOTKEY_IDLE);
+    harness.clock.advance(debug_timing::hotkey_idle());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(
         asker.join().unwrap().unwrap(),
