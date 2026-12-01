@@ -4887,8 +4887,6 @@ fn the_mesh_page_quotes_the_unknown_thread_refusal() {
     );
 }
 
-/// The wiki quotes these messages word for word, so a rewording must reach the pages too;
-/// the tests above derive both sides from the code and would not notice one offline.
 /// The Commands page's `.mesh envoy brief` section quotes each per-mode confirmation, the
 /// bare-brief sentences under `off` and before the first brief, and the note
 /// confirmations (in a double-backtick span, since each names a command) with the TAB row
@@ -5447,6 +5445,8 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_type_local()
     );
 }
 
+/// The wiki quotes these messages word for word, so a rewording must reach the pages too;
+/// the tests above derive both sides from the code and would not notice one offline.
 #[test]
 fn the_messages_the_pages_quote_keep_their_wording() {
     let own = wrap_own("");
