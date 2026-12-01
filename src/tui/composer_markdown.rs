@@ -2,9 +2,13 @@
 //! each character given the construct it belongs to. The marks stay in
 //! the text and are only styled, so the draft and its cursor are what
 //! was typed.
+//!
+//! Coloured: headings, bullet and numbered list items, fenced code,
+//! inline code, bold, italic, links and images. Blockquotes,
+//! strikethrough, task boxes and tables are left plain.
 
 use crate::render::{
-    BOLD_AST_RE, BOLD_US_RE, BULLET_ITEM_RE, HEADING_RE, INLINE_CODE_RE, ITALIC_AST_RE,
+    BOLD_AST_RE, BOLD_US_RE, BULLET_ITEM_RE, HEADING_RE, IMAGE_RE, INLINE_CODE_RE, ITALIC_AST_RE,
     ITALIC_US_RE, LINK_RE, NUMBERED_ITEM_RE,
 };
 use fancy_regex::Regex;
@@ -25,7 +29,7 @@ pub(super) enum Mark {
     Italic,
     Heading,
     /// A mark the construct is typed with: backticks, `**`, `_`, `#`, a
-    /// link's brackets and address.
+    /// link's brackets and address, an image's `!` as well.
     Marker,
     Link,
     List,
@@ -76,9 +80,11 @@ fn block_marks(line: &str, mark: &mut impl FnMut(Range<usize>, Mark)) {
 }
 
 fn inline_marks(line: &str, mark: &mut impl FnMut(Range<usize>, Mark)) {
-    for (whole, text) in spans(&LINK_RE, line) {
-        mark(whole.clone(), Mark::Marker);
-        mark(text, Mark::Link);
+    for re in [&*IMAGE_RE, &*LINK_RE] {
+        for (whole, text) in spans(re, line) {
+            mark(whole, Mark::Marker);
+            mark(text, Mark::Link);
+        }
     }
     for (re, inner) in [
         (&*BOLD_AST_RE, Mark::Bold),
@@ -137,6 +143,13 @@ mod tests {
         assert_eq!(marked(line, false, Mark::Bold), "bold");
         assert_eq!(marked(line, false, Mark::Italic), "it");
         assert_eq!(marked(line, false, Mark::Marker), "______");
+    }
+
+    #[test]
+    fn an_image_marks_its_bang_with_its_brackets() {
+        let line = "see ![chart](a.png) and ![](b.png)";
+        assert_eq!(marked(line, false, Mark::Link), "chart");
+        assert_eq!(marked(line, false, Mark::Marker), "![](a.png)![](b.png)");
     }
 
     #[test]

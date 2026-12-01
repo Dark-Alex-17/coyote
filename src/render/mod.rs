@@ -5,7 +5,7 @@ mod stream;
 pub use inquire::prompt_theme;
 
 pub(crate) use self::markdown::{
-    BOLD_AST_RE, BOLD_US_RE, BULLET_ITEM_RE, HEADING_RE, INLINE_CODE_RE, ITALIC_AST_RE,
+    BOLD_AST_RE, BOLD_US_RE, BULLET_ITEM_RE, HEADING_RE, IMAGE_RE, INLINE_CODE_RE, ITALIC_AST_RE,
     ITALIC_US_RE, LINK_RE, NUMBERED_ITEM_RE,
 };
 pub use self::markdown::{MarkdownRender, RenderOptions};

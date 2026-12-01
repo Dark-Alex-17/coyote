@@ -44,7 +44,7 @@ static OL_START_RE: LazyLock<Regex> =
 
 pub(crate) static INLINE_CODE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
-static IMAGE_RE: LazyLock<Regex> =
+pub(crate) static IMAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").unwrap());
 pub(crate) static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
