@@ -8676,8 +8676,13 @@ mod mesh_docs {
         let age_out = hours_text(Duration::from_secs(period * missed));
 
         let mesh = "src/repl/mesh.rs";
-        let stale_marker = format!(
+        let scraped_stale_marker = format!(
             "{STALE_STATE_LEAD}{stale_heartbeats}{STALE_STATE_FORGOTTEN}{age_out}{STALE_STATE_TAIL}"
+        );
+        assert_eq!(
+            scraped_stale_marker,
+            stale_marker(),
+            "the stale marker built from the scraped age-out count is not the one stale_marker builds from PEER_TTL"
         );
         let row_state = fn_body(mesh, "row_state");
         for format in [
@@ -8810,7 +8815,7 @@ mod mesh_docs {
                 }
                 Some(marker) => {
                     assert_eq!(
-                        marker, stale_marker,
+                        marker, scraped_stale_marker,
                         "the stale marker as the code formats it: {sample}"
                     );
                     assert!(
@@ -8836,7 +8841,7 @@ mod mesh_docs {
                 .is_some_and(|m| m.starts_with(SUPERSEDED_STATE_LEAD)))
                 && rows
                     .iter()
-                    .any(|row| row.marker.is_some_and(|m| m == stale_marker))
+                    .any(|row| row.marker.is_some_and(|m| m == scraped_stale_marker))
                 && rows
                     .iter()
                     .any(|row| row.marker.is_some_and(|m| m == no_route_marker))
