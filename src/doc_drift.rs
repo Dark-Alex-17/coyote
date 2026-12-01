@@ -8657,24 +8657,12 @@ mod mesh_docs {
     /// `the_people_list_sample_heads_its_table_and_quotes_the_markers_as_the_code_renders_them`.
     #[test]
     fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
-        let period = const_u64("src/mesh/announce.rs", "HEARTBEAT_PERIOD_SECS");
-        let stale_heartbeats = {
-            let peers = read(repo_root().join("src/mesh/peers.rs"));
-            let line = peers
-                .lines()
-                .find(|line| {
-                    line.contains("const PEER_STALE_AFTER: Duration = Duration::from_secs(")
-                })
-                .expect("src/mesh/peers.rs derives PEER_STALE_AFTER from the heartbeat");
-            line.split_once("from_secs(")
-                .unwrap()
-                .1
-                .split(" * HEARTBEAT_PERIOD_SECS")
-                .next()
-                .unwrap()
-                .parse::<u64>()
-                .expect("PEER_STALE_AFTER is a whole number of heartbeats")
-        };
+        let period = HEARTBEAT_PERIOD_SECS;
+        assert!(
+            PEER_STALE_AFTER.as_secs().is_multiple_of(period),
+            "PEER_STALE_AFTER is a whole number of heartbeats"
+        );
+        let stale_heartbeats = PEER_STALE_AFTER.as_secs() / period;
         let missed: u64 = read(repo_root().join("src/mesh/announce.rs"))
             .lines()
             .find(|line| line.contains("const PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT: u32 = "))
@@ -8689,15 +8677,8 @@ mod mesh_docs {
 
         let mesh = "src/repl/mesh.rs";
         let stale_marker = format!(
-            "{}{stale_heartbeats}{}{age_out}{}",
-            const_str(mesh, "STALE_STATE_LEAD"),
-            const_str(mesh, "STALE_STATE_FORGOTTEN"),
-            const_str(mesh, "STALE_STATE_TAIL")
+            "{STALE_STATE_LEAD}{stale_heartbeats}{STALE_STATE_FORGOTTEN}{age_out}{STALE_STATE_TAIL}"
         );
-        let superseded_lead = const_str(mesh, "SUPERSEDED_STATE_LEAD");
-        let superseded_tail = const_str(mesh, "SUPERSEDED_STATE_TAIL");
-        let left_lead = const_str(mesh, "LEFT_STATE_LEAD");
-        let left_tail = const_str(mesh, "LEFT_STATE_TAIL");
         let row_state = fn_body(mesh, "row_state");
         for format in [
             "\"{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}\"",
@@ -8790,9 +8771,9 @@ mod mesh_docs {
                     && age_secs(other.age) < age_secs(row.age)
             });
             match row.marker {
-                Some(marker) if marker.starts_with(&superseded_lead) => {
+                Some(marker) if marker.starts_with(SUPERSEDED_STATE_LEAD) => {
                     let named = format!(
-                        "{superseded_lead}{}{superseded_tail}",
+                        "{SUPERSEDED_STATE_LEAD}{}{SUPERSEDED_STATE_TAIL}",
                         successor.map(|s| s.dest).unwrap_or("<none>")
                     );
                     assert_eq!(
@@ -8810,10 +8791,10 @@ mod mesh_docs {
                         "a no-route row with a successor in view would be superseded: {sample}"
                     );
                 }
-                Some(marker) if marker.starts_with(&left_lead) => {
+                Some(marker) if marker.starts_with(LEFT_STATE_LEAD) => {
                     let age = marker
-                        .strip_prefix(&left_lead)
-                        .and_then(|rest| rest.strip_suffix(&left_tail))
+                        .strip_prefix(LEFT_STATE_LEAD)
+                        .and_then(|rest| rest.strip_suffix(LEFT_STATE_TAIL))
                         .and_then(|age| age.strip_suffix(" ago"))
                         .unwrap_or_else(|| {
                             panic!("the left marker as left_state formats it: {marker:?}")
@@ -8852,7 +8833,7 @@ mod mesh_docs {
             rows.iter().any(|row| row
                 .marker
                 .as_ref()
-                .is_some_and(|m| m.starts_with(&superseded_lead)))
+                .is_some_and(|m| m.starts_with(SUPERSEDED_STATE_LEAD)))
                 && rows
                     .iter()
                     .any(|row| row.marker.is_some_and(|m| m == stale_marker))
@@ -8861,7 +8842,7 @@ mod mesh_docs {
                     .any(|row| row.marker.is_some_and(|m| m == no_route_marker))
                 && rows
                     .iter()
-                    .any(|row| row.marker.is_some_and(|m| m.starts_with(&left_lead))),
+                    .any(|row| row.marker.is_some_and(|m| m.starts_with(LEFT_STATE_LEAD))),
             "the sample shows one row of each marker:\n{sample}"
         );
     }
@@ -11733,11 +11714,7 @@ mod mesh_docs {
         let none_open =
             "No open questions to dismiss; `.mesh envoy questions` lists what you know about.";
         let telling_template = "{DECLINING_LEAD}{}{DECLINING_TAIL}";
-        let telling_all = format!(
-            "{}{{}}{}",
-            const_str("src/repl/mesh.rs", "DECLINING_LEAD"),
-            const_str("src/repl/mesh.rs", "DECLINING_TAIL")
-        );
+        let telling_all = format!("{DECLINING_LEAD}{{}}{DECLINING_TAIL}");
         for needle in [none_open, telling_template] {
             assert!(
                 all.iter().any(|literal| literal == needle),
