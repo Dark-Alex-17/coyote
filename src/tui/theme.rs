@@ -279,7 +279,8 @@ pub(super) fn heading_color(markdown: &MarkdownRender) -> Color {
 }
 
 /// How the composer paints the markdown in a draft, in the colours the
-/// transcript shows the same markdown in.
+/// transcript shows the same markdown in, or the UI's own where the theme
+/// gives none.
 pub(super) struct ComposerMarkdown {
     /// Inline code and the text inside a fenced block.
     pub(super) code: Style,
