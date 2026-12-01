@@ -7,10 +7,25 @@ default:
 test:
 	cargo test --all
 
-# Run the unit tests and every suite outside the pty group
+# Run the unit tests and every suite outside the pty group. The unit tests
+# run in one process with `cargo test`, which is several times quicker than
+# one process per test, while nextest runs the other suites beside them; the
+# two split the CPUs so neither starves the other's timing-sensitive tests.
 [group: 'test']
 test-fast:
-	cargo nextest run --all -E 'not group(pty)'
+	#!/usr/bin/env bash
+	set -uo pipefail
+	cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+	unit_threads=$(( cpus / 2 > 1 ? cpus / 2 : 1 ))
+	rest_threads=$(( cpus - unit_threads > 1 ? cpus - unit_threads : 1 ))
+	cargo test --bin coyote --quiet -- --test-threads "$unit_threads" &
+	unit=$!
+	cargo nextest run --all --test-threads "$rest_threads" \
+		-E 'not group(pty) & not binary_id(coyote-ai::bin/coyote)'
+	rest=$?
+	wait "$unit"
+	unit=$?
+	exit $(( unit != 0 || rest != 0 ))
 
 # Run only the pty suites whose binary name contains `area` (e.g. modals, tui_tools)
 [group: 'test']
