@@ -1118,7 +1118,7 @@ fn parse_store_file(bytes: &[u8]) -> Result<Loaded, StoreParse> {
         .decode_versioned(bytes, Format::Json)
         .map_err(|undecoded| match undecoded {
             Undecoded::Unversioned(err) => {
-                StoreParse::Corrupt(format!("{}: {err}", PROPAGATION_STORE.unversioned_cause()))
+                StoreParse::Corrupt(PROPAGATION_STORE.unversioned_cause_with(&err))
             }
             Undecoded::Version(found) => StoreParse::Version(found),
             Undecoded::Malformed(err) => {

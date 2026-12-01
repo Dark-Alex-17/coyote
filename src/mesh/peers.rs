@@ -826,7 +826,7 @@ fn parse_peer_file(bytes: &[u8]) -> Result<Vec<PeerRecord>, PeerFileParse> {
         .decode_versioned(bytes, Format::Json)
         .map_err(|undecoded| match undecoded {
             Undecoded::Unversioned(err) => {
-                PeerFileParse::Corrupt(format!("{}: {err}", PEER_TABLE_STORE.unversioned_cause()))
+                PeerFileParse::Corrupt(PEER_TABLE_STORE.unversioned_cause_with(&err))
             }
             Undecoded::Version(found) => PeerFileParse::Version(found),
             Undecoded::Malformed(err) => {

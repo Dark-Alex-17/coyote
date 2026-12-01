@@ -158,6 +158,12 @@ impl Store {
         unversioned_cause(self.version)
     }
 
+    /// The unversioned cause followed by the parser's error, for a store that sets the
+    /// file aside rather than refusing it.
+    pub(crate) fn unversioned_cause_with(&self, err: &str) -> String {
+        format!("{}: {err}", self.unversioned_cause())
+    }
+
     pub(crate) fn unversioned_refusal(&self, path: &Path, line: Option<usize>) -> String {
         unversioned_refusal(self.store, path, line, self.version, self.remedy)
     }
@@ -573,5 +579,87 @@ mod tests {
             text.ends_with(". It is cache: move the file aside to start fresh."),
             "{text}"
         );
+    }
+
+    const TEST_STORE: Store = Store {
+        store: "test store",
+        record: "test document",
+        version: 1,
+        remedy: Remedy::Cache,
+    };
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TestDocument {
+        version: u64,
+        name: String,
+    }
+
+    fn undecoded(bytes: &[u8]) -> Undecoded {
+        match TEST_STORE.decode_versioned::<TestDocument>(bytes, Format::Json) {
+            Ok(_) => panic!("{} must not decode", String::from_utf8_lossy(bytes)),
+            Err(undecoded) => undecoded,
+        }
+    }
+
+    #[test]
+    fn decode_versioned_reads_a_document_of_this_version() {
+        let document: TestDocument = TEST_STORE
+            .decode_versioned(br#"{"version": 1, "name": "kept"}"#, Format::Json)
+            .unwrap_or_else(|_| panic!("a version 1 document decodes"));
+        assert_eq!((document.version, document.name.as_str()), (1, "kept"));
+    }
+
+    #[test]
+    fn decode_versioned_calls_an_unreadable_version_unversioned() {
+        match undecoded(br#"{"name": "kept"}"#) {
+            Undecoded::Unversioned(err) => {
+                assert_eq!(err, "missing field `version` at line 1 column 16")
+            }
+            _ => panic!("a document with no version is unversioned"),
+        }
+    }
+
+    #[test]
+    fn decode_versioned_reports_a_foreign_version() {
+        assert!(matches!(
+            undecoded(br#"{"version": 0, "name": "kept"}"#),
+            Undecoded::Version(0)
+        ));
+    }
+
+    #[test]
+    fn decode_versioned_calls_an_unknown_field_at_this_version_malformed() {
+        match undecoded(br#"{"version": 1, "name": "kept", "extra": 1}"#) {
+            Undecoded::Malformed(err) => assert!(
+                err.starts_with("unknown field `extra`, expected `version` or `name`"),
+                "{err}"
+            ),
+            _ => panic!("an unknown field at this version is malformed"),
+        }
+    }
+
+    #[test]
+    fn decode_versioned_judges_the_version_before_the_shape() {
+        assert!(matches!(
+            undecoded(br#"{"version": 2, "later": true}"#),
+            Undecoded::Version(2)
+        ));
+    }
+
+    #[test]
+    fn a_malformed_refusal_reads_in_full() {
+        let path = PathBuf::from("/tmp/mesh/test.json");
+        assert_eq!(
+            TEST_STORE.malformed_refusal(&path, Some(4), "missing field `name`"),
+            "Mesh test store '/tmp/mesh/test.json' line 4 is not a version-1 test document: missing field `name`. It is cache: move the file aside to start fresh."
+        );
+    }
+
+    #[test]
+    fn parse_document_reads_yaml() {
+        let document: TestDocument =
+            parse_document(b"version: 1\nname: kept\n", Format::Yaml).unwrap();
+        assert_eq!((document.version, document.name.as_str()), (1, "kept"));
     }
 }

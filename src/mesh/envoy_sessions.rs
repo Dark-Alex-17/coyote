@@ -4025,6 +4025,42 @@ mod tests {
         );
     }
 
+    fn refusal_naming(store: &EnvoySessions, path: &Path) -> String {
+        store
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+            .unwrap_err()
+            .to_string()
+            .replace(&path.display().to_string(), "{path}")
+    }
+
+    #[test]
+    fn a_record_with_an_unknown_field_reads_in_full() {
+        let (_tmp, store) = planted_store("envoy-sessions-unknown-record-field-text");
+        let path = record_path(&store, IDENTITY_A, "thread-one");
+        let planted = format!("{}added_later: true\n", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &planted).unwrap();
+
+        assert_eq!(
+            refusal_naming(&store, &path),
+            "Mesh envoy memory '{path}' is not a record this Coyote reads: unknown field `added_later`, expected one of `version`, `identity`, `destination`, `thread`, `last_used`, `turns` at line 11 column 1. It is cache: move the file aside to start fresh."
+        );
+    }
+
+    #[test]
+    fn an_index_with_an_unknown_field_reads_in_full() {
+        let (_tmp, store) = planted_store("envoy-sessions-unknown-index-field-text");
+        let path = store.index_path();
+        let mut index: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        index["added_later"] = serde_json::json!(true);
+        fs::write(&path, index.to_string()).unwrap();
+
+        assert_eq!(
+            refusal_naming(&store, &path),
+            "Mesh envoy memory '{path}' is not a record this Coyote reads: unknown field `added_later`, expected one of `version`, `entries`, `store_last_used` at line 1 column 295. It is cache: move the file aside to start fresh."
+        );
+    }
+
     #[test]
     fn an_unknown_record_version_is_refused_in_place_never_migrated() {
         let (_tmp, store) = planted_store("envoy-sessions-never-migrated");

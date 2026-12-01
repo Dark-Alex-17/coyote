@@ -601,10 +601,9 @@ fn parse_node_file(bytes: &[u8]) -> Result<Vec<StoredNode>, NodeFileParse> {
     let file: PropagationNodeFile = PROPAGATION_NODE_TABLE_STORE
         .decode_versioned(bytes, Format::Json)
         .map_err(|undecoded| match undecoded {
-            Undecoded::Unversioned(err) => NodeFileParse::Corrupt(format!(
-                "{}: {err}",
-                PROPAGATION_NODE_TABLE_STORE.unversioned_cause()
-            )),
+            Undecoded::Unversioned(err) => {
+                NodeFileParse::Corrupt(PROPAGATION_NODE_TABLE_STORE.unversioned_cause_with(&err))
+            }
             Undecoded::Version(found) => NodeFileParse::Version(found),
             Undecoded::Malformed(err) => {
                 NodeFileParse::Corrupt(PROPAGATION_NODE_TABLE_STORE.not_this_version(&err))
@@ -990,7 +989,8 @@ mod persisted_table_tests {
         fs::create_dir_all(aside.join("occupied")).unwrap();
         let probe = tmp.path.join("probe");
         fs::write(&probe, b"").unwrap();
-        let cause = fs::rename(&probe, &aside).unwrap_err();
+        let cause = fs::rename(&probe, &aside)
+            .expect_err("renaming a file onto a non-empty directory must fail");
         fs::write(path_in(&tmp), b"{not json").unwrap();
 
         load_now(&tmp).unwrap();
@@ -1031,6 +1031,30 @@ mod persisted_table_tests {
             );
             assert_eq!(fs::read_to_string(path_in(&tmp)).unwrap(), bytes);
         }
+    }
+
+    /// The version is read before the shape, so a table from a later layout is refused by
+    /// its version, not set aside for the field that layout added.
+    #[test]
+    fn a_foreign_shaped_newer_table_is_refused_by_its_version() {
+        let tmp = TempDir::new("pn-table-full-foreign-shape");
+        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+        let bytes = r#"{"version": 2, "later": true}"#;
+        fs::write(path_in(&tmp), bytes).unwrap();
+
+        let err = match load_now(&tmp) {
+            Ok(_) => panic!("a version 2 table must be refused"),
+            Err(err) => err.to_string(),
+        };
+
+        assert_eq!(
+            err,
+            format!(
+                "Mesh propagation node table '{}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+                path_in(&tmp).display()
+            )
+        );
+        assert_eq!(fs::read_to_string(path_in(&tmp)).unwrap(), bytes);
     }
 
     /// A record whose key is not a key is dropped on load; the rest of the file loads.
