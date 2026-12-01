@@ -940,7 +940,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.0425
+    cache_read_price: 0.05
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -1475,50 +1475,6 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
-  - name: claude-sonnet-4-5
-    type: chat
-    max_input_tokens: 200000
-    input_price: 3.0
-    output_price: 15.0
-    cache_read_price: 0.3
-    cache_write_price: 3.75
-    max_output_tokens: 64000
-    require_max_tokens: true
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: claude-sonnet-4-5-20250929
-    type: chat
-    max_input_tokens: 200000
-    input_price: 3.0
-    output_price: 15.0
-    cache_read_price: 0.3
-    cache_write_price: 3.75
-    max_output_tokens: 64000
-    require_max_tokens: true
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: claude-sonnet-4-5-20250929:thinking
-    type: chat
-    real_name: claude-sonnet-4-5-20250929
-    max_input_tokens: 200000
-    input_price: 3.0
-    output_price: 15.0
-    cache_read_price: 0.3
-    cache_write_price: 3.75
-    patch:
-      body:
-        temperature: null
-        top_p: null
-        thinking:
-          type: enabled
-          budget_tokens: 16000
-    max_output_tokens: 24000
-    require_max_tokens: true
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
   - name: claude-opus-4-1-20250805
     type: chat
     max_input_tokens: 200000
@@ -1640,32 +1596,6 @@
     supports_structured_output: true
     reasoning_levels:
     - low
-    - high
-    - max
-  - name: glm-5-2
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 1.4
-    output_price: 4.4
-    cache_read_price: 0.14
-    max_output_tokens: 131072
-    supports_function_calling: true
-    supports_structured_output: true
-    reasoning_levels:
-    - none
-    - high
-    - max
-  - name: zai-glm-5-2
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 1.4
-    output_price: 4.4
-    cache_read_price: 0.14
-    max_output_tokens: 131072
-    supports_function_calling: true
-    supports_structured_output: true
-    reasoning_levels:
-    - none
     - high
     - max
   - name: mistral-medium-2604
@@ -2256,19 +2186,6 @@
     - low
     - medium
     - high
-  - name: qwen/qwen3.6-27b
-    type: chat
-    max_input_tokens: 131072
-    input_price: 0.6
-    output_price: 3.0
-    cache_read_price: 0.3
-    max_output_tokens: 16384
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-    reasoning_levels:
-    - none
-    - default
   - name: canopylabs/orpheus-v1-english
     type: chat
     max_input_tokens: 4000
@@ -2280,9 +2197,9 @@
   - name: openai/gpt-oss-safeguard-20b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0375
+    input_price: 0.17
+    output_price: 0.36
+    cache_read_price: 0.09
     max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
@@ -2293,9 +2210,9 @@
   - name: openai/gpt-oss-120b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.075
+    input_price: 0.33
+    output_price: 0.71
+    cache_read_price: 0.17
     max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
@@ -2306,9 +2223,9 @@
   - name: openai/gpt-oss-20b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0375
+    input_price: 0.17
+    output_price: 0.36
+    cache_read_price: 0.09
     max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
@@ -2968,26 +2885,6 @@
     require_max_tokens: true
     supports_vision: true
     supports_structured_output: true
-  - name: xai/grok-4.1-fast-non-reasoning
-    type: chat
-    max_input_tokens: 128000
-    input_price: 0.2
-    output_price: 0.5
-    cache_read_price: 0.05
-    max_output_tokens: 30000
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: xai/grok-4.1-fast-reasoning
-    type: chat
-    max_input_tokens: 128000
-    input_price: 0.2
-    output_price: 0.5
-    cache_read_price: 0.05
-    max_output_tokens: 30000
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
   - name: claude-haiku-4-5@20251001
     type: chat
     max_input_tokens: 200000
@@ -3091,49 +2988,6 @@
     max_output_tokens: 8192
     supports_function_calling: true
     supports_structured_output: true
-  - name: gemini-2.5-flash-lite
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 0.1
-    output_price: 0.4
-    cache_read_price: 0.01
-    cache_write_price: 0.0833
-    max_output_tokens: 65536
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: gemini-2.5-flash
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 0.3
-    output_price: 2.5
-    cache_read_price: 0.03
-    cache_write_price: 0.0833
-    max_output_tokens: 65536
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-    reasoning_levels:
-    - low
-    - medium
-    - high
-    default_reasoning_effort: medium
-  - name: gemini-2.5-pro
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 1.25
-    output_price: 10.0
-    cache_read_price: 0.125
-    cache_write_price: 0.375
-    max_output_tokens: 65536
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-    reasoning_levels:
-    - low
-    - medium
-    - high
-    default_reasoning_effort: high
   - name: claude-opus-4@20250514
     type: chat
     max_input_tokens: 200000
@@ -8497,7 +8351,7 @@
   - name: deepseek/deepseek-v4-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.8882
+    input_price: 0.8773
     output_price: 1.5082
     cache_read_price: 0.2
     max_output_tokens: 393216
@@ -9028,18 +8882,17 @@
   - name: google/gemma-3-4b-it
     type: chat
     max_input_tokens: 131072
-    input_price: 0.04
-    output_price: 0.05
-    cache_read_price: 0.02
-    max_output_tokens: 117964
+    input_price: 0.05
+    output_price: 0.1
+    max_output_tokens: 16384
     supports_vision: true
     supports_structured_output: true
   - name: google/gemma-4-26b-a4b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0765
-    output_price: 0.255
-    cache_read_price: 0.0425
+    input_price: 0.09
+    output_price: 0.3
+    cache_read_price: 0.05
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
@@ -9410,9 +9263,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -10996,9 +10849,9 @@
   - name: openai/gpt-oss-20b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0375
+    input_price: 0.17
+    output_price: 0.36
+    cache_read_price: 0.09
     max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
@@ -11013,9 +10866,9 @@
   - name: openai/gpt-oss-safeguard-20b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0375
+    input_price: 0.17
+    output_price: 0.36
+    cache_read_price: 0.09
     max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
@@ -11392,9 +11245,9 @@
   - name: qwen/qwen3.5-9b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.08
-    output_price: 0.118
-    cache_read_price: 0.072
+    input_price: 0.085
+    output_price: 0.125
+    cache_read_price: 0.0765
     max_output_tokens: 40960
     supports_vision: true
     supports_function_calling: true
@@ -12312,10 +12165,10 @@
   - name: ~deepseek/deepseek-v4-flash-latest
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.0456
-    output_price: 0.27
-    cache_read_price: 0.035
-    max_output_tokens: 943718
+    input_price: 0.0453
+    output_price: 0.136
+    cache_read_price: 0.0014
+    max_output_tokens: 131072
     supports_function_calling: true
   - name: ~google/gemini-carbon-latest
     type: chat
@@ -12610,6 +12463,20 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
+  - name: RadixArk/DaisyRose-27B
+    type: chat
+    max_input_tokens: 262144
+    input_price: 0.15
+    output_price: 1.875
+    cache_read_price: 0.0375
+    max_output_tokens: 262144
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+    reasoning_levels:
+    - low
+    - medium
+    - xhigh
   - name: Qwen/Qwen4-Max
     type: chat
     max_input_tokens: 1000000
@@ -12644,7 +12511,7 @@
     input_price: 0.285
     output_price: 0.95
     cache_read_price: 0.0285
-    max_output_tokens: 131072
+    max_output_tokens: 262144
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -12755,18 +12622,6 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
-  - name: tencent/Hy4-preview
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 0.834
-    output_price: 2.501
-    cache_read_price: 0.042
-    max_output_tokens: 65536
-    supports_function_calling: true
-    supports_structured_output: true
-    reasoning_levels:
-    - none
-    - high
   - name: Qwen/Qwen3.8-Flash
     type: chat
     max_input_tokens: 1000000
@@ -12823,7 +12678,7 @@
     input_price: 0.15
     output_price: 1.875
     cache_read_price: 0.0375
-    max_output_tokens: 32768
+    max_output_tokens: 131072
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
