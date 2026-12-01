@@ -1514,6 +1514,120 @@ mod tests {
         assert!(err.contains("move the file aside"), "{err}");
     }
 
+    /// The whole error `predecessors` gives for a history file holding `bytes`, in the
+    /// alternate form that follows the refusal with the parser's error, `{path}` standing
+    /// for the file's path; the file is left as it was.
+    fn history_refusal(tag: &str, bytes: &[u8]) -> String {
+        let dir = TempDir::new(tag);
+        let path = dir.path.join("identity.key");
+        let file = predecessors_path(&path);
+        fs::write(&file, bytes).unwrap();
+        let err = format!("{:#}", predecessors(&path).unwrap_err());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        err.replace(&file.display().to_string(), "{path}")
+    }
+
+    #[test]
+    fn each_history_refusal_reads_in_full() {
+        const REMEDY: &str = "Fix the file or move the file aside to start fresh; it records only retired public hashes, so nothing secret is lost by editing it.";
+        let unversioned = |line: usize, err: &str| {
+            format!(
+                "Mesh identity predecessors file '{{path}}' line {line} has no readable `version` field, so its shape is unknown; this Coyote writes version 1. {REMEDY}: {err}"
+            )
+        };
+        let not_a_record = |line: usize, err: &str| {
+            format!(
+                "Mesh identity predecessors file '{{path}}' line {line} is not a version-1 record. {REMEDY}: {err}"
+            )
+        };
+        let good = history_line("");
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-unversioned",
+                format!("{good}{{\"identity_hash\":\"ab\"}}\n").as_bytes()
+            ),
+            unversioned(2, "missing field `version` at line 1 column 22")
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-garbage",
+                format!("{good}\nnot json\n").as_bytes()
+            ),
+            unversioned(3, "expected ident at line 1 column 2")
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-older",
+                b"{\"version\":0,\"identity_hash\":\"ab\",\"rotated_at\":\"2026-01-01T00:00:00Z\",\"reason\":\"rotate\"}\n"
+            ),
+            format!(
+                "Mesh identity predecessors file '{{path}}' line 1 is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. {REMEDY}"
+            )
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-newer",
+                format!("{good}{{\"version\":2,\"later\":1}}\n").as_bytes()
+            ),
+            format!(
+                "Mesh identity predecessors file '{{path}}' line 2 is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. {REMEDY}"
+            )
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-unknown-field",
+                history_line(",\"note\":\"added by hand\"").as_bytes()
+            ),
+            not_a_record(
+                1,
+                "unknown field `note`, expected one of `version`, `identity_hash`, `rotated_at`, `reason` at line 1 column 94"
+            )
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-missing-field",
+                format!("{good}{{\"version\":1,\"identity_hash\":\"ab\"}}\n").as_bytes()
+            ),
+            not_a_record(2, "missing field `rotated_at` at line 1 column 34")
+        );
+        assert_eq!(
+            history_refusal(
+                "identity-history-full-not-utf8",
+                b"{\"version\":1,\"identity_hash\":\"\xff\"}\n"
+            ),
+            "Failed to read '{path}': stream did not contain valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_read_names_the_error() {
+        let dir = TempDir::new("identity-history-full-unreadable");
+        let path = dir.path.join("identity.key");
+        let file = predecessors_path(&path);
+        fs::create_dir_all(&file).unwrap();
+        let cause = fs::read(&file).unwrap_err();
+
+        assert_eq!(
+            format!("{:#}", predecessors(&path).unwrap_err()),
+            format!("Failed to read '{}': {cause}", file.display())
+        );
+    }
+
+    #[test]
+    fn an_empty_or_blank_history_holds_no_predecessors() {
+        let dir = TempDir::new("identity-history-empty");
+        let path = dir.path.join("identity.key");
+        let file = predecessors_path(&path);
+        for bytes in [b"".as_slice(), b"\n\n"] {
+            fs::write(&file, bytes).unwrap();
+            assert_eq!(predecessors(&path).unwrap(), vec![]);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_post_rename_append_failure_names_both_full_fingerprints() {

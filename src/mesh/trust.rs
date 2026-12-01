@@ -6116,6 +6116,189 @@ mod tests {
         assert!(err.contains("Fix the file, or move it aside"), "{err}");
     }
 
+    /// The whole error `TrustStore::open` gives for a trust list holding `bytes`, in the
+    /// alternate form that follows a refusal with the parser's error, `{path}` standing
+    /// for the file's path. The file is left as it was and nothing is set beside it.
+    fn open_refusal(tag: &str, bytes: &[u8]) -> String {
+        let tmp = TempDir::new(tag);
+        let path = mesh_config_dir(&tmp.path).join("trust.yaml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let err = TrustStore::open(&tmp.path).unwrap_err();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        format!("{err:#}").replace(&path.display().to_string(), "{path}")
+    }
+
+    #[test]
+    fn each_trust_list_refusal_reads_in_full() {
+        const REMEDY: &str = "Fix the file or move the file aside to start fresh; it is the trust list, and a fresh one trusts nobody.";
+        let unversioned = |err: &str| {
+            format!(
+                "Mesh trust list '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2. {REMEDY}: {err}"
+            )
+        };
+        let not_parsed = |err: &str| {
+            format!("Mesh trust list '{{path}}' could not be parsed as version 2. {REMEDY}: {err}")
+        };
+        let older = |found: u64| {
+            format!(
+                "Mesh trust list '{{path}}' is version {found} but this Coyote writes version 2. It predates this layout and no migration exists for versions before 2. {REMEDY}"
+            )
+        };
+        let (identity, destination) = (fake_hash(0x1a), fake_hash(0x2b));
+        let ts = "2026-01-01T00:00:00Z";
+        let entry = format!(
+            "identities:\n  {identity}:\n    added_at: {ts}\n    last_seen_at: {ts}\n    label: null\n    note: null\n    all_destinations: true\n"
+        );
+        for (tag, bytes, expected) in [
+            (
+                "trust-full-empty",
+                String::new(),
+                unversioned("missing field `version`"),
+            ),
+            (
+                "trust-full-unversioned",
+                "identities: {}\n".to_string(),
+                unversioned("missing field `version`"),
+            ),
+            (
+                "trust-full-garbage",
+                "version: [\n".to_string(),
+                unversioned("version: invalid type: sequence, expected u64 at line 1 column 10"),
+            ),
+            (
+                "trust-full-older",
+                "version: 0\nidentities: {}\n".to_string(),
+                older(0),
+            ),
+            (
+                "trust-full-pre-scope",
+                format!("version: 1\n{entry}"),
+                older(1),
+            ),
+            (
+                "trust-full-newer",
+                "version: 3\nidentities: {}\nfuture_section: {}\n".to_string(),
+                format!(
+                    "Mesh trust list '{{path}}' is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. {REMEDY}"
+                ),
+            ),
+            (
+                "trust-full-wrong-type",
+                "version: 2\nidentities: 7\n".to_string(),
+                not_parsed(
+                    "identities: invalid type: integer `7`, expected a map at line 2 column 13",
+                ),
+            ),
+            (
+                "trust-full-unknown-field",
+                format!("version: 2\n{entry}later: true\n"),
+                not_parsed(
+                    "unknown field `later`, expected one of `version`, `identities`, `destinations`, `denied_destinations`, `blocked_identities`, `people`, `self_trust_seeded` at line 9 column 1",
+                ),
+            ),
+            (
+                "trust-full-bad-timestamp",
+                format!("version: 2\n{}", entry.replace(ts, "yesterday")),
+                not_parsed(&format!(
+                    "identities.{identity}: 'yesterday' is not an RFC 3339 timestamp at line 4 column 5"
+                )),
+            ),
+            (
+                "trust-full-non-canonical",
+                format!(
+                    "version: 2\ndenied_destinations:\n  {}:\n    added_at: {ts}\n    note: null\n",
+                    destination.to_ascii_uppercase()
+                ),
+                format!(
+                    "Mesh trust list '{{path}}' has a non-canonical hash '{}' under `denied_destinations`: expected 32 lowercase hex characters. Fix the key, or move the file aside to start a fresh trust list.",
+                    destination.to_ascii_uppercase()
+                ),
+            ),
+            (
+                "trust-full-dangling",
+                format!(
+                    "version: 2\ndestinations:\n  {destination}:\n    identity: {}\n    added_at: {ts}\n    last_seen_at: {ts}\n    label: null\n    note: null\n",
+                    fake_hash(0x3c)
+                ),
+                format!(
+                    "Mesh trust list '{{path}}' binds destination {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
+                    fake_hash(0x3c)
+                ),
+            ),
+        ] {
+            assert_eq!(open_refusal(tag, bytes.as_bytes()), expected, "{tag}");
+        }
+        assert_eq!(
+            open_refusal(
+                "trust-full-not-utf8",
+                b"version: 2\nidentities: {}\n# \xff\n"
+            ),
+            "Failed to read mesh trust list '{path}': stream did not contain valid UTF-8"
+        );
+    }
+
+    /// The plain form, as a caller that shows only the outer error has it, is the refusal
+    /// alone without the parser's error.
+    #[test]
+    fn a_trust_list_refusal_without_the_chain_is_the_refusal_alone() {
+        for (tag, bytes, expected) in [
+            (
+                "trust-plain-unversioned",
+                "identities: {}\n",
+                "Mesh trust list '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2. Fix the file or move the file aside to start fresh; it is the trust list, and a fresh one trusts nobody.",
+            ),
+            (
+                "trust-plain-wrong-type",
+                "version: 2\nidentities: 7\n",
+                "Mesh trust list '{path}' could not be parsed as version 2. Fix the file or move the file aside to start fresh; it is the trust list, and a fresh one trusts nobody.",
+            ),
+        ] {
+            let tmp = TempDir::new(tag);
+            let path = mesh_config_dir(&tmp.path).join("trust.yaml");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            let err = TrustStore::open(&tmp.path).unwrap_err().to_string();
+            assert_eq!(
+                err.replace(&path.display().to_string(), "{path}"),
+                expected,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trust_list_that_cannot_be_read_names_the_error() {
+        let tmp = TempDir::new("trust-full-unreadable");
+        let path = mesh_config_dir(&tmp.path).join("trust.yaml");
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        assert_eq!(
+            format!("{:#}", TrustStore::open(&tmp.path).unwrap_err()),
+            format!(
+                "Failed to read mesh trust list '{}': {cause}",
+                path.display()
+            )
+        );
+        assert!(path.is_dir(), "the path is left as it was");
+    }
+
+    #[test]
+    fn a_missing_trust_list_opens_empty_and_creates_nothing() {
+        let tmp = TempDir::new("trust-full-missing");
+
+        let store = TrustStore::open(&tmp.path).unwrap();
+
+        assert!(store.records().is_empty());
+        assert!(!mesh_config_dir(&tmp.path).exists());
+    }
+
     #[test]
     fn session_trust_never_reaches_the_file() {
         let fx = Fixture::new("trust-session");

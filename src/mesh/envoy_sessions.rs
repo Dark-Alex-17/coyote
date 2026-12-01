@@ -4061,6 +4061,130 @@ mod tests {
         );
     }
 
+    /// The refusal a load gives once the file `file` names in a planted store holds
+    /// `bytes`, `{path}` standing for that file; the file is left as it was.
+    fn planted_refusal(
+        tag: &str,
+        file: impl Fn(&EnvoySessions) -> PathBuf,
+        bytes: &[u8],
+    ) -> String {
+        let (_tmp, store) = planted_store(tag);
+        let path = file(&store);
+        fs::write(&path, bytes).unwrap();
+        let err = refusal_naming(&store, &path);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        err
+    }
+
+    const UNVERSIONED: &str = "Mesh envoy memory '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1. It is cache: move the file aside to start fresh.";
+    const OLDER: &str = "Mesh envoy memory '{path}' is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. It is cache: move the file aside to start fresh.";
+    const NEWER: &str = "Mesh envoy memory '{path}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.";
+    const NOT_UTF8: &str = "Mesh envoy memory '{path}' could not be read or written: stream did not contain valid UTF-8";
+
+    #[test]
+    fn each_record_refusal_reads_in_full() {
+        let record = |store: &EnvoySessions| record_path(store, IDENTITY_A, "thread-one");
+        for (tag, bytes, expected) in [
+            ("envoy-record-full-empty", b"".as_slice(), UNVERSIONED),
+            (
+                "envoy-record-full-unversioned",
+                b"identity: x\n",
+                UNVERSIONED,
+            ),
+            ("envoy-record-full-garbage", b"version: [\n", UNVERSIONED),
+            ("envoy-record-full-older", b"version: 0\n", OLDER),
+            (
+                "envoy-record-full-newer",
+                b"version: 2\nfuture_field: 1\n",
+                NEWER,
+            ),
+            (
+                "envoy-record-full-missing-field",
+                b"version: 1\n",
+                "Mesh envoy memory '{path}' is not a record this Coyote reads: missing field `identity`. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "envoy-record-full-not-utf8",
+                b"version: 1\n# \xff\n",
+                NOT_UTF8,
+            ),
+        ] {
+            assert_eq!(planted_refusal(tag, record, bytes), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn each_index_refusal_reads_in_full() {
+        let index = |store: &EnvoySessions| store.index_path();
+        for (tag, bytes, expected) in [
+            ("envoy-index-full-empty", b"".as_slice(), UNVERSIONED),
+            (
+                "envoy-index-full-unversioned",
+                br#"{"entries": []}"#,
+                UNVERSIONED,
+            ),
+            ("envoy-index-full-garbage", b"{not json", UNVERSIONED),
+            ("envoy-index-full-older", br#"{"version": 0}"#, OLDER),
+            (
+                "envoy-index-full-newer",
+                br#"{"version": 2, "later": true}"#,
+                NEWER,
+            ),
+            (
+                "envoy-index-full-missing-field",
+                br#"{"version": 1}"#,
+                "Mesh envoy memory '{path}' is not a record this Coyote reads: missing field `entries` at line 1 column 14. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "envoy-index-full-not-utf8",
+                b"{\"version\": 1, \"entries\": [\"\xff\"]}",
+                NOT_UTF8,
+            ),
+        ] {
+            assert_eq!(planted_refusal(tag, index, bytes), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_names_the_error() {
+        let (_tmp, store) = planted_store("envoy-record-full-unreadable");
+        let path = record_path(&store, IDENTITY_A, "thread-one");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read_to_string(&path).unwrap_err();
+
+        assert_eq!(
+            refusal_naming(&store, &path),
+            format!("Mesh envoy memory '{{path}}' could not be read or written: {cause}")
+        );
+        assert!(path.is_dir(), "the path is left as it was");
+    }
+
+    #[test]
+    fn a_missing_record_or_index_loads_nothing() {
+        let (_tmp, store) = planted_store("envoy-record-full-missing");
+        fs::remove_file(record_path(&store, IDENTITY_A, "thread-one")).unwrap();
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+                .unwrap()
+                .is_none()
+        );
+
+        let (_tmp, store) = planted_store("envoy-index-full-missing");
+        fs::remove_file(store.index_path()).unwrap();
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn an_unknown_record_version_is_refused_in_place_never_migrated() {
         let (_tmp, store) = planted_store("envoy-sessions-never-migrated");
