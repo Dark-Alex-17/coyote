@@ -61,7 +61,8 @@ A later run with the same key compares against the saved output instead of
 running the command again, and the worktree is only added when some red
 command has no saved run. An unreadable record counts as absent.
 The two full outputs are compared with the coder agent's own gate_lib.sh
-helpers through bash, by the rule its verify_tests gate applies: the failure
+helpers through the first bash on PATH outside System32
+(base_suite.bash_program), by the rule its verify_tests gate applies: the failure
 is pre-existing only when the base run is red (and did not time out) with
 the same exit code, the current run was not killed by a signal, and either
 every currently failing test id already failed on the base, or neither run
@@ -466,9 +467,13 @@ def gate_call(fn, path, budget):
     """Run one gate_lib.sh helper on output file `path`; return (status, stdout)."""
     if not os.path.isfile(GATE_LIB):
         raise GateUnavailable(f"{os.path.normpath(GATE_LIB)} not found")
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    import base_suite
+
     try:
         r = subprocess.run(
-            ["bash", "-c", 'source "$1" || exit 90; "$2" "$3"', "gate", GATE_LIB, fn, path],
+            [base_suite.bash_program(), "-c", 'source "$1" || exit 90; "$2" "$3"', "gate", GATE_LIB, fn, path],
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -352,6 +352,60 @@ fn red_runs_are_compared_with_a_baseline_on_the_diff_base() {
     assert!(!text.contains("Verification run `sh old.sh`"), "{text}");
 }
 
+/// The baseline comparison runs gate_lib.sh under the bash the shared
+/// resolver picks, never a `bash` under a System32 directory, which on
+/// Windows is the WSL launcher. The decoy leads PATH and exits as a failed
+/// source would. Unix only: the decoy needs an executable bit.
+#[cfg(unix)]
+#[test]
+fn the_baseline_comparison_skips_a_system32_bash_that_leads_path() {
+    use std::os::unix::fs::PermissionsExt;
+    if missing(&["python3", "bash", "git"]) {
+        return;
+    }
+    let dir = fixture_dir("system32-bash");
+    let decoy_dir = dir.0.join("Windows").join("System32");
+    fs::create_dir_all(&decoy_dir).unwrap();
+    let decoy = decoy_dir.join("bash");
+    fs::write(&decoy, "#!/bin/sh\nexit 90\n").unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
+    let led_by_decoy = format!("{}:{}", decoy_dir.display(), env::var("PATH").unwrap());
+    let plain = which::which_in("bash", Some(&led_by_decoy), &dir.0).unwrap();
+    assert_eq!(plain, decoy, "the decoy must lead a plain PATH lookup");
+
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("old.sh"), "echo 'FAILED: known breakage'\nexit 1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("other.txt"), "head\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "head"]);
+
+    let out = script(
+        &dir.0,
+        "run_checks.py",
+        "system32-bash",
+        &json!({
+            "project_dir": repo.to_string_lossy(),
+            "verification_commands": ["sh old.sh"],
+            "diff_base": base,
+        }),
+        &[("PATH", led_by_decoy.as_str())],
+    );
+    let baseline = &out["exec_results"][0]["baseline"];
+    assert!(
+        !baseline["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sourcing gate_lib.sh failed"),
+        "{out}"
+    );
+    assert_eq!(baseline["status"], "pre-existing", "{out}");
+}
+
 /// The saved diff-base run records under the repository's git dir.
 #[cfg(unix)]
 fn saved_base_runs(repo: &Path) -> Vec<PathBuf> {
