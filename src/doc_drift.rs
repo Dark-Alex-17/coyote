@@ -8703,12 +8703,7 @@ mod mesh_docs {
             fn_body(mesh, "left_state").contains(left_format),
             "src/repl/mesh.rs's left_state no longer formats {left_format}, the order this test splices its parts in"
         );
-        let repl = read(repo_root().join("src/repl/mesh.rs"));
-        let no_route_marker = repl
-            .split_once("const NO_ROUTE_STATE: &str =")
-            .and_then(|(_, rest)| rest.split_once(";\n"))
-            .and_then(|(value, _)| string_literals(value).into_iter().next())
-            .expect("src/repl/mesh.rs defines NO_ROUTE_STATE as one string literal");
+        let no_route_marker = const_str(mesh, "NO_ROUTE_STATE");
         assert!(
             no_route_marker.starts_with("(no route: "),
             "NO_ROUTE_STATE no longer opens the way this test reads it: {no_route_marker:?}"
@@ -8728,11 +8723,7 @@ mod mesh_docs {
             .skip_while(|line| !line.starts_with('└'))
             .skip(1)
             .collect();
-        let name_line = repl
-            .split_once("const NAME_ADDRESSING_LINE: &str =")
-            .and_then(|(_, rest)| rest.split_once(";\n"))
-            .and_then(|(value, _)| string_literals(value).into_iter().next())
-            .expect("src/repl/mesh.rs defines NAME_ADDRESSING_LINE as one string literal");
+        let name_line = const_str(mesh, "NAME_ADDRESSING_LINE");
         assert!(
             !footer.contains(&name_line.as_str()),
             "the name-addressing line moved into the people help:\n{sample}"
