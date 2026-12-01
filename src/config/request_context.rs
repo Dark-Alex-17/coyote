@@ -28672,7 +28672,11 @@ mod tests {
             return;
         }
         let out = run_gauntlet_script("default_lanes.py", &json!({}));
-        assert_eq!(out["forced_lanes"], json!(["code-review", "adversary"]));
+        assert_eq!(
+            out["forced_lanes"],
+            json!(["code-review"]),
+            "without a plan context the fallback must not force adversary: {out}"
+        );
         assert!(
             out["lanes_degraded"]
                 .as_str()
@@ -28681,9 +28685,29 @@ mod tests {
             "the degradation note must name the deterministic defaults: {out}"
         );
 
+        let planned = run_gauntlet_script(
+            "default_lanes.py",
+            &json!({"plan_context": "Add a retry budget to the fetcher."}),
+        );
+        assert_eq!(
+            planned["forced_lanes"],
+            json!(["code-review", "adversary"]),
+            "a plan context must add adversary: {planned}"
+        );
+        let blank = run_gauntlet_script("default_lanes.py", &json!({"plan_context": "  \n"}));
+        assert_eq!(
+            blank["forced_lanes"],
+            json!(["code-review"]),
+            "a blank plan context must not add adversary: {blank}"
+        );
+
         let probe = run_gauntlet_script(
             "default_lanes.py",
-            &json!({"consumer_surface": true, "probe_context": "make run && hurl tests/"}),
+            &json!({
+                "consumer_surface": true,
+                "probe_context": "make run && hurl tests/",
+                "plan_context": "Add a retry budget to the fetcher."
+            }),
         );
         assert_eq!(
             probe["forced_lanes"],
@@ -28710,7 +28734,7 @@ mod tests {
         );
         assert_eq!(
             out["forced_lanes"],
-            json!(["code-review", "adversary", "security"]),
+            json!(["code-review", "security"]),
             "a caller-forced lane must survive the fallback: {out}"
         );
 
@@ -28718,7 +28742,7 @@ mod tests {
         let bogus = run_gauntlet_script("default_lanes.py", &json!({"forced_lanes": ["bogus"]}));
         assert_eq!(
             bogus["forced_lanes"],
-            json!(["code-review", "adversary"]),
+            json!(["code-review"]),
             "unknown forced names must be ignored: {bogus}"
         );
 
@@ -28747,7 +28771,7 @@ mod tests {
             let out = run_gauntlet_script("default_lanes.py", &state);
             assert_eq!(
                 out["forced_lanes"],
-                json!(["code-review", "adversary", "security"]),
+                json!(["code-review", "security"]),
                 "security signal {state} must force the security lane: {out}"
             );
         }
@@ -28764,7 +28788,7 @@ mod tests {
         let out = run_gauntlet_script("default_lanes.py", &json!({"consumer_surface": true}));
         assert_eq!(
             out["forced_lanes"],
-            json!(["code-review", "adversary"]),
+            json!(["code-review"]),
             "a consumer surface without a probe_context must not add probe: {out}"
         );
 
@@ -28774,7 +28798,7 @@ mod tests {
         );
         assert_eq!(
             out["forced_lanes"],
-            json!(["code-review", "adversary", "probe"]),
+            json!(["code-review", "probe"]),
             "a consumer surface with a probe_context must add probe: {out}"
         );
     }

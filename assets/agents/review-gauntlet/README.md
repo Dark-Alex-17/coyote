@@ -121,8 +121,8 @@ those rules are *structure*:
   lane result (`lane_fault.py`) that the gate reports as BLOCKED *naming the
   lane* — distinct from SKIPPED (not selected). A dead `parse` records a fault
   and jumps straight to the gate (`parse_fault.py`). A dead `select_lanes`
-  degrades to a deterministic selection (`default_lanes.py`): code-review +
-  adversary, plus probe on consumer surface *with a local-run recipe*, plus
+  degrades to a deterministic selection (`default_lanes.py`): code-review,
+  plus adversary when a plan context exists, plus probe on consumer surface *with a local-run recipe*, plus
   security on auth/deps/exec
   signals or hardened posture, unioned with caller-forced lanes — wider, never
   narrower. A crashed `build_items` records a fault so an all-SKIPPED gate
