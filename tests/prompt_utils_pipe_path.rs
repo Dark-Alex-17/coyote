@@ -400,10 +400,11 @@ mod other_shells {
 
     /// Each case is its own shell process, and most of a case's time is
     /// the helper waiting on the reply path, so one flavour's cases run
-    /// side by side (a flavour at a time, to bound the processes alive at
+    /// side by side (eight at a time, to bound the processes alive at
     /// once) and every failing one is reported.
     #[test]
     fn every_shell_flavour_opens_the_reply_path_as_given() {
+        const AT_ONCE: usize = 8;
         let script = "v=\"$(confirm 'Go? sh-x7x')\"; echo \"rc=$? v=[$v]\"";
         let mut failures = Vec::new();
         for (program, args) in &shell_flavours() {
@@ -413,43 +414,48 @@ mod other_shells {
                     cases.push((ostype, *spelling));
                 }
             }
-            thread::scope(|scope| {
-                let runs: Vec<_> = cases
-                    .iter()
-                    .map(|&(ostype, spelling)| {
-                        let case = format!("{program} {args:?} OSTYPE={ostype:?} {spelling:?}");
-                        let named = case.clone();
-                        let run = scope.spawn(move || {
-                            let case = named;
-                            let out = shell(program, args, ostype, spelling, script);
-                            let stdout = text(&out.stdout);
-                            let stderr = text(&out.stderr);
-                            let mut problems = Vec::new();
-                            match opened_path(&out) {
-                                Some(opened) if opened == spelling => {}
-                                Some(opened) => problems
-                                    .push(format!("{case}: opened {opened:?}, not as given")),
-                                None => problems
-                                    .push(format!("{case}: no redirection error in {stderr:?}")),
+            for batch in cases.chunks(AT_ONCE) {
+                thread::scope(|scope| {
+                    let runs: Vec<_> = batch
+                        .iter()
+                        .map(|&(ostype, spelling)| {
+                            let case = format!("{program} {args:?} OSTYPE={ostype:?} {spelling:?}");
+                            let named = case.clone();
+                            let run = scope.spawn(move || {
+                                let case = named;
+                                let out = shell(program, args, ostype, spelling, script);
+                                let stdout = text(&out.stdout);
+                                let stderr = text(&out.stderr);
+                                let mut problems = Vec::new();
+                                match opened_path(&out) {
+                                    Some(opened) if opened == spelling => {}
+                                    Some(opened) => problems
+                                        .push(format!("{case}: opened {opened:?}, not as given")),
+                                    None => problems.push(format!(
+                                        "{case}: no redirection error in {stderr:?}"
+                                    )),
+                                }
+                                if !stdout.contains("rc=1 v=[]") {
+                                    problems.push(format!("{case}: stdout {stdout:?}"));
+                                }
+                                if stderr.matches("prompt reply channel closed").count() != 1 {
+                                    problems.push(format!("{case}: stderr {stderr:?}"));
+                                }
+                                problems
+                            });
+                            (case, run)
+                        })
+                        .collect();
+                    for (case, run) in runs {
+                        match run.join() {
+                            Ok(problems) => failures.extend(problems),
+                            Err(_) => {
+                                failures.push(format!("{case}: panicked; its message is above"))
                             }
-                            if !stdout.contains("rc=1 v=[]") {
-                                problems.push(format!("{case}: stdout {stdout:?}"));
-                            }
-                            if stderr.matches("prompt reply channel closed").count() != 1 {
-                                problems.push(format!("{case}: stderr {stderr:?}"));
-                            }
-                            problems
-                        });
-                        (case, run)
-                    })
-                    .collect();
-                for (case, run) in runs {
-                    match run.join() {
-                        Ok(problems) => failures.extend(problems),
-                        Err(_) => failures.push(format!("{case}: panicked; its message is above")),
+                        }
                     }
-                }
-            });
+                });
+            }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -616,17 +622,23 @@ mod other_shells {
             assert!(status.success(), "{ostype} {locale:?}: {:?}", text(&stderr));
             // A host without the requested locale installed makes bash warn
             // before the helper runs; that line is the host's, not the helper's.
-            let stderr: Vec<u8> = stderr
+            let host_warning = |line: &[u8]| {
+                let line = String::from_utf8_lossy(line);
+                locale.is_some_and(|lc| {
+                    line.contains("warning: setlocale:") && line.contains(&format!("({lc})"))
+                })
+            };
+            let helper_stderr: Vec<u8> = stderr
                 .split_inclusive(|&b| b == b'\n')
-                .filter(|line| !line.starts_with(b"bash: warning: setlocale: "))
+                .filter(|line| !host_warning(line))
                 .flatten()
                 .copied()
                 .collect();
             let expected = format!("first=0 [1]\nsecond=0 [{answer}]\nthird=0 [1]\n");
             assert_eq!(
-                stderr,
+                helper_stderr,
                 expected.as_bytes(),
-                "{ostype} {locale:?}: {:?}",
+                "{ostype} {locale:?}: the whole stderr was {:?}",
                 text(&stderr)
             );
             for request in &requests {

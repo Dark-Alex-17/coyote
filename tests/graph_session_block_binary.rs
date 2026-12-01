@@ -259,7 +259,7 @@ fn check_each_concurrently<C: Sync>(
     check: impl Fn(usize, &C) + Sync,
 ) {
     const AT_ONCE: usize = 8;
-    let mut failed: Vec<&str> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     for (chunk, batch) in cases.chunks(AT_ONCE).enumerate() {
         std::thread::scope(|scope| {
             let check = &check;
@@ -268,16 +268,21 @@ fn check_each_concurrently<C: Sync>(
                 .enumerate()
                 .map(|(offset, case)| scope.spawn(move || check(chunk * AT_ONCE + offset, case)))
                 .collect();
-            failed.extend(
-                runs.into_iter()
-                    .zip(batch)
-                    .filter_map(|(run, case)| run.join().is_err().then(|| label(case))),
-            );
+            failed.extend(runs.into_iter().zip(batch).filter_map(|(run, case)| {
+                let payload = run.join().err()?;
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("a panic with a non-string payload");
+                Some(format!("{}: {message}", label(case)))
+            }));
         });
     }
     assert!(
         failed.is_empty(),
-        "these cases failed, each with its message above: {failed:?}"
+        "these cases failed:\n{}",
+        failed.join("\n")
     );
 }
 
