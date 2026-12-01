@@ -477,15 +477,13 @@ mod git_tools {
         )
     }
 
-    /// With one base commit and one change commit, the tools report exactly
-    /// the change, and an option-shaped `--base` that git would read as
-    /// `--output=<file>` is refused by every tool without writing.
-    #[test]
-    fn design_retrospective_git_tools_read_the_range_and_refuse_option_bases() {
+    /// A scratch repository with a `seed the base` commit tagged `start` and
+    /// an `add the feature` commit on top, or None when bash or git is missing.
+    fn feature_repo() -> Option<(ScratchDir, PathBuf)> {
         for binary in ["bash", "git"] {
             if which::which(binary).is_err() {
                 eprintln!("skipping: {binary} not available");
-                return;
+                return None;
             }
         }
         let unique = SystemTime::now()
@@ -504,6 +502,17 @@ mod git_tools {
         fs::write(repo.join("feature.txt"), "feature body\n").unwrap();
         git(&repo, &["add", "feature.txt"]);
         git(&repo, &["commit", "-q", "-m", "add the feature"]);
+        Some((scratch, repo))
+    }
+
+    /// With one base commit and one change commit, the tools report exactly
+    /// the change, and an option-shaped `--base` that git would read as
+    /// `--output=<file>` is refused by every tool without writing.
+    #[test]
+    fn design_retrospective_git_tools_read_the_range_and_refuse_option_bases() {
+        let Some((scratch, repo)) = feature_repo() else {
+            return;
+        };
 
         let (code, out, err) = run_tool(&repo, "get_changed_files", &[("argc_base", "start")]);
         assert_eq!(code, 0, "get_changed_files failed: {err}");
@@ -556,6 +565,31 @@ mod git_tools {
                 !target.exists(),
                 "{function} let git write {} through an option-shaped base",
                 target.display()
+            );
+        }
+    }
+
+    /// A base git cannot resolve fails the tool with git's own error rather
+    /// than printing that error as if it were the change.
+    #[test]
+    fn design_retrospective_git_tools_fail_on_a_bad_revision() {
+        let Some((_scratch, repo)) = feature_repo() else {
+            return;
+        };
+        for (function, subcommand) in [
+            ("get_changed_files", "diff"),
+            ("get_diff", "diff"),
+            ("get_log", "log"),
+        ] {
+            let (code, out, err) = run_tool(&repo, function, &[("argc_base", "no-such-ref")]);
+            assert_eq!(
+                code, 1,
+                "{function} must fail on a bad revision: out={out} err={err}"
+            );
+            assert!(
+                out.contains(&format!("error: git {subcommand} failed: "))
+                    && out.contains("no-such-ref"),
+                "{function} must report git's failure: {out}"
             );
         }
     }
