@@ -87,18 +87,18 @@ use crate::mesh::{
 use crate::repl::mesh::{
     ACCESS_REQUEST_STATE, ANNOUNCE_OFF_ROW, ANNOUNCE_WAIT_LEAD, ANNOUNCE_WAIT_TAIL,
     ANOTHER_SESSION_ASKER, ANSWER_FOOTER_LEAD, ANSWER_FOOTER_TAIL, ASKED_BY_JOIN, ASKED_LABEL,
-    ASKING_LEAD, AUDIENCE_ROW_INDENT, AUDIENCE_ROW_SEPARATOR, BRIEF_CARD_EMPTY_LABEL,
-    BRIEF_CARD_LABEL, BRIEF_DIGEST_AS_OF_LEAD, BRIEF_DIGEST_AS_OF_TAIL,
+    ASKING_LEAD, AUDIENCE_ROW_INDENT, AUDIENCE_ROW_SEPARATOR, BRIEF_AUTO_PREVIEW_ROW,
+    BRIEF_CARD_EMPTY_LABEL, BRIEF_CARD_LABEL, BRIEF_DIGEST_AS_OF_LEAD, BRIEF_DIGEST_AS_OF_TAIL,
     BRIEF_DIGEST_NONE_YET_LABEL, BRIEF_DIGEST_UNUSED_LEAD, BRIEF_DIGEST_UNUSED_TAIL,
-    BRIEF_MODE_AUTO_LINE, BRIEF_MODE_MANUAL_LINE, BRIEF_MODE_OFF_LINE, BRIEF_NOT_YET,
-    BRIEF_NOTE_LABEL, BRIEF_NOTE_NONE_LABEL, BRIEF_OFF_BARE, BRIEF_SECTION_SEPARATOR,
-    BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL, COLLECT_FROM_THAT_SESSION, COMMANDS,
-    CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL, DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL,
-    DISCONNECTED_WARNING_TAIL, DISMISS_ALL_LEAD, DISMISS_ALL_SILENT_TAIL, DISMISS_ALL_TOLD_TAIL,
-    DISMISSED_SILENT_TEMPLATE, DISMISSED_TOLD_TEMPLATE, DROPPED_WARNING_TAIL,
-    EARLIER_USER_HASHES_KEY, EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_ASKS_LABEL, ENVOY_MEMORY_KEY,
-    FETCH_ANSWERED_LOCALLY_TEMPLATE, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL,
-    FETCH_PROGRESS_WAIT, FETCH_UNREACHABLE_TAIL, FOLLOW_UP_FROM_THAT_SESSION,
+    BRIEF_MANUAL_PREVIEW_ROW, BRIEF_MODE_AUTO_LINE, BRIEF_MODE_MANUAL_LINE, BRIEF_MODE_OFF_LINE,
+    BRIEF_NOT_YET, BRIEF_NOTE_LABEL, BRIEF_NOTE_NONE_LABEL, BRIEF_OFF_BARE, BRIEF_OFF_PREVIEW_ROW,
+    BRIEF_SECTION_SEPARATOR, BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL, COLLECT_FROM_THAT_SESSION,
+    COMMANDS, CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL, DID_YOU_MEAN_LEAD,
+    DID_YOU_MEAN_TAIL, DISCONNECTED_WARNING_TAIL, DISMISS_ALL_LEAD, DISMISS_ALL_SILENT_TAIL,
+    DISMISS_ALL_TOLD_TAIL, DISMISSED_SILENT_TEMPLATE, DISMISSED_TOLD_TEMPLATE,
+    DROPPED_WARNING_TAIL, EARLIER_USER_HASHES_KEY, EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_ASKS_LABEL,
+    ENVOY_MEMORY_KEY, FETCH_ANSWERED_LOCALLY_TEMPLATE, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD,
+    FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT, FETCH_UNREACHABLE_TAIL, FOLLOW_UP_FROM_THAT_SESSION,
     FOLLOW_UP_PROGRESS_TEMPLATE, FORGET_CLAIMS_MANY, FORGET_CLAIMS_ONE, FORGET_CLAIMS_TAIL,
     FORGOT_LEAD, FORGOT_MEMORY_LEAD, FORGOT_MEMORY_TAIL, FORGOT_TAIL, GROUPS, HOURLY_CADENCE,
     INBOUND_AWAITING, INBOX_ANSWERING, INBOX_CLEAR_LEAD, INBOX_CLEAR_TAIL, INBOX_CLEAR_UNDONE,
@@ -133,15 +133,15 @@ use crate::repl::mesh::{
     SESSIONS_WORD, SHARE_RULES_TABLE_HEADER, SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED,
     SHARE_VERDICT_NOT_ALLOWED, SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED,
     STALE_LEGEND_LEAD, STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL,
-    START_RNSD_WARNING_TAIL, STATUS_PROGRESS_TEMPLATE, STATUS_UNREACHABLE_TAIL,
-    STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD, SUPERSEDED_STATE_TAIL,
-    SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE, TOO_LARGE_REFUSAL_TEMPLATE,
-    TRUSTED_CHANGE_LEAD, TRUSTED_CHANGE_TAIL, TRUSTED_FOR_EVERY_SESSION_TAIL, TRUSTED_LEAD,
-    UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNREACHABLE_WARNING_CLOSE,
-    UNREACHABLE_WARNING_LEAD, UNSERVABLE_LEAD, UNSERVABLE_REFUSE, UNSERVABLE_SIZE_LEAD,
-    UNSERVABLE_SIZE_LIMIT, UNSERVABLE_SIZE_TAIL, UNSERVABLE_TAIL, UNTRUSTED_REQUEST_LISTED,
-    USER_HASH_KEY, USER_KNOWN, USER_NOW_KNOWN, VIA_DIRECT, VIA_STORE_AND_FORWARD, WARNING_LEAD,
-    interface_warnings, is_group,
+    START_RNSD_WARNING_TAIL, STATUS_CARD_PREVIEW_ROW, STATUS_PROGRESS_TEMPLATE,
+    STATUS_UNREACHABLE_TAIL, STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD,
+    SUPERSEDED_STATE_TAIL, SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE,
+    TOO_LARGE_REFUSAL_TEMPLATE, TRUSTED_CHANGE_LEAD, TRUSTED_CHANGE_TAIL,
+    TRUSTED_FOR_EVERY_SESSION_TAIL, TRUSTED_LEAD, UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL,
+    UNREACHABLE_WARNING_CLOSE, UNREACHABLE_WARNING_LEAD, UNSERVABLE_LEAD, UNSERVABLE_REFUSE,
+    UNSERVABLE_SIZE_LEAD, UNSERVABLE_SIZE_LIMIT, UNSERVABLE_SIZE_TAIL, UNSERVABLE_TAIL,
+    UNTRUSTED_REQUEST_LISTED, USER_HASH_KEY, USER_KNOWN, USER_NOW_KNOWN, VIA_DIRECT,
+    VIA_STORE_AND_FORWARD, WARNING_LEAD, interface_warnings, is_group,
 };
 use crate::supervisor::notification::mesh_notification;
 use crate::testing::EnvVarGuard;
@@ -4083,6 +4083,46 @@ fn the_on_preview_names_the_local_rnsd_audience() {
     );
 }
 
+/// The `.mesh on` preview sample shows the status-card row and the auto brief row
+/// `render_on_preview` pushes, and the prose under it quotes the off row and says the
+/// manual row drops the digest.
+#[test]
+fn the_on_preview_quotes_the_status_card_and_brief_rows() {
+    for row in [BRIEF_AUTO_PREVIEW_ROW, BRIEF_MANUAL_PREVIEW_ROW] {
+        assert!(
+            row.contains("never sent as such"),
+            "the preview's brief row says the brief is never sent: {row:?}"
+        );
+    }
+    assert!(
+        BRIEF_AUTO_PREVIEW_ROW.contains("the session digest in auto mode")
+            && !BRIEF_MANUAL_PREVIEW_ROW.contains("digest"),
+        "only the auto row names the digest: {BRIEF_AUTO_PREVIEW_ROW:?} / {BRIEF_MANUAL_PREVIEW_ROW:?}"
+    );
+    assert!(
+        BRIEF_OFF_PREVIEW_ROW.contains("nothing about this session behind it")
+            && !BRIEF_OFF_PREVIEW_ROW.contains("never sent as such"),
+        "the preview's off row says no brief stands behind the envoy: {BRIEF_OFF_PREVIEW_ROW:?}"
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let on = section(&wiki_page(&wiki, "Mesh-Commands.md"), "### `.mesh on`")
+        .expect("Mesh-Commands.md has a `.mesh on` section");
+    // `phrase_hits` flattens the page, which would drop the indent these rows are held to.
+    for row in [STATUS_CARD_PREVIEW_ROW, BRIEF_AUTO_PREVIEW_ROW] {
+        assert!(
+            on.contains(&format!("\n{row}\n")),
+            "Mesh-Commands.md's `.mesh on` preview sample lacks the row {row:?}"
+        );
+    }
+    let off = BRIEF_OFF_PREVIEW_ROW.trim_start();
+    assert!(
+        on.contains("Under brief mode manual the brief row drops the digest; under off it reads")
+            && on.contains(&format!("`{off}`.")),
+        "Mesh-Commands.md's `.mesh on` section does not say how the brief row reads under manual and off ({off:?}):\n{on}"
+    );
+}
+
 /// The line a join prints, with the session and short destination as placeholders.
 fn joined_line_needle() -> String {
     format!("{JOINED_LEAD}{YOU} / <session> (<dest8>){JOINED_TAIL}")
@@ -6469,6 +6509,20 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "everyone on this LAN",
             "everyone joined to that relay",
             "anyone on the internet who reaches that relay",
+        ]
+    );
+    assert_eq!(
+        [
+            STATUS_CARD_PREVIEW_ROW,
+            BRIEF_AUTO_PREVIEW_ROW,
+            BRIEF_MANUAL_PREVIEW_ROW,
+            BRIEF_OFF_PREVIEW_ROW,
+        ],
+        [
+            "  status card: this session's objective, state, repo and todo, served to trusted sessions on request",
+            "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such",
+            "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such",
+            "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on",
         ]
     );
     assert_eq!(

@@ -2229,6 +2229,16 @@ fn doc_drift_splices_follow_the_producers_order() {
             "\"{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}\", audience(interface)",
         ),
         (
+            "render_on_preview",
+            "the_on_preview_quotes_the_status_card_and_brief_rows",
+            "lines.push(STATUS_CARD_PREVIEW_ROW.to_string());",
+        ),
+        (
+            "render_on_preview",
+            "the_on_preview_quotes_the_status_card_and_brief_rows",
+            "match config.brief { MeshBrief::Auto => BRIEF_AUTO_PREVIEW_ROW, MeshBrief::Manual => BRIEF_MANUAL_PREVIEW_ROW, MeshBrief::Off => BRIEF_OFF_PREVIEW_ROW, }",
+        ),
+        (
             "route_request_line",
             "route_progress_line",
             "\"{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}\", short(destination), PATH_REQUEST_TIMEOUT.as_secs()",
@@ -3642,52 +3652,12 @@ fn autostart_prints_nothing_beside_the_joined_line() {
 }
 
 /// The Commands page's `## envoy` lead (the text before its first `###`) says the card is
-/// served and the brief never is and points at the Mesh page, the `.mesh on` preview
-/// sample shows the status-card line and the auto brief line `render_on_preview` pushes
-/// and the prose under it quotes the off row, and the `.mesh messaging send` section says
-/// nothing waits on a message, its reply landing in the inbox in the message's thread
-/// while `.mesh messaging sent` lists it as `sent`. `render_on_preview` is private, so its
-/// rows are read here; `src/doc_drift.rs` holds the brief and objective lines.
+/// served and the brief never is and points at the Mesh page, and the `.mesh messaging
+/// send` section says nothing waits on a message, its reply landing in the inbox in the
+/// message's thread while `.mesh messaging sent` lists it as `sent`. `src/doc_drift.rs`
+/// holds the `.mesh on` preview rows, the brief and the objective lines.
 #[test]
-fn the_commands_page_quotes_the_on_preview_brief_rows_and_the_envoy_lead() {
-    let preview = string_literals(&fn_body("src/repl/mesh.rs", "render_on_preview"));
-    let card_rows: Vec<&String> = preview
-        .iter()
-        .filter(|literal| literal.starts_with("  status card: "))
-        .collect();
-    assert_eq!(
-        card_rows.len(),
-        1,
-        "render_on_preview pushes one status-card line: {card_rows:?}"
-    );
-    let brief_rows: Vec<&String> = preview
-        .iter()
-        .filter(|literal| literal.starts_with("  brief: "))
-        .collect();
-    assert_eq!(
-        brief_rows.len(),
-        3,
-        "render_on_preview pushes one brief line per brief mode: {brief_rows:?}"
-    );
-    // The match arms follow the enum's order: auto, manual, off.
-    let (auto_row, manual_row, off_row) = (brief_rows[0], brief_rows[1], brief_rows[2]);
-    for row in [auto_row, manual_row] {
-        assert!(
-            row.contains("never sent as such"),
-            "the preview's brief line says the brief is never sent: {row:?}"
-        );
-    }
-    assert!(
-        auto_row.contains("the session digest in auto mode") && !manual_row.contains("digest"),
-        "only the auto row names the digest: {auto_row:?} / {manual_row:?}"
-    );
-    assert!(
-        off_row.starts_with("  brief: none (brief mode is off): ")
-            && off_row.contains("nothing about this session behind it")
-            && !off_row.contains("never sent as such"),
-        "the preview's off row says no brief stands behind the envoy: {off_row:?}"
-    );
-
+fn the_commands_page_carries_the_envoy_lead_and_the_message_send_section() {
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let envoy = section("Mesh-Commands.md", &page, "## envoy");
@@ -3702,19 +3672,6 @@ fn the_commands_page_quotes_the_on_preview_brief_rows_and_the_envoy_lead() {
             "Mesh-Commands.md's card-and-brief lead does not carry {needle:?}:\n{lead}"
         );
     }
-    for line in [card_rows[0], auto_row] {
-        assert!(
-            page.contains(&format!("\n{line}\n")),
-            "Mesh-Commands.md's `.mesh on` preview sample lacks the line {line:?}"
-        );
-    }
-    assert!(
-        page.contains("Under brief mode manual the brief row drops the digest; under off it reads")
-            && page.contains(&format!("`{}`.", off_row.trim_start())),
-        "Mesh-Commands.md's `.mesh on` section does not say how the brief row reads under manual and off ({:?}):\n{}",
-        off_row.trim_start(),
-        section("Mesh-Commands.md", &page, "### `.mesh on`")
-    );
     let message = flat(&section(
         "Mesh-Commands.md",
         &page,
@@ -3819,17 +3776,38 @@ fn render_inbox_labels_its_rows_in_the_order_doc_drift_quotes() {
 /// The `.mesh envoy answer` section says the block is printed first, that an id may be
 /// given by prefix, and quotes the prompt and the completion row shape with its cut
 /// length. The Mesh page's envoy section says escalations reach the human only through
-/// the REPL. The private parts are read here on every run: the answered state word and
-/// the prompt, the order `render_pending` lists its sections in, the header shapes, the
-/// painting, and the order `fn answer` does things in. `src/doc_drift.rs` holds the
-/// pending-lists sample and prose to the titles, commands, state words and entry
-/// fragments, and the section to the line a returning peer prints.
+/// the REPL. The private parts are read here on every run: the state word and time label
+/// `QuestionRow` picks for each pending state, the access row's path count, the answered
+/// state word and the prompt, the order `render_pending` lists its sections in, the
+/// header shapes, the painting, and the order `fn answer` does things in.
+/// `src/doc_drift.rs` holds the pending-lists sample and prose to the titles, commands,
+/// state words and entry fragments, and the section to the line a returning peer prints.
 #[test]
 fn the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt() {
-    assert!(
-        method_body("src/repl/mesh.rs", "outbound")
-            .contains("PendingState::Answered => AWAITING_THE_MODEL,"),
-        "QuestionRow::outbound no longer reads an answered question as awaiting the model"
+    assert_in_squeezed_source_order(
+        "QuestionRow::outbound",
+        &method_body("src/repl/mesh.rs", "outbound"),
+        &[
+            "PendingState::Open if record.kind == CorrelationKind::Message => OUTBOUND_NO_REPLY_YET,",
+            "PendingState::Open => OUTBOUND_OPEN,",
+            "PendingState::Escalated => OUTBOUND_ESCALATED,",
+            "PendingState::Answered => AWAITING_THE_MODEL,",
+            "when_label: SENT_LABEL,",
+        ],
+    );
+    assert_in_squeezed_source_order(
+        "QuestionRow::inbound",
+        &method_body("src/repl/mesh.rs", "inbound"),
+        &["state: INBOUND_AWAITING,", "when_label: ASKED_LABEL,"],
+    );
+    assert_in_squeezed_source_order(
+        "QuestionRow::access",
+        &method_body("src/repl/mesh.rs", "access"),
+        &[
+            "state: ACCESS_REQUEST_STATE,",
+            "when_label: ASKED_LABEL,",
+            "extra: vec![(\"\", plural(record.paths.len(), \"path\", \"paths\"))],",
+        ],
     );
     let awaiting = const_str("src/repl/mesh.rs", "AWAITING_THE_MODEL");
     assert_eq!(awaiting, "answered, awaiting the model");

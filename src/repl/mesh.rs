@@ -12735,20 +12735,15 @@ fn render_on_preview(
         ),
         None => "  display name: none".to_string(),
     });
+    lines.push(STATUS_CARD_PREVIEW_ROW.to_string());
     lines.push(
-        "  status card: this session's objective, state, repo and todo, served to trusted sessions on request".to_string(),
+        match config.brief {
+            MeshBrief::Auto => BRIEF_AUTO_PREVIEW_ROW,
+            MeshBrief::Manual => BRIEF_MANUAL_PREVIEW_ROW,
+            MeshBrief::Off => BRIEF_OFF_PREVIEW_ROW,
+        }
+        .to_string(),
     );
-    lines.push(match config.brief {
-        MeshBrief::Auto => {
-            "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such".to_string()
-        }
-        MeshBrief::Manual => {
-            "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such".to_string()
-        }
-        MeshBrief::Off => {
-            "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on".to_string()
-        }
-    });
     if let Some(shared) = shared.filter(|shared| shared.files > 0) {
         let n = match shared {
             MatchCount { capped: true, .. } => format!("{LIST_PAGE_SIZE} or more"),
@@ -12781,6 +12776,10 @@ fn render_on_preview(
 
 pub(crate) const AUDIENCE_ROW_INDENT: &str = "  ";
 pub(crate) const AUDIENCE_ROW_SEPARATOR: &str = ": ";
+pub(crate) const STATUS_CARD_PREVIEW_ROW: &str = "  status card: this session's objective, state, repo and todo, served to trusted sessions on request";
+pub(crate) const BRIEF_AUTO_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such";
+pub(crate) const BRIEF_MANUAL_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such";
+pub(crate) const BRIEF_OFF_PREVIEW_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
 
 fn on_question(config: &MeshConfig) -> String {
     if is_public(config) {
