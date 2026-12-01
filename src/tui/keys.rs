@@ -677,7 +677,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "j / k / Up / Down / Tab / Shift+Tab",
             "Move between the rows",
         ),
-        row(Roster, "Ctrl+D / Ctrl+U", "Move half a page down or up"),
+        row(
+            Roster,
+            "Ctrl+D / Ctrl+U",
+            "Move the highlight half a page down or up",
+        ),
         row(
             Roster,
             "l / Right",
@@ -757,7 +761,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             ThreadPicker,
             "Ctrl+D / Ctrl+U",
-            "Move half a page down or up",
+            "Move the highlight half a page down or up",
         ),
         row(
             ThreadPicker,
