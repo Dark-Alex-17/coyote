@@ -493,9 +493,11 @@ trim_output() {
 # commits that landed on the base after branching never surface as changes.
 # Explicit `..` ranges pass through, and so does a checkpoint commit on top of
 # HEAD that no ref holds, whose merge-base would be HEAD. Prints the base to
-# diff from. Returns 1 when there is no merge-base (printing the base as given)
-# and 2, printing nothing, for an option-shaped base that git would read as a
-# flag.
+# diff from: an endpoint for `git diff <base>`, not always the start of a
+# `<base>..HEAD` range, since a checkpoint is ahead of HEAD and a base with no
+# merge-base shares no history with it. Returns 1 when there is no merge-base
+# (printing the base as given) and 2, printing nothing, for an option-shaped
+# base that git would read as a flag.
 # Usage: resolve_diff_base <project_dir> <base>
 resolve_diff_base() {
   local project_dir="$1" base="$2" mb head commit held

@@ -424,8 +424,9 @@ mod git_tools {
         }
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+    /// Runs git in `dir`, returning its trimmed stdout.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
             .arg("-C")
             .arg(dir)
             .args([
@@ -437,9 +438,14 @@ mod git_tools {
                 "commit.gpgsign=false",
             ])
             .args(args)
-            .status()
+            .output()
             .expect("spawn git");
-        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}: {output:?}",
+            dir.display()
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     /// Runs one tool with the argc variables in `envs`, returning
@@ -592,5 +598,52 @@ mod git_tools {
                 "{function} must report git's failure: {out}"
             );
         }
+    }
+
+    /// get_log reads the commits of the change for every kind of base: a
+    /// checkpoint commit on top of HEAD that no ref holds lists the commits
+    /// it is ahead by, a base sharing no history with HEAD lists all of
+    /// HEAD's, and an explicit range is read as given.
+    #[test]
+    fn design_retrospective_get_log_reads_checkpoint_orphan_and_range_bases() {
+        let Some((_scratch, repo)) = feature_repo() else {
+            return;
+        };
+        let checkpoint = git(
+            &repo,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "checkpoint"],
+        );
+        let orphan = git(&repo, &["commit-tree", "HEAD^{tree}", "-m", "orphan root"]);
+
+        let (code, out, err) = run_tool(&repo, "get_log", &[("argc_base", &checkpoint)]);
+        assert_eq!(code, 0, "get_log failed: {err}");
+        assert!(
+            out.contains("is ahead of HEAD") && out.contains("checkpoint"),
+            "get_log on a checkpoint base must list the checkpoint's commits: {out}"
+        );
+        assert!(
+            !out.contains("add the feature"),
+            "get_log on a checkpoint base must not list HEAD's history: {out}"
+        );
+
+        let (code, out, err) = run_tool(&repo, "get_log", &[("argc_base", &orphan)]);
+        assert_eq!(code, 0, "get_log failed: {err}");
+        assert!(
+            out.contains("No merge-base")
+                && out.contains("add the feature")
+                && out.contains("seed the base")
+                && !out.contains("orphan root"),
+            "get_log on a base with no merge-base must list HEAD's history: {out}"
+        );
+
+        let range = format!("start..{checkpoint}");
+        let (code, out, err) = run_tool(&repo, "get_log", &[("argc_base", &range)]);
+        assert_eq!(code, 0, "get_log failed: {err}");
+        assert!(
+            out.contains("checkpoint")
+                && out.contains("add the feature")
+                && !out.contains("seed the base"),
+            "get_log must read an explicit range as given: {out}"
+        );
     }
 }

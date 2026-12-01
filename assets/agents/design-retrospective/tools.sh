@@ -105,13 +105,23 @@ get_diff() {
 }
 
 # @cmd List the commits of the change, oldest last, to see how the work was sliced.
-# @option --base! Base of the change: a ref, a commit SHA, or an explicit "a..b" range. Bare refs start at their merge-base with HEAD.
+# @option --base! Base of the change: a ref, a commit SHA, or an explicit "a..b" range. Bare refs start at their merge-base with HEAD; for a checkpoint commit ahead of HEAD it lists the commits the checkpoint is ahead by.
 get_log() {
   local project_dir
   project_dir=$(_project_dir)
   _diff_base "${project_dir}" "${argc_base}" || return 1
   local range="${REPLY}"
-  [[ "${range}" == *..* ]] || range="${range}..HEAD"
+  if [[ "${range}" != *..* ]]; then
+    # A checkpoint base sits on top of HEAD, so REPLY..HEAD would be empty;
+    # list the commits it is ahead by instead and say so.
+    if (cd "${project_dir}" && git merge-base --is-ancestor HEAD "${REPLY}" 2>/dev/null) &&
+      ! (cd "${project_dir}" && git merge-base --is-ancestor "${REPLY}" HEAD 2>/dev/null); then
+      range="HEAD..${REPLY}"
+      echo "'${argc_base}' is ahead of HEAD, so the change is the uncommitted work on top of it. Commits in ${range}:" >> "$LLM_OUTPUT"
+    else
+      range="${range}..HEAD"
+    fi
+  fi
   local log_output
   if ! log_output=$(_git "${project_dir}" log --oneline --no-decorate "${range}" --); then
     echo "${log_output}" >> "$LLM_OUTPUT"
