@@ -3719,4 +3719,796 @@ mod tests {
             "attaching the refused store surfaces the refusal rather than an empty store"
         );
     }
+
+    /// Locks `<store_path>.lock` as another process would, until the returned file is
+    /// unlocked or dropped.
+    fn hold_file_lock(store_path: &Path) -> fs::File {
+        let lock_path = store_path.with_added_extension("lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        held
+    }
+
+    fn access(id: &str, received_at: SystemTime) -> InboundRecord {
+        InboundRecord {
+            kind: InboundKind::Access,
+            question: String::new(),
+            envoy_question: String::new(),
+            paths: vec!["src/x.rs".to_string()],
+            reason: "need it".to_string(),
+            ..inbound(id, received_at)
+        }
+    }
+
+    /// The data file is the temp file renamed into place, so its `0o600` under umask 0
+    /// is the temp's create mode; a file left `0o644` by hand is replaced the same way.
+    /// The directory and the lock file are created with the platform default, which
+    /// umask 0 leaves whole.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_data_file_is_owner_only_and_the_directory_and_lock_take_the_default_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+        fn check(path: &Path, write: &dyn Fn()) {
+            let dir = path.parent().unwrap();
+            assert!(!dir.exists(), "{}", dir.display());
+            write();
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+            assert_eq!(mode(dir), 0o777, "{}", dir.display());
+            let lock_path = path.with_added_extension("lock");
+            assert_eq!(mode(&lock_path), 0o666, "{}", lock_path.display());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            write();
+            assert_eq!(mode(path), 0o600, "{} after a rewrite", path.display());
+            let temps: Vec<PathBuf> = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(temps.is_empty(), "{temps:?}");
+        }
+        let _umask = crate::testing::UmaskGuard::zero();
+        let now = SystemTime::now();
+        let pending_tmp = TempDir::new("pending-modes");
+        let pending = PendingStore::new(&pending_tmp.path, "inst");
+        check(pending.path(), &|| {
+            pending
+                .upsert(record("q1", now, PendingState::Open), now)
+                .unwrap();
+        });
+        let inbound_tmp = TempDir::new("inbound-modes");
+        let inbound_store = InboundStore::new(&inbound_tmp.path, "inst");
+        check(inbound_store.path(), &|| {
+            inbound_store.upsert(inbound("p1", now), now).unwrap();
+        });
+    }
+
+    /// A write waits on the file lock for as long as another process holds it, well
+    /// past the bounded wait other stores give up after, and lands once it is let go.
+    #[test]
+    fn a_store_write_waits_on_the_file_lock_without_a_bound() {
+        let tmp = TempDir::new("pending-unbounded-lock-wait");
+        let now = SystemTime::now();
+        let pending = Arc::new(PendingStore::new(&tmp.path, "inst"));
+        let inbound_store = Arc::new(InboundStore::new(&tmp.path, "inst"));
+        let held = [
+            hold_file_lock(pending.path()),
+            hold_file_lock(inbound_store.path()),
+        ];
+        let writers = [
+            std::thread::spawn({
+                let pending = Arc::clone(&pending);
+                move || pending.upsert(record("q1", now, PendingState::Open), now)
+            }),
+            std::thread::spawn({
+                let inbound_store = Arc::clone(&inbound_store);
+                move || inbound_store.upsert(inbound("p1", now), now).map(|_| ())
+            }),
+        ];
+
+        std::thread::sleep(crate::utils::fs::EXCLUSIVE_LOCK_WAIT + Duration::from_secs(1));
+        let waiting: Vec<bool> = writers.iter().map(|writer| !writer.is_finished()).collect();
+        drop(held);
+        let results: Vec<String> = writers
+            .into_iter()
+            .map(|writer| {
+                format!(
+                    "{:?}",
+                    writer.join().unwrap().map_err(|err| err.to_string())
+                )
+            })
+            .collect();
+
+        assert_eq!(waiting, [true, true], "{results:?}");
+        assert_eq!(results, ["Ok(())", "Ok(())"]);
+        assert_eq!(ids(&pending.list(now).unwrap()), ["q1"]);
+        assert_eq!(inbound_ids(&inbound_store.list(now).unwrap()), ["p1"]);
+    }
+
+    /// Every call on a store with no file answers as an empty store, and none of them,
+    /// nor a pending record refused before it is stored, creates the directory.
+    #[test]
+    fn a_missing_store_reads_as_empty_and_creates_nothing() {
+        let tmp = TempDir::new("pending-missing");
+        let now = t_epoch(1_000);
+        let pending = PendingStore::new(&tmp.path, "inst");
+        assert!(pending.list(now).unwrap().is_empty());
+        assert!(!pending.remove("q1").unwrap());
+        assert_eq!(pending.prune(now).unwrap(), 0);
+        assert!(pending.load_pending(now).unwrap().is_empty());
+        let invalid = PendingRecord {
+            id: String::new(),
+            ..record("q1", now, PendingState::Open)
+        };
+        assert!(pending.upsert(invalid, now).is_err());
+        let inbound_store = InboundStore::new(&tmp.path, "inst");
+        assert!(inbound_store.list(now).unwrap().is_empty());
+        assert_eq!(inbound_store.get("p1").unwrap(), None);
+        assert!(!inbound_store.remove("p1").unwrap());
+        assert!(inbound_store.prune_expired(now).unwrap().is_empty());
+        let other = InboundStore::new(&tmp.path, "other");
+        assert_eq!(
+            inbound_store.adopt_from(&other, now).unwrap(),
+            Adopted::default()
+        );
+
+        assert!(!mesh_cache_dir(&tmp.path).exists());
+    }
+
+    #[test]
+    fn a_store_path_that_cannot_be_read_names_the_store_and_the_path() {
+        let tmp = TempDir::new("pending-unreadable");
+        let now = t_epoch(1_000);
+        let pending = PendingStore::new(&tmp.path, "inst");
+        let inbound_store = InboundStore::new(&tmp.path, "inst");
+        fs::create_dir_all(pending.path()).unwrap();
+        fs::create_dir_all(inbound_store.path()).unwrap();
+
+        assert_eq!(
+            pending.list(now).unwrap_err().to_string(),
+            format!(
+                "Failed to read mesh pending store '{}'",
+                pending.path().display()
+            )
+        );
+        assert_eq!(
+            pending.load_pending(now).unwrap_err().to_string(),
+            format!(
+                "Failed to read mesh pending store '{}'",
+                pending.path().display()
+            )
+        );
+        assert_eq!(
+            inbound_store.get("p1").unwrap_err().to_string(),
+            format!(
+                "Failed to read mesh inbound store '{}'",
+                inbound_store.path().display()
+            )
+        );
+        assert_eq!(
+            inbound_store
+                .upsert(inbound("p1", now), now)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "Failed to read mesh inbound store '{}'",
+                inbound_store.path().display()
+            )
+        );
+    }
+
+    /// The fourth line of a file whose first is a good record and whose second and
+    /// third are blank and whitespace-only, so the line count includes the skipped ones.
+    fn after_blank_lines(good: &str, bad: &str) -> String {
+        format!("{good}\n\n  \t \n{bad}\n")
+    }
+
+    /// Each kind of bad line refuses the whole pending file with its own text, through
+    /// every read; a mutation through it is refused with the file untouched, except
+    /// that a record `upsert` itself refuses is refused before the file is read.
+    #[test]
+    fn each_bad_pending_line_refuses_the_whole_file_with_its_own_text() {
+        let now = t_epoch(1_000);
+        let good = serde_json::to_string(&record("q1", now, PendingState::Open)).unwrap();
+        let mut unversioned = serde_json::to_value(record("q2", now, PendingState::Open)).unwrap();
+        unversioned.as_object_mut().unwrap().remove("version");
+        let with_version = |version: u64| {
+            let mut line = serde_json::to_value(record("q2", now, PendingState::Open)).unwrap();
+            line["version"] = serde_json::json!(version);
+            line.to_string()
+        };
+        let mut unknown = serde_json::to_value(record("q2", now, PendingState::Open)).unwrap();
+        unknown["added_later"] = serde_json::json!(1);
+        let bad_stamp = serde_json::to_string(&PendingRecord {
+            sent_at: "yesterday".to_string(),
+            ..record("q2", now, PendingState::Open)
+        })
+        .unwrap();
+        let cases = [
+            (
+                "unversioned",
+                unversioned.to_string(),
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 2. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "not json",
+                "{not json".to_string(),
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 2. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "newer",
+                with_version(3),
+                "is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "older",
+                with_version(1),
+                "is version 1 but this Coyote writes version 2. It predates this layout and no migration exists for versions before 2. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "malformed",
+                r#"{"version":2,"id":7}"#.to_string(),
+                "is not a pending question. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "unknown field",
+                unknown.to_string(),
+                "is not a pending question. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "bad stamp",
+                bad_stamp,
+                "has a `sent_at` that is not an RFC 3339 timestamp. It is cache: move the file aside to start fresh.",
+            ),
+        ];
+        for (what, bad, refusal) in cases {
+            let tmp = TempDir::new("pending-bad-line");
+            let store = PendingStore::new(&tmp.path, "inst");
+            fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+            let text = after_blank_lines(&good, &bad);
+            fs::write(store.path(), &text).unwrap();
+            let expected = format!(
+                "Mesh pending store '{}' line 4 {refusal}",
+                store.path().display()
+            );
+            let invalid = PendingRecord {
+                version: 3,
+                ..record("q3", now, PendingState::Open)
+            };
+
+            assert_eq!(store.list(now).unwrap_err().to_string(), expected, "{what}");
+            assert_eq!(
+                store.load_pending(now).unwrap_err().to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store.prune(now).unwrap_err().to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store.remove("q1").unwrap_err().to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store
+                    .upsert(record("q3", now, PendingState::Open), now)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store.upsert(invalid, now).unwrap_err().to_string(),
+                "A pending question is version 3 but this Coyote writes version 2; refusing to store it.",
+                "{what}: the record is refused before the file is read"
+            );
+            assert_eq!(fs::read_to_string(store.path()).unwrap(), text, "{what}");
+        }
+    }
+
+    /// The inbound mirror of the pending case, with one difference: a record `upsert`
+    /// refuses is judged only after the file is read, so the read's refusal wins.
+    #[test]
+    fn each_bad_inbound_line_refuses_the_whole_file_with_its_own_text() {
+        let now = t_epoch(1_000);
+        let good = serde_json::to_string(&inbound("p1", now)).unwrap();
+        let mut unversioned = serde_json::to_value(inbound("p2", now)).unwrap();
+        unversioned.as_object_mut().unwrap().remove("version");
+        let with_version = |version: u64| {
+            let mut line = serde_json::to_value(inbound("p2", now)).unwrap();
+            line["version"] = serde_json::json!(version);
+            line.to_string()
+        };
+        let mut unknown = serde_json::to_value(inbound("p2", now)).unwrap();
+        unknown["added_later"] = serde_json::json!(1);
+        let bad_stamp = serde_json::to_string(&InboundRecord {
+            received_at: "yesterday".to_string(),
+            ..inbound("p2", now)
+        })
+        .unwrap();
+        let cases = [
+            (
+                "unversioned",
+                unversioned.to_string(),
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 2. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "newer",
+                with_version(3),
+                "is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "older",
+                with_version(1),
+                "is version 1 but this Coyote writes version 2. It predates this layout and no migration exists for versions before 2. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "malformed",
+                r#"{"version":2,"id":7}"#.to_string(),
+                "is not a inbound question. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "unknown field",
+                unknown.to_string(),
+                "is not a inbound question. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "bad stamp",
+                bad_stamp,
+                "has a `received_at` that is not an RFC 3339 timestamp. It is cache: move the file aside to start fresh.",
+            ),
+        ];
+        for (what, bad, refusal) in cases {
+            let tmp = TempDir::new("inbound-bad-line");
+            let store = InboundStore::new(&tmp.path, "inst");
+            fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+            let text = after_blank_lines(&good, &bad);
+            fs::write(store.path(), &text).unwrap();
+            let expected = format!(
+                "Mesh inbound store '{}' line 4 {refusal}",
+                store.path().display()
+            );
+            let invalid = InboundRecord {
+                version: 3,
+                ..inbound("p3", now)
+            };
+            let other_tmp = TempDir::new("inbound-bad-line-other");
+            let other = InboundStore::new(&other_tmp.path, "other");
+            other.upsert(inbound("p4", now), now).unwrap();
+
+            assert_eq!(store.list(now).unwrap_err().to_string(), expected, "{what}");
+            assert_eq!(store.get("p1").unwrap_err().to_string(), expected, "{what}");
+            assert_eq!(
+                store.prune_expired(now).unwrap_err().to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store.remove("p1").unwrap_err().to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store.adopt_from(&other, now).unwrap_err().to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store
+                    .upsert(inbound("p3", now), now)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "{what}"
+            );
+            assert_eq!(
+                store.upsert(invalid, now).unwrap_err().to_string(),
+                expected,
+                "{what}: the file is read before the record is judged"
+            );
+            assert_eq!(fs::read_to_string(store.path()).unwrap(), text, "{what}");
+        }
+    }
+
+    #[test]
+    fn blank_and_whitespace_only_lines_between_records_are_skipped() {
+        let tmp = TempDir::new("pending-blank-lines");
+        let now = t_epoch(1_000);
+        let pending = PendingStore::new(&tmp.path, "inst");
+        let inbound_store = InboundStore::new(&tmp.path, "inst");
+        let q1 = record("q1", now, PendingState::Open);
+        let q2 = record("q2", now, PendingState::Open);
+        let p1 = inbound("p1", now);
+        let p2 = inbound("p2", now);
+        fs::create_dir_all(pending.path().parent().unwrap()).unwrap();
+        fs::write(
+            pending.path(),
+            format!(
+                "\n{}\n   \n\t\n{}\n\n",
+                serde_json::to_string(&q1).unwrap(),
+                serde_json::to_string(&q2).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            inbound_store.path(),
+            format!(
+                " \n{}\n\n{}",
+                serde_json::to_string(&p1).unwrap(),
+                serde_json::to_string(&p2).unwrap()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(pending.list(now).unwrap(), [q1, q2]);
+        assert_eq!(inbound_store.list(now).unwrap(), [p1, p2]);
+    }
+
+    #[test]
+    fn pending_upsert_refuses_each_bad_field_with_its_own_text_before_taking_the_lock() {
+        let tmp = TempDir::new("pending-validate-text");
+        let store = PendingStore::new(&tmp.path, "inst");
+        let now = t_epoch(1_000);
+        let base = record("q1", now, PendingState::Open);
+        let cases = [
+            (
+                PendingRecord {
+                    version: 3,
+                    ..base.clone()
+                },
+                "A pending question is version 3 but this Coyote writes version 2; refusing to store it.",
+            ),
+            (
+                PendingRecord {
+                    id: String::new(),
+                    ..base.clone()
+                },
+                "A pending question's id is empty or longer than 64 characters; refusing to store it.",
+            ),
+            (
+                PendingRecord {
+                    id: "i".repeat(65),
+                    ..base.clone()
+                },
+                "A pending question's id is empty or longer than 64 characters; refusing to store it.",
+            ),
+            (
+                PendingRecord {
+                    sent_at: "yesterday".to_string(),
+                    ..base.clone()
+                },
+                "A pending question's `sent_at` is not an RFC 3339 timestamp; refusing to store it.",
+            ),
+            (
+                PendingRecord {
+                    timeout_at: "tomorrow".to_string(),
+                    ..base.clone()
+                },
+                "A pending question's `timeout_at` is not an RFC 3339 timestamp; refusing to store it.",
+            ),
+            (
+                PendingRecord {
+                    peer_destination: "AB".repeat(16),
+                    ..base.clone()
+                },
+                "A pending question's peer_destination is not 32 lowercase hex characters; refusing to store it.",
+            ),
+            (
+                PendingRecord {
+                    peer_identity: "cd".repeat(15),
+                    ..base.clone()
+                },
+                "A pending question's peer_identity is not 32 lowercase hex characters; refusing to store it.",
+            ),
+            (
+                PendingRecord {
+                    question: "q".repeat(281),
+                    ..base.clone()
+                },
+                "A pending question is longer than 280 characters; refusing to store it.",
+            ),
+        ];
+        for (broken, refusal) in cases {
+            assert_eq!(store.upsert(broken, now).unwrap_err().to_string(), refusal);
+        }
+        assert!(
+            !mesh_cache_dir(&tmp.path).exists(),
+            "a refused record takes no lock, so nothing is created"
+        );
+    }
+
+    #[test]
+    fn inbound_upsert_refuses_each_bad_field_with_its_own_text_under_the_lock() {
+        let tmp = TempDir::new("inbound-validate-text");
+        let store = InboundStore::new(&tmp.path, "inst");
+        let now = t_epoch(1_000);
+        let question = inbound("p1", now);
+        let request = access("a1", now);
+        let cases = [
+            (
+                InboundRecord {
+                    version: 3,
+                    ..question.clone()
+                },
+                "An inbound question is version 3 but this Coyote writes version 2; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    id: String::new(),
+                    ..question.clone()
+                },
+                "An inbound question's id is empty or longer than 64 characters; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    id: "i".repeat(65),
+                    ..question.clone()
+                },
+                "An inbound question's id is empty or longer than 64 characters; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    received_at: "yesterday".to_string(),
+                    ..question.clone()
+                },
+                "An inbound question's `received_at` is not an RFC 3339 timestamp; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    peer_destination: "AB".repeat(16),
+                    ..question.clone()
+                },
+                "An inbound question's peer_destination is not 32 lowercase hex characters; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    peer_identity: "cd".repeat(15),
+                    ..question.clone()
+                },
+                "An inbound question's peer_identity is not 32 lowercase hex characters; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    question: "q".repeat(281),
+                    ..question.clone()
+                },
+                "An inbound question is longer than 280 characters; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    envoy_question: "e".repeat(1_001),
+                    ..question.clone()
+                },
+                "An inbound question's envoy question is longer than 1000 characters; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    paths: vec!["src/x.rs".to_string()],
+                    ..question.clone()
+                },
+                "An inbound question carries paths or a reason, which only an access request may; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    reason: "why".to_string(),
+                    ..question.clone()
+                },
+                "An inbound question carries paths or a reason, which only an access request may; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    question: "may I?".to_string(),
+                    ..request.clone()
+                },
+                "An inbound access request carries a question, which only a question may; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    envoy_question: "should we?".to_string(),
+                    ..request.clone()
+                },
+                "An inbound access request carries a question, which only a question may; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    paths: Vec::new(),
+                    ..request.clone()
+                },
+                "An inbound access request names between 1 and 16 paths, not 0; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    paths: (0..17).map(|n| format!("p{n}.rs")).collect(),
+                    ..request.clone()
+                },
+                "An inbound access request names between 1 and 16 paths, not 17; refusing to store it.",
+            ),
+            (
+                InboundRecord {
+                    paths: vec!["src/x.rs".to_string(), "../y.rs".to_string()],
+                    ..request.clone()
+                },
+                "Requested path 2 of 2 is not a wire path",
+            ),
+            (
+                InboundRecord {
+                    reason: "r".repeat(501),
+                    ..request.clone()
+                },
+                "An inbound access request's reason is longer than 500 characters; refusing to store it.",
+            ),
+        ];
+        for (broken, refusal) in cases {
+            assert_eq!(store.upsert(broken, now).unwrap_err().to_string(), refusal);
+        }
+        assert!(!store.path().exists(), "nothing is written");
+        assert!(
+            store.path().with_added_extension("lock").exists(),
+            "the record is judged under the lock"
+        );
+    }
+
+    fn golden_pending_records() -> [PendingRecord; 3] {
+        [
+            record("q1", t_epoch(1_000), PendingState::Open),
+            PendingRecord {
+                kind: CorrelationKind::Message,
+                ..record("m2", t_epoch(2_000), PendingState::Open)
+            },
+            PendingRecord {
+                reply: Some(reply_to("q3")),
+                ..record("q3", t_epoch(3_000), PendingState::Answered)
+            },
+        ]
+    }
+
+    const GOLDEN_PENDING: &str = concat!(
+        r#"{"version":2,"id":"q3","peer_destination":"abababababababababababababababab","peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","thread":"q3","question":"question q3","sent_at":"1970-01-01T00:50:00Z","timeout_at":"1970-01-01T00:50:30Z","state":"answered","reply":{"source_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","source_destination":"abababababababababababababababab","destination":"01010101010101010101010101010101","title":null,"content":"answer to q3","fields":null,"timestamp":1700000000.0,"message_id":"reply-q3","in_reply_to":"q3","kind":"reply","via":"direct","thread":null,"parts":[],"dropped_parts":0}}"#,
+        "\n",
+        r#"{"version":2,"id":"m2","peer_destination":"abababababababababababababababab","peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","thread":"m2","question":"question m2","sent_at":"1970-01-01T00:33:20Z","timeout_at":"1970-01-01T00:33:50Z","state":"open","kind":"message"}"#,
+        "\n",
+        r#"{"version":2,"id":"q1","peer_destination":"abababababababababababababababab","peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","thread":"q1","question":"question q1","sent_at":"1970-01-01T00:16:40Z","timeout_at":"1970-01-01T00:17:10Z","state":"open"}"#,
+        "\n",
+    );
+
+    fn golden_inbound_records() -> [InboundRecord; 2] {
+        [
+            inbound("p1", t_epoch(1_000)),
+            InboundRecord {
+                paths: vec!["src/x.rs".to_string(), "docs/y.md".to_string()],
+                session_thread: "envoy-session-1".to_string(),
+                ..access("a2", t_epoch(2_000))
+            },
+        ]
+    }
+
+    const GOLDEN_INBOUND: &str = concat!(
+        r#"{"version":2,"id":"a2","peer_destination":"abababababababababababababababab","peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","thread":"a2","question":"","envoy_question":"","received_at":"1970-01-01T00:33:20Z","kind":"access","paths":["src/x.rs","docs/y.md"],"reason":"need it","session_thread":"envoy-session-1"}"#,
+        "\n",
+        r#"{"version":2,"id":"p1","peer_destination":"abababababababababababababababab","peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","thread":"p1","question":"question p1","envoy_question":"proposal p1","received_at":"1970-01-01T00:16:40Z","kind":"question","paths":[],"reason":""}"#,
+        "\n",
+    );
+
+    /// The bytes on disk, field order and trailing newline included, newest first.
+    #[test]
+    fn the_pending_store_writes_these_exact_bytes() {
+        let tmp = TempDir::new("pending-golden");
+        let store = PendingStore::new(&tmp.path, "inst");
+        for record in golden_pending_records() {
+            store.upsert(record, t_epoch(3_000)).unwrap();
+        }
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), GOLDEN_PENDING);
+    }
+
+    #[test]
+    fn the_inbound_store_writes_these_exact_bytes() {
+        let tmp = TempDir::new("inbound-golden");
+        let store = InboundStore::new(&tmp.path, "inst");
+        for record in golden_inbound_records() {
+            store.upsert(record, t_epoch(3_000)).unwrap();
+        }
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), GOLDEN_INBOUND);
+    }
+
+    /// Hand-written version-2 lines load back as the records they spell.
+    #[test]
+    fn hand_written_version_2_lines_load_back() {
+        let tmp = TempDir::new("pending-golden-load");
+        let now = t_epoch(3_000);
+        let pending = PendingStore::new(&tmp.path, "inst");
+        let inbound_store = InboundStore::new(&tmp.path, "inst");
+        fs::create_dir_all(pending.path().parent().unwrap()).unwrap();
+        fs::write(pending.path(), GOLDEN_PENDING).unwrap();
+        fs::write(inbound_store.path(), GOLDEN_INBOUND).unwrap();
+
+        let mut pending_records = golden_pending_records().to_vec();
+        pending_records.reverse();
+        let mut inbound_records = golden_inbound_records().to_vec();
+        inbound_records.reverse();
+        assert_eq!(pending.list(now).unwrap(), pending_records);
+        assert_eq!(inbound_store.list(now).unwrap(), inbound_records);
+    }
+
+    /// A new id goes to the head of the file and a known one is replaced where it stands.
+    #[test]
+    fn a_new_record_goes_first_and_a_known_one_keeps_its_place() {
+        let tmp = TempDir::new("pending-order");
+        let now = t_epoch(1_000);
+        let pending = PendingStore::new(&tmp.path, "inst");
+        let inbound_store = InboundStore::new(&tmp.path, "inst");
+        for id in ["a", "b", "c"] {
+            pending
+                .upsert(record(id, now, PendingState::Open), now)
+                .unwrap();
+            inbound_store.upsert(inbound(id, now), now).unwrap();
+        }
+        assert_eq!(ids(&pending.list(now).unwrap()), ["c", "b", "a"]);
+        assert_eq!(
+            inbound_ids(&inbound_store.list(now).unwrap()),
+            ["c", "b", "a"]
+        );
+
+        pending
+            .upsert(
+                PendingRecord {
+                    question: "again".to_string(),
+                    ..record("b", now, PendingState::Open)
+                },
+                now,
+            )
+            .unwrap();
+        inbound_store
+            .upsert(
+                InboundRecord {
+                    envoy_question: "again".to_string(),
+                    ..inbound("b", now)
+                },
+                now,
+            )
+            .unwrap();
+
+        let listed = pending.list(now).unwrap();
+        assert_eq!(ids(&listed), ["c", "b", "a"]);
+        assert_eq!(listed[1].question, "again");
+        let listed = inbound_store.list(now).unwrap();
+        assert_eq!(inbound_ids(&listed), ["c", "b", "a"]);
+        assert_eq!(listed[1].envoy_question, "again");
+    }
+
+    /// The merged file is ordered by `received_at`, newest first; between two rows
+    /// received at the same second, the one already in this store stays first.
+    #[test]
+    fn adopt_from_orders_the_merged_file_by_received_at_newest_first() {
+        let tmp = TempDir::new("inbound-adopt-order");
+        let now = t_epoch(10_000);
+        let target = InboundStore::new(&tmp.path, "target");
+        for (id, at) in [("t2", 2_000), ("t3", 3_000), ("t4", 4_000)] {
+            target.upsert(inbound(id, t_epoch(at)), now).unwrap();
+        }
+        let source = InboundStore::new(&tmp.path, "source");
+        for (id, at) in [("s1", 1_000), ("s3", 3_000), ("s5", 5_000)] {
+            source.upsert(inbound(id, t_epoch(at)), now).unwrap();
+        }
+
+        assert_eq!(target.adopt_from(&source, now).unwrap().count, 3);
+
+        assert_eq!(
+            inbound_ids(&target.list(now).unwrap()),
+            ["s5", "t4", "t3", "s3", "t2", "s1"]
+        );
+    }
 }
