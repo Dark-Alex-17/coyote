@@ -3800,7 +3800,7 @@ fn final_tier_gauntlet_runs_the_finalize_gate_once_and_blocks_without_a_green_re
     fs::write(dir.join("src/widget.txt"), "red under review\n").unwrap();
     write_finalize(
         &dir,
-        test_result("run-suite", 101, "red", "new failures: fresh"),
+        test_result(&suite, 101, "red", "new failures: fresh"),
     );
     let red_before = worktree_tree(&dir);
     let red_state = json!({"project_dir": path_str(&dir), "review_tree_before": red_before});
@@ -3824,7 +3824,7 @@ fn final_tier_gauntlet_runs_the_finalize_gate_once_and_blocks_without_a_green_re
         "{report}"
     );
     assert!(
-        report.contains("test `run-suite` red (new failures: fresh)"),
+        report.contains(&format!("test `{suite}` red (new failures: fresh)")),
         "{report}"
     );
 
@@ -4303,6 +4303,62 @@ fn finalize_check_reuses_a_record_only_for_the_same_floor() {
     );
 }
 
+/// The gauntlet's test_command variable reaches the finalize gate ahead of
+/// TEST_CMD, and a record whose suite ran another command is not reused.
+#[test]
+fn finalize_check_runs_the_test_command_variable_and_reuses_only_its_record() {
+    let gauntlet = agent_graph("review-gauntlet/graph.yaml");
+    let declared = gauntlet["variables"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"].as_str() == Some("test_command"))
+        .expect("review-gauntlet must declare test_command");
+    assert_eq!(declared["default"].as_str(), Some(""));
+
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-check-test-command");
+    let dir = committed(&root.0);
+    let runs = root.0.join("suite-runs.txt");
+    let suite = format!("echo ran >> '{}'", runs.display());
+    let envs = [("TEST_CMD", "exit 9")];
+    let check = |test_command: &str| {
+        let state = json!({
+            "project_dir": path_str(&dir),
+            "review_tree_before": worktree_tree(&dir),
+            "test_command": test_command,
+        });
+        run_script(FINALIZE_CHECK, &dir, &state, &envs)["full_suite_record"].clone()
+    };
+
+    let first = check(&suite);
+    assert_eq!(str_field(&first, "status"), "green", "{first}");
+    assert_eq!(lines(&runs).len(), 1, "{first}");
+    let lookup = finalize_lookup(&dir);
+    let tests: Vec<&str> = lookup["record"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["role"] == "test")
+        .map(|r| str_field(r, "cmd"))
+        .collect();
+    assert_eq!(tests, [suite.as_str()], "{lookup}");
+
+    let again = check(&suite);
+    assert!(str_field(&again, "detail").ends_with(", reused"), "{again}");
+    assert_eq!(lines(&runs).len(), 1);
+
+    let other = format!("{suite} && echo other >> '{}'", runs.display());
+    let rerun = check(&other);
+    assert!(
+        str_field(&rerun, "detail").starts_with("finalize gate ran on tree "),
+        "a record of another test command must not be reused: {rerun}"
+    );
+    assert_eq!(lines(&runs).len(), 3);
+}
+
 /// Every result outside verify_record's passing verdicts names itself in
 /// the blocker detail, so a lint that could not run says so.
 #[test]
@@ -4323,7 +4379,7 @@ fn finalize_check_names_a_lint_that_could_not_run() {
         "project_dir": path_str(&dir),
         "review_tree_before": worktree_tree(&dir),
     });
-    let out = run_script(FINALIZE_CHECK, &dir, &state, &[("TEST_CMD", "true")]);
+    let out = run_script(FINALIZE_CHECK, &dir, &state, &[("TEST_CMD", "run test")]);
     let record = &out["full_suite_record"];
     assert_eq!(str_field(record, "status"), "red", "{out}");
     assert!(

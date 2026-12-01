@@ -347,6 +347,11 @@ pass as pre-existing.
 
 Any other value blocks as a `PIPELINE-FAULT`.
 
+`test_command` (default empty, final tier only) is the test command the
+finalize gate runs as the full suite, as the coder's variable of the same
+name; empty uses `TEST_CMD`, then the detected one. A finalize record whose
+suite ran another command is not reused.
+
 ## Notes
 
 - The caller decides *whether* review is warranted at all (the gauntlet is for

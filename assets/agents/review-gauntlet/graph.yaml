@@ -82,6 +82,13 @@ variables:
       HEAD's first-parent chain that no merge and no older commit separates
       from HEAD.
     default: ''
+  - name: test_command
+    description: |
+      Final tier only: the test command the finalize gate runs as the full
+      suite instead of the detected one, as the coder's test_command
+      variable does. A finalize record whose suite ran another command is
+      not reused. Empty (the default) uses TEST_CMD, then detection.
+    default: ''
 
 settings:
   max_loop_iterations: 10

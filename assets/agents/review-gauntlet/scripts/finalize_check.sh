@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The final tier's full-suite check, reached from signals once it has
 # recorded the worktree tree the lanes will review. A finalize record for the
-# worktree tree written with the same floor is reused as it stands, green or
-# red; on a miss (a record that decides nothing reads as one)
+# worktree tree written with the same floor and test command is reused as it
+# stands, green or red; on a miss (a record that decides nothing reads as one)
 # .shared/finalize_gate.sh runs fmt,
 # check, lint and the full suite there, each killed after DEADLINE_SECS, with
-# the baseline_floor variable as its floor, and writes one. Prints
+# the baseline_floor variable as its floor and the test_command variable (empty
+# for TEST_CMD, then detection) as its suite, and writes one. Prints
 # full_suite_record {status: green|red|unavailable|missing, tree, detail},
 # where tree is the tree the record is for; verdict_gate.py compares it with
 # the recorded one.
@@ -30,6 +31,8 @@ fi
 project_dir=$(jq -r '.project_dir // "."' <<<"$state")
 review_tree=$(jq -r '.review_tree_before // ""' <<<"$state")
 floor=$(jq -r '.baseline_floor // "" | strings' <<<"$state")
+export LLM_AGENT_VAR_TEST_COMMAND
+LLM_AGENT_VAR_TEST_COMMAND=$(jq -r '.test_command // "" | strings' <<<"$state")
 
 # emit prints full_suite_record from status $1, tree $2 and detail $3.
 emit() {
@@ -45,15 +48,23 @@ FAILING='[.[] | select((.verdict as $v | '"$passing"' | any(. == $v) | not) or (
   | "\(.role) `\(.cmd)` \(.verdict)" + (if (.note // "") != "" then " (\(.note | .[0:300]))" else "" end)] | join("; ")'
 
 lookup=$(python3 "$shared/verify_record.py" lookup --root "$project_dir" --tier finalize 2>/dev/null) || lookup=''
+# The suite command exactly as the finalize gate would record it; the
+# subshell keeps utils.sh's errexit out of this script.
+test_cmd=$(
+  # shellcheck disable=SC1091
+  source "$shared/utils.sh" && source "$shared/../coder/scripts/gate_lib.sh" &&
+    gate_test_command_for_run "$(gate_test_command "$project_dir")"
+) || test_cmd=''
 floor_sha=''
 if [[ -n "$floor" ]]; then
   floor_sha=$(git -C "$project_dir" rev-parse --verify -q "$floor^{commit}" 2>/dev/null) || floor_sha=$floor
 fi
 # A record counts only when it was written with the same floor (none for
-# none): the floor decides both what fmt's rewrites belong to and which base
-# pre-existing failures were judged against.
+# none) and its suite ran the same command: the floor decides both what fmt's
+# rewrites belong to and which base pre-existing failures were judged against.
 if [[ $(jq -r '.status // "missing"' <<<"$lookup" 2>/dev/null) =~ ^(green|red)$ ]] &&
-  FLOOR_SHA=$floor_sha jq -e '(.record.floor // "") == env.FLOOR_SHA' >/dev/null 2>&1 <<<"$lookup"; then
+  FLOOR_SHA=$floor_sha TEST_CMD_RUN=$test_cmd jq -e '(.record.floor // "") == env.FLOOR_SHA
+    and all(.record.results[] | select(.role == "test"); .cmd == env.TEST_CMD_RUN)' >/dev/null 2>&1 <<<"$lookup"; then
   status=$(jq -r '.status' <<<"$lookup")
   tree=$(jq -r '.record.tree' <<<"$lookup")
   detail=$(jq -r '"finalize record \(.record.tree) @ \(.record.recorded_at), reused"
