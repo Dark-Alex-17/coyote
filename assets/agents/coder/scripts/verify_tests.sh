@@ -371,6 +371,7 @@ if [[ "$tier" == "round" ]]; then
   ROUND_ACCEPTED=$(printf '%s\n' ${accepted[@]+"${accepted[@]}"})
   export ROUND_TIER ROUND_REPORT ROUND_ACCEPTED ROUND_RECORD="$record_line" ROUND_TIMED_CMD="$timed_cmd" ROUND_MODE="$mode_now"
   export ROUND_INFRA_CMD="$infra_cmd" ROUND_INFRA_LINE="$infra_line"
+  timeout_route=$(gate_timeout_route "$state")
   printf '%s\n' "$record_line" >>"$sections_file"
   jq -nc \
     --rawfile sections "$sections_file" \
@@ -378,6 +379,7 @@ if [[ "$tier" == "round" ]]; then
     --argjson fail_rc "$fail_rc" \
     --arg accepted_rc "$accepted_rc" \
     --slurpfile red "$red_file" \
+    --argjson route "$timeout_route" \
     '(env.ROUND_ACCEPTED | split("\n") | map(select(. != ""))) as $accepted
     | {
         "tests_ok": ($outcome == "ok"),
@@ -394,11 +396,12 @@ if [[ "$tier" == "round" ]]; then
         "baseline_report": env.ROUND_REPORT,
         "baseline_mode": env.ROUND_MODE,
         "red_carry": $red,
-        "_next": (if $outcome == "timed_out" or $outcome == "infra_failure" then "end_failure"
+        "_next": (if $outcome == "infra_failure" then "end_failure"
           elif $outcome == "failed" then "fix_loop_gate" else "self_review" end)
       }
     + (if $outcome == "timed_out" then
         {"gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before `" + env.ROUND_TIMED_CMD + "` finished. This is not a red run: raise test_timeout or select fewer tests.")}
+        + $route
       elif $outcome == "infra_failure" then
         {"gate_error": ("verify_tests INFRA FAILURE on `" + env.ROUND_INFRA_CMD + "`: " + env.ROUND_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it.")}
       else {} end)'
@@ -421,20 +424,22 @@ export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline" GATE_FAILURE_HASH='' GA
 # on a large crate exceeds that. With `--arg out "$output"` the exec failed
 # E2BIG (exit 126), the node fell back to fix_loop_gate with tests_ok still
 # true, and the loop burned every fix attempt on a suite that had passed.
-# A suite killed at its deadline did not fail: it ends the run with a
-# timed-out verdict instead of sending the implementer to fix green code.
+# A suite killed at its deadline did not fail: verification re-runs once
+# from verify_build, then the run ends with a timed-out verdict, instead of
+# sending the implementer to fix green code.
 # Neither did a suite the build_lock wrapper could not run (an infra failure
-# that one retry did not clear), which ends the run the same way.
+# that one retry did not clear), which ends the run at once.
 if (( GATE_TIMED_OUT == 1 )); then
+  timeout_route=$(gate_timeout_route "$state")
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \
+    --argjson route "$timeout_route" \
     '{
       "tests_ok": false,
       "tests_output": ("Ran: " + $cmd + "\nRan in: " + env.GATE_DIR + "\nTIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout); the suite was killed before it finished.\n\n" + .),
       "tests_verdict": ("TIMED OUT after " + env.GATE_DEADLINE + " s"),
-      "gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before the suite finished. This is not a red run: raise test_timeout or pass a narrower test_command."),
-      "_next": "end_failure"
-    }'
+      "gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before the suite finished. This is not a red run: raise test_timeout or pass a narrower test_command.")
+    } + $route'
   exit 0
 fi
 if [[ -n "$GATE_INFRA_LINE" ]]; then

@@ -89,6 +89,16 @@ gate_deadline() {
   printf '%s' "$((10#$value))"
 }
 
+# gate_timeout_route prints the state update routing a gate killed at its own
+# deadline, read from graph state `state`: one re-run from verify_build while
+# gate_retries is below 1, then end_failure. It never routes through
+# fix_loop_gate, which would spend a fix attempt on code nothing showed red.
+gate_timeout_route() {
+  jq -c 'if (.gate_retries // 0) < 1
+    then {"gate_retries": 1, "_next": "verify_build"}
+    else {"_next": "end_failure"} end' <<<"$1"
+}
+
 # gate_test_command prints the test command for directory `dir`: the
 # test_command variable, then TEST_CMD, then the detected one. Prints
 # nothing when there is none.

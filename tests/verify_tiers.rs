@@ -2803,6 +2803,39 @@ fn round_infra_failure_ends_the_run_instead_of_the_fix_loop() {
     );
 }
 
+/// A selected command killed at test_timeout re-runs verification once from
+/// verify_build; a second kill in the same cycle ends the run. Neither
+/// spends a fix attempt.
+#[test]
+fn round_deadline_kill_reruns_verification_once_then_ends_the_run() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("round-deadline");
+    let dir = committed(&root.0);
+    let mut envs = round("true");
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, "true");
+    envs.push(("LLM_AGENT_VAR_TEST_TIMEOUT", "1"));
+    for (retries, next) in [(0, "verify_build"), (1, "end_failure")] {
+        let mut state = lap_state(&dir, &base, &["sleep 30"], &[]);
+        state["gate_retries"] = Value::from(retries);
+        let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+        assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+        assert_eq!(str_field(&out, "_next"), next, "gate_retries {retries}: {out}");
+        assert!(
+            str_field(&out, "gate_error").starts_with("verify_tests TIMED OUT after 1 s"),
+            "{out}"
+        );
+        assert!(out.get("fix_attempts").is_none(), "{out}");
+        if retries == 0 {
+            assert_eq!(out["gate_retries"], Value::from(1), "{out}");
+        } else {
+            assert!(out.get("gate_retries").is_none(), "{out}");
+        }
+    }
+}
+
 /// A base suite run the build_lock wrapper could not run stores no record.
 #[test]
 fn base_run_stores_nothing_from_an_infra_failure() {

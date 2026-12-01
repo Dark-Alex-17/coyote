@@ -899,13 +899,18 @@ fn coder_verify_retry_after_an_infra_failure_stays_inside_the_deadline() {
             elapsed < std::time::Duration::from_secs(TIMEOUT_SECS + SLACK_SECS),
             "{rel}: took {elapsed:?} against a {TIMEOUT_SECS} s deadline: {out}"
         );
-        assert_eq!(str_field(&out, "_next"), "end_failure", "{rel}: {out}");
         assert_eq!(out[ok_key], Value::Bool(false), "{rel}: {out}");
         let verdict = str_field(&out, verdict_key);
         assert!(
             verdict.starts_with("INFRA FAILURE: ") || verdict.contains("TIMED OUT"),
             "{rel}: {verdict}"
         );
+        let next = if verdict.contains("TIMED OUT") {
+            "verify_build"
+        } else {
+            "end_failure"
+        };
+        assert_eq!(str_field(&out, "_next"), next, "{rel}: {out}");
         assert!(
             runs(&counter) <= 2,
             "{rel}: the gate may retry at most once"
@@ -7156,7 +7161,7 @@ const JQ_ARG_ALLOW_LIST: &[(&str, &[&str])] = &[
     ),
     ("coder/scripts/resolve_paths.sh", &["resolved"]),
     ("coder/scripts/route_review_result.sh", &["next_review"]),
-    ("coder/scripts/verify_build.sh", &["cmd", "exit_code"]),
+    ("coder/scripts/verify_build.sh", &["cmd", "exit_code", "timeout_route"]),
     (
         "coder/scripts/verify_tests.sh",
         &[
@@ -7172,6 +7177,7 @@ const JQ_ARG_ALLOW_LIST: &[(&str, &[&str])] = &[
             "outcome",
             "fail_rc",
             "accepted_rc",
+            "timeout_route",
         ],
     ),
     ("librarian/scripts/final_format.sh", &["next"]),

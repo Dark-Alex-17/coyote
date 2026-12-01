@@ -123,6 +123,8 @@ initial_state:
   project_dir: ''
   project_dir_defaulted: false
   fix_attempts: 0
+  # verify_build can run twice per lap (one gate retry), so keep
+  # 2 * (1 + max_fix_attempts + max_review_attempts) below max_loop_iterations.
   max_fix_attempts: 5
   fix_instructions: ''
   build_output: ''
@@ -541,7 +543,7 @@ nodes:
   verify_build:
     id: verify_build
     type: script
-    description: Run the project's check/build command in project_dir, killed at build_timeout. Routes to verify_tests on success (impact_facts in the round tier), fix_loop_gate on failure, end_failure on a timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry).
+    description: Run the project's check/build command in project_dir, killed at build_timeout. Routes to verify_tests on success (impact_facts in the round tier), fix_loop_gate on failure, verify_build once on a timeout (gate_retries), end_failure on a second timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry).
     script: scripts/verify_build.sh
     timeout: 1800
     fallback: fix_loop_gate
@@ -615,7 +617,7 @@ nodes:
   verify_tests:
     id: verify_tests
     type: script
-    description: Run test_command (or the detected test command) in project_dir, killed at test_timeout. Routes to self_review on pass, fix_loop_gate on failure, end_failure on a timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry). Against a red baseline a nonzero run passes when its exit code matches the baseline's and its failing tests are a subset of baseline_failures (or, when no test could be identified in either run, its failure output hashes alike); unidentified failures against an identified baseline fail. In the round tier it runs the selected targeted then impacted commands under one deadline, stops at the first red that is not pre-existing (judged against the base suite record, awaited or re-run at the base on demand), writes a round verification record for the worktree tree, and sets tests_tier and red_carry (this lap's red commands, which the next lap runs first whatever it selects); an empty selection is NOT RUN.
+    description: Run test_command (or the detected test command) in project_dir, killed at test_timeout. Routes to self_review on pass, fix_loop_gate on failure, verify_build once on a timeout (gate_retries), end_failure on a second timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry). Against a red baseline a nonzero run passes when its exit code matches the baseline's and its failing tests are a subset of baseline_failures (or, when no test could be identified in either run, its failure output hashes alike); unidentified failures against an identified baseline fail. In the round tier it runs the selected targeted then impacted commands under one deadline, stops at the first red that is not pre-existing (judged against the base suite record, awaited or re-run at the base on demand), writes a round verification record for the worktree tree, and sets tests_tier and red_carry (this lap's red commands, which the next lap runs first whatever it selects); an empty selection is NOT RUN.
     script: scripts/verify_tests.sh
     timeout: 3600
     fallback: fix_loop_gate
@@ -623,7 +625,7 @@ nodes:
   fix_loop_gate:
     id: fix_loop_gate
     type: script
-    description: Budget gate. Loops back to implement with fix_instructions populated, or terminates as end_failure. Reached via a verify_* fallback edge (engine-recorded `last_script_error`, or both gates still green); re-runs verification once per cycle (from verify_build), then end_failure. A verify_* gate the engine killed at its node timeout ends the run at once with a TIMED OUT gate_error.
+    description: Budget gate. Loops back to implement with fix_instructions populated, or terminates as end_failure. Reached via a verify_* fallback edge (engine-recorded `last_script_error`, or both gates still green); re-runs verification once per cycle (from verify_build), then end_failure. A verify_* gate the engine killed at its node timeout gets the same single re-run, then ends the run with a TIMED OUT gate_error.
     script: scripts/fix_loop_gate.sh
     timeout: 5
     fallback: end_failure

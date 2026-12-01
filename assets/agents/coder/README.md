@@ -44,7 +44,8 @@ flowchart TD
     verify_build -->|pass| verify_tests
     verify_build -->|"pass, round tier"| impact_facts
     verify_build -->|fail| fix_loop_gate
-    verify_build -->|"timed out or infra failure"| end_failure
+    verify_build -->|"timed out, 1st time"| verify_build
+    verify_build -->|"timed out again or infra failure"| end_failure
     verify_build -. "script crashed" .-> fix_loop_gate
     impact_facts{"impact_facts<br/>script"} --> select_checks
     impact_facts -. "script crashed" .-> select_fault
@@ -55,13 +56,15 @@ flowchart TD
     verify_tests{"verify_tests<br/>script"}
     verify_tests -->|pass| self_review
     verify_tests -->|fail| fix_loop_gate
-    verify_tests -->|"timed out or infra failure"| end_failure
+    verify_tests -->|"timed out, 1st time"| verify_build
+    verify_tests -->|"timed out again or infra failure"| end_failure
     verify_tests -. "script crashed" .-> fix_loop_gate
     fix_loop_gate{"fix_loop_gate<br/>script"}
     fix_loop_gate -->|"budget left"| implement
     fix_loop_gate -->|"budget spent"| end_failure
     fix_loop_gate -->|"gate crashed, 1st time"| verify_build
-    fix_loop_gate -->|"gate hit its node timeout"| end_failure
+    fix_loop_gate -->|"gate hit its node timeout, 1st time"| verify_build
+    fix_loop_gate -->|"gate hit its node timeout again"| end_failure
     self_review["self_review<br/>llm + skills"] --> route_review_result
     self_review -. "review died" .-> self_review_fault
     self_review_fault{"self_review_fault<br/>script"} --> end_success
@@ -138,7 +141,8 @@ End nodes emit one of three sentinel outcomes for the caller:
   `Verification gate error:` starts with `verify_build TIMED OUT` /
   `verify_tests TIMED OUT` (killed at `build_timeout` / `test_timeout`) or
   with `TIMED OUT` (killed by the engine at the node timeout), and the run
-  ends at once instead of spending fix attempts on code nothing showed broken.
+  re-runs verification once from `verify_build`, then ends, instead of
+  spending fix attempts on code nothing showed broken.
   Neither is a gate the `build_lock` wrapper could not run. A run that exits
   75 (no capacity within the wrapper's wait) or 255 (a remote run lost after
   it started) and prints a line matching `^[a-z0-9_-]+: infra-failure `, such
@@ -381,7 +385,8 @@ working directory; each gate's transcript names the directory on its
   already has it.
 - `build_timeout` (default `900`) and `test_timeout` (default `1800`): whole
   seconds each gate may run before it kills the command's whole process
-  group and ends the run with a `TIMED OUT` gate error rather than a red
+  group. Verification then runs once more from `verify_build`; a second
+  kill ends the run with a `TIMED OUT` gate error rather than a red
   verdict. `0` disables the deadline. Keep them below the nodes' own
   timeouts (1800 s build, 3600 s tests); a gate the engine kills there is
   also reported as `TIMED OUT`, but its children are not reaped.

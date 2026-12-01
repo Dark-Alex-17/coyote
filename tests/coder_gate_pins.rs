@@ -545,10 +545,11 @@ fn grandchild_died(_label: &str, _pid: &str) -> bool {
     false
 }
 
-/// A gate that outlives its deadline is killed with its whole process group
-/// and ends the run with a TIMED OUT gate_error: not a red run, so no fix
-/// attempt is spent and no `Exit code:` verdict is reported. The grandchild
-/// that would write `late.txt` after the deadline must die with the gate.
+/// A gate that outlives its deadline after its one re-run is killed with its
+/// whole process group and ends the run with a TIMED OUT gate_error: not a
+/// red run, so no fix attempt is spent and no `Exit code:` verdict is
+/// reported. The grandchild that would write `late.txt` after the deadline
+/// must die with the gate.
 #[test]
 fn verify_gates_report_a_deadline_kill_apart_from_a_red_run() {
     if tools_missing() {
@@ -556,7 +557,10 @@ fn verify_gates_report_a_deadline_kill_apart_from_a_red_run() {
     }
     let dir = temp_dir("deadline");
     committed_project(&dir.0, "here");
-    let state = serde_json::json!({ "project_dir": dir.0.to_string_lossy() });
+    let state = serde_json::json!({
+        "project_dir": dir.0.to_string_lossy(),
+        "gate_retries": 1,
+    });
     for gate in &GATES {
         let started = Instant::now();
         let out = run_script(
@@ -605,6 +609,40 @@ fn verify_gates_report_a_deadline_kill_apart_from_a_red_run() {
         str_field(&out, "baseline_note").contains("timed out after 1 s"),
         "{out}"
     );
+}
+
+/// The first deadline kill of a cycle re-runs verification from
+/// verify_build instead of ending the run: a slow host can clear on a
+/// re-run, and fix_loop_gate is skipped because nothing showed red code.
+#[test]
+fn verify_gates_rerun_verification_once_after_a_deadline_kill() {
+    if tools_missing() {
+        return;
+    }
+    let dir = temp_dir("deadline-retry");
+    committed_project(&dir.0, "here");
+    for retries in [None, Some(0)] {
+        let mut state = serde_json::json!({ "project_dir": dir.0.to_string_lossy() });
+        if let Some(n) = retries {
+            state["gate_retries"] = Value::from(n);
+        }
+        for gate in &GATES {
+            let out = run_script(
+                gate.rel,
+                &dir.0,
+                &state,
+                &[(gate.cmd_env, "sleep 30"), (gate.timeout_var, "1")],
+            );
+            let label = format!("{} at gate_retries {retries:?}", gate.rel);
+            assert_eq!(out[gate.ok_key], Value::Bool(false), "{label}: {out}");
+            assert_eq!(str_field(&out, "_next"), "verify_build", "{label}: {out}");
+            assert_eq!(out["gate_retries"], Value::from(1), "{label}: {out}");
+            assert!(
+                str_field(&out, "gate_error").contains("TIMED OUT after 1 s"),
+                "{label}: {out}"
+            );
+        }
+    }
 }
 
 /// Within the deadline (or with it disabled) the verdict is the command's
@@ -668,28 +706,64 @@ fn verify_gate_deadlines_keep_red_and_green_verdicts_and_refuse_bad_values() {
     }
 }
 
+fn engine_timeout(node: &str) -> String {
+    format!("script '{node}' failed: Script '/agents/coder/scripts/{node}.sh' timed out after 3600s")
+}
+
+fn engine_timeout_state(error: &str, gate_retries: u64) -> Value {
+    serde_json::json!({
+        "fix_attempts": 0,
+        "max_fix_attempts": 5,
+        "build_ok": true,
+        "tests_ok": true,
+        "gate_retries": gate_retries,
+        "last_script_error": error,
+    })
+}
+
 /// The engine's own node timeout (it kills the script, then takes the
-/// fallback edge) is a timeout too: fix_loop_gate ends the run with a
-/// TIMED OUT gate_error instead of re-running the gate as a crash.
+/// fallback edge) is a timeout, not a red run: the first one of a cycle
+/// re-runs verification from verify_build without spending a fix attempt.
 #[test]
-fn fix_loop_gate_ends_an_engine_timeout_as_timed_out_not_a_crash() {
+fn fix_loop_gate_reruns_verification_once_after_an_engine_timeout() {
+    if tools_missing() {
+        return;
+    }
+    let dir = temp_dir("node-timeout-retry");
+    for node in ["verify_build", "verify_tests"] {
+        let error = engine_timeout(node);
+        let out = run_script(
+            "coder/scripts/fix_loop_gate.sh",
+            &dir.0,
+            &engine_timeout_state(&error, 0),
+            &[],
+        );
+        assert_eq!(str_field(&out, "_next"), "verify_build", "{node}: {out}");
+        assert_eq!(out["gate_retries"], Value::from(1), "{node}: {out}");
+        assert!(out.get("fix_attempts").is_none(), "{node}: {out}");
+        let gate_error = str_field(&out, "gate_error");
+        assert!(gate_error.starts_with("TIMED OUT"), "{node}: {gate_error}");
+        assert!(gate_error.ends_with(&error), "{node}: {gate_error}");
+        assert_eq!(str_field(&out, "last_script_error"), "", "{node}");
+    }
+}
+
+/// A second engine timeout in the same cycle ends the run with a TIMED OUT
+/// gate_error, not the crashed-again verdict.
+#[test]
+fn fix_loop_gate_ends_a_second_engine_timeout_as_timed_out_not_a_crash() {
     if tools_missing() {
         return;
     }
     let dir = temp_dir("node-timeout");
     for node in ["verify_build", "verify_tests"] {
-        let error = format!(
-            "script '{node}' failed: Script '/agents/coder/scripts/{node}.sh' timed out after 3600s"
+        let error = engine_timeout(node);
+        let out = run_script(
+            "coder/scripts/fix_loop_gate.sh",
+            &dir.0,
+            &engine_timeout_state(&error, 1),
+            &[],
         );
-        let state = serde_json::json!({
-            "fix_attempts": 0,
-            "max_fix_attempts": 5,
-            "build_ok": true,
-            "tests_ok": true,
-            "gate_retries": 0,
-            "last_script_error": error,
-        });
-        let out = run_script("coder/scripts/fix_loop_gate.sh", &dir.0, &state, &[]);
         assert_eq!(str_field(&out, "_next"), "end_failure", "{node}: {out}");
         let gate_error = str_field(&out, "gate_error");
         assert!(gate_error.starts_with("TIMED OUT"), "{node}: {gate_error}");
