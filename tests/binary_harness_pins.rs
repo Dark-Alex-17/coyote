@@ -400,4 +400,29 @@ fn the_ci_nodebug_step_runs_and_its_filter_still_names_a_nodebug_test() {
         nodebug_module.contains("#[test]") && nodebug_module.contains("fn "),
         "the nodebug module in src/tui/{filter}.rs declares no test, so the CI step runs 0 tests"
     );
+
+    let cargo = read(&root.join("Cargo.toml"));
+    for profile in ["[profile.nodebug]", "[profile.release]"] {
+        assert!(
+            table_lines(&cargo, profile).contains(&"debug-assertions = false"),
+            "Cargo.toml {profile} must set `debug-assertions = false`, or the debug-only hooks \
+             stay compiled in"
+        );
+    }
+    let nextest = read(&root.join(".config/nextest.toml"));
+    assert!(
+        table_lines(&nextest, "[profile.ci-pty]").contains(&"test-threads = 2"),
+        ".config/nextest.toml [profile.ci-pty] must set `test-threads = 2`"
+    );
+}
+
+/// The trimmed lines of the TOML table opened by `header`, up to the next
+/// table header.
+fn table_lines<'a>(toml: &'a str, header: &str) -> Vec<&'a str> {
+    toml.lines()
+        .map(str::trim)
+        .skip_while(|line| *line != header)
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .collect()
 }
