@@ -2273,8 +2273,9 @@ fn stale_legend() -> String {
     )
 }
 
-/// The `state` cell of a stale row as `.mesh people list` prints it. `tests/mesh_wiki_docs.rs`
-/// pins this splice order against `row_state`'s format string.
+/// The `state` cell of a stale row as `.mesh people list` prints it.
+/// `the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies` pins this splice
+/// order against `row_state`'s format string.
 fn stale_marker() -> String {
     format!(
         "{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}",
@@ -2496,7 +2497,8 @@ fn first_contact_lines() -> [String; 3] {
 /// The two lines a sync ends with when a propagation node leaves the list request
 /// unanswered or its link closes first, `<node8>` standing for the node. The wait is
 /// `FETCH_REQUEST_TIMEOUT`, which is not re-exported from its private module, so its 60 s
-/// is spelt here; tests/mesh_wiki_docs.rs holds the const to that value.
+/// is spelt here; `the_fetch_request_timeout_is_the_sixty_seconds_doc_drift_spells` holds
+/// the const to that value.
 fn list_request_lines() -> [String; 2] {
     let node = "<node8>".to_string();
     [
@@ -4555,7 +4557,9 @@ fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats
 
 /// The past-cap idle line `reconnect_line` prints for `label`, the cap spelled `4`.
 /// `RECONNECT_GREETINGS_PER_HOUR` is not re-exported from its private module, so
-/// `tests/mesh_wiki_docs.rs` holds it to four and `reconnect_line` to this splice order.
+/// `the_idle_lines_splice_in_doc_drifts_order_and_the_cap_is_four_an_hour` holds it to four
+/// and `reconnect_line` to this splice order, and
+/// `the_pages_quote_the_upstream_and_network_change_lines` holds its declaration.
 fn past_cap_line(label: &str) -> String {
     format!("{label}{RECONNECT_PAST_CAP_LEAD}4{RECONNECT_PAST_CAP_TAIL}")
 }
@@ -4642,7 +4646,8 @@ fn the_pages_quote_the_past_cap_line_beside_its_cap_and_the_floor_it_skips() {
 
 /// The Deployment page's "Moving between networks" section and the Commands page quote
 /// the network-change and reconnect greetings, each with its announced tail.
-/// `tests/mesh_wiki_docs.rs` holds `upstream_line` to this splice order.
+/// `the_upstream_line_is_built_from_the_pieces_doc_drift_quotes` holds `upstream_line` to
+/// this splice order.
 #[test]
 fn the_pages_quote_the_upstream_greeting_lines() {
     let lines = [
@@ -5078,8 +5083,8 @@ fn the_pending_prose_names_the_short_destination_fallback_for_an_unheard_peer() 
 
 /// Every fragment the `.mesh messaging inbox` renderer and the pending-lists and `.mesh
 /// envoy answer` block renderer splice into a header, label, footer or refusal is ASCII,
-/// so the wiki can quote it as prose. tests/mesh_wiki_docs.rs scans the literals left in
-/// the renderers' bodies.
+/// so the wiki can quote it as prose. `the_inbox_renderer_carries_only_ascii_user_facing_strings`
+/// scans the literals left in the renderers' bodies.
 #[test]
 fn the_inbox_and_pending_block_fragments_are_ascii() {
     for text in [
@@ -5141,7 +5146,8 @@ fn the_inbox_and_pending_block_fragments_are_ascii() {
 /// and dropped-message lines as the code builds them; the `.mesh messaging send` section
 /// quotes its help note, and the pages that walk a first exchange quote the same shape.
 /// The tail is the private `AWAITING_THE_MODEL`, so it is spelt here;
-/// tests/mesh_wiki_docs.rs holds that const to it.
+/// `the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt` holds that const
+/// to it.
 #[test]
 fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
     let awaiting = "answered, awaiting the model";
@@ -5289,8 +5295,8 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
 /// section ending on its help pointer. The prose names the entry shapes, the titles and the
 /// outbound state words, and the `.mesh envoy answer` section quotes the answer footer, the
 /// nothing-sent line and the refusal a non-terminal gets. The answered state word is the private
-/// `AWAITING_THE_MODEL`, so it is spelt here; tests/mesh_wiki_docs.rs holds that const to
-/// it.
+/// `AWAITING_THE_MODEL`, so it is spelt here;
+/// `the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt` holds that const to it.
 #[test]
 fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
     let sections = [
@@ -5492,7 +5498,8 @@ fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
 /// config dir sent, each with a line naming that session and saying to collect a question
 /// there or follow a message up there. The pending-lists section quotes the words the
 /// renderer uses for the three cases. The ended mark is the private `ENDED_SESSION_MARK`,
-/// so it is spelt here; tests/mesh_wiki_docs.rs holds that const to it.
+/// so it is spelt here; `the_other_session_rows_are_built_from_the_pieces_doc_drift_quotes`
+/// holds that const to it.
 #[test]
 fn the_pending_section_names_the_session_another_sessions_question_came_from() {
     let asked = format!("{ASKED_LABEL}{ASKED_BY_JOIN}");
@@ -5525,8 +5532,8 @@ fn the_pending_section_names_the_session_another_sessions_question_came_from() {
 /// The Commands page quotes the sentence `.mesh access revoke session` prints before it
 /// asks, and the line a confirmed `forget` adds for the envoy conversations it swept, as
 /// the code splices them, with `<who>`, `<user>` and `N` standing for the values.
-/// tests/mesh_wiki_docs.rs holds every other span of the trust-verb sections to the
-/// literals the verbs print.
+/// `the_commands_page_quotes_the_trust_verb_sentences_as_the_code_prints_them` holds every
+/// other span of the trust-verb sections to the literals the verbs print.
 #[test]
 fn the_revoke_and_forget_sections_quote_the_preview_and_the_memory_sweep() {
     let revoke = format!(
@@ -5639,8 +5646,8 @@ fn the_forget_entry_prose_names_every_remembered_claim_class_the_row_counts() {
 /// peer that had gone reads on the Commands and Mesh pages as `Departure::status` and the
 /// held-sentence pieces build it, and the Mesh page names the `departed` states. The
 /// pointer after the REPL's lines is the private `src/repl/mesh.rs` const
-/// `SEE_WHEN_IT_IS_BACK`, so it is spelt here; tests/mesh_wiki_docs.rs holds that const to
-/// it.
+/// `SEE_WHEN_IT_IS_BACK`, so it is spelt here;
+/// `the_held_lines_end_with_the_pointer_doc_drift_quotes` holds that const to it.
 #[test]
 fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
     let now = UNIX_EPOCH + Duration::from_secs(86_400);
@@ -6144,8 +6151,8 @@ fn the_file_sharing_page_quotes_the_size_refusal_for_the_side_that_prints_it() {
 /// success line `trusted_destination_line` prints for a first grant and for a repeat grant,
 /// and the tail a user trusted for every session gets, each as a code span of its own,
 /// with `<who>` and `<user>` standing for the names. The change words come from the
-/// private `change_text`, so they are spelt here; tests/mesh_wiki_docs.rs holds that fn to
-/// them.
+/// private `change_text`, so they are spelt here;
+/// `the_trust_change_words_are_the_ones_doc_drift_spells` holds that fn to them.
 #[test]
 fn the_mesh_trust_section_quotes_the_destination_success_line_as_the_code_prints_it() {
     let line = |change: &str, known: &str| {
@@ -8331,6 +8338,42 @@ mod mesh_docs {
                 .iter()
                 .any(|at| at.starts_with("Mesh-Configuration.md:")),
             "no scanned Mesh*.md page spells the staging root as `<inbox_dir>/<instance id>/`: {inbox_dir_examples:?}"
+        );
+    }
+
+    /// The interop README's `COYOTE_WIKI_DIR` row and CONTRIBUTING.md carry the opt-in recipe,
+    /// and the row names every page family this module reads (`Mesh*`, `Hooks`, `Home`, the
+    /// README) and the staging-inbox layout check, so an operator can tell from the docs what
+    /// turning the variable on will judge.
+    #[test]
+    fn the_docs_name_the_recipe_and_every_page_family_the_lint_reads() {
+        let Some(_wiki) = wiki_dir() else { return };
+        let readme = read(repo_root().join("scripts/mesh-interop/README.md"));
+        let row = readme
+            .lines()
+            .find(|line| line.starts_with("| `COYOTE_WIKI_DIR`"))
+            .expect("scripts/mesh-interop/README.md has a `COYOTE_WIKI_DIR` table row");
+        for needle in [
+            "`Mesh*`",
+            "`Hooks`",
+            "`Home`",
+            "README",
+            "staging-inbox layout",
+            "skipping:",
+        ] {
+            assert!(
+                row.contains(needle),
+                "the COYOTE_WIKI_DIR row does not say {needle:?}: {row}"
+            );
+        }
+        assert!(
+            readme.contains(RECIPE),
+            "scripts/mesh-interop/README.md lacks the recipe {RECIPE}"
+        );
+        let contributing = read(repo_root().join("CONTRIBUTING.md"));
+        assert!(
+            contributing.contains(RECIPE),
+            "CONTRIBUTING.md lacks the recipe {RECIPE}"
         );
     }
 

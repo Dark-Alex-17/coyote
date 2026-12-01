@@ -69,7 +69,6 @@ tests/mesh_envoy_prune_repl.rs comment-hygiene
 tests/mesh_relay_script.rs comment-hygiene
 tests/mesh_relay_task.rs comment-hygiene
 tests/mesh_relay_windows_probe.rs comment-hygiene
-tests/mesh_wiki_docs.rs comment-hygiene
 tests/propagation_node_image.rs comment-hygiene
 tests/scripts_pins.rs comment-hygiene
 tests/support/** comment-hygiene

@@ -75,9 +75,9 @@ cz commit
    will run lint and test.
 7. Create a PR
 
-`tests/mesh_wiki_docs.rs` lints the project wiki against the source when pointed at a checkout of
-it: `COYOTE_WIKI_DIR=../coyote.wiki cargo test --test mesh_wiki_docs`. Without the variable it
-prints `skipping:` and passes.
+`src/doc_drift.rs` lints the project wiki against the source when pointed at a checkout of it:
+`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`. Without the variable it prints
+`skipping:` and passes.
 
 ### CI/CD Testing with Act
 If you also are planning on testing out your changes before pushing them with [Act](https://github.com/nektos/act), you will need to set up `act`,

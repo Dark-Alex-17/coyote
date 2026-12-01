@@ -48,7 +48,6 @@ const TRANSITIONAL: &[&str] = &[
     "src/source_scan.rs",
     "tests/ci_workflow_invariants.rs",
     "tests/mesh_relay_ps1_script.rs",
-    "tests/mesh_wiki_docs.rs",
     "tests/support/**",
 ];
 
