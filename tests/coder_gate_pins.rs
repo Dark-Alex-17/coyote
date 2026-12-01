@@ -2362,8 +2362,9 @@ fn baseline_tests_reuses_an_ancestor_record_with_an_implicit_floor() {
     }
 }
 
-/// The implicit rule keeps the merge and date conditions: with no floor, a
-/// merge or a commit dated before the record runs the suite.
+/// The implicit rule keeps the merge and date conditions: with no floor, the
+/// record is reused until a merge or a commit dated before the record lands,
+/// and then the suite runs.
 #[test]
 fn baseline_tests_implicit_floor_runs_the_suite_across_a_merge_or_an_older_commit() {
     if tools_missing() {
@@ -2376,11 +2377,16 @@ fn baseline_tests_implicit_floor_runs_the_suite_across_a_merge_or_an_older_commi
     commit_file(&dir, "side.txt");
     git(&dir, &["checkout", "-q", "main"]);
     commit_file(&dir, "one.txt");
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(suite_runs(&root.0, "merge"), 1, "no merge yet reuses");
     git(&dir, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
     run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
     assert_eq!(suite_runs(&root.0, "merge"), 2, "a merge reuses nothing");
 
     let (dir, _, cmd) = recorded_project(&root.0, "older");
+    commit_file(&dir, "one.txt");
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(suite_runs(&root.0, "older"), 1, "a later commit reuses");
     fs::write(dir.join("old.txt"), "old").unwrap();
     git(&dir, &["add", "-A"]);
     git_with_env(

@@ -1476,8 +1476,8 @@ fn round_baseline_with_an_implicit_floor_takes_the_nearest_recorded_base() {
     }
 }
 
-/// The implicit base keeps the date rule: past a commit older than the base
-/// record, the base is HEAD.
+/// The implicit base keeps the date rule: the recorded base stands until a
+/// commit older than its record lands, and then the base is HEAD.
 #[test]
 fn round_baseline_with_an_implicit_floor_stays_on_head_past_an_older_commit() {
     if tools_missing() {
@@ -1486,8 +1486,12 @@ fn round_baseline_with_an_implicit_floor_stays_on_head_past_an_older_commit() {
     let root = temp_dir("implicit-floor-older");
     let dir = committed(&root.0);
     let cmd = "true";
+    let recorded = git(&dir, &["rev-parse", "HEAD"]);
     let first = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
     settle_base(&dir, &first, cmd);
+    commit_file(&dir, "later.txt");
+    let reused = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    assert_eq!(str_field(&reused, "baseline_base"), recorded, "{reused}");
     let head = commit_file_dated_2001(&dir, "old.txt");
     let out = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
     assert_eq!(str_field(&out, "baseline_base"), head, "{out}");
