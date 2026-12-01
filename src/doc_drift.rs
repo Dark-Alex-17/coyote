@@ -8342,12 +8342,11 @@ mod mesh_docs {
     }
 
     /// The interop README's `COYOTE_WIKI_DIR` row and CONTRIBUTING.md carry the opt-in recipe,
-    /// and the row names every page family this module reads (`Mesh*`, `Hooks`, `Home`, the
-    /// README) and the staging-inbox layout check, so an operator can tell from the docs what
-    /// turning the variable on will judge.
+    /// and the row names every mesh page family this module reads (`Mesh*`, `Hooks`, `Home`,
+    /// the README) and the staging-inbox layout check, so an operator can tell from the docs
+    /// what turning the variable on will judge.
     #[test]
     fn the_docs_name_the_recipe_and_every_page_family_the_lint_reads() {
-        let Some(_wiki) = wiki_dir() else { return };
         let readme = read(repo_root().join("scripts/mesh-interop/README.md"));
         let row = readme
             .lines()
@@ -9589,19 +9588,6 @@ mod mesh_docs {
         body[..end].to_string()
     }
 
-    /// `text` with the blockquote marker stripped from each line, so a phrase a box wraps
-    /// across lines reads as one sentence once flattened.
-    fn blockquote_prose(text: &str) -> String {
-        text.lines()
-            .map(|line| {
-                line.strip_prefix("> ")
-                    .or_else(|| line.strip_prefix('>'))
-                    .unwrap_or(line)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     /// The source of the bash function `name` in `path`: from its `name() {` line to the next
     /// `}` on its own line.
     fn bash_fn_body(path: &str, name: &str) -> String {
@@ -10611,55 +10597,6 @@ mod mesh_docs {
                 "Mesh-Platform-Support.md does not link {anchor}"
             );
         }
-    }
-
-    /// The cells of a box-drawn table's line, trimmed: the `.mesh` tables draw the outer
-    /// border with a solid vertical bar (U+2502) and the seams between cells with a dashed one (U+250A).
-    fn boxed_cells(line: &str) -> Vec<String> {
-        let mut cells: Vec<String> = line
-            .split(['│', '┆'])
-            .map(|cell| cell.trim().to_string())
-            .collect();
-        cells.remove(0);
-        cells.pop();
-        cells
-    }
-
-    /// The header and body rows of the box-drawn table in `sample`, one `Vec` of cells per
-    /// row; the first row is the header. Every line of the table is the same width, as the
-    /// renderer draws it, and every row has the header's cell count.
-    fn boxed_table(label: &str, sample: &str) -> Vec<Vec<String>> {
-        let lines: Vec<&str> = sample
-            .lines()
-            .skip_while(|line| !line.starts_with('┌'))
-            .take_while(|line| !line.starts_with('└'))
-            .collect();
-        assert!(
-            !lines.is_empty(),
-            "{label}: no box-drawn table in the sample:\n{sample}"
-        );
-        let width = lines[0].chars().count();
-        for line in &lines {
-            assert_eq!(
-                line.chars().count(),
-                width,
-                "{label}: the table's lines are not all one width:\n{sample}"
-            );
-        }
-        let rows: Vec<Vec<String>> = lines
-            .iter()
-            .filter(|line| line.starts_with('│'))
-            .map(|line| boxed_cells(line))
-            .collect();
-        let columns = rows[0].len();
-        for row in &rows {
-            assert_eq!(
-                row.len(),
-                columns,
-                "{label}: a row has not the header's cell count: {row:?}"
-            );
-        }
-        rows
     }
 
     #[test]
@@ -12091,8 +12028,8 @@ mod mesh_docs {
     /// `.mesh messaging sent` names the session another session's question or message came
     /// from as `.mesh people list` names a running session, marks an ended one with the
     /// private `ENDED_SESSION_MARK` that the doc_drift test
-    /// the_pending_section_names_the_session_another_sessions_question_came_from spells on
-    /// the pending-lists section, and puts the collect or follow-up words after it. The renderers
+    /// the_pending_section_names_the_session_another_sessions_question_came_from spells on the
+    /// pending-lists section, and puts the collect or follow-up words after it. The renderers
     /// are private, so their shape is read here; the composed lines are pinned by the REPL
     /// test of the same rows.
     #[test]
@@ -12360,20 +12297,13 @@ mod mesh_docs {
         let mut unlisted = Vec::new();
         for (name, printed) in emitters {
             let body = fn_body(repl, name);
-            let words: Vec<&str> = body
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .collect();
-            for word in &words {
-                let bare = words.iter().filter(|other| *other == word).count()
-                    > body.matches(&format!("{{{word}}}")).count();
-                let listed = printed.contains(word)
-                    || compared_only
-                        .iter()
-                        .any(|(emitter, constant, _)| *emitter == name && constant == word);
-                if bare && !listed && names_str_const(&repl_source, word) {
-                    unlisted.push(format!("{name}: {word}"));
-                }
-            }
+            unlisted.extend(unlisted_str_consts(
+                name,
+                &body,
+                &repl_source,
+                printed,
+                &compared_only,
+            ));
             fragments.extend(
                 string_literals(&body)
                     .iter()
@@ -12389,12 +12319,7 @@ mod mesh_docs {
                 fragments.push(const_str_in(repl, &repl_source, constant));
             }
         }
-        unlisted.sort();
-        unlisted.dedup();
-        assert!(
-            unlisted.is_empty(),
-            "these emitters name a &str const of {repl} bare without listing it as printed or compared only: {unlisted:?}"
-        );
+        refuse_unlisted_str_consts(unlisted);
         let mut sources: Vec<String> = [
             "untrust_destination",
             "untrust_identity",
@@ -12422,6 +12347,79 @@ mod mesh_docs {
             .iter()
             .map(|fragment| blank_placeholders(fragment))
             .collect()
+    }
+
+    /// Each `&str` const of `repl_source` that the body of `emitter` names bare, outside a
+    /// `{NAME}` placeholder, without listing it in `printed` or against `emitter` in
+    /// `compared_only`, as `emitter: NAME`.
+    fn unlisted_str_consts(
+        emitter: &str,
+        body: &str,
+        repl_source: &str,
+        printed: &[&str],
+        compared_only: &[(&str, &str, &str)],
+    ) -> Vec<String> {
+        let words: Vec<&str> = body
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        let mut unlisted = Vec::new();
+        for word in &words {
+            let bare = words.iter().filter(|other| *other == word).count()
+                > body.matches(&format!("{{{word}}}")).count();
+            let listed = printed.contains(word)
+                || compared_only
+                    .iter()
+                    .any(|(name, constant, _)| *name == emitter && constant == word);
+            if bare && !listed && names_str_const(repl_source, word) {
+                unlisted.push(format!("{emitter}: {word}"));
+            }
+        }
+        unlisted
+    }
+
+    fn refuse_unlisted_str_consts(mut unlisted: Vec<String>) {
+        unlisted.sort();
+        unlisted.dedup();
+        assert!(
+            unlisted.is_empty(),
+            "these emitters name a &str const of src/repl/mesh.rs bare without listing it as printed or compared only: {unlisted:?}"
+        );
+    }
+
+    const UNLISTED_FIXTURE_SOURCE: &str = "const GREETING: &str = \"hello\";\n";
+
+    #[test]
+    #[should_panic(expected = "without listing it as printed or compared only")]
+    fn a_bare_str_const_an_emitter_does_not_list_is_refused() {
+        refuse_unlisted_str_consts(unlisted_str_consts(
+            "greet",
+            "{ if said == GREETING { return; } }",
+            UNLISTED_FIXTURE_SOURCE,
+            &[],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn a_str_const_named_only_as_a_placeholder_is_not_unlisted() {
+        refuse_unlisted_str_consts(unlisted_str_consts(
+            "greet",
+            "{ println!(\"{GREETING}, world\"); }",
+            UNLISTED_FIXTURE_SOURCE,
+            &[],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn a_str_const_listed_as_compared_only_is_not_unlisted() {
+        refuse_unlisted_str_consts(unlisted_str_consts(
+            "greet",
+            "{ if said == GREETING { return; } }",
+            UNLISTED_FIXTURE_SOURCE,
+            &[],
+            &[("greet", "GREETING", "only compared against what was said")],
+        ));
     }
 
     /// Whether `name` names a `&str` const declared in `source`.
@@ -13507,7 +13505,7 @@ mod mesh_docs {
             "`## Under the hood` is not the last section of Mesh-Trust-Model.md"
         );
         let mut hits = Vec::new();
-        for (line, text) in markdown_prose_lines(&blockquote_prose(&page[..at])) {
+        for (line, text) in markdown_prose_lines(&strip_blockquote(&page[..at])) {
             let mut text = text.replace("\"this node\"", "").to_ascii_lowercase();
             while let Some(open) = text.find("](") {
                 let close = text[open..]
@@ -13780,16 +13778,11 @@ mod mesh_docs {
     /// a propagation node is named by its label, and a public hub's ingress hold is told with
     /// the relay you run as the supported roaming shape; each as the source words it.
     /// The doc_drift page checks outside this module hold the Commands page to the late-link
-    /// line itself.
+    /// line itself, and the src/mesh/node.rs test
+    /// a_propagation_node_is_labelled_by_its_short_hash_and_whether_it_is_configured holds
+    /// the label the Commands page quotes.
     #[test]
     fn the_pages_quote_the_late_link_send_the_node_label_and_the_hub_hold() {
-        let label = string_literals(&method_body("src/mesh/node.rs", "propagation_node_label"));
-        for piece in ["propagation node {}{}", " (configured)"] {
-            assert!(
-                label.iter().any(|literal| literal == piece),
-                "propagation_node_label no longer labels a propagation node with {piece:?}: {label:?}"
-            );
-        }
         for script in ["scripts/mesh-relay.sh", "scripts/mesh-relay.ps1"] {
             assert!(
                 read(repo_root().join(script)).contains("ingress_control = No"),
