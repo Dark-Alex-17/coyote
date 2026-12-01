@@ -849,9 +849,11 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    your judgement: keep it as a follow-up, adopt it, or decline it with a reason recorded as
    `retro-declined: <item> -- <reason>` in the refactor task's `log.md` (in the PLAN file when no
    refactor task is created). Then:
-   - **Follow-ups (the default)** -> a `Follow-ups:` line prefixed `Design retrospective:`, in
-     the refactor task's `log.md` or, when no refactor task exists, in the PLAN file next to the
-     decline lines; it becomes a step-6 follow-up task.
+   - **Follow-ups (the default)** -> a `Follow-ups:` line prefixed `Design retrospective:`, kept
+     in a todo item until step 3 creates `TASK-NNN-run-hygiene` and then written into that
+     task's `log.md`: the rollup reads only complete tasks, the hygiene task is complete before
+     step 4 rolls up, and a refactor task reverted below stays pending. Each becomes a step-6
+     follow-up task.
    - **Items you judge small and safe** (your judgement of the item, not its labels) -> per
      `task-tracking`, create ONE task `TASK-NNN-run-refactor` (`type: chore`, `blocked_by` every
      other implementation task, a row appended to the PLAN's `## Task breakdown`) whose
@@ -880,8 +882,9 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    one task left "for a later task" looks fine in that task's diff and is only visible as debt
    across the whole run. Per `task-tracking`, create ONE task `TASK-NNN-run-hygiene` (`type:
    chore`, `blocked_by` every other task, `TASK-NNN-run-refactor` from step 2 included unless
-   step 2 turned it into a follow-up, a row appended to the PLAN's `## Task breakdown`),
-   whose `## Acceptance criteria` ARE the two gauntlet criteria quoted below (single source),
+   step 2 turned it into a follow-up, a row appended to the PLAN's `## Task breakdown`, step 2's
+   `Design retrospective:` follow-up lines written into its `log.md`), whose
+   `## Acceptance criteria` ARE the two gauntlet criteria quoted below (single source),
    claim it per Phase E step 1 (record its BASE SHA), then spawn ONE Sisyphus with a
    self-contained brief in the Phase E step 2 shape. State these carve-outs explicitly: it MAY
    touch any task's files; it MAY delete opt-in-only or CI-duplicate tests and lapsed

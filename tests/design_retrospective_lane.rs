@@ -358,6 +358,7 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
         "`git revert`",
         "recorded BASE SHA",
         "`type: followup`",
+        "`TASK-NNN-run-hygiene`",
     ] {
         assert!(
             retro.contains(anchor),
@@ -373,10 +374,15 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
         hygiene.contains("step 2 turned it into a follow-up"),
         "a refactor task reverted to a follow-up must not keep the hygiene task blocked"
     );
+    assert!(
+        hygiene.contains("`Design retrospective:` follow-up lines written into its `log.md`"),
+        "the hygiene task's log must carry the retrospective follow-ups to the rollup"
+    );
     for stale in [
         "exactly like",
         "route findings per the Phase E rules",
         "**Size**",
+        "in the PLAN file next to the",
     ] {
         assert!(
             !retro.contains(stale),
