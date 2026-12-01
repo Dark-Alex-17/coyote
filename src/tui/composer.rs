@@ -1261,41 +1261,45 @@ mod tests {
     /// The markdown pass tokenizes only the lines in view plus one scan
     /// of the line starts above them, so on a long draft it fits inside
     /// the scheduler's shortest gap between two draws. The draft sits at
-    /// its end, the most lines above the view, and at its start. The
+    /// its end, the most lines above the view, and at its start. A
+    /// single line of about 200 KB, a pasted blob, fits as well. The
     /// fastest of twenty passes is taken, so a busy test machine does not
     /// fail it.
     #[test]
     fn the_markdown_pass_on_a_two_thousand_line_draft_fits_in_a_frame() {
         let line = "- some **bold** text with `code` and a [link](https://example.com)";
+        let blob = line.repeat(200 * 1024 / line.len());
         let mut composer = Composer::new(CommandPrefix::Dot);
-        composer.set_text(&vec![line; 2000].join("\n"));
         let theme = Theme::fallback(false);
         let area = Rect::new(0, 0, 80, MAX_ROWS + RULE_ROWS);
         let inner = Rect::new(0, 1, 80, MAX_ROWS);
-        for motion in [CursorMove::Bottom, CursorMove::Top] {
-            composer.textarea.move_cursor(motion);
-            let mut buf = render_markdown_in(&composer, area, false, true);
-            let view = composer.view(
-                CommandPrefix::Dot,
-                &[],
-                &theme,
-                false,
-                ComposerState::Working,
-                None,
-            );
-            let view = view.markdown(true);
-            let fastest = (0..20)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    view.paint_markdown(inner, &mut buf);
-                    started.elapsed()
-                })
-                .min()
-                .unwrap();
-            assert!(
-                fastest < crate::tui::events::MIN_FRAME_INTERVAL,
-                "{motion:?}: the pass took {fastest:?}"
-            );
+        for (name, draft) in [("lines", vec![line; 2000].join("\n")), ("blob", blob)] {
+            composer.set_text(&draft);
+            for motion in [CursorMove::Bottom, CursorMove::Top] {
+                composer.textarea.move_cursor(motion);
+                let mut buf = render_markdown_in(&composer, area, false, true);
+                let view = composer.view(
+                    CommandPrefix::Dot,
+                    &[],
+                    &theme,
+                    false,
+                    ComposerState::Working,
+                    None,
+                );
+                let view = view.markdown(true);
+                let fastest = (0..20)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        view.paint_markdown(inner, &mut buf);
+                        started.elapsed()
+                    })
+                    .min()
+                    .unwrap();
+                assert!(
+                    fastest < crate::tui::events::MIN_FRAME_INTERVAL,
+                    "{name}, {motion:?}: the pass took {fastest:?}"
+                );
+            }
         }
     }
 }

@@ -12,6 +12,12 @@ use std::ops::Range;
 
 const FENCE: &str = "```";
 
+/// The longest line, in characters, that is marked. A longer one, such
+/// as a pasted blob, is drawn plain, because every draw tokenizes each
+/// line in view afresh and a line of hundreds of kilobytes would make
+/// each frame pay for all of it.
+const MAX_MARKED_CHARS: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mark {
     Code,
@@ -33,8 +39,11 @@ pub(super) fn is_fence(line: &str) -> bool {
 /// The mark of each character of `line`, by character index; `in_fence`
 /// says whether a fence above left a code block open. Where constructs
 /// overlap, the one applied later wins, so inline code beats the
-/// emphasis around it.
+/// emphasis around it. A line over `MAX_MARKED_CHARS` gets no marks.
 pub(super) fn line_marks(line: &str, in_fence: bool) -> Vec<Option<Mark>> {
+    if line.chars().nth(MAX_MARKED_CHARS).is_some() {
+        return Vec::new();
+    }
     let mut bytes = vec![None; line.len()];
     let mut mark = |range: Range<usize>, mark: Mark| bytes[range].fill(Some(mark));
     if is_fence(line) {
@@ -167,5 +176,12 @@ mod tests {
             marked("\u{e9} **\u{e9}t\u{e9}**", false, Mark::Bold),
             "\u{e9}t\u{e9}"
         );
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_left_unmarked() {
+        let fits = format!("**bold**{}", "\u{e9}".repeat(MAX_MARKED_CHARS - 8));
+        assert_eq!(marked(&fits, false, Mark::Bold), "bold");
+        assert!(line_marks(&format!("{fits}x"), false).is_empty());
     }
 }
