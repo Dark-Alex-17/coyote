@@ -6,7 +6,11 @@ the live tree is never touched and an edited tree does not stop it. A
 separate worktree directory means a separate in-tree build output; a build
 directory shared through the environment is what build_lock serialises, and
 the job runs its command under that prefix like every other gate. The
-command never sees the caller's LLM_AGENT_VAR_* variables.
+command never sees the caller's LLM_AGENT_VAR_* variables. A shared build
+directory would let the worktree reuse artifacts built in the base checkout,
+which is removed after the run, so the base_env variable (a shell fragment
+evaluated under the prefix before the command, kept in the job status) lets
+a host point the base run somewhere else.
 
 A job is claimed with an atomic mkdir of `jobs/<key>/` under
 `<git-common-dir>/coyote-baselines/`; whoever loses the mkdir attaches to
@@ -433,6 +437,7 @@ def new_status(root, key, base, cmd, timeout, state):
         "worktree": None,
         "error": "",
         "lock_prefix": os.environ.get("LLM_AGENT_VAR_BUILD_LOCK", ""),
+        "base_env": os.environ.get("LLM_AGENT_VAR_BASE_ENV", ""),
     }
 
 
@@ -497,17 +502,20 @@ def classify(output_file):
     return json.loads(r.stdout)
 
 
-def run_command(cwd, cmd, timeout, output_file, lock_prefix, on_spawn=None, on_tick=None):
+def run_command(cwd, cmd, timeout, output_file, lock_prefix, base_env, on_spawn=None, on_tick=None):
     """(exit code, timed out) of `cmd` run through gate_lib's run_gate in its own process group.
 
     run_gate reads the lock prefix from a shell variable that is not exported,
-    so the command itself sees no LLM_AGENT_VAR_* variable."""
-    env = agent_free_env(GATE_BASE_CMD=cmd, GATE_BASE_LOCK=lock_prefix)
+    so the command itself sees no LLM_AGENT_VAR_* variable. `base_env` is
+    evaluated under the prefix just before the command, so a host can keep
+    the base checkout's build output apart from the worktree's."""
+    env = agent_free_env(GATE_BASE_CMD=cmd, GATE_BASE_LOCK=lock_prefix, GATE_BASE_ENV=base_env)
     with open(output_file, "wb") as out:
         proc = subprocess.Popen(
             [bash_program(), "-c",
              'source "$1"; source "$2"; LLM_AGENT_VAR_BUILD_LOCK=$GATE_BASE_LOCK; unset GATE_BASE_LOCK; '
-             '(cd "$3" && run_gate "$GATE_BASE_CMD")',
+             'run=$(gate_strip_prefix "$GATE_BASE_CMD"); [[ -z $GATE_BASE_ENV ]] || run=$GATE_BASE_ENV$\'\\n\'$run; '
+             'unset GATE_BASE_CMD GATE_BASE_ENV; (cd "$3" && run_gate "$run")',
              "base-suite", UTILS, GATE_LIB, cwd],
             stdin=subprocess.DEVNULL,
             stdout=out,
@@ -567,7 +575,7 @@ def new_worktree_dir(root, key):
     return tempfile.mkdtemp(prefix=f"coyote-base-{key}-", dir=parent)
 
 
-def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, on_spawn=None, on_tick=None,
+def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, base_env, on_spawn=None, on_tick=None,
                 on_worktree=None, still_ours=None):
     """Runs `cmd` at `base` in a temporary detached worktree and stores its record.
 
@@ -591,7 +599,7 @@ def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, on_spawn=None
             on_tick()
         cwd = worktree if rel == "." else os.path.join(worktree, rel)
         output = os.path.join(work, "output.txt")
-        rc, timed_out = run_command(cwd, cmd, timeout, output, lock_prefix, on_spawn, on_tick)
+        rc, timed_out = run_command(cwd, cmd, timeout, output, lock_prefix, base_env, on_spawn, on_tick)
         if timed_out:
             return {"state": "timed_out", "error": f"the base suite was killed after {timeout} s (test_timeout)"}
         with open(output, encoding="utf-8", errors="replace") as f:
@@ -642,7 +650,7 @@ def run_claimed(root, key, status, base, cmd, timeout, mode, work):
         return current is not None and current.get("state") == "running" and current.get("pid") == os.getpid()
 
     result = run_at_base(
-        root, base, cmd, timeout, mode, work, status.get("lock_prefix") or "",
+        root, base, cmd, timeout, mode, work, status.get("lock_prefix") or "", status.get("base_env") or "",
         on_spawn=lambda pgid: update(cmd_pgid=pgid),
         on_tick=lambda: update(heartbeat_at=now_iso()),
         on_worktree=lambda path: update(worktree=path),
@@ -703,7 +711,8 @@ def run_foreground(root, base, cmd, timeout, mode):
     work = tempfile.mkdtemp(prefix="coyote-base-run-")
     try:
         if not claimed:
-            return run_at_base(root, base, cmd, timeout, mode, work, os.environ.get("LLM_AGENT_VAR_BUILD_LOCK", ""))
+            return run_at_base(root, base, cmd, timeout, mode, work, os.environ.get("LLM_AGENT_VAR_BUILD_LOCK", ""),
+                               os.environ.get("LLM_AGENT_VAR_BASE_ENV", ""))
         status = new_status(root, key, base, cmd, timeout, "running")
         # The caller's process group is not this run's to kill, so pgid stays unset.
         status.update(pid=os.getpid())

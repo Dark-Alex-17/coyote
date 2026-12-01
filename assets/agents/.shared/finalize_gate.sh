@@ -11,6 +11,7 @@
 # Without, it is the record for HEAD or the nearest commit on its
 # first-parent chain (at most 50 back), used only when no merge commit and no
 # commit older than the record lies between it and HEAD.
+# A run at the base evaluates the base_env variable just before its command.
 #
 # fmt runs over the tree but never changes it: every file it rewrote gets
 # its exact earlier bytes back. With FLOOR, a rewritten file that belongs to

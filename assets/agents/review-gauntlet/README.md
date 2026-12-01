@@ -377,6 +377,11 @@ Any other value blocks as a `PIPELINE-FAULT`.
   under that prefix (e.g. `flock -w 240 /path/to/lock`), the same way the coder and
   step-runner gates do, so a parallel batch sharing one target directory
   serialises its verification runs too.
+- The `base_env` variable (default empty, final tier only) is a shell
+  fragment `finalize_check` runs under the `build_lock` prefix just before
+  the base suite command it runs at the base, never before a worktree check,
+  e.g. `export OUT_DIR="$PWD/out"`, so the base checkout does not share a
+  build output dir with the worktree.
 - Every lane node passes the resolved `project_dir` (the checkout `signals`
   settled on: the caller's named directory, else the variable) through
   `inputs:`. A child that declares the variable takes an `inputs:` value as

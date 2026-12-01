@@ -44,6 +44,9 @@ variables:
   - name: build_lock
     description: Command prefix for every declared verification command, e.g. `flock -w 240 /path/to/lock`; empty runs them bare.
     default: ''
+  - name: base_env
+    description: Final tier only. Shell fragment run under the build_lock prefix just before the base suite command finalize_check runs at the base, never before a worktree check, e.g. `export OUT_DIR="$PWD/out"`, so the base checkout does not share a build output dir with the worktree; empty adds nothing.
+    default: ''
   - name: debris_exclude
     description: Repo-relative directories holding the run's own planning files, as a JSON array string (e.g. '["plans"]') or one directory name; empty = none. The debris lint leaves them out of its diff, and every review lane is told they are bookkeeping, not scope drift.
     default: ''

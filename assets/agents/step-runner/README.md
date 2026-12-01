@@ -248,6 +248,11 @@ step gate; the coder ran targeted and impacted tests per lap)`.
   expands when the gate runs.
   `flock` is util-linux (not shipped on macOS); any wrapper that
   serialises its argument command works.
+- `base_env` (default empty): a shell fragment the spawned coder runs under
+  the `build_lock` prefix just before every base suite command, never
+  before a worktree gate, e.g. `export OUT_DIR="$PWD/out"`, so the base
+  checkout does not share a build output dir with the worktree (see the
+  coder's [Variables](../coder/README.md)).
 
 Environment overrides honored by the script nodes:
 

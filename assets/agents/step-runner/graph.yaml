@@ -64,6 +64,13 @@ variables:
       shipped on macOS); any wrapper that serialises its argument command
       works. Empty (the default) runs the gate command bare.
     default: ''
+  - name: base_env
+    description: |
+      Shell fragment the spawned coder runs under the build_lock prefix just
+      before every base suite command, never before a worktree gate, e.g.
+      `export OUT_DIR="$PWD/out"`, so the base checkout does not share a
+      build output dir with the worktree. Empty (the default) adds nothing.
+    default: ''
 
 settings:
   max_loop_iterations: 20

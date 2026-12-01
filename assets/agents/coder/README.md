@@ -403,6 +403,14 @@ working directory; each gate's transcript names the directory on its
   coyote -a coder --agent-variable build_lock 'flock -w 240 /tmp/coyote-cargo.lock' "Add..."
   ```
 
+- `base_env` (default empty): a shell fragment run under the `build_lock`
+  prefix just before every base suite command (the background or lazy base
+  suite in its detached worktree), never before the worktree's own gates,
+  e.g. `export OUT_DIR="$PWD/out"`. The base checkout must not share a build
+  output dir with the worktree: when the environment or the prefix points
+  the build output at a shared dir, the worktree reuses artifacts whose
+  baked-in paths point into the base checkout, which is removed after the
+  run. A background job keeps the fragment it was started with.
 - `baseline_floor` (default empty): the commit a calling run started from.
   It lets `baseline_tests` reuse a record taken on one of that run's own
   earlier commits instead of running the suite again on a later one. Empty,

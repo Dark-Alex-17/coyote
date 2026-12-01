@@ -71,7 +71,20 @@ variables:
       spaces (`flock '/tmp/my lock'`); `$VAR` inside it expands when the gate runs.
       `flock` is util-linux (not shipped on macOS); any wrapper that
       serialises its argument command works. Empty (the default) runs the
-      gate command bare.
+      gate command bare. The base suite runs under the prefix too, in its own
+      checkout, which must not share a build output dir with the worktree
+      (see base_env).
+    default: ''
+  - name: base_env
+    description: |
+      Shell fragment run under the build_lock prefix just before every base
+      suite command (the background or lazy base suite in its detached
+      worktree), never before the worktree's own gates, e.g.
+      `export OUT_DIR="$PWD/out"`. The base checkout must not share a build
+      output dir with the worktree: the worktree would reuse artifacts whose
+      baked-in paths point into the base checkout, which is removed after
+      the run. Use it when the environment or build_lock points the build
+      output at a shared dir. Empty (the default) adds nothing.
     default: ''
   - name: baseline_floor
     description: |

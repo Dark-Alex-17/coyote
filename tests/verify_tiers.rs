@@ -32,7 +32,7 @@ const CACHE: &str = r#"{"type":"unknown","build":"","test":"","check":"","lint":
 
 /// Every variable the coder scripts read, cleared so the host's own run
 /// cannot leak into a pin.
-const CLEARED: [&str; 17] = [
+const CLEARED: [&str; 18] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -50,6 +50,7 @@ const CLEARED: [&str; 17] = [
     "LLM_AGENT_VAR_TEST_TIMEOUT",
     "LLM_AGENT_VAR_BASELINE_FLOOR",
     "LLM_AGENT_VAR_VERIFY_TIER",
+    "LLM_AGENT_VAR_BASE_ENV",
 ];
 
 /// The first bash on PATH outside System32, whose bash is the WSL launcher.
@@ -1589,6 +1590,60 @@ fn round_commands_and_the_base_job_run_without_agent_variables() {
             .collect();
         assert!(leaked.is_empty(), "{}: {leaked:?}", file.display());
     }
+}
+
+/// base_env runs before the base suite command only: the base job sees the
+/// build output dir it sets, while the lap's own commands keep the shared
+/// one from the environment.
+#[test]
+fn base_env_reaches_the_base_job_and_not_the_lap_commands() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("base-env");
+    let dir = committed(&root.0);
+    let base_seen = root.0.join("base-env.txt");
+    let lap_seen = root.0.join("lap-env.txt");
+    let base_cmd = format!("env > '{}'", base_seen.display());
+    let mut envs = round(&base_cmd);
+    envs.push(("GATE_SHARED_OUT", "/shared/out"));
+    envs.push((
+        "LLM_AGENT_VAR_BASE_ENV",
+        r#"export GATE_SHARED_OUT="$PWD/out""#,
+    ));
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    let lap = format!("env > '{}'", lap_seen.display());
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[&lap], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    let shared = |file: &Path| {
+        lines(file)
+            .into_iter()
+            .find_map(|l| l.strip_prefix("GATE_SHARED_OUT=").map(str::to_string))
+            .unwrap_or_else(|| panic!("{}: no GATE_SHARED_OUT", file.display()))
+    };
+    assert_eq!(shared(&lap_seen), "/shared/out");
+    if !cfg!(unix) {
+        // The base job needs its own process group, so none starts here.
+        return;
+    }
+    settle_base(&dir, &base, &base_cmd);
+    let seen = shared(&base_seen);
+    assert!(
+        seen.contains("coyote-base-") && seen.ends_with("/out"),
+        "{seen}"
+    );
+    assert!(
+        !lines(&base_seen)
+            .iter()
+            .any(|l| l.starts_with("LLM_AGENT_VAR_") || l.starts_with("GATE_BASE_")),
+        "{:?}",
+        lines(&base_seen)
+    );
 }
 
 fn utc_now() -> String {
