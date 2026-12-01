@@ -1733,8 +1733,18 @@ fn assert_in_source_order(label: &str, source: &str, pieces: &[&str]) {
 }
 
 /// `assert_in_source_order` with whitespace dropped from `source` and `pieces`, so a
-/// rustfmt reflow passes; a failure prints `source` as written.
+/// rustfmt reflow passes; a failure prints `source` as written. Squeezing also drops the
+/// spacing inside string literals, so every quoted literal in a piece must first appear
+/// in `source` byte for byte.
 fn assert_in_squeezed_source_order(label: &str, source: &str, pieces: &[&str]) {
+    for piece in pieces {
+        for literal in quoted_literals(piece) {
+            assert!(
+                source.contains(literal),
+                "{label} has no {literal} byte for byte from the piece {piece:?}:\n{source}"
+            );
+        }
+    }
     let squeezed_source = squeezed(source);
     let mut from = 0;
     for piece in pieces {
@@ -1748,7 +1758,8 @@ fn assert_in_squeezed_source_order(label: &str, source: &str, pieces: &[&str]) {
 
 /// `text` with all whitespace dropped, so a source pin survives a rustfmt reflow. It drops
 /// the spacing inside string literals too, so the splice pins check a needle's quoted
-/// format literal raw through `formats` and only squeeze the rest.
+/// literals raw, through `formats` or `assert_in_squeezed_source_order`, and only squeeze
+/// the rest.
 fn squeezed(text: &str) -> String {
     text.split_whitespace().collect()
 }
@@ -1768,6 +1779,18 @@ fn quoted_literal(needle: &str) -> Option<&str> {
         }
     }
     panic!("the needle {needle:?} opens a quoted literal and never closes it")
+}
+
+/// Every quoted literal in `needle`, left to right, each read as `quoted_literal` reads
+/// the first.
+fn quoted_literals(needle: &str) -> Vec<&str> {
+    let mut literals = Vec::new();
+    let mut rest = needle;
+    while let Some(literal) = quoted_literal(rest) {
+        literals.push(literal);
+        rest = &rest[rest.find('"').unwrap_or_default() + literal.len()..];
+    }
+    literals
 }
 
 /// Whether `body` formats `needle`: its quoted format literal byte for byte, and the whole
@@ -1862,9 +1885,10 @@ fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
     }
 }
 
-/// The upstream greeting lines are built from the pieces `src/doc_drift.rs` holds the
-/// Deployment and Commands pages to, in the order it splices them. `upstream_line` is
-/// private, so its format strings are read here.
+/// The upstream greeting lines are built from the `UPSTREAM_*` pieces whose bytes
+/// `src/doc_drift.rs` pins. The Deployment and Commands pages are held to those pieces,
+/// in this splice order, by `the_pages_quote_the_upstream_and_network_change_lines`.
+/// `upstream_line` is private, so its format strings are read here.
 #[test]
 fn the_upstream_line_is_built_from_the_pieces_doc_drift_quotes() {
     let body = fn_body("src/mesh/node.rs", "upstream_line");
@@ -1877,7 +1901,7 @@ fn the_upstream_line_is_built_from_the_pieces_doc_drift_quotes() {
     ] {
         assert!(
             formats(&body, format),
-            "src/mesh/node.rs's upstream_line no longer formats {format}, the order src/doc_drift.rs splices the pieces in"
+            "src/mesh/node.rs's upstream_line no longer formats {format}, the splice order the_pages_quote_the_upstream_and_network_change_lines holds the pages to"
         );
     }
 }
@@ -3757,7 +3781,7 @@ fn the_inbox_renderer_carries_only_ascii_user_facing_strings() {
 /// private, so its order is read here on every run; `src/doc_drift.rs` holds the sample
 /// and the prose to the labels and the header fragments.
 #[test]
-fn the_commands_page_shows_the_inbox_block_shape() {
+fn render_inbox_labels_its_rows_in_the_order_doc_drift_quotes() {
     let renderer = fn_body("src/repl/mesh.rs", "render_inbox");
     assert_in_squeezed_source_order(
         "render_inbox",
