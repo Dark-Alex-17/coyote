@@ -2,6 +2,8 @@
 //! describe. This module is the in-crate home for checks of that kind, so a new one goes
 //! here beside these and reads the symbol itself (`COMMANDS`, `HookEvent::ALL`, a config
 //! default) rather than scraping Rust source.
+//! A pin on a private symbol, which no import reaches, is the exception: it reads the source
+//! through `source_reads`.
 //!
 //! The wiki is a separate clone, so the wiki half of each test runs only when
 //! `COYOTE_WIKI_DIR` points at a checkout; a relative value resolves against the crate
@@ -234,6 +236,336 @@ fn report(what: &str, hits: &[String]) {
 fn require_phrase(hits: &mut Vec<String>, label: &str, text: &str, needle: &str) {
     if !flat(text).contains(needle) {
         hits.push(format!("{label}: does not say {needle:?}"));
+    }
+}
+
+/// Reads of the crate's own source for the pins on private symbols. Functions are found
+/// in production code through `source_scan`, so comments and test modules are gone and a
+/// raw string reads as a plain one; a const is read from the code with its test modules
+/// kept. Every `path` is relative to the crate root.
+mod source_reads {
+    use super::*;
+
+    use crate::source_scan;
+
+    /// Every `"..."` literal in `source`, in order, with `\"`, `\\` and `\n` unescaped. The
+    /// char literal `'"'` is not a string's opening quote and is skipped.
+    pub(super) fn string_literals(source: &str) -> Vec<String> {
+        let mut literals = Vec::new();
+        let mut chars = source.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    assert_eq!(
+                        chars.next(),
+                        Some('\''),
+                        "a quote after an apostrophe is only read as the char literal '\"'"
+                    );
+                }
+                continue;
+            }
+            if c != '"' {
+                continue;
+            }
+            let mut literal = String::new();
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some('\\') => match chars.next() {
+                        Some(escaped @ ('"' | '\\')) => literal.push(escaped),
+                        Some('n') => literal.push('\n'),
+                        other => panic!(
+                            "unexpected escape {other:?} in {literal:?}; extend string_literals in src/doc_drift.rs"
+                        ),
+                    },
+                    Some(c) => literal.push(c),
+                    None => panic!("unterminated string literal: {literal:?}"),
+                }
+            }
+            literals.push(literal);
+        }
+        literals
+    }
+
+    /// The definitions of `fn name` in `path` whose `fn` line is indented by `indent`
+    /// spaces, in file order.
+    fn definitions_at(path: &str, name: &str, indent: usize) -> Vec<String> {
+        source_scan::function_definitions_named(name, &[&repo_root().join(path)])
+            .into_iter()
+            .map(|function| function.text)
+            .filter(|text| text.bytes().take_while(|b| *b == b' ').count() == indent)
+            .collect()
+    }
+
+    /// The source of the free function `name` in `path`: from its `fn` line through its
+    /// closing brace. A method or nested helper of the same name is not it, and two free
+    /// functions of that name fail rather than one being picked.
+    pub(super) fn fn_body(path: &str, name: &str) -> String {
+        let mut found = definitions_at(path, name, 0);
+        assert_eq!(
+            found.len(),
+            1,
+            "{path} does not declare exactly one free `fn {name}`"
+        );
+        found.remove(0)
+    }
+
+    /// The source of the method `name` in `path`, declared one level inside an `impl`: the
+    /// first `fn name` whose line is indented by exactly four spaces, through its closing
+    /// brace, so a free function or a nested helper of the same name is never mistaken
+    /// for it.
+    pub(super) fn method_body(path: &str, name: &str) -> String {
+        definitions_at(path, name, 4)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no `fn {name}` indented by four spaces in {path}"))
+    }
+
+    /// The value of the one `const NAME: &str = "...";` declaration in `path`, which
+    /// rustfmt may wrap onto the next line.
+    pub(super) fn const_str(path: &str, name: &str) -> String {
+        let mut code = source_scan::code(&repo_root().join(path)).join("\n");
+        code.push('\n');
+        const_str_in(path, &code, name)
+    }
+
+    /// `const_str` over `source`, the text of the file `label` names, already read.
+    pub(super) fn const_str_in(label: &str, source: &str, name: &str) -> String {
+        let head = format!("const {name}: &str =");
+        let start = source
+            .find(&head)
+            .unwrap_or_else(|| panic!("{label} does not define const {name}"));
+        let end = source[start..]
+            // Anchored at the line end: a value that opens with `;` puts `";` at its start.
+            .find("\";\n")
+            .unwrap_or_else(|| panic!("{label}'s const {name} does not end with `\";`"));
+        let line = &source[start..=start + end];
+        let mut literals = string_literals(line);
+        assert_eq!(
+            literals.len(),
+            1,
+            "{label}'s const {name} is not one string literal whose declaration ends its line: {line:?}"
+        );
+        literals.pop().unwrap()
+    }
+
+    /// Asserts every piece occurs in `source`, each after the one before it: the order a
+    /// span-level builder chains its runs in is the order the line reads.
+    pub(super) fn assert_in_source_order(label: &str, source: &str, pieces: &[&str]) {
+        let mut from = 0;
+        for piece in pieces {
+            let at = source[from..].find(piece).unwrap_or_else(|| {
+                panic!(
+                    "{label} has no {piece:?} after the pieces before it in {pieces:?}:\n{source}"
+                )
+            });
+            from += at + piece.len();
+        }
+    }
+
+    /// `assert_in_source_order` with whitespace dropped from `source` and `pieces`, so a
+    /// rustfmt reflow passes; a failure prints `source` as written. Squeezing also drops
+    /// the spacing inside string literals, so every quoted literal in a piece must first
+    /// appear in `source` byte for byte.
+    pub(super) fn assert_in_squeezed_source_order(label: &str, source: &str, pieces: &[&str]) {
+        for piece in pieces {
+            for literal in quoted_literals(piece) {
+                assert!(
+                    source.contains(literal),
+                    "{label} has no {literal} byte for byte from the piece {piece:?}:\n{source}"
+                );
+            }
+        }
+        let squeezed_source = squeezed(source);
+        let mut from = 0;
+        for piece in pieces {
+            let piece = squeezed(piece);
+            let at = squeezed_source[from..].find(&piece).unwrap_or_else(|| {
+                panic!(
+                    "{label} has no {piece:?} after the pieces before it in {pieces:?}:\n{source}"
+                )
+            });
+            from += at + piece.len();
+        }
+    }
+
+    /// `text` with all whitespace dropped, so a source pin survives a rustfmt reflow. It
+    /// drops the spacing inside string literals too, so its callers `formats` and
+    /// `assert_in_squeezed_source_order` also check every quoted literal of a needle raw.
+    pub(super) fn squeezed(text: &str) -> String {
+        text.split_whitespace().collect()
+    }
+
+    /// The quoted literal in `needle`: its first `"` through the matching unescaped closing
+    /// `"`, or `None` for a needle with no quoted literal, such as a builder chain. A
+    /// literal that opens and never closes is a malformed needle, so it panics rather than
+    /// letting `formats` skip the byte-for-byte check.
+    pub(super) fn quoted_literal(needle: &str) -> Option<&str> {
+        let open = needle.find('"')?;
+        let mut escaped = false;
+        for (at, ch) in needle[open + 1..].char_indices() {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => return Some(&needle[open..=open + 1 + at]),
+                _ => escaped = false,
+            }
+        }
+        panic!("the needle {needle:?} opens a quoted literal and never closes it")
+    }
+
+    /// Every quoted literal in `needle`, left to right, each read as `quoted_literal` reads
+    /// the first.
+    pub(super) fn quoted_literals(needle: &str) -> Vec<&str> {
+        let mut literals = Vec::new();
+        let mut rest = needle;
+        while let Some(literal) = quoted_literal(rest) {
+            literals.push(literal);
+            let open = rest
+                .find('"')
+                .expect("quoted_literal just returned a literal, which starts at the next quote");
+            rest = &rest[open + literal.len()..];
+        }
+        literals
+    }
+
+    /// Whether `body` formats `needle`: every quoted literal byte for byte, and the whole
+    /// needle, arguments included, with whitespace dropped so a reflow of the arguments
+    /// passes.
+    pub(super) fn formats(body: &str, needle: &str) -> bool {
+        quoted_literals(needle)
+            .iter()
+            .all(|literal| body.contains(literal))
+            && squeezed(body).contains(&squeezed(needle))
+    }
+
+    #[test]
+    fn string_literals_unescapes_quotes_backslashes_and_newlines_past_the_quote_char() {
+        assert_eq!(
+            string_literals(r#"let q = '"'; f("a \"b\" \\ c\n", "{x}");"#),
+            ["a \"b\" \\ c\n", "{x}"]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected escape")]
+    fn string_literals_refuses_an_escape_it_does_not_read() {
+        string_literals(r#"f("tab\t")"#);
+    }
+
+    #[test]
+    #[should_panic(expected = "unterminated string literal")]
+    fn string_literals_refuses_a_literal_that_never_closes() {
+        string_literals(r#"f("open"#);
+    }
+
+    /// `src/mesh/request/error.rs` declares a free `named_peer` and two methods of that
+    /// name, so each reader is seen to take only its own indentation.
+    #[test]
+    fn fn_body_reads_the_free_function_and_method_body_the_method() {
+        let free = fn_body("src/mesh/request/error.rs", "named_peer");
+        assert!(
+            free.starts_with("fn named_peer(")
+                && free.ends_with("\n}")
+                && free.contains("let dest8 = short(destination);"),
+            "{free}"
+        );
+        let method = method_body("src/mesh/request/error.rs", "named_peer");
+        assert!(
+            method.starts_with("    fn named_peer(&self)")
+                && method.ends_with("\n    }")
+                && !method.contains("let dest8"),
+            "{method}"
+        );
+        assert_eq!(
+            string_literals(&fn_body("src/mesh/people.rs", "hash_after")),
+            ["/ {}", " ({dest8})"]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not declare exactly one free `fn no_such_fn`")]
+    fn fn_body_refuses_a_name_with_no_free_function() {
+        fn_body("src/mesh/people.rs", "no_such_fn");
+    }
+
+    #[test]
+    #[should_panic(expected = "no `fn hash_after` indented by four spaces")]
+    fn method_body_refuses_a_free_function() {
+        method_body("src/mesh/people.rs", "hash_after");
+    }
+
+    #[test]
+    fn const_str_reads_the_value_the_symbol_holds() {
+        assert_eq!(const_str("src/repl/mesh.rs", "SESSION_WORD"), SESSION_WORD);
+        assert_eq!(
+            const_str_in("fixture", "const A: &str =\n    \"wrapped; value\";\n", "A"),
+            "wrapped; value"
+        );
+        assert_eq!(
+            const_str_in("fixture", "const B: &str = \";x\";\n", "B"),
+            ";x"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is not one string literal")]
+    fn const_str_refuses_a_declaration_that_shares_its_line() {
+        const_str_in(
+            "fixture",
+            "const A: &str = \"a\"; const B: &str = \"b\";\n",
+            "A",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture does not define const C")]
+    fn const_str_refuses_a_const_the_source_lacks() {
+        const_str_in("fixture", "const A: &str = \"a\";\n", "C");
+    }
+
+    #[test]
+    fn formats_matches_a_reflowed_call_but_not_a_respaced_literal() {
+        let body = "write!(\n    f,\n    \"{a} b\",\n    x\n)";
+        assert_eq!(squeezed(body), "write!(f,\"{a}b\",x)");
+        assert!(formats(body, "write!(f, \"{a} b\", x)"));
+        assert!(!formats(body, "write!(f, \"{a}  b\", x)"));
+        assert_eq!(
+            quoted_literals(r#"f("a\"b", x, "c")"#),
+            [r#""a\"b""#, r#""c""#]
+        );
+        assert_eq!(quoted_literal(".frame(LEAD)"), None);
+    }
+
+    /// A needle with no quote is matched squeezed alone; one whose quote never closes is a
+    /// typo in the pin, which fails rather than passing on the squeezed match.
+    #[test]
+    #[should_panic(expected = "never closes it")]
+    fn formats_refuses_a_needle_whose_literal_never_closes() {
+        assert!(formats(".frame(LEAD)", ".frame(LEAD)"));
+        formats("\"{LEAD}{x}\"", "\"{LEAD}{x}");
+    }
+
+    #[test]
+    fn the_source_order_asserts_pass_pieces_in_order_across_a_reflow() {
+        assert_in_source_order("fixture", "a(LEAD).b(TAIL)", &["LEAD", "TAIL"]);
+        assert_in_squeezed_source_order(
+            "fixture",
+            "f(\n    \"x y\",\n    LEAD,\n)",
+            &["f(\"x y\",", "LEAD,"],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture has no \"LEAD\" after the pieces before it")]
+    fn assert_in_source_order_refuses_pieces_out_of_order() {
+        assert_in_source_order("fixture", "a(LEAD).b(TAIL)", &["TAIL", "LEAD"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "byte for byte")]
+    fn assert_in_squeezed_source_order_refuses_a_respaced_literal() {
+        assert_in_squeezed_source_order("fixture", "f(\"x y\")", &["f(\"xy\")"]);
     }
 }
 
