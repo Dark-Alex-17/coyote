@@ -7,6 +7,16 @@ default:
 test:
 	cargo test --all
 
+# Run the unit tests and every suite outside the pty group
+[group: 'test']
+test-fast:
+	cargo nextest run --all -E 'not group(pty)'
+
+# Run only the pty suites whose binary name contains `area` (e.g. modals, tui_tools)
+[group: 'test']
+test-pty area:
+	cargo nextest run --all -E 'group(pty) & binary(~{{ area }})'
+
 # See what linter errors and warnings are unaddressed
 [group: 'style']
 lint:

@@ -61,6 +61,15 @@ CI runs the suite with [cargo-nextest](https://nexte.st) as `cargo nextest run -
 drive the binary on a pseudo-terminal run in a `pty` test group capped at two at a time, and a failing test from that
 group gets one retry (see `.config/nextest.toml`). `cargo test` still works locally.
 
+For a quicker loop, `just test-fast` runs the unit tests and every suite outside the `pty` group, and
+`just test-pty <area>` runs only the pty suites whose binary name contains `<area>`, for example `just test-pty modals`
+or `just test-pty tui_tools`. Both need `cargo-nextest`.
+
+A debug build of Coyote reads two variables that exist only for those suites: `COYOTE_TUI_HOTKEY_IDLE_MS` replaces the
+one-second hotkey gate on modals (the pty harness sets it short, and a test that pins the gate passes `1000`), and
+`COYOTE_TUI_ELAPSED_OFFSET_SECS` adds whole seconds to every elapsed time the UI shows. A release build ignores both;
+CI proves it with `cargo test --profile nodebug --bin coyote debug_timing`.
+
 ### Windows cross-check
 The `cfg(windows)` code can be type-checked and linted from a Linux host through the gnu target.
 Add the target (`rustup target add x86_64-pc-windows-gnu`), install `mingw-w64` and `nasm`
