@@ -28,9 +28,29 @@ pub const PTY_DEADLINE: Duration = Duration::from_secs(20);
 /// prompt is drawn (see [`wait_for_repl_prompt`]).
 pub const REPL_PROMPT_DEADLINE: Duration = Duration::from_secs(45);
 /// Hotkeys on a modal count only once both the last keystroke and the
-/// modal's appearance are at least HOTKEY_IDLE (1 s) old; 1200 ms settles
-/// both.
-pub const HOTKEY_GAP: Duration = Duration::from_millis(1200);
+/// modal's appearance are at least the hotkey gate old. Every spawn of a
+/// debug binary runs with the gate shortened to [`TEST_HOTKEY_IDLE_MS`],
+/// and a release binary ignores the hook and keeps the full second; this
+/// settles both with a 200 ms margin. The test binary is built under the
+/// same profile as the one it drives, so its own debug assertions say
+/// which gate applies.
+pub const HOTKEY_GAP: Duration = if cfg!(debug_assertions) {
+    Duration::from_millis(400)
+} else {
+    FULL_HOTKEY_GAP
+};
+/// A debug binary's hook for the hotkey gate, in milliseconds.
+const HOTKEY_IDLE_ENV: &str = "COYOTE_TUI_HOTKEY_IDLE_MS";
+const TEST_HOTKEY_IDLE_MS: &str = "200";
+/// The product's one-second hotkey gate, for a test that pins the gate
+/// itself: passed through `extra_env`, it undoes the shortened one.
+pub const FULL_HOTKEY_IDLE: (&str, &str) = (HOTKEY_IDLE_ENV, "1000");
+/// The settle after the full gate, for the tests that pass
+/// [`FULL_HOTKEY_IDLE`].
+pub const FULL_HOTKEY_GAP: Duration = Duration::from_millis(1200);
+/// A debug binary's hook adding whole seconds to every elapsed time the
+/// UI shows, so a test can read minutes without waiting one out.
+pub const ELAPSED_OFFSET_ENV: &str = "COYOTE_TUI_ELAPSED_OFFSET_SECS";
 
 pub struct TempDirGuard(pub PathBuf);
 
@@ -233,7 +253,8 @@ fn assert_env_stays_under_dir(extra_env: &[(&str, &str)]) {
 
 /// The environment every spawn of the binary shares: working dir, config
 /// and cache dirs and `HOME` all under `dir`, the fixture bin first on
-/// `PATH`, and no inherited `COYOTE_*` or color variables.
+/// `PATH`, the hotkey gate shortened, and no inherited `COYOTE_*` or color
+/// variables.
 pub fn base_env(cmd: &mut Command, dir: &Path) {
     let fixture_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
     let path = env::join_paths(
@@ -249,6 +270,7 @@ pub fn base_env(cmd: &mut Command, dir: &Path) {
         .env("COYOTE_CONFIG_DIR", dir)
         .env("COYOTE_CACHE_DIR", dir.join("cache"))
         .env("HOME", dir.join("home"))
+        .env(HOTKEY_IDLE_ENV, TEST_HOTKEY_IDLE_MS)
         .env("TERM", "xterm-256color")
         .env("PATH", path)
         .env_remove("IS_SANDBOX")
@@ -1760,9 +1782,12 @@ pub fn wait_until_idle(pty: &mut Pty, what: &str) {
 /// Quit from a composer that may hold a draft: Ctrl+C clears a draft (or
 /// quits an idle empty composer); Ctrl+D follows if still up.
 pub fn quit_clearing_any_draft(pty: &mut Pty) -> String {
+    let pressed_at = pty.raw().len();
     pty.send(CTRL_C).unwrap();
-    let after = pty.read_for(HOTKEY_GAP);
-    if !after.contains("tty-probe-done") {
+    if pty
+        .wait_for_after("tty-probe-done", pressed_at, FULL_HOTKEY_GAP)
+        .is_err()
+    {
         pty.send(CTRL_D).unwrap();
     }
     let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();

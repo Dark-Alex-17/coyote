@@ -1,6 +1,7 @@
 //! The throbber: the REPL spinner's braille frames, turned by the App's
 //! clock so a frame drawn at a given instant always shows the same one.
 
+use super::debug_timing;
 use crate::utils::SPINNER_FRAMES;
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,7 @@ impl Tick {
     }
 
     pub(super) fn elapsed(self, since: Instant) -> Duration {
-        self.now.saturating_duration_since(since)
+        self.now.saturating_duration_since(since) + debug_timing::elapsed_offset()
     }
 }
 

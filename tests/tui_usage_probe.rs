@@ -979,14 +979,17 @@ mod elapsed_format {
         ]);
         write_fake_llm_config(&dir, &fake);
         write_tool(&dir, "fixture_slow.sh", SLOW_TOOL);
-        let mut pty = spawn_tui(&dir, &[]);
+        // A debug binary starts every clock a minute in; a release one
+        // ignores the hook, and the test then waits the minute out.
+        let mut pty = spawn_tui(&dir, &[(ELAPSED_OFFSET_ENV, "60")]);
+        let past_a_minute = Duration::from_secs(if cfg!(debug_assertions) { 4 } else { 64 });
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         let turn_at = pty.raw().len();
         pty.send(b"run the slow tool\r").unwrap();
         wait_for_squeezed_after(&mut pty, "fixture_slow(", turn_at, "the running row");
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(64) {
+        while started.elapsed() < past_a_minute {
             pty.read_for(Duration::from_millis(500));
         }
         // A full repaint, since a cell-diffing frame only rewrites the

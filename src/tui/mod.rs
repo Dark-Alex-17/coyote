@@ -20,6 +20,7 @@ mod composer;
 mod composer_markdown;
 mod context;
 mod control;
+mod debug_timing;
 mod events;
 mod help;
 mod history;
@@ -944,12 +945,13 @@ impl App {
 
     fn key_context(&self) -> KeyContext {
         let now = self.clock.now();
+        let hotkey_idle = debug_timing::hotkey_idle();
         let idle_ok = self
             .last_keystroke
-            .is_none_or(|at| now.duration_since(at) >= HOTKEY_IDLE);
+            .is_none_or(|at| now.duration_since(at) >= hotkey_idle);
         let field_settled = self
             .front_since
-            .is_some_and(|at| now.duration_since(at) >= HOTKEY_IDLE);
+            .is_some_and(|at| now.duration_since(at) >= hotkey_idle);
         let question_fully_shown = match self.prompts.front() {
             Some(prompt) => question_fully_shown(
                 prompt,

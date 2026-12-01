@@ -173,7 +173,7 @@ mod palette_and_rewind {
             "fixture_input_rec.sh",
             &recording_prompt_tool("input \"Your name q9d-i\""),
         );
-        let mut pty = spawn_tui(&dir, &[]);
+        let mut pty = spawn_tui(&dir, &[FULL_HOTKEY_IDLE]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         let turn_at = pty.raw().len();

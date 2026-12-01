@@ -2998,7 +2998,7 @@ mod interrupt_and_paste {
         ]);
         write_fake_llm_config_prompt_free(&dir, &fake, true);
         write_tool(&dir, "fixture_confirm_rec.sh", ASKING_CONFIRM_TOOL);
-        let mut pty = spawn_tui(&dir, &[]);
+        let mut pty = spawn_tui(&dir, &[FULL_HOTKEY_IDLE]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.send(b"call the confirm tool\r").unwrap();
@@ -3031,7 +3031,7 @@ mod interrupt_and_paste {
             "the turn moved on after the instant `y`:\n{after_first}"
         );
 
-        pty.read_for(HOTKEY_GAP);
+        pty.read_for(FULL_HOTKEY_GAP);
         pty.send(b"y").unwrap();
         wait_for_file(&mut pty, &out, "the tool's recorded answer to the second y");
         let transcript = wait_for_squeezed_after(

@@ -6419,7 +6419,14 @@ mod binary_wizards {
         write_dry_run_config(&dir);
         let binary = cargo_installed_binary(&dir);
         let binary_before = fs::metadata(&binary).unwrap();
-        let mut pty = spawn_binary_under(&binary, &dir, &[], WAIT_WRAPPER, "/dev/tty", " --tui");
+        let mut pty = spawn_binary_under(
+            &binary,
+            &dir,
+            &[FULL_HOTKEY_IDLE],
+            WAIT_WRAPPER,
+            "/dev/tty",
+            " --tui",
+        );
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.resize(60, 140).unwrap();
@@ -6441,7 +6448,7 @@ mod binary_wizards {
             "the update started on the typed-ahead `y`:\n{since}"
         );
 
-        pty.read_for(HOTKEY_GAP);
+        pty.read_for(FULL_HOTKEY_GAP);
         pty.send(b"n").unwrap();
         wait_for_squeezed(
             &mut pty,
@@ -6458,7 +6465,7 @@ mod binary_wizards {
         // A `y` that reached the composer before the modal opened would ride
         // along with the next command; one Backspace clears it and is a no-op
         // on an empty composer.
-        pty.read_for(HOTKEY_GAP);
+        pty.read_for(FULL_HOTKEY_GAP);
         pty.send(b"\x7f").unwrap();
         assert_ui_alive_then_quit(&mut pty, "the cancelled update");
     }

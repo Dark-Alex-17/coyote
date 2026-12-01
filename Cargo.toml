@@ -189,3 +189,9 @@ path = "src/main.rs"
 lto = true
 strip = true
 opt-level = "z"
+
+# A dev build without debug assertions, for the unit test proving the
+# debug-only test hooks are compiled out; far cheaper than `--release`.
+[profile.nodebug]
+inherits = "dev"
+debug-assertions = false
