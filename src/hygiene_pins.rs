@@ -37,7 +37,6 @@ const ATTRIBUTE: &str = "comment-hygiene";
 /// Declared patterns allowed to match no tracked file: a pattern may match nothing while
 /// the files it names are being created or removed. The list is expected to empty out.
 const TRANSITIONAL: &[&str] = &[
-    "src/doc_drift.rs",
     "src/function/mesh.rs",
     "src/function/mesh/**",
     "src/repl/mesh.rs",
@@ -45,7 +44,6 @@ const TRANSITIONAL: &[&str] = &[
     "src/repl/mesh_completion.rs",
     "src/repl/mesh_host.rs",
     "src/repl/mesh_share_vectors.rs",
-    "src/source_scan.rs",
     "tests/ci_workflow_invariants.rs",
     "tests/mesh_relay_ps1_script.rs",
     "tests/support/**",
