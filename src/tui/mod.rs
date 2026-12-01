@@ -75,6 +75,7 @@ pub(crate) use lend::OwnerGuard;
 use lend::{Owner, owner};
 pub(crate) use lend::{
     TtyHandles, ensure_terminal_lendable, lend_terminal, notice, request_copy, show_history,
+    table_width,
 };
 use modal::{PendingPrompt, PromptModal};
 use pager::{Pager, PagerView, text_area};
@@ -96,7 +97,6 @@ use sink::{AgentOutcome, LendJob, UiMsg};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use theme::{ChromeKind, DIM, Theme, chrome_style, composer_state};
@@ -108,16 +108,6 @@ use transcript::{Transcript, WHEEL_LINES};
 
 pub(crate) fn active() -> bool {
     matches!(owner(), Owner::Tui(_))
-}
-
-/// The transcript's width on the last frame that showed it; 0 before one.
-static TABLE_WIDTH: AtomicU16 = AtomicU16::new(0);
-
-/// The width a command's table must fit to show whole in the transcript,
-/// while the full-screen UI has the terminal; None otherwise.
-pub(crate) fn table_width() -> Option<u16> {
-    let width = TABLE_WIDTH.load(Ordering::Relaxed);
-    (width > 0 && active()).then_some(width)
 }
 
 /// How long the composer must have been untouched before a bare hotkey
@@ -2833,11 +2823,7 @@ impl App {
         } else {
             upper.width
         };
-        // Only the UI that holds the terminal sets it; a frame drawn by
-        // anything else (a test's own app) leaves it alone.
-        if active() {
-            TABLE_WIDTH.store(table_width, Ordering::Relaxed);
-        }
+        lend::set_table_width(table_width);
         let sweep = self.welcome_sweep_step();
         self.transcript.set_welcome_sweep(sweep);
         let view = self

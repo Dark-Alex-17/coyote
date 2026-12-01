@@ -6,7 +6,8 @@ use anyhow::{Result, anyhow, bail};
 use std::process::Stdio;
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::ThreadId;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -19,11 +20,23 @@ pub(crate) enum Owner {
 
 /// The loop's inbox, for work elsewhere in the process that needs the
 /// terminal in its normal modes, and the thread the loop runs on: a lend
-/// from that thread would wait on itself.
+/// from that thread would wait on itself. Also the transcript's width on
+/// the loop's last frame that showed it; 0 before one.
 #[derive(Clone)]
 pub(crate) struct Lender {
     tx: UnboundedSender<UiMsg>,
     thread: ThreadId,
+    table_width: Arc<AtomicU16>,
+}
+
+impl Lender {
+    fn new(tx: UnboundedSender<UiMsg>, thread: ThreadId) -> Self {
+        Self {
+            tx,
+            thread,
+            table_width: Arc::default(),
+        }
+    }
 }
 
 static OWNER: Mutex<Owner> = Mutex::new(Owner::Shell);
@@ -68,10 +81,7 @@ impl OwnerGuard {
     /// through `tx`; the shell has it back once the guard drops.
     pub(super) fn tui(tx: UnboundedSender<UiMsg>) -> Self {
         Self {
-            restore: replace_owner(Owner::Tui(Lender {
-                tx,
-                thread: std::thread::current().id(),
-            })),
+            restore: replace_owner(Owner::Tui(Lender::new(tx, std::thread::current().id()))),
         }
     }
 
@@ -89,7 +99,7 @@ impl OwnerGuard {
     #[cfg(test)]
     pub(super) fn lending_for_test(tx: UnboundedSender<UiMsg>, thread: ThreadId) -> Self {
         Self {
-            restore: replace_owner(Owner::Tui(Lender { tx, thread })),
+            restore: replace_owner(Owner::Tui(Lender::new(tx, thread))),
         }
     }
 
@@ -165,6 +175,27 @@ impl TtyHandles {
 
 pub(super) const NOT_LENDING: &str = "the TUI is not lending its terminal";
 
+/// Records the transcript's width for `table_width`. Only a frame drawn
+/// on the owning loop's thread counts; an app drawn anywhere else, such
+/// as a test's own, leaves it alone.
+pub(super) fn set_table_width(width: u16) {
+    if let Owner::Tui(lender) = owner()
+        && std::thread::current().id() == lender.thread
+    {
+        lender.table_width.store(width, Ordering::Relaxed);
+    }
+}
+
+/// The width a command's table must fit to show whole in the transcript,
+/// while the full-screen UI has the terminal; None otherwise.
+pub(crate) fn table_width() -> Option<u16> {
+    let Owner::Tui(lender) = owner() else {
+        return None;
+    };
+    let width = lender.table_width.load(Ordering::Relaxed);
+    (width > 0).then_some(width)
+}
+
 /// Fails the way `lend_terminal` would, without a job. For callers that
 /// write a file before opening the editor on it and must not leave that
 /// file behind when the lend cannot happen.
@@ -220,6 +251,7 @@ pub(crate) fn lend_terminal<T: Send + 'static>(
     let Owner::Tui(Lender {
         tx,
         thread: loop_thread,
+        ..
     }) = owner()
     else {
         bail!(NOT_LENDING);
