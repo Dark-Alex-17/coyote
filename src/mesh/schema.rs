@@ -96,6 +96,7 @@ pub(crate) fn unversioned_refusal(
 #[derive(Clone, Copy)]
 pub(crate) enum Format {
     Json,
+    Yaml,
 }
 
 /// `bytes` as a `T` in `format`; the error is the parser's own text. JSON is read from the
@@ -106,6 +107,7 @@ pub(crate) fn parse_document<T: DeserializeOwned>(
 ) -> Result<T, String> {
     match format {
         Format::Json => serde_json::from_slice(bytes).map_err(|err| err.to_string()),
+        Format::Yaml => serde_yaml::from_slice(bytes).map_err(|err| err.to_string()),
     }
 }
 

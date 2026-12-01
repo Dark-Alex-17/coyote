@@ -13,7 +13,9 @@
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{ExistingInstanceLock, InstanceLock};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{
+    Format, Remedy, VersionProbe, parse_document, unversioned_refusal, version_refusal,
+};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
@@ -1540,21 +1542,6 @@ fn create_dirs_owner_only(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-#[derive(Clone, Copy)]
-enum Format {
-    Yaml,
-    Json,
-}
-
-impl Format {
-    fn parse<T: DeserializeOwned>(self, text: &str) -> Result<T, String> {
-        match self {
-            Self::Yaml => serde_yaml::from_str(text).map_err(|err| err.to_string()),
-            Self::Json => serde_json::from_str(text).map_err(|err| err.to_string()),
-        }
-    }
-}
-
 /// One whole-file document of `expected` version, or `None` when the file is not there.
 /// The version is read on its own first so a file from a newer Coyote is named as such
 /// rather than failing on whatever field the newer layout added; the document is then
@@ -1575,9 +1562,8 @@ fn read_versioned<T: DeserializeOwned>(
             });
         }
     };
-    let probe: VersionProbe = format
-        .parse(&text)
-        .map_err(|_| EnvoyMemoryError::Unversioned {
+    let probe: VersionProbe =
+        parse_document(text.as_bytes(), format).map_err(|_| EnvoyMemoryError::Unversioned {
             path: path.to_path_buf(),
             expected,
         })?;
@@ -1588,8 +1574,7 @@ fn read_versioned<T: DeserializeOwned>(
             expected,
         });
     }
-    format
-        .parse(&text)
+    parse_document(text.as_bytes(), format)
         .map(Some)
         .map_err(|cause| EnvoyMemoryError::NotARecord {
             path: path.to_path_buf(),
