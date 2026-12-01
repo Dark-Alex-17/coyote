@@ -859,15 +859,21 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
      other implementation task, a row appended to the PLAN's `## Task breakdown`) whose
      `## Acceptance criteria` ARE the adopted items: each item's Better shape, plus "Behaviour
      unchanged: the full build and test suite is green". Claim it per Phase E step 1 (record its
-     BASE SHA), spawn ONE Sisyphus with a self-contained brief in the Phase E step 2 shape, and
-     run the Phase E step 4 review gauntlet with those criteria ONCE, with no fix round. It
-     passes -> close it per Phase E step 5.
+     BASE SHA), then snapshot the passing tree in {{project_dir}}, committed or not, without the
+     plans dir:
+     `git add -A && git rm -r -q --cached --ignore-unmatch -- <plans rel> && git write-tree && git reset -q`
+     prints its id and leaves nothing staged (`<plans rel>` as step 3 computes it; drop the
+     `git rm` when that is `.` or starts with `..`); keep the id in a todo item. Spawn ONE
+     Sisyphus with a self-contained brief in the Phase E step 2 shape, and run the Phase E step 4
+     review gauntlet with those criteria ONCE, with no fix round. It passes -> close it per
+     Phase E step 5.
    - **That one gauntlet blocks, or the refactor's build or tests fail** -> revert the refactor
-     so the run branch's tree equals the task's recorded BASE SHA: `git revert` its commits (no
-     history rewrite) or, in parallel mode, do not merge its task branch; `git diff --quiet
-     <BASE SHA> HEAD` confirms it. Then turn the task into a follow-up (`type: followup`,
-     `status: pending`, the gauntlet blockers logged verbatim in its `log.md`) so step 6 rolls it
-     up, and go on to step 3.
+     to the passing tree: `git revert` its commits since the task's recorded BASE SHA (no history
+     rewrite) or, in parallel mode, do not merge its task branch, and remove anything it left
+     uncommitted. The same snapshot printing the passing tree's id confirms it; the plans dir
+     stays out of both because the task bookkeeping there changes in between. Then turn the task
+     into a follow-up (`type: followup`, `status: pending`, the gauntlet blockers logged verbatim
+     in its `log.md`) so step 6 rolls it up, and go on to step 3.
    - **Changes the plan's agreed interface or scope** -> escalate to the user; never
      self-answered.
    - **`DESIGN_RETROSPECTIVE: CLEAN`, or the step was skipped** -> no task; one line in the

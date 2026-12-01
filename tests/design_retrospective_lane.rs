@@ -359,6 +359,8 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
         "recorded BASE SHA",
         "`type: followup`",
         "`TASK-NNN-run-hygiene`",
+        "git write-tree",
+        "git rm -r -q --cached --ignore-unmatch -- <plans rel>",
     ] {
         assert!(
             retro.contains(anchor),
@@ -383,6 +385,7 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
         "route findings per the Phase E rules",
         "**Size**",
         "in the PLAN file next to the",
+        "git diff --quiet",
     ] {
         assert!(
             !retro.contains(stale),
