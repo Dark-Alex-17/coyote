@@ -212,7 +212,7 @@ if [[ "$tier" == "round" ]]; then
 
   for ((i = 0; i < count; i++)); do
     raw=$(jq -r --argjson i "$i" '(.targeted + .impacted)[$i]' <<<"$selection")
-    c=$(gate_test_command_for_run "$raw")
+    c=$(gate_strip_prefix "$(gate_test_command_for_run "$raw")")
     role=impacted
     if (( i < ntargeted )); then
       role=targeted

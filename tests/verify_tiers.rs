@@ -1262,6 +1262,64 @@ fn round_base_job_waits_for_the_selected_commands_under_build_lock() {
     assert!(ran[1].contains("coyote-base-"), "{ran:?}");
 }
 
+/// A selected command that already starts with the build_lock prefix runs
+/// under it once: one wrapper call for the command and one for the base job.
+#[test]
+fn round_selected_command_holding_the_build_lock_prefix_runs_under_it_once() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("build-lock-prefixed");
+    let dir = committed(&root.0);
+    let log = root.0.join("lock.log");
+    let wrapper = root.0.join("wrap.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nexec \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .args(["+x", path_str(&wrapper)])
+        .status()
+        .unwrap();
+    let lock = path_str(&wrapper).replace('\\', "/");
+    let mut envs = round("true");
+    envs.push(("LLM_AGENT_VAR_BUILD_LOCK", &lock));
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    let selected = format!("{lock} echo targeted");
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[&selected], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    assert!(
+        str_field(&out, "tests_output").contains(&format!("Ran: {lock} echo targeted (targeted)")),
+        "{out}"
+    );
+    if !cfg!(unix) {
+        assert_eq!(lines(&log).len(), 1, "{:?}", lines(&log));
+        return;
+    }
+    let key = fs::read_dir(store(&dir).join("jobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    await_base(&dir, &key);
+    let ran = lines(&log);
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert!(!ran[0].contains("coyote-base-"), "{ran:?}");
+    assert!(ran[1].contains("coyote-base-"), "{ran:?}");
+}
+
 /// A base record taken from a linked worktree is in the common git dir, so
 /// the main worktree reuses it.
 #[test]

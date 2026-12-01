@@ -472,7 +472,9 @@ fn step_runner_verify_tests_without_a_test_command_reports_gate_not_run() {
 /// the env-led leg uses a real wrapper prefix so a leading `FOO=bar` assignment
 /// survives (a word-prefix splice would exec `FOO=bar` as the program). The
 /// empty-string leg mirrors the production default of `build_lock: ''`. The
-/// `Ran:` line names the effective command, prefix included.
+/// `Ran:` line names the effective command, prefix included. A command that
+/// already starts with the prefix runs under it once: the nesting wrapper
+/// exits 9 when it finds itself inside its own lock.
 #[test]
 fn verify_scripts_run_gate_under_build_lock_prefix() {
     if tools_missing() {
@@ -484,12 +486,21 @@ fn verify_scripts_run_gate_under_build_lock_prefix() {
     let compound = r#"sh -c 'printf "a=%s\n" "${GATE_SEEN:-unset}"' && sh -c 'printf "b=%s\n" "${GATE_SEEN:-unset}"'"#;
     let env_led = r#"FOO=bar sh -c 'printf "seen=%s foo=%s\n" "${GATE_SEEN:-unset}" "$FOO"'"#;
     let wrapper = r#"sh -c 'GATE_SEEN=1 exec "$0" "$@"'"#;
-    let legs: [(&str, Option<&str>, &[&str]); 5] = [
+    let nesting = r#"sh -c '[ -z "$IN_LOCK" ] || exit 9; IN_LOCK=1 GATE_SEEN=1 exec "$0" "$@"'"#;
+    let env_prefixed = format!("env GATE_SEEN=1 env GATE_SEEN=1 {simple}");
+    let nesting_prefixed = format!("{nesting}  {simple}");
+    let legs: [(&str, Option<&str>, &[&str]); 7] = [
         (
             simple,
             Some("env GATE_SEEN=1"),
             &["seen=1", "Ran: env GATE_SEEN=1 sh -c"],
         ),
+        (
+            &env_prefixed,
+            Some("env GATE_SEEN=1"),
+            &["seen=1", "Ran: env GATE_SEEN=1 sh -c"],
+        ),
+        (&nesting_prefixed, Some(nesting), &["seen=1"]),
         (compound, Some("env GATE_SEEN=1"), &["a=1", "b=1"]),
         (env_led, Some(wrapper), &["seen=1 foo=bar"]),
         (simple, Some(""), &["seen=unset", "Ran: sh -c"]),

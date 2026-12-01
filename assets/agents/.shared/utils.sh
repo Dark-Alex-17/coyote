@@ -371,12 +371,28 @@ gate_prefix() {
   printf '%s' "${LLM_AGENT_VAR_BUILD_LOCK:-}"
 }
 
+# gate_strip_prefix prints `cmd` without its leading copies of gate_prefix,
+# each followed by whitespace. A command copied from an earlier `Ran:` line
+# already holds the prefix, and a lock wrapper nested in itself waits on its
+# own lock forever.
+gate_strip_prefix() {
+  local cmd=$1 prefix
+  prefix=$(gate_prefix)
+  if [[ -n "$prefix" ]]; then
+    while [[ "$cmd" == "$prefix"[[:space:]]* ]]; do
+      cmd=${cmd#"$prefix"}
+      cmd=${cmd#"${cmd%%[![:space:]]*}"}
+    done
+  fi
+  printf '%s' "$cmd"
+}
+
 # gate_ran prints the command run_gate effectively ran for `cmd`: the prefix
 # and the command, or just the command when no prefix is set. Gate scripts
 # use it for their `Ran:` lines.
 gate_ran() {
   local ran
-  ran="$(gate_prefix) $1"
+  ran="$(gate_prefix) $(gate_strip_prefix "$1")"
   printf '%s' "${ran# }"
 }
 
@@ -403,7 +419,8 @@ gate_unexport_agent_vars() {
 # are not exported, so nothing the command starts sees them.
 # Usage: output=$(cd "$dir" && run_gate "$cmd" 2>&1) || rc=$?
 run_gate() {
-  local cmd=$1 prefix
+  local cmd prefix
+  cmd=$(gate_strip_prefix "$1")
   prefix=$(gate_prefix)
   (
     gate_unexport_agent_vars
