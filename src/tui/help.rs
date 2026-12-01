@@ -234,11 +234,20 @@ mod tests {
     #[test]
     fn paging_through_shows_every_row() {
         for (width, height) in [(80, 24), (40, 12), (24, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let theme = Theme::fallback(false);
             let mut help = Help::default();
             let mut seen = String::new();
-            for _ in 0..200 {
-                seen.push_str(&draw(&mut help, width, height));
+            loop {
+                terminal
+                    .draw(|frame| frame.render_widget(help.view(&theme), frame.area()))
+                    .unwrap();
+                seen.push_str(&terminal.backend().to_string());
+                let top = help.top;
                 help.page(1);
+                if help.top == top {
+                    break;
+                }
             }
             let body_width = width - CHROME_COLUMNS;
             let text: Vec<String> = lines(body_width, Style::new())
@@ -250,12 +259,29 @@ mod tests {
                 assert!(seen.contains(line.trim_end()), "{width}: {line:?}");
             }
             let trimmed: Vec<&str> = text.iter().map(|line| line.trim()).collect();
+            // A name is whole when a line starts with it or a run of
+            // consecutive lines joined by spaces spells it exactly. A run
+            // stops growing once it no longer prefixes the name, which
+            // keeps the scan linear in the lines.
             let whole = |name: &str| {
                 trimmed
                     .iter()
                     .any(|line| line.starts_with(&format!("{name}  ")))
                     || (0..trimmed.len()).any(|start| {
-                        (start + 1..=trimmed.len()).any(|end| trimmed[start..end].join(" ") == name)
+                        let mut run = String::new();
+                        for (i, line) in trimmed[start..].iter().enumerate() {
+                            if i > 0 {
+                                run.push(' ');
+                            }
+                            run.push_str(line);
+                            if run == name {
+                                return true;
+                            }
+                            if !name.starts_with(run.as_str()) {
+                                return false;
+                            }
+                        }
+                        false
                     })
             };
             for row in KEY_HELP {
