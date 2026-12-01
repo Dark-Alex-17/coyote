@@ -19,6 +19,7 @@ pub(crate) mod identity;
 pub(crate) mod idle;
 pub(crate) mod inbox;
 mod instances;
+mod jsonl;
 pub(crate) mod knock;
 pub(crate) mod knocks;
 mod lan_count;

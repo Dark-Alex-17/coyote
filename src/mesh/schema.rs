@@ -111,13 +111,13 @@ pub(crate) fn parse_document<T: DeserializeOwned>(
     }
 }
 
-/// One whole-file store: the nouns its text names it by, the version this build writes and
-/// what the person can do about a file it refuses.
+/// One store, whole-file or one record per line: the nouns its text names it by, the
+/// version this build writes and what the person can do about a file it refuses.
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
     /// The subject of a refusal, "Mesh {store} '<path>'".
     pub store: &'static str,
-    /// What a document of this store is, "is not a version-N {record}".
+    /// What a document or line of this store is, "is not a version-N {record}".
     pub record: &'static str,
     pub version: u64,
     pub remedy: Remedy,
@@ -569,6 +569,8 @@ mod tests {
         ),
         ("instances.rs", "INSTANCES_STORE", "INSTANCES_VERSION"),
         ("peers.rs", "PEER_TABLE_STORE", "PEER_TABLE_VERSION"),
+        ("pending.rs", "INBOUND_STORE", "INBOUND_RECORD_VERSION"),
+        ("pending.rs", "PENDING_STORE", "PENDING_RECORD_VERSION"),
         (
             "propagation_fetch.rs",
             "PROPAGATION_STORE",
