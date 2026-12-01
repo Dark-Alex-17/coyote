@@ -7,6 +7,36 @@
 
 mod common;
 
+use std::time::Duration;
+
+use common::pty::Pty;
+use common::tui_harness::{LEAVE_ALT, PTY_DEADLINE, assert_tty_restored, find, since};
+
+/// Ctrl+C closes an open overlay or interrupts a turn, and on an idle
+/// empty composer leaves too, so a send after the UI already left is
+/// not an error here. Esc closes anything Ctrl+C left open, since Ctrl+D
+/// only leaves from the composer. No key follows once the UI is leaving
+/// (since `start`): a Ctrl+C that reaches the wrapper shell kills it before
+/// it reports the exit.
+fn quit_since(pty: &mut Pty, start: usize) -> String {
+    for (key, settle) in [
+        (&b"\x03"[..], 800),
+        (b"\x03", 500),
+        (b"\x1b", 300),
+        (b"\x04", 0),
+    ] {
+        if since(pty, start).contains("Leaving") || find(pty.raw(), LEAVE_ALT, start).is_some() {
+            break;
+        }
+        let _ = pty.send(key);
+        pty.read_for(Duration::from_millis(settle));
+    }
+    let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
+    assert!(!transcript.contains("panicked"), "{transcript}");
+    assert_tty_restored(&transcript);
+    transcript
+}
+
 mod transcript {
     //! Transcript cases for the full-screen UI: what the real binary shows a
     //! first-time user in the scrollback, exercised on a pseudo-terminal from
@@ -2954,6 +2984,7 @@ mod binary_threads {
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
+    use super::quit_since;
     use serial_test::serial;
 
     /// A config with two openai-compatible clients: `fake` for the root agent
@@ -3256,26 +3287,6 @@ mod binary_threads {
         let start = pty.raw().len();
         pty.read_for(Duration::from_millis(3000));
         quit_since(pty, start)
-    }
-
-    /// Ctrl+C closes an open overlay or interrupts a turn, and on an idle
-    /// empty composer leaves too, so a send after the UI already left is
-    /// not an error here. No key follows once the UI is leaving (since
-    /// `start`): a Ctrl+C that reaches the wrapper shell kills it before it
-    /// reports the exit.
-    fn quit_since(pty: &mut Pty, start: usize) -> String {
-        for (key, settle) in [(b"\x03", 800), (b"\x03", 500), (b"\x04", 0)] {
-            if since(pty, start).contains("Leaving") || find(pty.raw(), LEAVE_ALT, start).is_some()
-            {
-                break;
-            }
-            let _ = pty.send(key);
-            pty.read_for(Duration::from_millis(settle));
-        }
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
-        assert!(!transcript.contains("panicked"), "{transcript}");
-        assert_tty_restored(&transcript);
-        transcript
     }
 
     fn children_files(dir: &Path) -> Vec<PathBuf> {
@@ -5381,6 +5392,7 @@ mod footer_counts_help_popup_completion_and_scroll {
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
+    use super::quit_since;
     use serial_test::serial;
 
     const HELP_MARK: &str = "Suspend to the shell";
@@ -5403,15 +5415,9 @@ mod footer_counts_help_popup_completion_and_scroll {
     }
 
     fn leave(mut pty: Pty) {
+        let start = pty.raw().len();
         pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x03");
-        pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x03");
-        pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x04");
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
-        assert!(!transcript.contains("panicked"), "{transcript}");
-        assert_tty_restored(&transcript);
+        quit_since(&mut pty, start);
     }
 
     /// Repaints until `pred` holds on a frame or `within` passes.
@@ -6010,6 +6016,7 @@ mod popup_colours_scroll_hold_and_child_jobs {
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
+    use super::quit_since;
     use serial_test::serial;
 
     const CTRL_L: &[u8] = b"\x0c";
@@ -6018,15 +6025,9 @@ mod popup_colours_scroll_hold_and_child_jobs {
     const WHEEL_DOWN: &[u8] = b"\x1b[<65;20;5M";
 
     fn leave(mut pty: Pty) {
+        let start = pty.raw().len();
         pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x03");
-        pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x03");
-        pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x04");
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
-        assert!(!transcript.contains("panicked"), "{transcript}");
-        assert_tty_restored(&transcript);
+        quit_since(&mut pty, start);
     }
 
     // ---------------------------------------------------------------------
@@ -6417,6 +6418,7 @@ mod scroll_bursts_and_cell_boundaries {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
+    use super::quit_since;
     use serial_test::serial;
 
     const CTRL_L: &[u8] = b"\x0c";
@@ -6425,15 +6427,9 @@ mod scroll_bursts_and_cell_boundaries {
     const END: &[u8] = b"\x1b[F";
 
     fn leave(mut pty: Pty) {
+        let start = pty.raw().len();
         pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x03");
-        pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x03");
-        pty.read_for(Duration::from_millis(300));
-        let _ = pty.send(b"\x04");
-        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
-        assert!(!transcript.contains("panicked"), "{transcript}");
-        assert_tty_restored(&transcript);
+        quit_since(&mut pty, start);
     }
 
     fn visible_rows(frame: &str) -> Vec<u32> {
