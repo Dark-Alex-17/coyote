@@ -324,6 +324,13 @@ mod source_reads {
             .unwrap_or_else(|| panic!("no `fn {name}` indented by four spaces in {path}"))
     }
 
+    /// The production code of `path`, comments and test modules gone and raw strings read
+    /// as plain ones, for a pin on a literal or declaration the readers above do not
+    /// parse.
+    pub(super) fn production_source(path: &str) -> String {
+        source_scan::production_code(&repo_root().join(path)).join("\n")
+    }
+
     /// The value of the one `const NAME: &str = "...";` declaration in `path`, which
     /// rustfmt may wrap onto the next line.
     pub(super) fn const_str(path: &str, name: &str) -> String {
@@ -574,6 +581,22 @@ mod source_reads {
     #[should_panic(expected = "no `fn hash_after` indented by four spaces")]
     fn method_body_refuses_a_free_function() {
         method_body("src/mesh/people.rs", "hash_after");
+    }
+
+    #[test]
+    fn production_source_drops_test_modules_and_comments() {
+        let source = production_source("src/mesh/request/error.rs");
+        assert!(
+            source.contains("impl fmt::Display for RemoteRefusal {"),
+            "{source}"
+        );
+        assert!(!source.contains("#[test]"), "{source}");
+        assert!(
+            !source
+                .lines()
+                .any(|line| line.trim_start().starts_with("//")),
+            "{source}"
+        );
     }
 
     #[test]
@@ -8066,9 +8089,9 @@ mod mesh_docs {
         /// side is checked on every run.
         #[test]
         fn the_mesh_page_states_the_source_ask_cap_the_code_sets() {
-            let propagation = read(repo_root().join("src/mesh/propagation_fetch.rs"));
-            assert!(
-                propagation.contains("pub(crate) const MAX_SOURCE_ASKS_PER_FETCH: usize = 4;"),
+            assert_eq!(
+                const_u64("src/mesh/propagation_fetch.rs", "MAX_SOURCE_ASKS_PER_FETCH"),
+                4,
                 "MAX_SOURCE_ASKS_PER_FETCH is no longer 4; update Mesh.md and this test"
             );
             let Some(wiki) = wiki_dir() else { return };
@@ -8749,16 +8772,10 @@ mod mesh_docs {
             "PEER_STALE_AFTER is a whole number of heartbeats"
         );
         let stale_heartbeats = PEER_STALE_AFTER.as_secs() / period;
-        let missed: u64 = read(repo_root().join("src/mesh/announce.rs"))
-            .lines()
-            .find(|line| line.contains("const PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT: u32 = "))
-            .expect("src/mesh/announce.rs defines PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT")
-            .split_once(" = ")
-            .unwrap()
-            .1
-            .trim_end_matches(';')
-            .parse()
-            .expect("PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT is a literal");
+        let missed = const_u64(
+            "src/mesh/announce.rs",
+            "PEER_MISSED_HEARTBEATS_BEFORE_AGE_OUT",
+        );
         let age_out = hours_text(Duration::from_secs(period * missed));
 
         let mesh = "src/repl/mesh.rs";
@@ -12125,7 +12142,7 @@ mod mesh_docs {
                 "SentThreads::open no longer has {needle:?}:\n{open}"
             );
         }
-        let leftovers = read(repo_root().join("src/mesh/sent_threads.rs"));
+        let leftovers = production_source("src/mesh/sent_threads.rs");
         assert!(
             leftovers.contains(
                 "const SHARED_LEFTOVERS: [&str; 2] = [\"sent-threads.json\", \"sent-threads.json.lock\"];"
@@ -12326,7 +12343,8 @@ mod mesh_docs {
     fn trust_verb_fragments() -> Vec<String> {
         let repl = "src/repl/mesh.rs";
         let trust = "src/mesh/trust.rs";
-        let repl_source = read(repo_root().join(repl));
+        let mut repl_source = production_source(repl);
+        repl_source.push('\n');
         let emitters: [(&str, &[&str]); 13] = [
             ("untrust", &["NOTHING_CHANGED", "DRY_RUN_NOTHING_CHANGED"]),
             ("untrusted_tail", &["UNTRUSTED_REQUEST_LISTED"]),
@@ -12980,14 +12998,7 @@ mod mesh_docs {
     /// `"<user> / <session>" (<dest8>)`, the short hash left out when the name already ends on
     /// it, so a session with no name of its own never reads its hash twice.
     fn assert_named_peer_quotes_the_name_before_the_hash_once() {
-        let error = read(repo_root().join("src/mesh/request/error.rs"));
-        let body = error
-            .split_once(
-                "\nfn named_peer(destination: &str, display_name: Option<&str>) -> String {",
-            )
-            .and_then(|(_, rest)| rest.split_once("\n}\n"))
-            .map(|(body, _)| body.to_string())
-            .expect("src/mesh/request/error.rs declares the free fn named_peer");
+        let body = fn_body("src/mesh/request/error.rs", "named_peer");
         let literals = string_literals(&body);
         for wanted in ["\"{}\"", "{quoted}{}"] {
             assert!(
@@ -13015,7 +13026,7 @@ mod mesh_docs {
     /// pages to the rendered refusal, its `next_action` and the live-only tail.
     #[test]
     fn a_peers_refusal_opens_with_the_session_named_once() {
-        let error_rs = read(repo_root().join("src/mesh/request/error.rs"));
+        let error_rs = production_source("src/mesh/request/error.rs");
         let display = error_rs
             .split("\nimpl fmt::Display for RemoteRefusal {")
             .nth(1)
@@ -13594,8 +13605,8 @@ mod mesh_docs {
     /// quotes the LAN line in the words `.mesh status` prints.
     #[test]
     fn the_silent_lan_section_and_the_status_page_describe_the_lan_host_count() {
-        let repl = read(repo_root().join("src/repl/mesh.rs"));
-        let lan_count = read(repo_root().join("src/mesh/lan_count.rs"));
+        let repl = production_source("src/repl/mesh.rs");
+        let lan_count = production_source("src/mesh/lan_count.rs");
         for literal in [
             "\"LAN: 1 host reachable\"",
             "\"LAN: {hosts} hosts reachable\"",
@@ -13617,12 +13628,7 @@ mod mesh_docs {
                 "src/mesh/lan_count.rs no longer reads {literal}"
             );
         }
-        let node = read(repo_root().join("src/mesh/node.rs"));
-        let note = node
-            .split_once("const LAN_SILENT_NOTE: &str = \"")
-            .and_then(|(_, rest)| rest.split_once("\";"))
-            .map(|(note, _)| note)
-            .expect("src/mesh/node.rs defines LAN_SILENT_NOTE");
+        let note = const_str("src/mesh/node.rs", "LAN_SILENT_NOTE");
         let words = note
             .split_once(" - see ")
             .map(|(words, _)| words)
@@ -13669,7 +13675,7 @@ mod mesh_docs {
     /// `SyncSchedule::tell_failure` keeps it.
     #[test]
     fn the_commands_page_says_a_sync_failure_once_per_node() {
-        let idle = read(repo_root().join("src/mesh/idle.rs"));
+        let idle = production_source("src/mesh/idle.rs");
         assert!(
             idle.contains("fn tell_failure("),
             "src/mesh/idle.rs no longer keeps the failures told per node"
@@ -13817,7 +13823,7 @@ mod mesh_docs {
     /// farewell paragraph of Mesh.md says.
     #[test]
     fn the_farewell_paragraph_says_a_session_never_reads_its_own_farewell() {
-        let node = read(repo_root().join("src/mesh/node.rs"));
+        let node = production_source("src/mesh/node.rs");
         for piece in [
             "Mesh cleared the farewell filed for this session's own destination {}; it has joined again",
             "for this session's own destination {dest8} ignored: this session is running",
@@ -13839,9 +13845,9 @@ mod mesh_docs {
     /// far-peer error.
     #[test]
     fn the_pages_quote_the_stale_route_sentence() {
-        let routes = read(repo_root().join("src/mesh/routes.rs"));
         assert!(
-            routes.contains(
+            formats(
+                &fn_body("src/mesh/routes.rs", "stale_route_sentence"),
                 "format!(\"The route to {who} looked stale; asking the network for a new one...\")"
             ),
             "src/mesh/routes.rs no longer words the stale route sentence"
@@ -13889,28 +13895,48 @@ mod mesh_docs {
     /// lines `upstream_line` prints.
     #[test]
     fn the_pages_quote_the_upstream_and_network_change_lines() {
-        let upstream = read(repo_root().join("src/mesh/upstream.rs"));
-        assert!(
-            upstream.contains("const UPSTREAM_POLL: Duration = Duration::from_secs(10);"),
+        let upstream = "src/mesh/upstream.rs";
+        assert_eq!(
+            const_secs(upstream, "UPSTREAM_POLL"),
+            10,
             "src/mesh/upstream.rs no longer polls every 10 s"
         );
-        for piece in [
-            "pub(crate) const GREETING_DEBOUNCE_SECS: u64 = 30;",
-            "pub(crate) const SETTLE_READ: Duration = Duration::from_secs(5);",
-            "pub(crate) const SETTLE_CAP: Duration = Duration::from_secs(60);",
+        for (piece, read_back, value) in [
+            (
+                "pub(crate) const GREETING_DEBOUNCE_SECS: u64 = 30;",
+                const_u64(upstream, "GREETING_DEBOUNCE_SECS"),
+                30,
+            ),
+            (
+                "pub(crate) const SETTLE_READ: Duration = Duration::from_secs(5);",
+                const_secs(upstream, "SETTLE_READ"),
+                5,
+            ),
+            (
+                "pub(crate) const SETTLE_CAP: Duration = Duration::from_secs(60);",
+                const_secs(upstream, "SETTLE_CAP"),
+                60,
+            ),
         ] {
-            assert!(
-                upstream.contains(piece),
+            assert_eq!(
+                read_back, value,
                 "src/mesh/upstream.rs no longer says {piece:?}; update the page and this test"
             );
         }
-        let announce = read(repo_root().join("src/mesh/announce.rs"));
-        for piece in [
-            "pub(crate) const RECONNECT_GREETINGS_PER_HOUR: usize = 4;",
-            "pub(crate) const MOVE_GREETINGS_PER_HOUR: usize = 8;",
+        for (piece, read_back, value) in [
+            (
+                "pub(crate) const RECONNECT_GREETINGS_PER_HOUR: usize = 4;",
+                const_u64("src/mesh/announce.rs", "RECONNECT_GREETINGS_PER_HOUR"),
+                4,
+            ),
+            (
+                "pub(crate) const MOVE_GREETINGS_PER_HOUR: usize = 8;",
+                const_u64("src/mesh/announce.rs", "MOVE_GREETINGS_PER_HOUR"),
+                8,
+            ),
         ] {
-            assert!(
-                announce.contains(piece),
+            assert_eq!(
+                read_back, value,
                 "src/mesh/announce.rs no longer says {piece:?}; update the pages and this test"
             );
         }
