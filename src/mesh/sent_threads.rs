@@ -872,6 +872,115 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_recipients_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("sent-threads-recipients-owner-only");
+        let store = store(&tmp);
+
+        store.record_recipient("m-1", "d-1", "e-1");
+
+        let path = recipients_path_of(store.path());
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn the_lists_are_written_as_compact_json() {
+        let tmp = TempDir::new("sent-threads-bytes");
+        let store = store(&tmp);
+
+        store.record_sent("m-1").unwrap();
+        store.record_received("t-1").unwrap();
+        store.record_recipient("m-1", "d-1", "e-1");
+        store.record_recipient("m-2", "d-2", "");
+
+        assert_eq!(
+            fs::read(store.path()).unwrap(),
+            br#"{"version":1,"sent":["m-1"],"received":["t-1"]}"#
+        );
+        assert_eq!(
+            fs::read(recipients_path_of(store.path())).unwrap(),
+            br#"{"version":1,"recipients":[{"thread":"m-1","destination":"d-1","identity":"e-1"},{"thread":"m-2","destination":"d-2","identity":""}]}"#
+        );
+    }
+
+    /// A thread already on record keeps its first recipient, and a thread that is not a
+    /// wire id or a recipient with no destination is not recorded; none of them writes.
+    #[test]
+    fn a_recipient_that_changes_nothing_skips_the_write() {
+        let tmp = TempDir::new("sent-threads-recipient-unchanged");
+        let store = store(&tmp);
+        let path = recipients_path_of(store.path());
+        store.record_recipient("m-1", "d-1", "e-1");
+        fs::remove_file(&path).unwrap();
+
+        store.record_recipient("m-1", "d-2", "e-2");
+        store.record_recipient("has a space", "d-1", "e-1");
+        store.record_recipient("m-2", "", "e-1");
+
+        assert!(!path.exists(), "nothing changed, so nothing is written");
+        assert_eq!(
+            store
+                .recipient("m-1")
+                .map(|recipient| recipient.destination),
+            Some("d-1".to_string())
+        );
+        assert_eq!(store.recipient("has a space"), None);
+        assert_eq!(store.recipient("m-2"), None);
+    }
+
+    /// A failed threads write is the caller's error, and the lists in memory keep the
+    /// change.
+    #[test]
+    fn a_failed_threads_write_is_returned_and_the_change_kept() {
+        let tmp = TempDir::new("sent-threads-write-fails");
+        let store = store(&tmp);
+        fs::create_dir_all(store.path()).unwrap();
+
+        let err = store.record_sent("m-1").unwrap_err();
+
+        assert!(
+            format!("{err:#}")
+                .starts_with(&format!("Failed to write '{}': ", store.path().display())),
+            "{err:#}"
+        );
+        assert!(store.contains("m-1"));
+    }
+
+    /// A failed recipients write is only warned about, and the recipient is kept in
+    /// memory.
+    #[test]
+    fn a_failed_recipients_write_is_warned_about_and_the_recipient_kept() {
+        install_log_collector();
+        let tmp = TempDir::new("sent-threads-recipient-write-fails");
+        let store = store(&tmp);
+        let path = recipients_path_of(store.path());
+        fs::create_dir_all(&path).unwrap();
+
+        store.record_recipient("m-1", "d-1", "e-1");
+
+        assert_eq!(
+            store
+                .recipient("m-1")
+                .map(|recipient| recipient.destination),
+            Some("d-1".to_string())
+        );
+        let path_text = path.display().to_string();
+        let warns = warn_snapshot();
+        assert!(
+            warns.iter().any(|message| message.starts_with(&format!(
+                "Mesh sent-recipients list '{path_text}' could not be written (Failed to write '{path_text}': "
+            )) && message.ends_with(
+                "); a follow-up on this thread works until the node stops"
+            )),
+            "no warning names {path_text}; captured: {warns:#?}"
+        );
+    }
+
     #[test]
     fn load_sets_aside_a_corrupt_file_and_starts_empty() {
         install_log_collector();

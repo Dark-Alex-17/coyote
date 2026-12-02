@@ -1191,6 +1191,90 @@ mod tests {
         assert_eq!(cadence.state_free_at_save.lock().len(), writes);
     }
 
+    #[test]
+    fn the_refusals_are_written_as_pretty_json() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-bytes");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+
+        cadence.refused(D);
+        cadence.refused("e-1");
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\n  \"version\": 1,\n  \"refused\": [\n    \"dddddddddddddddddddddddddddddddd\",\n    \"e-1\"\n  ]\n}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_refusals_written_by_the_cadence_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-owner-only");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+
+        cadence.refused(D);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// Only a change to the refusals writes them: a stop already held, a lift, forget,
+    /// grant or contact with no stop to drop, and a refusal outdated by a contact leave
+    /// the file alone.
+    #[test]
+    fn a_change_that_leaves_the_refusals_as_they_were_writes_nothing() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-unchanged");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        let other = "e".repeat(32);
+        cadence.refused(D);
+        std::fs::remove_file(&path).unwrap();
+
+        cadence.refused(D);
+        cadence.lift(&other);
+        cadence.forget(&other);
+        cadence.admit(&other, CardTrigger::Granted, true);
+        cadence.admit(&other, CardTrigger::Contacted, false);
+        cadence.admit(&other, CardTrigger::Heard, true);
+        cadence.admit(&other, CardTrigger::Reheard, true);
+        cadence.admit(&other, CardTrigger::Answered, true);
+        cadence.advance(Duration::from_secs(1));
+        cadence.admit(&other, CardTrigger::Contacted, false);
+        cadence.advance(Duration::from_secs(1));
+        assert!(cadence.refused(&other), "the contact outdates the refusal");
+        cadence.prune_refusals(|_| true);
+
+        assert!(!path.exists(), "nothing changed, so nothing is written");
+        assert!(cadence.is_refused(D));
+        assert!(!cadence.is_refused(&other));
+    }
+
+    /// A failed refusals write is only warned about; the stop holds for this run.
+    #[test]
+    fn a_failed_refusals_write_is_warned_about_and_the_stop_kept() {
+        crate::testing::install_log_collector();
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-write-fails");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+
+        cadence.refused(D);
+
+        assert!(cadence.is_refused(D));
+        let path_text = path.display().to_string();
+        let warns = crate::testing::warn_snapshot();
+        assert!(
+            warns.iter().any(|message| message.starts_with(&format!(
+                "Failed to persist mesh card-refusal list: Failed to write '{path_text}': "
+            ))),
+            "no warning names {path_text}; captured: {warns:#?}"
+        );
+    }
+
     /// The stops are capped as the sent threads are: past the cap the oldest goes
     /// first, and a session stopped again moves to the newest end.
     #[test]
