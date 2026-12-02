@@ -271,6 +271,7 @@ def own_group():
 
 
 def kill_group(pgid, sig=None):
+    """Kills process group `pgid`; where there are no groups, the process tree rooted at that pid."""
     if not isinstance(pgid, int) or pgid <= 0:
         return
     if sig is None:
@@ -278,9 +279,13 @@ def kill_group(pgid, sig=None):
     try:
         if hasattr(os, "killpg"):
             os.killpg(pgid, sig)
+        elif os.name == "nt":
+            # os.kill would end only the bash that heads the tree.
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pgid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=GIT_SECS, check=False)
         else:
             os.kill(pgid, sig)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
 

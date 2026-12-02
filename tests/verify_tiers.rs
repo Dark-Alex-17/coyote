@@ -2041,6 +2041,38 @@ fn base_run_stores_nothing_from_a_vanished_or_symlinked_worktree() {
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
+/// On Windows, which has no process groups, killing a base run's group
+/// ends the whole process tree with taskkill rather than only the bash at
+/// its head. The pin stands in os.name and a recording subprocess.run, so
+/// every platform takes that branch.
+#[test]
+fn base_suite_kills_the_process_tree_on_windows() {
+    if tools_missing() {
+        return;
+    }
+    let program = "import json, os, sys\n\
+        sys.path.insert(0, sys.argv[1])\n\
+        import base_suite\n\
+        calls = []\n\
+        base_suite.subprocess.run = lambda argv, **kw: calls.append(argv)\n\
+        base_suite.os.kill = lambda *a: calls.append(['os.kill', *map(str, a)])\n\
+        if hasattr(os, 'killpg'):\n    del os.killpg\n\
+        os.name = 'nt'\n\
+        base_suite.kill_group(4242)\n\
+        print(json.dumps(calls))";
+    let output = scrubbed(Path::new("python3"))
+        .args(["-B", "-c", program])
+        .arg(asset(".shared"))
+        .output()
+        .expect("spawn python3");
+    assert_eq!(
+        parse("base_suite kill_group", &output),
+        json!([["taskkill", "/T", "/F", "/PID", "4242"]]),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Where the platform has no process groups, base_suite.py imports and kills
 /// nothing, and the round tier starts no job: baseline_tests and a deferred
 /// start in verify_tests report the lazy mode with the reason. A
