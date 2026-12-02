@@ -757,6 +757,19 @@ fn a_rewind_command_pops_the_session_and_truncates_the_transcript() {
 }
 
 /// A dry run keeps no session, so the prefill cannot come from a pop:
+#[test]
+fn rewinding_to_an_image_prompt_gives_the_line_back_with_its_image() {
+    let (mut ctx, mut harness, path) = answered_image_prompt();
+    let target = choose_rewind(&mut harness, 0);
+    apply_rewind(&mut harness.app, &mut ctx, target);
+    assert_eq!(turn_texts(&harness), Vec::<String>::new());
+    assert!(!ctx.session.as_ref().unwrap().has_user_messages());
+    assert_eq!(harness.app.composer_text(), "look at [Image #1]");
+    assert_eq!(harness.app.pasted_images, [path]);
+    assert!(!harness.draw().contains("Rewind stopped"));
+}
+
+/// A dry run keeps no session, so the prefill cannot come from a pop:
 /// the chosen row's own text is what the composer gets, and the
 /// transcript goes back to it all the same.
 #[test]

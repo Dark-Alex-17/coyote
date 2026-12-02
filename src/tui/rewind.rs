@@ -182,7 +182,10 @@ pub(super) fn rewind_exchanges(
 /// stop short of the choice is said. Without a session there is nothing
 /// to pop and the transcript is the whole of the rewind. The composer
 /// gets the row's own text, not the session's prefill: a command row
-/// holds the command, which the session never did.
+/// holds the command, which the session never did. A user row whose
+/// line carried images is the exception: it gets the session's prefill,
+/// whose `[Image #N]` placeholders are numbered for the images handed
+/// back with it.
 pub(super) fn apply_rewind(app: &mut App, ctx: &mut RequestContext, target: RewindTarget) {
     let Some(oldest) = target.rows.last() else {
         return;
@@ -194,12 +197,16 @@ pub(super) fn apply_rewind(app: &mut App, ctx: &mut RequestContext, target: Rewi
     } else {
         (steps.len(), None)
     };
+    let images_restored = ctx.pending_prefill.is_some() && !ctx.pending_prefill_images.is_empty();
     app.sync_from_ctx(ctx);
     if let Some(&at) = cut.checked_sub(1).and_then(|last| steps.get(last)) {
+        let user_row = matches!(app.transcript.cells()[at], Cell::User { .. });
         let title = undo_step_text(app.transcript.cells(), at, prefix).unwrap_or_default();
         app.transcript.truncate(at);
-        app.set_composer_text(&title);
-        app.pasted_images.clear();
+        if !(user_row && images_restored) {
+            app.set_composer_text(&title);
+            app.pasted_images.clear();
+        }
     }
     app.refresh_palette(Some(ctx));
     // The notice is a transcript cell, so it goes in after the cut or
