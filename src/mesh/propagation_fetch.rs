@@ -366,7 +366,7 @@ fn seconds(after: Duration) -> String {
 }
 
 /// The store's file name under the mesh cache directory.
-pub(crate) const PROPAGATION_STORE_FILE: &str = "propagation.json";
+const PROPAGATION_STORE_FILE: &str = "propagation.json";
 
 /// Held for one fetch across every Coyote process of this identity; a sibling of the store
 /// file, taken with the same advisory lock the instance lock uses. Two sessions of one

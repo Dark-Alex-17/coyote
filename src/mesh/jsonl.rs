@@ -293,10 +293,11 @@ impl<R: KeyedRecord> JsonlStore<R> {
     }
 }
 
-/// How many writers have ever reached each lock file, so a test can tell a writer that got
-/// to the file lock from one that has not yet. Arrivals are never forgotten: a writer that
-/// took the lock and let it go before the test looked still counts, and every test store
-/// has a lock path of its own under its own temp directory.
+/// How many writers have ever entered `file_lock` for each lock file, counted just before
+/// they open and take the lock, so a test can tell a writer about to wait on the lock from
+/// one that has not got there yet. Arrivals are never forgotten: a writer that took the
+/// lock and let it go before the test looked still counts, and every test store has a
+/// lock path of its own under its own temp directory.
 #[cfg(test)]
 pub(crate) mod lock_waits {
     use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
@@ -323,10 +324,10 @@ pub(crate) mod lock_waits {
         ARRIVED.lock().get(lock_path).copied().unwrap_or(0)
     }
 
-    /// Returns once more than `since` writers have reached the file lock at `lock_path`,
-    /// counting ones that have already let it go, panicking if that has not happened
-    /// within `within`. Pass the `arrivals_on` count taken before starting a writer to wait
-    /// for that writer only.
+    /// Returns once more than `since` writers have entered `file_lock` for `lock_path` and
+    /// are about to open and take it, counting ones that have already let it go, panicking
+    /// if that has not happened within `within`. Pass the `arrivals_on` count taken before
+    /// starting a writer to wait for that writer only.
     pub(crate) fn wait_for_a_writer_on(lock_path: &Path, since: usize, within: Duration) {
         let deadline = Instant::now() + within;
         while arrivals_on(lock_path) <= since {
