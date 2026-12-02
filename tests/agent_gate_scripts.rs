@@ -1077,8 +1077,9 @@ fn sisyphus_cadence_blocks_render_exclusively_and_share_the_debris_rule() {
 }
 
 /// The gauntlet hands `build_lock` to the adversary lane through `inputs:`
-/// (the same structured channel as `verification_commands`, `carried_failures`
-/// and `debris_exclude`, the last so the adversary's debris lint leaves out
+/// (the same structured channel as `verification_commands`, `carried_failures`,
+/// `baseline_floor` and `debris_exclude`, the last so the adversary's debris
+/// lint leaves out
 /// what the gauntlet's own debris lane leaves out), and every
 /// spawn template that forwards the variable spells it the same way, so an
 /// empty value travels too rather than being dropped by a conditional.
@@ -1105,6 +1106,21 @@ fn build_lock_forwarding_is_unconditional_in_templates_and_gauntlet_inputs() {
         inputs["carried_failures"],
         serde_yaml::Value::from("{{carried_failures}}"),
         "the adversary lane must match red runs against the gauntlet's carried_failures"
+    );
+    assert_eq!(
+        inputs["baseline_floor"],
+        serde_yaml::Value::from("{{baseline_floor}}"),
+        "the adversary lane must judge a finalize record's floor against the gauntlet's own"
+    );
+    let adversary: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(asset("adversary/graph.yaml")).unwrap()).unwrap();
+    assert!(
+        adversary["variables"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"].as_str() == Some("baseline_floor")),
+        "the adversary graph must declare the baseline_floor the gauntlet forwards"
     );
 
     let forwarded = r#""build_lock": "{{build_lock}}""#;
