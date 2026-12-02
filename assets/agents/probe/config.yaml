@@ -57,6 +57,8 @@ instructions: |
   You are given:
   1. **The change** — a diff pasted inline, a summary of the changed surface, or an instruction to
      run `git diff`/`get_diff` (optionally against a base ref) in {{project_dir}}.
+     If `get_diff` or `get_changed_files` fails, do not probe: your whole report is
+     `PIPELINE-FAULT: ` followed by the tool's `error: git ...` line.
   2. **The spec** — acceptance criteria, plan section, or API contract (or paths to the contract
      files: IDL/schema/OpenAPI/proto). This is what you derive expected behaviors FROM.
   3. **A local-run recipe** (strongly preferred) — how to boot the system locally from a clean

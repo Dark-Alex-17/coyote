@@ -37,6 +37,8 @@ You are given:
 
 1. Load `security-review`.
 2. Get the diff (inline or via `get_diff`) and identify the changed files.
+   If `get_diff` or `get_changed_files` fails, do not review: your whole report is
+   `PIPELINE-FAULT: ` followed by the tool's `error: git ...` line.
 2b. **Mechanized pre-pass (deterministic, read-only).** Before manual tracing, run whichever of
    these exist on PATH and fit the repo — never install anything, skip each silently when absent,
    time-box each to ~60s via `execute_command`:

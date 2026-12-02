@@ -25,21 +25,6 @@ _diff_base() {
   fi
 }
 
-# Prints the output of git run in <project_dir>. When git fails it prints
-# `error: git <subcommand> failed: <output>` instead and returns 1, so the
-# caller can tell a refused revision from an empty change.
-# Usage: _git <project_dir> <subcommand> [args...]
-_git() {
-  local project_dir="$1" output rc=0
-  shift
-  output=$(cd "${project_dir}" && git "$@" 2>&1) || rc=$?
-  if ((rc)); then
-    printf 'error: git %s failed: %s' "$1" "${output}"
-    return 1
-  fi
-  printf '%s' "${output}"
-}
-
 # @cmd Internal dynamic-instructions hook - renders instructions.md against the agent variables. Not for model use.
 _instructions() {
   render_instructions "$LLM_AGENT_ROOT_DIR/instructions.md" >> "$LLM_OUTPUT"

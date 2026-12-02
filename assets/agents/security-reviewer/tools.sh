@@ -34,14 +34,26 @@ get_diff() {
     elif ((rc)); then
       echo "No merge-base between '${base}' and HEAD; diffing against '${base}' directly." >> "$LLM_OUTPUT"
     fi
-    diff_output=$(cd "${project_dir}" && git diff --no-ext-diff --no-textconv "${resolved}" -- 2>&1) || true
+    if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv "${resolved}" --); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   else
-    diff_output=$(cd "${project_dir}" && git diff --no-ext-diff --no-textconv --cached 2>&1) || true
-    if [[ -z "${diff_output}" ]]; then
-      diff_output=$(cd "${project_dir}" && git diff --no-ext-diff --no-textconv 2>&1) || true
+    if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv --cached); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
     fi
     if [[ -z "${diff_output}" ]]; then
-      diff_output=$(cd "${project_dir}" && git diff --no-ext-diff --no-textconv HEAD~1 2>&1) || true
+      if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv); then
+        echo "${diff_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
+    fi
+    if [[ -z "${diff_output}" ]]; then
+      if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv HEAD~1); then
+        echo "${diff_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
     fi
   fi
 
@@ -75,14 +87,26 @@ get_changed_files() {
     elif ((rc)); then
       echo "No merge-base between '${base}' and HEAD; diffing against '${base}' directly." >> "$LLM_OUTPUT"
     fi
-    stat_output=$(cd "${project_dir}" && git diff --stat --no-ext-diff --no-textconv "${resolved}" -- 2>&1) || true
+    if ! stat_output=$(_git "${project_dir}" diff --stat --no-ext-diff --no-textconv "${resolved}" --); then
+      echo "${stat_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   else
-    stat_output=$(cd "${project_dir}" && git diff --cached --stat --no-ext-diff --no-textconv 2>&1) || true
-    if [[ -z "${stat_output}" ]]; then
-      stat_output=$(cd "${project_dir}" && git diff --stat --no-ext-diff --no-textconv 2>&1) || true
+    if ! stat_output=$(_git "${project_dir}" diff --cached --stat --no-ext-diff --no-textconv); then
+      echo "${stat_output}" >> "$LLM_OUTPUT"
+      return 1
     fi
     if [[ -z "${stat_output}" ]]; then
-      stat_output=$(cd "${project_dir}" && git diff --stat --no-ext-diff --no-textconv HEAD~1 2>&1) || true
+      if ! stat_output=$(_git "${project_dir}" diff --stat --no-ext-diff --no-textconv); then
+        echo "${stat_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
+    fi
+    if [[ -z "${stat_output}" ]]; then
+      if ! stat_output=$(_git "${project_dir}" diff --stat --no-ext-diff --no-textconv HEAD~1); then
+        echo "${stat_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
     fi
   fi
 
