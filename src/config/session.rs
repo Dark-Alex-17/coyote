@@ -11,7 +11,7 @@ use crate::prompt::{PromptAction, PromptRequest, Prompter, ask};
 use crate::render::MarkdownRender;
 use crate::repl::recorded_placeholder_indices;
 use crate::supervisor::notification::{TASK_NOTIFICATION_INSTRUCTION, USER_MESSAGE_EVENT};
-use crate::utils::image_marker;
+use crate::utils::{image_marker, is_url, sha256};
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
@@ -1891,9 +1891,9 @@ fn drop_mid_turn_messages(output: &mut Value, sent: &[String]) {
 
 /// Rebuilds the line a stored user message was sent from: its text with an
 /// `[Image #N]` marker where each image sat, and the paths those markers
-/// name. An image whose file is unknown (a URL, or a data URL this session
-/// never recorded a path for) cannot go back to the composer, so it is
-/// dropped along with its marker.
+/// name. Only a data URL this session recorded a local file for can go back
+/// to the composer; any other image (a URL, a raw path, a data URL with no
+/// recorded file) is dropped along with its marker.
 fn undone_user_line(
     content: &MessageContent,
     data_urls: &HashMap<String, String>,
@@ -1909,14 +1909,16 @@ fn undone_user_line(
         match part {
             MessageContentPart::Text { text } => words.push(text.clone()),
             MessageContentPart::ImageUrl { image_url } => {
-                let path = resolve_data_url(data_urls, image_url.url.clone());
-                if path.starts_with("data:")
-                    || path.starts_with("http://")
-                    || path.starts_with("https://")
-                {
+                let url = &image_url.url;
+                let recorded = url
+                    .starts_with("data:")
+                    .then(|| data_urls.get(&sha256(url)))
+                    .flatten()
+                    .filter(|path| !is_url(path));
+                let Some(path) = recorded else {
                     continue;
-                }
-                images.push(path);
+                };
+                images.push(path.clone());
                 words.push(image_marker(images.len()));
             }
         }
@@ -1925,18 +1927,31 @@ fn undone_user_line(
 }
 
 /// Whether `prompt`, as a graph run records it, is what `content` sent. A
-/// run records its prompt with the image slots cut out but the spaces
-/// beside them kept, while a stored image message trims each text piece,
-/// so for one the text parts are compared word by word.
+/// run records an image prompt with `[Image #k]` in place of the k-th slot,
+/// numbered over all its images, while a stored image message trims each
+/// text piece, so the two are compared word by word. Images sent without a
+/// slot trail the stored text and have no marker in the record.
 fn sent_prompt_matches(prompt: &str, content: &MessageContent) -> bool {
     match content {
         MessageContent::Text(text) => prompt == text,
         MessageContent::Array(parts) => {
-            let sent = parts.iter().flat_map(|part| match part {
-                MessageContentPart::Text { text } => text.split_whitespace(),
-                MessageContentPart::ImageUrl { .. } => "".split_whitespace(),
-            });
-            prompt.split_whitespace().eq(sent)
+            let mut sent = Vec::new();
+            let mut images = 0;
+            let mut before_trailing_images = 0;
+            for part in parts {
+                match part {
+                    MessageContentPart::Text { text } => {
+                        sent.extend(text.split_whitespace().map(str::to_string));
+                        before_trailing_images = sent.len();
+                    }
+                    MessageContentPart::ImageUrl { .. } => {
+                        images += 1;
+                        sent.extend(image_marker(images).split_whitespace().map(str::to_string));
+                    }
+                }
+            }
+            let prompt: Vec<&str> = prompt.split_whitespace().collect();
+            prompt[..] == sent[..] || prompt[..] == sent[..before_trailing_images]
         }
         MessageContent::ToolCalls(_) => false,
     }
@@ -2884,7 +2899,7 @@ last_run:
             ],
             &[("data:image/png;base64,AA", "/tmp/a.png")],
         );
-        let prompt = crate::utils::strip_image_slots(&format!("look at {slot} closely"));
+        let prompt = crate::utils::render_image_slots(&format!("look at {slot} closely"), 1);
         session.set_last_run(Some(sample_last_run(&prompt)));
 
         assert_eq!(
@@ -2893,6 +2908,36 @@ last_run:
                 "look at [Image #1] closely".to_string(),
                 vec!["/tmp/a.png".to_string()]
             ))
+        );
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_an_image_graph_run_ending_on_its_image_clears_the_last_run() {
+        let mut session = image_exchange(
+            vec![text_part("see"), image_part("data:image/png;base64,AA")],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("see [Image #1] ")));
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("see [Image #1]"));
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_a_graph_run_with_an_image_sent_without_a_slot_clears_the_last_run() {
+        let mut session = image_exchange(
+            vec![
+                text_part("describe"),
+                image_part("data:image/png;base64,AA"),
+            ],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("describe")));
+
+        assert_eq!(
+            undo_text(&mut session).as_deref(),
+            Some("describe [Image #1]")
         );
         assert_eq!(session.last_run(), None);
     }
@@ -2956,6 +3001,30 @@ last_run:
                 "compare with [Image #1]".to_string(),
                 vec!["/tmp/b.png".to_string()]
             ))
+        );
+        assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn undoing_an_image_prompt_drops_images_not_recorded_as_a_local_file() {
+        let mut session = image_exchange(
+            vec![
+                text_part("look"),
+                image_part("/etc/a.png"),
+                image_part("file:///etc/b.png"),
+                image_part("data:image/png;base64,CC"),
+                image_part("data:image/png;base64,DD"),
+            ],
+            &[
+                ("/etc/a.png", "/etc/a.png"),
+                ("file:///etc/b.png", "/etc/b.png"),
+                ("data:image/png;base64,CC", "https://example.com/c.png"),
+            ],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some(("look".to_string(), Vec::new()))
         );
         assert!(session.messages.is_empty());
     }
