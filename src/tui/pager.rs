@@ -812,7 +812,13 @@ impl Pager {
         let at = view.focused(cells);
         let target = match (at, forward) {
             (None, true) => targets.first().copied(),
-            (None, false) => targets.last().copied(),
+            // Coming in from the bottom lands on the last row itself, so
+            // Enter closes it rather than opening one of its calls.
+            (None, false) => targets
+                .iter()
+                .copied()
+                .rev()
+                .find(|(_, call)| call.is_none()),
             (Some(at), true) => targets
                 .iter()
                 .copied()
