@@ -1446,6 +1446,30 @@ fn long_call(harness: &mut Harness, agent_id: &str, node: Option<&str>, prints: 
 /// Opens a child's thread as the thread pop-up does and gives it a read
 /// of its saved session holding `call-x1` with `long_output`.
 fn open_saved(harness: &mut Harness, session_id: &str, agent: &str) {
+    open_with_entries(
+        harness,
+        session_id,
+        agent,
+        vec![
+            ChildEntry::User("build it".to_string()),
+            ChildEntry::Tool {
+                call_id: "call-x1".to_string(),
+                name: "execute_command".to_string(),
+                args: "{\"path\":\"src/lib.rs\"}".to_string(),
+                output: long_output(),
+            },
+        ],
+    );
+}
+
+/// Opens a child's thread as the thread pop-up does and gives it a read
+/// of its saved session holding `entries`.
+fn open_with_entries(
+    harness: &mut Harness,
+    session_id: &str,
+    agent: &str,
+    entries: Vec<ChildEntry>,
+) {
     harness
         .app
         .open_child(session_id.to_string(), agent.to_string());
@@ -1460,15 +1484,7 @@ fn open_saved(harness: &mut Harness, session_id: &str, agent: &str) {
     harness.app.handle_msg(UiMsg::ChildLoaded {
         session_id,
         generation,
-        result: Ok(vec![
-            ChildEntry::User("build it".to_string()),
-            ChildEntry::Tool {
-                call_id: "call-x1".to_string(),
-                name: "execute_command".to_string(),
-                args: "{\"path\":\"src/lib.rs\"}".to_string(),
-                output: long_output(),
-            },
-        ]),
+        result: Ok(entries),
     });
 }
 
@@ -1624,17 +1640,6 @@ fn node_with_calls(harness: &mut Harness, calls: usize, prints: bool, ends: bool
 /// Opens the child's thread and gives it a read of its saved session,
 /// which holds the `calls` calls of `node_with_calls` with their output.
 fn open_saved_node(harness: &mut Harness, calls: usize) {
-    harness
-        .app
-        .open_child("sess_5d6e".to_string(), "planner".to_string());
-    let Some(ControlRequest::LoadChild {
-        session_id,
-        generation,
-        ..
-    }) = harness.app.take_control_requests().pop()
-    else {
-        panic!("opening the child asks for a read");
-    };
     let mut entries = vec![ChildEntry::User("build it".to_string())];
     entries.extend((0..calls).map(|n| ChildEntry::Tool {
         call_id: format!("call-n{n}"),
@@ -1642,23 +1647,19 @@ fn open_saved_node(harness: &mut Harness, calls: usize) {
         args: "{\"path\":\"src/lib.rs\"}".to_string(),
         output: format!("node-out-{n}\n"),
     }));
-    harness.app.handle_msg(UiMsg::ChildLoaded {
-        session_id,
-        generation,
-        result: Ok(entries),
-    });
+    open_with_entries(harness, "sess_5d6e", "planner", entries);
 }
 
-/// Whether a whole thread shows the call lines and output of each of
-/// `calls` calls under the node, or none of them.
+/// Whether a whole thread shows the folded line of each of `calls` calls
+/// under the node, or none of them; either way no call's output shows.
 fn node_shows(thread: &str, calls: usize) -> Option<bool> {
-    let shown = (0..calls)
-        .filter(|n| thread.contains(&format!("node-out-{n}")))
+    let output = (0..calls).any(|n| thread.contains(&format!("node-out-{n}")));
+    let call_lines = thread
+        .matches(&format!("{}execute_command(", cells::COLLAPSED_ARROW))
         .count();
-    let call_lines = thread.matches("execute_command  ").count();
-    match (shown, call_lines) {
-        (0, 0) => Some(false),
-        (all, lines) if all == calls && lines >= calls => Some(true),
+    match (output, call_lines) {
+        (false, 0) => Some(false),
+        (false, lines) if lines >= calls => Some(true),
         _ => None,
     }
 }
@@ -1720,7 +1721,8 @@ fn assert_every_gesture_folds_the_node(harness: &mut Harness, calls: usize) {
 
 /// A graph child's finished node row starts open with up to three calls
 /// and folded with more, its header counting them, and every gesture
-/// folds and opens it on its calls' output, printed live or only saved.
+/// folds and opens it on a folded line per call, whether the calls
+/// printed live or only saved their output.
 #[test]
 #[serial]
 fn a_graph_childs_node_row_folds() {
@@ -1786,7 +1788,7 @@ fn a_running_node_row_stays_open_until_it_ends_unless_toggled() {
 /// Once a graph child the roster lists has finished, its thread is read
 /// back from the saved session with its node rows kept: a node it left
 /// running ends failed and folds past three calls as a completed one
-/// does, and every gesture folds and opens it on its saved output.
+/// does, and every gesture folds and opens it on its calls.
 #[test]
 #[serial]
 fn a_finished_childs_node_row_folds_in_its_read_back_thread() {
@@ -1845,8 +1847,8 @@ fn a_dropped_childs_read_back_thread_has_no_node_rows() {
     });
 }
 
-/// A finished node row with four calls, folded on its count of calls
-/// and then open on each call and its output.
+/// A finished node row with four calls, folded on its count of calls,
+/// then open on a line per call with the first call open on its output.
 #[test]
 #[serial]
 fn a_folded_node_row_draws_its_count_and_opens_on_its_calls() {
@@ -1862,6 +1864,10 @@ fn a_folded_node_row_draws_its_count_and_opens_on_its_calls() {
             .app
             .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
         harness.press(KeyCode::Enter);
+        harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        harness.press(KeyCode::Enter);
         insta::assert_snapshot!("child_thread_node_expanded_40x20", harness.draw());
         harness.resize(80, 24);
         insta::assert_snapshot!("child_thread_node_expanded_80x24", harness.draw());
@@ -1869,7 +1875,7 @@ fn a_folded_node_row_draws_its_count_and_opens_on_its_calls() {
 }
 
 /// A provider may repeat a call id; a node row holding two such calls
-/// gives each its own saved output.
+/// gives each its own saved output, which each shows once opened.
 #[test]
 #[serial]
 fn a_node_row_whose_calls_share_an_id_gets_each_saved_output() {
@@ -1903,6 +1909,12 @@ fn a_node_row_whose_calls_share_an_id_gets_each_saved_output() {
             generation,
             result: Ok(vec![saved("first-saved-out"), saved("second-saved-out")]),
         });
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+        harness.app.handle_key(down);
+        for _ in 0..2 {
+            harness.app.handle_key(down);
+            harness.press(KeyCode::Enter);
+        }
         let thread = whole_thread(&mut harness);
         assert!(thread.contains("first-saved-out"), "{thread}");
         assert!(thread.contains("second-saved-out"), "{thread}");
@@ -1959,8 +1971,9 @@ fn a_find_in_a_child_thread_opens_the_folded_row_holding_the_match() {
     });
 }
 
-/// A node row a find opened was opened for the view, not by hand, so
-/// it still folds by the rule when a late call joins it.
+/// A find whose match is in a call of a folded node row opens the row
+/// and that call alone. The row was opened for the view, not by hand,
+/// so it still folds by the rule when a late call joins it.
 #[test]
 #[serial]
 fn a_node_row_a_find_opened_still_folds_by_the_rule() {
@@ -1975,9 +1988,16 @@ fn a_node_row_a_find_opened_still_folds_by_the_rule() {
         harness.type_text("node-out-2");
         harness.press(KeyCode::Enter);
         harness.draw();
+        let thread = whole_thread(&mut harness);
+        assert!(thread.contains("node-out-2"), "{thread}");
+        assert!(!thread.contains("node-out-1"), "{thread}");
+        let header = thread
+            .lines()
+            .find(|line| line.contains("node plan"))
+            .unwrap_or_else(|| panic!("no node row: {thread}"));
         assert!(
-            node_state(&mut harness, 4),
-            "the find did not open the node"
+            header.contains(cells::EXPANDED_ARROW.trim_end()),
+            "the find did not open the node: {thread}"
         );
 
         child_tool_of(&mut harness, AGENT, Some("plan"), "call-late", "fs_read");
@@ -2033,5 +2053,134 @@ fn a_grandchild_thread_with_an_open_call_draws_its_output_under_its_path() {
         insta::assert_snapshot!("child_thread_expanded_tool_80x24", harness.draw());
         harness.resize(40, 20);
         insta::assert_snapshot!("child_thread_expanded_tool_40x20", harness.draw());
+    });
+}
+
+/// A command whose arguments run past a header's cut, and a patch whose
+/// header names its path before the diff, which prints `PATCH-DIFF`.
+fn summary_calls() -> [(&'static str, Value); 2] {
+    [
+        (
+            "execute_command",
+            serde_json::json!({
+                "command": "cargo test --workspace --all-features -- --nocapture --test-threads=1"
+            }),
+        ),
+        (
+            "fs_patch",
+            serde_json::json!({
+                "path": "src/tui/cells.rs",
+                "content": "@@ -1 +1 @@\n-old\n+new\n"
+            }),
+        ),
+    ]
+}
+
+/// The `name(args)` the main view's tool row of each of `calls` shows,
+/// the calls run in a turn of the root thread.
+fn main_view_headers(harness: &mut Harness, calls: &[(&str, Value)]) -> Vec<String> {
+    harness.app.begin_turn("work", false);
+    for (n, (name, args)) in calls.iter().enumerate() {
+        let call_id = format!("call-root-{n}");
+        narrate(harness, &call_id, &format!("Call {name} {args}"));
+        start_tool(harness, &call_id, name, Some(args.clone()));
+        finish_tool(harness, &call_id, true, None);
+    }
+    let frame = harness.draw();
+    calls
+        .iter()
+        .map(|(name, _)| {
+            let start = format!("{}{name}(", cells::COLLAPSED_ARROW);
+            let line = frame
+                .lines()
+                .find(|line| line.contains(&start))
+                .unwrap_or_else(|| panic!("no {name} row in the main view: {frame}"));
+            let header = &line[line.find(&start).unwrap() + cells::COLLAPSED_ARROW.len()..];
+            header[..=header.find(")  ").unwrap()].to_string()
+        })
+        .collect()
+}
+
+/// Runs `calls` in the child, under graph node `node` when that is
+/// given, each ending ok after printing `PATCH-DIFF`.
+fn child_calls(harness: &mut Harness, node: Option<&str>, calls: &[(&str, Value)]) {
+    for (n, (name, args)) in calls.iter().enumerate() {
+        let call_id = format!("call-{}-{n}", node.unwrap_or("top"));
+        harness.app.handle_msg(UiMsg::ChildToolStarted {
+            agent_id: AGENT.to_string(),
+            node: node.map(str::to_string),
+            call_id: call_id.clone(),
+            name: name.to_string(),
+            args: Some(args.clone()),
+        });
+        harness.app.handle_msg(UiMsg::ChildToolOutput {
+            agent_id: AGENT.to_string(),
+            node: node.map(str::to_string),
+            call_id: call_id.clone(),
+            chunk: b"PATCH-DIFF\n".to_vec(),
+        });
+        harness.app.handle_msg(UiMsg::ChildToolFinished {
+            agent_id: AGENT.to_string(),
+            node: node.map(str::to_string),
+            call_id,
+            name: name.to_string(),
+            args: Some(args.clone()),
+            ok: true,
+            error: None,
+            duration_ms: Some(250),
+        });
+    }
+}
+
+/// A child's tool rows, top-level or under a graph node, live or read
+/// back from its saved session, fold behind the header the main view
+/// gives the same call: the command cut to one line, the patch's path,
+/// and none of their output until opened. No tool argument is redacted
+/// in the main view, so the thread shows the same text, not less.
+#[test]
+#[serial]
+fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-thread-row-headers");
+        let calls = summary_calls();
+        let mut harness = thread_harness(45);
+        let headers = main_view_headers(&mut harness, &calls);
+        assert!(headers[0].ends_with("...)"), "{headers:?}");
+        assert!(
+            headers[1].starts_with("fs_patch({\"path\":\"src/tui/cells.rs\""),
+            "{headers:?}"
+        );
+
+        child_calls(&mut harness, None, &calls);
+        child_node(&mut harness, "plan", ChildNodeState::Started);
+        child_calls(&mut harness, Some("plan"), &calls);
+        let saved = |n: usize, (name, args): &(&str, Value)| ChildEntry::Tool {
+            call_id: format!("call-top-{n}"),
+            name: name.to_string(),
+            args: args.to_string(),
+            output: "PATCH-DIFF\n".to_string(),
+        };
+        let entries: Vec<ChildEntry> = calls
+            .iter()
+            .enumerate()
+            .map(|(n, call)| saved(n, call))
+            .collect();
+        open_with_entries(&mut harness, "sess_5d6e", "planner", entries.clone());
+        let live = harness.draw();
+        assert!(live.contains("node plan"), "{live}");
+        for header in &headers {
+            let folded = format!("{}{header}", cells::COLLAPSED_ARROW);
+            assert_eq!(live.matches(&folded).count(), 2, "{header}: {live}");
+        }
+        assert!(!live.contains("PATCH-DIFF"), "{live}");
+
+        harness.press(KeyCode::Char('q'));
+        open_with_entries(&mut harness, "sess_9c0d", "coder", entries);
+        let recorded = harness.draw();
+        for header in &headers {
+            let folded = format!("{}{header}", cells::COLLAPSED_ARROW);
+            assert_eq!(recorded.matches(&folded).count(), 1, "{header}: {recorded}");
+        }
+        assert!(!recorded.contains("PATCH-DIFF"), "{recorded}");
     });
 }

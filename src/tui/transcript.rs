@@ -1166,6 +1166,7 @@ impl Transcript {
                         args: None,
                         tail,
                         status: None,
+                        expanded: false,
                     });
                     self.account_full_output(
                         isize::try_from(moved).unwrap_or(isize::MAX),

@@ -399,6 +399,9 @@ pub(super) struct FoldedCall {
     /// Only a call folded into a node row has one; a job or agent row
     /// tracks no state per call.
     pub(super) status: Option<ToolStatus>,
+    /// Whether the call's output shows under its line in an open node
+    /// row of a child's thread; it starts folded, as a tool row does.
+    pub(super) expanded: bool,
 }
 
 impl FoldedCall {
@@ -409,6 +412,7 @@ impl FoldedCall {
             args: None,
             tail: OutputTail::default(),
             status: None,
+            expanded: false,
         }
     }
 
@@ -1035,6 +1039,23 @@ impl Cell {
         }
     }
 
+    /// The calls folded under a node row; none for every other cell.
+    pub(super) fn node_calls(&self) -> &[FoldedCall] {
+        match self {
+            Cell::Node { row, .. } => &row.calls,
+            _ => &[],
+        }
+    }
+
+    /// Opens or closes call `index` under a node row in a child's thread.
+    pub(super) fn set_call_expanded(&mut self, index: usize, open: bool) {
+        if let Cell::Node { row, .. } = self
+            && let Some(call) = row.calls.get_mut(index)
+        {
+            call.expanded = open;
+        }
+    }
+
     /// Marks whether a confirm asked by this tool row's call is pending,
     /// returning whether that changed what the row shows.
     pub(super) fn set_awaiting(&mut self, pending: &dyn Fn(&str) -> bool) -> bool {
@@ -1588,23 +1609,30 @@ impl Cell {
         }
     }
 
-    /// The row as a child's thread shows it: folded as in the transcript,
-    /// or open on everything its calls printed, each call under a node
-    /// with its own state. The call line under a tool row's header is left
-    /// out when the header already shows the arguments whole, since a
-    /// child's call has no narration of its own.
+    /// The lines of `thread_row`.
+    #[cfg(test)]
     pub(super) fn thread_lines(
         &mut self,
         width: u16,
         renderer: &mut Renderer,
     ) -> Vec<Line<'static>> {
+        self.thread_row(width, renderer).lines
+    }
+
+    /// The row as a child's thread shows it: folded as in the transcript,
+    /// or open on everything its call printed, or, for a node, on a line
+    /// per call with its own state and fold. The call line under a tool
+    /// row's header is left out when the header already shows the
+    /// arguments whole, since a child's call has no narration of its own.
+    pub(super) fn thread_row(&mut self, width: u16, renderer: &mut Renderer) -> ThreadRow {
         let mut lines = self.lines(width, renderer);
         if !self.expanded() {
-            return lines;
+            return ThreadRow::of(lines);
         }
         let tick = Some(renderer.tick);
         let styles = ToolHeaderStyles::new(renderer.markdown_render(), renderer.no_color);
         let body_width = width.saturating_sub(BODY_INDENT.len() as u16).max(1);
+        let mut calls = Vec::new();
         let body = match self {
             Cell::Tool {
                 args,
@@ -1632,20 +1660,33 @@ impl Cell {
                         body_width,
                     ));
                 }
+                let output_width = body_width.saturating_sub(BODY_INDENT.len() as u16).max(1);
                 for call in &mut row.calls {
-                    body.extend(folded_call_line(call, tick, &styles));
-                    body.extend_from_slice(call.tail.full.lines(body_width));
+                    calls.push(1 + body.len());
+                    body.extend(folded_call_line(call, tick, &styles, body_width));
+                    if !call.expanded {
+                        continue;
+                    }
+                    let mut output = Vec::new();
+                    if let Some(ToolStatus::Failed { error, .. }) = &call.status {
+                        output.extend(dim_wrapped(render::preformatted_lines(error), output_width));
+                    }
+                    output.extend_from_slice(call.tail.full.lines(output_width));
+                    body.extend(output.into_iter().map(|mut line| {
+                        line.spans.insert(0, Span::raw(BODY_INDENT));
+                        line
+                    }));
                 }
                 body
             }
-            _ => return lines,
+            _ => return ThreadRow::of(lines),
         };
         lines.truncate(1);
         lines.extend(body.into_iter().map(|mut line| {
             line.spans.insert(0, Span::raw(BODY_INDENT));
             line
         }));
-        lines
+        ThreadRow { lines, calls }
     }
 
     /// The one-line, unclipped header of a tool, job or agent row, with
@@ -1730,29 +1771,56 @@ fn tool_state(status: &ToolStatus, tick: Option<Tick>) -> String {
     }
 }
 
-/// A call folded under a node, as a line of the node's open row: its name
-/// and its state in the colours of a tool row's header. None for a call
+/// A row's lines in a child's thread.
+pub(super) struct ThreadRow {
+    pub(super) lines: Vec<Line<'static>>,
+    /// The line each call under an open node row is drawn on, by call;
+    /// empty for every other row.
+    pub(super) calls: Vec<usize>,
+}
+
+impl ThreadRow {
+    /// A row with no call lines.
+    pub(super) fn of(lines: Vec<Line<'static>>) -> Self {
+        Self {
+            lines,
+            calls: Vec::new(),
+        }
+    }
+}
+
+/// A call folded under a node, as a line of the node's open row `width`
+/// wide: the header a tool row of the same call has, fold arrow,
+/// `name(args)` and state, in the same colours and cut. None for a call
 /// that tracks no state, as under a job or agent row.
 fn folded_call_line(
     call: &FoldedCall,
     tick: Option<Tick>,
     styles: &ToolHeaderStyles,
+    width: u16,
 ) -> Option<Line<'static>> {
     let status = call.status.as_ref()?;
+    let arrow = if call.expanded {
+        EXPANDED_ARROW
+    } else {
+        COLLAPSED_ARROW
+    };
+    let name = render::plain_text(&call.name);
+    let state = tool_state(status, tick);
+    let args = short_args(&call.args.as_ref().map(Value::to_string).unwrap_or_default());
+    let reserved = arrow.width() + name.width() + "()  ".len() + state.width();
+    let args = fit_to_row(&args, reserved, width);
     let state_style = if matches!(status, ToolStatus::Failed { .. }) {
         styles.failed
     } else {
         styles.muted
     };
     let mut spans = vec![
-        Span::styled(render::plain_text(&call.name), styles.name),
-        Span::styled("  ", styles.muted),
+        Span::styled(arrow, styles.muted),
+        Span::styled(name, styles.name),
+        Span::styled(render::plain_text(&format!("({args})  ")), styles.muted),
     ];
-    spans.extend(state_spans(
-        &tool_state(status, tick),
-        state_style,
-        styles.throbber,
-    ));
+    spans.extend(state_spans(&state, state_style, styles.throbber));
     Some(Line::from(spans))
 }
 
@@ -3230,8 +3298,8 @@ mod tests {
         assert_eq!(
             text[1..],
             [
-                format!("{BODY_INDENT}fs_read  {frame} running 2s"),
-                format!("{BODY_INDENT}fs_grep  1s  failed: denied"),
+                format!("{BODY_INDENT}{COLLAPSED_ARROW}fs_read()  {frame} running 2s"),
+                format!("{BODY_INDENT}{COLLAPSED_ARROW}fs_grep()  1s  failed: denied"),
             ]
         );
         let styles = ToolHeaderStyles::new(renderer.markdown_render(), false);
@@ -3247,6 +3315,71 @@ mod tests {
             .find(|span| span.content.contains("failed"))
             .expect("the state is a span of its own");
         assert_eq!(failure.style, styles.failed);
+    }
+
+    /// A call under a node row draws the header a tool row of the same
+    /// call has, its arguments cut alike, and shows its output only once
+    /// it is opened, whatever the calls beside it do.
+    #[test]
+    fn a_node_call_has_a_tool_rows_header_and_folds_on_its_own() {
+        let mut renderer = renderer();
+        let since = Instant::now();
+        let args =
+            serde_json::json!({ "command": format!("cargo test {}", "--quiet ".repeat(12)) });
+        let call = |call_id: &str, output: &str| {
+            let mut call = FoldedCall::running(
+                call_id.to_string(),
+                "execute_command".to_string(),
+                Some(args.clone()),
+                since,
+            );
+            call.status = Some(ToolStatus::Recorded);
+            let text = append_output(&mut call.tail, output.as_bytes());
+            call.tail.full.push(&text);
+            call.tail.full.settle();
+            call
+        };
+        let mut cell = Cell::node("plan".to_string(), "llm".to_string(), since);
+        if let Cell::Node { row, .. } = &mut cell {
+            row.calls = vec![call("c1", "first-out\n"), call("c2", "second-out\n")];
+        }
+        let width = 80;
+        let mut tool = recorded("c1", "execute_command", &args.to_string(), "");
+        let tool_header =
+            tool.lines(width - BODY_INDENT.len() as u16, &mut renderer)[0].to_string();
+        assert!(tool_header.ends_with("...)  done"), "{tool_header}");
+
+        let text = |cell: &mut Cell, renderer: &mut Renderer| -> Vec<String> {
+            cell.thread_lines(width, renderer)
+                .iter()
+                .map(Line::to_string)
+                .collect()
+        };
+        let folded = text(&mut cell, &mut renderer);
+        assert_eq!(
+            folded[1..],
+            [
+                format!("{BODY_INDENT}{tool_header}"),
+                format!("{BODY_INDENT}{tool_header}")
+            ]
+        );
+
+        cell.set_call_expanded(1, true);
+        let row = cell.thread_row(width, &mut renderer);
+        let open: Vec<String> = row.lines.iter().map(Line::to_string).collect();
+        let open_header = tool_header.replacen(COLLAPSED_ARROW, EXPANDED_ARROW, 1);
+        assert_eq!(
+            open[1..],
+            [
+                format!("{BODY_INDENT}{tool_header}"),
+                format!("{BODY_INDENT}{open_header}"),
+                format!("{BODY_INDENT}{BODY_INDENT}second-out"),
+            ]
+        );
+        assert_eq!(row.calls, [1, 2]);
+
+        cell.set_call_expanded(1, false);
+        assert_eq!(text(&mut cell, &mut renderer), folded);
     }
 
     /// A bookkeeping row has no body, so toggling it leaves it closed

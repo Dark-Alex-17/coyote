@@ -7,7 +7,7 @@
 //! over the text. The pager also reads out a question too tall for the
 //! prompt modal, every line of it.
 
-use super::cells::{Cell, user_prompt_lines, without_think_spans};
+use super::cells::{Cell, FoldedCall, ThreadRow, user_prompt_lines, without_think_spans};
 use super::child_live::{ChildLive, ChildThread, call_summary};
 use super::keys::PagerMode;
 use super::render::{self, Renderer};
@@ -280,6 +280,38 @@ enum ChildRowKey {
         node_id: String,
         visit: usize,
     },
+    /// Call `index` under the row of node `node_id`'s visit `visit`.
+    NodeCall {
+        node_id: String,
+        visit: usize,
+        index: usize,
+    },
+}
+
+impl ChildRowKey {
+    /// The key of the row this focus is in: a node call's is its node's.
+    fn row(&self) -> ChildRowKey {
+        match self {
+            ChildRowKey::NodeCall { node_id, visit, .. } => ChildRowKey::Node {
+                node_id: node_id.clone(),
+                visit: *visit,
+            },
+            key => key.clone(),
+        }
+    }
+
+    /// The focus on call `index` under this node row; None for any other
+    /// row.
+    fn call(&self, index: usize) -> Option<ChildRowKey> {
+        match self {
+            ChildRowKey::Node { node_id, visit } => Some(ChildRowKey::NodeCall {
+                node_id: node_id.clone(),
+                visit: *visit,
+                index,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// The area the pager's text is drawn in: all of `area` but the title
@@ -383,10 +415,50 @@ impl ChildView {
 
     /// Where the focused row is among the rows, if it is still there.
     fn focused_row(&self, live: &[Cell]) -> Option<usize> {
-        let focus = self.focus.as_ref()?;
+        let focus = self.focus.as_ref()?.row();
         self.keys(live)
             .iter()
-            .position(|key| key.as_ref() == Some(focus))
+            .position(|key| key.as_ref() == Some(&focus))
+    }
+
+    /// The focused row and, when the focus is on a call its node row
+    /// shows open, that call.
+    fn focused(&self, live: &[Cell]) -> Option<(usize, Option<usize>)> {
+        let at = self.focused_row(live)?;
+        let call = match self.focus {
+            Some(ChildRowKey::NodeCall { index, .. }) => self
+                .cell(self.rows[at], live)
+                .filter(|cell| cell.expanded() && index < cell.node_calls().len())
+                .map(|_| index),
+            _ => None,
+        };
+        Some((at, call))
+    }
+
+    /// Every place the focus can go, in the order they are drawn: each
+    /// foldable row and, after an open node row's header, each call
+    /// under it.
+    fn targets(&self, live: &[Cell]) -> Vec<(usize, Option<usize>)> {
+        let mut targets = Vec::new();
+        for (index, &row) in self.rows.iter().enumerate() {
+            let Some(cell) = self.cell(row, live).filter(|cell| cell.collapsible()) else {
+                continue;
+            };
+            targets.push((index, None));
+            if cell.expanded() {
+                targets.extend((0..cell.node_calls().len()).map(|call| (index, Some(call))));
+            }
+        }
+        targets
+    }
+
+    /// The focus key of row `index`, or of call `call` under it.
+    fn key_of(&self, live: &[Cell], index: usize, call: Option<usize>) -> Option<ChildRowKey> {
+        let key = self.keys(live).swap_remove(index)?;
+        match call {
+            Some(call) => key.call(call),
+            None => Some(key),
+        }
     }
 
     /// Takes a good read, keeping the recorded row of each call that is
@@ -413,6 +485,20 @@ fn live_rows<'a>(live: &'a ChildLive, session_id: &str) -> &'a [Cell] {
     live.by_session(session_id).map_or(&[], ChildThread::rows)
 }
 
+/// Opens or closes `cell`, or call `call` under its node row.
+fn toggle(cell: &mut Cell, call: Option<usize>) {
+    match call {
+        Some(call) => {
+            let open = cell
+                .node_calls()
+                .get(call)
+                .is_some_and(|call| call.expanded);
+            cell.set_call_expanded(call, !open);
+        }
+        None => cell.toggle(),
+    }
+}
+
 enum Thread {
     Root,
     Child(Box<ChildView>),
@@ -435,8 +521,12 @@ enum Jump {
     Match {
         forward: bool,
     },
-    /// Scroll just far enough to show the first line of row `n`.
-    Reveal(usize),
+    /// Scroll just far enough to show the first line of row `row`, or
+    /// the line of call `call` under it.
+    Reveal {
+        row: usize,
+        call: Option<usize>,
+    },
 }
 
 /// A run of the text and where it starts: the lines of one root cell
@@ -446,6 +536,9 @@ struct Piece {
     cell: Option<usize>,
     start: usize,
     lines: Arc<[Line<'static>]>,
+    /// The line each call under an open node row starts on, from the
+    /// piece's first.
+    calls: Vec<usize>,
     /// Whether the lines are a user's, which the view tints.
     prompt: bool,
 }
@@ -466,6 +559,7 @@ impl PagerText {
                 cell: None,
                 start: 0,
                 lines: lines.into(),
+                calls: Vec::new(),
                 prompt: false,
             }],
         }
@@ -506,18 +600,29 @@ impl PagerText {
             .map(|piece| piece.start)
     }
 
-    /// The cell or row whose lines hold line `index`.
-    fn cell_at(&self, index: usize) -> Option<usize> {
+    /// The cell or row whose lines hold line `index` and, when the line
+    /// is a call's under an open node row, that call.
+    fn row_at(&self, index: usize) -> Option<(usize, Option<usize>)> {
         let at = self
             .pieces
             .partition_point(|piece| piece.start <= index)
             .checked_sub(1)?;
         let piece = &self.pieces[at];
-        if index - piece.start < piece.lines.len() {
-            piece.cell
-        } else {
-            None
+        let offset = index - piece.start;
+        if offset >= piece.lines.len() {
+            return None;
         }
+        let call = piece
+            .calls
+            .partition_point(|&start| start <= offset)
+            .checked_sub(1);
+        Some((piece.cell?, call))
+    }
+
+    /// The line call `call` under row `cell` is drawn on.
+    fn call_start(&self, cell: usize, call: usize) -> Option<usize> {
+        let piece = self.pieces.iter().find(|piece| piece.cell == Some(cell))?;
+        Some(piece.start + piece.calls.get(call)?)
     }
 }
 
@@ -695,58 +800,58 @@ impl Pager {
     }
 
     /// Moves the focus to the next foldable row of the child on show, or
-    /// the previous one; from no focus, to the first or the last.
+    /// call under an open node row, or the previous one; from no focus,
+    /// to the first or the last.
     pub(super) fn step_focus(&mut self, live: &ChildLive, forward: bool) {
         let Thread::Child(view) = &mut self.thread else {
             return;
         };
         let cells = live_rows(live, &view.session_id);
         view.merge(cells);
-        let foldable: Vec<usize> = (0..view.rows.len())
-            .filter(|&index| {
-                view.cell(view.rows[index], cells)
-                    .is_some_and(Cell::collapsible)
-            })
-            .collect();
-        let at = view.focused_row(cells);
+        let targets = view.targets(cells);
+        let at = view.focused(cells);
         let target = match (at, forward) {
-            (None, true) => foldable.first().copied(),
-            (None, false) => foldable.last().copied(),
-            (Some(at), true) => foldable
+            (None, true) => targets.first().copied(),
+            (None, false) => targets.last().copied(),
+            (Some(at), true) => targets
                 .iter()
                 .copied()
-                .find(|&index| index > at)
+                .find(|&target| target > at)
                 .or(Some(at)),
-            (Some(at), false) => foldable
+            (Some(at), false) => targets
                 .iter()
                 .copied()
                 .rev()
-                .find(|&index| index < at)
+                .find(|&target| target < at)
                 .or(Some(at)),
         };
-        let Some(target) = target else {
+        let Some((row, call)) = target else {
             return;
         };
-        view.focus = view.keys(cells).swap_remove(target);
-        self.jump = Some(Jump::Reveal(target));
+        view.focus = view.key_of(cells, row, call);
+        self.jump = Some(Jump::Reveal { row, call });
         self.laid_out = None;
     }
 
-    /// Opens or closes the focused row of the child on show.
+    /// Opens or closes the focused row of the child on show, or the
+    /// focused call under a node row.
     pub(super) fn toggle_focused(&mut self, live: &mut ChildLive) {
         let Thread::Child(view) = &mut self.thread else {
             return;
         };
-        view.merge(live_rows(live, &view.session_id));
-        let Some(focus) = view.focused_row(live_rows(live, &view.session_id)) else {
+        let rows = live_rows(live, &view.session_id);
+        view.merge(rows);
+        let Some((at, call)) = view.focused(rows) else {
             return;
         };
-        let focus = view.rows[focus];
+        // A call's focus whose node row was folded falls back to the row.
+        view.focus = view.key_of(rows, at, call);
+        let row = view.rows[at];
         let cells = live
             .by_session_mut(&view.session_id)
             .map_or(&mut [][..], ChildThread::rows_mut);
-        if let Some(cell) = view.cell_mut(focus, cells) {
-            cell.toggle();
+        if let Some(cell) = view.cell_mut(row, cells) {
+            toggle(cell, call);
             self.laid_out = None;
         }
     }
@@ -762,15 +867,15 @@ impl Pager {
     }
 
     /// A left click at `column`, `row` of a pager drawn over `area`: on a
-    /// foldable row of the child on show, focuses it and opens or closes
-    /// it.
+    /// foldable row of the child on show, or a call under an open node
+    /// row, focuses it and opens or closes it.
     pub(super) fn click(&mut self, live: &mut ChildLive, column: u16, row: u16, area: Rect) {
         let body = text_area(area);
         if !body.contains(Position::new(column, row)) {
             return;
         }
         let line = self.top + usize::from(row - body.y);
-        let Some(index) = self.drawn.as_ref().and_then(|text| text.cell_at(line)) else {
+        let Some((index, call)) = self.drawn.as_ref().and_then(|text| text.row_at(line)) else {
             return;
         };
         let Thread::Child(view) = &mut self.thread else {
@@ -779,16 +884,14 @@ impl Pager {
         let Some(&clicked) = view.rows.get(index) else {
             return;
         };
-        let key = view
-            .keys(live_rows(live, &view.session_id))
-            .swap_remove(index);
+        let key = view.key_of(live_rows(live, &view.session_id), index, call);
         let cells = live
             .by_session_mut(&view.session_id)
             .map_or(&mut [][..], ChildThread::rows_mut);
         if let Some(cell) = view.cell_mut(clicked, cells)
             && cell.collapsible()
         {
-            cell.toggle();
+            toggle(cell, call);
             view.focus = key;
             self.laid_out = None;
         }
@@ -1055,9 +1158,10 @@ impl Pager {
     }
 
     /// With a find under way over a child's thread, opens the folded row
-    /// whose output holds the next match when that comes before the next
-    /// match already on show, so the find lands inside it. Returns whether
-    /// a row was opened.
+    /// or node call whose output holds the next match when that comes
+    /// before the next match already on show, so the find lands inside
+    /// it; a folded node row opens on the call holding it. Returns
+    /// whether anything was opened.
     fn open_folded_match(&mut self, text: &PagerText, live: &mut ChildLive) -> bool {
         let Some(Jump::Match { forward }) = self.jump else {
             return false;
@@ -1080,35 +1184,65 @@ impl Pager {
             return false;
         };
         let cells = live_rows(live, &view.session_id);
-        let folded = view
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|&(_, &row)| {
-                view.cell(row, cells).is_some_and(|cell| {
-                    cell.collapsible()
-                        && !cell.expanded()
-                        && cell
-                            .copied_output()
-                            .is_some_and(|output| output.text.to_lowercase().contains(&needle))
-                })
-            })
-            .filter_map(|(index, &row)| Some((distance(text.cell_start(index)?), row)))
-            .filter(|&(away, _)| shown.is_none_or(|shown| away < shown))
-            .min_by_key(|&(away, _)| away);
-        let Some((_, row)) = folded else {
+        let holds_match = |call: &FoldedCall| {
+            render::plain_text(call.tail.full.text())
+                .to_lowercase()
+                .contains(&needle)
+        };
+        let mut folded = Vec::new();
+        for (index, &row) in view.rows.iter().enumerate() {
+            let Some(cell) = view.cell(row, cells).filter(|cell| cell.collapsible()) else {
+                continue;
+            };
+            if !cell.expanded() {
+                let holds = cell
+                    .copied_output()
+                    .is_some_and(|output| output.text.to_lowercase().contains(&needle));
+                if holds && let Some(line) = text.cell_start(index) {
+                    folded.push((distance(line), row, None));
+                }
+                continue;
+            }
+            for (call, held) in cell.node_calls().iter().enumerate() {
+                if !held.expanded
+                    && holds_match(held)
+                    && let Some(line) = text.call_start(index, call)
+                {
+                    folded.push((distance(line), row, Some(call)));
+                }
+            }
+        }
+        let Some((_, row, call)) = folded
+            .into_iter()
+            .filter(|&(away, _, _)| shown.is_none_or(|shown| away < shown))
+            .min_by_key(|&(away, _, _)| away)
+        else {
             return false;
         };
         let cells = live
             .by_session_mut(&view.session_id)
             .map_or(&mut [][..], ChildThread::rows_mut);
-        match view.cell_mut(row, cells) {
-            Some(cell) => {
-                cell.set_expanded(true);
-                true
+        let Some(cell) = view.cell_mut(row, cells) else {
+            return false;
+        };
+        let call = call.or_else(|| {
+            cell.set_expanded(true);
+            let mut holding = cell
+                .node_calls()
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| holds_match(call))
+                .map(|(index, _)| index);
+            if forward {
+                holding.next()
+            } else {
+                holding.next_back()
             }
-            None => false,
+        });
+        if let Some(call) = call {
+            cell.set_call_expanded(call, true);
         }
+        true
     }
 
     /// A highlighted match the new text no longer has on its line is
@@ -1161,7 +1295,7 @@ impl Pager {
                     .by_session_mut(&view.session_id)
                     .map_or(&mut [][..], ChildThread::rows_mut);
                 view.merge(live);
-                let focused = view.focused_row(live);
+                let focused = view.focused(live);
                 let entries = view.entries.as_deref().unwrap_or_default();
                 view.layouts.resize_with(entries.len(), || None);
                 let mut total = head.len();
@@ -1169,6 +1303,7 @@ impl Pager {
                     cell: None,
                     start: 0,
                     lines: head.into(),
+                    calls: Vec::new(),
                     prompt: false,
                 }];
                 for (index, &row) in view.rows.iter().enumerate() {
@@ -1179,10 +1314,10 @@ impl Pager {
                                 && matches!(entries[at], ChildEntry::User(_))
                         }
                     };
-                    let mut lines = match row {
-                        ChildRow::Live(at) => live[at].thread_lines(width, renderer),
+                    let ThreadRow { mut lines, calls } = match row {
+                        ChildRow::Live(at) => live[at].thread_row(width, renderer),
                         ChildRow::Disk(at) => match view.recorded[at].as_mut() {
-                            Some(cell) => cell.thread_lines(width, renderer),
+                            Some(cell) => cell.thread_row(width, renderer),
                             None => {
                                 let entry = &entries[at];
                                 let hash = entry_hash(entry);
@@ -1201,14 +1336,19 @@ impl Pager {
                                         self.entry_layouts += 1;
                                     }
                                 }
-                                slot.as_ref()
-                                    .map_or_else(Vec::new, |layout| layout.lines.clone())
+                                ThreadRow::of(
+                                    slot.as_ref()
+                                        .map_or_else(Vec::new, |layout| layout.lines.clone()),
+                                )
                             }
                         },
                     };
-                    if focused == Some(index)
-                        && let Some(header) = lines.first_mut()
-                    {
+                    let focused_line = match focused {
+                        Some((at, None)) if at == index => Some(0),
+                        Some((at, Some(call))) if at == index => calls.get(call).copied(),
+                        _ => None,
+                    };
+                    if let Some(header) = focused_line.and_then(|line| lines.get_mut(line)) {
                         *header = header.clone().patch_style(REVERSED);
                     }
                     total += 1;
@@ -1217,6 +1357,7 @@ impl Pager {
                         cell: Some(index),
                         start: total,
                         lines: lines.into(),
+                        calls,
                         prompt,
                     });
                     total += rows;
@@ -1265,6 +1406,7 @@ impl Pager {
                 cell: Some(index),
                 start: total,
                 lines: Arc::clone(&lines),
+                calls: Vec::new(),
                 prompt: matches!(cell, Cell::User { .. }),
             });
             total += lines.len();
@@ -1296,8 +1438,12 @@ impl Pager {
                 self.top = text.cell_start(cell).unwrap_or(last_top);
                 self.follow = false;
             }
-            Some(Jump::Reveal(cell)) => {
-                if let Some(line) = text.cell_start(cell) {
+            Some(Jump::Reveal { row, call }) => {
+                let line = match call {
+                    Some(call) => text.call_start(row, call),
+                    None => text.cell_start(row),
+                };
+                if let Some(line) = line {
                     if line < self.top {
                         self.top = line;
                     } else if line >= self.top + self.page {
@@ -2369,10 +2515,10 @@ mod tests {
         assert!(!frame.contains("done"), "{frame}");
     }
 
-    /// A graph child shows a row per node in start order, its calls
-    /// folded under it; a saved call a node holds is not shown again.
-    #[test]
-    fn a_graph_child_shows_a_row_per_node_with_its_calls() {
+    /// The planner's live rows: node `plan`, whose calls `call-p1` and
+    /// `call-p2` ended ok printing `read Cargo.toml` and `3 matches`,
+    /// then node `build`, which failed.
+    fn planner_live() -> ChildLive {
         let now = Instant::now();
         let mut live = ChildLive::default();
         live.agent_started(
@@ -2436,6 +2582,12 @@ mod tests {
             },
             now,
         );
+        live
+    }
+
+    /// The planner's thread over its saved session, which holds
+    /// `call-p1`.
+    fn planner_pager() -> Pager {
         let mut pager = Pager::child(
             "planner-b2".to_string(),
             "planner".to_string(),
@@ -2454,21 +2606,157 @@ mod tests {
                 },
             ]),
         );
+        pager
+    }
+
+    /// A graph child shows a row per node in start order, a folded line
+    /// per call under it; a saved call a node holds is not shown again.
+    #[test]
+    fn a_graph_child_shows_a_row_per_node_with_its_calls() {
+        let mut live = planner_live();
+        let mut pager = planner_pager();
         let mut cells = Vec::new();
         let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
         insta::assert_snapshot!("pager_child_graph_80x24", &frame);
         let plan = frame.find("node plan").expect("a plan row");
         let build = frame.find("node build").expect("a build row");
         assert!(plan < build, "{frame}");
-        assert!(frame.contains("read Cargo.toml"), "{frame}");
-        assert!(frame.contains("3 matches"), "{frame}");
+        assert!(frame.contains("\u{25B8} fs_read()  0s  ok"), "{frame}");
+        assert!(frame.contains("\u{25B8} fs_grep()  0s  ok"), "{frame}");
+        assert!(!frame.contains("read Cargo.toml"), "{frame}");
+        assert!(!frame.contains("3 matches"), "{frame}");
         assert!(frame.contains("failed: exit 3"), "{frame}");
-        assert!(
-            !frame.contains("fs_read("),
+        assert_eq!(
+            frame.matches("fs_read(").count(),
+            1,
             "a node's call shows twice: {frame}"
         );
         let frame = draw_live(&mut pager, &mut cells, &mut live, 40, 12);
         insta::assert_snapshot!("pager_child_graph_40x12", &frame);
+    }
+
+    /// The line of the frame that holds `needle`.
+    fn line_of<'a>(frame: &'a str, needle: &str) -> &'a str {
+        frame
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle} line: {frame}"))
+    }
+
+    /// Ctrl+Down steps from an open node row onto each call under it,
+    /// and Enter opens and closes the focused call alone; a call of a
+    /// folded node row takes no focus.
+    #[test]
+    fn the_focus_steps_through_a_nodes_calls_and_enter_folds_one() {
+        let mut cells = Vec::new();
+        let mut live = planner_live();
+        let mut pager = planner_pager();
+        draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        pager.step_focus(&live, true);
+        pager.step_focus(&live, true);
+        pager.toggle_focused(&mut live);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(frame.contains("\u{25BE} fs_read()"), "{frame}");
+        assert!(frame.contains("read Cargo.toml"), "{frame}");
+        assert!(!frame.contains("3 matches"), "{frame}");
+        assert!(frame.contains("\u{25BE} node plan"), "{frame}");
+        let terminal = draw_terminal(
+            &mut pager,
+            None,
+            &mut cells,
+            &mut live,
+            &mut renderer(),
+            80,
+            24,
+        );
+        let buffer = terminal.backend().buffer();
+        let reversed = |needle: &str| {
+            let y = (0..buffer.area.height)
+                .find(|&y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains(needle)
+                })
+                .unwrap_or_else(|| panic!("no {needle} row"));
+            buffer[(2, y)].modifier.contains(Modifier::REVERSED)
+        };
+        assert!(reversed("fs_read("), "the focused call is not highlighted");
+        assert!(!reversed("node plan"), "its node row is highlighted too");
+
+        pager.step_focus(&live, true);
+        pager.toggle_focused(&mut live);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(frame.contains("3 matches"), "{frame}");
+        pager.toggle_focused(&mut live);
+        pager.step_focus(&live, false);
+        pager.toggle_focused(&mut live);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(!frame.contains("read Cargo.toml"), "{frame}");
+        assert!(!frame.contains("3 matches"), "{frame}");
+
+        pager.step_focus(&live, false);
+        pager.toggle_focused(&mut live);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(frame.contains("\u{25B8} node plan"), "{frame}");
+        assert!(!frame.contains("fs_grep("), "{frame}");
+        pager.step_focus(&live, true);
+        pager.toggle_focused(&mut live);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(
+            line_of(&frame, "node build").contains('\u{25B8}'),
+            "the step past a folded node row missed the next row: {frame}"
+        );
+    }
+
+    /// A click on a call's line under an open node row opens that call,
+    /// and a second click closes it; the node row stays open.
+    #[test]
+    fn a_click_on_a_nodes_call_opens_that_call() {
+        let mut cells = Vec::new();
+        let mut live = planner_live();
+        let mut pager = planner_pager();
+        let area = Rect::new(0, 0, 80, 24);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        let y = |frame: &str, needle: &str| {
+            u16::try_from(
+                frame
+                    .lines()
+                    .position(|line| line.contains(needle))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        pager.click(&mut live, 6, y(&frame, "fs_grep("), area);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(frame.contains("3 matches"), "{frame}");
+        assert!(!frame.contains("read Cargo.toml"), "{frame}");
+        assert!(frame.contains("\u{25BE} node plan"), "{frame}");
+
+        pager.click(&mut live, 6, y(&frame, "3 matches"), area);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(!frame.contains("3 matches"), "{frame}");
+        assert!(frame.contains("\u{25BE} node plan"), "{frame}");
+    }
+
+    /// A find whose match is in a folded call under an open node row
+    /// opens that call alone and lands on the match.
+    #[test]
+    fn a_find_opens_the_folded_node_call_holding_the_match() {
+        let mut cells = Vec::new();
+        let mut live = planner_live();
+        let mut pager = planner_pager();
+        draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        pager.open_find();
+        for c in "3 MATCHES".chars() {
+            pager.find_char(c);
+        }
+        pager.submit_find();
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(frame.contains("3 matches"), "{frame}");
+        assert!(!frame.contains("read Cargo.toml"), "{frame}");
+        assert!(!pager.missed, "{frame}");
+        assert!(pager.matched.is_some(), "{frame}");
     }
 
     /// Calls with no id inside a node are shown once, folded under it:
@@ -2545,13 +2833,12 @@ mod tests {
         );
         deliver(&mut pager, "planner-b2", Ok(entries));
         let frame = draw_live(&mut pager, &mut Vec::new(), &mut live, 80, 24);
-        assert!(!frame.contains("fs_read("), "{frame}");
         assert!(!frame.contains("done"), "{frame}");
-        let call_lines = frame
-            .lines()
-            .filter(|line| line.trim_matches('"').trim_start().starts_with("fs_read"))
-            .count();
-        assert_eq!(call_lines, 2, "{frame}");
+        assert_eq!(frame.matches("fs_read(").count(), 2, "{frame}");
+        for path in ["a.rs", "b.rs"] {
+            let call = format!("\u{25B8} fs_read({{\"path\":\"{path}\"}})");
+            assert!(frame.contains(&call), "{frame}");
+        }
     }
 
     /// Under NO_COLOR a child's tool rows keep their text and lose every
