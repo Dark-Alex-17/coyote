@@ -56,7 +56,7 @@ Status lives in frontmatter — there are no lifecycle directories. `status: com
 
 Append-only. Each entry is an H2: `## YYYY-MM-DD — <short label>` (`created`, `started`, `implemented`, `diverged`, `completed`, ...). Body is 1-3 sentences of prose; structured data lives in markdown links (branch URLs, commit SHAs, PR links). Never rewrite an old entry — add a new one.
 
-Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`.
+Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`, `retro-declined` and `retro-ran` (the design retrospective's declines and its once-per-run record).
 
 ## Numbering
 

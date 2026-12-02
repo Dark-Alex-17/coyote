@@ -814,7 +814,7 @@ these substitutions:
 - Step 5 (checks green) also gates STARTING the next group: do not fork group N+1 until group N's
   PR checks are green.
 - Step 2 tags each decline it records in the PLAN file with the group:
-  `retro-declined (g<N>): <item> -- <reason>`, so each group's PR body lists its own.
+  `retro-declined: (g<N>) <item> -- <reason>`, so each group's PR body lists its own.
 - Steps 6-9 run once, at the end: create follow-up tasks from ALL groups' rollups and append each
   created TASK id to the group PR body it belongs to; set the PLAN `status: implemented` with
   EVERY group PR link; the final report lists every group's draft PR URL in stack order.

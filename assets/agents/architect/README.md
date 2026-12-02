@@ -189,6 +189,9 @@ model (the Problem/Approach summary, acceptance verdicts):
 Both fail open to the manual path they replace: a non-zero return or a `NOTE` leaves the
 architect exactly where the prose would have had it, and says what to fix.
 
+The PR's `## Design retrospective` section is written by hand: `collect_ledger_lines` does not
+collect it, and a `retro-declined` line only ends the ledger block above it.
+
 ## Autonomy
 
 Fully autonomous end-to-end by default — it halts only for genuine blockers: scope-changing

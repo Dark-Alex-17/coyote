@@ -302,6 +302,11 @@ fn architect_runs_the_retrospective_before_the_hygiene_pass() {
         "under multi the refactor task waits on the implementation tasks and the hygiene task on \
          the refactor task, never the two on each other"
     );
+    assert!(
+        text.contains("`retro-declined: (g<N>) <item> -- <reason>`")
+            && !text.contains("`retro-declined (g<N>):"),
+        "a group's decline keeps the retro-declined: label first, the group tag after it"
+    );
     let hygiene = section(&text, ARCHITECT_HYGIENE, ARCHITECT_ROLLUP);
     assert!(
         hygiene.contains("`TASK-NNN-run-refactor`"),
@@ -462,6 +467,7 @@ fn retrospective_docs_describe_follow_ups_first() {
             "default to follow-ups, small and safe ones become one refactor task with a single review",
             "gauntlet (reverted to a follow-up if it blocks), each decline is logged with a reason",
             "Refactor items default to follow-ups; small and safe ones become one refactor task reviewed once and reverted if it blocks",
+            "The PR's `## Design retrospective` section is written by hand: `collect_ledger_lines` does not",
         ],
     );
     assert!(
