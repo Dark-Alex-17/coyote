@@ -54,6 +54,19 @@ fn section<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
     &text[from..to]
 }
 
+const SISYPHUS_RETRO: &str = "### Design retrospective (after a large body of work)";
+const SISYPHUS_RETRO_END: &str = "### Continuous improvement (whetstone)";
+const ARCHITECT_RETRO: &str = "2. **Run-closing design retrospective.**";
+const ARCHITECT_HYGIENE: &str = "3. **Run-closing hygiene pass.**";
+const ARCHITECT_ROLLUP: &str = "4. **Roll up follow-ups";
+
+fn assert_anchors(rel: &str, anchors: &[&str]) {
+    let text = agent_file(rel);
+    for anchor in anchors {
+        assert!(text.contains(anchor), "{rel} lost anchor {anchor:?}");
+    }
+}
+
 #[test]
 fn design_retrospective_agent_ships_read_only_with_explore_as_its_only_child() {
     for file in ["config.yaml", "instructions.md", "README.md", "tools.sh"] {
@@ -231,11 +244,7 @@ fn both_orchestrators_can_spawn_the_design_retrospective() {
 #[test]
 fn sisyphus_runs_the_retrospective_in_both_cadences_before_whetstone() {
     let text = agent_file("sisyphus/instructions.md");
-    let retro = section(
-        &text,
-        "### Design retrospective (after a large body of work)",
-        "### Continuous improvement (whetstone)",
-    );
+    let retro = section(&text, SISYPHUS_RETRO, SISYPHUS_RETRO_END);
     assert!(
         !retro.contains("<!-- when:") && !retro.contains("<!-- end -->"),
         "the design retrospective section must sit outside every conditional block"
@@ -267,11 +276,7 @@ fn sisyphus_runs_the_retrospective_in_both_cadences_before_whetstone() {
 #[test]
 fn architect_runs_the_retrospective_before_the_hygiene_pass() {
     let text = agent_file("architect/instructions.md");
-    let retro = section(
-        &text,
-        "2. **Run-closing design retrospective.**",
-        "3. **Run-closing hygiene pass.**",
-    );
+    let retro = section(&text, ARCHITECT_RETRO, ARCHITECT_HYGIENE);
     for anchor in [
         "`TASK-NNN-run-refactor`",
         "agent__spawn --agent design-retrospective",
@@ -293,11 +298,7 @@ fn architect_runs_the_retrospective_before_the_hygiene_pass() {
         "under multi the refactor task waits on the implementation tasks and the hygiene task on \
          the refactor task, never the two on each other"
     );
-    let hygiene = section(
-        &text,
-        "3. **Run-closing hygiene pass.**",
-        "4. **Roll up follow-ups",
-    );
+    let hygiene = section(&text, ARCHITECT_HYGIENE, ARCHITECT_ROLLUP);
     assert!(
         hygiene.contains("`TASK-NNN-run-refactor`"),
         "the hygiene task must also be blocked by the refactor task"
@@ -314,11 +315,7 @@ fn architect_runs_the_retrospective_before_the_hygiene_pass() {
 #[test]
 fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
     let text = agent_file("sisyphus/instructions.md");
-    let retro = section(
-        &text,
-        "### Design retrospective (after a large body of work)",
-        "### Continuous improvement (whetstone)",
-    );
+    let retro = section(&text, SISYPHUS_RETRO, SISYPHUS_RETRO_END);
     for anchor in [
         "FOLLOW-UPS by default",
         "you judge small and safe",
@@ -333,7 +330,7 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
     ] {
         assert!(
             retro.contains(anchor),
-            "sisyphus design retrospective section lacks anchor {anchor:?}"
+            "sisyphus design retrospective section lost anchor {anchor:?}"
         );
     }
     for stale in [
@@ -353,11 +350,7 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
 #[test]
 fn architect_never_loops_a_passing_run_on_retrospective_items() {
     let text = agent_file("architect/instructions.md");
-    let retro = section(
-        &text,
-        "2. **Run-closing design retrospective.**",
-        "3. **Run-closing hygiene pass.**",
-    );
+    let retro = section(&text, ARCHITECT_RETRO, ARCHITECT_HYGIENE);
     for anchor in [
         "follow-ups by default",
         "you judge small and safe",
@@ -372,14 +365,10 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
     ] {
         assert!(
             retro.contains(anchor),
-            "architect design retrospective step lacks anchor {anchor:?}"
+            "architect design retrospective step lost anchor {anchor:?}"
         );
     }
-    let hygiene = section(
-        &text,
-        "3. **Run-closing hygiene pass.**",
-        "4. **Roll up follow-ups",
-    );
+    let hygiene = section(&text, ARCHITECT_HYGIENE, ARCHITECT_ROLLUP);
     assert!(
         hygiene.contains("step 2 turned it into a follow-up"),
         "a refactor task reverted to a follow-up must not keep the hygiene task blocked"
@@ -389,7 +378,7 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
         "the hygiene task's log must carry the retrospective follow-ups to the rollup"
     );
     for stale in [
-        "exactly like",
+        "Implement it exactly like",
         "route findings per the Phase E rules",
         "**Size**",
         "in the PLAN file next to the",
@@ -441,7 +430,7 @@ fn design_retrospective_readme_describes_follow_ups_first() {
     ] {
         assert!(
             callers.contains(anchor),
-            "design-retrospective README lacks anchor {anchor:?}"
+            "design-retrospective README lost anchor {anchor:?}"
         );
     }
     assert!(
@@ -455,6 +444,36 @@ fn design_retrospective_readme_describes_follow_ups_first() {
     assert!(
         !text.contains("implements the adopted ones itself"),
         "design-retrospective README still says the caller implements the adopted items itself"
+    );
+}
+
+/// The orchestrators' READMEs and the agent's own description state the same
+/// follow-ups-first rule as the prompts.
+#[test]
+fn retrospective_docs_describe_follow_ups_first() {
+    assert_anchors(
+        "architect/README.md",
+        &[
+            "design retrospective (items default<br/>to follow-ups; small safe ones become one<br/>refactor task)",
+            "default to follow-ups, small and safe ones become one refactor task with a single review",
+            "gauntlet (reverted to a follow-up if it blocks), each decline is logged with a reason",
+            "Refactor items default to follow-ups; small and safe ones become one refactor task reviewed once and reverted if it blocks",
+        ],
+    );
+    assert!(
+        !agent_file("architect/README.md").contains("task when items are adopted"),
+        "the architect README flowchart still frames adoption as the retrospective's outcome"
+    );
+    assert_anchors(
+        "sisyphus/README.md",
+        &[
+            "they become follow-ups by default",
+            "one fresh review gauntlet with no fix rounds (reverting the refactor if that blocks)",
+        ],
+    );
+    assert_anchors(
+        "design-retrospective/config.yaml",
+        &["the caller records them as follow-ups by default and adopts only small and safe ones in the run"],
     );
 }
 
