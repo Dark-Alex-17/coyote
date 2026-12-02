@@ -177,14 +177,19 @@ this run", and fix-loop instructions name them as pre-existing.
 The baseline is only taken from a tree known to be untouched, and it is
 stored so a later run on the same commit reuses it:
 
-- The record lives at
-  `$(git rev-parse --git-common-dir)/coyote-baselines/tests-<key>.json`,
-  shared by every linked worktree of the repository, where the
+- The record lives at `<cache>/<repo-id>/coyote-baselines/tests-<key>.json`,
+  outside the repository. `<cache>` is `COYOTE_CACHE_DIR` when set, else
+  `${XDG_CACHE_HOME:-~/.cache}/coyote` (`%LOCALAPPDATA%\coyote` on Windows
+  without `XDG_CACHE_HOME`), and `<repo-id>` is the first 16 hex characters
+  of the sha256 of the real path of `git rev-parse --git-common-dir` plus
+  the repository's directory name, so every linked worktree of the
+  repository shares it (`.shared/cache_root.py`). The
   key is the first 16 hex characters of the sha256 of the HEAD commit, the
   directory relative to the work tree root (`.` for the root) and the test
   command as the gate runs it (after the `--no-fail-fast` rewrite), one per
   line. Only green and red runs are stored, and an existing
-  record is never replaced. Records an older version kept under
+  record is never replaced. Records older versions kept under
+  `$(git rev-parse --git-common-dir)/coyote-baselines` and
   `$(git rev-parse --git-path coyote-baselines)` are still read, never
   written.
 - A stored record is reused whether or not the tree has changed since; the
@@ -274,7 +279,7 @@ the untouched tree and the whole test command every lap.
   reused. Under `build_lock` the job is only started after `verify_tests` has
   run the lap's selected commands, so it never holds the lock ahead of them.
   The job keeps its state in
-  `$(git rev-parse --git-common-dir)/coyote-baselines/jobs/<key>/status.json`
+  `<cache>/<repo-id>/coyote-baselines/jobs/<key>/status.json`
   and writes its record where `full` runs do.
   The job needs process groups; without them (Windows) no job starts and the
   round tier runs the lazy baseline, reported as `Baseline mode: lazy (...)`.
@@ -301,7 +306,9 @@ the untouched tree and the whole test command every lap.
   full test command instead. If that fails too, it is judged as an ordinary
   red run.
 - Each lap writes a round verification record for the worktree tree under
-  `$(git rev-parse --git-common-dir)/coyote-verification/` (see below), and
+  `<cache>/<repo-id>/coyote-verification/` (see below; records older
+  versions wrote under `$(git rev-parse --git-common-dir)/coyote-verification/`
+  are still read), and
   the report always ends with `Baseline mode: <mode>`: `background`,
   `reused`, `lazy` or `none`, with ` (pending)` while the job still runs or
   ` (deferred: build_lock)` when it waits for the lock.
@@ -338,11 +345,13 @@ base to compare a red suite with), and `infra_failure` that nothing else was
 red but a step the `build_lock` wrapper could not run, even once retried.
 
 Each base suite run gets its own 0700 worktree under
-`coyote-baselines/worktrees/` and never sees the agent's `LLM_AGENT_VAR_*`
+`<cache>/<repo-id>/coyote-baselines/worktrees/` and never sees the agent's `LLM_AGENT_VAR_*`
 variables (neither does any gate command run through `run_gate_until`). A
 job counts as alive only while its pid exists and its heartbeat is under
 five minutes old; a lazy re-run at the base takes the same job claim, and a
-run whose worktree vanished stores no record. `base_suite.py cancel --root
+run whose worktree vanished stores no record. The sweep before each start
+also removes the worktrees ended jobs of older versions left under
+`$(git rev-parse --git-common-dir)/coyote-baselines/worktrees/`. `base_suite.py cancel --root
 DIR` kills every live job started from DIR's worktree and removes its
 worktree; step-runner calls it before its own gates.
 

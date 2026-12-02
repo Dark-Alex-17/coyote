@@ -18,6 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
@@ -32,7 +33,7 @@ const CACHE: &str = r#"{"type":"unknown","build":"","test":"","check":"","lint":
 
 /// Every variable the coder scripts read, cleared so the host's own run
 /// cannot leak into a pin.
-const CLEARED: [&str; 21] = [
+const CLEARED: [&str; 23] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -54,7 +55,20 @@ const CLEARED: [&str; 21] = [
     "LLM_AGENT_VAR_BASELINE_FLOOR",
     "LLM_AGENT_VAR_VERIFY_TIER",
     "LLM_AGENT_VAR_BASE_ENV",
+    "COYOTE_CACHE_DIR",
+    "XDG_CACHE_HOME",
 ];
+
+/// The user cache root every script spawned here keeps its records under:
+/// one temp dir for this test process, so no pin touches the real cache.
+fn test_cache_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("coyote-tiers-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
 
 /// The first bash on PATH outside System32, whose bash is the WSL launcher.
 /// Keep in step with the System32 rule in .shared/base_suite.py, src/testing.rs
@@ -94,8 +108,14 @@ struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let jobs = self.0.join("proj/.git/coyote-baselines/jobs");
-        for entry in fs::read_dir(jobs).into_iter().flatten().flatten() {
+        let proj = self.0.join("proj");
+        let store = if proj.join(".git").exists() {
+            cache_store(&proj, "coyote-baselines")
+        } else {
+            None
+        };
+        let jobs = store.as_ref().map(|s| s.join("jobs"));
+        for entry in jobs.into_iter().flat_map(fs::read_dir).flatten().flatten() {
             let Ok(text) = fs::read_to_string(entry.path().join("status.json")) else {
                 continue;
             };
@@ -112,6 +132,9 @@ impl Drop for TempDirGuard {
             }
         }
         let _ = fs::remove_dir_all(&self.0);
+        if let Some(repo) = store.as_ref().and_then(|s| s.parent()) {
+            let _ = fs::remove_dir_all(repo);
+        }
     }
 }
 
@@ -228,6 +251,7 @@ fn scrubbed(program: &Path) -> Command {
     for name in CLEARED {
         cmd.env_remove(name);
     }
+    cmd.env("COYOTE_CACHE_DIR", test_cache_root());
     cmd
 }
 
@@ -335,8 +359,30 @@ fn lap_state(dir: &Path, baseline: &Value, targeted: &[&str], impacted: &[&str])
     state
 }
 
+/// The directory the scripts keep `kind` records in for the repository
+/// holding `dir`, as .shared/cache_root.py names it (creating it), or None
+/// when it cannot say.
+fn cache_store(dir: &Path, kind: &str) -> Option<PathBuf> {
+    let output = scrubbed(Path::new("python3"))
+        .arg(asset(".shared/cache_root.py"))
+        .args(["cache-root", path_str(dir), kind])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(PathBuf::from)
+}
+
 fn store(dir: &Path) -> PathBuf {
-    dir.join(".git/coyote-baselines")
+    cache_store(dir, "coyote-baselines").expect("cache_root.py names the baselines store")
+}
+
+fn verification_store(dir: &Path) -> PathBuf {
+    cache_store(dir, "coyote-verification").expect("cache_root.py names the verification store")
 }
 
 #[cfg(unix)]
@@ -1292,6 +1338,10 @@ fn round_base_worktrees_are_removed_and_swept_after_a_dead_job() {
     assert!(worktree.contains("coyote-base-"), "{worktree}");
     let worktrees = fs::canonicalize(store(&dir)).unwrap().join("worktrees");
     assert!(Path::new(&worktree).starts_with(&worktrees), "{worktree}");
+    assert!(
+        Path::new(&worktree).starts_with(fs::canonicalize(test_cache_root()).unwrap()),
+        "{worktree} is not under the cache root"
+    );
     assert!(!Path::new(&worktree).exists(), "{worktree} left behind");
     assert_eq!(worktree_count(&dir), 1);
 
@@ -1320,6 +1370,223 @@ fn round_base_worktrees_are_removed_and_swept_after_a_dead_job() {
     assert_eq!(str_field(&job_status(&dir, &key), "state"), "killed");
     assert!(!Path::new(&worktree).exists(), "{worktree} not swept");
     assert_eq!(worktree_count(&dir), 1);
+}
+
+/// The absolute common git dir of the repository holding `dir`.
+fn common_git_dir(dir: &Path) -> PathBuf {
+    fs::canonicalize(git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ))
+    .unwrap()
+}
+
+/// The entries of the common git dir of `dir` named `coyote-*`.
+fn coyote_dirs_in_git(dir: &Path) -> Vec<String> {
+    fs::read_dir(common_git_dir(dir))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("coyote-"))
+        .collect()
+}
+
+/// The names of the files in `dir`, sorted; none when it does not exist.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The repo id cache_root.py should give the repository of `dir`, computed
+/// here on its own: the first 16 hex digits of the sha256 of the real path
+/// of its common git dir, then `-` and the repository's directory name.
+fn expected_repo_id(dir: &Path, name: &str) -> String {
+    let common = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])",
+            common.as_str(),
+        ])
+        .output()
+        .expect("spawn python3");
+    format!("{}-{name}", String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// The baseline and the finalize record land in the cache root under the
+/// repository's id, in 0700 directories, and nothing appears in git.
+#[test]
+fn records_land_under_the_cache_root_and_never_in_git() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("cache-writes");
+    let dir = committed(&root.0);
+    let cache = root.0.join("cache");
+    let envs = [("COYOTE_CACHE_DIR", path_str(&cache)), ("TEST_CMD", "true")];
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    assert_eq!(str_field(&base, "baseline_status"), "green", "{base}");
+    let out = finalize(&dir, &envs);
+    assert_eq!(str_field(&out, "status"), "green", "{out}");
+
+    let repo = fs::canonicalize(&cache)
+        .unwrap()
+        .join(expected_repo_id(&dir, "proj"));
+    let verification = file_names(&repo.join("coyote-verification"));
+    assert!(
+        verification.len() == 1 && verification[0].ends_with("-finalize.json"),
+        "{verification:?} in {}",
+        repo.display()
+    );
+    let baselines = file_names(&repo.join("coyote-baselines"));
+    assert!(
+        baselines.len() == 1 && baselines[0].starts_with("tests-"),
+        "{baselines:?} in {}",
+        repo.display()
+    );
+    assert_eq!(coyote_dirs_in_git(&dir), Vec::<String>::new());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for private in [
+            repo.clone(),
+            repo.join("coyote-verification"),
+            repo.join("coyote-baselines"),
+        ] {
+            let mode = fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", private.display());
+        }
+    }
+}
+
+/// Records older runs wrote under the common git dir are still read where
+/// the cache root has none, and are not copied into it.
+#[test]
+fn records_left_in_the_common_git_dir_are_still_read() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("legacy-common");
+    let dir = committed(&root.0);
+    let cmd = "printf 'test known ... FAILED\\n'; exit 101";
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&first, "baseline_status"), "red", "{first}");
+    write_record(&dir, "round", &json!([result_item("test", "green")]));
+    let common = common_git_dir(&dir);
+    for kind in ["coyote-baselines", "coyote-verification"] {
+        let old = common.join(kind);
+        fs::create_dir_all(&old).unwrap();
+        let new = cache_store(&dir, kind).unwrap();
+        let names = file_names(&new);
+        assert_eq!(names.len(), 1, "{kind}: {names:?}");
+        fs::rename(new.join(&names[0]), old.join(&names[0])).unwrap();
+    }
+
+    let reused = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&reused, "baseline_status"), "red", "{reused}");
+    assert!(
+        str_field(&reused, "baseline_note").contains("reused"),
+        "{reused}"
+    );
+    let found = lookup_record(&dir, "round");
+    assert_eq!(found["status"], "green", "{found}");
+    assert!(
+        Path::new(str_field(&found, "path")).starts_with(common.join("coyote-verification")),
+        "{found}"
+    );
+    assert_eq!(file_names(&store(&dir)), Vec::<String>::new());
+    assert_eq!(file_names(&verification_store(&dir)), Vec::<String>::new());
+}
+
+/// Two linked worktrees of one repository share its store in the cache
+/// root; another repository gets its own.
+#[test]
+fn linked_worktrees_share_a_repo_id_and_repositories_do_not() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("repo-id");
+    let main = committed(&root.0);
+    let linked = root.0.join("linked");
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", path_str(&linked)],
+    );
+    let other_root = temp_dir("repo-id-other");
+    let other = committed(&other_root.0);
+
+    let shared = cache_store(&main, "coyote-verification").unwrap();
+    assert_eq!(cache_store(&linked, "coyote-verification").unwrap(), shared);
+    assert_eq!(
+        shared
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        expected_repo_id(&main, "proj")
+    );
+    let apart = cache_store(&other, "coyote-verification").unwrap();
+    assert_ne!(apart, shared);
+    assert_eq!(
+        apart
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        expected_repo_id(&other, "proj")
+    );
+    assert_eq!(
+        apart.parent().unwrap().parent(),
+        shared.parent().unwrap().parent()
+    );
+}
+
+/// A base worktree an older run left in the in-git store is removed by the
+/// sweep once its job has ended, and the job's status there is not rewritten.
+#[test]
+fn sweep_removes_base_worktrees_older_runs_left_in_git() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("legacy-sweep");
+    let dir = committed(&root.0);
+    let legacy = common_git_dir(&dir).join("coyote-baselines");
+    let worktree = legacy.join("worktrees").join("coyote-base-old");
+    fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+    git(
+        &dir,
+        &["worktree", "add", "-q", "--detach", path_str(&worktree)],
+    );
+    let job = legacy.join("jobs").join("0123456789abcdef");
+    fs::create_dir_all(&job).unwrap();
+    let status = json!({
+        "version": 1,
+        "key": "0123456789abcdef",
+        "state": "done",
+        "worktree": path_str(&worktree),
+    })
+    .to_string();
+    fs::write(job.join("status.json"), &status).unwrap();
+
+    let (code, swept) = shared_py("base_suite.py", &["sweep", "--root", path_str(&dir)]);
+    assert_eq!(code, Some(0), "{swept}");
+    assert!(!worktree.exists(), "{} not swept", worktree.display());
+    assert!(
+        !git(&dir, &["worktree", "list", "--porcelain"]).contains("coyote-base-old"),
+        "the old worktree is still registered"
+    );
+    assert_eq!(fs::read_to_string(job.join("status.json")).unwrap(), status);
 }
 
 /// Under build_lock the job starts only after the lap's selected commands,
@@ -1458,8 +1725,8 @@ fn round_selected_command_holding_the_build_lock_prefix_runs_under_it_once() {
     assert!(ran[1].contains("coyote-base-"), "{ran:?}");
 }
 
-/// A base record taken from a linked worktree is in the common git dir, so
-/// the main worktree reuses it.
+/// A base record taken from a linked worktree is in the store the whole
+/// repository shares, so the main worktree reuses it.
 #[test]
 fn round_record_from_a_linked_worktree_is_reused_by_the_main_one() {
     if tools_missing() {
@@ -1476,9 +1743,8 @@ fn round_record_from_a_linked_worktree_is_reused_by_the_main_one() {
     let out = run_script(BASELINE, &linked, &project_state(&linked), &envs);
     let key = str_field(&out, "baseline_key").to_string();
     settle_base(&linked, &out, "true");
-    let common = fs::canonicalize(main.join(".git"))
-        .unwrap()
-        .join("coyote-baselines");
+    let common = store(&main);
+    assert_eq!(store(&linked), common);
     assert!(
         common.join(format!("tests-{key}.json")).is_file(),
         "no record for {key} in {}",
@@ -2698,6 +2964,7 @@ fn full_tier_is_unchanged() {
         assert!(out.get("tests_tier").is_none(), "{out}");
         assert!(out.get("baseline_mode").is_none(), "{out}");
         assert!(!dir.join(".git/coyote-verification").exists());
+        assert_eq!(stored_records(&dir), 0);
         assert!(!store(&dir).join("jobs").exists());
         assert_eq!(fs::read_dir(store(&dir)).unwrap().count(), 1);
     }
@@ -3292,11 +3559,7 @@ fn base_run_stores_nothing_from_an_infra_failure() {
 
 /// How many verification records the store of `dir`'s repository holds.
 fn stored_records(dir: &Path) -> usize {
-    let common = git(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    fs::read_dir(Path::new(&common).join("coyote-verification"))
+    fs::read_dir(verification_store(dir))
         .map(|entries| entries.count())
         .unwrap_or(0)
 }
@@ -3775,11 +4038,7 @@ fn final_tier_adversary_reports_a_failed_record_lookup_as_missing() {
     let dir = committed(&root.0);
     let gated = worktree_tree(&dir);
     write_finalize(&dir, test_result("run-suite", 0, "green", ""));
-    let common = git(
-        &dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    let store = Path::new(&common).join("coyote-verification");
+    let store = verification_store(&dir);
     let record = fs::read_dir(&store)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

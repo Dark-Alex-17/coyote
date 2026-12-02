@@ -24815,7 +24815,22 @@ mod tests {
             .env("ADVERSARY_STACK_LOCK_PATH", &lock_path)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env_remove(GRAPH_STATE_FILE_ENV);
+        isolated_script_cache(&mut cmd);
         cmd
+    }
+
+    /// Points `cmd` at a user cache root of this test process's own, so the
+    /// agent scripts it runs never read or write the real one.
+    fn isolated_script_cache(cmd: &mut Command) -> &mut Command {
+        static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let root = ROOT.get_or_init(|| {
+            let dir =
+                env::temp_dir().join(format!("coyote-agent-scripts-cache-{}", std::process::id()));
+            create_dir_all(&dir).unwrap();
+            dir
+        });
+        cmd.env(get_env_name("cache_dir"), root)
+            .env_remove("XDG_CACHE_HOME")
     }
 
     fn run_adversary_script_env(
@@ -27146,7 +27161,8 @@ mod tests {
             .join("assets/agents/review-gauntlet/scripts")
             .join(script);
         let mut cmd = Command::new("python3");
-        cmd.arg(&path)
+        isolated_script_cache(&mut cmd)
+            .arg(&path)
             .env(GRAPH_STATE_ENV, state.to_string())
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env_remove(GRAPH_STATE_FILE_ENV)

@@ -19,6 +19,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CODER_GATE: &str = "coder/scripts/fix_loop_gate.sh";
@@ -132,7 +133,21 @@ fn transcript(total: usize) -> String {
 fn bash() -> Command {
     let mut cmd = Command::new(bash_program().expect("bash resolved by tools_missing"));
     cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    isolated_cache(&mut cmd);
     cmd
+}
+
+/// Points `cmd` at a user cache root of this test process's own, so no
+/// script it runs reads or writes the real one.
+fn isolated_cache(cmd: &mut Command) -> &mut Command {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("coyote-gate-scripts-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    cmd.env("COYOTE_CACHE_DIR", root)
+        .env_remove("XDG_CACHE_HOME")
 }
 
 fn run(output: Output) -> (i32, String, String) {
@@ -1616,7 +1631,7 @@ fn adversary_run_checks_runs_declared_commands_under_build_lock() {
             lock.map_or("absent", |p| if p.is_empty() { "empty" } else { "set" })
         ));
         fs::write(&state_file, state.to_string()).unwrap();
-        let out = Command::new("python3")
+        let out = isolated_cache(&mut Command::new("python3"))
             .arg(&script)
             .env("GRAPH_STATE_FILE", &state_file)
             .env("ADVERSARY_STACK_LOCK_PATH", dir.0.join("stack.lock"))
@@ -1665,7 +1680,7 @@ fn adversary_run_checks_runs_declared_commands_under_build_lock() {
     });
     let state_file = dir.0.join("state-non-string.json");
     fs::write(&state_file, state.to_string()).unwrap();
-    let out = Command::new("python3")
+    let out = isolated_cache(&mut Command::new("python3"))
         .arg(&script)
         .env("GRAPH_STATE_FILE", &state_file)
         .env("ADVERSARY_STACK_LOCK_PATH", dir.0.join("stack.lock"))
@@ -3931,7 +3946,8 @@ fn gauntlet_bookkeeping_note_names_the_configured_dirs_in_every_lane() {
 /// git calls kept off the caller's repository and config.
 fn gauntlet_script(script: &str, state: &Value, extra_env: &[(&str, &Path)]) -> Value {
     let mut cmd = Command::new("python3");
-    cmd.arg(asset(&format!("review-gauntlet/scripts/{script}")))
+    isolated_cache(&mut cmd)
+        .arg(asset(&format!("review-gauntlet/scripts/{script}")))
         .env("GRAPH_STATE", state.to_string())
         .env_remove("GRAPH_STATE_FILE")
         .env("PYTHONDONTWRITEBYTECODE", "1")

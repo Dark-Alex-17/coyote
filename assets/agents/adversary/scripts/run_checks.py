@@ -55,11 +55,14 @@ on normal exit. A record that timed out here gets a not-run baseline without
 a base run, so it does not spend the shared deadline.
 A base run that completed (neither timed out nor killed by a signal) is saved
 with its full output and exit code as `adversary-<key>.json` under
-`git rev-parse --git-path coyote-baselines`, keyed by the diff base's tree,
+the repository's coyote-baselines directory in the user cache
+(.shared/cache_root.py), keyed by the diff base's tree,
 the subdirectory, the command, the lock prefix and the per-command timeout.
 A later run with the same key compares against the saved output instead of
 running the command again, and the worktree is only added when some red
-command has no saved run. An unreadable record counts as absent.
+command has no saved run. An unreadable record counts as absent. Runs older
+versions saved under `git rev-parse --git-path coyote-baselines` are still
+read, never written.
 The two full outputs are compared with the coder agent's own gate_lib.sh
 helpers through the first bash on PATH outside System32
 (base_suite.bash_program), by the rule its verify_tests gate applies: the failure
@@ -225,6 +228,7 @@ GIT_CLEANUP_TIMEOUT_SECS = 20
 SNAPSHOT_GIT_TIMEOUT_SECS = 120
 GATE_CALL_MIN_TIMEOUT_SECS = 10
 BASE_RUN_FORMAT = 1
+BASE_RUN_KIND = "coyote-baselines"
 SHARED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".shared")
 CARRIED_OUTPUT_CAP = 4 * 1024 * 1024
 CARRIED_DEADLINE_NOTE = "the run's deadline was spent"
@@ -718,40 +722,47 @@ def held_to_exit_0(record):
 # against that sample instead of drawing a new one, the same trade-off the
 # coder's stored test baseline makes.
 def base_run_store(proj, diff_base, subdir, prefix, deadline):
-    """(records dir, base tree, subdir, prefix) for saved diff-base runs, or None when git
-    cannot name them."""
+    """(records dirs, base tree, subdir, prefix) for saved diff-base runs, or None when git
+    cannot name them. The first dir is the one written to (.shared/cache_root.py); the
+    in-git ones older runs wrote to follow and are only read."""
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    import cache_root
+
     try:
         tree = git_text(["rev-parse", f"{diff_base}^{{tree}}"], proj, left(deadline))
-        records = git_text(["rev-parse", "--git-path", "coyote-baselines"], proj, left(deadline))
+        records = cache_root.read_dirs(proj, BASE_RUN_KIND, timeout=left(deadline))
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return None
-    if not tree or not records:
+    if not tree:
         return None
-    return os.path.join(proj, records), tree, subdir, prefix
+    return records, tree, subdir, prefix
 
 
-def base_run_path(saved_runs, cmd):
-    records, tree, subdir, prefix = saved_runs
+def base_run_name(saved_runs, cmd):
+    _, tree, subdir, prefix = saved_runs
     parts = [BASE_RUN_FORMAT, tree, subdir, cmd, prefix, PER_COMMAND_TIMEOUT_SECS]
     key = hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:16]
-    return os.path.join(records, f"adversary-{key}.json")
+    return f"adversary-{key}.json"
 
 
 def load_base_run(saved_runs, cmd):
     """The saved (exit, output) of `cmd` at the diff base; None when absent or unreadable."""
     if saved_runs is None:
         return None
-    try:
-        with open(base_run_path(saved_runs, cmd), encoding="utf-8") as f:
-            saved = json.load(f)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(saved, dict) or saved.get("version") != BASE_RUN_FORMAT:
-        return None
-    code, output = saved.get("exit"), saved.get("output")
-    if type(code) is not int or not isinstance(output, str):
-        return None
-    return code, output
+    for records in saved_runs[0]:
+        try:
+            with open(os.path.join(records, base_run_name(saved_runs, cmd)), encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, dict) or saved.get("version") != BASE_RUN_FORMAT:
+            continue
+        code, output = saved.get("exit"), saved.get("output")
+        if type(code) is not int or not isinstance(output, str):
+            continue
+        return code, output
+    return None
 
 
 def save_base_run(saved_runs, cmd, base, base_path, deadline):
@@ -767,17 +778,17 @@ def save_base_run(saved_runs, cmd, base, base_path, deadline):
             output = f.read()
     except (GateUnavailable, OSError):
         return
-    records = saved_runs[0]
+    records = saved_runs[0][0]
     record = {"version": BASE_RUN_FORMAT, "cmd": cmd, "exit": code, "output": output}
     try:
-        os.makedirs(records, exist_ok=True)
+        os.makedirs(records, mode=0o700, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=records, prefix=".adversary-")
     except OSError:
         return
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(record, f)
-        os.link(tmp, base_run_path(saved_runs, cmd))
+        os.link(tmp, os.path.join(records, base_run_name(saved_runs, cmd)))
     except OSError:
         pass
     finally:

@@ -5,9 +5,11 @@ A record says which checks ran on exactly one worktree tree and what they
 returned. The tree id is the one sisyphus-next, the review gauntlet and the
 adversary compute: a temporary copy of the index, `git add -A`, `git
 write-tree`, so untracked files that are not ignored count and the real
-index is never written. Records live under
-`<git-common-dir>/coyote-verification/`, shared by every linked worktree,
-because the key is content, not a branch or a HEAD.
+index is never written. Records live in the repository's
+coyote-verification directory in the user cache (cache_root.py), shared by
+every linked worktree, because the key is content, not a branch or a HEAD.
+Records older runs wrote under `<git-common-dir>/coyote-verification/` are
+still read, never written.
 
 A finalize record that decides nothing (a result timed out, the suite did
 not run, or the finalize gate could not classify a red suite) reads as
@@ -35,6 +37,7 @@ import tempfile
 import time
 
 VERSION = 1
+KIND = "coyote-verification"
 TIERS = ("round", "finalize")
 TREE_SECS = 40
 SCAN_LIMIT = 50
@@ -68,11 +71,6 @@ def rel_dir(root):
     return "." if rel == os.curdir else rel.replace(os.sep, "/")
 
 
-def common_dir(root):
-    path = _git(root, "rev-parse", "--git-common-dir").strip()
-    return os.path.realpath(path if os.path.isabs(path) else os.path.join(root, path))
-
-
 def worktree_tree(root):
     """The tree id of the worktree holding `root`, or "" when git cannot say."""
     try:
@@ -104,13 +102,28 @@ def _sha16(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def store_dir(root):
-    return os.path.join(common_dir(root), "coyote-verification")
+def _cache_root():
+    shared = os.path.dirname(os.path.abspath(__file__))
+    if shared not in sys.path:
+        sys.path.insert(0, shared)
+    import cache_root
+
+    return cache_root
 
 
-def record_path(root, tree, tier, rel=None):
-    rel = rel_dir(root) if rel is None else rel
-    return os.path.join(store_dir(root), f"{tree}-{_sha16(rel)}-{tier}.json")
+def store_dirs(root):
+    """The directory records are written to, then the in-git ones older runs wrote, read as a fallback."""
+    cache = _cache_root()
+    found = [cache.kind_dir(root, KIND, timeout=TREE_SECS)]
+    try:
+        found += cache.legacy_dirs(root, KIND, timeout=TREE_SECS)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return found
+
+
+def record_name(tree, tier, rel):
+    return f"{tree}-{_sha16(rel)}-{tier}.json"
 
 
 def write(root, tier, results, writer, baseline_mode="", tree=None, floor="", source=""):
@@ -141,9 +154,9 @@ def write(root, tier, results, writer, baseline_mode="", tree=None, floor="", so
         "source": source,
         "results": results,
     }
-    path = record_path(root, tree, tier, rel)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".record-", dir=os.path.dirname(path))
+    directory = _cache_root().kind_dir(root, KIND, create=True, timeout=TREE_SECS)
+    path = os.path.join(directory, record_name(tree, tier, rel))
+    fd, tmp = tempfile.mkstemp(prefix=".record-", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(record, f, indent=2)
@@ -209,10 +222,12 @@ def _differs_only_under(root, old, new, exclude):
 
 def lookup_exact(root, tier, tree, rel=None):
     """(path, record) of the record for exactly `tree`, or (None, None)."""
-    path = record_path(root, tree, tier, rel)
-    record = _read(path, tier)
-    if record is not None and record["tree"] == tree and decides(record, tier):
-        return path, record
+    rel = rel_dir(root) if rel is None else rel
+    for directory in store_dirs(root):
+        path = os.path.join(directory, record_name(tree, tier, rel))
+        record = _read(path, tier)
+        if record is not None and record["tree"] == tree and decides(record, tier):
+            return path, record
     return None, None
 
 
@@ -233,11 +248,13 @@ def lookup(root, tier, exclude=()):
     if not exclude:
         return None, None
     suffix = f"-{_sha16(rel)}-{tier}.json"
-    try:
-        names = [n for n in os.listdir(store_dir(root)) if n.endswith(suffix)]
-    except OSError:
-        return None, None
-    paths = sorted((os.path.join(store_dir(root), n) for n in names), key=os.path.getmtime, reverse=True)
+    paths = []
+    for directory in store_dirs(root):
+        try:
+            paths += [os.path.join(directory, n) for n in os.listdir(directory) if n.endswith(suffix)]
+        except OSError:
+            continue
+    paths.sort(key=os.path.getmtime, reverse=True)
     for candidate in paths[:SCAN_LIMIT]:
         record = _read(candidate, tier)
         if record is None or record.get("rel_dir") != rel or not decides(record, tier):

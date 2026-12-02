@@ -6,6 +6,9 @@
 # rest, GATE_JQ_CAP included, do not: fix_loop_gate sources this file without
 # utils.sh.
 
+# Resolved when sourced, since a caller may change directory afterwards.
+GATE_CACHE_ROOT_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.shared" 2>/dev/null && pwd)/cache_root.py" || true
+
 # gate_posix_path prints `path` in the form bash's own file tests and dirname
 # read. A Windows drive path (C:\x or C:/x), which is what a Git Bash script
 # is handed, goes through cygpath when present, else has its separators
@@ -458,22 +461,20 @@ gate_sha256() {
 }
 
 # gate_baseline_stores prints the baseline record directories of the git work
-# tree holding directory `dir`, one per line: first
-# <git-common-dir>/coyote-baselines, the one records are written to and that
-# every linked worktree shares, then, when it differs, the per-worktree
-# `--git-path coyote-baselines` older runs wrote to, which is only read.
-# Fails when git cannot name the common dir.
+# tree holding directory `dir`, one per line, as .shared/cache_root.py names
+# them: first the repository's coyote-baselines directory in the user cache,
+# the one records are written to (created) and that every linked worktree
+# shares, then the in-git directories older runs wrote to, which are only
+# read. Fails when git cannot name the repository.
 gate_baseline_stores() {
-  local dir=$1 common legacy
-  common=$(git -C "$dir" rev-parse --git-common-dir 2>/dev/null) && [[ -n "$common" ]] || return 1
-  common=$(gate_posix_path "$common")
-  [[ "$common" == /* ]] || common="$dir/$common"
-  common="$common/coyote-baselines"
-  printf '%s\n' "$common"
-  legacy=$(git -C "$dir" rev-parse --git-path coyote-baselines 2>/dev/null) && [[ -n "$legacy" ]] || return 0
-  legacy=$(gate_posix_path "$legacy")
-  [[ "$legacy" == /* ]] || legacy="$dir/$legacy"
-  [[ "$legacy" == "$common" ]] || printf '%s\n' "$legacy"
+  local dir=$1 dirs line
+  dirs=$(python3 -B "$GATE_CACHE_ROOT_PY" cache-root "$dir" coyote-baselines 2>/dev/null) && [[ -n "$dirs" ]] || return 1
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    if [[ -n "$line" ]]; then
+      gate_posix_path "$line"
+    fi
+  done <<<"$dirs"
 }
 
 # gate_baseline_record prints the record file for key `key` in the first of

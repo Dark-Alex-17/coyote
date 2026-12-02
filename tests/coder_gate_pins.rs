@@ -5,8 +5,8 @@
 //! itself, or by fix_loop_gate when the engine killed the node), and the
 //! baseline of tests that already failed before `implement`, against which
 //! verify_tests tells pre-existing failures from new ones. On unix
-//! `bash`, `jq` and `git` must be on PATH (asserted, so a missing tool cannot
-//! hide the pins); elsewhere the script pins skip without them.
+//! `bash`, `jq`, `git` and `python3` must be on PATH (asserted, so a missing
+//! tool cannot hide the pins); elsewhere the script pins skip without them.
 
 use serde_json::Value;
 use std::env;
@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,14 +65,16 @@ fn bash_program() -> Option<PathBuf> {
 fn tools_missing() -> bool {
     if cfg!(unix) {
         assert!(bash_program().is_some(), "bash must resolve on unix");
-        for tool in ["jq", "git"] {
+        for tool in ["jq", "git", "python3"] {
             assert!(which::which(tool).is_ok(), "{tool} must be on PATH on unix");
         }
     }
-    let missing =
-        bash_program().is_none() || which::which("jq").is_err() || which::which("git").is_err();
+    let missing = bash_program().is_none()
+        || ["jq", "git", "python3"]
+            .iter()
+            .any(|tool| which::which(tool).is_err());
     if missing {
-        eprintln!("skipping: bash/jq/git not available");
+        eprintln!("skipping: bash/jq/git/python3 not available");
     }
     missing
 }
@@ -83,6 +86,17 @@ fn asset(rel: &str) -> PathBuf {
 }
 
 struct TempDirGuard(PathBuf);
+
+/// The user cache root every script spawned here keeps its records under:
+/// one temp dir for this test process, so no pin touches the real cache.
+fn test_cache_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("coyote-coder-gates-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -194,7 +208,9 @@ fn run_script(rel: &str, dir: &Path, state: &Value, envs: &[(&str, &str)]) -> Va
         .env_remove("LLM_AGENT_VAR_BUILD_TIMEOUT")
         .env_remove("LLM_AGENT_VAR_TEST_TIMEOUT")
         .env_remove("LLM_AGENT_VAR_BASELINE_FLOOR")
-        .env_remove("LLM_AGENT_VAR_VERIFY_TIER");
+        .env_remove("LLM_AGENT_VAR_VERIFY_TIER")
+        .env_remove("XDG_CACHE_HOME")
+        .env("COYOTE_CACHE_DIR", test_cache_root());
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -2117,13 +2133,39 @@ fn verify_tests_fails_an_identified_run_against_an_unidentified_baseline() {
     assert!(!output.contains("New failures:"), "{out}");
 }
 
+/// The directory baseline_tests keeps the records of the repository holding
+/// `dir` in, as .shared/cache_root.py names it (creating it), or None when
+/// `dir` is in no repository.
+fn cache_store(dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("python3")
+        .args(["-B"])
+        .arg(asset(".shared/cache_root.py"))
+        .arg("cache-root")
+        .arg(dir)
+        .arg("coyote-baselines")
+        .env("COYOTE_CACHE_DIR", test_cache_root())
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .expect("spawn python3");
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(PathBuf::from)
+}
+
 fn baseline_store(dir: &Path) -> PathBuf {
-    dir.join(".git").join("coyote-baselines")
+    cache_store(dir).expect("cache_root.py names the baselines store")
 }
 
 /// The baseline records stored for work tree `dir`, sorted.
 fn stored_records(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(baseline_store(dir)) else {
+    let Some(Ok(entries)) = cache_store(dir).map(fs::read_dir) else {
         return Vec::new();
     };
     let mut records: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
@@ -2157,10 +2199,11 @@ fn sha256_hex(text: &str) -> String {
         .to_string()
 }
 
-/// A baseline taken on a clean committed tree is stored under the git dir,
-/// keyed by HEAD, directory and command, and reused as is on later runs at
-/// that commit, even once the tree holds an edit that breaks the suite. A
-/// stored record is never rewritten: a planted one wins over the suite.
+/// A baseline taken on a clean committed tree is stored in the repository's
+/// store in the user cache, keyed by HEAD, directory and command, and
+/// reused as is on later runs at that commit, even once the tree holds an
+/// edit that breaks the suite. A stored record is never rewritten: a planted
+/// one wins over the suite.
 #[test]
 fn baseline_tests_reuses_the_record_stored_on_a_clean_tree() {
     if tools_missing() {

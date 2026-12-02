@@ -13,7 +13,8 @@ evaluated under the prefix before the command, kept in the job status) lets
 a host point the base run somewhere else.
 
 A job is claimed with an atomic mkdir of `jobs/<key>/` under
-`<git-common-dir>/coyote-baselines/`; whoever loses the mkdir attaches to
+the repository's coyote-baselines directory in the user cache
+(cache_root.py); whoever loses the mkdir attaches to
 the job instead of starting a second one, and a job found dead is never
 restarted: its callers re-run what they need at the base themselves (lazy).
 A job cancelled for a later gate is no failure, so the next start runs it
@@ -28,11 +29,14 @@ Where the platform has no process groups (Windows) no job is started: start
 reports the lazy mode and why, and callers re-run what they need at the base.
 Each run gets its own 0700 worktree directory (mkdtemp) under
 `coyote-baselines/worktrees/`; nothing outside that directory is ever
-removed, and a run whose worktree vanished stores no record.
+removed, and a run whose worktree vanished stores no record. The sweep also
+removes the ended jobs' worktrees under the in-git `worktrees/` older runs
+used, and writes nothing there.
 The record `tests-<key>.json` keeps the format baseline_tests stores, so a
 record taken synchronously at the same commit, directory and command is
-reused, and the per-worktree `--git-path coyote-baselines` directory is still
-read (never written). An existing record is never replaced.
+reused, and the in-git directories older runs wrote records to
+(cache_root.legacy_dirs) are still read, never written. An existing record
+is never replaced.
 
 CLI (every action prints one JSON object):
   start   --root DIR --cmd CMD [--floor SHA | --base SHA] [--timeout SECS]
@@ -62,6 +66,7 @@ import time
 SHARED = os.path.dirname(os.path.abspath(__file__))
 UTILS = os.path.join(SHARED, "utils.sh")
 GATE_LIB = os.path.join(SHARED, "..", "coder", "scripts", "gate_lib.sh")
+KIND = "coyote-baselines"
 GIT_SECS = 60
 HEARTBEAT_SECS = 10
 STALE_SECS = 300
@@ -133,28 +138,32 @@ def rel_dir(root):
     return "." if rel == os.curdir else rel.replace(os.sep, "/")
 
 
-def _absolute(root, path):
-    return os.path.realpath(path if os.path.isabs(path) else os.path.join(root, path))
+def _cache_root():
+    if SHARED not in sys.path:
+        sys.path.insert(0, SHARED)
+    import cache_root
+
+    return cache_root
 
 
-def records_dir(root):
-    return os.path.join(_absolute(root, git(root, "rev-parse", "--git-common-dir")), "coyote-baselines")
+def records_dir(root, create=False):
+    return _cache_root().kind_dir(root, KIND, create)
 
 
 def worktrees_dir(root):
     return os.path.join(records_dir(root), "worktrees")
 
 
-def stores(root):
-    """The directory records are written to, then the per-worktree one read as a fallback."""
-    found = [records_dir(root)]
+def legacy_dirs(root):
     try:
-        old = _absolute(root, git(root, "rev-parse", "--git-path", "coyote-baselines"))
-    except RuntimeError:
-        return found
-    if old not in found:
-        found.append(old)
-    return found
+        return _cache_root().legacy_dirs(root, KIND)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return []
+
+
+def stores(root):
+    """The directory records are written to, then the in-git ones older runs wrote, read as a fallback."""
+    return [records_dir(root), *legacy_dirs(root)]
 
 
 def agent_free_env(**extra):
@@ -187,6 +196,13 @@ def find_record(root, key):
 
 def job_dir(root, key):
     return os.path.join(records_dir(root), "jobs", key)
+
+
+def make_private_subdir(root, name):
+    """Creates `name` under the records directory, both 0700, and returns its path."""
+    directory = os.path.join(records_dir(root, create=True), name)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
 
 
 def read_status(root, key):
@@ -298,9 +314,16 @@ def inside(path, directory):
         return False
 
 
+def worktree_parents(root):
+    """The worktrees directory base runs are made in, then the in-git ones older runs used."""
+    return [worktrees_dir(root), *(os.path.join(d, "worktrees") for d in legacy_dirs(root))]
+
+
 def remove_worktree(root, path):
-    """Removes base worktree `path`; a path outside the worktrees directory is left alone."""
-    if not path or not inside(path, worktrees_dir(root)) or os.path.realpath(path) == os.path.realpath(worktrees_dir(root)):
+    """Removes base worktree `path`; a path outside the worktrees directories is left alone."""
+    if not path or not any(
+        inside(path, parent) and os.path.realpath(path) != os.path.realpath(parent) for parent in worktree_parents(root)
+    ):
         return
     top = toplevel(root)
     for args in (["worktree", "remove", "--force", path], ["worktree", "prune"]):
@@ -328,7 +351,8 @@ def mark_killed(root, key, status, error=KILLED_ERROR):
 def sweep(root):
     """Marks every live-looking job whose process is gone as killed and removes its worktree.
 
-    A worktree is removed only for a job that has ended or is dead by job_alive's rule."""
+    A worktree is removed only for a job that has ended or is dead by job_alive's rule.
+    Jobs older runs kept in git only lose their worktrees; their status is not rewritten."""
     swept = []
     jobs = os.path.join(records_dir(root), "jobs")
     try:
@@ -345,11 +369,30 @@ def sweep(root):
                 swept.append(key)
         elif status.get("worktree") and os.path.exists(status["worktree"]):
             remove_worktree(root, status["worktree"])
+    for legacy in legacy_dirs(root):
+        sweep_legacy_jobs(root, os.path.join(legacy, "jobs"))
     try:
         git(toplevel(root), "worktree", "prune")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
     return {"swept": swept}
+
+
+def sweep_legacy_jobs(root, jobs):
+    try:
+        keys = sorted(os.listdir(jobs))
+    except OSError:
+        return
+    for key in keys:
+        try:
+            with open(os.path.join(jobs, key, "status.json"), encoding="utf-8") as f:
+                status = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(status, dict) or job_alive(status):
+            continue
+        if status.get("worktree") and os.path.exists(status["worktree"]):
+            remove_worktree(root, status["worktree"])
 
 
 def cancel(root):
@@ -471,7 +514,7 @@ def start(root, cmd, floor="", timeout=0, base=""):
     if not has_process_groups():
         return {**out, "mode": "lazy", "state": "unsupported", "error": NO_GROUPS_ERROR}
     directory = job_dir(root, key)
-    os.makedirs(os.path.dirname(directory), exist_ok=True)
+    make_private_subdir(root, "jobs")
     try:
         os.mkdir(directory)
     except FileExistsError:
@@ -567,8 +610,7 @@ def run_command(cwd, cmd, timeout, output_file, lock_prefix, base_env, on_spawn=
 
 def store_record(root, key, record):
     """Writes `record` as tests-<key>.json unless one exists; returns the path of the record that won."""
-    directory = records_dir(root)
-    os.makedirs(directory, exist_ok=True)
+    directory = records_dir(root, create=True)
     path = os.path.join(directory, f"tests-{key}.json")
     fd, tmp = tempfile.mkstemp(prefix=f".tests-{key}.", dir=directory)
     try:
@@ -591,7 +633,7 @@ def new_worktree_dir(root, key):
     parent = worktrees_dir(root)
     if os.path.islink(parent) or os.path.islink(os.path.dirname(parent)):
         raise RuntimeError(f"{parent} or its parent is a symlink, so no base worktree is made there")
-    os.makedirs(parent, mode=0o700, exist_ok=True)
+    make_private_subdir(root, "worktrees")
     return tempfile.mkdtemp(prefix=f"coyote-base-{key}-", dir=parent)
 
 
@@ -742,7 +784,7 @@ def run_foreground(root, base, cmd, timeout, mode):
     if record:
         return {"record": record}
     directory = job_dir(root, key)
-    os.makedirs(os.path.dirname(directory), exist_ok=True)
+    make_private_subdir(root, "jobs")
     claimed = False
     for attempt in range(2):
         try:

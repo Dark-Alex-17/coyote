@@ -76,6 +76,8 @@ fn script_text(dir: &Path, script: &str, label: &str, state: &str, envs: &[(&str
     cmd.arg(asset(&format!("adversary/scripts/{script}")))
         .env("GRAPH_STATE_FILE", &state_file)
         .env("ADVERSARY_STACK_LOCK_PATH", dir.join("stack.lock"))
+        .env("COYOTE_CACHE_DIR", dir.join("cache"))
+        .env_remove("XDG_CACHE_HOME")
         .env_remove("GRAPH_STATE")
         .env("PYTHONDONTWRITEBYTECODE", "1");
     for (k, v) in envs {
@@ -410,10 +412,31 @@ fn the_baseline_comparison_skips_a_system32_bash_that_leads_path() {
     assert_eq!(baseline["status"], "pre-existing", "{out}");
 }
 
-/// The saved diff-base run records under the repository's git dir.
+/// The saved diff-base run records of `repo` in the user cache the scripts
+/// run from fixture `dir` were given.
 #[cfg(unix)]
-fn saved_base_runs(repo: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(repo.join(".git/coyote-baselines")) else {
+fn saved_base_runs(dir: &Path, repo: &Path) -> Vec<PathBuf> {
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(asset(".shared/cache_root.py"))
+        .arg("cache-root")
+        .arg(repo)
+        .arg("coyote-baselines")
+        .env("COYOTE_CACHE_DIR", dir.join("cache"))
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .expect("spawn python3");
+    assert!(
+        output.status.success(),
+        "cache_root.py: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let store = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let Ok(entries) = fs::read_dir(store) else {
         return Vec::new();
     };
     let mut runs: Vec<PathBuf> = entries
@@ -485,7 +508,7 @@ fn the_diff_base_run_is_saved_and_reused_by_later_runs() {
         (1, 1),
         "{first}"
     );
-    let runs = saved_base_runs(&repo);
+    let runs = saved_base_runs(&dir.0, &repo);
     assert_eq!(
         runs.len(),
         1,
@@ -596,7 +619,7 @@ fn a_base_run_that_times_out_is_never_saved() {
         out["exec_results"][0]["baseline"]["note"], "the command timed out on the diff base",
         "{out}"
     );
-    assert!(saved_base_runs(&repo).is_empty(), "{out}");
+    assert!(saved_base_runs(&dir.0, &repo).is_empty(), "{out}");
 }
 
 #[cfg(unix)]
@@ -622,7 +645,7 @@ fn a_base_run_whose_output_shows_a_signal_kill_is_never_saved() {
         &[],
     );
     assert_eq!(out["exec_results"][0]["baseline"]["exit"], 1, "{out}");
-    assert!(saved_base_runs(&repo).is_empty(), "{out}");
+    assert!(saved_base_runs(&dir.0, &repo).is_empty(), "{out}");
 }
 
 /// A PATH whose first entry is a git shim logging every call's arguments to
@@ -2873,7 +2896,7 @@ fn red_runs_on_a_dirty_tree_are_rerun_on_a_snapshot_of_it() {
     assert_eq!(results[0]["pass_condition"]["condition"], "exit 0", "{out}");
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
 
-    let saved: Vec<Value> = saved_base_runs(&repo)
+    let saved: Vec<Value> = saved_base_runs(&dir.0, &repo)
         .iter()
         .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap())
         .collect();

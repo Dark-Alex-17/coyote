@@ -249,6 +249,8 @@ fn run_script_tool(
         .env("TOOL_UNDER_TEST", script)
         .env("LLM_OUTPUT", &output)
         .env("COYOTE_REVIEW_ORIGIN_CACHE", cache)
+        .env("COYOTE_CACHE_DIR", scratch.0.join("cache"))
+        .env_remove("XDG_CACHE_HOME")
         .env_remove("LLM_PROMPT_UTILS_FILE")
         .env_remove("LLM_AGENT_VAR_PROJECT_DIR")
         .env_remove("LLM_AGENT_VAR_REVIEW_GROUNDING");
@@ -1112,6 +1114,8 @@ fn run_script_env(rel: &str, state: &Value, envs: &[(&str, &str)]) -> Value {
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONUTF8", "0")
         .env("PYTHONIOENCODING", "cp1252")
+        .env("COYOTE_CACHE_DIR", dir.0.join("cache"))
+        .env_remove("XDG_CACHE_HOME")
         .env_remove("GRAPH_STATE");
     for (k, v) in envs {
         cmd.env(k, v);
