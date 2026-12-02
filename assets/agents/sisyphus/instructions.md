@@ -702,6 +702,7 @@ brief says the parent orchestrator runs the run-closing retrospective.
 agent__spawn --agent design-retrospective --prompt "Run-closing design retrospective.
 Project: <absolute repo path>
 Diff: <the task's base commit>
+Tree state: <committed | uncommitted; get_log sees only committed work>
 What the work set out to do: <the request or plan summary, verbatim>
 Plans dir: <the run's planning files, read as bookkeeping; omit when none>"
 --variables {"project_dir": "<absolute repo path>"}

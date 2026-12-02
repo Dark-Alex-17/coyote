@@ -259,6 +259,7 @@ fn sisyphus_runs_the_retrospective_in_both_cadences_before_whetstone() {
         "agent__spawn --agent design-retrospective",
         "`Design question:`",
         "Run it ONCE per run",
+        "Tree state: <committed | uncommitted; get_log sees only committed work>",
     ] {
         assert!(
             retro.contains(anchor),
