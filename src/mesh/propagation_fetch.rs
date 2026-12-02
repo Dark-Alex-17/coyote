@@ -10,6 +10,7 @@
 //! it; if the key is still unknown, the body is neither recorded nor acknowledged, so the
 //! node keeps it for a later fetch, a bounded number of times.
 
+use crate::mesh::lock::{LockFileFailure, LockFileMode, LockWaitKind, open_and_lock};
 use crate::mesh::peers::PeerTable;
 use crate::mesh::propagation::{PropagationNode, lxmf_delivery_hash, lxmf_delivery_hash_of};
 use crate::mesh::request::{
@@ -19,7 +20,8 @@ use crate::mesh::request::{
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{IdentityStanding, TrustStore};
 use crate::mesh::{
-    PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, parse_rfc3339, rfc3339_utc, write_atomically,
+    PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, mesh_cache_dir, parse_rfc3339, rfc3339_utc,
+    write_atomically,
 };
 use crate::utils::fs::{read_holder_pid, write_holder_pid};
 
@@ -37,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -363,49 +365,60 @@ fn seconds(after: Duration) -> String {
     }
 }
 
+/// The store's file name under the mesh cache directory.
+pub(crate) const PROPAGATION_STORE_FILE: &str = "propagation.json";
+
 /// Held for one fetch across every Coyote process of this identity; a sibling of the store
 /// file, taken with the same advisory lock the instance lock uses. Two sessions of one
 /// identity share `<cache_dir>/mesh/propagation.json`, and the store is read at the start
 /// of a fetch and written back at the end, so without this a concurrent fetch would
 /// overwrite the other's remembered ids. Released when the `File` drops; the file itself
 /// is never removed, for the reason `InstanceLock` gives. The holder's pid is written into
-/// the file to word a refusal; `try_lock` alone decides who holds it.
+/// the file to word a refusal; `try_lock` alone decides who holds it. The store is loaded
+/// through the lock (`FetchStore::open_locked`), which it then keeps.
 pub(crate) struct FetchLock {
     _file: File,
+    store_path: PathBuf,
 }
 
 impl FetchLock {
-    /// Locks `<store_path>.lock`, refusing while any process, including this one, holds it.
-    pub(crate) fn acquire(store_path: &Path) -> Result<Self, FetchError> {
+    /// Locks the store under `cache_dir` through its `.lock` sibling, refusing while any
+    /// process, including this one, holds it.
+    pub(crate) fn acquire(cache_dir: &Path) -> Result<Self, FetchError> {
+        let store_path = mesh_cache_dir(cache_dir).join(PROPAGATION_STORE_FILE);
         if let Some(parent) = store_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 FetchError::Store(format!("create directory '{}': {err}", parent.display()))
             })?;
         }
         let path = store_path.with_added_extension("lock");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|err| FetchError::Store(format!("open '{}': {err}", path.display())))?;
-        match file.try_lock() {
-            Ok(()) => {
-                write_holder_pid(&mut file).map_err(|err| {
-                    FetchError::Store(format!("write '{}': {err}", path.display()))
-                })?;
-                Ok(Self { _file: file })
+        let mut file = match open_and_lock(&path, LockFileMode::Umask, LockWaitKind::Try) {
+            Ok(file) => file,
+            Err(LockFileFailure::Open(err)) => {
+                return Err(FetchError::Store(format!(
+                    "open '{}': {err}",
+                    path.display()
+                )));
             }
-            Err(TryLockError::WouldBlock) => Err(FetchError::HeldByOtherProcess {
-                path,
-                pid: read_holder_pid(&mut file),
-            }),
-            Err(TryLockError::Error(err)) => Err(FetchError::Store(format!(
-                "lock '{}': {err}",
-                path.display()
-            ))),
-        }
+            Err(LockFileFailure::Held(mut file)) => {
+                return Err(FetchError::HeldByOtherProcess {
+                    path,
+                    pid: read_holder_pid(&mut file),
+                });
+            }
+            Err(LockFileFailure::Lock(err)) => {
+                return Err(FetchError::Store(format!(
+                    "lock '{}': {err}",
+                    path.display()
+                )));
+            }
+        };
+        write_holder_pid(&mut file)
+            .map_err(|err| FetchError::Store(format!("write '{}': {err}", path.display())))?;
+        Ok(Self {
+            _file: file,
+            store_path,
+        })
     }
 }
 
@@ -921,6 +934,8 @@ pub(crate) enum Deferral {
 /// `<cache_dir>/mesh/propagation.json`.
 pub(crate) struct FetchStore {
     path: PathBuf,
+    /// `Some` on every production path; only a test loads a store without it.
+    _lock: Option<FetchLock>,
     seen: BoundedSet,
     delivered: BoundedSet,
     deferred: BTreeMap<TransientId, Deferred>,
@@ -929,13 +944,29 @@ pub(crate) struct FetchStore {
 }
 
 impl FetchStore {
-    /// Loads the store at `path`, dropping entries past the horizon at `now` and, should
-    /// the file hold more than the capacity, the oldest beyond it. A missing file is an
-    /// empty store. A file from a different layout version is refused, since the remedy
-    /// depends on which Coyote wrote it; one that cannot be read or parsed is moved aside
-    /// to `<path>.corrupt` with a warning and the store starts empty, since it is cache and
-    /// must never keep a fetch from running.
+    /// Loads the store `lock` guards and holds the lock until the store drops, so no
+    /// other fetch reads or writes the file meanwhile. Entries past the horizon at `now`
+    /// are dropped and, should the file hold more than the capacity, the oldest beyond
+    /// it. A missing file is an empty store. A file from a different layout version is
+    /// refused, since the remedy depends on which Coyote wrote it; one that cannot be read
+    /// or parsed is moved aside to `<path>.corrupt` with a warning and the store starts
+    /// empty, since it is cache and must never keep a fetch from running.
+    pub(crate) fn open_locked(lock: FetchLock, now: SystemTime) -> Result<Self, FetchError> {
+        let path = lock.store_path.clone();
+        Self::read_store(path, Some(lock), now)
+    }
+
+    /// `open_locked` on the file at `path`, without the lock.
+    #[cfg(test)]
     pub(crate) fn load(path: PathBuf, now: SystemTime) -> Result<Self, FetchError> {
+        Self::read_store(path, None, now)
+    }
+
+    fn read_store(
+        path: PathBuf,
+        lock: Option<FetchLock>,
+        now: SystemTime,
+    ) -> Result<Self, FetchError> {
         let loaded = match fs::read(&path) {
             Ok(bytes) => match parse_store_file(&bytes) {
                 Ok(loaded) => loaded,
@@ -949,6 +980,7 @@ impl FetchStore {
         };
         let mut store = Self {
             path,
+            _lock: lock,
             seen: BoundedSet::new("propagated transient"),
             delivered: BoundedSet::new("delivered message"),
             deferred: BTreeMap::new(),
@@ -3328,10 +3360,10 @@ mod tests {
         let tmp = TempDir::new("fetch-lock");
         let store_path = tmp.path.join("mesh").join("propagation.json");
         let lock_path = store_path.with_added_extension("lock");
-        let first = FetchLock::acquire(&store_path).unwrap();
+        let first = FetchLock::acquire(&tmp.path).unwrap();
         assert!(lock_path.is_file());
 
-        let contended = FetchLock::acquire(&store_path).err().unwrap();
+        let contended = FetchLock::acquire(&tmp.path).err().unwrap();
         let FetchError::HeldByOtherProcess { path, .. } = &contended else {
             panic!("{contended:?}");
         };
@@ -3342,7 +3374,7 @@ mod tests {
         assert_ne!(text, FetchError::AlreadyRunning.to_string());
 
         drop(first);
-        FetchLock::acquire(&store_path).unwrap();
+        FetchLock::acquire(&tmp.path).unwrap();
     }
 
     // LockFileEx is mandatory: on Windows a second handle cannot read the locked region, so
@@ -3352,9 +3384,9 @@ mod tests {
     fn fetch_lock_refusal_names_the_holder_pid() {
         let tmp = TempDir::new("fetch-lock-pid");
         let store_path = tmp.path.join("mesh").join("propagation.json");
-        let _first = FetchLock::acquire(&store_path).unwrap();
+        let _first = FetchLock::acquire(&tmp.path).unwrap();
 
-        let contended = FetchLock::acquire(&store_path).err().unwrap();
+        let contended = FetchLock::acquire(&tmp.path).err().unwrap();
         assert_eq!(
             contended,
             FetchError::HeldByOtherProcess {
@@ -3378,7 +3410,7 @@ mod tests {
         let tmp = TempDir::new("fetch-lock-mode");
         let store_path = tmp.path.join("mesh").join("propagation.json");
 
-        let _lock = FetchLock::acquire(&store_path).unwrap();
+        let _lock = FetchLock::acquire(&tmp.path).unwrap();
 
         let lock_path = store_path.with_added_extension("lock");
         let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
@@ -3394,14 +3426,14 @@ mod tests {
         fs::create_dir_all(store_path.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, store_path.with_added_extension("lock")).unwrap();
 
-        let _lock = FetchLock::acquire(&store_path).unwrap();
+        let _lock = FetchLock::acquire(&tmp.path).unwrap();
 
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
             std::process::id().to_string()
         );
         assert!(matches!(
-            FetchLock::acquire(&store_path),
+            FetchLock::acquire(&tmp.path),
             Err(FetchError::HeldByOtherProcess { .. })
         ));
     }
@@ -3409,13 +3441,12 @@ mod tests {
     #[test]
     fn fetch_lock_refuses_without_waiting_for_the_holder() {
         let tmp = TempDir::new("fetch-lock-no-wait");
-        let store_path = tmp.path.join("mesh").join("propagation.json");
-        let held = FetchLock::acquire(&store_path).unwrap();
+        let held = FetchLock::acquire(&tmp.path).unwrap();
 
         let (sent, refusals) = std::sync::mpsc::channel();
         let contender = std::thread::spawn({
-            let store_path = store_path.clone();
-            move || sent.send(FetchLock::acquire(&store_path).err()).unwrap()
+            let cache_dir = tmp.path.clone();
+            move || sent.send(FetchLock::acquire(&cache_dir).err()).unwrap()
         });
         let refused = refusals.recv_timeout(Duration::from_secs(10));
         drop(held);
@@ -3433,9 +3464,7 @@ mod tests {
         let tmp = TempDir::new("fetch-lock-failures");
         let mesh = tmp.path.join("mesh");
         fs::write(&mesh, "").unwrap();
-        let err = FetchLock::acquire(&mesh.join("propagation.json"))
-            .err()
-            .unwrap();
+        let err = FetchLock::acquire(&tmp.path).err().unwrap();
         let FetchError::Store(reason) = &err else {
             panic!("{err:?}");
         };
@@ -3448,13 +3477,64 @@ mod tests {
         let store_path = mesh.join("propagation.json");
         let lock_path = store_path.with_added_extension("lock");
         fs::create_dir_all(&lock_path).unwrap();
-        let err = FetchLock::acquire(&store_path).err().unwrap();
+        let err = FetchLock::acquire(&tmp.path).err().unwrap();
         let FetchError::Store(reason) = &err else {
             panic!("{err:?}");
         };
         assert!(
             reason.starts_with(&format!("open '{}': ", lock_path.display())),
             "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_store_opened_through_the_fetch_lock_holds_it_until_the_store_drops() {
+        let tmp = TempDir::new("fetch-store-open-locked");
+        let lock = FetchLock::acquire(&tmp.path).unwrap();
+
+        let store = FetchStore::open_locked(lock, SystemTime::now()).unwrap();
+
+        assert_eq!(store.path, tmp.path.join("mesh").join("propagation.json"));
+        assert!(matches!(
+            FetchLock::acquire(&tmp.path),
+            Err(FetchError::HeldByOtherProcess { .. })
+        ));
+        drop(store);
+        FetchLock::acquire(&tmp.path).unwrap();
+    }
+
+    #[test]
+    fn production_mesh_code_loads_the_propagation_store_only_under_the_fetch_lock() {
+        use crate::source_scan::{crate_relative, production_code, rust_files};
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let mut unlocked_loads = Vec::new();
+        for path in rust_files(&[&mesh]) {
+            for (index, line) in production_code(&path).iter().enumerate() {
+                if line.contains("FetchStore::load(") {
+                    unlocked_loads.push(format!("{}:{}", crate_relative(&path), index + 1));
+                }
+            }
+        }
+        assert!(
+            unlocked_loads.is_empty(),
+            "production code loads the propagation store without the fetch lock: {unlocked_loads:?}"
+        );
+
+        let code = production_code(&mesh.join("propagation_fetch.rs"));
+        let load = code
+            .iter()
+            .position(|line| line.contains("pub(crate) fn load(path: PathBuf, now: SystemTime)"))
+            .expect("the scan reaches the unlocked loader");
+        let gate = code[..load]
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty());
+        assert_eq!(
+            gate.map(|line| line.trim()),
+            Some("#[cfg(test)]"),
+            "the unlocked loader is test-only, so no production build can call it"
         );
     }
 

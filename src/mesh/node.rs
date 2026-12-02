@@ -2835,8 +2835,7 @@ impl MeshRuntime {
         let Ok(_fetching) = self.fetching.try_lock() else {
             return Err(FetchError::AlreadyRunning);
         };
-        let store_path = mesh_cache_dir(&self.cache_dir).join("propagation.json");
-        let _lock = propagation_fetch::FetchLock::acquire(&store_path)?;
+        let lock = propagation_fetch::FetchLock::acquire(&self.cache_dir)?;
         let transport = self
             .transport
             .lock()
@@ -2848,9 +2847,7 @@ impl MeshRuntime {
             Some(node) => node,
             None => self.propagation_node_for(NodePurpose::Fetching).await?,
         };
-        let outcome = self
-            .fetch_from_node(sink, &transport, &node, store_path)
-            .await;
+        let outcome = self.fetch_from_node(sink, &transport, &node, lock).await;
         if moves_fetch_turn(rotating, &outcome) {
             self.propagation_nodes.advance_fetch_turn();
         }
@@ -2862,9 +2859,9 @@ impl MeshRuntime {
         sink: &dyn InboundSink,
         transport: &Arc<Transport>,
         node: &PropagationNode,
-        store_path: PathBuf,
+        lock: propagation_fetch::FetchLock,
     ) -> Result<FetchReport, FetchError> {
-        let store = propagation_fetch::FetchStore::load(store_path, SystemTime::now())?;
+        let store = propagation_fetch::FetchStore::open_locked(lock, SystemTime::now())?;
         let cancel = self.cancellation_token();
         let asked = request_path_to_node(transport, node, &cancel, FetchError::Cancelled).await?;
         let peers = PeerRouting {

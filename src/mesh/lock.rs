@@ -6,6 +6,7 @@ use crate::utils::fs::{ExclusiveLock, open_lock_file, read_holder_pid, write_hol
 
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 
@@ -140,6 +141,66 @@ pub(super) fn acquire_mesh_lock(
 ) -> Result<ExclusiveLock> {
     create_mesh_lock_parent(lock_path)?;
     ExclusiveLock::acquire(lock_path, what, wait)
+}
+
+/// Who may read a lock file `open_and_lock` creates; a file already there keeps its mode.
+#[derive(Clone, Copy)]
+pub(crate) enum LockFileMode {
+    /// Under the process umask.
+    Umask,
+    /// The owner alone on unix; the platform default elsewhere.
+    OwnerOnly,
+}
+
+/// What `open_and_lock` does while another handle holds the lock.
+#[derive(Clone, Copy)]
+pub(crate) enum LockWaitKind {
+    /// Waits for as long as it is held.
+    Blocking,
+    /// Gives up at once with `LockFileFailure::Held`.
+    Try,
+}
+
+#[derive(Debug)]
+pub(crate) enum LockFileFailure {
+    Open(io::Error),
+    /// Only under `LockWaitKind::Try`. The file comes back so the caller can read whatever
+    /// the holder wrote into it.
+    Held(File),
+    Lock(io::Error),
+}
+
+/// Opens `path` read-write, creating it without truncating and following a symlink, and
+/// takes the exclusive advisory lock on it, held until the returned `File` drops. The
+/// caller creates the directory and words the failure. Unlike `open_lock_file`, this
+/// neither refuses a symlink nor bounds the wait.
+pub(crate) fn open_and_lock(
+    path: &Path,
+    mode: LockFileMode,
+    wait: LockWaitKind,
+) -> Result<File, LockFileFailure> {
+    let mut open = OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let LockFileMode::OwnerOnly = mode {
+            open.mode(0o600);
+        }
+    }
+    // There are no mode bits elsewhere, so both modes open alike.
+    #[cfg(not(unix))]
+    let _ = mode;
+    let file = open.open(path).map_err(LockFileFailure::Open)?;
+    match wait {
+        LockWaitKind::Blocking => file.lock().map_err(LockFileFailure::Lock)?,
+        LockWaitKind::Try => match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(LockFileFailure::Held(file)),
+            Err(TryLockError::Error(err)) => return Err(LockFileFailure::Lock(err)),
+        },
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

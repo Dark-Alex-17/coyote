@@ -12,7 +12,9 @@
 
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
-use crate::mesh::lock::{ExistingInstanceLock, InstanceLock};
+use crate::mesh::lock::{
+    ExistingInstanceLock, InstanceLock, LockFileFailure, LockFileMode, LockWaitKind, open_and_lock,
+};
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
@@ -27,7 +29,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -1276,20 +1278,13 @@ impl EnvoySessions {
             })?;
         }
         let path = self.index_path().with_added_extension("lock");
-        let mut open = OpenOptions::new();
-        open.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open.mode(0o600);
-        }
-        let file = open.open(&path).map_err(|source| EnvoyMemoryError::Lock {
-            path: path.clone(),
-            source,
-        })?;
-        file.lock()
-            .map_err(|source| EnvoyMemoryError::Lock { path, source })?;
-        Ok(file)
+        open_and_lock(&path, LockFileMode::OwnerOnly, LockWaitKind::Blocking).map_err(|failure| {
+            let source = match failure {
+                LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
+                LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
+            };
+            EnvoyMemoryError::Lock { path, source }
+        })
     }
 
     fn read_index(&self) -> Result<EnvoySessionIndex, EnvoyMemoryError> {

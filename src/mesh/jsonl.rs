@@ -2,6 +2,7 @@
 //! whole on the first line that is not a record of this build's version. Every read
 //! parses the whole file: a partial list would drop a record silently.
 
+use crate::mesh::lock::{LockFileFailure, LockFileMode, LockWaitKind, open_and_lock};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::schema::{Store, VersionProbe};
 use crate::mesh::{write_atomically, write_atomically_owner_only};
@@ -9,7 +10,8 @@ use crate::mesh::{write_atomically, write_atomically_owner_only};
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
@@ -219,38 +221,37 @@ impl<R: StoreRecord> JsonlStore<R> {
 
     /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
     /// Coyote process of one identity shares the cache directory, and the write renames
-    /// over the file itself, so the lock lives on a sibling that is never replaced.
+    /// over the file itself, so the lock lives on a sibling that is never replaced. The
+    /// lock file takes the umask whatever `FileMode` says of the data file.
     fn file_lock(&self) -> Result<File> {
         self.create_dir()?;
         let lock_path = self.path.with_added_extension("lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| {
-                format!(
-                    "Failed to open mesh {} lock '{}'",
-                    R::NAMES.store,
-                    lock_path.display()
-                )
-            })?;
-        let locked = match self.options.lock_wait {
-            LockWait::Blocking => {
-                #[cfg(test)]
-                lock_waits::arrive(&lock_path);
-                file.lock()
-            }
+        #[cfg(test)]
+        lock_waits::arrive(&lock_path);
+        let wait = match self.options.lock_wait {
+            LockWait::Blocking => LockWaitKind::Blocking,
         };
-        locked.with_context(|| {
+        let lock_err = match open_and_lock(&lock_path, LockFileMode::Umask, wait) {
+            Ok(file) => return Ok(file),
+            Err(LockFileFailure::Open(err)) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to open mesh {} lock '{}'",
+                        R::NAMES.store,
+                        lock_path.display()
+                    )
+                });
+            }
+            Err(LockFileFailure::Lock(err)) => err,
+            Err(LockFileFailure::Held(_)) => io::ErrorKind::WouldBlock.into(),
+        };
+        Err(lock_err).with_context(|| {
             format!(
                 "Failed to lock mesh {} lock '{}'",
                 R::NAMES.store,
                 lock_path.display()
             )
-        })?;
-        Ok(file)
+        })
     }
 }
 
@@ -298,6 +299,8 @@ impl<R: KeyedRecord> JsonlStore<R> {
 /// has a lock path of its own under its own temp directory.
 #[cfg(test)]
 pub(crate) mod lock_waits {
+    use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
+
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::fs::{self, File, OpenOptions};
@@ -307,7 +310,8 @@ pub(crate) mod lock_waits {
 
     /// Longer than any bounded wait a mesh store gives up after, so a writer still
     /// waiting this long is waiting without a bound.
-    pub(crate) const WELL_PAST_ANY_BOUNDED_WAIT: Duration = Duration::from_secs(3);
+    pub(crate) const WELL_PAST_ANY_BOUNDED_WAIT: Duration =
+        EXCLUSIVE_LOCK_WAIT.saturating_add(Duration::from_secs(1));
 
     static ARRIVED: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
 

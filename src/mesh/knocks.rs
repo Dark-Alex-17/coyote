@@ -1312,13 +1312,15 @@ mod tests {
         let cache = std::sync::Arc::new(KnockCache::new(&tmp.path, 24));
         fs::create_dir_all(cache.path().parent().unwrap()).unwrap();
         fs::write(cache.path(), "not json\n").unwrap();
+        let lock_path = cache.path().with_added_extension("lock");
         let held = lock_waits::hold_file_lock(cache.path());
+        let since = lock_waits::arrivals_on(&lock_path);
         let pruner = std::thread::spawn({
             let cache = std::sync::Arc::clone(&cache);
             move || cache.prune(t_epoch(1_000))
         });
 
-        std::thread::sleep(Duration::from_millis(500));
+        lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
         let waiting = !pruner.is_finished();
         drop(held);
         let err = pruner.join().unwrap().unwrap_err().to_string();

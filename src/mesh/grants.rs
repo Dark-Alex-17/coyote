@@ -1452,7 +1452,9 @@ mod tests {
         fs::create_dir_all(store.path().parent().unwrap()).unwrap();
         fs::write(store.path(), "not json\n").unwrap();
         let store = std::sync::Arc::new(store);
+        let lock_path = store.path().with_added_extension("lock");
         let held = lock_waits::hold_file_lock(store.path());
+        let since = lock_waits::arrivals_on(&lock_path);
         let checker = std::thread::spawn({
             let store = std::sync::Arc::clone(&store);
             move || {
@@ -1464,7 +1466,7 @@ mod tests {
             }
         });
 
-        std::thread::sleep(Duration::from_millis(500));
+        lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
         let waiting = !checker.is_finished();
         drop(held);
         let err = checker.join().unwrap().unwrap_err().to_string();
