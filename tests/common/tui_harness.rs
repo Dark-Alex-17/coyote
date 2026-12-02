@@ -1378,10 +1378,11 @@ pub fn read_repaint(pty: &mut Pty, from: usize, settle: Duration) {
 /// Sends Ctrl+L and reads until the full repaint it asks for is written:
 /// the UI clears the screen, then paints every cell in one
 /// synchronized-update frame, so the frame is whole at the first
-/// `CSI ? 2026 l` after the clear. Returns those bytes, from the Ctrl+L
+/// `CSI ? 2026 l` after the clear. Returns those bytes, from the clear
 /// on, and panics with everything read if the frame has not closed by
 /// [`PTY_DEADLINE`]. Unlike a fixed settle, a throbber repainting on every
-/// tick cannot keep the read open or append its diff frames to the result.
+/// tick cannot keep the read open, add its diff frames after the result,
+/// or pass a frame it painted before the clear for the repaint.
 pub fn ctrl_l_frame(pty: &mut Pty) -> String {
     const CLEAR: &[u8] = b"\x1b[2J";
     const SYNC_END: &[u8] = b"\x1b[?2026l";
@@ -1393,9 +1394,10 @@ pub fn ctrl_l_frame(pty: &mut Pty) -> String {
     let deadline = Instant::now() + PTY_DEADLINE;
     loop {
         let raw = pty.raw();
-        let end = find(raw, CLEAR, at).and_then(|clear| find(raw, SYNC_END, clear));
-        if let Some(end) = end {
-            return String::from_utf8_lossy(&raw[at..end + SYNC_END.len()]).into_owned();
+        let frame =
+            find(raw, CLEAR, at).and_then(|clear| Some((clear, find(raw, SYNC_END, clear)?)));
+        if let Some((clear, end)) = frame {
+            return String::from_utf8_lossy(&raw[clear..end + SYNC_END.len()]).into_owned();
         }
         assert!(
             Instant::now() < deadline,
