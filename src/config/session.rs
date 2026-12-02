@@ -3,7 +3,7 @@ use super::memory::Truncated;
 use super::todo::TodoList;
 use super::*;
 
-use crate::client::{Message, MessageContent, MessageRole, TokenUsage};
+use crate::client::{Message, MessageContent, MessageContentPart, MessageRole, TokenUsage};
 use crate::events::Origin;
 use crate::graph::LastRun;
 use crate::hooks::HooksMap;
@@ -1742,7 +1742,8 @@ impl Session {
             return Some(sent);
         }
         let user_idx = self.messages.iter().rposition(|m| m.role.is_user())?;
-        let user_text = self.messages[user_idx].content.as_text()?.to_string();
+        let (user_text, images) =
+            undone_user_line(&self.messages[user_idx].content, &self.data_urls)?;
         self.messages.truncate(user_idx);
         self.dirty = true;
         self.update_tokens();
@@ -1757,7 +1758,7 @@ impl Session {
         }) {
             self.last_run = None;
         }
-        Some((user_text, Vec::new()))
+        Some((user_text, images))
     }
 
     /// Takes back what the user last sent while the last turn ran (the
@@ -1893,6 +1894,41 @@ fn drop_mid_turn_messages(output: &mut Value, sent: &[String]) {
 /// A placeholder that named none of its line's images is moved past all
 /// the joined images, where it still names none, rather than coming to
 /// name another line's.
+/// Rebuilds the line a stored user message was sent from: its text with an
+/// `[Image #N]` marker where each image sat, and the paths those markers
+/// name. An image whose file is unknown (a URL, or a data URL this session
+/// never recorded a path for) cannot go back to the composer, so it is
+/// dropped along with its marker.
+fn undone_user_line(
+    content: &MessageContent,
+    data_urls: &HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
+    let parts = match content {
+        MessageContent::Text(text) => return Some((text.clone(), Vec::new())),
+        MessageContent::Array(parts) => parts,
+        MessageContent::ToolCalls(_) => return None,
+    };
+    let mut words = Vec::new();
+    let mut images = Vec::new();
+    for part in parts {
+        match part {
+            MessageContentPart::Text { text } => words.push(text.clone()),
+            MessageContentPart::ImageUrl { image_url } => {
+                let path = resolve_data_url(data_urls, image_url.url.clone());
+                if path.starts_with("data:")
+                    || path.starts_with("http://")
+                    || path.starts_with("https://")
+                {
+                    continue;
+                }
+                images.push(path);
+                words.push(image_marker(images.len()));
+            }
+        }
+    }
+    Some((words.join(" "), images))
+}
+
 fn join_mid_turn_lines(lines: &[String], images: Vec<Vec<String>>) -> (String, Vec<String>) {
     let total: usize = images.iter().map(Vec::len).sum();
     let mut images = images.into_iter();
@@ -2071,7 +2107,7 @@ fn ask_session_name(prompter: &dyn Prompter, origin: &Origin) -> Result<String> 
 mod tests {
     use super::*;
     use crate::client::{
-        Message, MessageContent, MessageContentToolCalls, MessageRole, Model, ModelData,
+        ImageUrl, Message, MessageContent, MessageContentToolCalls, MessageRole, Model, ModelData,
         ThinkingBlock, TokenUsage,
     };
     use crate::config::{AppConfig, AppState, RequestContext, WorkingMode};
@@ -2768,6 +2804,116 @@ last_run:
 
     fn undo_text(session: &mut Session) -> Option<String> {
         session.pop_last_exchange().map(|(text, _)| text)
+    }
+
+    /// A session holding one exchange whose prompt is `parts`, with each
+    /// `(data URL, path)` in `recorded` known the way `add_message` records
+    /// an input's images.
+    fn image_exchange(parts: Vec<MessageContentPart>, recorded: &[(&str, &str)]) -> Session {
+        let mut session = Session::default();
+        session.messages.push(Message::new(
+            MessageRole::User,
+            MessageContent::Array(parts),
+        ));
+        session.messages.push(text(MessageRole::Assistant, "reply"));
+        session.data_urls = recorded
+            .iter()
+            .map(|(url, path)| (crate::utils::sha256(url), path.to_string()))
+            .collect();
+        session
+    }
+
+    fn text_part(text: &str) -> MessageContentPart {
+        MessageContentPart::Text {
+            text: text.to_string(),
+        }
+    }
+
+    fn image_part(url: &str) -> MessageContentPart {
+        MessageContentPart::ImageUrl {
+            image_url: ImageUrl {
+                url: url.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn undoing_an_image_prompt_gives_back_its_text_and_image() {
+        let mut session = image_exchange(
+            vec![text_part("what is"), image_part("data:image/png;base64,AA")],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "what is [Image #1]".to_string(),
+                vec!["/tmp/a.png".to_string()]
+            ))
+        );
+        assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn undoing_a_prompt_with_two_images_keeps_each_marker_where_its_image_sat() {
+        let mut session = image_exchange(
+            vec![
+                text_part("compare"),
+                image_part("data:image/png;base64,AA"),
+                text_part("with"),
+                image_part("data:image/png;base64,BB"),
+                text_part("please"),
+            ],
+            &[
+                ("data:image/png;base64,AA", "/tmp/a.png"),
+                ("data:image/png;base64,BB", "/tmp/b.png"),
+            ],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "compare [Image #1] with [Image #2] please".to_string(),
+                vec!["/tmp/a.png".to_string(), "/tmp/b.png".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn undoing_an_image_prompt_drops_an_image_with_no_known_file() {
+        let mut session = image_exchange(
+            vec![
+                text_part("compare"),
+                image_part("data:image/png;base64,AA"),
+                text_part("with"),
+                image_part("https://example.com/b.png"),
+                image_part("data:image/png;base64,BB"),
+            ],
+            &[("data:image/png;base64,BB", "/tmp/b.png")],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "compare with [Image #1]".to_string(),
+                vec!["/tmp/b.png".to_string()]
+            ))
+        );
+        assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn undoing_a_text_prompt_gives_back_its_text_and_no_images() {
+        let mut session = Session::default();
+        session
+            .messages
+            .push(text(MessageRole::User, " spaced  text "));
+        session.messages.push(text(MessageRole::Assistant, "reply"));
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((" spaced  text ".to_string(), Vec::new()))
+        );
     }
 
     /// `round` carrying `texts` the way the tool loop records the user's

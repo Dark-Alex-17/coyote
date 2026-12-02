@@ -697,3 +697,23 @@ fn an_undone_image_line_comes_back_with_its_images() {
         ))
     );
 }
+
+#[test]
+fn undoing_an_answered_image_prompt_gives_the_line_back_with_its_image() {
+    let (mut ctx, mut harness, path) = answered_image_prompt();
+    harness.app.begin_turn(".undo", true);
+    ctx.undo_last_exchange().unwrap();
+    harness.app.end_turn(true, &TurnOutcome::default());
+    harness.app.sync_from_ctx(&mut ctx);
+    assert!(
+        !harness
+            .app
+            .transcript
+            .cells()
+            .iter()
+            .any(|cell| matches!(cell, Cell::User { .. }))
+    );
+    assert!(!ctx.session.as_ref().unwrap().has_user_messages());
+    assert_eq!(harness.app.composer_text(), "look at [Image #1]");
+    assert_eq!(harness.app.pasted_images, [path]);
+}

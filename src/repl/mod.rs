@@ -4320,11 +4320,12 @@ local_hello() {\n\
         });
     }
 
-    /// A multimodal user message has no single text to prefill, so the
-    /// exchange is not undoable; the one existing bail covers it.
+    /// A multimodal exchange is undone like a text one. An image the
+    /// session never recorded a file for cannot be given back, so only the
+    /// text is.
     #[test]
     #[serial]
-    fn undo_after_a_multimodal_exchange_bails_with_nothing_to_undo() {
+    fn undo_after_a_multimodal_exchange_gives_back_its_text() {
         let _guard = crate::testing::TestConfigDirGuard::new("repl");
         let name = unique("repl_undo_multimodal");
         write_graph_agent(&name, SESSION_BLOCK);
@@ -4349,10 +4350,11 @@ local_hello() {\n\
                 .unwrap(),
             );
 
-            let err = repl_command(&mut ctx, ".undo").await.unwrap_err();
+            repl_command(&mut ctx, ".undo").await.unwrap();
 
-            assert_eq!(err.to_string(), "Nothing to undo");
-            assert_eq!(ctx.session.as_ref().unwrap().messages().len(), 2);
+            assert_eq!(ctx.pending_prefill.as_deref(), Some("describe this"));
+            assert!(ctx.pending_prefill_images.is_empty());
+            assert!(ctx.session.as_ref().unwrap().messages().is_empty());
         });
     }
 

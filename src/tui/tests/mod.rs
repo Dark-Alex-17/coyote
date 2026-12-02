@@ -73,6 +73,41 @@ fn vision_model() -> Model {
     Model::from_config("openai", &[data]).remove(0)
 }
 
+/// A vision session holding one answered prompt sent as `look at` and an
+/// image, the way the image route stores it, and a harness whose
+/// transcript shows that exchange. Returns the image's path too.
+fn answered_image_prompt() -> (RequestContext, Harness, String) {
+    let shot = crate::utils::temp_file("-undo-image-", ".png");
+    let _shot_guard = crate::utils::fs::TempFileGuard::new(vec![shot.clone()]);
+    image::RgbaImage::new(2, 2)
+        .save_with_format(&shot, image::ImageFormat::Png)
+        .unwrap();
+    let path = shot.to_str().unwrap().to_string();
+    let mut ctx = chat_ctx();
+    ctx.model = vision_model();
+    let input = run_async(Input::from_files_with_image_slots(
+        &ctx,
+        &format!("look at {}", crate::utils::IMAGE_SLOT),
+        vec![path.clone()],
+        None,
+    ))
+    .unwrap();
+    let mut session = Session::default();
+    session.set_name("temp".to_string());
+    session.add_message(&input, "a reply").unwrap();
+    ctx.session = Some(session);
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    harness
+        .app
+        .begin_turn_with_images("look at [Image #1]", false, 1);
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("a reply".to_string()));
+    harness.app.end_turn(false, &TurnOutcome::default());
+    (ctx, harness, path)
+}
+
 struct Harness {
     clock: Arc<ManualClock>,
     app: App,
