@@ -40,6 +40,9 @@ re-reads, no judgment. The gate's hard rules:
     GAUNTLET_REVIEW_INCOMPLETE: machine line. Its unverified findings keep
     their stated severity, so an unverified 🔴 is in the critical count and
     blocks like any other; single unverified findings add an attention line;
+  - a code-review lane whose OWN verdict line opens its reason with
+    `nothing reviewed:` (only generated or binary files changed) blocks as
+    a plain blocker, not a fault: a re-run reviews nothing either;
   - NEEDS-HUMAN without 🔴 passes but is surfaced as attention required;
   - probe INCONCLUSIVE blocks with an ENVIRONMENT note — it is never
     treated as PASS or FAIL (fix the environment per the plan's local-run
@@ -473,6 +476,10 @@ def main():
             line,
         )
         m_unverified = re.search(r"(\d+) finding\(s\) unverified, kept at their stated severity", line)
+        # CONTRACT: code-reviewer/verdict.py opens the reason with this when
+        # only generated or binary files changed. Not a fault wording, so
+        # retry_gate.py never re-runs the lane for it.
+        m_nothing = re.search(r"^\*\*Verdict: NEEDS-HUMAN\*\* \u2014 nothing reviewed: (.*)$", line)
         if m_incomplete:
             n_unverified = m_incomplete.group(1)
             incomplete_detail["code-review"] = (
@@ -498,6 +505,11 @@ def main():
             blockers.append(
                 f"code-review: {reds} 🔴 CRITICAL finding(s) — fix before claiming done"
             )
+        if m_nothing and not (m_fault or m_incomplete or reds):
+            blockers.append(
+                f"code-review: nothing reviewed ({m_nothing.group(1)}); a review of no "
+                "files is never a pass"
+            )
         suffix = attempts_suffix("code-review")
         if m_fault and reds:
             record("code-review", "BLOCKED", f"PIPELINE-FAULT (degraded lane{suffix}); {reds} 🔴")
@@ -509,6 +521,8 @@ def main():
             record("code-review", "BLOCKED", "review incomplete (verification)")
         elif reds:
             record("code-review", "BLOCKED", f"{reds} 🔴 finding(s)")
+        elif m_nothing:
+            record("code-review", "BLOCKED", f"nothing reviewed: {m_nothing.group(1)}")
         elif m and m.group(1) == "MERGE-READY":
             record("code-review", "GREEN", "MERGE-READY")
         elif m:

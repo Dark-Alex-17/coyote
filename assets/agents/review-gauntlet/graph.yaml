@@ -458,7 +458,7 @@ nodes:
       independent post-implementation review.
 
       Resolved diff: {{diff_spec_resolved}}
-      Changed files: {{changed_files}}
+      Changed files (first 200): {{changed_files}}
 
       Quality bar: rigor={{rigor}}.
 

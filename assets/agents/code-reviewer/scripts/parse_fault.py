@@ -5,7 +5,8 @@ Reached ONLY via parse's `fallback:` route. parse's state_updates wrote an
 "LLM node …failed: <chain>" string into `parse_failure` before routing here;
 this node emits a complete PIPELINE-FAULT `verdict_out` and the graph jumps
 straight to render — a review that could not even parse its request never
-reads as MERGE-READY.
+reads as MERGE-READY. Its PIPELINE-FAULT reason keeps render.py's empty-diff
+backstop off, so the parse fault itself renders.
 """
 
 import json

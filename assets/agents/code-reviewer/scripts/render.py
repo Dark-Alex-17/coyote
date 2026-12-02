@@ -43,6 +43,7 @@ def main():
     reason = one_line(v.get("reason", ""))
     # facts.py routes an empty diff to a fault before verdict runs; this keeps
     # any other path from rendering a clean verdict over zero reviewed files.
+    # The two wordings are the fault reasons of verdict.py and parse_fault.py.
     already_fault = "PIPELINE-FAULT:" in reason or "pipeline fault(s) recorded" in reason
     if not changed and not generated and not binary and not already_fault:
         verdict = "NEEDS-HUMAN"
@@ -111,6 +112,10 @@ def main():
     if generated:
         lines += ["## Generated, not reviewed", ""]
         lines += [f"- `{one_line(g)}`" for g in generated]
+        lines += [""]
+    if binary:
+        lines += ["## Binary, not reviewed", ""]
+        lines += [f"- `{one_line(b)}`" for b in binary]
         lines += [""]
 
     lines += ["## Cross-File Concerns", state.get("cross_file") or "None", ""]

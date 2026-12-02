@@ -6,18 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
-
-const GRAPHS: [&str; 8] = [
-    "adversary",
-    "code-reviewer",
-    "coder",
-    "deep-research",
-    "finding-verifier",
-    "librarian",
-    "review-gauntlet",
-    "step-runner",
-];
+use std::path::{Path, PathBuf};
 
 const NO_SPAWN: [&str; 24] = [
     "adversary/parse",
@@ -48,13 +37,27 @@ const NO_SPAWN: [&str; 24] = [
 
 const SPAWNS: [&str; 1] = ["code-reviewer/aux_lanes"];
 
-fn llm_nodes(agent: &str) -> Vec<(String, serde_yaml::Value)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("assets/agents")
-        .join(agent)
-        .join("graph.yaml");
-    let doc: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&path).unwrap())
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+/// Every shipped graph, as (agent, path), sorted by agent.
+fn graphs() -> Vec<(String, PathBuf)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/agents");
+    let mut graphs: Vec<(String, PathBuf)> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|agent| agent.join("graph.yaml").is_file())
+        .map(|agent| {
+            let name = agent.file_name().unwrap().to_string_lossy().into_owned();
+            (name, agent.join("graph.yaml"))
+        })
+        .collect();
+    graphs.sort();
+    assert!(!graphs.is_empty(), "no graph.yaml under {}", dir.display());
+    graphs
+}
+
+fn llm_nodes(agent: &str, path: &Path) -> Vec<(String, serde_yaml::Value)> {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let doc: serde_yaml::Value =
+        serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     doc["nodes"]
         .as_mapping()
         .unwrap()
@@ -68,8 +71,8 @@ fn llm_nodes(agent: &str) -> Vec<(String, serde_yaml::Value)> {
 fn think_only_llm_nodes_cannot_spawn_agents() {
     let mut flagged = BTreeSet::new();
     let mut unflagged = BTreeSet::new();
-    for agent in GRAPHS {
-        for (id, node) in llm_nodes(agent) {
+    for (agent, path) in graphs() {
+        for (id, node) in llm_nodes(&agent, &path) {
             match &node["can_spawn_agents"] {
                 serde_yaml::Value::Bool(false) => flagged.insert(id),
                 serde_yaml::Value::Null => unflagged.insert(id),
@@ -95,15 +98,17 @@ fn think_only_llm_nodes_cannot_spawn_agents() {
 
 #[test]
 fn a_node_told_to_spawn_agents_keeps_the_tools() {
-    for agent in GRAPHS {
-        for (id, node) in llm_nodes(agent) {
-            let told = node["instructions"]
-                .as_str()
-                .is_some_and(|text| text.contains("agent__spawn"));
+    for (agent, path) in graphs() {
+        for (id, node) in llm_nodes(&agent, &path) {
+            let told = ["instructions", "prompt"].iter().any(|key| {
+                node[*key]
+                    .as_str()
+                    .is_some_and(|text| text.contains("agent__spawn"))
+            });
             assert_eq!(
                 told,
                 SPAWNS.contains(&id.as_str()),
-                "{id}: a node is listed as spawning exactly when its instructions name agent__spawn"
+                "{id}: a node is listed as spawning exactly when its instructions or prompt name agent__spawn"
             );
         }
     }

@@ -134,21 +134,31 @@ def scrubbed_env():
 # --- diff resolution (get_diff semantics) -----------------------------------
 # A caller that already resolved the diff (the review gauntlet) passes it on
 # fixed prompt lines. Its spec wins over the one the parse step extracted, and
-# its file list is checked against this resolution below.
+# its file list is checked against this resolution below, but only when both
+# lines are present: a list alone says nothing about which diff it came from.
 prompt = state.get("initial_prompt") if isinstance(state.get("initial_prompt"), str) else ""
-caller_files = []
+caller_spec = ""
+caller_files = None
 if m := re.search(r"^[ \t]*Resolved diff:[ \t]*(\S+)[ \t]*$", prompt, re.M):
-    spec = m.group(1)
-if m := re.search(r"^[ \t]*Changed files:[ \t]*(\[.*\])[ \t]*$", prompt, re.M):
+    caller_spec = spec = m.group(1)
+if m := re.search(r"^[ \t]*Changed files \(first 200\):(.*)$", prompt, re.M):
     try:
         listed = json.loads(m.group(1))
+        if not isinstance(listed, list):
+            raise ValueError("not a list")
         # the gauntlet's git quotes paths; this resolution reads them verbatim
         caller_files = [unquote_path(p.strip()) for p in listed if isinstance(p, str) and p.strip()]
     except ValueError:
-        notes.append("the caller's Changed files line is not a JSON list; not cross-checked")
+        notes.append(
+            "caller file list not cross-checked: its Changed files line is not a one-line JSON list"
+        )
+if caller_files is not None and not caller_spec:
+    notes.append("caller file list not cross-checked: no Resolved diff line")
+    caller_files = None
 resolved = spec
 files = []
 binary = []
+resolution_failure = ""
 try:
     if spec.startswith("-"):
         raise ValueError(
@@ -183,7 +193,8 @@ try:
                 continue
             files.append(unquote_path(path.strip()))
 except Exception as e:  # noqa: BLE001
-    notes.append(f"diff resolution failed for spec {spec!r}: {e}")
+    resolution_failure = f"diff resolution failed for spec {spec!r}: {e}"
+    notes.append(resolution_failure)
 
 # --- generated files ------------------------------------------------------------
 # Generated code is never grouped, reviewed or anchored: the report lists it as
@@ -323,19 +334,29 @@ def listing(paths, limit=10):
 # A review of a different file set than the caller resolved, or of no files at
 # all, never runs: the fault jumps straight to the verdict, which counts it.
 # Binary files are skipped here but still part of the diff, so they count as
-# covered.
+# covered. facts_note never reaches the report on this path, so a git failure
+# behind the empty resolution goes into the fault itself.
 named = spec if resolved == spec else f"{spec} ({resolved})"
 covered = files + generated + binary
-uncovered = [f for f in caller_files if f not in set(covered)]
+uncovered = [f for f in caller_files or [] if f not in set(covered)]
+cause = ""
+if resolution_failure:
+    clipped = resolution_failure.replace("\n", " ")
+    if len(clipped) > 200:
+        clipped = clipped[:197] + "..."
+    cause = f" ({clipped})"
 fault = ""
 if uncovered:
     fault = (
-        f"PIPELINE-FAULT: the caller listed {len(caller_files)} changed file(s) "
-        f"({listing(caller_files)}) but the diff {named} resolved to {len(covered)} here "
-        f"({listing(covered)}); not covered here: {listing(uncovered)}; the review did not run"
+        f"PIPELINE-FAULT: caller resolved {caller_spec} to {len(caller_files)} changed file(s) "
+        f"({listing(caller_files)}); this review resolved {named} to {len(covered)} "
+        f"({listing(covered)}){cause}; not covered here: {listing(uncovered)}; the review did not run"
     )
 elif not covered:
-    fault = f"PIPELINE-FAULT: the diff {named} resolved to no changed files; the review did not run"
+    fault = (
+        f"PIPELINE-FAULT: the diff {named} resolved to no changed files{cause}; "
+        "the review did not run"
+    )
 if fault:
     out["facts_fault"] = fault
 # A diff of only generated or binary files has nothing to group or review; the

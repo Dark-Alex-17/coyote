@@ -57,8 +57,13 @@ those rules are *structure*:
   flag never removes a rule-selected lane. `forced_lanes` from the caller
   override everything exactly.
 - **The code-review lane reviews the diff `signals.py` resolved**: its prompt
-  carries `Resolved diff:` and `Changed files:` lines, and code-reviewer
-  faults (a degraded lane) when its own resolution does not cover that list.
+  carries `Resolved diff:` and `Changed files (first 200):` lines, and
+  code-reviewer faults (a degraded lane) when its own resolution does not
+  cover that list. A code-review verdict reason opening with
+  `nothing reviewed:` (only generated or binary files changed) blocks the
+  lane without a fault, so it is never re-run.
+- **Only the lanes spawn agents**: the `parse` and `select_lanes` llm nodes
+  set `can_spawn_agents: false`, hiding the engine's helper-agent tools.
 - **Conditional lanes without dynamic routing**: each lane is a `map` node
   over a 0-or-1-item list — an empty list means the map runs zero branches
   (map-over-nothing), which *is* the skip mechanism. All four maps join at

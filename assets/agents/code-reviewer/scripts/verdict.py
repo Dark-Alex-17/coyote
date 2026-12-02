@@ -345,19 +345,26 @@ def main():
     if yellow_correctness:
         reasons.append(f"{yellow_correctness} 🟡 [correctness] finding(s) outside the deferred section")
     if faults:
-        # CONTRACT: review-gauntlet/verdict_gate.py anchors on this wording
+        # CONTRACT: review-gauntlet/verdict_gate.py anchors on this wording, and
+        # render.py's empty-diff backstop leaves a reason carrying it alone
         reasons.append("pipeline fault(s) recorded — degraded run")
     if soft_notes:
         # Deliberately does NOT match the gauntlet's degraded-run anchors:
         # a per-finding verifier fault is not a re-runnable lane fault.
         reasons.append(f"{len(soft_fv)} finding(s) unverified (verifier branch fault)")
     generated = [g for g in (state.get("generated_files") or []) if isinstance(g, str)]
-    if generated and not changed:
-        # A diff of generated files only is a review of nothing, never MERGE-READY.
-        reasons.append(f"{len(generated)} generated file(s) changed, none reviewed")
     binary = [b for b in (state.get("binary_files") or []) if isinstance(b, str)]
+    unreviewed = []
+    if generated and not changed:
+        unreviewed.append(f"{len(generated)} generated file(s) changed, none reviewed")
     if binary and not changed:
-        reasons.append(f"{len(binary)} binary file(s) changed, none reviewed")
+        unreviewed.append(f"{len(binary)} binary file(s) changed, none reviewed")
+    if unreviewed and not faults:
+        # CONTRACT: review-gauntlet/verdict_gate.py blocks the lane when this
+        # wording OPENS the reason: a review of nothing is never a pass.
+        reasons.insert(0, "nothing reviewed: " + "; ".join(unreviewed))
+    else:
+        reasons.extend(unreviewed)
     if coverage_notes:
         reasons.append(f"{total_files - len(changed)} changed file(s) not reviewed (file cap)")
     if has_triggers:
@@ -394,7 +401,8 @@ except Exception as e:  # noqa: BLE001 — never crash into a silent verdict
                 "verdict_out": {
                     "verdict": "NEEDS-HUMAN",
                     # CONTRACT: review-gauntlet/verdict_gate.py reads this
-                    # prefix on the Verdict line as a degraded lane.
+                    # prefix on the Verdict line as a degraded lane, and
+                    # render.py's empty-diff backstop leaves it alone.
                     "reason": f"PIPELINE-FAULT: verdict computation error: {e} — human review required",
                     "counts": {}, "deferred_count": 0, "dropped_count": 0,
                     "dropped_titles": [], "attention": [f"PIPELINE-FAULT: verdict script error: {e}"],

@@ -31983,7 +31983,7 @@ print(json.dumps({
     }
 
     #[test]
-    fn code_reviewer_render_no_changes_regression() {
+    fn code_reviewer_render_empty_diff_is_a_fault_not_a_stub() {
         if !cmd_available("python3") {
             eprintln!("skipping: python3 not available");
             return;
@@ -32095,6 +32095,14 @@ print(json.dumps({
         assert!(
             report.contains("PIPELINE-FAULT: finding verification failed"),
             "the verifier fault must render: {report}"
+        );
+        let verdict_line = report
+            .lines()
+            .find(|l| l.starts_with("**Verdict: "))
+            .unwrap_or_else(|| panic!("no Verdict line: {report}"));
+        assert!(
+            verdict_line.contains("pipeline fault(s) recorded"),
+            "the backstop must keep verdict.py's fault reason: {report}"
         );
         assert!(
             !report.contains("No changes to review."),
