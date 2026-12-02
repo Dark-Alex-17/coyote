@@ -2433,6 +2433,21 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_peer_table_is_written_owner_only_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let (table, _tmp) = table("peers-mode");
+        table.observe(sighting("aa", None), SystemTime::now());
+
+        table.persist_if_dirty().unwrap();
+
+        let mode = fs::metadata(&table.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     /// On write, a file this build cannot read holds nothing to merge: it is replaced
     /// with this table, not set aside and not refused.
     #[test]

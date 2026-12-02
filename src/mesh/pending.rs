@@ -6,9 +6,7 @@
 //! peer's reply can never be matched against one.
 
 use crate::mesh::access::{ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS};
-use crate::mesh::jsonl::{
-    DirMode, FileMode, JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord,
-};
+use crate::mesh::jsonl::{JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{Disposition, PEER_ID_MAX_CHARS, PeerMessage};
 use crate::mesh::notify::NoticeText;
 use crate::mesh::request::{redact_hashes, short};
@@ -138,12 +136,10 @@ pub(crate) const PENDING_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// Both stores hold what other sessions asked and sent, so only their owner may read the
-/// data file; the directory and the lock file take the platform default. A write waits
-/// on another process's lock for as long as it is held.
+/// Both stores hold what other sessions asked and sent; like every mesh store, the data
+/// file and its lock are owner-only. A write waits on another process's lock for as long
+/// as it is held.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
-    file_mode: FileMode::OwnerOnly,
-    dir_mode: DirMode::Default,
     lock_wait: LockWait::Blocking,
 };
 
@@ -3571,12 +3567,11 @@ mod tests {
 
     /// The data file is the temp file renamed into place, so its `0o600` under umask 0
     /// is the temp's create mode; a file left `0o644` by hand is replaced the same way.
-    /// The directory and the lock file are created with the platform default, which
-    /// umask 0 leaves whole.
+    /// The directory and the lock file are created owner-only too, whatever the umask.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(umask)]
-    fn the_data_file_is_owner_only_and_the_directory_and_lock_take_the_default_modes() {
+    fn the_data_file_directory_and_lock_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         fn mode(path: &Path) -> u32 {
             fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -3586,9 +3581,9 @@ mod tests {
             assert!(!dir.exists(), "{}", dir.display());
             write();
             assert_eq!(mode(path), 0o600, "{}", path.display());
-            assert_eq!(mode(dir), 0o777, "{}", dir.display());
+            assert_eq!(mode(dir), 0o700, "{}", dir.display());
             let lock_path = path.with_added_extension("lock");
-            assert_eq!(mode(&lock_path), 0o666, "{}", lock_path.display());
+            assert_eq!(mode(&lock_path), 0o600, "{}", lock_path.display());
             fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
             write();
             assert_eq!(mode(path), 0o600, "{} after a rewrite", path.display());

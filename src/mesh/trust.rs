@@ -6281,6 +6281,20 @@ mod tests {
         assert!(path.is_dir(), "the path is left as it was");
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_trust_file_is_written_owner_only_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let fx = Fixture::new("trust-mode");
+
+        fx.trust_identity(&fake_hash(0x11), t_epoch(2_000));
+
+        let mode = fs::metadata(fx.store.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     #[test]
     fn a_missing_trust_list_opens_empty_and_creates_nothing() {
         let tmp = TempDir::new("trust-full-missing");

@@ -2,10 +2,11 @@
 //! whole on the first line that is not a record of this build's version. Every read
 //! parses the whole file: a partial list would drop a record silently.
 
-use crate::mesh::lock::{LockFileFailure, LockFileMode, LockWaitKind, open_and_lock};
+use crate::mesh::identity::create_private_dir;
+use crate::mesh::lock::{LockFileFailure, LockWaitKind, open_and_lock};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::schema::{Store, VersionProbe};
-use crate::mesh::{write_atomically, write_atomically_owner_only};
+use crate::mesh::write_atomically;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -13,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
 use std::io;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// One line of a `JsonlStore`.
 pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
@@ -43,32 +44,6 @@ pub(crate) trait KeyedRecord: StoreRecord {
     fn id(&self) -> &str;
 }
 
-/// How the data file and its temp are created.
-#[derive(Clone, Copy)]
-pub(crate) enum FileMode {
-    /// Readable by the owner alone: `write_atomically_owner_only`.
-    OwnerOnly,
-    /// Under the process umask: `write_atomically`.
-    Default,
-}
-
-/// How the store's directory is created when it is missing, by a write or by taking the
-/// file lock.
-#[derive(Clone, Copy)]
-pub(crate) enum DirMode {
-    /// `fs::create_dir_all`, under the process umask.
-    Default,
-}
-
-impl DirMode {
-    fn create(self, dir: &Path) -> Result<()> {
-        let created = match self {
-            Self::Default => fs::create_dir_all(dir),
-        };
-        created.with_context(|| format!("Failed to create directory '{}'", dir.display()))
-    }
-}
-
 /// How a mutation waits on `<path>.lock` while another process holds it.
 #[derive(Clone, Copy)]
 pub(crate) enum LockWait {
@@ -78,8 +53,6 @@ pub(crate) enum LockWait {
 
 #[derive(Clone, Copy)]
 pub(crate) struct StoreOptions {
-    pub file_mode: FileMode,
-    pub dir_mode: DirMode,
     pub lock_wait: LockWait,
 }
 
@@ -182,11 +155,7 @@ impl<R: StoreRecord> JsonlStore<R> {
             );
             text.push('\n');
         }
-        self.create_dir()?;
-        match self.options.file_mode {
-            FileMode::OwnerOnly => write_atomically_owner_only(&self.path, text.as_bytes()),
-            FileMode::Default => write_atomically(&self.path, text.as_bytes()),
-        }
+        write_atomically(&self.path, text.as_bytes())
     }
 
     /// Runs `mutate` on the records with both locks held, the in-process one first;
@@ -210,28 +179,22 @@ impl<R: StoreRecord> JsonlStore<R> {
         self.with_locked(mutate).map(Some)
     }
 
-    /// The store's directory, made per `DirMode` before `write_atomically*` or the file
-    /// lock would make it under the umask.
-    fn create_dir(&self) -> Result<()> {
-        match self.path.parent() {
-            Some(parent) => self.options.dir_mode.create(parent),
-            None => Ok(()),
-        }
-    }
-
     /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
     /// Coyote process of one identity shares the cache directory, and the write renames
     /// over the file itself, so the lock lives on a sibling that is never replaced. The
-    /// lock file takes the umask whatever `FileMode` says of the data file.
+    /// lock file, like the data file, is created 0600 on unix, in a directory created
+    /// owner-only, and there a symlinked lock file is refused.
     fn file_lock(&self) -> Result<File> {
-        self.create_dir()?;
+        if let Some(parent) = self.path.parent() {
+            create_private_dir(parent)?;
+        }
         let lock_path = self.path.with_added_extension("lock");
         #[cfg(test)]
         lock_waits::arrive(&lock_path);
         let wait = match self.options.lock_wait {
             LockWait::Blocking => LockWaitKind::Blocking,
         };
-        let lock_err = match open_and_lock(&lock_path, LockFileMode::Umask, wait) {
+        let lock_err = match open_and_lock(&lock_path, wait) {
             Ok(file) => return Ok(file),
             Err(LockFileFailure::Open(err)) => {
                 return Err(err).with_context(|| {
@@ -242,6 +205,7 @@ impl<R: StoreRecord> JsonlStore<R> {
                     )
                 });
             }
+            Err(LockFileFailure::Refused(err)) => return Err(err),
             Err(LockFileFailure::Lock(err)) => err,
             Err(LockFileFailure::Held(_)) => io::ErrorKind::WouldBlock.into(),
         };
@@ -365,56 +329,104 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn store(tmp: &TempDir, file_mode: FileMode) -> JsonlStore<PendingRecord> {
+    fn store(tmp: &TempDir) -> JsonlStore<PendingRecord> {
         JsonlStore::new(
             tmp.path.join("mesh").join("pending-inst.jsonl"),
             StoreOptions {
-                file_mode,
-                dir_mode: DirMode::Default,
                 lock_wait: LockWait::Blocking,
             },
         )
     }
 
     #[cfg(unix)]
-    #[test]
-    #[serial_test::serial(umask)]
-    fn the_lock_file_takes_the_umask_default_whatever_the_data_file_mode() {
+    fn mode_of(path: &std::path::Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
-        let _umask = crate::testing::UmaskGuard::zero();
-        for (tag, file_mode) in [
-            ("jsonl-lock-mode-owner-only", FileMode::OwnerOnly),
-            ("jsonl-lock-mode-default", FileMode::Default),
-        ] {
-            let tmp = TempDir::new(tag);
-            let store = store(&tmp, file_mode);
-
-            drop(store.file_lock().unwrap());
-
-            let lock_path = store.path().with_added_extension("lock");
-            let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o666, "{tag}");
-        }
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_lock_follows_a_symlinked_lock_file() {
-        let tmp = TempDir::new("jsonl-lock-symlink");
-        let store = store(&tmp, FileMode::Default);
-        let target = tmp.path.join("elsewhere.lock");
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&target, store.path().with_added_extension("lock")).unwrap();
+    #[serial_test::serial(umask)]
+    fn the_lock_file_and_a_directory_it_creates_are_owner_only_under_any_umask() {
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("jsonl-lock-mode");
+        let store = store(&tmp);
 
         drop(store.file_lock().unwrap());
 
-        assert!(target.is_file());
+        assert_eq!(mode_of(&store.path().with_added_extension("lock")), 0o600);
+        assert_eq!(mode_of(store.path().parent().unwrap()), 0o700);
+    }
+
+    /// Nothing is chmod'ed: a directory that already exists keeps its mode through a
+    /// lock and a write.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn an_existing_directory_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("jsonl-existing-dir-mode");
+        let store = store(&tmp);
+        let dir = store.path().parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        store
+            .with_locked(|records| store.write_all(&records))
+            .unwrap();
+
+        assert_eq!(mode_of(dir), 0o755);
+        assert_eq!(mode_of(store.path()), 0o600);
+    }
+
+    /// Reading or locking a store leaves a file left 0644 as it is; the next write
+    /// replaces it with a 0600 one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn a_0644_data_file_keeps_its_mode_until_the_next_write_makes_it_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("jsonl-existing-file-mode");
+        let store = store(&tmp);
+        store.write_all(&[]).unwrap();
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(store.list().unwrap().is_empty());
+        drop(store.file_lock().unwrap());
+        assert_eq!(mode_of(store.path()), 0o644, "after a read and a lock");
+
+        store.write_all(&[]).unwrap();
+        assert_eq!(mode_of(store.path()), 0o600, "after a write");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_refuses_a_symlinked_lock_file() {
+        let tmp = TempDir::new("jsonl-lock-symlink");
+        let store = store(&tmp);
+        let target = tmp.path.join("elsewhere.lock");
+        let lock_path = store.path().with_added_extension("lock");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        let err = store.file_lock().unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is a symlink; expected a regular file",
+                lock_path.display()
+            )
+        );
+        assert!(!target.exists());
     }
 
     #[test]
     fn taking_the_lock_waits_for_its_holder() {
         let tmp = TempDir::new("jsonl-lock-wait");
-        let store = Arc::new(store(&tmp, FileMode::Default));
+        let store = Arc::new(store(&tmp));
         let lock_path = store.path().with_added_extension("lock");
         let held = lock_waits::hold_file_lock(store.path());
         let since = lock_waits::arrivals_on(&lock_path);
@@ -437,7 +449,7 @@ mod tests {
     #[test]
     fn lock_failures_name_the_directory_or_the_lock_file() {
         let tmp = TempDir::new("jsonl-lock-failures");
-        let store = store(&tmp, FileMode::Default);
+        let store = store(&tmp);
         let dir = store.path().parent().unwrap().to_path_buf();
         fs::write(&dir, "").unwrap();
         let err = store.file_lock().unwrap_err();

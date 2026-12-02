@@ -9,7 +9,7 @@
 //! to land. Every read parses the whole file and refuses it on the first bad line, as the
 //! pending store does, and the file is cache, so the remedy is to move it aside.
 
-use crate::mesh::jsonl::{DirMode, FileMode, JsonlStore, LockWait, StoreOptions, StoreRecord};
+use crate::mesh::jsonl::{JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{PEER_ID_MAX_CHARS, is_wire_id};
 use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::shares::PeerRef;
@@ -64,11 +64,9 @@ const GRANT_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// The data file, its directory and the lock all take the platform default, and a write
-/// waits on another process's lock for as long as it is held.
+/// Like every mesh store, the data file and its lock are owner-only. A write waits on
+/// another process's lock for as long as it is held.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
-    file_mode: FileMode::Default,
-    dir_mode: DirMode::Default,
     lock_wait: LockWait::Blocking,
 };
 
@@ -1512,12 +1510,13 @@ mod tests {
         assert_eq!(store.list().unwrap(), [granted]);
     }
 
-    /// The data file is the temp file renamed into place, created under the umask like
-    /// the directory and the lock file, so umask 0 leaves all three whole.
+    /// The data file is the temp file renamed into place, so its `0o600` under umask 0
+    /// is the temp's create mode; a file left `0o644` by hand is replaced the same way.
+    /// The directory and the lock file are created owner-only too.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(umask)]
-    fn the_data_file_directory_and_lock_take_the_default_modes() {
+    fn the_data_file_directory_and_lock_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         fn mode(path: &Path) -> u32 {
             fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -1541,12 +1540,12 @@ mod tests {
 
         grant("req-1");
 
-        assert_eq!(mode(store.path()), 0o666);
-        assert_eq!(mode(&dir), 0o777);
-        assert_eq!(mode(&lock_path), 0o666);
+        assert_eq!(mode(store.path()), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&lock_path), 0o600);
         fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
         grant("req-2");
-        assert_eq!(mode(store.path()), 0o666, "after a rewrite");
+        assert_eq!(mode(store.path()), 0o600, "after a rewrite");
         assert_eq!(
             siblings_of(store.path()),
             ["grants-inst.jsonl", "grants-inst.jsonl.lock"],

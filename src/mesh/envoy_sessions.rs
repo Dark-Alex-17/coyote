@@ -13,14 +13,15 @@
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{
-    ExistingInstanceLock, InstanceLock, LockFileFailure, LockFileMode, LockWaitKind, open_and_lock,
+    ExistingInstanceLock, InstanceLock, LockFileFailure, LockWaitKind, open_and_lock,
 };
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
-    write_atomically_owner_only,
+    write_atomically,
 };
+use crate::utils::fs::create_private_dir_all;
 
 use log::warn;
 use parking_lot::Mutex;
@@ -234,6 +235,9 @@ pub(crate) enum EnvoyMemoryError {
         path: PathBuf,
         source: io::Error,
     },
+    /// The lock beside the index is a symlink, or could not be inspected; the text is
+    /// the shared lock refusal, shown as it is.
+    LockRefused(String),
     /// The record under `key` names another identity than the one asking; it is not
     /// handed back.
     WrongIdentity {
@@ -292,6 +296,7 @@ impl fmt::Display for EnvoyMemoryError {
                 "Failed to lock mesh {STORE_NAME} lock '{}': {source}",
                 path.display()
             ),
+            Self::LockRefused(refusal) => f.write_str(refusal),
             Self::WrongIdentity { key, asked, found } => write!(
                 f,
                 "Mesh {STORE_NAME} record {key} belongs to identity {found}, not {asked}; refusing to hand it over"
@@ -320,6 +325,7 @@ impl std::error::Error for EnvoyMemoryError {
             Self::Version { .. }
             | Self::Unversioned { .. }
             | Self::NotARecord { .. }
+            | Self::LockRefused(_)
             | Self::WrongIdentity { .. }
             | Self::WrongDestination { .. }
             | Self::NotAnIdentity(_)
@@ -606,7 +612,14 @@ impl EnvoySessions {
                     Ok(ExistingInstanceLock::Held) => return Ok(()),
                     Ok(ExistingInstanceLock::Taken(lock)) => Some(lock),
                     Ok(ExistingInstanceLock::Absent) => None,
-                    Err(source) => {
+                    Err(failure) => {
+                        let source = match failure {
+                            LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
+                            LockFileFailure::Refused(refusal) => {
+                                return Err(EnvoyMemoryError::LockRefused(format!("{refusal:#}")));
+                            }
+                            LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
+                        };
                         return Err(EnvoyMemoryError::Lock {
                             path: mesh_cache_dir(cache_dir).join(format!("{name}.lock")),
                             source,
@@ -1238,18 +1251,22 @@ impl EnvoySessions {
     /// is renamed over on every write, so the lock lives on a sibling that is never
     /// replaced. The store directory is created here, owner-only, which is why nothing
     /// takes the lock for a store that does not exist yet; a store a sweep listed is not
-    /// created, so the lock fails once its directory has gone.
+    /// created, so the lock fails once its directory has gone. On unix a symlinked lock
+    /// file is refused.
     fn file_lock(&self) -> Result<File, EnvoyMemoryError> {
         if self.create_dir {
-            create_dirs_owner_only(&self.dir).map_err(|source| EnvoyMemoryError::Io {
+            create_private_dir_all(&self.dir).map_err(|source| EnvoyMemoryError::Io {
                 path: self.dir.clone(),
                 source,
             })?;
         }
         let path = self.index_path().with_added_extension("lock");
-        open_and_lock(&path, LockFileMode::OwnerOnly, LockWaitKind::Blocking).map_err(|failure| {
+        open_and_lock(&path, LockWaitKind::Blocking).map_err(|failure| {
             let source = match failure {
                 LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
+                LockFileFailure::Refused(refusal) => {
+                    return EnvoyMemoryError::LockRefused(format!("{refusal:#}"));
+                }
                 LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
             };
             EnvoyMemoryError::Lock { path, source }
@@ -1274,7 +1291,7 @@ impl EnvoySessions {
             path: path.clone(),
             source: io::Error::other(err),
         })?;
-        write_owner_only(&path, text.as_bytes())
+        write_with_cause_chain(&path, text.as_bytes())
     }
 
     /// One locked read-modify-write of the index: under `write_lock` then `file_lock`,
@@ -1334,7 +1351,7 @@ impl EnvoySessions {
             path: path.clone(),
             source: io::Error::other(err),
         })?;
-        write_owner_only(&path, text.as_bytes())
+        write_with_cause_chain(&path, text.as_bytes())
     }
 
     fn remove_record(&self, key: &str) -> Result<bool, EnvoyMemoryError> {
@@ -1608,27 +1625,12 @@ fn evict(
     removed
 }
 
-/// `write_atomically_owner_only` with its whole cause chain kept, since the typed error
-/// shows one line.
-fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
-    write_atomically_owner_only(path, bytes).map_err(|err| EnvoyMemoryError::Io {
+/// `write_atomically` with its whole cause chain kept, since the typed error shows one line.
+fn write_with_cause_chain(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
+    write_atomically(path, bytes).map_err(|err| EnvoyMemoryError::Io {
         path: path.to_path_buf(),
         source: io::Error::other(format!("{err:#}")),
     })
-}
-
-/// `create_dir_all` that creates every directory it has to create owner-only, in the
-/// mkdir itself rather than by a chmod afterwards; a directory that already existed is
-/// not touched.
-fn create_dirs_owner_only(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
 }
 
 /// One whole-file document of `store`, or `None` when the file is not there. The version
@@ -1938,7 +1940,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_index_lock_follows_a_symlinked_lock_file() {
+    fn the_index_lock_refuses_a_symlinked_lock_file() {
         let tmp = TempDir::new("envoy-sessions-lock-symlink");
         let store = store(&tmp, &enabled());
         let lock_path = store.index_path().with_added_extension("lock");
@@ -1947,9 +1949,16 @@ mod tests {
         fs::remove_file(&lock_path).unwrap();
         std::os::unix::fs::symlink(&target, &lock_path).unwrap();
 
-        drop(store.file_lock().unwrap());
+        let err = store.file_lock().unwrap_err();
 
-        assert!(target.is_file());
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is a symlink; expected a regular file",
+                lock_path.display()
+            )
+        );
+        assert!(!target.exists());
     }
 
     #[test]

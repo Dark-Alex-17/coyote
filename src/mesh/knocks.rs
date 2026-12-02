@@ -1,5 +1,5 @@
 use crate::mesh::announce::{MAX_DISPLAY_NAME_BYTES, is_control_or_invisible};
-use crate::mesh::jsonl::{DirMode, FileMode, JsonlStore, LockWait, StoreOptions, StoreRecord};
+use crate::mesh::jsonl::{JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::request::NAME_HASH_LEN;
 use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339};
@@ -68,12 +68,10 @@ const KNOCK_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// The data file, its directory and the lock all take the platform default. A write
-/// waits for a holder rather than refusing: a knock is never dropped for landing at the
-/// same time as another.
+/// Like every mesh store, the data file and its lock are owner-only. A write waits for a
+/// holder rather than refusing: a knock is never dropped for landing at the same time as
+/// another.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
-    file_mode: FileMode::Default,
-    dir_mode: DirMode::Default,
     lock_wait: LockWait::Blocking,
 };
 
@@ -1375,12 +1373,13 @@ mod tests {
         );
     }
 
-    /// The data file is the temp file renamed into place, created under the umask like
-    /// the directory and the lock file, so umask 0 leaves all three whole.
+    /// The data file is the temp file renamed into place, so its `0o600` under umask 0
+    /// is the temp's create mode; a file left `0o644` by hand is replaced the same way.
+    /// The directory and the lock file are created owner-only too.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(umask)]
-    fn the_data_file_directory_and_lock_take_the_default_modes() {
+    fn the_data_file_directory_and_lock_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         fn mode(path: &Path) -> u32 {
             fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -1396,14 +1395,14 @@ mod tests {
             .append(knock("first", t_epoch(1_000)), t_epoch(1_000))
             .unwrap();
 
-        assert_eq!(mode(cache.path()), 0o666);
-        assert_eq!(mode(&dir), 0o777);
-        assert_eq!(mode(&lock_path), 0o666);
+        assert_eq!(mode(cache.path()), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&lock_path), 0o600);
         fs::set_permissions(cache.path(), fs::Permissions::from_mode(0o644)).unwrap();
         cache
             .append(knock("second", t_epoch(1_000)), t_epoch(1_000))
             .unwrap();
-        assert_eq!(mode(cache.path()), 0o666, "after a rewrite");
+        assert_eq!(mode(cache.path()), 0o600, "after a rewrite");
         assert_eq!(
             siblings_of(cache.path()),
             ["knocks.jsonl", "knocks.jsonl.lock"],

@@ -4,7 +4,7 @@
 
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::sent_threads::SENT_THREADS_MAX_ENTRIES;
-use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
+use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically};
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::warn;
@@ -146,7 +146,7 @@ pub(crate) fn save_card_refusals(path: &Path, refused: &[String]) {
     };
     let written = serde_json::to_vec_pretty(&file)
         .context("Failed to serialize the mesh card-refusal list")
-        .and_then(|json| write_atomically_owner_only(path, &json));
+        .and_then(|json| write_atomically(path, &json));
     if let Err(err) = written {
         warn!(
             "Failed to persist mesh card-refusal list: {}",

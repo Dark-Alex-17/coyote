@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, warn};
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError, copy, read_dir, remove_file, rename};
@@ -107,13 +107,41 @@ pub(crate) fn refuse_symlinked_dir(dir: &Path, reason: &str) -> bool {
 /// writing is never a link to somewhere else. A missing file passes.
 pub(crate) fn refuse_symlinked_file(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            bail!("{} is a symlink; expected a regular file", path.display())
-        }
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(symlink_refusal(path)),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("Failed to inspect {}", path.display())),
     }
+}
+
+fn symlink_refusal(path: &Path) -> anyhow::Error {
+    anyhow!("{} is a symlink; expected a regular file", path.display())
+}
+
+/// The `refuse_symlinked_file` refusal when `error` is the ELOOP a
+/// `lock_file_options` open of `path` fails with because `path` is a
+/// symlink; `None` for any other error.
+pub(crate) fn refused_symlink_open(path: &Path, error: &io::Error) -> Option<anyhow::Error> {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return Some(symlink_refusal(path));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, error);
+    None
+}
+
+/// Read-write, created without truncating; on unix created 0600 and never
+/// opened through a symlink.
+pub(crate) fn lock_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options
 }
 
 /// How long `ExclusiveLock::acquire` keeps retrying before it refuses.
@@ -210,26 +238,12 @@ pub(crate) fn open_lock_file(lock_path: &Path) -> Result<File> {
 /// a symlink too, so a link planted between the lstat check and the open
 /// is still refused, with the same wording as the check.
 fn open_lock_file_unchecked(lock_path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    match options.open(lock_path) {
-        Ok(file) => Ok(file),
-        #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            bail!(
-                "{} is a symlink; expected a regular file",
-                lock_path.display()
-            )
-        }
-        Err(error) => {
-            Err(error).with_context(|| format!("Failed to open lock file {}", lock_path.display()))
-        }
-    }
+    lock_file_options().open(lock_path).map_err(|error| {
+        refused_symlink_open(lock_path, &error).unwrap_or_else(|| {
+            anyhow::Error::new(error)
+                .context(format!("Failed to open lock file {}", lock_path.display()))
+        })
+    })
 }
 
 /// For `read_holder_pid` in a process that finds the lock taken.

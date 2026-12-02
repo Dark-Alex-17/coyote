@@ -294,22 +294,12 @@ pub(crate) fn capped_peer_text(text: &str, budget: usize) -> Option<CappedText> 
 /// under a guessable name is never followed; a symlink at `path` itself is refused, since
 /// renaming over it would replace the link while a write through it would land wherever
 /// it points. The workspace share list lives in the repository, so a clone chooses what
-/// is at these names.
+/// is at these names. On unix the temp file is created 0600, so the bytes are never
+/// readable by others, not even between the write and the rename, and a missing parent
+/// is created owner-only; a file or directory already there is not chmod'ed.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomically_with(path, bytes, false)
-}
-
-/// `write_atomically` for a file only its owner may read: the temp file is created
-/// `0o600` on unix, so the bytes are never readable by others, not even between the
-/// write and the rename. Elsewhere the mode is the platform's.
-pub(crate) fn write_atomically_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomically_with(path, bytes, true)
-}
-
-fn write_atomically_with(path: &Path, bytes: &[u8], owner_only: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
+        identity::create_private_dir(parent)?;
     }
     refuse_symlink(path)?;
     let nanos = SystemTime::now()
@@ -322,12 +312,8 @@ fn write_atomically_with(path: &Path, bytes: &[u8], owner_only: bool) -> Result<
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if owner_only {
-            open.mode(0o600);
-        }
+        open.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = owner_only;
     let mut file = open
         .open(&tmp)
         .with_context(|| format!("Failed to write '{}'", path.display()))?;
@@ -651,36 +637,52 @@ mod tests {
         assert!(text.contains(&blocked.display().to_string()), "{text}");
     }
 
+    /// The file is the temp renamed into place, so its mode under umask 0 is the temp's
+    /// create mode; a file left 0644 by hand is replaced by a 0600 one on the next write.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(umask)]
-    fn the_owner_only_write_yields_a_0600_file_and_the_plain_write_the_platform_mode() {
+    fn write_atomically_creates_its_temp_and_so_the_file_0600_under_any_umask() {
         use std::os::unix::fs::PermissionsExt;
         let _umask = crate::testing::UmaskGuard::zero();
         let tmp = TempDir::new("write-atomically-owner-only");
         let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
         let private = tmp.path.join("private.yaml");
-        write_atomically_owner_only(&private, b"first").unwrap();
+        write_atomically(&private, b"first").unwrap();
         assert_eq!(fs::read(&private).unwrap(), b"first");
         assert_eq!(mode_of(&private), 0o600);
-        write_atomically_owner_only(&private, b"second").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomically(&private, b"second").unwrap();
         assert_eq!(fs::read(&private).unwrap(), b"second");
-        assert_eq!(mode_of(&private), 0o600);
-
-        let shared = tmp.path.join("shared.yaml");
-        write_atomically(&shared, b"open").unwrap();
-        assert_eq!(fs::read(&shared).unwrap(), b"open");
-        assert_eq!(
-            mode_of(&shared),
-            0o666,
-            "the plain write is left to the umask"
-        );
+        assert_eq!(mode_of(&private), 0o600, "after a rewrite");
         assert_eq!(
             fs::read_dir(&tmp.path).unwrap().count(),
-            2,
+            1,
             "no temp is left"
         );
+    }
+
+    /// A missing parent is created owner-only; one that already exists keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn write_atomically_creates_a_missing_parent_0700_and_leaves_an_existing_one_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("write-atomically-parent-mode");
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let fresh = tmp.path.join("outer").join("inner");
+        write_atomically(&fresh.join("state.json"), b"x").unwrap();
+        assert_eq!(mode_of(&fresh), 0o700);
+        assert_eq!(mode_of(fresh.parent().unwrap()), 0o700);
+
+        let existing = tmp.path.join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        write_atomically(&existing.join("state.json"), b"x").unwrap();
+        assert_eq!(mode_of(&existing), 0o755);
     }
 
     /// A clone can plant whatever it likes beside the workspace share list, so a link at

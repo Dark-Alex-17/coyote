@@ -10,7 +10,7 @@
 //! it; if the key is still unknown, the body is neither recorded nor acknowledged, so the
 //! node keeps it for a later fetch, a bounded number of times.
 
-use crate::mesh::lock::{LockFileFailure, LockFileMode, LockWaitKind, open_and_lock};
+use crate::mesh::lock::{LockFileFailure, LockWaitKind, open_and_lock};
 use crate::mesh::peers::PeerTable;
 use crate::mesh::propagation::{PropagationNode, lxmf_delivery_hash, lxmf_delivery_hash_of};
 use crate::mesh::request::{
@@ -23,7 +23,7 @@ use crate::mesh::{
     PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, mesh_cache_dir, parse_rfc3339, rfc3339_utc,
     write_atomically,
 };
-use crate::utils::fs::{read_holder_pid, write_holder_pid};
+use crate::utils::fs::{create_private_dir_all, read_holder_pid, write_holder_pid};
 
 use async_trait::async_trait;
 use lxmf_core::identity::PrivateIdentity as CorePrivateIdentity;
@@ -387,18 +387,21 @@ impl FetchLock {
     pub(crate) fn acquire(cache_dir: &Path) -> Result<Self, FetchError> {
         let store_path = mesh_cache_dir(cache_dir).join(PROPAGATION_STORE_FILE);
         if let Some(parent) = store_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
+            create_private_dir_all(parent).map_err(|err| {
                 FetchError::Store(format!("create directory '{}': {err}", parent.display()))
             })?;
         }
         let path = store_path.with_added_extension("lock");
-        let mut file = match open_and_lock(&path, LockFileMode::Umask, LockWaitKind::Try) {
+        let mut file = match open_and_lock(&path, LockWaitKind::Try) {
             Ok(file) => file,
             Err(LockFileFailure::Open(err)) => {
                 return Err(FetchError::Store(format!(
                     "open '{}': {err}",
                     path.display()
                 )));
+            }
+            Err(LockFileFailure::Refused(err)) => {
+                return Err(FetchError::Store(format!("{err:#}")));
             }
             Err(LockFileFailure::Held(mut file)) => {
                 return Err(FetchError::HeldByOtherProcess {
@@ -3404,38 +3407,47 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(umask)]
-    fn fetch_lock_file_takes_the_umask_default_mode() {
+    fn fetch_lock_file_and_a_directory_it_creates_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let _umask = crate::testing::UmaskGuard::zero();
         let tmp = TempDir::new("fetch-lock-mode");
         let store_path = tmp.path.join("mesh").join("propagation.json");
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
         let _lock = FetchLock::acquire(&tmp.path).unwrap();
 
-        let lock_path = store_path.with_added_extension("lock");
-        let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o666);
+        assert_eq!(mode_of(&store_path.with_added_extension("lock")), 0o600);
+        assert_eq!(mode_of(store_path.parent().unwrap()), 0o700);
     }
 
     #[cfg(unix)]
     #[test]
-    fn fetch_lock_follows_a_symlinked_lock_file() {
+    fn fetch_lock_refuses_a_symlinked_lock_file() {
         let tmp = TempDir::new("fetch-lock-symlink");
         let store_path = tmp.path.join("mesh").join("propagation.json");
+        let lock_path = store_path.with_added_extension("lock");
         let target = tmp.path.join("elsewhere.lock");
+        fs::write(&target, "").unwrap();
         fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&target, store_path.with_added_extension("lock")).unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
 
-        let _lock = FetchLock::acquire(&tmp.path).unwrap();
+        let err = FetchLock::acquire(&tmp.path).err().unwrap();
 
         assert_eq!(
-            fs::read_to_string(&target).unwrap(),
-            std::process::id().to_string()
+            err,
+            FetchError::Store(format!(
+                "{} is a symlink; expected a regular file",
+                lock_path.display()
+            ))
         );
-        assert!(matches!(
-            FetchLock::acquire(&tmp.path),
-            Err(FetchError::HeldByOtherProcess { .. })
-        ));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The propagation fetch state could not be written: {} is a symlink; expected a regular file",
+                lock_path.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "");
     }
 
     #[test]
