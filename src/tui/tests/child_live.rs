@@ -2060,7 +2060,7 @@ fn a_grandchild_thread_with_an_open_call_draws_its_output_under_its_path() {
 
 /// A command whose arguments run past a header's cut, and a patch whose
 /// header names its path before the diff, which prints `PATCH-DIFF`.
-fn summary_calls() -> [(&'static str, Value); 2] {
+fn summary_calls() -> [(&'static str, Value); 3] {
     [
         (
             "execute_command",
@@ -2075,6 +2075,7 @@ fn summary_calls() -> [(&'static str, Value); 2] {
                 "content": "@@ -1 +1 @@\n-old\n+new\n"
             }),
         ),
+        ("http_post", serde_json::json!({ "password": "hunter2" })),
     ]
 }
 
@@ -2137,7 +2138,7 @@ fn child_calls(harness: &mut Harness, node: Option<&str>, calls: &[(&str, Value)
 /// A child's tool rows, top-level or under a graph node, live or read
 /// back from its saved session, fold behind exactly the header text the
 /// main view gives the same call, and show none of their output until
-/// opened. Neither view redacts tool arguments.
+/// opened. Both views mask a secret argument the same way.
 #[test]
 #[serial]
 fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
@@ -2151,6 +2152,7 @@ fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
             headers[1].starts_with("fs_patch({\"path\":\"src/tui/cells.rs\""),
             "{headers:?}"
         );
+        assert_eq!(headers[2], "http_post({\"password\":\"***\"})");
 
         child_calls(&mut harness, None, &calls);
         child_node(&mut harness, "plan", ChildNodeState::Started);
@@ -2174,6 +2176,7 @@ fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
             assert_eq!(live.matches(&folded).count(), 2, "{header}: {live}");
         }
         assert!(!live.contains("PATCH-DIFF"), "{live}");
+        assert!(!live.contains("hunter2"), "{live}");
 
         harness.press(KeyCode::Char('q'));
         open_with_entries(&mut harness, "sess_9c0d", "coder", entries);
@@ -2183,6 +2186,46 @@ fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
             assert_eq!(recorded.matches(&folded).count(), 1, "{header}: {recorded}");
         }
         assert!(!recorded.contains("PATCH-DIFF"), "{recorded}");
+        assert!(!recorded.contains("hunter2"), "{recorded}");
+    });
+}
+
+/// An open row of a child's thread masks a secret in the call line under
+/// its header as the main view's open row does.
+#[test]
+#[serial]
+fn an_open_thread_row_masks_a_secret_in_its_call_line() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-thread-row-secret");
+        let calls = [(
+            "execute_command",
+            serde_json::json!({
+                "command": "API_TOKEN=abc123 curl -H \"Accept: json\" https://example.com/v1/items"
+            }),
+        )];
+        let mut harness = thread_harness(47);
+        child_calls(&mut harness, None, &calls);
+        let entries = vec![ChildEntry::Tool {
+            call_id: "call-top-0".to_string(),
+            name: calls[0].0.to_string(),
+            args: calls[0].1.to_string(),
+            output: "PATCH-DIFF\n".to_string(),
+        }];
+        open_with_entries(&mut harness, "sess_5d6e", "planner", entries);
+        let folded = harness.draw();
+        assert!(
+            folded.contains("execute_command({\"command\":\"API_TOKEN=***"),
+            "{folded}"
+        );
+
+        harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        harness.press(KeyCode::Enter);
+        let open = whole_thread(&mut harness);
+        assert!(open.contains("PATCH-DIFF"), "{open}");
+        assert!(open.contains("API_TOKEN=*** curl -H"), "{open}");
+        assert!(!open.contains("abc123"), "{open}");
     });
 }
 

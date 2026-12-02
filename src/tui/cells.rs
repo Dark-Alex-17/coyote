@@ -1,6 +1,7 @@
 //! The transcript's entries, kept as source so any width can render them,
 //! and the rules for how a tool, job or agent row collapses to one line.
 
+use super::redact::redact_args;
 use super::render::{self, RenderCache, Renderer};
 use super::rich::CopyRegion;
 use super::theme::{SWEEP_HIGHLIGHT, ToolHeaderStyles, notice_style};
@@ -761,12 +762,22 @@ fn paint_placeholders(lines: &mut [Line<'static>], text: &str, images: usize, st
 /// narrow for `SHORT_ARGS_BUDGET`, the `...` included.
 const MIN_ARGS_BUDGET: usize = 6;
 
-/// The first line of `args` cut to the header's budget, so a header
-/// with a file's contents in it stays one row.
+/// The first line of `args`, its secrets masked, cut to the header's
+/// budget, so a header with a file's contents in it stays one row.
 pub(super) fn short_args(args: &str) -> String {
     let line = render::plain_text(args);
+    let line = redact_args(&line);
     let line = line.lines().next().unwrap_or_default();
     cut_to(line, SHORT_ARGS_BUDGET)
+}
+
+/// The narration line of an open tool row, styled as the narration
+/// styles it unless masking a secret in it takes the styling away.
+fn call_line(summary: &str) -> Line<'static> {
+    match redact_args(&render::plain_text(summary)) {
+        Cow::Borrowed(_) => render::styled_line(summary),
+        Cow::Owned(masked) => render::styled_line(&masked),
+    }
 }
 
 /// `text` cut so a header with `reserved` other columns (the name, the
@@ -1449,8 +1460,7 @@ impl Cell {
                 let mut lines = vec![Line::from(header)];
                 if open {
                     let body_width = width.saturating_sub(BODY_INDENT.len() as u16).max(1);
-                    let mut body =
-                        render::hard_wrap(vec![render::styled_line(summary)], body_width);
+                    let mut body = render::hard_wrap(vec![call_line(summary)], body_width);
                     let mut rest = Vec::new();
                     if let ToolStatus::Failed { error, .. } = status {
                         rest.extend(render::preformatted_lines(error));
@@ -1603,7 +1613,7 @@ impl Cell {
                 ..
             } => {
                 let mut lines = render::plain_lines(&header, width, DIM);
-                let mut body = vec![render::styled_line(summary)];
+                let mut body = vec![call_line(summary)];
                 if let ToolStatus::Failed { error, .. } = status {
                     body.extend(render::preformatted_lines(error));
                 }
@@ -1667,8 +1677,8 @@ impl Cell {
                 ..
             } => {
                 let mut body = Vec::new();
-                if narrated_args != args {
-                    body = render::hard_wrap(vec![render::styled_line(summary)], body_width);
+                if redact_args(narrated_args) != args.as_str() {
+                    body = render::hard_wrap(vec![call_line(summary)], body_width);
                 }
                 if let ToolStatus::Failed { error, .. } = status {
                     body.extend(dim_wrapped(render::preformatted_lines(error), body_width));

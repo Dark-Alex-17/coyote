@@ -2903,6 +2903,59 @@ fn a_finished_tool_row_collapses_and_opens_from_the_keyboard() {
     );
 }
 
+/// A secret in a call's arguments is masked in the folded header, the
+/// open row and the pager, while the row keeps the narration it was
+/// given.
+#[test]
+fn a_tool_rows_secret_arguments_are_masked_wherever_the_row_is_drawn() {
+    for (name, args, secret, masked) in [
+        (
+            "http_post",
+            serde_json::json!({"url": "https://x", "password": "hunter2"}),
+            "hunter2",
+            "\"password\":\"***\"",
+        ),
+        (
+            "execute_command",
+            serde_json::json!({"command": "API_TOKEN=abc123 curl https://x"}),
+            "abc123",
+            "API_TOKEN=*** curl",
+        ),
+    ] {
+        let mut harness = Harness::standalone(100, 24);
+        harness.app.begin_turn("call it", false);
+        let line = format!("Call {name} {args}");
+        narrate(&mut harness, "call-1", &line);
+        start_tool(&mut harness, "call-1", name, Some(args));
+        tool_output(&mut harness, "call-1", "done-k4\n");
+        finish_tool(&mut harness, "call-1", true, None);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let folded = harness.draw();
+        assert!(folded.contains(&format!("{name}(")), "{folded}");
+
+        harness.app.handle_key(ctrl(KeyCode::Up));
+        harness.press(KeyCode::Enter);
+        let open = harness.draw();
+        assert!(open.contains("done-k4"), "{open}");
+        assert!(open.contains(&format!("Call {name} ")), "{open}");
+
+        let pager = pager_frame(&mut harness);
+        assert!(pager.contains("done-k4"), "{pager}");
+        for frame in [&folded, &open, &pager] {
+            assert!(!frame.contains(secret), "{frame}");
+            assert!(frame.contains(masked), "{frame}");
+        }
+        assert!(
+            harness
+                .app
+                .transcript
+                .cells()
+                .iter()
+                .any(|cell| matches!(cell, Cell::Tool { summary, .. } if *summary == line))
+        );
+    }
+}
+
 #[test]
 fn a_failed_tool_row_shows_the_first_error_line_until_opened() {
     let mut harness = Harness::standalone(80, 24);
