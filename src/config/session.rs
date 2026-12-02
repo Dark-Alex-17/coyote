@@ -1888,12 +1888,6 @@ fn drop_mid_turn_messages(output: &mut Value, sent: &[String]) {
     }
 }
 
-/// Joins the lines one tool result handed over into one composer line.
-/// Each line's `[Image #N]` names its own Nth image, so a later line's
-/// placeholders are renumbered past the images of the lines before it.
-/// A placeholder that named none of its line's images is moved past all
-/// the joined images, where it still names none, rather than coming to
-/// name another line's.
 /// Rebuilds the line a stored user message was sent from: its text with an
 /// `[Image #N]` marker where each image sat, and the paths those markers
 /// name. An image whose file is unknown (a URL, or a data URL this session
@@ -1929,6 +1923,12 @@ fn undone_user_line(
     Some((words.join(" "), images))
 }
 
+/// Joins the lines one tool result handed over into one composer line.
+/// Each line's `[Image #N]` names its own Nth image, so a later line's
+/// placeholders are renumbered past the images of the lines before it.
+/// A placeholder that named none of its line's images is moved past all
+/// the joined images, where it still names none, rather than coming to
+/// name another line's.
 fn join_mid_turn_lines(lines: &[String], images: Vec<Vec<String>>) -> (String, Vec<String>) {
     let total: usize = images.iter().map(Vec::len).sum();
     let mut images = images.into_iter();

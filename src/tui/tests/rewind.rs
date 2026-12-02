@@ -756,7 +756,6 @@ fn a_rewind_command_pops_the_session_and_truncates_the_transcript() {
     assert!(!harness.draw().contains("Rewind stopped"));
 }
 
-/// A dry run keeps no session, so the prefill cannot come from a pop:
 #[test]
 fn rewinding_to_an_image_prompt_gives_the_line_back_with_its_image() {
     let (mut ctx, mut harness, path) = answered_image_prompt();
