@@ -12,7 +12,7 @@ expression: frame
 " │    Redraw the screen               │ "
 " │  Shift+drag / Option+drag          │ "
 " │    Select with the terminal instead│ "
-" └j/k scroll  PgUp/Dn page  Esc close─┘ "
+" └j/k scroll  PgUp/Dn  q/Esc close────┘ "
 "                                        "
 "────────────────────────────────────────"
 "                                        "

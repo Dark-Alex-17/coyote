@@ -1132,7 +1132,7 @@ mod key_help_and_chords {
     /// A row only the key help shows.
     const HELP_MARK: &str = "Suspend to the shell";
     /// The roster's legend.
-    const ROSTER_MARK: &str = "Esc = close";
+    const ROSTER_MARK: &str = TASKS_HINT;
 
     /// xterm's encodings of F1-F12.
     const FUNCTION_KEYS: [&[u8]; 12] = [
@@ -1477,7 +1477,7 @@ mod key_help_discovery {
     /// A row only the key help shows.
     const HELP_MARK: &str = "Suspend to the shell";
     /// The roster's legend.
-    const ROSTER_MARK: &str = "Esc = close";
+    const ROSTER_MARK: &str = TASKS_HINT;
     const IDLE_HINT: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
     const TEXT_HINT: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
 

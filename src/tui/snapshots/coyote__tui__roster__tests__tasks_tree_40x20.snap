@@ -16,7 +16,7 @@ expression: text(&terminal)
 " │  build  completed  02:55:45        │ "
 " │  fetch  failed  02:57:25  ...7a8b9c│ "
 " │  ask review  Ship the fix to main? │ "
-" └Esc = close  j/k = move  h/l = fold ┘ "
+" └q/Esc = close  o = open  x = cancel ┘ "
 "                                        "
 "                                        "
 "                                        "

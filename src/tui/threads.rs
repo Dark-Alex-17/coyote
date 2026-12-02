@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 const TITLE: &str = "Threads";
-const HINT: &str = "j/k move  h/l fold  Enter/o open  Esc back";
+const HINT: &str = "j/k move  h/l fold  Enter/o open  q/Esc back";
 /// The legend of a pop-up too narrow for `HINT`.
-const SHORT_HINT: &str = "Enter/o open  Esc back";
+const SHORT_HINT: &str = "Enter/o open  q/Esc back";
 
 const REVERSED: Style = Style::new().add_modifier(Modifier::REVERSED);
 

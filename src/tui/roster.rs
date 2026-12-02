@@ -26,10 +26,10 @@ use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 const TITLE: &str = "Tasks";
-const HINT: &str = "j/k = move  h/l = fold  x = cancel  o = open  Enter = answer  Esc = close";
+const HINT: &str = "j/k = move  h/l = fold  x = cancel  o = open  Enter = answer  q/Esc = close";
 /// The hint on a frame too narrow for all of it: the bottom border cuts
 /// it from the right, so the way out comes first.
-const NARROW_HINT: &str = "Esc = close  j/k = move  h/l = fold  x = cancel  o = open";
+const NARROW_HINT: &str = "q/Esc = close  o = open  x = cancel  h/l = fold";
 const EMPTY: &str = "(no tasks and no questions)";
 /// Where a question row's text starts, so it lines up with the names of
 /// the tasks at the top of the tree.

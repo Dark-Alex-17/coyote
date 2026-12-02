@@ -1613,7 +1613,7 @@ mod transcript {
     #[test]
     #[serial]
     fn dot_threads_mid_turn_opens_the_picker_at_once() {
-        const PICKER: &str = "Enter/o open  Esc back";
+        const PICKER: &str = THREADS_HINT;
         let dir = fresh_config_dir("threads-mid-turn");
         let _guard = TempDirGuard(dir.clone());
         let tool_pid = dir.join("tool.pid");
@@ -1972,7 +1972,7 @@ mod transcript {
     #[test]
     #[serial]
     fn dot_threads_and_t_in_the_tasks_popup_open_the_thread_picker() {
-        const PICKER: &str = "Enter/o open  Esc back";
+        const PICKER: &str = THREADS_HINT;
         let (_guard, mut pty) = boot("threads-cmd", &[]);
 
         pty.send(b".threads\r").unwrap();
@@ -1999,11 +1999,7 @@ mod transcript {
         );
 
         pty.send(ALT_T).unwrap();
-        repainted_frame_showing(
-            &mut pty,
-            "Esc = close",
-            "Alt+T did not open the tasks pop-up",
-        );
+        repainted_frame_showing(&mut pty, TASKS_HINT, "Alt+T did not open the tasks pop-up");
         pty.send(b"t").unwrap();
         repainted_frame_showing(
             &mut pty,
@@ -2014,7 +2010,7 @@ mod transcript {
         pty.read_for(Duration::from_millis(300));
         let tasks = repainted_frame_showing(
             &mut pty,
-            "Esc = close",
+            TASKS_HINT,
             "leaving the picker did not bring the tasks pop-up back",
         );
         assert!(
@@ -3353,8 +3349,7 @@ mod binary_threads {
         engage_and_spawn(&mut pty, &scene);
 
         pty.send(ALT_T).unwrap();
-        let roster =
-            repainted_frame_showing(&mut pty, "Esc = close", "Alt+T did not open the roster");
+        let roster = repainted_frame_showing(&mut pty, TASKS_HINT, "Alt+T did not open the roster");
         let band = roster_band(&roster);
         assert!(
             band.contains("kid") && band.contains("running"),
@@ -3375,15 +3370,14 @@ mod binary_threads {
         engage_and_spawn(&mut pty, &scene);
 
         pty.send(ALT_T).unwrap();
-        let roster =
-            repainted_frame_showing(&mut pty, "Esc = close", "Alt+T did not open the roster");
+        let roster = repainted_frame_showing(&mut pty, TASKS_HINT, "Alt+T did not open the roster");
         assert!(
             roster_band(&roster).contains("kid"),
             "no kid row to cancel:\n{roster}"
         );
         pty.send(b"x").unwrap();
         let (cancelled, after) = frame_until(&mut pty, Duration::from_secs(15), |frame| {
-            frame.rfind("Esc = close").is_some_and(|_| {
+            frame.rfind(TASKS_HINT).is_some_and(|_| {
                 let band = roster_band(frame);
                 !(band.contains("kid") && band.contains("running"))
             })
@@ -3431,8 +3425,7 @@ mod binary_threads {
         engage_and_spawn(&mut pty, &scene);
 
         pty.send(ALT_T).unwrap();
-        let roster =
-            repainted_frame_showing(&mut pty, "Esc = close", "Alt+T did not open the roster");
+        let roster = repainted_frame_showing(&mut pty, TASKS_HINT, "Alt+T did not open the roster");
         assert!(
             roster_band(&roster).contains("kid"),
             "no kid row to open:\n{roster}"
@@ -3444,13 +3437,13 @@ mod binary_threads {
             "o did not open the kid's thread",
         );
         assert!(
-            !thread.contains("Esc = close"),
+            !thread.contains(TASKS_HINT),
             "the tasks pop-up shows over the thread:\n{thread}"
         );
         pty.send(b"q").unwrap();
         let back = repainted_frame_showing(
             &mut pty,
-            "Esc = close",
+            TASKS_HINT,
             "closing the thread did not bring the tasks pop-up back",
         );
         assert!(
@@ -3533,11 +3526,7 @@ mod binary_threads {
             "Ctrl+T did not open the pager",
         );
         pty.send(b"\t").unwrap();
-        let picker = repainted_frame_showing(
-            &mut pty,
-            "Enter/o open  Esc back",
-            "Tab did not open the picker",
-        );
+        let picker = repainted_frame_showing(&mut pty, THREADS_HINT, "Tab did not open the picker");
         let kid_row = row_after(thread_picker_band(&picker), "kid  ").unwrap_or_else(|| {
             panic!(
                 "the picker does not list the running kid (child files on disk: {:?}):\n{picker}",
@@ -3610,11 +3599,7 @@ mod binary_threads {
             "Ctrl+T did not open the pager",
         );
         pty.send(b"\t").unwrap();
-        let picker = repainted_frame_showing(
-            &mut pty,
-            "Enter/o open  Esc back",
-            "Tab did not open the picker",
-        );
+        let picker = repainted_frame_showing(&mut pty, THREADS_HINT, "Tab did not open the picker");
         assert!(
             row_after(thread_picker_band(&picker), "kid  ").is_some(),
             "the picker does not list the kid:\n{picker}"
@@ -3931,11 +3916,7 @@ mod binary_threads {
             "Ctrl+T did not open the pager",
         );
         pty.send(b"\t").unwrap();
-        repainted_frame_showing(
-            &mut pty,
-            "Enter/o open  Esc back",
-            "Tab did not open the picker",
-        );
+        repainted_frame_showing(&mut pty, THREADS_HINT, "Tab did not open the picker");
         pty.send(b"\x1b[B").unwrap();
         pty.read_for(Duration::from_millis(300));
         pty.send(b"\r").unwrap();
@@ -4232,11 +4213,7 @@ mod binary_threads {
             "Ctrl+T did not open the pager",
         );
         pty.send(b"\t").unwrap();
-        let picker = repainted_frame_showing(
-            &mut pty,
-            "Enter/o open  Esc back",
-            "Tab did not open the picker",
-        );
+        let picker = repainted_frame_showing(&mut pty, THREADS_HINT, "Tab did not open the picker");
         assert!(
             row_after(thread_picker_band(&picker), "kid  ").is_some(),
             "the idle picker does not list the kid the turn spawned (files: {:?}):\n{picker}",
@@ -4262,7 +4239,7 @@ mod binary_threads {
         pty.send(b"\t").unwrap();
         repainted_frame_showing(
             &mut pty,
-            "Enter/o open  Esc back",
+            THREADS_HINT,
             "Tab did not open the picker over a malformed child",
         );
         pty.send(b"\x1b[B").unwrap();
@@ -4373,11 +4350,7 @@ mod binary_threads {
             "Ctrl+T did not open the pager",
         );
         pty.send(b"\t").unwrap();
-        let picker = repainted_frame_showing(
-            &mut pty,
-            "Enter/o open  Esc back",
-            "Tab did not open the picker",
-        );
+        let picker = repainted_frame_showing(&mut pty, THREADS_HINT, "Tab did not open the picker");
         assert!(
             squeezed(thread_picker_band(&picker)).contains("running"),
             "the picker does not list the second kid as running on a later turn:\n{picker}"
@@ -4462,12 +4435,12 @@ mod binary_threads {
 
         pty.send(ALT_T).unwrap();
         let (asked, roster) = frame_until(&mut pty, Duration::from_secs(10), |frame| {
-            frame.rfind("Esc = close").is_some() && squeezed(roster_band(frame)).contains("e5q")
+            frame.rfind(TASKS_HINT).is_some() && squeezed(roster_band(frame)).contains("e5q")
         });
         assert!(
             asked,
             "the kid's question is not on the roster: {:?}\n{roster}",
-            roster.rfind("Esc = close").map(|_| roster_band(&roster))
+            roster.rfind(TASKS_HINT).map(|_| roster_band(&roster))
         );
         // Move to the ask row (agent row first) and answer it.
         let mut answered = false;
@@ -4476,7 +4449,7 @@ mod binary_threads {
             pty.send(b"\r").unwrap();
             pty.read_for(Duration::from_millis(1500));
             last = flipped_frame(&mut pty);
-            if squeezed(&last).contains("e5q") && !last.contains("Esc = close") {
+            if squeezed(&last).contains("e5q") && !last.contains(TASKS_HINT) {
                 // A modal for the question: confirm with y then Enter.
                 pty.read_for(HOTKEY_GAP);
                 pty.send(b"y").unwrap();
@@ -4829,7 +4802,7 @@ mod binary_threads {
     fn open_question_row(pty: &mut Pty, tag: &str) -> String {
         pty.send(ALT_T).unwrap();
         let (asked, roster) = frame_until(pty, Duration::from_secs(15), |frame| {
-            frame.rfind("Esc = close").is_some() && squeezed(roster_band(frame)).contains(tag)
+            frame.rfind(TASKS_HINT).is_some() && squeezed(roster_band(frame)).contains(tag)
         });
         assert!(asked, "the question {tag} is not on the roster:\n{roster}");
         let mut last = String::new();
@@ -4839,7 +4812,7 @@ mod binary_threads {
             pty.send(b"\r").unwrap();
             pty.read_for(Duration::from_millis(800));
             last = flipped_frame(pty);
-            if squeezed(&last).contains(tag) && !last.contains("Esc = close") {
+            if squeezed(&last).contains(tag) && !last.contains(TASKS_HINT) {
                 return last;
             }
         }
@@ -4905,7 +4878,7 @@ mod binary_threads {
             "answering a withdrawn question did not say the reply was not delivered\n\
          modal:\n{modal}\nafter timeout:\n{mid}\nafter answer:\n{after}"
         );
-        let roster_open = |frame: &str| frame.rfind("Esc = close").is_some();
+        let roster_open = |frame: &str| frame.rfind(TASKS_HINT).is_some();
         let (mut shown, mut roster) = frame_until(&mut pty, Duration::from_secs(2), roster_open);
         if !shown {
             pty.send(ALT_T).unwrap();
@@ -5021,7 +4994,7 @@ mod binary_threads {
     fn cancel_the_kid_from_the_roster(pty: &mut Pty) -> String {
         pty.send(b"x").unwrap();
         let (cancelled, last) = frame_until(pty, Duration::from_secs(15), |frame| {
-            frame.rfind("Esc = close").is_some_and(|_| {
+            frame.rfind(TASKS_HINT).is_some_and(|_| {
                 let band = roster_band(frame);
                 !band
                     .lines()
@@ -5055,7 +5028,7 @@ mod binary_threads {
         start_boss_until_the_grandkid_asks(&mut pty, &scene, &gk);
         pty.send(ALT_T).unwrap();
         let (asked, roster) = frame_until(&mut pty, Duration::from_secs(15), |frame| {
-            frame.rfind("Esc = close").is_some() && squeezed(roster_band(frame)).contains("g7q")
+            frame.rfind(TASKS_HINT).is_some() && squeezed(roster_band(frame)).contains("g7q")
         });
         assert!(
             asked,
@@ -5063,7 +5036,7 @@ mod binary_threads {
         );
         cancel_the_kid_from_the_roster(&mut pty);
         let (cleared, after) = frame_until(&mut pty, Duration::from_secs(15), |frame| {
-            frame.rfind("Esc = close").is_some() && !squeezed(roster_band(frame)).contains("g7q")
+            frame.rfind(TASKS_HINT).is_some() && !squeezed(roster_band(frame)).contains("g7q")
         });
         assert!(
             cleared,
@@ -5099,11 +5072,11 @@ mod binary_threads {
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
         start_boss_until_the_grandkid_asks(&mut pty, &scene, &gk);
         pty.send(ALT_T).unwrap();
-        repainted_frame_showing(&mut pty, "Esc = close", "Alt+T did not open the roster");
+        repainted_frame_showing(&mut pty, TASKS_HINT, "Alt+T did not open the roster");
         cancel_the_kid_from_the_roster(&mut pty);
         fs::write(&gk_gate_holder, "").unwrap();
         let (listed, frame) = frame_until(&mut pty, Duration::from_secs(10), |frame| {
-            frame.rfind("Esc = close").is_some() && squeezed(roster_band(frame)).contains("l8q")
+            frame.rfind(TASKS_HINT).is_some() && squeezed(roster_band(frame)).contains("l8q")
         });
         let _ = fs::remove_file(&gk_gate_holder);
         assert!(
@@ -5231,13 +5204,13 @@ mod binary_threads {
 
         pty.send(ALT_T).unwrap();
         let (asked, roster) = frame_until(&mut pty, Duration::from_secs(10), |frame| {
-            frame.rfind("Esc = close").is_some() && squeezed(roster_band(frame)).contains("d9q")
+            frame.rfind(TASKS_HINT).is_some() && squeezed(roster_band(frame)).contains("d9q")
         });
         assert!(asked, "the kid's question is not on the roster:\n{roster}");
         // The kid's agent row is listed first and takes the focus on open.
         pty.send(b"x").unwrap();
         let (cancelled, last) = frame_until(&mut pty, Duration::from_secs(15), |frame| {
-            frame.rfind("Esc = close").is_some_and(|_| {
+            frame.rfind(TASKS_HINT).is_some_and(|_| {
                 let band = roster_band(frame);
                 !(band.contains("kid") && band.contains("running"))
             })
@@ -5262,7 +5235,7 @@ mod binary_threads {
             "the kid asked its model again after it was cancelled"
         );
         let (cleared, after) = frame_until(&mut pty, Duration::from_secs(10), |frame| {
-            frame.rfind("Esc = close").is_some() && !squeezed(roster_band(frame)).contains("d9q")
+            frame.rfind(TASKS_HINT).is_some() && !squeezed(roster_band(frame)).contains("d9q")
         });
         assert!(
             cleared,

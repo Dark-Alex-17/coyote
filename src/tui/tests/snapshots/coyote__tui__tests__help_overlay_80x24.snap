@@ -16,7 +16,7 @@ expression: frame
 " │  PgUp / PgDn                             Scroll the transcript a page,     │ "
 " │                                          unless a question too tall for the│ "
 " │                                          screen is up                      │ "
-" └j/k scroll  PgUp/Dn page  Esc close─────────────────────────────────────────┘ "
+" └j/k scroll  PgUp/Dn  q/Esc close────────────────────────────────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
 "                                                                                "

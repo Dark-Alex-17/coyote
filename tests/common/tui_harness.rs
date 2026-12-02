@@ -1480,9 +1480,14 @@ pub fn composer_row(frame: &str) -> String {
     composer_row_with_footer(frame, "dryrun:dry-model")
 }
 
+/// The tasks pop-up's way out, on its bottom border at every width.
+pub const TASKS_HINT: &str = "q/Esc = close";
+/// The threads pop-up's narrow legend, which also ends its wide one.
+pub const THREADS_HINT: &str = "Enter/o open  q/Esc back";
+
 /// The tasks pop-up's body in a repainted frame: what is drawn after the
 /// top border holding its `Tasks` title and before the bottom border
-/// holding `Esc = close`. The frame is the paint stream, not a grid, so
+/// holding `TASKS_HINT`. The frame is the paint stream, not a grid, so
 /// the body also holds the transcript cells in the margin beside the box.
 pub fn roster_band(frame: &str) -> &str {
     let title = frame
@@ -1494,7 +1499,7 @@ pub fn roster_band(frame: &str) -> &str {
         .map_or(0, |corner| corner + '\u{2510}'.len_utf8());
     let rest = &after_title[body_start..];
     let hint = rest
-        .find("Esc = close")
+        .find(TASKS_HINT)
         .unwrap_or_else(|| panic!("the tasks pop-up's hint is not on screen:\n{frame}"));
     let body_end = rest[..hint].rfind('\u{2514}').unwrap_or(hint);
     &rest[..body_end]

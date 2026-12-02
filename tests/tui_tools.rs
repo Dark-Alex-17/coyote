@@ -2230,11 +2230,7 @@ def run(out: str) -> str:
         );
 
         pty.send(b"\t").unwrap();
-        let picker = repainted_frame_showing(
-            &mut pty,
-            "Enter/o open  Esc back",
-            "Tab did not open the picker",
-        );
+        let picker = repainted_frame_showing(&mut pty, THREADS_HINT, "Tab did not open the picker");
         pty.send(b"\x1b").unwrap();
         pty.read_for(Duration::from_millis(400));
         let back = repainted_frame_showing(
@@ -2243,7 +2239,7 @@ def run(out: str) -> str:
             "Esc did not go back to the pager",
         );
         assert!(
-            !squeezed(&back).contains(&squeezed("Enter/o open  Esc back")),
+            !squeezed(&back).contains(&squeezed(THREADS_HINT)),
             "Esc left the picker up:\n{back}"
         );
         pty.send(b"\x1b").unwrap();
@@ -2322,7 +2318,7 @@ def run(out: str) -> str:
             gone,
             "x did not stop the job's process {pid}; roster was {band:?}"
         );
-        let open = repainted_frame_showing(&mut pty, "Esc = close", "the tasks pop-up closed");
+        let open = repainted_frame_showing(&mut pty, TASKS_HINT, "the tasks pop-up closed");
         let band = roster_band(&open);
         assert!(
             !band.contains("fixture_sleep"),
