@@ -18,14 +18,24 @@ test-fast:
 	cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 	unit_threads=$(( cpus / 2 > 1 ? cpus / 2 : 1 ))
 	rest_threads=$(( cpus - unit_threads > 1 ? cpus - unit_threads : 1 ))
+	unit_pid=
+	trap 'kill "${unit_pid:-}" 2>/dev/null' EXIT
+	trap 'exit 130' INT TERM
 	cargo test --bin coyote --quiet -- --test-threads "$unit_threads" &
-	unit=$!
+	unit_pid=$!
 	cargo nextest run --all --test-threads "$rest_threads" \
 		-E 'not group(pty) & not binary_id(coyote-ai::bin/coyote)'
-	rest=$?
-	wait "$unit"
-	unit=$?
-	exit $(( unit != 0 || rest != 0 ))
+	rest_status=$?
+	wait "$unit_pid"
+	unit_status=$?
+	unit_pid=
+	if (( unit_status != 0 )); then
+		echo "test-fast: the unit tests (cargo test --bin coyote) failed" >&2
+	fi
+	if (( rest_status != 0 )); then
+		echo "test-fast: the other suites (cargo nextest) failed" >&2
+	fi
+	exit $(( unit_status != 0 || rest_status != 0 ))
 
 # Run only the pty suites whose binary name contains `area` (e.g. modals, tui_tools)
 [group: 'test']
