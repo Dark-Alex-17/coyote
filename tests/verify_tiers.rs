@@ -401,7 +401,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(60),
             "timed out waiting for {what}"
         );
         thread::sleep(Duration::from_millis(100));
@@ -1005,17 +1005,33 @@ fn round_baseline_returns_at_once_and_leaves_the_live_tree_alone() {
     }
     let root = temp_dir("returns-at-once");
     let dir = committed(&root.0);
-    let envs = round("echo ran > ran.txt; sleep 20");
+    // The base command holds until the pin releases it, so baseline_tests
+    // returning at all shows it did not wait for the suite.
+    let release = root.0.join("release");
+    let cmd = format!(
+        "echo ran > ran.txt; while [ ! -e '{}' ]; do sleep 0.2; done",
+        release.display()
+    );
     let head = git(&dir, &["rev-parse", "HEAD"]);
     let status_before = git(&dir, &["status", "--porcelain"]);
     let tree_before = worktree_tree(&dir);
-    let started = Instant::now();
-    let out = run_script(BASELINE, &dir, &project_state(&dir), &envs);
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "took {:?}",
-        started.elapsed()
-    );
+    let state_file = dir.join("state-returns-at-once.json");
+    fs::write(&state_file, project_state(&dir).to_string()).unwrap();
+    let mut child = scrubbed(&bash_program().expect("bash resolved by tools_missing"))
+        .arg(asset(BASELINE))
+        .current_dir(&dir)
+        .env("GRAPH_STATE_FILE", &state_file)
+        .envs(round(&cmd))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bash");
+    wait_for("baseline_tests to return while the base suite runs", || {
+        child.try_wait().unwrap().is_some()
+    });
+    let output = child.wait_with_output().expect("wait for bash");
+    assert!(output.status.success(), "{output:?}");
+    let out = parse(BASELINE, &output);
     assert_eq!(
         str_field(&out, "baseline_mode"),
         "background (pending)",
@@ -1028,6 +1044,7 @@ fn round_baseline_returns_at_once_and_leaves_the_live_tree_alone() {
     let status = job_status(&dir, key);
     assert_eq!(str_field(&status, "base"), head, "{status}");
 
+    fs::write(&release, "").unwrap();
     let record = await_base(&dir, key);
     assert_eq!(str_field(&record, "status"), "green", "{record}");
     assert!(
@@ -2182,8 +2199,14 @@ fn base_suite_cancel_stops_this_worktrees_jobs_before_the_step_gates() {
         });
         key
     };
-    let ours = started(&dir, "sleep 30");
-    let theirs = started(&linked, "sleep 31");
+    // Each command runs until its release file appears, which it never does,
+    // so neither job can finish on its own however slow the host is.
+    let held = |name: &str| {
+        let release = root.0.join(name);
+        format!("while [ ! -e '{}' ]; do sleep 0.2; done", release.display())
+    };
+    let ours = started(&dir, &held("release-ours"));
+    let theirs = started(&linked, &held("release-theirs"));
     let status = job_status(&dir, &ours);
     let pid = status["pid"].as_i64().unwrap();
     let worktree = str_field(&status, "worktree").to_string();
@@ -2534,12 +2557,23 @@ fn finalize_record_counts_only_when_the_finalize_gate_wrote_it() {
         assert!(output.status.success(), "{output:?}");
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let lookup = lookup_record(&dir, "finalize");
-        assert_eq!(str_field(&lookup, "status"), "missing", "{extra:?}: {lookup}");
-        assert_eq!(record_py(IS_GREEN, &path, "finalize"), json!(false), "{extra:?}");
+        assert_eq!(
+            str_field(&lookup, "status"),
+            "missing",
+            "{extra:?}: {lookup}"
+        );
+        assert_eq!(
+            record_py(IS_GREEN, &path, "finalize"),
+            json!(false),
+            "{extra:?}"
+        );
     }
 
     let path = write_record(&dir, "finalize", &rows);
-    assert_eq!(str_field(&lookup_record(&dir, "finalize"), "status"), "green");
+    assert_eq!(
+        str_field(&lookup_record(&dir, "finalize"), "status"),
+        "green"
+    );
     assert_eq!(record_py(IS_GREEN, &path, "finalize"), json!(true));
 }
 
@@ -2856,7 +2890,10 @@ fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
          its submitted bytes",
         "{out}"
     );
-    assert_eq!(fs::read_to_string(sub.join("inner.txt")).unwrap(), "inner\n");
+    assert_eq!(
+        fs::read_to_string(sub.join("inner.txt")).unwrap(),
+        "inner\n"
+    );
     assert!(!sub.join("made.txt").exists(), "{out}");
     assert_eq!(git(&dir, &["status", "--porcelain"]), "");
 }
@@ -2878,8 +2915,14 @@ fn finalize_gate_leaves_an_untouched_dirty_submodule_alone() {
     let fmt = item(&out, "fmt");
     assert_eq!(str_field(fmt, "verdict"), "green", "{out}");
     assert_eq!(str_field(fmt, "note"), "", "{out}");
-    assert_eq!(fs::read_to_string(sub.join("inner.txt")).unwrap(), "edited\n");
-    assert_eq!(fs::read_to_string(sub.join("loose.txt")).unwrap(), "loose\n");
+    assert_eq!(
+        fs::read_to_string(sub.join("inner.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sub.join("loose.txt")).unwrap(),
+        "loose\n"
+    );
 }
 
 /// A detected lint runs once and lands in the record; a failing lint makes
@@ -3034,7 +3077,11 @@ fn finalize_gate_fits_every_step_inside_one_budget() {
         "{out}"
     );
     assert!(!runs.exists(), "a step with no budget left ran");
-    assert_eq!(stored_records(&dir), 0, "a gate out of budget wrote a record");
+    assert_eq!(
+        stored_records(&dir),
+        0,
+        "a gate out of budget wrote a record"
+    );
 }
 
 const INFRA_LINE: &str = "gatewrap: infra-failure no capacity within 600s";
@@ -4019,10 +4066,7 @@ fn final_tier_gauntlet_runs_the_finalize_gate_once_and_blocks_without_a_green_re
     );
 
     fs::write(dir.join("src/widget.txt"), "red under review\n").unwrap();
-    write_finalize(
-        &dir,
-        test_result(&suite, 101, "red", "new failures: fresh"),
-    );
+    write_finalize(&dir, test_result(&suite, 101, "red", "new failures: fresh"));
     let red_before = worktree_tree(&dir);
     let red_state = json!({"project_dir": path_str(&dir), "review_tree_before": red_before});
     let red = run_script(FINALIZE_CHECK, &dir, &red_state, &[("TEST_CMD", &suite)]);
