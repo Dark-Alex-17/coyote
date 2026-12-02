@@ -1,10 +1,10 @@
 use crate::mesh::message::is_wire_id;
+use crate::mesh::ordered_snapshot::OrderedSnapshot;
 use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
 use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, warn};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
@@ -103,21 +103,11 @@ impl Held {
 /// the session that had it: a resumed session keeps its instance and so continues its
 /// own threads, while another session of the same identity, or a fork, holds its own.
 /// The instance lock keeps the file to one process while a node serves that instance.
-/// A change takes `write_lock` first, then `held`, is made and serialized under `held`,
-/// and lets `held` go before the write, so a single fsync'd write blocks no reader, a
-/// change waiting its turn holds nothing a reader needs, and the snapshots reach the
-/// disk in the order they were taken. The recipients file is written the same way,
-/// under `recipients_write_lock` and `recipients`.
+/// The threads and the recipients are each written as `OrderedSnapshot` says, to their
+/// own file.
 pub(crate) struct SentThreads {
-    path: PathBuf,
-    held: Mutex<Held>,
-    write_lock: Mutex<()>,
-    recipients_path: PathBuf,
-    recipients: Mutex<VecDeque<SentRecipient>>,
-    recipients_write_lock: Mutex<()>,
-    /// Whether `recipients` could be locked as each recipients write began.
-    #[cfg(test)]
-    recipients_free_at_write: Mutex<Vec<bool>>,
+    held: OrderedSnapshot<Held>,
+    recipients: OrderedSnapshot<VecDeque<SentRecipient>>,
 }
 
 impl SentThreads {
@@ -158,48 +148,46 @@ impl SentThreads {
         let recipients_path = recipients_path_of(&path);
         let recipients = load_recipients(&recipients_path);
         Ok(Self {
-            path,
-            held: Mutex::new(held),
-            write_lock: Mutex::new(()),
-            recipients_path,
-            recipients: Mutex::new(recipients),
-            recipients_write_lock: Mutex::new(()),
-            #[cfg(test)]
-            recipients_free_at_write: Mutex::default(),
+            held: OrderedSnapshot::new(held, Some(path)),
+            recipients: OrderedSnapshot::new(recipients, Some(recipients_path)),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.held.path().expect("the sent-threads list has a path")
     }
 
     pub(crate) fn contains(&self, thread: &str) -> bool {
-        let held = self.held.lock();
-        held.sent
-            .iter()
-            .chain(&held.received)
-            .any(|other| other == thread)
+        self.held.read(|held| {
+            held.sent
+                .iter()
+                .chain(&held.received)
+                .any(|other| other == thread)
+        })
     }
 
     /// Whether this instance sent or opened `thread`, as opposed to only receiving it.
     pub(crate) fn was_sent(&self, thread: &str) -> bool {
-        self.held.lock().sent.iter().any(|other| other == thread)
+        self.held
+            .read(|held| held.sent.iter().any(|other| other == thread))
     }
 
     /// The threads this instance sent, newest first.
     pub(crate) fn sent(&self) -> Vec<String> {
-        self.held.lock().sent.iter().rev().cloned().collect()
+        self.held
+            .read(|held| held.sent.iter().rev().cloned().collect())
     }
 
     /// The session and user the message that opened `thread` was sent to.
     pub(crate) fn recipient(&self, thread: &str) -> Option<SentRecipient> {
-        self.recipients
-            .lock()
-            .iter()
-            .rev()
-            .find(|recipient| recipient.thread == thread)
-            .cloned()
+        self.recipients.read(|recipients| {
+            recipients
+                .iter()
+                .rev()
+                .find(|recipient| recipient.thread == thread)
+                .cloned()
+        })
     }
 
     /// Records where the message that opened `thread` went, newest last and capped as
@@ -209,42 +197,42 @@ impl SentThreads {
         if !is_wire_id(thread) || destination.is_empty() {
             return;
         }
-        let _order = self.recipients_write_lock.lock();
-        let mut recipients = self.recipients.lock();
-        if recipients
-            .iter()
-            .any(|recipient| recipient.thread == thread)
-        {
-            return;
-        }
-        recipients.push_back(SentRecipient {
-            thread: thread.to_string(),
-            destination: destination.to_string(),
-            identity: identity.to_string(),
-        });
-        while recipients.len() > SENT_THREADS_MAX_ENTRIES {
-            recipients.pop_front();
-        }
-        let file = SentRecipientsFile {
-            version: SENT_RECIPIENTS_VERSION,
-            recipients: recipients.iter().cloned().collect(),
-        };
-        let json =
-            serde_json::to_vec(&file).context("Failed to serialize the mesh sent-recipients list");
-        drop(recipients);
-        #[cfg(test)]
-        self.recipients_free_at_write
-            .lock()
-            .push(self.recipients.try_lock().is_some());
-        let written =
-            json.and_then(|json| write_atomically_owner_only(&self.recipients_path, &json));
-        if let Err(err) = written {
-            warn!(
-                "Mesh sent-recipients list '{}' could not be written ({}); a follow-up on this thread works until the node stops",
-                self.recipients_path.display(),
-                redact_hashes(&format!("{err:#}"))
-            );
-        }
+        self.recipients.change(
+            |recipients| {
+                if recipients
+                    .iter()
+                    .any(|recipient| recipient.thread == thread)
+                {
+                    return None;
+                }
+                recipients.push_back(SentRecipient {
+                    thread: thread.to_string(),
+                    destination: destination.to_string(),
+                    identity: identity.to_string(),
+                });
+                while recipients.len() > SENT_THREADS_MAX_ENTRIES {
+                    recipients.pop_front();
+                }
+                let file = SentRecipientsFile {
+                    version: SENT_RECIPIENTS_VERSION,
+                    recipients: recipients.iter().cloned().collect(),
+                };
+                Some(
+                    serde_json::to_vec(&file)
+                        .context("Failed to serialize the mesh sent-recipients list"),
+                )
+            },
+            |path, json| {
+                let written = json.and_then(|json| write_atomically_owner_only(path, &json));
+                if let Err(err) = written {
+                    warn!(
+                        "Mesh sent-recipients list '{}' could not be written ({}); a follow-up on this thread works until the node stops",
+                        path.display(),
+                        redact_hashes(&format!("{err:#}"))
+                    );
+                }
+            },
+        );
     }
 
     /// Records `thread` as one this instance sent or opened, moving it out of the
@@ -278,21 +266,26 @@ impl SentThreads {
         if !is_wire_id(thread) {
             return Ok(());
         }
-        let _order = self.write_lock.lock();
-        let mut held = self.held.lock();
-        if !change(&mut held) {
-            return Ok(());
-        }
-        held.evict_over_cap();
-        let file = SentThreadsFile {
-            version: SENT_THREADS_VERSION,
-            sent: held.sent.iter().cloned().collect(),
-            received: held.received.iter().cloned().collect(),
-        };
-        let json =
-            serde_json::to_vec(&file).context("Failed to serialize the mesh sent-threads list")?;
-        drop(held);
-        write_atomically_owner_only(&self.path, &json)
+        self.held
+            .change(
+                |held| {
+                    if !change(held) {
+                        return None;
+                    }
+                    held.evict_over_cap();
+                    let file = SentThreadsFile {
+                        version: SENT_THREADS_VERSION,
+                        sent: held.sent.iter().cloned().collect(),
+                        received: held.received.iter().cloned().collect(),
+                    };
+                    Some(
+                        serde_json::to_vec(&file)
+                            .context("Failed to serialize the mesh sent-threads list"),
+                    )
+                },
+                |path, json| write_atomically_owner_only(path, &json?),
+            )
+            .unwrap_or(Ok(()))
     }
 }
 
@@ -456,6 +449,9 @@ fn set_aside_corrupt(path: &Path, cause: &str, error: &str) -> Held {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ordered_snapshot::observations::{
+        arrivals_on, state_free_at_writes, wait_for_a_change_on,
+    };
     use super::super::test_support::TempDir;
     use super::*;
     use crate::testing::{install_log_collector, warn_snapshot};
@@ -465,11 +461,13 @@ mod tests {
     }
 
     fn sent(store: &SentThreads) -> Vec<String> {
-        store.held.lock().sent.iter().cloned().collect()
+        store.held.read(|held| held.sent.iter().cloned().collect())
     }
 
     fn received(store: &SentThreads) -> Vec<String> {
-        store.held.lock().received.iter().cloned().collect()
+        store
+            .held
+            .read(|held| held.received.iter().cloned().collect())
     }
 
     fn written(path: &Path) -> SentThreadsFile {
@@ -486,7 +484,10 @@ mod tests {
         threads.record_recipient(&first, &"d1".repeat(16), &"e1".repeat(16));
         threads.record_recipient(&second, &"d2".repeat(16), &"e2".repeat(16));
 
-        assert_eq!(*threads.recipients_free_at_write.lock(), [true, true]);
+        assert_eq!(
+            state_free_at_writes(&recipients_path_of(threads.path())),
+            [true, true]
+        );
         let reopened = store(&tmp);
         assert_eq!(
             reopened
@@ -770,17 +771,26 @@ mod tests {
             let tmp = TempDir::new("sent-threads-two-writers");
             let threads = store(&tmp);
             let thread = "a1".repeat(16);
+            let threads_path = threads.path().to_path_buf();
+            let recipients_path = recipients_path_of(&threads_path);
+            let wait = std::time::Duration::from_secs(2);
             let (threads_free, recipients_free) = std::thread::scope(|scope| {
-                let first_write = threads.write_lock.lock();
-                let first_recipient_write = threads.recipients_write_lock.lock();
+                let first_write = threads.held.order_for_test().lock();
+                let first_recipient_write = threads.recipients.order_for_test().lock();
+                let threads_since = arrivals_on(&threads_path);
+                let recipients_since = arrivals_on(&recipients_path);
                 let second = scope.spawn(|| threads.record_sent(&thread));
                 let second_recipient = scope.spawn(|| {
                     threads.record_recipient(&thread, &"d1".repeat(16), &"e1".repeat(16));
                 });
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let wait = std::time::Duration::from_secs(2);
-                let threads_free = threads.held.try_lock_for(wait).is_some();
-                let recipients_free = threads.recipients.try_lock_for(wait).is_some();
+                wait_for_a_change_on(&threads_path, threads_since, wait);
+                wait_for_a_change_on(&recipients_path, recipients_since, wait);
+                let threads_free = threads.held.state_for_test().try_lock_for(wait).is_some();
+                let recipients_free = threads
+                    .recipients
+                    .state_for_test()
+                    .try_lock_for(wait)
+                    .is_some();
                 drop(first_write);
                 drop(first_recipient_write);
                 second.join().unwrap().unwrap();

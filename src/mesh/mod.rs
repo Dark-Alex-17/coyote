@@ -28,6 +28,7 @@ mod lock;
 pub(crate) mod message;
 mod node;
 pub(crate) mod notify;
+mod ordered_snapshot;
 mod peers;
 pub(crate) mod pending;
 pub(crate) mod people;
