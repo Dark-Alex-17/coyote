@@ -8,6 +8,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -111,16 +112,38 @@ pub fn run_command<T: AsRef<OsStr>>(
 
 /// Runs `cmd` in the user's shell with stdin at /dev/null and returns its
 /// exit code. Its stdout and stderr share one pipe of its own, so the two
-/// stay in order; once the line's processes have all closed it, the text
-/// (cut at `CAPTURE_LIMIT`, with a note of what was dropped) goes to this
-/// process's stdout in one write, which during a TUI turn lands it in the
-/// turn's cell as a single block. On unix the shell starts a new session
-/// with no controlling terminal, so the line can neither paint over the
-/// TUI through /dev/tty nor stop on a read from it, and a caller that
-/// drops this future ends everything the line started. On Windows the
-/// child stays attached to the console, so an interactive program there
-/// can disturb the UI, and a drop kills only the shell itself.
-pub async fn run_shell_captured(cmd: &str) -> Result<i32> {
+/// stay in order. Once the shell has exited and the pipe is closed, or
+/// `EXIT_SETTLE` after the exit when a background child keeps it open,
+/// the text (cut at `CAPTURE_LIMIT`, with a note of what was dropped)
+/// goes to this process's stdout in one write, which during a TUI turn
+/// lands it in the turn's cell as a single block. An abort writes what
+/// was read so far the same way and fails with "Aborted.".
+///
+/// On unix the shell starts a new session with no controlling terminal,
+/// so the line can neither paint over the TUI through /dev/tty nor stop
+/// on a read from it, and everything the line started is ended with it,
+/// whether it finishes, is aborted, or the caller drops this future. On
+/// Windows the child stays attached to the console, so an interactive
+/// program there can disturb the UI, and only the shell itself is killed.
+pub async fn run_shell_captured(cmd: &str, abort_signal: &AbortSignal) -> Result<i32> {
+    let (status, text) = run_shell_collected(cmd, abort_signal).await?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&text)?;
+    stdout.flush()?;
+    status.ok_or_else(|| anyhow!("Aborted."))
+}
+
+/// How long a shell line's output may keep arriving after the shell
+/// exits; past it a background child still holding the pipe is cut off.
+const EXIT_SETTLE: Duration = Duration::from_millis(100);
+
+/// The work of `run_shell_captured`: the exit code, or `None` on an
+/// abort, with the text read by then. The shell is reaped, and its group
+/// killed, before this returns.
+async fn run_shell_collected(
+    cmd: &str,
+    abort_signal: &AbortSignal,
+) -> Result<(Option<i32>, Vec<u8>)> {
     let (reader, writer) = io::pipe()?;
     let mut command = Command::new(&SHELL.cmd);
     command
@@ -142,48 +165,64 @@ pub async fn run_shell_captured(cmd: &str) -> Result<i32> {
     // The command holds this process's copies of the write end; without
     // them the reader sees EOF as soon as the line's processes are done.
     drop(command);
-    let output = std::thread::spawn(move || read_capped(reader));
-    let mut status = None;
-    loop {
-        if status.is_none() {
-            status = child.try_wait()?;
+    let capture = Arc::new(Mutex::new(Capture::default()));
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn({
+        let capture = Arc::clone(&capture);
+        move || {
+            let _ = eof_tx.send(read_capped(reader, &capture));
         }
-        if let Some(status) = status
-            && output.is_finished()
-        {
-            let (mut text, dropped) = output
-                .join()
-                .map_err(|_| anyhow!("The shell output reader panicked"))??;
-            if dropped > 0 {
-                text.extend_from_slice(format!("\n... {dropped} bytes dropped\n").as_bytes());
-            }
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&text)?;
-            stdout.flush()?;
-            return Ok(exit_code(status));
+    });
+    while !child.exited()? {
+        if abort_signal.aborted() {
+            drop(child);
+            return Ok((None, take_capture(&capture)));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // A timeout or a lost sender both leave the text read so far.
+    if let Ok(Ok(read)) = tokio::time::timeout(EXIT_SETTLE, eof_rx).await {
+        read?;
+    }
+    let status = child.end()?;
+    Ok((Some(exit_code(status)), take_capture(&capture)))
 }
 
-/// Reads `reader` to EOF, keeping the first `CAPTURE_LIMIT` bytes and
-/// counting the rest.
-fn read_capped(mut reader: impl io::Read) -> io::Result<(Vec<u8>, usize)> {
-    let mut kept = Vec::new();
-    let mut dropped = 0;
+/// What a shell line's reader has kept so far, and how many bytes past
+/// `CAPTURE_LIMIT` it has dropped.
+#[derive(Default)]
+struct Capture {
+    kept: Vec<u8>,
+    dropped: usize,
+}
+
+/// Reads `reader` to EOF into `capture`, keeping the first
+/// `CAPTURE_LIMIT` bytes and counting the rest.
+fn read_capped(mut reader: impl io::Read, capture: &Mutex<Capture>) -> io::Result<()> {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let n = match reader.read(&mut chunk) {
-            Ok(0) => return Ok((kept, dropped)),
+            Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         };
-        let room = crate::tui::CAPTURE_LIMIT.saturating_sub(kept.len());
+        let mut capture = capture.lock().unwrap_or_else(|p| p.into_inner());
+        let room = crate::tui::CAPTURE_LIMIT.saturating_sub(capture.kept.len());
         let keep = n.min(room);
-        kept.extend_from_slice(&chunk[..keep]);
-        dropped += n - keep;
+        capture.kept.extend_from_slice(&chunk[..keep]);
+        capture.dropped += n - keep;
     }
+}
+
+/// The text `capture` holds, with a note of any dropped bytes.
+fn take_capture(capture: &Mutex<Capture>) -> Vec<u8> {
+    let mut capture = capture.lock().unwrap_or_else(|p| p.into_inner());
+    let mut text = std::mem::take(&mut capture.kept);
+    if capture.dropped > 0 {
+        text.extend_from_slice(format!("\n... {} bytes dropped\n", capture.dropped).as_bytes());
+    }
+    text
 }
 
 fn wait_for_status<T: AsRef<OsStr>>(
@@ -254,33 +293,36 @@ impl Drop for KillOnDrop {
 }
 
 /// A shell that leads its own process group and does not outlive the
-/// future waiting on it: on unix the drop sends the whole group SIGTERM,
-/// so a make or a cargo can clean up, and SIGKILL once the shell has
-/// exited or `TERM_GRACE` is up; on Windows it kills only the shell. The
-/// child is taken out once reaped, since from then on its pid, and so the
-/// group id, may belong to another process.
+/// future waiting on it: on unix `end`, or the drop, sends the whole
+/// group SIGTERM, so a make or a cargo can clean up, and SIGKILL once the
+/// shell has exited or `TERM_GRACE` is up; on Windows it kills only the
+/// shell. The shell is reaped only after that, since until then its pid,
+/// and so the group id, cannot belong to another process.
 struct GroupKillOnDrop(Option<Child>);
 
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_millis(200);
 
 impl GroupKillOnDrop {
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    /// Whether the shell has exited; on unix it is left unreaped.
+    fn exited(&mut self) -> io::Result<bool> {
         let Some(child) = self.0.as_mut() else {
-            return Ok(None);
+            return Ok(true);
         };
-        let status = child.try_wait()?;
-        if status.is_some() {
-            self.0 = None;
+        #[cfg(unix)]
+        {
+            Ok(exited_unreaped(child.id() as libc::pid_t))
         }
-        Ok(status)
+        #[cfg(not(unix))]
+        {
+            Ok(child.try_wait()?.is_some())
+        }
     }
-}
 
-impl Drop for GroupKillOnDrop {
-    fn drop(&mut self) {
+    /// Ends the shell's group and reaps the shell, returning its status.
+    fn end(&mut self) -> io::Result<ExitStatus> {
         let Some(mut child) = self.0.take() else {
-            return;
+            return Err(io::Error::other("the shell was already reaped"));
         };
         #[cfg(unix)]
         {
@@ -297,7 +339,15 @@ impl Drop for GroupKillOnDrop {
             let _ = unsafe { libc::killpg(group, libc::SIGKILL) };
         }
         let _ = child.kill();
-        let _ = child.wait();
+        child.wait()
+    }
+}
+
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _ = self.end();
+        }
     }
 }
 
@@ -540,6 +590,7 @@ fn get_history_file(shell: &str) -> Option<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::testing::posix_shell;
     use serial_test::serial;
 
     /// The ban on the private waits, checked the way the TUI tests
@@ -704,14 +755,58 @@ mod tests {
     /// rather than waiting on the keyboard.
     #[tokio::test]
     async fn a_shell_line_reports_its_code_and_reads_eof_from_stdin() {
+        if !posix_shell() {
+            return;
+        }
         let status = tokio::time::timeout(
             Duration::from_secs(5),
-            run_shell_captured("cat > /dev/null; exit 3"),
+            run_shell_captured("cat > /dev/null; exit 3", &create_abort_signal()),
         )
         .await
         .expect("the shell line waited on stdin")
         .unwrap();
         assert_eq!(status, 3);
+    }
+
+    /// A background child that keeps the pipe open does not hold the
+    /// line up past its shell: what was printed by then is returned.
+    #[tokio::test]
+    async fn a_shell_line_returns_once_its_shell_exits_despite_a_background_child() {
+        if !posix_shell() {
+            return;
+        }
+        let (status, text) = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_shell_collected("sh -c 'sleep 30 & echo started'", &create_abort_signal()),
+        )
+        .await
+        .expect("the shell line waited on its background child")
+        .unwrap();
+        assert_eq!(status, Some(0));
+        assert_eq!(String::from_utf8_lossy(&text), "started\n");
+    }
+
+    /// An aborted shell line hands back what it printed before the abort.
+    #[tokio::test]
+    async fn an_aborted_shell_line_keeps_what_it_printed() {
+        if !posix_shell() {
+            return;
+        }
+        let abort_signal = create_abort_signal();
+        let aborter = abort_signal.clone();
+        let line = "echo before-abort; sleep 30";
+        let (status, text) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(run_shell_collected(line, &abort_signal), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                aborter.set_ctrlc();
+            })
+            .0
+        })
+        .await
+        .expect("the abort did not end the shell line")
+        .unwrap();
+        assert_eq!(status, None);
+        assert_eq!(String::from_utf8_lossy(&text), "before-abort\n");
     }
 
     /// A shell line has no controlling terminal: opening /dev/tty fails
@@ -726,46 +821,64 @@ mod tests {
             "exec 2>/dev/null; echo x > /dev/tty",
             "exec 2>/dev/null; read -r x < /dev/tty",
         ] {
-            let status = tokio::time::timeout(Duration::from_secs(5), run_shell_captured(line))
-                .await
-                .unwrap_or_else(|_| panic!("`{line}` hung on the terminal"))
-                .unwrap();
+            let status = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_shell_captured(line, &create_abort_signal()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("`{line}` hung on the terminal"))
+            .unwrap();
             assert_ne!(status, 0, "`{line}` reached the terminal");
         }
     }
 
     /// Dropping the wait on a shell line kills everything the line
     /// started, not just the shell: a background child of it is gone too.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_dropped_shell_line_takes_its_background_children_with_it() {
+        assert_background_child_is_killed("wait", false).await;
+    }
+
+    /// The twin with no `wait`: the shell exits at once, and the
+    /// background child still goes, whether the drop or the line's own
+    /// end gets to it first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_line_takes_its_background_children_with_it_after_its_shell_exits() {
+        assert_background_child_is_killed("true", true).await;
+    }
+
+    /// Runs a line that starts a background child, which would touch a
+    /// file after a second, and then runs `tail`. The wait is dropped
+    /// once the line has started, unless it ends first, which only an
+    /// `ends_on_its_own` line may; either way the child must not live on.
+    async fn assert_background_child_is_killed(tail: &str, ends_on_its_own: bool) {
         if !posix_shell() {
             return;
         }
         let started = temp_file("-bang-started-", "");
         let survived = temp_file("-bang-survived-", "");
         let line = format!(
-            "(sleep 1; touch '{}') & echo started > '{}'; wait",
+            "(sleep 1; touch '{}') & echo started > '{}'; {tail}",
             survived.display(),
             started.display()
         );
+        let abort_signal = create_abort_signal();
         tokio::select! {
-            _ = run_shell_captured(&line) => panic!("the shell line ended on its own"),
+            _ = run_shell_collected(&line, &abort_signal) => {
+                assert!(ends_on_its_own, "the shell line ended on its own");
+            }
             () = async {
                 while !matches!(std::fs::metadata(&started), Ok(meta) if meta.len() > 0) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             } => {}
         }
-        std::fs::remove_file(&started).unwrap();
+        let _ = std::fs::remove_file(&started);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let outlived = survived.exists();
         let _ = std::fs::remove_file(&survived);
         assert!(!outlived, "the line's background child outlived it");
-    }
-
-    /// Whether the user's shell, which `run_shell_captured` runs, reads
-    /// the POSIX syntax the cases above spell.
-    fn posix_shell() -> bool {
-        matches!(SHELL.name.as_str(), "sh" | "bash" | "zsh" | "dash")
     }
 }

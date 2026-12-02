@@ -40,7 +40,7 @@ use crate::utils::{
     abortable_run_with_spinner, abortable_run_with_spinner_on, create_abort_signal, dimmed_text,
     drain_stale_tty_input, hex_encode, image_marker, is_supported_image_path, read_for_paste,
     resolve_home_dir, resync_cursor_queries, run_command, run_shell_captured, set_text,
-    sniff_supported_image, strip_image_slots, temp_file, wait_abort_signal,
+    sniff_supported_image, strip_image_slots, temp_file,
 };
 
 use crate::sandbox::SANDBOX_ENV_FLAG;
@@ -2289,7 +2289,8 @@ pub(crate) fn repl_help_text(prefix: CommandPrefix) -> String {
         .join("\n");
     let text = format!(
         r###"{head}
-{:<24} Run a shell command (in the TUI its output shows in the transcript; use Ctrl+Z to suspend to the shell for an interactive program)
+{:<24} Run a shell command (output below; Ctrl+C interrupts)
+For an interactive program in the TUI, press Ctrl+Z to suspend to your shell.
 
 Custom commands (macros): macros are coyote's custom commands. An enabled
 macro <name> runs top-level as .<name> [args...], equivalent to ".macro <name>".
@@ -2362,10 +2363,7 @@ async fn handle_shell_passthrough(cmd: &str, abort_signal: &AbortSignal) -> Resu
     // interactive program is run from the shell Ctrl+Z suspends to.
     // Without the capture the terminal is lent as for any other command.
     let status = if crate::tui::output_captured() {
-        tokio::select! {
-            status = run_shell_captured(cmd) => status?,
-            () = wait_abort_signal(abort_signal) => bail!("Aborted."),
-        }
+        run_shell_captured(cmd, abort_signal).await?
     } else {
         run_command(&SHELL.cmd, &[&SHELL.arg, cmd], None)?
     };
