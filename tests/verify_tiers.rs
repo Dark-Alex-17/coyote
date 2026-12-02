@@ -2978,7 +2978,7 @@ fn finalize_gate_fits_every_step_inside_one_budget() {
             ("BUILD_CMD", "sleep 120"),
             ("TEST_CMD", &suite),
             ("TEST_TIMEOUT", "600"),
-            ("FINALIZE_BUDGET_SECS", "5"),
+            ("FINALIZE_BUDGET_SECS", "20"),
         ],
     );
     let elapsed = started.elapsed();
@@ -2989,14 +2989,14 @@ fn finalize_gate_fits_every_step_inside_one_budget() {
     let check = item(&out, "check");
     assert_eq!(str_field(check, "verdict"), "timed_out", "{out}");
     assert!(
-        str_field(check, "note").contains("of the gate's 5 s budget"),
+        str_field(check, "note").contains("of the gate's 20 s budget"),
         "{out}"
     );
     let test = item(&out, "test");
     assert_eq!(str_field(test, "verdict"), "timed_out", "{out}");
     assert_eq!(
         str_field(test, "note"),
-        "not started: the gate's 5 s budget was spent",
+        "not started: the gate's 20 s budget was spent",
         "{out}"
     );
     assert!(!runs.exists(), "a step with no budget left ran");
@@ -3184,6 +3184,53 @@ fn stored_records(dir: &Path) -> usize {
     fs::read_dir(Path::new(&common).join("coyote-verification"))
         .map(|entries| entries.count())
         .unwrap_or(0)
+}
+
+/// A red gate whose test could not be classified writes no record, since
+/// the record would decide nothing.
+#[test]
+fn finalize_gate_writes_no_record_with_an_unclassified_test() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-unclassified");
+    let dir = committed(&root.0);
+    detect_commands(&dir, "", "exit 3");
+    let cmd = "printf 'test known ... FAILED\\n'; exit 101";
+    let out = finalize_with(
+        &dir,
+        &["verify-tiers", "no-such-floor"],
+        &[("TEST_CMD", cmd)],
+    );
+    assert_eq!(str_field(&out, "status"), "red", "{out}");
+    let test = item(&out, "test");
+    assert!(
+        str_field(test, "note").starts_with("not classified: "),
+        "{out}"
+    );
+    assert_eq!(stored_records(&dir), 0, "{out}");
+}
+
+/// A red suite failing the same tests as the base but with another exit
+/// code says it does not match the base, not that it has new failures.
+#[test]
+fn finalize_gate_notes_a_red_suite_whose_exit_code_differs_from_the_base() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-rc-mismatch");
+    let dir = committed(&root.0);
+    let cmd = "printf 'test known ... FAILED\\n'; if [ -e alt.txt ]; then exit 1; fi; exit 101";
+    let sync = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&sync, "baseline_status"), "red", "{sync}");
+    fs::write(dir.join("alt.txt"), "alt").unwrap();
+    let out = finalize(&dir, &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&out, "status"), "red", "{out}");
+    let note = str_field(item(&out, "test"), "note");
+    assert!(
+        note.starts_with("does not match the baseline (exit code or output differs) (judged against the base suite at "),
+        "{out}"
+    );
 }
 
 /// A test the run's first commit broke is red at the second commit's base

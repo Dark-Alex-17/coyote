@@ -76,6 +76,15 @@ fi
 lint_cmd=$(jq -r '.lint // ""' <<<"$project_info")
 test_cmd=$(gate_test_command_for_run "$(gate_test_command "$dir")")
 
+# The verdicts that do not block and the note that marks an unclassified
+# test, as verify_record.py judges stored records with them.
+literals=$(python3 -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import verify_record as r; print(json.dumps({"passing": r.PASSING, "unclassified": r.UNCLASSIFIED_NOTE}))' "$shared" 2>&1) || {
+  echo "finalize_gate.sh: could not read the verdicts from verify_record.py: ${literals:0:300}" >&2
+  exit 2
+}
+passing=$(jq -c '.passing' <<<"$literals")
+unclassified_note=$(jq -r '.unclassified' <<<"$literals")
+
 out_file=$(mktemp)
 results_file=$(mktemp)
 saved=$(mktemp -d)
@@ -383,7 +392,8 @@ else
         if .pass then "pre-existing failures: " + (if (.cur | length) > 0 then .cur | gate_cap(", ") else "unidentified, output matches the base" end)
         elif .base_status != "red" then "the base suite was green, so these failures are new"
         elif (.cur | length) == 0 then "no failing test could be identified (\(.reason))"
-        else "new failures: " + (.cur - .base | gate_cap(", "))
+        elif (.cur - .base | length) > 0 then "new failures: " + (.cur - .base | gate_cap(", "))
+        else "does not match the baseline (exit code or output differs)"
         end' <<<"$verdict_json")
       note+=" (judged against the base suite at ${BASE_SHA:0:7}, $BASE_MODE)"
       verdict=red
@@ -392,18 +402,20 @@ else
       fi
     else
       verdict=red
-      note="not classified: $BASE_WHY"
+      note="$unclassified_note $BASE_WHY"
       unavailable=$BASE_WHY
     fi
     add_result test "$test_cmd" "$rc" "$secs" "$verdict" "$note"
   fi
 fi
 
-summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --slurpfile items "$results_file" '
+summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --argjson passing "$passing" \
+  --slurpfile items "$results_file" '
   (env.FINALIZE_UNAVAILABLE) as $unavailable
-  | ($items | map(select(.role != "test")) | all(.verdict == "green" or .verdict == "pre-existing" or .verdict == "not_run")) as $others_ok
+  | def passing: .verdict as $v | $passing | index($v) != null;
+  ($items | map(select(.role != "test")) | all(passing)) as $others_ok
   | ($items | any(.verdict == "infra_failure")
-      and all(.verdict == "green" or .verdict == "pre-existing" or .verdict == "not_run" or .verdict == "infra_failure")) as $infra
+      and all(passing or .verdict == "infra_failure")) as $infra
   | ($items | map(select(.role == "test")) | .[0]) as $test
   | {
       status: (
@@ -416,7 +428,12 @@ summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --slurpfil
       items: $items
     }')
 
-if jq -e '.status == "unavailable" or any(.items[]; .verdict == "timed_out" or .verdict == "infra_failure")' >/dev/null <<<"$summary"; then
+# A test that did not run or was not classified decides nothing, so
+# verify_record.decides() would read its record as missing anyway.
+if jq -e --arg unclassified "$unclassified_note" '.status == "unavailable"
+  or any(.items[]; .verdict == "timed_out" or .verdict == "infra_failure")
+  or any(.items[]; .role == "test"
+    and (.verdict == "not_run" or (.verdict == "red" and ((.note // "") | startswith($unclassified)))))' >/dev/null <<<"$summary"; then
   echo "finalize_gate.sh: no record was written: a step timed out or hit an infra failure, or the suite could not be judged" >&2
 elif [[ -n "$tree" ]]; then
   python3 "$shared/verify_record.py" write --root "$dir" --tier finalize --writer "$writer" \
