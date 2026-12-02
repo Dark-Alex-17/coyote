@@ -111,13 +111,24 @@ pub fn run_command<T: AsRef<OsStr>>(
 
 /// Runs `cmd` in the user's shell with stdin at /dev/null and stdout and
 /// stderr on the inherited descriptors, which during a TUI turn are the
-/// turn's capture pipe, and returns its exit code. A caller that drops
-/// this future kills everything the line started, not just the shell.
+/// turn's capture pipe, and returns its exit code. On unix the shell
+/// starts a new session with no controlling terminal, so the line can
+/// neither paint over the TUI through /dev/tty nor stop on a read from
+/// it, and a caller that drops this future kills everything the line
+/// started. On Windows only the shell itself is killed.
 pub async fn run_shell_captured(cmd: &str) -> Result<i32> {
     let mut command = Command::new(&SHELL.cmd);
     command.args([SHELL.arg.as_str(), cmd]).stdin(Stdio::null());
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // SAFETY: setsid is async-signal-safe and touches no shared state.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = GroupKillOnDrop(Some(command.spawn()?));
     loop {
         if let Some(status) = child.try_wait()? {
@@ -195,9 +206,10 @@ impl Drop for KillOnDrop {
 }
 
 /// A shell that leads its own process group and does not outlive the
-/// future waiting on it: the drop signals the whole group. The child is
-/// taken out once reaped, since from then on its pid, and so the group
-/// id, may belong to another process.
+/// future waiting on it: on unix the drop signals the whole group, on
+/// Windows it kills only the shell. The child is taken out once reaped,
+/// since from then on its pid, and so the group id, may belong to
+/// another process.
 struct GroupKillOnDrop(Option<Child>);
 
 impl GroupKillOnDrop {
@@ -620,6 +632,23 @@ mod tests {
         .expect("the shell line waited on stdin")
         .unwrap();
         assert_eq!(status, 3);
+    }
+
+    /// A shell line has no controlling terminal: opening /dev/tty fails
+    /// at once, rather than writing over the TUI or stopping on a read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_line_cannot_reach_the_terminal() {
+        for line in [
+            "exec 2>/dev/null; echo x > /dev/tty",
+            "exec 2>/dev/null; read -r x < /dev/tty",
+        ] {
+            let status = tokio::time::timeout(Duration::from_secs(5), run_shell_captured(line))
+                .await
+                .unwrap_or_else(|_| panic!("`{line}` hung on the terminal"))
+                .unwrap();
+            assert_ne!(status, 0, "`{line}` reached the terminal");
+        }
     }
 
     /// Dropping the wait on a shell line kills everything the line

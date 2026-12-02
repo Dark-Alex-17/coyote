@@ -5488,6 +5488,26 @@ mod binary {
         );
         wait_until_idle(&mut pty, "the turn of the bare `!`");
 
+        // The line has no controlling terminal, so what it writes to
+        // /dev/tty goes nowhere instead of over the alternate screen.
+        let tty_at = pty.raw().len();
+        pty.send(
+            b"!sh -c 'echo tty-leak-$((6*7)) > /dev/tty 2>/dev/null; echo tty-after-$((5*5))'\r",
+        )
+        .unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "tty-after-25",
+            tty_at,
+            "the `!` line writing to /dev/tty did not finish",
+        );
+        wait_until_idle(&mut pty, "the turn of the /dev/tty line");
+        let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[tty_at..]));
+        assert!(
+            !since.contains("tty-leak-42"),
+            "a `!` line wrote to the terminal:\n{since}"
+        );
+
         let after = pty.raw().len();
         pty.send(b".info\r").unwrap();
         wait_for_painted_after(
