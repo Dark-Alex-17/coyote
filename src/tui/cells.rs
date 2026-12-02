@@ -818,12 +818,12 @@ impl Cell {
         }
     }
 
-    pub(super) fn user_mid_turn(text: String) -> Self {
+    pub(super) fn user_mid_turn(text: String, images: usize) -> Self {
         Self::User {
             text,
             opened: false,
             mid_turn: true,
-            images: 0,
+            images,
             cache: LineCache::default(),
         }
     }
@@ -1327,8 +1327,19 @@ impl Cell {
             } => cache.get(width, || {
                 user_prompt_lines(text, *images, None, width, renderer)
             }),
-            Cell::User { text, cache, .. } => cache.get(width, || {
-                user_prompt_lines(text, 0, Some((MID_TURN_MARKER, faded)), width, renderer)
+            Cell::User {
+                text,
+                images,
+                cache,
+                ..
+            } => cache.get(width, || {
+                user_prompt_lines(
+                    text,
+                    *images,
+                    Some((MID_TURN_MARKER, faded)),
+                    width,
+                    renderer,
+                )
             }),
             Cell::Assistant {
                 source,

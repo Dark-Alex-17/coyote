@@ -16,7 +16,7 @@ use crate::tui::run_now::{CommandOutput, replay_deferred};
 #[serial]
 async fn purging_the_turn_queue_takes_only_the_users_lines() {
     let queue = Arc::new(NotificationQueue::new());
-    queued::queue_user_message(&queue, "later");
+    queued::queue_user_message(&queue, "later", Vec::new());
     queue.push(crate::supervisor::notification::job_notification(
         "job-1", "tool", true,
     ));
@@ -455,15 +455,15 @@ fn lines_held_back_by_esc_run_next_in_the_order_typed() {
             harness.type_text(text);
             assert_eq!(
                 harness.press(KeyCode::Enter),
-                Some(Command::Queue(text.to_string()))
+                Some(Command::Queue(text.to_string(), Vec::new()))
             );
-            queued::queue_user_message(&queue, text);
+            queued::queue_user_message(&queue, text, Vec::new());
         }
         assert_eq!(harness.press(KeyCode::Esc), Some(Command::Interrupt));
         let mut held_back = take_user_messages(&queue);
         harness.type_text("third e3");
         harness.press(KeyCode::Enter);
-        queued::queue_user_message(&queue, "third e3");
+        queued::queue_user_message(&queue, "third e3", Vec::new());
         assert!(queue.has_user_message());
 
         restore_held_back(&queue, &mut held_back);
@@ -478,13 +478,16 @@ fn lines_held_back_by_esc_run_next_in_the_order_typed() {
             false,
         )
         .await;
-        let AfterTurn::Next(next, line) = after else {
+        let AfterTurn::Next(next, line, _) = after else {
             panic!("the lines Esc held back did not run next");
         };
         assert_eq!(line, "first e1");
         assert_eq!(
             take_user_messages(&next.notification_queue),
-            ["second e2", "third e3"]
+            [
+                QueuedLine::prompt("second e2", Vec::new()),
+                QueuedLine::prompt("third e3", Vec::new())
+            ]
         );
     });
 }
@@ -505,7 +508,7 @@ fn alt_up_after_esc_takes_the_line_back_and_the_older_one_still_runs_next() {
         for text in ["older u1", "newer u2"] {
             harness.type_text(text);
             harness.press(KeyCode::Enter);
-            queued::queue_user_message(&queue, text);
+            queued::queue_user_message(&queue, text, Vec::new());
         }
         assert_eq!(harness.press(KeyCode::Esc), Some(Command::Interrupt));
         let mut held_back = take_user_messages(&queue);
@@ -513,17 +516,21 @@ fn alt_up_after_esc_takes_the_line_back_and_the_older_one_still_runs_next() {
             .app
             .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         let Some(Command::Unqueue {
-            held: Some(text), ..
+            held: Some(line), ..
         }) = unqueue
         else {
             panic!("Alt+Up did not take the newest held line back: {unqueue:?}");
         };
         assert!(
-            unqueue_held(&queue, &mut held_back, &text),
+            unqueue_held(&queue, &mut held_back, &line),
             "reported as already sent"
         );
-        assert_eq!(held_back, ["older u1"]);
-        assert!(!unqueue_held(&queue, &mut held_back, "never held"));
+        assert_eq!(held_back, [QueuedLine::prompt("older u1", Vec::new())]);
+        assert!(!unqueue_held(
+            &queue,
+            &mut held_back,
+            &QueuedLine::prompt("never held", Vec::new())
+        ));
 
         restore_held_back(&queue, &mut held_back);
         let after = finish_turn(
@@ -536,7 +543,7 @@ fn alt_up_after_esc_takes_the_line_back_and_the_older_one_still_runs_next() {
             false,
         )
         .await;
-        let AfterTurn::Next(_, line) = after else {
+        let AfterTurn::Next(_, line, _) = after else {
             panic!("the older held line was lost");
         };
         assert_eq!(line, "older u1");
@@ -555,10 +562,10 @@ fn a_finished_turn_hands_its_settings_to_the_next_held_line() {
         let mut immediate = turn_with_setting(&mut harness, &ctx, ".set temperature 0.5").await;
         let queue = NotificationQueue::new();
         harness.type_text("held line");
-        let Some(Command::Queue(text)) = harness.press(KeyCode::Enter) else {
+        let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
             panic!("a line typed during a turn was not held");
         };
-        queued::queue_user_message(&queue, &text);
+        queued::queue_user_message(&queue, &text, images);
 
         let after = finish_turn(
             &mut harness.app,
@@ -570,7 +577,7 @@ fn a_finished_turn_hands_its_settings_to_the_next_held_line() {
             false,
         )
         .await;
-        let AfterTurn::Next(next, line) = after else {
+        let AfterTurn::Next(next, line, _) = after else {
             panic!("the held line did not run next");
         };
         assert_eq!(line, "held line");
@@ -667,6 +674,7 @@ fn a_quit_drops_the_settings_taken_during_the_turn() {
         assert!(!immediate.setting_pending());
         harness.app.queued.push(QueuedLine {
             text: ".agent x".to_string(),
+            images: Vec::new(),
             command: true,
         });
 
@@ -717,10 +725,10 @@ fn a_turn_end_waits_for_a_setting_still_being_checked() {
         );
         let queue = NotificationQueue::new();
         harness.type_text("held line");
-        let Some(Command::Queue(text)) = harness.press(KeyCode::Enter) else {
+        let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
             panic!("a line typed during a turn was not held");
         };
-        queued::queue_user_message(&queue, &text);
+        queued::queue_user_message(&queue, &text, images);
 
         let ran = immediate.join().await;
         harness.app.handle_msg(immediate.finish(ran));
@@ -735,7 +743,7 @@ fn a_turn_end_waits_for_a_setting_still_being_checked() {
             false,
         )
         .await;
-        let AfterTurn::Next(next, line) = after else {
+        let AfterTurn::Next(next, line, _) = after else {
             panic!("the held line did not run next");
         };
         assert_eq!(line, "held line");
@@ -764,10 +772,10 @@ fn a_turn_end_waits_for_a_setting_queued_behind_another_command() {
         );
         let queue = NotificationQueue::new();
         harness.type_text("held line");
-        let Some(Command::Queue(text)) = harness.press(KeyCode::Enter) else {
+        let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
             panic!("a line typed during a turn was not held");
         };
-        queued::queue_user_message(&queue, &text);
+        queued::queue_user_message(&queue, &text, images);
 
         let ran = immediate.join().await;
         harness.app.handle_msg(immediate.finish(ran));
@@ -788,11 +796,49 @@ fn a_turn_end_waits_for_a_setting_queued_behind_another_command() {
             false,
         )
         .await;
-        let AfterTurn::Next(next, line) = after else {
+        let AfterTurn::Next(next, line, _) = after else {
             panic!("the held line did not run next");
         };
         assert_eq!(line, "held line");
         assert_eq!(next.app.config.temperature, Some(0.5));
+    });
+}
+
+/// A held line with images that the model never got runs next with them,
+/// as the same line sent after the turn would.
+#[test]
+#[serial]
+fn a_held_line_runs_next_with_its_pasted_images() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-finish-turn-held-images");
+        let ctx = chat_ctx();
+        let mut harness = Harness::for_ctx(&ctx);
+        let mut immediate = ImmediateCommands::default();
+        harness.app.begin_turn("explain", false);
+        harness.app.pasted_images = vec!["/tmp/shot.png".to_string()];
+        harness.type_text("see [Image #1]");
+        let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
+            panic!("a line with images typed during a turn was not held");
+        };
+        assert_eq!(images, ["/tmp/shot.png"]);
+        let queue = NotificationQueue::new();
+        queued::queue_user_message(&queue, &text, images);
+
+        let after = finish_turn(
+            &mut harness.app,
+            &mut immediate,
+            ctx,
+            false,
+            &TurnOutcome::default(),
+            &queue,
+            false,
+        )
+        .await;
+        let AfterTurn::Next(_, line, images) = after else {
+            panic!("the held line did not run next");
+        };
+        assert_eq!(line, "see [Image #1]");
+        assert_eq!(images, ["/tmp/shot.png"]);
     });
 }
 

@@ -22,11 +22,20 @@ pub enum SystemNotification {
         next_action: String,
     },
     /// Text the user typed while a turn was running, handed to the model at
-    /// the next tool-round boundary.
-    UserMessage { text: String },
+    /// the next tool-round boundary, with the paths of the images pasted
+    /// into it; its `[Image #N]` names the Nth.
+    UserMessage { text: String, images: Vec<String> },
 }
 
 impl SystemNotification {
+    #[cfg(test)]
+    pub fn user_message(text: impl Into<String>) -> Self {
+        Self::UserMessage {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
     pub fn to_value(&self) -> Value {
         match self {
             Self::Task {
@@ -42,10 +51,31 @@ impl SystemNotification {
                 "status": status,
                 "next_action": next_action,
             }),
-            Self::UserMessage { text } => json!({
-                "event": USER_MESSAGE_EVENT,
-                "text": text,
-            }),
+            Self::UserMessage { text, .. } => {
+                let mut value = json!({
+                    "event": USER_MESSAGE_EVENT,
+                    "text": text,
+                });
+                let images = self.named_images().len();
+                if images > 0 {
+                    value["images"] = json!(images);
+                }
+                value
+            }
+        }
+    }
+
+    /// The pasted images a user message's placeholders name, once per
+    /// placeholder and in the order they appear, as a line sent after the
+    /// turn attaches them. Empty for a task event.
+    pub fn named_images(&self) -> Vec<&str> {
+        match self {
+            Self::UserMessage { text, images } => {
+                crate::repl::recorded_placeholder_indices(text, images.len())
+                    .map(|(_, index)| images[index].as_str())
+                    .collect()
+            }
+            Self::Task { .. } => Vec::new(),
         }
     }
 
@@ -238,15 +268,33 @@ mod tests {
 
     #[test]
     fn user_message_shape() {
-        let event = SystemNotification::UserMessage {
-            text: "keep going".to_string(),
-        };
+        let event = SystemNotification::user_message("keep going");
         assert_eq!(event.event(), "user_message");
         assert_eq!(event.id(), None);
         assert_eq!(
             serde_json::to_string(&event.to_value()).unwrap(),
             r#"{"event":"user_message","text":"keep going"}"#
         );
+    }
+
+    #[test]
+    fn a_user_message_counts_the_images_its_placeholders_name() {
+        let event = SystemNotification::UserMessage {
+            text: "see [Image #2], [Image #1], [Image #2] and [Image #9]".to_string(),
+            images: vec!["/tmp/a.png".to_string(), "/tmp/b.png".to_string()],
+        };
+        assert_eq!(
+            event.named_images(),
+            ["/tmp/b.png", "/tmp/a.png", "/tmp/b.png"]
+        );
+        assert_eq!(event.to_value()["images"], 3);
+
+        let unnamed = SystemNotification::UserMessage {
+            text: "no placeholder".to_string(),
+            images: vec!["/tmp/a.png".to_string()],
+        };
+        assert!(unnamed.named_images().is_empty());
+        assert!(unnamed.to_value().get("images").is_none());
     }
 
     #[test]
@@ -272,9 +320,9 @@ mod tests {
     #[test]
     fn take_where_removes_the_accepted_entries_and_keeps_the_rest_in_order() {
         let queue = NotificationQueue::new();
-        queue.push(SystemNotification::UserMessage { text: "a".into() });
+        queue.push(SystemNotification::user_message("a"));
         queue.push(job_notification("job_1", "execute_command", true));
-        queue.push(SystemNotification::UserMessage { text: "b".into() });
+        queue.push(SystemNotification::user_message("b"));
         queue.push(job_notification("job_2", "execute_command", false));
 
         let taken = queue.take_where(|n| matches!(n, SystemNotification::UserMessage { .. }));
@@ -290,9 +338,9 @@ mod tests {
     #[test]
     fn take_last_where_removes_only_the_newest_match() {
         let queue = NotificationQueue::new();
-        queue.push(SystemNotification::UserMessage { text: "a".into() });
+        queue.push(SystemNotification::user_message("a"));
         queue.push(job_notification("job_1", "execute_command", true));
-        queue.push(SystemNotification::UserMessage { text: "a".into() });
+        queue.push(SystemNotification::user_message("a"));
 
         let taken = queue.take_last_where(|n| matches!(n, SystemNotification::UserMessage { .. }));
 

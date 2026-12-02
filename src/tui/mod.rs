@@ -47,7 +47,7 @@ mod todo;
 mod transcript;
 
 use crate::config::child_sessions::ChildSessionRoot;
-use crate::config::{AppConfig, RequestContext, jobs_enabled};
+use crate::config::{AppConfig, RequestContext, jobs_enabled, vision_unsupported_message};
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
 use crate::function::jobs::JOB_KILL_GRACE;
@@ -361,9 +361,9 @@ pub(crate) enum Command {
     /// A line to run, with the images pasted into it by path; its
     /// `[Image #N]` names the Nth.
     Submit(String, Vec<String>),
-    /// A prompt typed during a turn; the loop offers it to the running
-    /// turn's model.
-    Queue(String),
+    /// A prompt typed during a turn, with its pasted images as `Submit`
+    /// has them; the loop offers it to the running turn's model.
+    Queue(String, Vec<String>),
     /// A command typed during a turn that runs at once on the context
     /// the turn started with, without waiting for the turn. A setting
     /// among them reaches the live context when the turn ends.
@@ -372,8 +372,8 @@ pub(crate) enum Command {
     /// prompt from the running turn and offers the draft it displaced,
     /// each `None` when it was a command the turn never saw.
     Unqueue {
-        held: Option<String>,
-        draft: Option<String>,
+        held: Option<QueuedLine>,
+        draft: Option<QueuedLine>,
     },
     /// Interrupt the turn; the lines held for it run next instead of
     /// reaching the model inside the turn being stopped.
@@ -474,6 +474,10 @@ pub(crate) struct App {
     /// The draft's pasted images while a history walk shows other
     /// entries; they come back with the draft when the walk ends on it.
     stashed_pasted_images: Vec<String>,
+    /// Why the model cannot take a line with images, None when it accepts
+    /// them. Read whenever the context is back in hand, so during a turn it
+    /// speaks for the model the turn runs on.
+    images_refused: Option<String>,
     /// Lines entered while a turn ran, oldest first; the loop submits
     /// what the model did not get, one per turn, once it ends.
     queued: Vec<QueuedLine>,
@@ -639,6 +643,7 @@ impl App {
             composer,
             pasted_images: Vec::new(),
             stashed_pasted_images: Vec::new(),
+            images_refused: None,
             queued: Vec::new(),
             prompts: VecDeque::new(),
             next_prompt_id: 0,
@@ -821,6 +826,8 @@ impl App {
     pub(crate) fn sync_from_ctx(&mut self, ctx: &mut RequestContext) {
         self.footer = FooterInfo::from_ctx(ctx);
         self.context_label = ctx.context_label(&ctx.app.config);
+        let model = ctx.current_model();
+        self.images_refused = (!model.supports_vision()).then(|| vision_unsupported_message(model));
         self.note_context_change(CtxSnapshot::from_ctx(ctx));
         self.usage = ctx.render_prompt_right(&ctx.app.config);
         self.macros = ctx
@@ -1195,7 +1202,7 @@ impl App {
         if self.take_ui_command() {
             return None;
         }
-        if self.keep_draft_with_images() {
+        if self.keep_draft_the_model_cannot_see() {
             return None;
         }
         // `.keys` or `.threads` gets this far only when a macro of that
@@ -1208,13 +1215,17 @@ impl App {
         if now {
             return self.take_composer_line().map(Command::RunNow);
         }
-        self.hold_composer_line().map(Command::Queue)
+        self.hold_composer_line()
+            .map(|line| Command::Queue(line.text, line.images))
     }
 
-    /// A held line reaches the model as text only, so a draft naming a
-    /// pasted image stays in the composer, with a notice, until the turn
-    /// ends.
-    fn keep_draft_with_images(&mut self) -> bool {
+    /// A draft naming a pasted image stays in the composer, with the
+    /// refusal a send after the turn would get, while the model does not
+    /// accept images.
+    fn keep_draft_the_model_cannot_see(&mut self) -> bool {
+        let Some(refusal) = self.images_refused.clone() else {
+            return false;
+        };
         let text = self.composer_text();
         if recorded_placeholder_indices(&text, self.pasted_images.len())
             .next()
@@ -1222,11 +1233,8 @@ impl App {
         {
             return false;
         }
-        self.transcript.push_notice(
-            self.notice_merge_from(),
-            NoticeKind::ToolWarning,
-            "To send a line with images, wait for the turn to end".to_string(),
-        );
+        self.transcript
+            .push_notice(self.notice_merge_from(), NoticeKind::ToolWarning, refusal);
         true
     }
 
@@ -1267,16 +1275,19 @@ impl App {
     /// Holds the draft for the running turn. A prompt is returned for the
     /// loop, which offers it to the model; a command only waits, and
     /// `.keys` and `.threads` open their view without waiting.
-    fn hold_composer_line(&mut self) -> Option<String> {
+    fn hold_composer_line(&mut self) -> Option<QueuedLine> {
         if self.take_ui_command() {
             return None;
         }
+        let images = self.pasted_images.clone();
         let line = self.take_composer_line()?;
         let command = is_command(&line, self.config.command_prefix);
-        self.queued.push(QueuedLine {
-            text: line.clone(),
+        let line = QueuedLine {
+            text: line,
+            images,
             command,
-        });
+        };
+        self.queued.push(line.clone());
         (!command).then_some(line)
     }
 
@@ -1284,14 +1295,15 @@ impl App {
     /// it is not lost: it joins the end of the queue, so the two trade
     /// places.
     fn edit_queued(&mut self) -> Option<Command> {
-        if self.queued.is_empty() || self.keep_draft_with_images() {
+        if self.queued.is_empty() || self.keep_draft_the_model_cannot_see() {
             return None;
         }
         let line = self.queued.pop()?;
         let draft = self.hold_composer_line();
         self.set_composer_text(&line.text);
         self.forget_pasted_images();
-        let held = (!line.command).then_some(line.text);
+        self.pasted_images = line.images.clone();
+        let held = (!line.command).then_some(line);
         if held.is_none() && draft.is_none() {
             return None;
         }
@@ -2516,12 +2528,13 @@ impl App {
                 self.dismiss_prompts(|prompt| prompt.asked_by_agent(&agent_id));
             }
             UiMsg::TodoUpdated(items) => self.todo.set_items(items),
-            UiMsg::QueuedInputSent(text) => {
+            UiMsg::QueuedInputSent(text, images) => {
                 // The cell is committed whether or not a held line matched:
                 // the model received the text either way, and the strip may
                 // already have let it go (an interrupt's drop, a swap).
-                remove_sent(&mut self.queued, &text);
-                self.transcript.push(Cell::user_mid_turn(plain_text(&text)))
+                remove_sent(&mut self.queued, &text, &images);
+                self.transcript
+                    .push(Cell::user_mid_turn(plain_text(&text), images.len()))
             }
             UiMsg::Busy(message) => {
                 if let Some(turn) = self.turn.as_mut() {

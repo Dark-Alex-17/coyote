@@ -1060,9 +1060,7 @@ mod tests {
         let mut ctx = silent_ctx();
         let probe = "queued-probe-x7x";
         ctx.notification_queue
-            .push(SystemNotification::UserMessage {
-                text: probe.to_string(),
-            });
+            .push(SystemNotification::user_message(probe));
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
         let mut runner = completion_runner(move |input, ctx, _abort| {
@@ -1111,9 +1109,7 @@ mod tests {
         let mut ctx = silent_ctx();
         let probe = "queued-failed-probe-x7x";
         ctx.notification_queue
-            .push(SystemNotification::UserMessage {
-                text: probe.to_string(),
-            });
+            .push(SystemNotification::user_message(probe));
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
         let mut runner = completion_runner(move |_input, ctx, _abort| {
@@ -1149,7 +1145,7 @@ mod tests {
         let sent: Vec<Event> = sink
             .drain()
             .into_iter()
-            .filter(|event| matches!(event, Event::QueuedInputSent { text } if text == probe))
+            .filter(|event| matches!(event, Event::QueuedInputSent { text, .. } if text == probe))
             .collect();
         assert_eq!(sent.len(), 1, "{sent:?}");
         let kept = ctx
@@ -1175,9 +1171,7 @@ mod tests {
         let mut ctx = silent_ctx();
         let probe = "queued-interrupted-probe-x7x";
         ctx.notification_queue
-            .push(SystemNotification::UserMessage {
-                text: probe.to_string(),
-            });
+            .push(SystemNotification::user_message(probe));
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
         let mut runner = completion_runner(move |_input, ctx, abort| {
@@ -1207,7 +1201,7 @@ mod tests {
         let sent: Vec<Event> = sink
             .drain()
             .into_iter()
-            .filter(|event| matches!(event, Event::QueuedInputSent { text } if text == probe))
+            .filter(|event| matches!(event, Event::QueuedInputSent { text, .. } if text == probe))
             .collect();
         assert_eq!(sent.len(), 1, "{sent:?}");
         let kept = ctx

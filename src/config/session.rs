@@ -1784,6 +1784,9 @@ impl Session {
         calls.round_starts.retain(|&start| start <= result);
         let result = &mut calls.tool_results[result];
         let sent = std::mem::take(&mut result.user_messages);
+        let user_images = std::mem::take(&mut result.user_images).len();
+        let kept = result.attachments.len().saturating_sub(user_images);
+        result.attachments.truncate(kept);
         drop_mid_turn_messages(&mut result.output, &sent);
         let text = sent.join("\n");
         self.messages.push(Message::new(
@@ -2031,7 +2034,7 @@ mod tests {
         ThinkingBlock, TokenUsage,
     };
     use crate::config::{AppConfig, AppState, RequestContext, WorkingMode};
-    use crate::function::{Functions, ToolCall, ToolResult};
+    use crate::function::{Functions, ImageAttachment, ToolCall, ToolResult};
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use serial_test::serial;
     use std::sync::Arc;
@@ -2830,6 +2833,46 @@ last_run:
             panic!("{:?}", session.messages);
         };
         assert_eq!(calls.tool_results[0].output, json!({"output": "ok"}));
+    }
+
+    /// The images a mid-turn line brought go with it; the tool's own
+    /// image stays on the result.
+    #[test]
+    fn undoing_a_mid_turn_image_line_takes_back_only_its_images() {
+        let image = |source: &str| ImageAttachment {
+            source: source.to_string(),
+            mime_type: "image/png".to_string(),
+            data: "AAAA".to_string(),
+        };
+        let mut result = round_with(
+            "screenshot",
+            json!({
+                "output": "ok",
+                "system_notifications": [mid_turn("see [Image #1]")],
+                "notification_instruction": "read it",
+            }),
+            &["see [Image #1]"],
+        );
+        result.attachments = vec![image("mcp:browser"), image("/tmp/shot.png")];
+        result.user_images = vec!["/tmp/shot.png".to_string()];
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        ));
+
+        assert_eq!(
+            session.pop_last_exchange().as_deref(),
+            Some("see [Image #1]")
+        );
+        let MessageContent::ToolCalls(calls) = &session.messages[1].content else {
+            panic!("{:?}", session.messages);
+        };
+        let result = &calls.tool_results[0];
+        assert_eq!(result.attachments, [image("mcp:browser")]);
+        assert!(result.user_images.is_empty());
+        assert_eq!(result.output, json!({"output": "ok"}));
     }
 
     /// A tool whose output looks like a mid-turn message is not one: the

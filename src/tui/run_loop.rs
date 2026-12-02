@@ -4,7 +4,7 @@ use super::control::{TurnOutcome, spawn_control_request, spawn_exit, spawn_run_n
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
 use super::pager::session_entries;
-use super::queued::{carry_over, reconcile_queue, take_user_messages};
+use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
 use super::sink::{LendJob, TuiPrompter, TuiSink, UiMsg, unattended_answer};
@@ -16,7 +16,7 @@ use crate::events::{EventSink, NoticeKind, SubscriptionId};
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, PreparedPaste, is_command, prepare_clipboard_paste,
 };
-use crate::supervisor::notification::{NotificationQueue, SystemNotification};
+use crate::supervisor::notification::NotificationQueue;
 use crate::utils::{AbortSignal, ClipboardContent, create_abort_signal};
 use anyhow::{Result, bail};
 use crossterm::event::EventStream;
@@ -310,8 +310,8 @@ async fn apply_deferred(
 pub(super) enum AfterTurn {
     /// Back in hand: nothing is held, or the session is ending.
     Idle(RequestContext),
-    /// The oldest held line runs next on it.
-    Next(RequestContext, String),
+    /// The oldest held line runs next on it, with its pasted images.
+    Next(RequestContext, String, Vec<String>),
 }
 
 /// Closes a finished turn on screen, hands the returned context the
@@ -348,7 +348,7 @@ pub(super) async fn finish_turn(
     // an agent switch during the turn left the finished turn's behind.
     let next = app.queued.remove(0);
     carry_over(&returned.notification_queue, &app.queued);
-    AfterTurn::Next(returned, next.text)
+    AfterTurn::Next(returned, next.text, next.images)
 }
 
 #[cfg(unix)]
@@ -862,32 +862,30 @@ pub(super) fn purge_turn_queue(task: &Option<Task>) {
     }
 }
 
-/// Takes the newest copy of a held line back for the composer: from the
+/// Takes the newest copy of a held prompt back for the composer: from the
 /// lines an Esc held back first, then from the turn's queue. False when
 /// neither has it, the driver having handed it to the model already.
 pub(super) fn unqueue_held(
     queue: &NotificationQueue,
-    held_back: &mut Vec<String>,
-    text: &str,
+    held_back: &mut Vec<QueuedLine>,
+    line: &QueuedLine,
 ) -> bool {
-    if let Some(at) = held_back.iter().rposition(|held| held == text) {
+    if let Some(at) = held_back.iter().rposition(|held| held == line) {
         held_back.remove(at);
         return true;
     }
-    queued::unqueue_user_message(queue, text)
+    queued::unqueue_user_message(queue, line)
 }
 
 /// Puts the lines an Esc held back on the ended turn's queue, ahead of any
 /// typed since, in the order they were typed, so the end of the turn
 /// finds them unsent and runs them next.
-pub(super) fn restore_held_back(queue: &NotificationQueue, held_back: &mut Vec<String>) {
+pub(super) fn restore_held_back(queue: &NotificationQueue, held_back: &mut Vec<QueuedLine>) {
     if held_back.is_empty() {
         return;
     }
     let later = take_user_messages(queue);
-    for text in held_back.drain(..).chain(later) {
-        queue.push(SystemNotification::UserMessage { text });
-    }
+    carry_over(queue, &held_back.drain(..).chain(later).collect::<Vec<_>>());
 }
 
 /// Where a copy went.
@@ -1048,7 +1046,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
     // The user's lines an Esc took off the stopping turn's queue, so that
     // turn cannot hand them to its model, and those typed while it stops;
     // they go back once it has ended.
-    let mut held_back: Vec<String> = Vec::new();
+    let mut held_back: Vec<QueuedLine> = Vec::new();
     let mut stopping = false;
     loop {
         let step = tokio::select! {
@@ -1126,28 +1124,28 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             app.pasted_images = images;
                         }
                     }
-                    Some(Command::Queue(text)) => {
+                    Some(Command::Queue(text, images)) => {
                         // After an Esc the stopping turn must not hand a
                         // line to its model either; it joins the held ones.
                         if stopping {
-                            held_back.push(text);
+                            held_back.push(QueuedLine::prompt(text, images));
                         } else if let Some(Task::Turn { queue, .. }) = &task {
-                            queued::queue_user_message(queue, &text);
+                            queued::queue_user_message(queue, &text, images);
                         }
                     }
                     Some(Command::RunNow(line)) => immediate.push(line),
                     Some(Command::Unqueue { held, draft }) => {
                         if let Some(Task::Turn { queue, .. }) = &task {
-                            if let Some(text) = held
-                                && !unqueue_held(queue, &mut held_back, &text)
+                            if let Some(line) = held
+                                && !unqueue_held(queue, &mut held_back, &line)
                             {
                                 app.handle_msg(UiMsg::Notice {
                                     kind: NoticeKind::ToolWarning,
                                     text: "already sent to the model".to_string(),
                                 });
                             }
-                            if let Some(text) = draft {
-                                queued::queue_user_message(queue, &text);
+                            if let Some(line) = draft {
+                                queued::queue_user_message(queue, &line.text, line.images);
                             }
                         }
                     }
@@ -1295,7 +1293,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             .await;
                             match after {
                                 AfterTurn::Idle(returned) => ctx = Some(returned),
-                                AfterTurn::Next(returned, line) => {
+                                AfterTurn::Next(returned, line, images) => {
                                     task = Some(start_turn(
                                         app,
                                         returned,
@@ -1303,7 +1301,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                         abort,
                                         tx,
                                         line,
-                                        Vec::new(),
+                                        images,
                                     ));
                                 }
                             }

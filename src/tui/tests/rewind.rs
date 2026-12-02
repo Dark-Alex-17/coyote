@@ -104,7 +104,7 @@ fn mid_turn_turn_with(lines: &[&str]) -> (RequestContext, Harness) {
     for line in lines {
         harness
             .app
-            .handle_msg(UiMsg::QueuedInputSent(line.to_string()));
+            .handle_msg(UiMsg::QueuedInputSent(line.to_string(), Vec::new()));
     }
     harness
         .app

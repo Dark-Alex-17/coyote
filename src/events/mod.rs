@@ -229,8 +229,10 @@ pub enum Event {
     /// stay in the history across a retry, so a request that then fails or
     /// is interrupted still carries the text the next time one goes out;
     /// the event therefore fires once per line, never again on retry.
+    /// `images` holds the paths of the images pasted into the line.
     QueuedInputSent {
         text: String,
+        images: Vec<String>,
     },
 }
 

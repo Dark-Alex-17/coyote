@@ -799,6 +799,7 @@ mod tests {
             thinking: vec![],
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         }
     }
 
@@ -1183,6 +1184,7 @@ mod tests {
             ],
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         };
 
         for sequence in [false, true] {
@@ -1439,6 +1441,32 @@ mod tests {
             ]),
             "body: {body}"
         );
+    }
+
+    /// A line the user sent mid-turn rides on the tool result that handed
+    /// it over, so its images are image blocks of that tool_result, after
+    /// the tool's own, and the bookkeeping beside them stays out of the body.
+    #[test]
+    fn a_mid_turn_lines_images_are_blocks_of_its_tool_result() {
+        let mut result = image_tool_result(
+            "toolu_A",
+            vec![png_attachment("dG9vbA=="), png_attachment("dXNlcg==")],
+        );
+        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_images = vec!["/tmp/a.png".into()];
+        let body = build_body(vec![result], false);
+
+        let blocks = tool_result_blocks(&body, 2);
+        assert_eq!(
+            blocks[0]["content"],
+            json!([
+                { "type": "text", "text": "\"ok\"" },
+                png_block("dG9vbA=="),
+                png_block("dXNlcg=="),
+            ]),
+            "body: {body}"
+        );
+        assert!(!body.to_string().contains("user_images"), "body: {body}");
     }
 
     #[test]

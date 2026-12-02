@@ -336,8 +336,40 @@ fn sending_a_recalled_entry_drops_the_drafts_images_for_good() {
 }
 
 #[test]
-fn a_line_with_images_waits_for_the_turn_and_a_plain_one_is_queued() {
+fn a_line_with_images_is_queued_mid_turn_with_its_images() {
     let mut harness = Harness::new(120, 24, plain_config(), FooterInfo::default());
+    harness.app.begin_turn("explain", false);
+    harness.type_text("and this ");
+    let path = paste_image(&mut harness, "shot.png");
+    assert_eq!(
+        harness.press(KeyCode::Enter),
+        Some(Command::Queue(
+            "and this [Image #1]".to_string(),
+            vec![path.clone()]
+        ))
+    );
+    assert_eq!(harness.app.composer_text(), "");
+    assert!(harness.app.pasted_images.is_empty());
+    assert_eq!(
+        harness.app.queued,
+        vec![QueuedLine {
+            text: "and this [Image #1]".to_string(),
+            images: vec![path],
+            command: false,
+        }]
+    );
+    let frame = harness.draw();
+    assert!(frame.contains("pending: 1"), "{frame}");
+}
+
+/// A model without vision refuses the line mid-turn as it would after
+/// the turn, and the draft stays for the user to change.
+#[test]
+fn a_line_with_images_is_refused_mid_turn_by_a_model_without_vision() {
+    let mut ctx = chat_ctx();
+    let refusal = crate::config::vision_unsupported_message(ctx.current_model());
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
     harness.app.begin_turn("explain", false);
     harness.type_text("and this ");
     let path = paste_image(&mut harness, "shot.png");
@@ -345,39 +377,64 @@ fn a_line_with_images_waits_for_the_turn_and_a_plain_one_is_queued() {
     assert_eq!(harness.app.composer_text(), "and this [Image #1]");
     assert_eq!(harness.app.pasted_images, vec![path]);
     assert!(harness.app.queued.is_empty());
-    let frame = harness.draw();
-    assert!(
-        frame.contains("To send a line with images, wait for the turn to end"),
-        "{frame}"
-    );
-
-    harness.app.set_composer_text("");
-    harness.type_text("plain");
-    assert_eq!(
-        harness.press(KeyCode::Enter),
-        Some(Command::Queue("plain".to_string()))
-    );
+    let notices: Vec<&str> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, [refusal.as_str()]);
 }
 
+/// Alt+Up gives a held image line back with its images, so its
+/// placeholders still name them.
 #[test]
-fn a_line_held_for_its_images_is_sent_by_enter_once_the_turn_ends() {
+fn taking_a_held_image_line_back_restores_its_images() {
     let mut harness = Harness::new(120, 24, plain_config(), FooterInfo::default());
     harness.app.begin_turn("explain", false);
-    harness.type_text("and this ");
+    harness.type_text("see ");
     let path = paste_image(&mut harness, "shot.png");
-    assert_eq!(harness.press(KeyCode::Enter), None);
-
-    harness.app.end_turn(false, &TurnOutcome::default());
-    assert_eq!(harness.app.composer_text(), "and this [Image #1]");
-    assert_eq!(
+    assert!(matches!(
         harness.press(KeyCode::Enter),
-        Some(Command::Submit(
-            "and this [Image #1]".to_string(),
-            vec![path]
-        ))
+        Some(Command::Queue(..))
+    ));
+    assert_eq!(
+        harness.app.handle_key(alt(KeyCode::Up)),
+        Some(Command::Unqueue {
+            held: Some(QueuedLine::prompt("see [Image #1]", vec![path.clone()])),
+            draft: None,
+        })
     );
-    assert_eq!(harness.app.composer_text(), "");
-    assert!(harness.app.pasted_images.is_empty());
+    assert_eq!(harness.app.composer_text(), "see [Image #1]");
+    assert_eq!(harness.app.pasted_images, vec![path]);
+}
+
+/// The line the model was handed mid-turn keeps its placeholder, drawn
+/// apart as in a line sent after the turn.
+#[test]
+fn a_line_sent_mid_turn_colours_its_image_placeholder() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.set_no_color(false);
+    harness.app.begin_turn("explain", false);
+    harness.app.handle_msg(UiMsg::QueuedInputSent(
+        "see [Image #1] and [Image #9]".to_string(),
+        vec!["/tmp/shot.png".to_string()],
+    ));
+    let frame = harness.draw();
+    let row = (0..24)
+        .find(|&y| row_text(&harness, y).contains("see [Image #1] and [Image #9]"))
+        .unwrap_or_else(|| panic!("no mid-turn row:\n{frame}"));
+    let accent = harness.app.theme.image_placeholder.fg.unwrap();
+    for cell in cells_of(&harness, row, "[Image #1]") {
+        assert_eq!(cell.fg, accent, "{frame}");
+    }
+    for cell in cells_of(&harness, row, "[Image #9]") {
+        assert_ne!(cell.fg, accent, "{frame}");
+    }
 }
 
 #[test]
@@ -387,7 +444,7 @@ fn taking_a_held_line_back_forgets_the_pasted_images() {
     harness.type_text("held");
     assert_eq!(
         harness.press(KeyCode::Enter),
-        Some(Command::Queue("held".to_string()))
+        Some(Command::Queue("held".to_string(), Vec::new()))
     );
     paste_image(&mut harness, "shot.png");
     harness.press(KeyCode::Backspace);

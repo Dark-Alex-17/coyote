@@ -451,7 +451,11 @@ pub async fn eval_tool_calls(
             vec![]
         };
         let notifications = drain_live_notifications(ctx);
+        let (notifications, user_images) = load_user_images(ctx, &notifications).await;
         merge_system_channel(last, escalations, notifications);
+        last.user_images
+            .extend(user_images.iter().map(|image| image.source.clone()));
+        last.attachments.extend(user_images);
     }
 
     Ok(output)
@@ -475,7 +479,7 @@ fn normalize_tool_result(result: Value) -> Value {
 /// cancelled), so the model is never pointed at a dead id. User messages
 /// name no task and always pass through; each one is announced on the bus
 /// as sent before the caller puts it in front of the model.
-fn drain_live_notifications(ctx: &RequestContext) -> Vec<Value> {
+fn drain_live_notifications(ctx: &RequestContext) -> Vec<SystemNotification> {
     let events = ctx.notification_queue.drain();
     if events.is_empty() {
         return vec![];
@@ -492,11 +496,55 @@ fn drain_live_notifications(ctx: &RequestContext) -> Vec<Value> {
         .collect();
     drop(sup);
     for event in &live {
-        if let SystemNotification::UserMessage { text } = event {
-            events::bus().publish(Event::QueuedInputSent { text: text.clone() });
+        if let SystemNotification::UserMessage { text, images } = event {
+            events::bus().publish(Event::QueuedInputSent {
+                text: text.clone(),
+                images: images.clone(),
+            });
         }
     }
-    live.into_iter().map(|event| event.to_value()).collect()
+    live
+}
+
+/// Renders the notifications for the model and reads the images the user's
+/// mid-turn lines name, in order. The images become attachments of the
+/// tool result that hands the lines over rather than a user message of
+/// their own: a user message cannot sit between a round's tool calls and
+/// their results, and every provider already renders a tool result's
+/// attachments as images (inside the tool result for Anthropic, Bedrock
+/// and OpenAI Responses, in a user message or turn right after the round's
+/// tool results for OpenAI Chat and Gemini). An image that cannot be read
+/// is left out with a warning, and its line says so to the model.
+async fn load_user_images(
+    ctx: &RequestContext,
+    notifications: &[SystemNotification],
+) -> (Vec<Value>, Vec<ImageAttachment>) {
+    let mut values = Vec::with_capacity(notifications.len());
+    let mut attachments = Vec::new();
+    for notification in notifications {
+        let mut value = notification.to_value();
+        let mut failed = Vec::new();
+        for path in notification.named_images() {
+            match prepare_image_file_blocking(path.into()).await {
+                Ok(image) => attachments.push(ImageAttachment::from_prepared(path, &image)),
+                Err(err) => {
+                    let plain = format!("Could not attach '{path}' to your message: {err:#}");
+                    emit_tool_warning(
+                        ctx.ui.as_ref(),
+                        ctx.current_depth,
+                        &sanitize_display_text(&plain),
+                        &plain,
+                    );
+                    failed.push(format!("{path}: {err:#}"));
+                }
+            }
+        }
+        if !failed.is_empty() {
+            value["images_not_attached"] = json!(failed);
+        }
+        values.push(value);
+    }
+    (values, attachments)
 }
 
 /// Single-pass merge of both system channels onto the last tool result of a
@@ -515,14 +563,22 @@ fn merge_system_channel(last: &mut ToolResult, escalations: Vec<Value>, notifica
     let escalation_instruction = "Child agents are BLOCKED waiting for your reply. \
         Call agent__reply_escalation for each pending escalation to unblock them.";
     let task_instruction = TASK_NOTIFICATION_INSTRUCTION;
-    let user_message_instruction =
-        "The user sent a message while you were working; read it before continuing.";
     let has_tasks = notifications
         .iter()
         .any(|n| n.get("event").and_then(Value::as_str) != Some(USER_MESSAGE_EVENT));
     let has_user_message = notifications
         .iter()
         .any(|n| n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT));
+    let has_user_images = notifications.iter().any(|n| {
+        n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT)
+            && n.get("images").is_some()
+    });
+    let user_message_instruction = if has_user_images {
+        "The user sent a message while you were working, with images attached to this \
+            result; read it before continuing."
+    } else {
+        "The user sent a message while you were working; read it before continuing."
+    };
     let notification_instruction = match (has_tasks, has_user_message) {
         (false, true) => user_message_instruction.to_string(),
         (true, true) => format!("{task_instruction} {user_message_instruction}"),
@@ -589,6 +645,11 @@ pub struct ToolResult {
     /// user's to `.undo`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_messages: Vec<String>,
+    /// Where the images sent with `user_messages` came from. They are the
+    /// last this many `attachments`, and `.undo` takes them back with the
+    /// messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_images: Vec<String>,
 }
 
 impl ToolResult {
@@ -600,6 +661,7 @@ impl ToolResult {
             thinking: vec![],
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         }
     }
 
@@ -3633,6 +3695,13 @@ mod tests {
         assert!(result.output["escalation_instruction"].is_string());
     }
 
+    fn drained_values(ctx: &RequestContext) -> Vec<Value> {
+        drain_live_notifications(ctx)
+            .iter()
+            .map(SystemNotification::to_value)
+            .collect()
+    }
+
     fn ctx_with_registered_job(id: &str) -> RequestContext {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3761,7 +3830,7 @@ mod tests {
         ctx.notification_queue
             .push(job_notification("job_gone", "execute_command", true));
 
-        let live = drain_live_notifications(&ctx);
+        let live = drained_values(&ctx);
 
         assert_eq!(live.len(), 1);
         assert_eq!(live[0]["id"], "job_live");
@@ -3783,9 +3852,7 @@ mod tests {
     fn user_message_notification_merges_without_a_supervisor() {
         let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
         ctx.notification_queue
-            .push(SystemNotification::UserMessage {
-                text: "user-msg-probe-x7x".into(),
-            });
+            .push(SystemNotification::user_message("user-msg-probe-x7x"));
         let expected = json!({
             "output": "DONE",
             "system_notifications": [{"event": "user_message", "text": "user-msg-probe-x7x"}],
@@ -3793,7 +3860,7 @@ mod tests {
                 read it before continuing.",
         });
 
-        let notifications = drain_live_notifications(&ctx);
+        let notifications = drained_values(&ctx);
         let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
         merge_system_channel(&mut result, vec![], notifications);
 
@@ -3825,9 +3892,7 @@ mod tests {
         ctx.notification_queue
             .push(job_notification("job_live", "execute_command", true));
         ctx.notification_queue
-            .push(SystemNotification::UserMessage {
-                text: "user-msg-probe-x7x".into(),
-            });
+            .push(SystemNotification::user_message("user-msg-probe-x7x"));
         let expected = json!({
             "output": "DONE",
             "system_notifications": [
@@ -3845,7 +3910,7 @@ mod tests {
                 working; read it before continuing.",
         });
 
-        let notifications = drain_live_notifications(&ctx);
+        let notifications = drained_values(&ctx);
         let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
         merge_system_channel(&mut result, vec![], notifications);
 
@@ -3861,11 +3926,9 @@ mod tests {
         ctx.notification_queue
             .push(job_notification("job_gone", "execute_command", true));
         ctx.notification_queue
-            .push(SystemNotification::UserMessage {
-                text: "user-msg-probe-x7x".into(),
-            });
+            .push(SystemNotification::user_message("user-msg-probe-x7x"));
 
-        let live = drain_live_notifications(&ctx);
+        let live = drained_values(&ctx);
 
         assert_eq!(
             live,
@@ -3881,14 +3944,13 @@ mod tests {
         let recording = crate::events::RecordingSink::install();
         let ctx = ctx_with_registered_job("job_live");
         ctx.notification_queue
-            .push(SystemNotification::UserMessage {
-                text: "sent-probe-k4e-a".into(),
-            });
+            .push(SystemNotification::user_message("sent-probe-k4e-a"));
         ctx.notification_queue
             .push(job_notification("job_gone", "execute_command", true));
         ctx.notification_queue
             .push(SystemNotification::UserMessage {
-                text: "sent-probe-k4e-b".into(),
+                text: "sent-probe-k4e-b [Image #1]".into(),
+                images: vec!["/tmp/shot.png".into()],
             });
 
         let live = drain_live_notifications(&ctx);
@@ -3897,16 +3959,18 @@ mod tests {
         let sent: Vec<Event> = recording
             .drain()
             .into_iter()
-            .filter(|event| matches!(event, Event::QueuedInputSent { text } if text.contains("sent-probe-k4e")))
+            .filter(|event| matches!(event, Event::QueuedInputSent { text, .. } if text.contains("sent-probe-k4e")))
             .collect();
         assert_eq!(
             sent,
             vec![
                 Event::QueuedInputSent {
-                    text: "sent-probe-k4e-a".into()
+                    text: "sent-probe-k4e-a".into(),
+                    images: vec![],
                 },
                 Event::QueuedInputSent {
-                    text: "sent-probe-k4e-b".into()
+                    text: "sent-probe-k4e-b [Image #1]".into(),
+                    images: vec!["/tmp/shot.png".into()],
                 },
             ]
         );
@@ -3954,7 +4018,7 @@ mod tests {
         ctx.notification_queue
             .push(agent_notification("agent_explore_1", "explore", true));
 
-        let live = drain_live_notifications(&ctx);
+        let live = drained_values(&ctx);
 
         assert_eq!(live.len(), 1);
         assert_eq!(live[0]["event"], "agent_completed");
@@ -4018,6 +4082,54 @@ mod tests {
         assert!(
             out.get("output").is_none(),
             "object outputs are extended in place, never wrapped"
+        );
+    }
+
+    #[test]
+    fn eval_tool_calls_attaches_a_user_messages_images_to_the_last_result() {
+        let dir = temp_file("-user-images-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("shot.png");
+        write_png(&shot, 3, 2);
+        let shot = shot.display().to_string();
+        let missing = dir.join("missing.png").display().to_string();
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.notification_queue
+            .push(SystemNotification::UserMessage {
+                text: "see [Image #1] and [Image #2]".into(),
+                images: vec![shot.clone(), missing],
+            });
+
+        let calls = vec![
+            call("unknown_a", Some("id-1")),
+            call("unknown_b", Some("id-2")),
+        ];
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(results[0].attachments.is_empty());
+        let last = &results[1];
+        assert_eq!(last.user_messages, ["see [Image #1] and [Image #2]"]);
+        assert_eq!(last.user_images, [shot.as_str()]);
+        let sources: Vec<&str> = last.attachments.iter().map(|a| a.source.as_str()).collect();
+        assert_eq!(sources, [shot.as_str()]);
+        assert_eq!(last.output["system_notifications"][0]["images"], 2);
+        let not_attached = last.output["system_notifications"][0]["images_not_attached"]
+            .as_array()
+            .unwrap();
+        assert_eq!(not_attached.len(), 1, "{}", last.output);
+        assert!(
+            not_attached[0].as_str().unwrap().contains("missing.png"),
+            "{}",
+            last.output
+        );
+        assert!(
+            last.output["notification_instruction"]
+                .as_str()
+                .unwrap()
+                .contains("with images attached to this result"),
+            "{}",
+            last.output
         );
     }
 

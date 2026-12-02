@@ -1008,6 +1008,7 @@ mod tests {
             thinking: vec![],
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         }
     }
 
@@ -1019,6 +1020,7 @@ mod tests {
             thinking: vec![],
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         }
     }
 
@@ -1514,6 +1516,23 @@ mod tests {
         );
     }
 
+    /// A line the user sent mid-turn rides on the tool result that handed
+    /// it over, so its image is an image block of that toolResult.
+    #[test]
+    fn test_bedrock_mid_turn_lines_image_is_a_block_of_its_tool_result() {
+        let mut result = jpeg_tool_result("tool_A");
+        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_images = vec!["/tmp/a".into()];
+        let body = build_body_with(vec![result], "", false);
+
+        assert_eq!(
+            body["messages"][2]["content"][0]["toolResult"]["content"],
+            expected_jpeg_content(),
+            "body: {body}"
+        );
+        assert!(!body.to_string().contains("user_images"), "body: {body}");
+    }
+
     #[test]
     fn test_bedrock_tool_result_images_keep_order_and_format() {
         let result = tool_result(json!("done")).with_attachments(vec![
@@ -1553,6 +1572,7 @@ mod tests {
             ],
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         }
     }
 
@@ -1597,6 +1617,7 @@ mod tests {
             }],
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         };
 
         for sequence in [false, true] {

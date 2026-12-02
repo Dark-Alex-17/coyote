@@ -18197,9 +18197,7 @@ mod tests {
             let queue = Arc::clone(&ctx.notification_queue);
             tokio::spawn(async move {
                 time::sleep(Duration::from_millis(50)).await;
-                queue.push(SystemNotification::UserMessage {
-                    text: "stop and look u7m".to_string(),
-                });
+                queue.push(SystemNotification::user_message("stop and look u7m"));
             });
             let result = time::timeout(Duration::from_secs(2), handle_wait(&mut ctx, &json!({})))
                 .await
@@ -18248,6 +18246,62 @@ mod tests {
         });
     }
 
+    /// A line with an image sent while agent__collect waits ends the wait
+    /// as a text line does, and the tool result that hands the line to the
+    /// model carries the image, which every provider renders with it.
+    #[test]
+    fn an_image_line_mid_collect_ends_the_wait_and_rides_on_its_result() {
+        run_async(async {
+            let shot = crate::utils::temp_file("-mid-collect-", ".png");
+            image::RgbaImage::new(2, 2)
+                .save_with_format(&shot, image::ImageFormat::Png)
+                .unwrap();
+            let shot = shot.display().to_string();
+            let mut ctx = ctx_with_supervisor(4, 3);
+            ctx.tool_scope.functions.append_supervisor_functions();
+            let _abort =
+                register_agent_running_for(&mut ctx, "slow", "test", Duration::from_secs(2));
+            ctx.session_abort = Some(create_abort_signal());
+            let queue = Arc::clone(&ctx.notification_queue);
+            let line = "look at [Image #1] i4m";
+            let images = vec![shot.clone()];
+            tokio::spawn(async move {
+                time::sleep(Duration::from_millis(50)).await;
+                queue.push(SystemNotification::UserMessage {
+                    text: line.to_string(),
+                    images,
+                });
+            });
+            let collect = ToolCall::new(
+                "agent__collect".into(),
+                json!({"id": "slow"}),
+                Some("call_1".into()),
+            );
+
+            let results = time::timeout(
+                Duration::from_secs(2),
+                crate::function::eval_tool_calls(&mut ctx, vec![collect]),
+            )
+            .await
+            .expect("an image line mid-collect must end the collect promptly")
+            .unwrap();
+            let _ = std::fs::remove_file(&shot);
+
+            let result = &results[0];
+            assert_eq!(result.output["status"], "user_message", "{}", result.output);
+            assert_eq!(result.output["system_notifications"][0]["text"], line);
+            assert_eq!(result.output["system_notifications"][0]["images"], 1);
+            assert_eq!(result.user_messages, [line]);
+            assert_eq!(result.user_images, [shot.as_str()]);
+            let [attachment] = &result.attachments[..] else {
+                panic!("{:?}", result.attachments);
+            };
+            assert_eq!(attachment.source, shot);
+            assert_eq!(attachment.mime_type, "image/png");
+            assert!(!attachment.data.is_empty());
+        });
+    }
+
     /// An agent that finishes at the moment the user's message arrives is
     /// collected, not given up for the message: agent__collect returns its
     /// real result and agent__wait reports it ready, whether the two land
@@ -18268,9 +18322,7 @@ mod tests {
                 let queue = Arc::clone(&ctx.notification_queue);
                 let message = async move {
                     time::sleep(run_for).await;
-                    queue.push(SystemNotification::UserMessage {
-                        text: "sent with the finish".to_string(),
-                    });
+                    queue.push(SystemNotification::user_message("sent with the finish"));
                 };
                 if already {
                     message.await;
@@ -18351,9 +18403,7 @@ mod tests {
                 .unwrap();
             let queue = Arc::clone(&ctx.notification_queue);
             super::super::at_wait_race_point(move || {
-                queue.push(SystemNotification::UserMessage {
-                    text: "sent as it finished".to_string(),
-                });
+                queue.push(SystemNotification::user_message("sent as it finished"));
                 let _ = release.send(());
                 let until = std::time::Instant::now() + Duration::from_secs(5);
                 while !supervisor.read().is_finished("racer").unwrap_or(false) {
@@ -18405,9 +18455,7 @@ mod tests {
             ctx.session_abort = None;
             let _abort = register_running_agent(&mut ctx, "slow", "test");
             ctx.notification_queue
-                .push(SystemNotification::UserMessage {
-                    text: "not for the child".to_string(),
-                });
+                .push(SystemNotification::user_message("not for the child"));
             let result = time::timeout(
                 Duration::from_secs(5),
                 handle_wait(&mut ctx, &json!({"timeout_secs": 0.3})),

@@ -975,7 +975,7 @@ fn lines_entered_during_a_turn_are_queued_and_prompts_reach_the_model() {
     harness.type_text("hello q9d-q");
     assert_eq!(
         harness.press(KeyCode::Enter),
-        Some(Command::Queue("hello q9d-q".to_string()))
+        Some(Command::Queue("hello q9d-q".to_string(), Vec::new()))
     );
     assert_eq!(harness.app.composer_text(), "");
     let frame = harness.draw();
@@ -983,7 +983,7 @@ fn lines_entered_during_a_turn_are_queued_and_prompts_reach_the_model() {
     assert!(frame.contains("hello q9d-q"), "{frame}");
 
     let queue = NotificationQueue::new();
-    queued::queue_user_message(&queue, "hello q9d-q");
+    queued::queue_user_message(&queue, "hello q9d-q", Vec::new());
     assert_eq!(
         sink.drain(),
         vec![Event::QueuedInput {
@@ -994,7 +994,7 @@ fn lines_entered_during_a_turn_are_queued_and_prompts_reach_the_model() {
     assert_eq!(drained.len(), 1);
     assert!(matches!(
         &drained[0],
-        crate::supervisor::notification::SystemNotification::UserMessage { text }
+        crate::supervisor::notification::SystemNotification::UserMessage { text, .. }
             if text == "hello q9d-q"
     ));
 
@@ -1005,10 +1005,12 @@ fn lines_entered_during_a_turn_are_queued_and_prompts_reach_the_model() {
         vec![
             QueuedLine {
                 text: "hello q9d-q".to_string(),
+                images: Vec::new(),
                 command: false
             },
             QueuedLine {
                 text: ".agent coder".to_string(),
+                images: Vec::new(),
                 command: true
             },
         ]
@@ -1025,7 +1027,7 @@ fn lines_entered_during_a_turn_are_queued_and_prompts_reach_the_model() {
     assert_eq!(
         harness.app.handle_key(alt_up),
         Some(Command::Unqueue {
-            held: Some("hello q9d-q".to_string()),
+            held: Some(QueuedLine::prompt("hello q9d-q", Vec::new())),
             draft: None,
         })
     );
@@ -1034,6 +1036,7 @@ fn lines_entered_during_a_turn_are_queued_and_prompts_reach_the_model() {
         harness.app.queued,
         vec![QueuedLine {
             text: ".agent coder".to_string(),
+            images: Vec::new(),
             command: true
         }]
     );
@@ -1071,6 +1074,7 @@ fn an_agent_switch_entered_during_a_turn_still_waits() {
         harness.app.queued,
         vec![QueuedLine {
             text: ".agent x".to_string(),
+            images: Vec::new(),
             command: true
         }]
     );
@@ -1327,15 +1331,15 @@ fn editing_a_queued_line_keeps_the_draft_on_the_queue() {
     harness.type_text("a");
     assert_eq!(
         harness.press(KeyCode::Enter),
-        Some(Command::Queue("a".to_string()))
+        Some(Command::Queue("a".to_string(), Vec::new()))
     );
     harness.type_text("d");
     let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
     assert_eq!(
         harness.app.handle_key(alt_up),
         Some(Command::Unqueue {
-            held: Some("a".to_string()),
-            draft: Some("d".to_string()),
+            held: Some(QueuedLine::prompt("a", Vec::new())),
+            draft: Some(QueuedLine::prompt("d", Vec::new())),
         })
     );
     assert_eq!(harness.app.composer_text(), "a");
@@ -1343,6 +1347,7 @@ fn editing_a_queued_line_keeps_the_draft_on_the_queue() {
         harness.app.queued,
         vec![QueuedLine {
             text: "d".to_string(),
+            images: Vec::new(),
             command: false
         }]
     );
@@ -1359,17 +1364,18 @@ fn a_line_sent_mid_turn_leaves_the_queue_at_once() {
         harness.type_text(text);
         assert_eq!(
             harness.press(KeyCode::Enter),
-            Some(Command::Queue(text.to_string()))
+            Some(Command::Queue(text.to_string(), Vec::new()))
         );
     }
     assert!(harness.draw().contains("pending: 2"));
     harness
         .app
-        .handle_msg(UiMsg::QueuedInputSent("a".to_string()));
+        .handle_msg(UiMsg::QueuedInputSent("a".to_string(), Vec::new()));
     assert_eq!(
         harness.app.queued,
         vec![QueuedLine {
             text: "b".to_string(),
+            images: Vec::new(),
             command: false
         }]
     );
@@ -1380,7 +1386,7 @@ fn a_line_sent_mid_turn_leaves_the_queue_at_once() {
     assert_eq!(
         harness.app.handle_key(alt_up),
         Some(Command::Unqueue {
-            held: Some("b".to_string()),
+            held: Some(QueuedLine::prompt("b", Vec::new())),
             draft: None,
         })
     );
@@ -1394,9 +1400,10 @@ fn a_line_sent_mid_turn_leaves_the_queue_at_once() {
 fn a_line_sent_mid_turn_is_committed_as_a_scrubbed_cell() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.begin_turn("explain", false);
-    harness
-        .app
-        .handle_msg(UiMsg::QueuedInputSent("\x1b[31mred\x1b[0m".to_string()));
+    harness.app.handle_msg(UiMsg::QueuedInputSent(
+        "\x1b[31mred\x1b[0m".to_string(),
+        Vec::new(),
+    ));
     assert!(matches!(
         harness.app.transcript.cells(),
         [
@@ -1422,9 +1429,10 @@ fn mid_turn_transcript(harness: &mut Harness) -> String {
     harness
         .app
         .handle_msg(UiMsg::AssistantText("first reply".to_string()));
-    harness
-        .app
-        .handle_msg(UiMsg::QueuedInputSent("follow-up k4e-m".to_string()));
+    harness.app.handle_msg(UiMsg::QueuedInputSent(
+        "follow-up k4e-m".to_string(),
+        Vec::new(),
+    ));
     harness
         .app
         .handle_msg(UiMsg::AssistantText("second reply".to_string()));
@@ -1569,9 +1577,9 @@ fn a_line_queued_after_an_interrupt_survives_the_reconcile() {
     harness.type_text("a");
     assert_eq!(
         harness.press(KeyCode::Enter),
-        Some(Command::Queue("a".to_string()))
+        Some(Command::Queue("a".to_string(), Vec::new()))
     );
-    queued::queue_user_message(&queue, "a");
+    queued::queue_user_message(&queue, "a", Vec::new());
     assert_eq!(
         harness
             .app
@@ -1582,9 +1590,9 @@ fn a_line_queued_after_an_interrupt_survives_the_reconcile() {
     harness.type_text("b");
     assert_eq!(
         harness.press(KeyCode::Enter),
-        Some(Command::Queue("b".to_string()))
+        Some(Command::Queue("b".to_string(), Vec::new()))
     );
-    queued::queue_user_message(&queue, "b");
+    queued::queue_user_message(&queue, "b", Vec::new());
 
     reconcile_queue(&mut harness.app.queued, &take_user_messages(&queue));
     let texts: Vec<&str> = harness.app.queued.iter().map(|l| l.text.as_str()).collect();
@@ -1616,7 +1624,7 @@ fn leftover_lines_are_carried_on_the_returned_contexts_queue() {
     carry_over(&ctx.notification_queue, &harness.app.queued);
     assert_eq!(
         take_user_messages(&ctx.notification_queue),
-        ["second q9d-b"]
+        [QueuedLine::prompt("second q9d-b", Vec::new())]
     );
     assert!(take_user_messages(&finished).is_empty());
 }
@@ -2434,6 +2442,7 @@ fn chrome_styles(no_color: bool) -> Vec<(&'static str, (Color, Modifier))> {
         .handle_msg(UiMsg::ToolRunning(Some("fs_read".to_string())));
     harness.app.queued.push(QueuedLine {
         text: "later q2w".to_string(),
+        images: Vec::new(),
         command: false,
     });
     harness.draw();
@@ -3517,6 +3526,7 @@ fn every_custom_widget_clamps_its_area_to_the_buffer() {
     let rewind = rewind.expect("the exchange is a rewind row");
     let queued = vec![QueuedLine {
         text: "later".to_string(),
+        images: Vec::new(),
         command: false,
     }];
     let theme = Theme::fallback(false);
@@ -4742,6 +4752,7 @@ fn enter_with_the_palette_open_and_no_highlight_queues_the_command_mid_turn() {
         harness.app.queued,
         vec![QueuedLine {
             text: ".agent".to_string(),
+            images: Vec::new(),
             command: true
         }]
     );
@@ -7270,14 +7281,14 @@ fn alt_up_over_a_keys_draft_opens_the_help_instead_of_holding_it() {
     harness.type_text("first");
     assert_eq!(
         harness.press(KeyCode::Enter),
-        Some(Command::Queue("first".to_string()))
+        Some(Command::Queue("first".to_string(), Vec::new()))
     );
     harness.type_text(".keys");
     let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
     assert_eq!(
         harness.app.handle_key(alt_up),
         Some(Command::Unqueue {
-            held: Some("first".to_string()),
+            held: Some(QueuedLine::prompt("first", Vec::new())),
             draft: None,
         })
     );

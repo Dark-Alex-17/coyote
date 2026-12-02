@@ -792,6 +792,40 @@ mod tests {
         assert_eq!(body["contents"].as_array().unwrap().len(), 4, "body: {body}");
     }
 
+    /// Gemini carries a mid-turn line's image, which rides on the tool
+    /// result that handed the line over, in the user turn after the
+    /// function responses.
+    #[test]
+    fn gemini_carries_a_mid_turn_lines_image_after_the_function_responses() {
+        let mut result = fs_read_result("call_A").with_attachments(vec![ImageAttachment {
+            source: "/tmp/shot.png".into(),
+            mime_type: "image/png".into(),
+            data: "aGVsbG8=".into(),
+        }]);
+        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_images = vec!["/tmp/shot.png".into()];
+
+        let body = gemini_body_for(vec![result]);
+
+        assert_eq!(
+            body["contents"][2]["parts"],
+            json!([function_response_json()]),
+            "body: {body}"
+        );
+        assert_eq!(
+            body["contents"][3],
+            json!({
+                "role": "user",
+                "parts": [
+                    { "text": "Image output from tool call fs_read: /tmp/shot.png" },
+                    { "inline_data": { "mime_type": "image/png", "data": "aGVsbG8=" } },
+                ],
+            }),
+            "body: {body}"
+        );
+        assert!(!body.to_string().contains("user_images"), "body: {body}");
+    }
+
     #[test]
     fn gemini_plain_tool_result_round_sends_function_responses_in_a_user_turn() {
         let body = gemini_body_for(vec![fs_read_result("call_A")]);

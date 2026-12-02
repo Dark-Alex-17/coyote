@@ -4609,9 +4609,9 @@ mod tests {
             assert!(!ctx.user_interrupts_here());
             register_job_running_for(&ctx, "job_slow", Duration::from_secs(60));
             ctx.notification_queue.push(
-                crate::supervisor::notification::SystemNotification::UserMessage {
-                    text: "not for the child".to_string(),
-                },
+                crate::supervisor::notification::SystemNotification::user_message(
+                    "not for the child",
+                ),
             );
 
             let result = time::timeout(
@@ -4642,9 +4642,9 @@ mod tests {
             tokio::spawn(async move {
                 time::sleep(Duration::from_millis(50)).await;
                 queue.push(
-                    crate::supervisor::notification::SystemNotification::UserMessage {
-                        text: "stop and look j7m".to_string(),
-                    },
+                    crate::supervisor::notification::SystemNotification::user_message(
+                        "stop and look j7m",
+                    ),
                 );
             });
             let result = time::timeout(Duration::from_secs(2), handle_wait(&ctx, &json!({})))
@@ -4710,9 +4710,9 @@ mod tests {
                 let message = async move {
                     time::sleep(run_for).await;
                     queue.push(
-                        crate::supervisor::notification::SystemNotification::UserMessage {
-                            text: "sent with the finish".to_string(),
-                        },
+                        crate::supervisor::notification::SystemNotification::user_message(
+                            "sent with the finish",
+                        ),
                     );
                 };
                 if already {
@@ -4796,9 +4796,9 @@ mod tests {
             let queue = Arc::clone(&ctx.notification_queue);
             super::super::at_wait_race_point(move || {
                 queue.push(
-                    crate::supervisor::notification::SystemNotification::UserMessage {
-                        text: "sent as it finished".to_string(),
-                    },
+                    crate::supervisor::notification::SystemNotification::user_message(
+                        "sent as it finished",
+                    ),
                 );
                 let _ = release.send(());
                 let until = std::time::Instant::now() + Duration::from_secs(5);

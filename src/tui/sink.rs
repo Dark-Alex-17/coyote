@@ -123,8 +123,8 @@ pub(crate) enum UiMsg {
     },
     TodoUpdated(Vec<TodoItem>),
     /// A queued line the model has just been handed; the transcript
-    /// records it where it was read.
-    QueuedInputSent(String),
+    /// records it where it was read, with the images pasted into it.
+    QueuedInputSent(String, Vec<String>),
     Prompt {
         req: Box<PromptRequest>,
         reply: std::sync::mpsc::Sender<PromptAnswer>,
@@ -498,7 +498,9 @@ impl EventSink for TuiSink {
                 },
             }),
             Event::TodoUpdated { items } => self.send(UiMsg::TodoUpdated(items.clone())),
-            Event::QueuedInputSent { text } => self.send(UiMsg::QueuedInputSent(text.clone())),
+            Event::QueuedInputSent { text, images } => {
+                self.send(UiMsg::QueuedInputSent(text.clone(), images.clone()))
+            }
             Event::ChildTranscriptFlushed { session_id } => {
                 self.send(UiMsg::ChildTranscriptFlushed {
                     session_id: session_id.clone(),
@@ -1022,8 +1024,11 @@ mod tests {
         });
         sink.on_event(&Event::QueuedInputSent {
             text: "later".to_string(),
+            images: vec!["/tmp/a.png".to_string()],
         });
-        assert!(matches!(rx.try_recv(), Ok(UiMsg::QueuedInputSent(text)) if text == "later"));
+        assert!(
+            matches!(rx.try_recv(), Ok(UiMsg::QueuedInputSent(text, images)) if text == "later" && images == ["/tmp/a.png"])
+        );
         assert!(rx.try_recv().is_err());
     }
 }

@@ -1519,7 +1519,7 @@ mod tests {
     fn a_mid_turn_line_is_neither_a_row_nor_a_barrier() {
         let cells = [
             opened(Cell::user("first")),
-            Cell::user_mid_turn("follow-up".to_string()),
+            Cell::user_mid_turn("follow-up".to_string(), 0),
             Cell::assistant("answer".to_string(), true),
             opened(Cell::user("third")),
         ];

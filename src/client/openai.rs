@@ -1402,6 +1402,28 @@ mod tests {
         );
     }
 
+    /// Chat carries a mid-turn line's images, which ride on the tool
+    /// result that handed the line over, in the user message after the
+    /// round's tool messages.
+    #[test]
+    fn chat_puts_a_mid_turn_lines_images_after_the_rounds_tool_messages() {
+        let mut result = chat_tool_result("call_A", vec![png("/tmp/shot.png")]);
+        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_images = vec!["/tmp/shot.png".into()];
+        let body = build_chat_body(vec![result], false);
+
+        assert_eq!(
+            body["messages"],
+            json!([
+                { "role": "user", "content": "hello" },
+                { "role": "assistant", "tool_calls": [tool_call_json("call_A")] },
+                tool_message_json("call_A"),
+                image_message_json(&[("call_A", "/tmp/shot.png")]),
+            ]),
+            "body: {body}"
+        );
+    }
+
     #[test]
     fn chat_images_keep_result_and_attachment_order() {
         let body = build_chat_body(
@@ -1458,6 +1480,7 @@ mod tests {
             thinking,
             attachments: vec![],
             user_messages: vec![],
+            user_images: vec![],
         }
     }
 
@@ -1577,6 +1600,30 @@ mod tests {
             "body: {body}"
         );
         assert!(output[1]["image_url"].is_string(), "body: {body}");
+    }
+
+    /// Responses carries a mid-turn line's image inline in the output of
+    /// the tool call that handed the line over.
+    #[test]
+    fn responses_carries_a_mid_turn_lines_image_in_its_tool_output() {
+        let mut result = responses_tool_result("call_A", None, vec![])
+            .with_attachments(vec![png("/tmp/a.png")]);
+        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_images = vec!["/tmp/a.png".into()];
+
+        let body = build_responses_body(vec![result], None);
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[3]["type"], "function_call_output", "body: {body}");
+        assert_eq!(
+            input[3]["output"],
+            json!([
+                { "type": "input_text", "text": "\"ok\"" },
+                { "type": "input_image", "image_url": "data:image/png;base64,aGVsbG8=" },
+            ]),
+            "body: {body}"
+        );
+        assert!(!body.to_string().contains("user_images"), "body: {body}");
     }
 
     #[test]

@@ -8441,6 +8441,7 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             thinking,
             attachments,
             user_messages: _,
+            user_images: _,
         } = result;
         let thinking = thinking
             .iter()
