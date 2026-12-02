@@ -1231,9 +1231,12 @@ impl Pager {
                 continue;
             };
             if !cell.expanded() {
-                let holds = cell
-                    .copied_output()
-                    .is_some_and(|output| output.text.to_lowercase().contains(&needle));
+                let holds = if matches!(cell, Cell::Node { .. }) {
+                    cell.node_calls().iter().any(holds_match)
+                } else {
+                    cell.copied_output()
+                        .is_some_and(|output| output.text.to_lowercase().contains(&needle))
+                };
                 if holds && let Some(line) = text.cell_start(index) {
                     folded.push((distance(line), row, None));
                 }
@@ -2883,6 +2886,43 @@ mod tests {
         ]);
         let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
         assert!(!frame.contains("is locked"), "{frame}");
+        pager.open_find();
+        for c in "IS LOCKED".chars() {
+            pager.find_char(c);
+        }
+        pager.submit_find();
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(frame.contains("secrets.toml is locked"), "{frame}");
+        assert!(!frame.contains("3 matches"), "{frame}");
+        assert!(!pager.missed, "{frame}");
+    }
+
+    /// A folded node row is searched call by call as an open one is: a
+    /// match only in a failed call's error opens the row on that call,
+    /// and one only in a bookkeeping call's output opens nothing.
+    #[test]
+    fn a_find_over_a_folded_node_row_looks_in_the_calls_that_open() {
+        let mut cells = Vec::new();
+        let (mut live, mut pager) = one_node_thread(&[
+            ("memory__read", "remembered\n", None),
+            ("fs_read", "", Some("denied\nsecrets.toml is locked")),
+            ("fs_grep", "3 matches\n", None),
+        ]);
+        draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        pager.step_focus(&live, false);
+        pager.toggle_focused(&mut live);
+        draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(!live_rows(&live, "planner-b2")[0].expanded());
+
+        pager.open_find();
+        for c in "remembered".chars() {
+            pager.find_char(c);
+        }
+        pager.submit_find();
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(pager.missed, "{frame}");
+        assert!(!live_rows(&live, "planner-b2")[0].expanded(), "{frame}");
+
         pager.open_find();
         for c in "IS LOCKED".chars() {
             pager.find_char(c);
