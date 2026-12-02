@@ -2523,6 +2523,58 @@ fn baseline_tests_implicit_floor_runs_the_suite_across_a_merge_or_an_older_commi
     );
 }
 
+/// The implicit-floor reuse needs a clean tree: with an edited tracked file
+/// and no floor, the ancestor record is not reused and the baseline stays
+/// dirty. With no record anywhere, an implicit floor runs the suite once and
+/// stores a record.
+#[test]
+fn baseline_tests_implicit_floor_reuses_nothing_on_a_dirty_tree() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("baseline-floor-dirty");
+    let (dir, _, cmd) = recorded_project(&root.0, "dirty");
+    commit_file(&dir, "one.txt");
+    fs::write(dir.join("one.txt"), "edited").unwrap();
+    let out = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(str_field(&out, "baseline_status"), "dirty", "{out}");
+    assert_eq!(str_field(&out, "baseline_reused_from"), "", "{out}");
+    assert_eq!(baseline_ids(&out), Vec::<&str>::new(), "{out}");
+    assert_eq!(stored_records(&dir).len(), 1, "a dirty run stores nothing");
+    assert!(
+        !out["baseline_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nearest stored baseline"),
+        "{out}"
+    );
+
+    let fresh = root.0.join("fresh");
+    committed_project(&fresh, "here");
+    let counter = root.0.join("fresh-runs.txt");
+    let cmd = format!(
+        "echo run >> '{}'; printf 'test known ... FAILED\\n'; exit 101",
+        counter.display()
+    );
+    let out = run_script(
+        BASELINE,
+        &fresh,
+        &project_state(&fresh),
+        &[("TEST_CMD", &cmd)],
+    );
+    assert_eq!(suite_runs(&root.0, "fresh"), 1, "{out}");
+    assert_eq!(str_field(&out, "baseline_status"), "red", "{out}");
+    assert_eq!(baseline_ids(&out), ["known"], "{out}");
+    assert!(
+        !out["baseline_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nearest stored baseline"),
+        "{out}"
+    );
+    assert_eq!(stored_records(&fresh).len(), 1, "{out}");
+}
+
 fn empty_commits(dir: &Path, count: usize) {
     for n in 0..count {
         git(
