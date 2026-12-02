@@ -175,17 +175,26 @@ async fn run_shell_collected(
     });
     while !child.exited()? {
         if abort_signal.aborted() {
+            // The group kill ends every writer, so the reader reaches EOF
+            // promptly unless a straggler survived it.
             drop(child);
+            settle_reader(eof_rx).await;
             return Ok((None, take_capture(&capture)));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // A timeout or a lost sender both leave the text read so far.
-    if let Ok(Ok(read)) = tokio::time::timeout(EXIT_SETTLE, eof_rx).await {
-        read?;
-    }
+    settle_reader(eof_rx).await;
     let status = child.end()?;
     Ok((Some(exit_code(status)), take_capture(&capture)))
+}
+
+/// Waits up to `EXIT_SETTLE` for a shell line's reader to finish. A
+/// timeout, a lost sender and a read error all leave the text read so
+/// far, since the shell's outcome is known by then.
+async fn settle_reader(eof_rx: tokio::sync::oneshot::Receiver<io::Result<()>>) {
+    if let Ok(Ok(Err(err))) = tokio::time::timeout(EXIT_SETTLE, eof_rx).await {
+        debug!("Reading a shell line's output failed: {err}");
+    }
 }
 
 /// What a shell line's reader has kept so far, and how many bytes past

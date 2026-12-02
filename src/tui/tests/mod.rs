@@ -641,10 +641,15 @@ fn a_silent_bang_line_is_not_foldable() {
     );
 }
 
+/// The child half of `a_silent_bang_line_is_not_foldable`.
 #[cfg(unix)]
 #[test]
+#[serial]
 #[ignore] // child half of a_silent_bang_line_is_not_foldable, run by it via --ignored --exact; not a skipped test
 fn a_silent_bang_line_is_not_foldable_child() {
+    if !crate::testing::posix_shell() {
+        return;
+    }
     run_async(async {
         let _guard = TestConfigDirGuard::new("tui-bang-silent");
         let _tui_on = OwnerGuard::tui_for_test();
@@ -671,7 +676,7 @@ fn a_silent_bang_line_is_not_foldable_child() {
 }
 
 /// An abort ends a `!` line's turn at once instead of waiting on the
-/// command.
+/// command, and keeps what the command printed before it.
 #[cfg(unix)]
 #[test]
 #[serial]
@@ -692,7 +697,11 @@ fn an_aborted_bang_line_ends_its_turn_promptly() {
                 .unwrap()
                 .as_nanos()
         ));
-        let line = format!("!touch '{}'; sleep 30", started.display());
+        // The marker is computed so the echoed line cannot match it.
+        let line = format!(
+            "!printf 'bang-abort-%s\\n' $((6*7)); touch '{}'; sleep 30",
+            started.display()
+        );
         let turn = spawn_turn(ctx, abort.clone(), line, tx);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.exists() {
@@ -715,6 +724,11 @@ fn an_aborted_bang_line_ends_its_turn_promptly() {
         );
         let error = outcome.error.expect("an aborted turn reports it");
         assert!(error.contains("Aborted"), "{error}");
+        assert!(
+            outcome.captured.contains("bang-abort-42\n"),
+            "{:?}",
+            outcome.captured
+        );
     });
 }
 
