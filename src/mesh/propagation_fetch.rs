@@ -3369,6 +3369,95 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn fetch_lock_file_takes_the_umask_default_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("fetch-lock-mode");
+        let store_path = tmp.path.join("mesh").join("propagation.json");
+
+        let _lock = FetchLock::acquire(&store_path).unwrap();
+
+        let lock_path = store_path.with_added_extension("lock");
+        let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_lock_follows_a_symlinked_lock_file() {
+        let tmp = TempDir::new("fetch-lock-symlink");
+        let store_path = tmp.path.join("mesh").join("propagation.json");
+        let target = tmp.path.join("elsewhere.lock");
+        fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, store_path.with_added_extension("lock")).unwrap();
+
+        let _lock = FetchLock::acquire(&store_path).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            std::process::id().to_string()
+        );
+        assert!(matches!(
+            FetchLock::acquire(&store_path),
+            Err(FetchError::HeldByOtherProcess { .. })
+        ));
+    }
+
+    #[test]
+    fn fetch_lock_refuses_without_waiting_for_the_holder() {
+        let tmp = TempDir::new("fetch-lock-no-wait");
+        let store_path = tmp.path.join("mesh").join("propagation.json");
+        let held = FetchLock::acquire(&store_path).unwrap();
+
+        let (sent, refusals) = std::sync::mpsc::channel();
+        let contender = std::thread::spawn({
+            let store_path = store_path.clone();
+            move || sent.send(FetchLock::acquire(&store_path).err()).unwrap()
+        });
+        let refused = refusals.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        contender.join().unwrap();
+
+        let refused = refused.expect("a held fetch lock is refused while it is still held");
+        assert!(
+            matches!(refused, Some(FetchError::HeldByOtherProcess { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_lock_failures_name_the_step_that_failed() {
+        let tmp = TempDir::new("fetch-lock-failures");
+        let mesh = tmp.path.join("mesh");
+        fs::write(&mesh, "").unwrap();
+        let err = FetchLock::acquire(&mesh.join("propagation.json"))
+            .err()
+            .unwrap();
+        let FetchError::Store(reason) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            reason.starts_with(&format!("create directory '{}': ", mesh.display())),
+            "{reason}"
+        );
+
+        fs::remove_file(&mesh).unwrap();
+        let store_path = mesh.join("propagation.json");
+        let lock_path = store_path.with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+        let err = FetchLock::acquire(&store_path).err().unwrap();
+        let FetchError::Store(reason) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            reason.starts_with(&format!("open '{}': ", lock_path.display())),
+            "{reason}"
+        );
+    }
+
     #[test]
     fn dedup_evicts_the_oldest_past_capacity_and_logs_it() {
         install_log_collector();

@@ -351,3 +351,106 @@ pub(crate) mod lock_waits {
         held
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::pending::PendingRecord;
+    use crate::mesh::test_support::TempDir;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn store(tmp: &TempDir, file_mode: FileMode) -> JsonlStore<PendingRecord> {
+        JsonlStore::new(
+            tmp.path.join("mesh").join("pending-inst.jsonl"),
+            StoreOptions {
+                file_mode,
+                dir_mode: DirMode::Default,
+                lock_wait: LockWait::Blocking,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_lock_file_takes_the_umask_default_whatever_the_data_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        for (tag, file_mode) in [
+            ("jsonl-lock-mode-owner-only", FileMode::OwnerOnly),
+            ("jsonl-lock-mode-default", FileMode::Default),
+        ] {
+            let tmp = TempDir::new(tag);
+            let store = store(&tmp, file_mode);
+
+            drop(store.file_lock().unwrap());
+
+            let lock_path = store.path().with_added_extension("lock");
+            let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o666, "{tag}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_follows_a_symlinked_lock_file() {
+        let tmp = TempDir::new("jsonl-lock-symlink");
+        let store = store(&tmp, FileMode::Default);
+        let target = tmp.path.join("elsewhere.lock");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, store.path().with_added_extension("lock")).unwrap();
+
+        drop(store.file_lock().unwrap());
+
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn taking_the_lock_waits_for_its_holder() {
+        let tmp = TempDir::new("jsonl-lock-wait");
+        let store = Arc::new(store(&tmp, FileMode::Default));
+        let lock_path = store.path().with_added_extension("lock");
+        let held = lock_waits::hold_file_lock(store.path());
+        let since = lock_waits::arrivals_on(&lock_path);
+
+        let (sent, taken) = std::sync::mpsc::channel();
+        let taker = std::thread::spawn({
+            let store = Arc::clone(&store);
+            move || sent.send(store.file_lock().map(drop)).unwrap()
+        });
+        lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
+        let early = taken.recv_timeout(Duration::from_millis(300));
+        drop(held);
+        let late = taken.recv_timeout(Duration::from_secs(10));
+        taker.join().unwrap();
+
+        assert!(early.is_err(), "taken while held: {early:?}");
+        late.expect("taken once the holder lets go").unwrap();
+    }
+
+    #[test]
+    fn lock_failures_name_the_directory_or_the_lock_file() {
+        let tmp = TempDir::new("jsonl-lock-failures");
+        let store = store(&tmp, FileMode::Default);
+        let dir = store.path().parent().unwrap().to_path_buf();
+        fs::write(&dir, "").unwrap();
+        let err = store.file_lock().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Failed to create directory '{}'", dir.display())
+        );
+
+        fs::remove_file(&dir).unwrap();
+        let lock_path = store.path().with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+        let err = store.file_lock().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Failed to open mesh pending store lock '{}'",
+                lock_path.display()
+            )
+        );
+    }
+}
