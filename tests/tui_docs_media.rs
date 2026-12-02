@@ -28,13 +28,9 @@ const HERO: &str = "images/tui/hero.gif";
 /// Pages that show no TUI picture by design: themes need third-party
 /// downloads, and the others show no REPL.
 const NO_TUI_PAGES: [&str; 3] = ["Themes.md", "Shell-Integrations.md", "Clients.md"];
-/// REPL images with no TUI twin by design: `!<command>` hands the terminal
-/// to the shell, and Bash-Prompt-Helpers shows one prompt-modal gif up top
-/// for all of its per-helper REPL stills.
-const NO_TUI_IMAGES: [&str; 2] = [
-    "images/repl/command-passthrough.png",
-    "images/tools/prompt-utils-",
-];
+/// REPL images with no TUI twin by design: Bash-Prompt-Helpers shows one
+/// prompt-modal gif up top for all of its per-helper REPL stills.
+const NO_TUI_IMAGES: [&str; 1] = ["images/tools/prompt-utils-"];
 
 fn wiki_dir() -> Option<PathBuf> {
     let value = env::var_os(WIKI_DIR)
@@ -626,6 +622,7 @@ fn tui_page_shows_every_listed_area_in_its_section() {
         ("Composer", "images/tui/multiline.gif"),
         ("Command palette", "images/tui/palette.gif"),
         ("Transcript rows", "images/tui/tool-fold.gif"),
+        ("Shell commands", "images/tui/bang-cmd.gif"),
         ("Diagrams", "images/tui/diagrams.gif"),
         ("Charts", "images/tui/chart.png"),
         ("Math", "images/tui/math.png"),
