@@ -35,26 +35,39 @@ get_diff() {
 
   _diff() {
     if ((${#path_args[@]})); then
-      (cd "${project_dir}" && git diff --no-ext-diff --no-textconv "$@" -- "${path_args[@]}" 2>&1) || true
+      _git "${project_dir}" diff --no-ext-diff --no-textconv "$@" -- "${path_args[@]}"
     else
-      (cd "${project_dir}" && git diff --no-ext-diff --no-textconv "$@" -- 2>&1) || true
+      _git "${project_dir}" diff --no-ext-diff --no-textconv "$@" --
     fi
   }
 
   local diff_output=""
   if [[ -n "${base}" ]]; then
     local resolved rc=0
-    resolved=$(resolve_diff_base "${project_dir}" "${base}") || rc=$?
+    resolved=$(resolve_diff_base "${project_dir}" "${base}" 2>&1) || rc=$?
     if ((rc == 2)); then
+      echo "${resolved}" >> "$LLM_OUTPUT"
       return 1
     elif ((rc)); then
       echo "No merge-base between '${base}' and HEAD; diffing against '${base}' directly." >> "$LLM_OUTPUT"
     fi
-    diff_output=$(_diff "${resolved}")
+    if ! diff_output=$(_diff "${resolved}"); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   else
-    diff_output=$(_diff --cached)
-    [[ -z "${diff_output}" ]] && diff_output=$(_diff)
-    [[ -z "${diff_output}" ]] && diff_output=$(_diff HEAD~1)
+    if ! diff_output=$(_diff --cached); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
+    if [[ -z "${diff_output}" ]] && ! diff_output=$(_diff); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
+    if [[ -z "${diff_output}" ]] && ! diff_output=$(_diff HEAD~1); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   fi
 
   if [[ -z "${diff_output}" ]]; then

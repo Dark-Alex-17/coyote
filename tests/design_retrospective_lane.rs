@@ -1,7 +1,8 @@
 //! Pins the design-retrospective agent and its wiring into the closing steps
 //! of sisyphus and architect: the agent stays read-only with its output
 //! contract, both orchestrators can spawn it, and the architect's Phase F
-//! numbering survives the inserted step.
+//! numbering survives the inserted step. Its read-only git scan also covers
+//! the review lanes' tools, which share the `_git` helper.
 
 use std::fs;
 use std::path::Path;
@@ -160,19 +161,23 @@ fn design_retrospective_prompt_carries_the_contract_and_the_core_question() {
     }
 }
 
-/// The subcommand of every `git` invocation in `script`, bare or opening a
-/// `$(git` or `(git` substitution: the first word after `git` that is not an
-/// option, skipping the argument `-C` or `-c` takes.
+/// The subcommand of every `git` or `_git <dir>` invocation in `script`, bare
+/// or opening a `$(` or `(` substitution: the first word after `git`, or after
+/// `_git`'s directory argument, that is not an option, skipping the argument
+/// `-C` or `-c` takes.
 fn git_subcommands(script: &str) -> Vec<String> {
     let mut subcommands = Vec::new();
     for line in script.lines().filter(|l| !l.trim_start().starts_with('#')) {
         let words: Vec<&str> = line.split_whitespace().collect();
-        for (i, _) in words
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| **w == "git" || w.ends_with("(git"))
-        {
-            let mut rest = words[i + 1..].iter();
+        for (i, word) in words.iter().enumerate() {
+            let skip = if *word == "git" || word.ends_with("(git") {
+                0
+            } else if *word == "_git" || word.ends_with("(_git") {
+                1
+            } else {
+                continue;
+            };
+            let mut rest = words[i + 1..].iter().skip(skip);
             while let Some(word) = rest.next() {
                 if *word == "-C" || *word == "-c" {
                     rest.next();
@@ -184,6 +189,13 @@ fn git_subcommands(script: &str) -> Vec<String> {
         }
     }
     subcommands
+}
+
+fn mutating_subcommands(script: &str) -> Vec<String> {
+    git_subcommands(script)
+        .into_iter()
+        .filter(|s| MUTATING_GIT_VERBS.contains(&s.as_str()))
+        .collect()
 }
 
 #[test]
@@ -205,31 +217,74 @@ fn design_retrospective_git_tools_run_only_read_only_subcommands() {
         "design-retrospective/tools.sh must resolve --base through the shared resolve_diff_base"
     );
     let utils = agent_file(".shared/utils.sh");
+    assert!(
+        utils.contains("\n_git() {") && !tools.contains("\n_git() {"),
+        "_git must live in .shared/utils.sh, not in design-retrospective/tools.sh"
+    );
+    let tool_subcommands = git_subcommands(&tools);
+    for expected in ["diff", "log", "merge-base"] {
+        assert!(
+            tool_subcommands.iter().any(|s| s == expected),
+            "the scan of design-retrospective/tools.sh must see `{expected}`, got {tool_subcommands:?}"
+        );
+    }
     for (path, script) in [
         ("design-retrospective/tools.sh", tools.as_str()),
         (".shared/utils.sh", utils.as_str()),
     ] {
-        let subcommands = git_subcommands(script);
         assert!(
-            !subcommands.is_empty(),
+            !git_subcommands(script).is_empty(),
             "{path} should run git; found no git invocations"
         );
-        for verb in MUTATING_GIT_VERBS {
-            assert!(
-                !subcommands.iter().any(|s| s == verb),
-                "{path} must not run `git {verb}`, got {subcommands:?}"
-            );
-        }
+        let mutating = mutating_subcommands(script);
+        assert!(
+            mutating.is_empty(),
+            "{path} must run only read-only git subcommands, got {mutating:?}"
+        );
+    }
+}
+
+/// The review lanes' diff tools share `_git` with design-retrospective, so
+/// the same scan keeps them read-only.
+#[test]
+fn review_lane_git_tools_run_only_read_only_subcommands() {
+    for lane in [
+        "code-reviewer",
+        "security-reviewer",
+        "probe",
+        "domain-reviewer",
+    ] {
+        let path = format!("{lane}/tools.sh");
+        let tools = agent_file(&path);
+        assert!(
+            !tools.contains("\n_git() {"),
+            "{path} must use the shared _git from .shared/utils.sh"
+        );
+        let subcommands = git_subcommands(&tools);
+        assert!(
+            subcommands.iter().any(|s| s == "diff"),
+            "the scan of {path} must see `diff`, got {subcommands:?}"
+        );
+        let mutating = mutating_subcommands(&tools);
+        assert!(
+            mutating.is_empty(),
+            "{path} must run only read-only git subcommands, got {mutating:?}"
+        );
     }
 }
 
 #[test]
 fn git_subcommands_reads_substitutions_and_skips_config_arguments() {
-    let script =
-        "out=$(git commit -m x)\n(git push)\ngit -c core.pager=cat stash\ngit -C dir reset\n";
+    let script = "out=$(git commit -m x)\n(git push)\ngit -c core.pager=cat stash\n\
+                  git -C dir reset\nout=$(_git \"${d}\" diff --stat x --)\n_git \"$d\" push\n";
     assert_eq!(
         git_subcommands(script),
-        ["commit", "push", "stash", "reset"]
+        ["commit", "push", "stash", "reset", "diff", "push"]
+    );
+    assert_eq!(
+        mutating_subcommands("if ! out=$(_git \"$d\" diff x --); then\n  _git \"$d\" push\nfi\n"),
+        ["push"],
+        "a mutating `_git <dir> <subcommand>` call must be caught"
     );
 }
 
@@ -528,7 +583,7 @@ mod git_tools {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct ScratchDir(PathBuf);
 
@@ -617,12 +672,15 @@ mod git_tools {
                 return None;
             }
         }
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         let scratch =
             ScratchDir(std::env::temp_dir().join(format!("coyote-design-retro-{unique}")));
+        let _ = fs::remove_dir_all(&scratch.0);
         let repo = scratch.0.join("repo");
         fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);

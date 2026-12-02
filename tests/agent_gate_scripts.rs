@@ -3414,14 +3414,16 @@ fn review_lane_diff_tools_reject_an_option_shaped_base() {
                     code, 0,
                     "{agent} {args:?}: stdout: {stdout}\nstderr: {stderr}"
                 );
-                let refusal = if args[1] == joined {
-                    "starts with '-'"
+                // resolve_diff_base's refusal goes to the tool's output for the
+                // model to read; argc refuses the split form itself, on stderr.
+                let (refusal, stream) = if args[1] == joined {
+                    ("starts with '-'", &stdout)
                 } else {
-                    "--base"
+                    ("--base", &stderr)
                 };
                 assert!(
-                    stderr.contains(refusal),
-                    "{agent} {args:?}: stderr: {stderr}"
+                    stream.contains(refusal),
+                    "{agent} {args:?}: stdout: {stdout}\nstderr: {stderr}"
                 );
             }
         }

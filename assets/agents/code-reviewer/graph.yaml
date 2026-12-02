@@ -285,6 +285,8 @@ nodes:
       - Fetch your slice's diff yourself: `get_diff --files <your files, comma-separated>`
         (diff spec: {{resolved_diff_spec}} — pass it as `--base` when it is a ref or range;
         omit `--base` for staged/unstaged specs)
+      - If `get_diff` fails, do not review: your whole report is `> ⚠️ PIPELINE-FAULT: `
+        followed by the tool's error line, with no DOMAIN_REVIEW_COMPLETE
       - Apply your domain charter: per-file review depth per your sizing rules, PLUS the
         domain-level pass (guard symmetry across the slice, literal/enum drift,
         schema↔usage mismatch, slice-level blast radius / test adequacy / removed guards)
