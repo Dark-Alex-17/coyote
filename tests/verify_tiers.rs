@@ -1926,6 +1926,63 @@ fn concurrent_lazy_runs_at_one_base_run_the_command_once() {
     assert_eq!(lines(&runs).len(), 1, "the command ran more than once");
 }
 
+/// Two lazy runs at a key whose job already ended without a record take the
+/// claim over between them: the command still runs once.
+#[test]
+fn concurrent_lazy_runs_take_over_the_claim_of_an_ended_job() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("lazy-takeover");
+    let dir = committed(&root.0);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    let runs = root.0.join("runs.txt");
+    let cmd = format!("echo ran >> '{}'; sleep 2", runs.display());
+    let key = head_key(&dir, &cmd);
+    let job = store(&dir).join("jobs").join(&key);
+    fs::create_dir_all(&job).unwrap();
+    let ended = json!({
+        "version": 1, "key": key, "base": head, "state": "cancelled", "pid": null,
+        "pgid": null, "cmd_pgid": null, "timeout": 0, "started_at": "2001-01-01T00:00:00Z",
+        "heartbeat_at": "2001-01-01T00:00:00Z", "worktree": null, "error": "cancelled",
+    });
+    fs::write(job.join("status.json"), ended.to_string()).unwrap();
+    let spawn = || {
+        scrubbed(Path::new("python3"))
+            .arg(asset(".shared/base_suite.py"))
+            .args([
+                "run",
+                "--root",
+                path_str(&dir),
+                "--base",
+                &head,
+                "--cmd",
+                &cmd,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3")
+    };
+    let first = spawn();
+    let second = spawn();
+    let outs: Vec<Value> = [first, second]
+        .into_iter()
+        .map(|child| {
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            parse("base_suite.py run", &output)
+        })
+        .collect();
+    assert_eq!(outs[0]["record"], outs[1]["record"], "{outs:?}");
+    assert_eq!(lines(&runs).len(), 1, "the command ran more than once");
+    assert_eq!(
+        fs::read_dir(store(&dir).join("jobs")).unwrap().count(),
+        1,
+        "the old claim or the takeover lock was left behind"
+    );
+}
+
 /// A run whose worktree vanished stores no record, and a symlinked
 /// worktrees directory is refused.
 #[cfg(unix)]
