@@ -21,9 +21,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 #[cfg(unix)]
 use std::thread;
-#[cfg(unix)]
-use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BASELINE: &str = "coder/scripts/baseline_tests.sh";
 const VERIFY_TESTS: &str = "coder/scripts/verify_tests.sh";
