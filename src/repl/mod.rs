@@ -7,11 +7,10 @@ pub(crate) mod replay;
 pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candidates, split_line};
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
 use self::highlighter::{MacroNames, ReplHighlighter};
-use self::placeholder_edit::{
-    PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot, strip_recorded_placeholders,
-};
+use self::placeholder_edit::{PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot};
 pub(crate) use self::placeholder_edit::{
     placeholder_ending_at, placeholder_starting_at, recorded_placeholder_indices,
+    strip_recorded_placeholders,
 };
 use self::prompt::ReplPrompt;
 

@@ -95,14 +95,18 @@ pub(super) fn recorded_placeholders(
 }
 
 /// `line` without the placeholders naming its `pasted` images, each taking
-/// one space before it along, for a composer that cannot hold the images.
-pub(super) fn strip_recorded_placeholders(line: &str, pasted: usize) -> String {
+/// one space before it along (or after it, when nothing is kept before it),
+/// for a composer that cannot hold the images.
+pub(crate) fn strip_recorded_placeholders(line: &str, pasted: usize) -> String {
     let mut stripped = String::with_capacity(line.len());
     let mut copied = 0;
     for span in recorded_placeholders(line, pasted) {
         let kept = &line[copied..span.start];
         stripped.push_str(kept.strip_suffix(' ').unwrap_or(kept));
         copied = span.end;
+        if stripped.is_empty() && line[copied..].starts_with(' ') {
+            copied += 1;
+        }
     }
     stripped.push_str(&line[copied..]);
     stripped
@@ -498,7 +502,11 @@ mod tests {
             "compare with"
         );
         assert_eq!(strip_recorded_placeholders(LINE, 1), "see and [Image #7]");
-        assert_eq!(strip_recorded_placeholders("[Image #1] here", 1), " here");
+        assert_eq!(strip_recorded_placeholders("[Image #1] here", 1), "here");
+        assert_eq!(
+            strip_recorded_placeholders("[Image #1] [Image #2] here", 2),
+            "here"
+        );
         assert_eq!(strip_recorded_placeholders(LINE, 0), LINE);
     }
 }
