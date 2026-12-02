@@ -29,6 +29,10 @@ fn require_tools() {
         which::which("jq").is_ok(),
         "jq must resolve on unix; a silent skip would hide the harness"
     );
+    assert!(
+        which::which("git").is_ok(),
+        "git must resolve on unix; a silent skip would hide the harness"
+    );
 }
 
 /// A reply path no child can open: `/dev/fd/<n>` where `n` is the

@@ -818,6 +818,40 @@ fn shipped_fs_patch_and_fs_write_diffs_name_the_file_on_both_sides() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// A global git config that drops the `a/` and `b/` prefixes and forces
+/// colour does not reach the diff fs_patch and fs_write show: the
+/// headers still name the file and carry no escape codes.
+#[test]
+fn shipped_fs_patch_and_fs_write_diffs_ignore_the_users_git_config() {
+    require_tools();
+    let dir = scratch_dir("shipped-diff-config");
+    let config = dir.join("gitconfig");
+    fs::write(
+        &config,
+        "[diff]\n\tnoprefix = true\n[color]\n\tui = always\n",
+    )
+    .unwrap();
+    for (tool, content) in [
+        ("fs_patch.sh", "@@\n-old\n+new\n"),
+        ("fs_write.sh", "new\n"),
+    ] {
+        fs::write(dir.join("f.txt"), "old\n").unwrap();
+        let args = json!({"path": "f.txt", "content": content});
+        let pre = format!(
+            "export GIT_CONFIG_GLOBAL='{}' LLM_TOOL_RAW_JSON='{args}'",
+            config.display()
+        );
+        let run = run_helper(&dir, Some(&[json!(true)]), &shipped(tool, &pre), false);
+        assert_eq!(run.code, 0, "{tool}: {}\n{}", run.stdout, run.stderr);
+        assert!(!run.stdout.contains('\u{1b}'), "{tool}: {:?}", run.stdout);
+        let lines = run.other_lines();
+        for header in ["diff --git a/f.txt b/f.txt", "--- a/f.txt", "+++ b/f.txt"] {
+            assert!(lines.contains(&header), "{tool}: {}", run.stdout);
+        }
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn shipped_fs_rm_outside_the_working_directory_asks_and_fails_closed() {
     require_tools();

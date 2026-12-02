@@ -28,7 +28,10 @@ main() {
         # it replaces, as the `--- a/` line does. Quoted paths (core.quotePath)
         # are left as git wrote them. Only the header, before the first hunk,
         # is rewritten, so a changed line that reads like one is shown as it is.
-        printf "%s" "$argc_contents" | git -c core.quotePath=false diff --no-ext-diff --no-index "$argc_path" - | awk '
+        # The flags pin plain output and the `a/` and `b/` prefixes whatever the
+        # user's git config says, because the awk offsets count from them: 13 is
+        # `diff --git a/`, 4 is ` b/-` and 6 is `--- a/`.
+        printf "%s" "$argc_contents" | git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv --no-index --src-prefix=a/ --dst-prefix=b/ -- "$argc_path" - | awk '
             /^@@/ { hunks = 1 }
             !hunks && NR == 1 && /^diff --git a\// && / b\/-$/ { $0 = substr($0, 1, length($0) - 1) substr($0, 14, length($0) - 17) }
             !hunks && /^--- a\// && old == "" { old = substr($0, 7) }
