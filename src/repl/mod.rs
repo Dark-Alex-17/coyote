@@ -2337,6 +2337,11 @@ pub(crate) fn is_command(line: &str, prefix: CommandPrefix) -> bool {
     parse_command(line, prefix).is_some() || try_extract_shell_command(line).is_some()
 }
 
+/// Whether a submitted line, fence stripped, is a `!shell` passthrough.
+pub(crate) fn is_shell_line(line: &str) -> bool {
+    try_extract_shell_command(unfence(line)).is_some()
+}
+
 fn try_extract_shell_command(line: &str) -> Option<&str> {
     let rest = line.strip_prefix('!')?;
     Some(rest.trim_start())
@@ -2352,10 +2357,11 @@ async fn handle_shell_passthrough(cmd: &str, abort_signal: &AbortSignal) -> Resu
         return Ok(());
     }
 
-    // Under the TUI the output goes to the turn's capture and so into
-    // the transcript. The command gets no terminal, so an interactive
-    // program is run from the shell Ctrl+Z suspends to.
-    let status = if crate::tui::active() {
+    // While a TUI turn captures the standard outputs, the output goes
+    // into the transcript. The command gets no terminal, so an
+    // interactive program is run from the shell Ctrl+Z suspends to.
+    // Without the capture the terminal is lent as for any other command.
+    let status = if crate::tui::output_captured() {
         tokio::select! {
             status = run_shell_captured(cmd) => status?,
             () = wait_abort_signal(abort_signal) => bail!("Aborted."),

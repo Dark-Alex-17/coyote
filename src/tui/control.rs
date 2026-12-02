@@ -11,7 +11,7 @@ use super::{App, CONTROL_TASK_WAIT, Overlay, TurnStatus, cells, pager, render};
 use crate::config::RequestContext;
 use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
 use crate::events::NoticeKind;
-use crate::repl::{EXIT_CANCEL_WAIT, run_repl_command};
+use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
 use crate::utils::process::ProcessStamp;
 use crate::utils::{AbortSignal, wait_abort_signal};
@@ -421,7 +421,7 @@ impl App {
             };
             *output = outcome.captured.clone();
             *opened = turn.requested;
-            if name.starts_with('!') {
+            if is_shell_line(name) && !output.is_empty() {
                 *fold = Some(true);
             }
             // A command that failed before asking the model changed
