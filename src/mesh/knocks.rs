@@ -68,8 +68,9 @@ const KNOCK_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// A write waits for a holder rather than refusing: a knock is never dropped for landing
-/// at the same time as another.
+/// Like every mesh store, the data file and its lock are owner-only. A write waits for a
+/// holder rather than refusing: a knock is never dropped for landing at the same time as
+/// another.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
     lock_wait: LockWait::Blocking,
 };

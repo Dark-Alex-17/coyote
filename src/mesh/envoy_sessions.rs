@@ -612,7 +612,14 @@ impl EnvoySessions {
                     Ok(ExistingInstanceLock::Held) => return Ok(()),
                     Ok(ExistingInstanceLock::Taken(lock)) => Some(lock),
                     Ok(ExistingInstanceLock::Absent) => None,
-                    Err(source) => {
+                    Err(failure) => {
+                        let source = match failure {
+                            LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
+                            LockFileFailure::Refused(refusal) => {
+                                return Err(EnvoyMemoryError::LockRefused(format!("{refusal:#}")));
+                            }
+                            LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
+                        };
                         return Err(EnvoyMemoryError::Lock {
                             path: mesh_cache_dir(cache_dir).join(format!("{name}.lock")),
                             source,

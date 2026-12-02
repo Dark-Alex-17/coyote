@@ -75,11 +75,12 @@ impl InstanceLock {
     /// file or writing a pid into it, for a caller that only needs to know no session of
     /// that instance runs. A missing lock file means no session of it ever ran under
     /// `cache_dir`, so there is nothing to hold. On unix a symlinked lock file is not
-    /// followed: the open fails with ELOOP.
+    /// followed: it is refused with the shared symlink refusal. A held lock is
+    /// `ExistingInstanceLock::Held`, never `LockFileFailure::Held`.
     pub(crate) fn try_take_existing(
         cache_dir: &Path,
         instance_id: &str,
-    ) -> std::io::Result<ExistingInstanceLock> {
+    ) -> Result<ExistingInstanceLock, LockFileFailure> {
         let path = mesh_cache_dir(cache_dir).join(format!("{instance_id}.lock"));
         let mut open = OpenOptions::new();
         open.read(true).write(true);
@@ -93,12 +94,17 @@ impl InstanceLock {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(ExistingInstanceLock::Absent);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err(match refused_symlink_open(&path, &err) {
+                    Some(refusal) => LockFileFailure::Refused(refusal),
+                    None => LockFileFailure::Open(err),
+                });
+            }
         };
         match file.try_lock() {
             Ok(()) => Ok(ExistingInstanceLock::Taken(Self { file })),
             Err(TryLockError::WouldBlock) => Ok(ExistingInstanceLock::Held),
-            Err(TryLockError::Error(err)) => Err(err),
+            Err(TryLockError::Error(err)) => Err(LockFileFailure::Lock(err)),
         }
     }
 
@@ -397,9 +403,15 @@ mod tests {
         let path = lock_path(&cache.path, ID_A);
         let target = plant_symlink(&path);
 
-        let err = InstanceLock::try_take_existing(&cache.path, ID_A).unwrap_err();
+        let Err(LockFileFailure::Refused(err)) = InstanceLock::try_take_existing(&cache.path, ID_A)
+        else {
+            panic!("a symlinked lock file was opened");
+        };
 
-        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        assert_eq!(
+            err.to_string(),
+            format!("{} is a symlink; expected a regular file", path.display())
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "");
     }
 
