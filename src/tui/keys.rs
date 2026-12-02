@@ -1111,6 +1111,7 @@ fn tasks_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Char('t') if ctrl => Action::OpenPager,
         KeyCode::Char('t') if alt => Action::ToggleRoster,
         KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
+        KeyCode::Char('q') if alt && !ctrl => Action::ToggleRoster,
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') => Action::ToggleRoster,
         KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => Action::RosterMove(-1),
@@ -1137,6 +1138,7 @@ fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Char('d') if ctrl => Action::TodoPopupHalfPage(1),
         KeyCode::Char('u') if ctrl => Action::TodoPopupHalfPage(-1),
         KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
+        KeyCode::Char('q') if alt && !ctrl => Action::ToggleTodoPopup,
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') => Action::ToggleTodoPopup,
         KeyCode::Down | KeyCode::Char('j') => Action::TodoPopupScroll(1),
@@ -1213,6 +1215,7 @@ fn threads_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Char('c') if ctrl => Action::CloseThreadPicker,
         KeyCode::Char('d') if ctrl => Action::ThreadPickerHalfPage(1),
         KeyCode::Char('u') if ctrl => Action::ThreadPickerHalfPage(-1),
+        KeyCode::Char('q') if alt && !ctrl => Action::CloseThreadPicker,
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') if !ctrl => Action::CloseThreadPicker,
         KeyCode::Up => Action::ThreadPickerMove(-1),
@@ -2584,7 +2587,7 @@ mod tests {
             (
                 press(KeyCode::Char('q'), KeyModifiers::ALT),
                 roster,
-                Action::Nothing,
+                Action::ToggleRoster,
             ),
             (plain(KeyCode::Backspace), roster, Action::Nothing),
             (ctrl('k'), roster, Action::Nothing),
@@ -2765,7 +2768,7 @@ mod tests {
             (
                 press(KeyCode::Char('q'), KeyModifiers::ALT),
                 picker,
-                Action::Nothing,
+                Action::CloseThreadPicker,
             ),
             (plain(KeyCode::Esc), picker, Action::CloseThreadPicker),
             (plain(KeyCode::Tab), picker, Action::CloseThreadPicker),
@@ -4629,6 +4632,26 @@ mod tests {
             assert_eq!(map_key(alt_x, &ctx), Action::Nothing, "{ctx:?}");
         }
         assert_eq!(map_key(alt_x, &INPUT), Action::ModalInput(alt_x));
+    }
+
+    /// Alt+Q closes every layer a bare q closes, Ctrl+Q closes none of
+    /// them, and the find field types the q.
+    #[test]
+    fn alt_q_closes_wherever_q_does() {
+        let alt_q = press(KeyCode::Char('q'), KeyModifiers::ALT);
+        let cases = [
+            (HELP, Action::ToggleHelp),
+            (BROWSE, Action::ClosePager),
+            (ROSTER, Action::ToggleRoster),
+            (TODO, Action::ToggleTodoPopup),
+            (PICKER, Action::CloseThreadPicker),
+        ];
+        for (ctx, closes) in cases {
+            assert_eq!(map_key(plain(KeyCode::Char('q')), &ctx), closes, "{ctx:?}");
+            assert_eq!(map_key(alt_q, &ctx), closes, "{ctx:?}");
+            assert_eq!(map_key(ctrl('q'), &ctx), Action::Nothing, "{ctx:?}");
+        }
+        assert_eq!(map_key(alt_q, &FIND), Action::PagerFindChar('q'));
     }
 
     /// The todo pop-up scrolls and closes; no other key reaches the
