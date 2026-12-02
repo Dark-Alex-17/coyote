@@ -723,41 +723,28 @@ impl EnvoySessions {
             destination,
             key,
         } = resolve(identity, destination, thread)?;
-        if !self.dir.exists() {
-            return Ok(None);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        if self.index_path().exists() && stamp_is_stale(&index, now) {
-            index.store_last_used = Some(rfc3339_utc(now));
-            if let Err(err) = self.write_index(&index) {
-                warn!(
-                    "Mesh envoy memory under '{}' could not be stamped as used, so an unused-store sweep judges it by its older stamp: {}",
-                    self.dir.display(),
-                    redact_hashes(&err.to_string())
-                );
+        self.with_index(false, |txn| {
+            if self.index_path().exists() && stamp_is_stale(&txn.index, now) {
+                txn.stamp_now_or_warn(now);
             }
-        }
-        let Some(indexed) = self.owned(&index, &key, &identity, &destination)? else {
-            return Ok(None);
-        };
-        if is_expired(
-            &index.entries[indexed.position].last_used,
-            now,
-            self.limits.ttl,
-        ) {
-            index.entries.remove(indexed.position);
-            self.remove_record(&key)?;
-            self.write_index(&index)?;
-            return Ok(None);
-        }
-        let Some(record) = indexed.record else {
-            index.entries.remove(indexed.position);
-            self.write_index(&index)?;
-            return Ok(None);
-        };
-        Ok(Some(record))
+            let Some(indexed) = self.owned(&txn.index, &key, &identity, &destination)? else {
+                return Ok(None);
+            };
+            if is_expired(
+                txn.index.entries[indexed.position].last_used_at(),
+                now,
+                self.limits.ttl,
+            ) {
+                txn.forget_entry(indexed.position, Persist::AtEnd)?;
+                return Ok(None);
+            }
+            let Some(record) = indexed.record else {
+                txn.index.entries.remove(indexed.position);
+                txn.mark_changed();
+                return Ok(None);
+            };
+            Ok(Some(record))
+        })
     }
 
     /// The thread a message's session is kept under. A message resumes only the
@@ -936,80 +923,76 @@ impl EnvoySessions {
                 return Ok(());
             }
         }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        index.store_last_used = Some(rfc3339_utc(now));
-        let indexed = match self.owned(&index, &key, &identity, &destination)? {
-            Some(indexed)
-                if matches!(mode, Write::Append { .. })
-                    && is_expired(
-                        &index.entries[indexed.position].last_used,
-                        now,
-                        self.limits.ttl,
-                    ) =>
-            {
-                index.entries.remove(indexed.position);
-                self.remove_record(&key)?;
-                self.write_index(&index)?;
-                None
-            }
-            indexed => indexed,
-        };
-        let position = indexed.as_ref().map(|indexed| indexed.position);
-        let mut turns = match mode {
-            Write::Replace => turns,
-            Write::Append {
-                create,
-                skip_if_last_equal,
-            } => match indexed.and_then(|indexed| indexed.record) {
-                Some(record) => {
-                    if skip_if_last_equal && record.turns.ends_with(&turns) {
-                        return Ok(());
-                    }
-                    let mut held = record.turns;
-                    held.extend(turns);
-                    held
+        self.with_index(true, |txn| {
+            txn.stamp(now);
+            let indexed = match self.owned(&txn.index, &key, &identity, &destination)? {
+                Some(indexed)
+                    if matches!(mode, Write::Append { .. })
+                        && is_expired(
+                            txn.index.entries[indexed.position].last_used_at(),
+                            now,
+                            self.limits.ttl,
+                        ) =>
+                {
+                    txn.forget_entry(indexed.position, Persist::Now)?;
+                    None
                 }
-                None if create => turns,
-                None => return Ok(()),
-            },
-        };
-        truncate(&mut turns, &self.limits);
-        if turns.is_empty() {
-            if let Some(position) = position {
-                index.entries.remove(position);
-                self.remove_record(&key)?;
-                self.write_index(&index)?;
+                indexed => indexed,
+            };
+            let position = indexed.as_ref().map(|indexed| indexed.position);
+            let mut turns = match mode {
+                Write::Replace => turns,
+                Write::Append {
+                    create,
+                    skip_if_last_equal,
+                } => match indexed.and_then(|indexed| indexed.record) {
+                    Some(record) => {
+                        if skip_if_last_equal && record.turns.ends_with(&turns) {
+                            return Ok(());
+                        }
+                        let mut held = record.turns;
+                        held.extend(turns);
+                        held
+                    }
+                    None if create => turns,
+                    None => return Ok(()),
+                },
+            };
+            truncate(&mut turns, &self.limits);
+            if turns.is_empty() {
+                if let Some(position) = position {
+                    txn.forget_entry(position, Persist::AtEnd)?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let record = EnvoySessionFile {
-            version: ENVOY_SESSION_VERSION,
-            identity,
-            destination,
-            thread: thread.to_string(),
-            last_used: rfc3339_utc(now),
-            turns,
-        };
-        self.write_record(&key, &record)?;
-        let entry = EnvoySessionEntry {
-            key: key.clone(),
-            identity: record.identity,
-            destination: record.destination,
-            thread: record.thread,
-            last_used: record.last_used,
-            turns: record.turns.len(),
-            bytes: text_bytes(&record.turns),
-        };
-        match position {
-            Some(position) => index.entries[position] = entry,
-            None => index.entries.push(entry),
-        }
-        for evicted in evict(&mut index, &self.limits, now, Some(&key)) {
-            self.remove_record(&evicted.key)?;
-        }
-        self.write_index(&index)
+            let record = EnvoySessionFile {
+                version: ENVOY_SESSION_VERSION,
+                identity,
+                destination,
+                thread: thread.to_string(),
+                last_used: rfc3339_utc(now),
+                turns,
+            };
+            self.write_record(&key, &record)?;
+            let entry = EnvoySessionEntry {
+                key: key.clone(),
+                identity: record.identity,
+                destination: record.destination,
+                thread: record.thread,
+                last_used: record.last_used,
+                turns: record.turns.len(),
+                bytes: text_bytes(&record.turns),
+            };
+            match position {
+                Some(position) => txn.index.entries[position] = entry,
+                None => txn.index.entries.push(entry),
+            }
+            for evicted in evict(&mut txn.index, &self.limits, now, Some(&key)) {
+                self.remove_record(&evicted.key)?;
+            }
+            txn.mark_changed();
+            Ok(())
+        })
     }
 
     /// Forgets `identity`'s `thread` from every destination it was held under, records
@@ -1036,21 +1019,17 @@ impl EnvoySessions {
     /// it holds. Creates nothing while the store does not exist; the index is rewritten
     /// only when a conversation went.
     pub(crate) fn prune(&self, now: SystemTime) -> Result<usize, EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        let evicted = evict(&mut index, &self.limits, now, None);
-        for entry in &evicted {
-            self.remove_record(&entry.key)?;
-        }
-        self.remove_orphans(&index)?;
-        if !evicted.is_empty() {
-            self.write_index(&index)?;
-        }
-        Ok(evicted.len())
+        self.with_index(false, |txn| {
+            let evicted = evict(&mut txn.index, &self.limits, now, None);
+            for entry in &evicted {
+                self.remove_record(&entry.key)?;
+            }
+            self.remove_orphans(&txn.index)?;
+            if !evicted.is_empty() {
+                txn.mark_changed();
+            }
+            Ok(evicted.len())
+        })
     }
 
     /// Under both locks: stamps a store that has no last-used stamp, refuses one whose
@@ -1065,31 +1044,32 @@ impl EnvoySessions {
         unused_for: Option<Duration>,
         now: SystemTime,
     ) -> Result<StoreUse, EnvoyMemoryError> {
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        if !looks_like_a_store(&self.dir) {
-            self.remove_lock_file_and_dir();
-            return Ok(StoreUse::Gone);
-        }
-        let mut index = self.read_index()?;
-        let Some(stamp) = index.store_last_used.as_deref() else {
-            index.store_last_used = Some(rfc3339_utc(now));
-            self.write_index(&index)?;
-            return Ok(StoreUse::Stamped);
+        let gone = || {
+            (!looks_like_a_store(&self.dir)).then(|| {
+                self.remove_lock_file_and_dir();
+                StoreUse::Gone
+            })
         };
-        let last_used = parse_rfc3339(stamp).ok_or_else(|| EnvoyMemoryError::NotARecord {
-            path: self.index_path(),
-            cause: format!("its store_last_used '{stamp}' is not an RFC 3339 time"),
-        })?;
-        let unused = unused_for
-            .is_some_and(|limit| now.duration_since(last_used).unwrap_or_default() > limit);
-        if !unused {
-            return Ok(StoreUse::Used);
-        }
-        // Fails on any record or the index it cannot remove, so `Removed` means both went.
-        self.wipe_unread()?;
-        self.remove_lock_file_and_dir();
-        Ok(StoreUse::Removed)
+        self.with_index_or(true, gone, Err, |txn| {
+            let Some(stamp) = txn.index.store_last_used.as_deref() else {
+                txn.stamp(now);
+                txn.mark_changed();
+                return Ok(StoreUse::Stamped);
+            };
+            let last_used = parse_rfc3339(stamp).ok_or_else(|| EnvoyMemoryError::NotARecord {
+                path: self.index_path(),
+                cause: format!("its store_last_used '{stamp}' is not an RFC 3339 time"),
+            })?;
+            let unused = unused_for
+                .is_some_and(|limit| now.duration_since(last_used).unwrap_or_default() > limit);
+            if !unused {
+                return Ok(StoreUse::Used);
+            }
+            // Fails on any record or the index it cannot remove, so `Removed` means both went.
+            self.wipe_unread()?;
+            self.remove_lock_file_and_dir();
+            Ok(StoreUse::Removed)
+        })
     }
 
     /// Called holding the file lock on a store with no index and no record left.
@@ -1105,54 +1085,44 @@ impl EnvoySessions {
 
     /// `(conversations, distinct identities)`; `(0, 0)` while the store does not exist.
     pub(crate) fn stats(&self) -> Result<(usize, usize), EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok((0, 0));
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let index = self.read_index()?;
-        let identities: HashSet<&str> = index
-            .entries
-            .iter()
-            .map(|entry| entry.identity.as_str())
-            .collect();
-        Ok((index.entries.len(), identities.len()))
+        self.with_index(false, |txn| {
+            let identities: HashSet<&str> = txn
+                .index
+                .entries
+                .iter()
+                .map(|entry| entry.identity.as_str())
+                .collect();
+            Ok((txn.index.entries.len(), identities.len()))
+        })
     }
 
     /// Every conversation the index names, as it names them, and how many record files
     /// it does not name; nothing while the store does not exist.
     fn remembered(&self) -> Result<(Vec<EnvoySessionEntry>, usize), EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok((Vec::new(), 0));
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let index = self.read_index()?;
-        let orphans = self.orphan_records(&index)?.len();
-        Ok((index.entries, orphans))
+        self.with_index(false, |txn| {
+            let orphans = self.orphan_records(&txn.index)?.len();
+            Ok((mem::take(&mut txn.index.entries), orphans))
+        })
     }
 
     fn delete_where(
         &self,
         doomed: impl Fn(&EnvoySessionEntry) -> bool,
     ) -> Result<usize, EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        let removed: Vec<EnvoySessionEntry> = index
-            .entries
-            .extract_if(.., |entry| doomed(entry))
-            .collect();
-        for entry in &removed {
-            self.remove_record(&entry.key)?;
-        }
-        if !removed.is_empty() {
-            self.write_index(&index)?;
-        }
-        Ok(removed.len())
+        self.with_index(false, |txn| {
+            let removed: Vec<EnvoySessionEntry> = txn
+                .index
+                .entries
+                .extract_if(.., |entry| doomed(entry))
+                .collect();
+            for entry in &removed {
+                self.remove_record(&entry.key)?;
+            }
+            if !removed.is_empty() {
+                txn.mark_changed();
+            }
+            Ok(removed.len())
+        })
     }
 
     /// Drops every conversation the index names and every record file it does not, so a
@@ -1160,31 +1130,30 @@ impl EnvoySessions {
     /// be read cannot say what the store holds, and the caller asked for all of it gone:
     /// every record file and the index itself are removed unread, the record files counted.
     fn delete_all(&self) -> Result<usize, EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = match self.read_index() {
-            Ok(index) => index,
-            Err(err) => {
-                warn!(
-                    "Mesh envoy memory under '{}' is being emptied unread; its index could not be read: {}",
-                    self.dir.display(),
-                    redact_hashes(&err.to_string())
-                );
-                return self.wipe_unread();
-            }
+        let wipe_unread = |err: EnvoyMemoryError| {
+            warn!(
+                "Mesh envoy memory under '{}' is being emptied unread; its index could not be read: {}",
+                self.dir.display(),
+                redact_hashes(&err.to_string())
+            );
+            self.wipe_unread()
         };
-        let removed = mem::take(&mut index.entries);
-        for entry in &removed {
-            self.remove_record(&entry.key)?;
-        }
-        self.remove_orphans(&index)?;
-        if !removed.is_empty() {
-            self.write_index(&index)?;
-        }
-        Ok(removed.len())
+        self.with_index_or(
+            false,
+            || None,
+            wipe_unread,
+            |txn| {
+                let removed = mem::take(&mut txn.index.entries);
+                for entry in &removed {
+                    self.remove_record(&entry.key)?;
+                }
+                self.remove_orphans(&txn.index)?;
+                if !removed.is_empty() {
+                    txn.mark_changed();
+                }
+                Ok(removed.len())
+            },
+        )
     }
 
     /// Called under both locks by `delete_all` and `remove_if_unused`; removes every
@@ -1308,6 +1277,53 @@ impl EnvoySessions {
         write_owner_only(&path, text.as_bytes())
     }
 
+    /// One locked read-modify-write of the index: under `write_lock` then `file_lock`,
+    /// both held until `f` returns, `f` gets the index as read and the index is written
+    /// back once at the end only when `f` marked it changed and returned `Ok`. A
+    /// directory that does not exist yields `T::default()` with no lock taken unless
+    /// `create`, which goes on to `file_lock` and lets it create the directory or fail.
+    fn with_index<T: Default>(
+        &self,
+        create: bool,
+        f: impl FnOnce(&mut IndexTxn<'_>) -> Result<T, EnvoyMemoryError>,
+    ) -> Result<T, EnvoyMemoryError> {
+        self.with_index_or(create, || None, Err, f)
+    }
+
+    /// `with_index` with two more steps under both locks: `before_read`, whose value
+    /// when it has one ends the transaction before the index is read, and `unreadable`,
+    /// which answers an index that cannot be read in place of `f`.
+    fn with_index_or<T: Default>(
+        &self,
+        create: bool,
+        before_read: impl FnOnce() -> Option<T>,
+        unreadable: impl FnOnce(EnvoyMemoryError) -> Result<T, EnvoyMemoryError>,
+        f: impl FnOnce(&mut IndexTxn<'_>) -> Result<T, EnvoyMemoryError>,
+    ) -> Result<T, EnvoyMemoryError> {
+        if !create && !self.dir.exists() {
+            return Ok(T::default());
+        }
+        let _guard = self.write_lock.lock();
+        let _file_lock = self.file_lock()?;
+        if let Some(value) = before_read() {
+            return Ok(value);
+        }
+        let index = match self.read_index() {
+            Ok(index) => index,
+            Err(err) => return unreadable(err),
+        };
+        let mut txn = IndexTxn {
+            store: self,
+            index,
+            changed: false,
+        };
+        let value = f(&mut txn)?;
+        if txn.changed {
+            self.write_index(&txn.index)?;
+        }
+        Ok(value)
+    }
+
     fn read_record(&self, key: &str) -> Result<Option<EnvoySessionFile>, EnvoyMemoryError> {
         read_versioned(&self.record_path(key), Format::Yaml, ENVOY_SESSION_STORE)
     }
@@ -1397,10 +1413,82 @@ struct Indexed {
     record: Option<EnvoySessionFile>,
 }
 
+/// The index one `with_index` transaction holds under both locks.
+struct IndexTxn<'a> {
+    store: &'a EnvoySessions,
+    index: EnvoySessionIndex,
+    /// Whether the transaction ends by writing `index` back.
+    changed: bool,
+}
+
+/// When `IndexTxn::forget_entry` writes the index.
+#[derive(Clone, Copy)]
+enum Persist {
+    /// At once, so the forget stays on disk whatever fails after it.
+    Now,
+    /// With the transaction's write-back.
+    AtEnd,
+}
+
+impl IndexTxn<'_> {
+    /// Sets the last-used stamp to `now` without marking the index changed: it is
+    /// written with whatever write follows, if one does.
+    fn stamp(&mut self, now: SystemTime) {
+        self.index.store_last_used = Some(rfc3339_utc(now));
+    }
+
+    fn mark_changed(&mut self) {
+        self.changed = true;
+    }
+
+    /// `stamp`, written at once. A write that fails is warned about and not retried; the
+    /// stamp still goes out with a later write of the index.
+    fn stamp_now_or_warn(&mut self, now: SystemTime) {
+        self.stamp(now);
+        if let Err(err) = self.store.write_index(&self.index) {
+            warn!(
+                "Mesh envoy memory under '{}' could not be stamped as used, so an unused-store sweep judges it by its older stamp: {}",
+                self.store.dir.display(),
+                redact_hashes(&err.to_string())
+            );
+        }
+    }
+
+    /// Drops the entry at `position` and removes the record its key names.
+    fn forget_entry(&mut self, position: usize, persist: Persist) -> Result<(), EnvoyMemoryError> {
+        let entry = self.index.entries.remove(position);
+        self.store.remove_record(&entry.key)?;
+        match persist {
+            Persist::Now => {
+                self.store.write_index(&self.index)?;
+                self.changed = false;
+            }
+            Persist::AtEnd => self.changed = true,
+        }
+        Ok(())
+    }
+}
+
+impl EnvoySessionIndex {
+    /// `store_last_used` as a time; `None` when it is absent or does not parse.
+    fn store_last_used_at(&self) -> Option<SystemTime> {
+        self.store_last_used.as_deref().and_then(parse_rfc3339)
+    }
+}
+
+impl EnvoySessionEntry {
+    /// `last_used` as a time; `None` when it does not parse.
+    fn last_used_at(&self) -> Option<SystemTime> {
+        parse_rfc3339(&self.last_used)
+    }
+}
+
+#[derive(Default)]
 enum StoreUse {
     Used,
     Stamped,
     Removed,
+    #[default]
     Gone,
 }
 
@@ -1440,19 +1528,16 @@ fn text_bytes(turns: &[EnvoyTurn]) -> u64 {
     turns.iter().map(|turn| turn.text.len() as u64).sum()
 }
 
-/// Whether `stamp` is `ttl` or more before `now`, or does not parse at all. A stamp in
-/// the future (clock stepped back) reads as just made.
-fn is_expired(stamp: &str, now: SystemTime, ttl: Duration) -> bool {
-    parse_rfc3339(stamp).is_none_or(|at| now.duration_since(at).unwrap_or_default() >= ttl)
+/// Whether `stamp` is `ttl` or more before `now`, or is `None` (absent or not a time). A
+/// stamp in the future (clock stepped back) reads as just made.
+fn is_expired(stamp: Option<SystemTime>, now: SystemTime, ttl: Duration) -> bool {
+    stamp.is_none_or(|at| now.duration_since(at).unwrap_or_default() >= ttl)
 }
 
 /// Whether a load should rewrite `index` to bump its last-used stamp: it has none, or
 /// one that does not parse, or one `STORE_STAMP_REFRESH` or more before `now`.
 fn stamp_is_stale(index: &EnvoySessionIndex, now: SystemTime) -> bool {
-    index
-        .store_last_used
-        .as_deref()
-        .is_none_or(|stamp| is_expired(stamp, now, STORE_STAMP_REFRESH))
+    is_expired(index.store_last_used_at(), now, STORE_STAMP_REFRESH)
 }
 
 /// Drops whole exchanges from the front of `turns`, oldest first, until it fits
@@ -1487,12 +1572,10 @@ fn evict(
     let mut removed: Vec<EnvoySessionEntry> = index
         .entries
         .extract_if(.., |entry| {
-            !kept(entry) && is_expired(&entry.last_used, now, limits.ttl)
+            !kept(entry) && is_expired(entry.last_used_at(), now, limits.ttl)
         })
         .collect();
-    index
-        .entries
-        .sort_by_key(|entry| parse_rfc3339(&entry.last_used));
+    index.entries.sort_by_key(EnvoySessionEntry::last_used_at);
     let mut per_identity: HashMap<&str, usize> = HashMap::new();
     for entry in &index.entries {
         *per_identity.entry(entry.identity.as_str()).or_default() += 1;
