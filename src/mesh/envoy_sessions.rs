@@ -1284,7 +1284,7 @@ impl EnvoySessions {
             path: path.clone(),
             source: io::Error::other(err),
         })?;
-        write_owner_only(&path, text.as_bytes())
+        write_with_cause_chain(&path, text.as_bytes())
     }
 
     /// One locked read-modify-write of the index: under `write_lock` then `file_lock`,
@@ -1344,7 +1344,7 @@ impl EnvoySessions {
             path: path.clone(),
             source: io::Error::other(err),
         })?;
-        write_owner_only(&path, text.as_bytes())
+        write_with_cause_chain(&path, text.as_bytes())
     }
 
     fn remove_record(&self, key: &str) -> Result<bool, EnvoyMemoryError> {
@@ -1618,9 +1618,8 @@ fn evict(
     removed
 }
 
-/// `write_atomically` with its whole cause chain kept, since the typed error
-/// shows one line.
-fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
+/// `write_atomically` with its whole cause chain kept, since the typed error shows one line.
+fn write_with_cause_chain(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
     write_atomically(path, bytes).map_err(|err| EnvoyMemoryError::Io {
         path: path.to_path_buf(),
         source: io::Error::other(format!("{err:#}")),
