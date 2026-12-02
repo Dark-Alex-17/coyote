@@ -804,7 +804,8 @@ these substitutions:
   `merge-base {{base_branch}} HEAD`, which on a stacked branch reaches back through earlier
   groups' work and re-sweeps their diffs. The refactor task is `TASK-NNN-g<N>-refactor`,
   `blocked_by` every other implementation task in the group; the hygiene task is
-  `TASK-NNN-g<N>-hygiene`, `blocked_by` every other task in the group, the refactor task included.
+  `TASK-NNN-g<N>-hygiene`, `blocked_by` every other task in the group, the refactor task
+  included unless step 2 turned it into a follow-up.
 - The PR (step 4) goes from the group branch to its PR-strategy target: group 1 ->
   {{base_branch}}; group N+1 → group N's branch while that PR is unmerged. Title:
   `PLAN-<slug> [g<N>/<total>]: <group title>`. The body's task checklist lists the GROUP's tasks,

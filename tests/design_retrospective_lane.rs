@@ -296,11 +296,11 @@ fn architect_runs_the_retrospective_before_the_hygiene_pass() {
     assert!(
         text.contains(
             "`blocked_by` every other implementation task in the group; the hygiene task is"
-        ) && text
-            .contains("`blocked_by` every other task in the group, the refactor task included.")
+        ) && text.contains("`blocked_by` every other task in the group, the refactor task")
+            && text.contains("included unless step 2 turned it into a follow-up.")
             && !text.contains("each `blocked_by` every other task in the group"),
         "under multi the refactor task waits on the implementation tasks and the hygiene task on \
-         the refactor task, never the two on each other"
+         the refactor task unless it became a follow-up, never the two on each other"
     );
     assert!(
         text.contains("`retro-declined: (g<N>) <item> -- <reason>`")
