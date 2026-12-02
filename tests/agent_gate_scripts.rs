@@ -7982,7 +7982,8 @@ fn bash_program_skips_a_system32_launcher_that_leads_path() {
 /// where each crash goes. The step-runner README also keeps its engineered
 /// fail-open edges, the debt_scan hop between verify_tests and
 /// edge_case_sweep, and check_handoff's "failed twice" edge into
-/// end_failure. Every README names where a crashed gate's error surfaces.
+/// end_failure; the coder README keeps the edges into select_fault. Every
+/// README names where a crashed gate's error surfaces.
 #[test]
 fn readme_diagrams_draw_the_fail_closed_gate_edges_and_keep_the_open_ones() {
     for (agent, crash_edges, open_edges) in [
@@ -8010,8 +8011,13 @@ fn readme_diagrams_draw_the_fail_closed_gate_edges_and_keep_the_open_ones() {
                 ("self_review_fault", "end_failure"),
                 ("analyze_fault", "end_failure"),
                 ("implement_fault", "end_failure"),
+                ("impact_facts", "select_fault"),
+                ("select_fault", "end_failure"),
             ][..],
-            &[][..],
+            &[
+                "select_checks -. \"selection died\" .-> select_fault",
+                "verify_tests -->|\"selected command ran no test\"| select_fault",
+            ][..],
         ),
     ] {
         let readme = fs::read_to_string(asset(&format!("{agent}/README.md"))).unwrap();
