@@ -1742,20 +1742,21 @@ impl Session {
             return Some(sent);
         }
         let user_idx = self.messages.iter().rposition(|m| m.role.is_user())?;
-        let (user_text, images) =
-            undone_user_line(&self.messages[user_idx].content, &self.data_urls)?;
-        self.messages.truncate(user_idx);
-        self.dirty = true;
-        self.update_tokens();
+        let content = &self.messages[user_idx].content;
+        let (user_text, images) = undone_user_line(content, &self.data_urls)?;
         // Both checks are needed: the prompt alone would also match a later
         // exchange that repeats the run's text, and the length alone would
         // match any undo after compression shrank the history. One false
         // clear remains: the same prompt re-sent after `.compress session`
         // shrank the history below the recorded count, then undone, passes
         // both checks and drops a record its exchange did not produce.
-        if self.last_run.as_ref().is_some_and(|run| {
-            run.recorded_at_message_count > self.messages.len() && run.prompt == user_text
-        }) {
+        let produced_last_run = self.last_run.as_ref().is_some_and(|run| {
+            run.recorded_at_message_count > user_idx && sent_prompt_matches(&run.prompt, content)
+        });
+        self.messages.truncate(user_idx);
+        self.dirty = true;
+        self.update_tokens();
+        if produced_last_run {
             self.last_run = None;
         }
         Some((user_text, images))
@@ -1921,6 +1922,24 @@ fn undone_user_line(
         }
     }
     Some((words.join(" "), images))
+}
+
+/// Whether `prompt`, as a graph run records it, is what `content` sent. A
+/// run records its prompt with the image slots cut out but the spaces
+/// beside them kept, while a stored image message trims each text piece,
+/// so for one the text parts are compared word by word.
+fn sent_prompt_matches(prompt: &str, content: &MessageContent) -> bool {
+    match content {
+        MessageContent::Text(text) => prompt == text,
+        MessageContent::Array(parts) => {
+            let sent = parts.iter().flat_map(|part| match part {
+                MessageContentPart::Text { text } => text.split_whitespace(),
+                MessageContentPart::ImageUrl { .. } => "".split_whitespace(),
+            });
+            prompt.split_whitespace().eq(sent)
+        }
+        MessageContent::ToolCalls(_) => false,
+    }
 }
 
 /// Joins the lines one tool result handed over into one composer line.
@@ -2852,6 +2871,45 @@ last_run:
             ))
         );
         assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn undoing_an_image_graph_run_clears_the_last_run_it_produced() {
+        let slot = crate::utils::IMAGE_SLOT;
+        let mut session = image_exchange(
+            vec![
+                text_part("look at"),
+                image_part("data:image/png;base64,AA"),
+                text_part("closely"),
+            ],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        let prompt = crate::utils::strip_image_slots(&format!("look at {slot} closely"));
+        session.set_last_run(Some(sample_last_run(&prompt)));
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "look at [Image #1] closely".to_string(),
+                vec!["/tmp/a.png".to_string()]
+            ))
+        );
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_a_later_image_exchange_with_other_text_keeps_the_last_run() {
+        let mut session = image_exchange(
+            vec![text_part("look at"), image_part("data:image/png;base64,AA")],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("describe this")));
+
+        assert_eq!(
+            undo_text(&mut session).as_deref(),
+            Some("look at [Image #1]")
+        );
+        assert!(session.last_run().is_some());
     }
 
     #[test]
