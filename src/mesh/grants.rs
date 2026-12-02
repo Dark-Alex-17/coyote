@@ -17,7 +17,6 @@ use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, rfc3339_utc};
 use crate::mesh::{mesh_cache_dir, parse_rfc3339};
-use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -65,10 +64,10 @@ const GRANT_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// On unix a write waits on another process's lock for up to `EXCLUSIVE_LOCK_WAIT`,
-/// then refuses.
+/// Like every mesh store, the data file and its lock are owner-only. A write waits on
+/// another process's lock for as long as it is held.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
-    lock_wait: LockWait::Bounded(EXCLUSIVE_LOCK_WAIT),
+    lock_wait: LockWait::Blocking,
 };
 
 /// A grant is keyed by its id and its peer together, so the store looks records up itself
@@ -1482,12 +1481,11 @@ mod tests {
         assert!(err.contains("no readable `version` field"), "{err}");
     }
 
-    /// A grant waits on the file lock for up to `EXCLUSIVE_LOCK_WAIT`, then refuses
-    /// naming the lock, and stores nothing.
-    #[cfg(unix)]
+    /// A grant waits on the file lock for as long as another process holds it, well
+    /// past the bounded wait other stores give up after, and lands once it is let go.
     #[test]
-    fn a_grant_refuses_a_file_lock_still_held_after_the_bounded_wait() {
-        let (store, _tmp) = store("grants-bounded-lock-wait");
+    fn a_grant_waits_on_the_file_lock_without_a_bound() {
+        let (store, _tmp) = store("grants-unbounded-lock-wait");
         let store = std::sync::Arc::new(store);
         let held = lock_waits::hold_file_lock(store.path());
         let writer = std::thread::spawn({
@@ -1503,20 +1501,13 @@ mod tests {
             }
         });
 
-        std::thread::sleep(EXCLUSIVE_LOCK_WAIT / 2);
+        std::thread::sleep(lock_waits::WELL_PAST_ANY_BOUNDED_WAIT);
         let waiting = !writer.is_finished();
-        let err = writer.join().unwrap().unwrap_err().to_string();
         drop(held);
+        let granted = writer.join().unwrap().unwrap();
 
         assert!(waiting);
-        assert_eq!(
-            err,
-            format!(
-                "The mesh grant store lock '{}' is held; try again.",
-                store.path().with_added_extension("lock").display()
-            )
-        );
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), [granted]);
     }
 
     /// The data file is the temp file renamed into place, so its `0o600` under umask 0

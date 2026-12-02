@@ -7,15 +7,14 @@ use crate::mesh::lock::{LockFileFailure, LockWaitKind, open_and_lock};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::schema::{Store, VersionProbe};
 use crate::mesh::write_atomically;
-use crate::utils::fs::lock_held_message;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
+use std::io;
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// One line of a `JsonlStore`.
 pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
@@ -50,9 +49,6 @@ pub(crate) trait KeyedRecord: StoreRecord {
 pub(crate) enum LockWait {
     /// For as long as it takes.
     Blocking,
-    /// Up to the given time, then refuses with "The mesh {store} lock '{path}' is held;
-    /// try again." Off unix it waits as `Blocking` does.
-    Bounded(Duration),
 }
 
 #[derive(Clone, Copy)]
@@ -197,31 +193,29 @@ impl<R: StoreRecord> JsonlStore<R> {
         lock_waits::arrive(&lock_path);
         let wait = match self.options.lock_wait {
             LockWait::Blocking => LockWaitKind::Blocking,
-            LockWait::Bounded(wait) => LockWaitKind::Bounded(wait),
         };
-        match open_and_lock(&lock_path, wait) {
-            Ok(file) => Ok(file),
-            Err(LockFileFailure::Open(err)) => Err(err).with_context(|| {
-                format!(
-                    "Failed to open mesh {} lock '{}'",
-                    R::NAMES.store,
-                    lock_path.display()
-                )
-            }),
-            Err(LockFileFailure::Refused(err)) => Err(err),
-            Err(LockFileFailure::Held(mut file)) => Err(anyhow!(lock_held_message(
-                &format!("mesh {}", R::NAMES.store),
-                &lock_path,
-                &mut file
-            ))),
-            Err(LockFileFailure::Lock(err)) => Err(err).with_context(|| {
-                format!(
-                    "Failed to lock mesh {} lock '{}'",
-                    R::NAMES.store,
-                    lock_path.display()
-                )
-            }),
-        }
+        let lock_err = match open_and_lock(&lock_path, wait) {
+            Ok(file) => return Ok(file),
+            Err(LockFileFailure::Open(err)) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to open mesh {} lock '{}'",
+                        R::NAMES.store,
+                        lock_path.display()
+                    )
+                });
+            }
+            Err(LockFileFailure::Refused(err)) => return Err(err),
+            Err(LockFileFailure::Lock(err)) => err,
+            Err(LockFileFailure::Held(_)) => io::ErrorKind::WouldBlock.into(),
+        };
+        Err(lock_err).with_context(|| {
+            format!(
+                "Failed to lock mesh {} lock '{}'",
+                R::NAMES.store,
+                lock_path.display()
+            )
+        })
     }
 }
 
@@ -332,18 +326,16 @@ mod tests {
     use super::*;
     use crate::mesh::pending::PendingRecord;
     use crate::mesh::test_support::TempDir;
-    use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
     use std::sync::Arc;
+    use std::time::Duration;
 
-    fn store(tmp: &TempDir, lock_wait: LockWait) -> JsonlStore<PendingRecord> {
+    fn store(tmp: &TempDir) -> JsonlStore<PendingRecord> {
         JsonlStore::new(
             tmp.path.join("mesh").join("pending-inst.jsonl"),
-            StoreOptions { lock_wait },
+            StoreOptions {
+                lock_wait: LockWait::Blocking,
+            },
         )
-    }
-
-    fn bounded(tmp: &TempDir) -> JsonlStore<PendingRecord> {
-        store(tmp, LockWait::Bounded(EXCLUSIVE_LOCK_WAIT))
     }
 
     #[cfg(unix)]
@@ -357,25 +349,13 @@ mod tests {
     #[serial_test::serial(umask)]
     fn the_lock_file_and_a_directory_it_creates_are_owner_only_under_any_umask() {
         let _umask = crate::testing::UmaskGuard::zero();
-        for (tag, lock_wait) in [
-            ("jsonl-lock-mode-blocking", LockWait::Blocking),
-            (
-                "jsonl-lock-mode-bounded",
-                LockWait::Bounded(EXCLUSIVE_LOCK_WAIT),
-            ),
-        ] {
-            let tmp = TempDir::new(tag);
-            let store = store(&tmp, lock_wait);
+        let tmp = TempDir::new("jsonl-lock-mode");
+        let store = store(&tmp);
 
-            drop(store.file_lock().unwrap());
+        drop(store.file_lock().unwrap());
 
-            assert_eq!(
-                mode_of(&store.path().with_added_extension("lock")),
-                0o600,
-                "{tag}"
-            );
-            assert_eq!(mode_of(store.path().parent().unwrap()), 0o700, "{tag}");
-        }
+        assert_eq!(mode_of(&store.path().with_added_extension("lock")), 0o600);
+        assert_eq!(mode_of(store.path().parent().unwrap()), 0o700);
     }
 
     /// Nothing is chmod'ed: a directory that already exists keeps its mode through a
@@ -387,7 +367,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _umask = crate::testing::UmaskGuard::zero();
         let tmp = TempDir::new("jsonl-existing-dir-mode");
-        let store = bounded(&tmp);
+        let store = store(&tmp);
         let dir = store.path().parent().unwrap();
         fs::create_dir_all(dir).unwrap();
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -409,7 +389,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _umask = crate::testing::UmaskGuard::zero();
         let tmp = TempDir::new("jsonl-existing-file-mode");
-        let store = bounded(&tmp);
+        let store = store(&tmp);
         store.write_all(&[]).unwrap();
         fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -425,7 +405,7 @@ mod tests {
     #[test]
     fn the_lock_refuses_a_symlinked_lock_file() {
         let tmp = TempDir::new("jsonl-lock-symlink");
-        let store = bounded(&tmp);
+        let store = store(&tmp);
         let target = tmp.path.join("elsewhere.lock");
         let lock_path = store.path().with_added_extension("lock");
         fs::create_dir_all(store.path().parent().unwrap()).unwrap();
@@ -446,7 +426,7 @@ mod tests {
     #[test]
     fn taking_the_lock_waits_for_its_holder() {
         let tmp = TempDir::new("jsonl-lock-wait");
-        let store = Arc::new(bounded(&tmp));
+        let store = Arc::new(store(&tmp));
         let lock_path = store.path().with_added_extension("lock");
         let held = lock_waits::hold_file_lock(store.path());
         let since = lock_waits::arrivals_on(&lock_path);
@@ -466,29 +446,10 @@ mod tests {
         late.expect("taken once the holder lets go").unwrap();
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_bounded_wait_refuses_a_lock_still_held_at_its_deadline() {
-        let tmp = TempDir::new("jsonl-lock-bounded");
-        let store = store(&tmp, LockWait::Bounded(Duration::from_millis(50)));
-        let lock_path = store.path().with_added_extension("lock");
-        let _held = lock_waits::hold_file_lock(store.path());
-
-        let err = store.file_lock().unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "The mesh pending store lock '{}' is held; try again.",
-                lock_path.display()
-            )
-        );
-    }
-
     #[test]
     fn lock_failures_name_the_directory_or_the_lock_file() {
         let tmp = TempDir::new("jsonl-lock-failures");
-        let store = bounded(&tmp);
+        let store = store(&tmp);
         let dir = store.path().parent().unwrap().to_path_buf();
         fs::write(&dir, "").unwrap();
         let err = store.file_lock().unwrap_err();

@@ -68,8 +68,8 @@ const KNOCK_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// Unlike the other JSONL stores, a write waits for a holder without a bound rather than
-/// refusing: a knock is never dropped for landing at the same time as another.
+/// A write waits for a holder rather than refusing: a knock is never dropped for landing
+/// at the same time as another.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
     lock_wait: LockWait::Blocking,
 };
@@ -1333,9 +1333,8 @@ mod tests {
         assert!(err.contains("no readable `version` field"), "{err}");
     }
 
-    /// Unlike the other JSONL stores, a knock waits on the file lock for as long as
-    /// another process holds it, well past their bounded wait, and lands once it is let
-    /// go.
+    /// A knock waits on the file lock for as long as another process holds it, well
+    /// past the bounded wait other stores give up after, and lands once it is let go.
     #[test]
     fn an_append_waits_on_the_file_lock_without_a_bound() {
         let tmp = TempDir::new("knocks-unbounded-lock-wait");

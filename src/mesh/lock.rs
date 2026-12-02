@@ -2,12 +2,12 @@ use crate::config::Session;
 use crate::mesh::identity::create_private_dir;
 use crate::mesh::mesh_cache_dir;
 use crate::mesh::redact_hashes;
+#[cfg(unix)]
+use crate::utils::fs::refuse_symlinked_file;
 use crate::utils::fs::{
     ExclusiveLock, lock_file_options, open_lock_file, read_holder_pid, refused_symlink_open,
     write_holder_pid,
 };
-#[cfg(unix)]
-use crate::utils::fs::{lock_within, refuse_symlinked_file};
 
 use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -158,9 +158,6 @@ pub(super) fn acquire_mesh_lock(
 pub(crate) enum LockWaitKind {
     /// Waits for as long as it is held.
     Blocking,
-    /// Retries every `EXCLUSIVE_LOCK_RETRY` for up to the given time, then gives up with
-    /// `LockFileFailure::Held`. Off unix it waits as `Blocking` does.
-    Bounded(Duration),
     /// Gives up at once with `LockFileFailure::Held`.
     Try,
 }
@@ -171,8 +168,8 @@ pub(crate) enum LockFileFailure {
     /// The lock path is a symlink, or could not be inspected; the error is worded for
     /// the user and is shown as it is.
     Refused(anyhow::Error),
-    /// Never under `LockWaitKind::Blocking`. The file comes back so the caller can read
-    /// whatever the holder wrote into it.
+    /// Only under `LockWaitKind::Try`. The file comes back so the caller can read whatever
+    /// the holder wrote into it.
     Held(File),
     Lock(io::Error),
 }
@@ -192,14 +189,6 @@ pub(crate) fn open_and_lock(path: &Path, wait: LockWaitKind) -> Result<File, Loc
             })?;
     match wait {
         LockWaitKind::Blocking => file.lock().map_err(LockFileFailure::Lock)?,
-        #[cfg(unix)]
-        LockWaitKind::Bounded(wait) => match lock_within(&file, wait) {
-            Ok(true) => {}
-            Ok(false) => return Err(LockFileFailure::Held(file)),
-            Err(err) => return Err(LockFileFailure::Lock(err)),
-        },
-        #[cfg(not(unix))]
-        LockWaitKind::Bounded(_) => file.lock().map_err(LockFileFailure::Lock)?,
         LockWaitKind::Try => match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(LockFileFailure::Held(file)),
@@ -421,11 +410,7 @@ mod tests {
         let path = dir.path.join("store.jsonl.lock");
         let target = plant_symlink(&path);
 
-        for wait in [
-            LockWaitKind::Blocking,
-            LockWaitKind::Bounded(EXCLUSIVE_LOCK_WAIT),
-            LockWaitKind::Try,
-        ] {
+        for wait in [LockWaitKind::Blocking, LockWaitKind::Try] {
             let Err(LockFileFailure::Refused(err)) = open_and_lock(&path, wait) else {
                 panic!("a symlinked lock file was opened");
             };
@@ -435,23 +420,6 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(&target).unwrap(), "");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_and_lock_gives_up_on_a_holder_once_the_bounded_wait_runs_out() {
-        let dir = TempDir::new("lock-open-and-lock-bounded");
-        let path = dir.path.join("store.jsonl.lock");
-        let _held = open_and_lock(&path, LockWaitKind::Try).unwrap();
-
-        let started = Instant::now();
-        let failure = open_and_lock(&path, LockWaitKind::Bounded(Duration::from_millis(100)));
-
-        assert!(
-            matches!(failure, Err(LockFileFailure::Held(_))),
-            "{failure:?}"
-        );
-        assert!(started.elapsed() >= Duration::from_millis(100));
     }
 
     #[test]

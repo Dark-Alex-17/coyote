@@ -144,32 +144,6 @@ pub(crate) fn lock_file_options() -> OpenOptions {
     options
 }
 
-/// Retries `try_lock` every `EXCLUSIVE_LOCK_RETRY` for up to `wait`.
-/// `Ok(false)` when the lock is still held at the deadline.
-pub(crate) fn lock_within(file: &File, wait: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(true),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(EXCLUSIVE_LOCK_RETRY);
-            }
-            Err(TryLockError::WouldBlock) => return Ok(false),
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
-    }
-}
-
-/// The refusal for a lock still held when the wait ran out, naming `what`
-/// it guards and the holder when `file` holds its pid.
-pub(crate) fn lock_held_message(what: &str, lock_path: &Path, file: &mut File) -> String {
-    format!(
-        "The {what} lock '{}' is held{}; try again.",
-        lock_path.display(),
-        holder_suffix(read_holder_pid(file))
-    )
-}
-
 /// How long `ExclusiveLock::acquire` keeps retrying before it refuses.
 /// Bounded because a tool call or REPL verb must never hang: a holder
 /// keeps the lock for one read-modify-write of a small file, so a wait
@@ -203,13 +177,23 @@ impl ExclusiveLock {
     /// its pid can be read.
     pub(crate) fn acquire(lock_path: &Path, what: &str, wait: Duration) -> Result<Self> {
         let mut file = open_lock_file(lock_path)?;
-        match lock_within(&file, wait) {
-            Ok(true) => {}
-            Ok(false) => bail!(lock_held_message(what, lock_path, &mut file)),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to take the {what} lock '{}'", lock_path.display())
-                });
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(EXCLUSIVE_LOCK_RETRY);
+                }
+                Err(TryLockError::WouldBlock) => bail!(
+                    "The {what} lock '{}' is held{}; try again.",
+                    lock_path.display(),
+                    holder_suffix(read_holder_pid(&mut file))
+                ),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to take the {what} lock '{}'", lock_path.display())
+                    });
+                }
             }
         }
         if let Err(error) = write_holder_pid(&mut file) {

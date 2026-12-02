@@ -15,7 +15,6 @@ use crate::mesh::sent_threads::instances_holding_thread;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339};
 use crate::render::QuotingError;
-use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -138,10 +137,10 @@ pub(crate) const PENDING_STORE: Store = Store {
 };
 
 /// Both stores hold what other sessions asked and sent; like every mesh store, the data
-/// file and its lock are owner-only. On unix a write waits on another process's lock for
-/// up to `EXCLUSIVE_LOCK_WAIT`, then refuses.
+/// file and its lock are owner-only. A write waits on another process's lock for as long
+/// as it is held.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
-    lock_wait: LockWait::Bounded(EXCLUSIVE_LOCK_WAIT),
+    lock_wait: LockWait::Blocking,
 };
 
 impl StoreRecord for PendingRecord {
@@ -3612,12 +3611,11 @@ mod tests {
         });
     }
 
-    /// A write waits on the file lock for up to `EXCLUSIVE_LOCK_WAIT`, then refuses
-    /// naming the lock, and writes nothing.
-    #[cfg(unix)]
+    /// A write waits on the file lock for as long as another process holds it, well
+    /// past the bounded wait other stores give up after, and lands once it is let go.
     #[test]
-    fn a_store_write_refuses_a_file_lock_still_held_after_the_bounded_wait() {
-        let tmp = TempDir::new("pending-bounded-lock-wait");
+    fn a_store_write_waits_on_the_file_lock_without_a_bound() {
+        let tmp = TempDir::new("pending-unbounded-lock-wait");
         let now = SystemTime::now();
         let pending = Arc::new(PendingStore::new(&tmp.path, "inst"));
         let inbound_store = Arc::new(InboundStore::new(&tmp.path, "inst"));
@@ -3636,8 +3634,9 @@ mod tests {
             }),
         ];
 
-        std::thread::sleep(EXCLUSIVE_LOCK_WAIT / 2);
+        std::thread::sleep(lock_waits::WELL_PAST_ANY_BOUNDED_WAIT);
         let waiting: Vec<bool> = writers.iter().map(|writer| !writer.is_finished()).collect();
+        drop(held);
         let results: Vec<String> = writers
             .into_iter()
             .map(|writer| {
@@ -3647,27 +3646,11 @@ mod tests {
                 )
             })
             .collect();
-        drop(held);
 
         assert_eq!(waiting, [true, true], "{results:?}");
-        let refusal = |store: &str, path: &Path| {
-            format!(
-                "Err({:?})",
-                format!(
-                    "The mesh {store} lock '{}' is held; try again.",
-                    path.with_added_extension("lock").display()
-                )
-            )
-        };
-        assert_eq!(
-            results,
-            [
-                refusal("pending store", pending.path()),
-                refusal("inbound store", inbound_store.path()),
-            ]
-        );
-        assert!(pending.list(now).unwrap().is_empty());
-        assert!(inbound_store.list(now).unwrap().is_empty());
+        assert_eq!(results, ["Ok(())", "Ok(())"]);
+        assert_eq!(ids(&pending.list(now).unwrap()), ["q1"]);
+        assert_eq!(inbound_ids(&inbound_store.list(now).unwrap()), ["p1"]);
     }
 
     /// Every call on a store with no file answers as an empty store, and none of them,
