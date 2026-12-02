@@ -792,15 +792,21 @@ pub(crate) mod turn_notice_sink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::test_fakes::FixedReplyClient;
-    use crate::client::{call_chat_completions, call_chat_completions_streaming};
+    use crate::client::test_fakes::{FixedReplyClient, RecordingChatClient};
+    use crate::client::{
+        ChatCompletionsOutput, Model, ModelData, call_chat_completions,
+        call_chat_completions_streaming,
+    };
     use crate::config::{AppState, WorkingMode};
     use crate::events::{Event, RecordingSink};
+    use crate::function::jobs::RingBuf;
     use crate::function::{ToolCall, eval_tool_calls};
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
     use crate::supervisor::notification::SystemNotification;
+    use crate::supervisor::{JobHandle, JobResult, JobState, JobStatus, Supervisor};
     use crate::utils::create_abort_signal;
-    use serde_json::json;
+    use parking_lot::{Mutex, RwLock};
+    use serde_json::{Value, json};
     use serial_test::serial;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1097,6 +1103,125 @@ mod tests {
 
         assert_eq!(outcome, TurnOutcome::Completed);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Registers a job that runs for a minute unless aborted.
+    fn register_running_job(ctx: &mut RequestContext, id: &str) -> tokio::task::AbortHandle {
+        let join_handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(JobResult {
+                output: json!("done"),
+                exit_code: Some(0),
+                output_bytes_captured: 0,
+            })
+        });
+        let abort = join_handle.abort_handle();
+        let supervisor = Supervisor::new(0, 3).with_max_concurrent_jobs(4);
+        let supervisor = Arc::new(RwLock::new(supervisor));
+        supervisor
+            .write()
+            .register(JobHandle {
+                id: id.to_string(),
+                tool: "execute_command".to_string(),
+                started_at: std::time::Instant::now(),
+                join_handle,
+                abort_signal: create_abort_signal(),
+                state: Arc::new(Mutex::new(JobState {
+                    status: JobStatus::Running,
+                    pgid: None,
+                })),
+                output_buf: Arc::new(Mutex::new(RingBuf::default())),
+                no_change_checks: 0,
+                last_check_state: None,
+            })
+            .unwrap();
+        ctx.supervisor = Some(supervisor);
+        abort
+    }
+
+    /// An image line sent while the model waits in `job__collect` ends the
+    /// wait, and the next request body carries the line with its
+    /// placeholder in the tool message and the image itself, labeled as
+    /// the user's, in the user message right after it.
+    #[tokio::test]
+    #[serial]
+    async fn an_image_line_sent_mid_wait_reaches_the_next_request_body() {
+        let shot = std::env::temp_dir().join("driver-mid-wait-shot.png");
+        image::RgbaImage::new(2, 2)
+            .save_with_format(&shot, image::ImageFormat::Png)
+            .unwrap();
+        let shot = shot.display().to_string();
+        let mut data = ModelData::new("eyes");
+        data.supports_vision = true;
+        let model = Model::from_config("openai", &[data]).remove(0);
+        let mut ctx = silent_ctx();
+        ctx.model = model.clone();
+        ctx.tool_scope.functions.append_job_functions();
+        let job = register_running_job(&mut ctx, "job_wait_x7x");
+        let collect = ToolCall::new(
+            "job__collect".to_string(),
+            json!({"id": "job_wait_x7x"}),
+            Some("call_1".to_string()),
+        );
+        let client = Arc::new(RecordingChatClient::new(
+            model,
+            vec![ChatCompletionsOutput {
+                text: String::new(),
+                tool_calls: vec![collect],
+                thinking: vec![],
+                usage: None,
+            }],
+        ));
+        let recorded = Arc::clone(&client);
+        let mut runner = completion_runner(move |input, ctx, abort| {
+            let client = Arc::clone(&client);
+            boxed_completion(async move {
+                ctx.before_chat_completion(input)?;
+                call_chat_completions(input, false, false, client.as_ref(), ctx, abort).await
+            })
+        });
+        let queue = Arc::clone(&ctx.notification_queue);
+        let line = shot.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            queue.push(SystemNotification::UserMessage {
+                text: "look at [Image #1]".to_string(),
+                images: vec![line],
+            });
+        });
+
+        let finished = tokio::time::timeout(
+            Duration::from_secs(10),
+            drive(&mut ctx, TurnMode::Repl, "wait on the job", &mut runner),
+        )
+        .await;
+        job.abort();
+        let _ = std::fs::remove_file(&shot);
+        finished.expect("the wait did not end for the image line");
+
+        let bodies = recorded.bodies();
+        let messages = bodies.get(1).expect("no request followed the wait")["messages"]
+            .as_array()
+            .unwrap();
+        let at = messages
+            .iter()
+            .position(|message| message["role"] == "tool")
+            .expect("the second request has the wait's tool message");
+        let output: Value =
+            serde_json::from_str(messages[at]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(output["status"], "user_message", "{output}");
+        let notification = &output["system_notifications"][0];
+        assert_eq!(notification["text"], "look at [Image #1]", "{output}");
+        assert_eq!(notification["images"], 1, "{output}");
+        let images = &messages[at + 1];
+        assert_eq!(images["role"], "user", "{images}");
+        assert_eq!(
+            images["content"][0]["text"],
+            "Image #1 from the user's message sent mid-turn"
+        );
+        let url = images["content"][1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+        assert!(url.len() > "data:image/png;base64,".len(), "{url}");
     }
 
     /// The sent event marks the line joining the next request's history,

@@ -1410,6 +1410,77 @@ pub(crate) mod test_fakes {
             handler.text(&self.text)
         }
     }
+
+    /// A provider that answers each request with the next scripted reply,
+    /// then with plain text, and keeps every request as the OpenAI Chat
+    /// client would put it on the wire.
+    pub(crate) struct RecordingChatClient {
+        config: AppConfig,
+        model: Model,
+        replies: parking_lot::Mutex<std::collections::VecDeque<ChatCompletionsOutput>>,
+        bodies: parking_lot::Mutex<Vec<Value>>,
+    }
+
+    impl RecordingChatClient {
+        pub(crate) fn new(model: Model, replies: Vec<ChatCompletionsOutput>) -> Self {
+            Self {
+                config: AppConfig::default(),
+                model,
+                replies: parking_lot::Mutex::new(replies.into()),
+                bodies: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(crate) fn bodies(&self) -> Vec<Value> {
+            self.bodies.lock().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Client for RecordingChatClient {
+        fn app_config(&self) -> &AppConfig {
+            &self.config
+        }
+
+        fn extra_config(&self) -> Option<&ExtraConfig> {
+            None
+        }
+
+        fn patch_config(&self) -> Option<&RequestPatch> {
+            None
+        }
+
+        fn name(&self) -> &str {
+            "recording-chat"
+        }
+
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn chat_completions_inner(
+            &self,
+            _client: &ReqwestClient,
+            data: ChatCompletionsData,
+        ) -> Result<ChatCompletionsOutput> {
+            let body = super::super::openai::openai_build_chat_completions_body(data, &self.model);
+            self.bodies.lock().push(body);
+            Ok(self
+                .replies
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| ChatCompletionsOutput::new("done")))
+        }
+
+        async fn chat_completions_streaming_inner(
+            &self,
+            _client: &ReqwestClient,
+            _handler: &mut SseHandler,
+            _data: ChatCompletionsData,
+        ) -> Result<()> {
+            bail!("the recording client does not stream")
+        }
+    }
 }
 
 #[cfg(test)]
