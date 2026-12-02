@@ -2718,15 +2718,9 @@ fn finalize_gate_does_not_report_an_untouched_nested_repository_as_rewritten() {
     );
 }
 
-/// A tracked submodule is also a directory path in `git status`, but when fmt
-/// dirtied it the gate is red and names it rather than skipping it.
-#[test]
-fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
-    if tools_missing() {
-        return;
-    }
-    let root = temp_dir("finalize-fmt-submodule");
-    let dir = committed(&root.0);
+/// Adds a submodule at `dir/sub` holding a committed `inner.txt` and commits
+/// `fmt` as the detected fmt command.
+fn with_submodule(dir: &Path, fmt: &str) -> PathBuf {
     let sub = dir.join("sub");
     fs::create_dir_all(&sub).unwrap();
     git(&sub, &["init", "-q"]);
@@ -2735,7 +2729,7 @@ fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
     git(&sub, &["commit", "-q", "-m", "inner"]);
     let inner_head = git(&sub, &["rev-parse", "HEAD"]);
     git(
-        &dir,
+        dir,
         &[
             "update-index",
             "--add",
@@ -2743,17 +2737,58 @@ fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
             &format!("160000,{},sub", inner_head.trim()),
         ],
     );
-    detect_commands(
+    detect_commands(dir, fmt, "");
+    sub
+}
+
+/// A tracked submodule is also a directory path in `git status`, but when fmt
+/// dirtied it the gate is red, names it, and resets it to its commit.
+#[test]
+fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-fmt-submodule");
+    let dir = committed(&root.0);
+    let floor = git(&dir, &["rev-parse", "HEAD"]);
+    let sub = with_submodule(
         &dir,
-        "tr a-z A-Z < sub/inner.txt > sub/inner.t && mv sub/inner.t sub/inner.txt",
-        "",
+        "tr a-z A-Z < sub/inner.txt > sub/inner.t && mv sub/inner.t sub/inner.txt && touch sub/made.txt",
     );
     assert_eq!(git(&dir, &["status", "--porcelain"]), "");
-    let floor = git(&dir, &["rev-parse", "HEAD"]);
     let out = finalize_with(&dir, &["verify-tiers", &floor], &[("TEST_CMD", "true")]);
     let fmt = item(&out, "fmt");
     assert_eq!(str_field(fmt, "verdict"), "red", "{out}");
-    assert!(str_field(fmt, "note").contains("sub"), "{out}");
+    assert_eq!(
+        str_field(fmt, "note"),
+        "fmt rewrote files in the change, so they are not formatted: sub; each was restored to \
+         its submitted bytes",
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(sub.join("inner.txt")).unwrap(), "inner\n");
+    assert!(!sub.join("made.txt").exists(), "{out}");
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+}
+
+/// A submodule that was already dirty and that fmt left alone is neither
+/// reported as rewritten nor touched.
+#[test]
+fn finalize_gate_leaves_an_untouched_dirty_submodule_alone() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-fmt-dirty-submodule");
+    let dir = committed(&root.0);
+    let floor = git(&dir, &["rev-parse", "HEAD"]);
+    let sub = with_submodule(&dir, "true");
+    fs::write(sub.join("inner.txt"), "edited\n").unwrap();
+    fs::write(sub.join("loose.txt"), "loose\n").unwrap();
+    let out = finalize_with(&dir, &["verify-tiers", &floor], &[("TEST_CMD", "true")]);
+    let fmt = item(&out, "fmt");
+    assert_eq!(str_field(fmt, "verdict"), "green", "{out}");
+    assert_eq!(str_field(fmt, "note"), "", "{out}");
+    assert_eq!(fs::read_to_string(sub.join("inner.txt")).unwrap(), "edited\n");
+    assert_eq!(fs::read_to_string(sub.join("loose.txt")).unwrap(), "loose\n");
 }
 
 /// A detected lint runs once and lands in the record; a failing lint makes

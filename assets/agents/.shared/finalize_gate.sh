@@ -136,6 +136,22 @@ dirty_paths() {
     tr '\0' '\n' | cut -c4- | LC_ALL=C sort -u
 }
 
+# submodule_paths prints the paths of the tracked submodules (gitlinks), one
+# per line.
+submodule_paths() {
+  git -C "$top" ls-files -s -z 2>/dev/null | tr '\0' '\n' | awk -F'\t' '$1 ~ /^160000 / { print $2 }'
+}
+
+# submodule_state prints what fmt could change in submodule $1: its HEAD, its
+# status, and hashes of its diff from HEAD and of its untracked files.
+submodule_state() {
+  local sub="$top/$1"
+  git -C "$sub" rev-parse HEAD 2>/dev/null
+  git -C "$sub" status --porcelain --untracked-files=all 2>/dev/null
+  git -C "$sub" diff --binary HEAD 2>/dev/null | git hash-object --stdin 2>/dev/null
+  git -C "$sub" ls-files --others --exclude-standard 2>/dev/null | git -C "$sub" hash-object --stdin-paths 2>/dev/null
+}
+
 # change_paths prints the paths of the change measured from commit $1: what
 # differs from it in the worktree, and untracked files that are not ignored.
 change_paths() {
@@ -154,13 +170,25 @@ fi
 # ran: dirty paths from the copies under $saved, clean tracked ones from the
 # index, and files fmt created are removed. Sets REWRITTEN to those paths.
 # Untracked directories that were already dirty (an untracked nested
-# repository) hold no bytes of their own and are skipped; a tracked submodule
-# fmt dirtied still counts as rewritten.
+# repository) hold no bytes of their own and are skipped. A tracked submodule
+# counts as rewritten only when its state differs from the one saved in
+# SUB_STATES before fmt, and is then reset to its checked-out commit, which is
+# all the reviewed tree holds of it.
 restore_rewritten() {
-  local path
+  local path i sub_known
   REWRITTEN=()
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
+    sub_known=0
+    for i in ${SUB_PATHS[@]+"${!SUB_PATHS[@]}"}; do
+      [[ "${SUB_PATHS[$i]}" == "$path" ]] || continue
+      sub_known=1
+      if [[ "$(submodule_state "$path")" != "${SUB_STATES[$i]}" ]]; then
+        git -C "$top/$path" checkout -q -- . 2>/dev/null && git -C "$top/$path" clean -fdq 2>/dev/null
+        REWRITTEN+=("$path")
+      fi
+    done
+    (( sub_known == 0 )) || continue
     if [[ -d "$top/$path" && ! -L "$top/$path" ]] &&
       printf '%s\n' "$before" | grep -Fqx -- "$path" &&
       ! git -C "$top" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
@@ -191,6 +219,13 @@ if [[ -z "$fmt_cmd" ]]; then
   add_result fmt "" 0 0 not_run "no fmt command detected"
 else
   before=$(dirty_paths)
+  SUB_PATHS=()
+  SUB_STATES=()
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    SUB_PATHS+=("$path")
+    SUB_STATES+=("$(submodule_state "$path")")
+  done < <(submodule_paths)
   while IFS= read -r path; do
     if [[ -n "$path" && ( -f "$top/$path" || -L "$top/$path" ) ]]; then
       mkdir -p "$(dirname "$saved/$path")"
