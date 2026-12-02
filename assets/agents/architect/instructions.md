@@ -969,8 +969,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    (context, not criteria):" so the adversary can check it without reading its rows as
    criteria (a criterion that cites a list it cannot see is unverifiable). The gauntlet's own
    debris row only covers the hygiene
-   commits, so add the lint command above (same `--exclude <plans rel>` rule; over `$base`,
-   the RUN base, not the hygiene BASE SHA)
+   commits, so declare only the run-wide lint command: write the lint command above (same
+   `--exclude <plans rel>` rule; over `$base`, the RUN base, not the hygiene BASE SHA)
    to that spawn's `verification_commands` variable, and declare nothing else there: the full
    suite, formatter and lint come from the gauntlet's finalize record, while every declared
    command still runs at this tier. The run-wide lint is then a recorded

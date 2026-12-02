@@ -202,6 +202,11 @@ fn usage_probe_architect_hygiene_pass_resolves_the_run_base_once_and_reads_lint_
         ),
         "the final-tier hygiene gauntlet declares only the run-wide lint, which still runs there"
     );
+    assert!(
+        folded.contains("so declare only the run-wide lint command: write the lint command above")
+            && !folded.contains("so add the lint command above"),
+        "the hygiene gauntlet's verification_commands hold the run-wide lint alone, not an addition to the template's"
+    );
     // os.path.relpath against the git toplevel is what makes `<plans rel>` a
     // plain repo-relative literal the CLI accepts, on every platform.
     assert!(
