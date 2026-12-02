@@ -18258,6 +18258,9 @@ mod tests {
                 .unwrap();
             let shot = shot.display().to_string();
             let mut ctx = ctx_with_supervisor(4, 3);
+            let mut eyes = crate::client::ModelData::new("eyes");
+            eyes.supports_vision = true;
+            ctx.model = crate::client::Model::from_config("openai", &[eyes]).remove(0);
             ctx.tool_scope.functions.append_supervisor_functions();
             let _abort =
                 register_agent_running_for(&mut ctx, "slow", "test", Duration::from_secs(2));

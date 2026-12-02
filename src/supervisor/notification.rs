@@ -288,6 +288,10 @@ mod tests {
             ["/tmp/b.png", "/tmp/a.png", "/tmp/b.png"]
         );
         assert_eq!(event.to_value()["images"], 3);
+        assert!(
+            !event.to_value().to_string().contains("/tmp/"),
+            "the model is told how many images came, not where they live"
+        );
 
         let unnamed = SystemNotification::UserMessage {
             text: "no placeholder".to_string(),

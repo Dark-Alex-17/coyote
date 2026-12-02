@@ -67,6 +67,12 @@ fn chat_ctx() -> RequestContext {
     ctx
 }
 
+fn vision_model() -> Model {
+    let mut data = crate::client::ModelData::new("eyes");
+    data.supports_vision = true;
+    Model::from_config("openai", &[data]).remove(0)
+}
+
 struct Harness {
     clock: Arc<ManualClock>,
     app: App,

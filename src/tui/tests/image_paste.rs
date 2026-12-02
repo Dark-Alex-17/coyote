@@ -384,6 +384,8 @@ fn an_image_line_queued_mid_turn_reaches_the_next_request_and_the_transcript() {
     };
 
     let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+    let model = vision_model();
+    ctx.model = model.clone();
     queued::queue_user_message(&ctx.notification_queue, &text, images);
     let call = crate::function::ToolCall::new(
         "unknown_tool".into(),
@@ -399,9 +401,6 @@ fn an_image_line_queued_mid_turn_reaches_the_next_request_and_the_transcript() {
         .collect();
     assert_eq!(sources, [path.as_str()]);
 
-    let mut data = crate::client::ModelData::new("eyes");
-    data.supports_vision = true;
-    let model = Model::from_config("openai", &[data]).remove(0);
     let mut input = Input::from_str(&ctx, "explain", None)
         .unwrap()
         .merge_tool_results(String::new(), results);
@@ -459,6 +458,43 @@ fn a_line_with_images_is_refused_mid_turn_by_a_model_without_vision() {
     assert_eq!(harness.app.composer_text(), "and this [Image #1]");
     assert_eq!(harness.app.pasted_images, vec![path]);
     assert!(harness.app.queued.is_empty());
+    let notices: Vec<&str> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, [refusal.as_str()]);
+}
+
+/// Alt+Up queues the draft in place of the line it takes back, so on a
+/// model without vision a draft with images is refused the same way and
+/// the held line stays held.
+#[test]
+fn alt_up_refuses_a_draft_with_images_on_a_model_without_vision() {
+    let mut ctx = chat_ctx();
+    let refusal = crate::config::vision_unsupported_message(ctx.current_model());
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    harness.app.begin_turn("explain", false);
+    harness.type_text("held");
+    assert_eq!(
+        harness.press(KeyCode::Enter),
+        Some(Command::Queue("held".to_string(), Vec::new()))
+    );
+    harness.type_text("and this ");
+    let path = paste_image(&mut harness, "shot.png");
+    assert_eq!(harness.app.handle_key(alt(KeyCode::Up)), None);
+    assert_eq!(harness.app.composer_text(), "and this [Image #1]");
+    assert_eq!(harness.app.pasted_images, vec![path]);
+    assert_eq!(
+        harness.app.queued,
+        vec![QueuedLine::prompt("held", Vec::new())]
+    );
     let notices: Vec<&str> = harness
         .app
         .transcript

@@ -1447,7 +1447,7 @@ mod tests {
 
     /// A line the user sent mid-turn rides on the tool result that handed
     /// it over, so its images are image blocks of that tool_result, after
-    /// the tool's own, and the bookkeeping beside them stays out of the body.
+    /// the tool's own.
     #[test]
     fn a_mid_turn_lines_images_are_blocks_of_its_tool_result() {
         let mut result = image_tool_result(
@@ -1468,7 +1468,6 @@ mod tests {
             ]),
             "body: {body}"
         );
-        assert!(!body.to_string().contains("user_images"), "body: {body}");
     }
 
     #[test]

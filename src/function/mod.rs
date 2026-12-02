@@ -19,6 +19,7 @@ use crate::{
 
 use crate::config::ensure_parent_exists;
 use crate::config::paths;
+use crate::config::vision_unsupported_message;
 use crate::events::{self, Event, NoticeKind, Origin, OutputStream};
 use crate::hooks;
 use crate::mcp::{
@@ -451,7 +452,8 @@ pub async fn eval_tool_calls(
             vec![]
         };
         let live = drain_live_notifications(ctx);
-        let (notifications, user_images) = load_user_images(ctx, &live).await;
+        let room = MAX_ATTACHMENTS_PER_TOOL_RESULT.saturating_sub(last.attachments.len());
+        let (notifications, user_images) = load_user_images(ctx, &live, room).await;
         merge_system_channel(last, escalations, notifications);
         last.user_images
             .extend(user_images.iter().map(|image| image.source.clone()));
@@ -484,6 +486,10 @@ fn normalize_tool_result(result: Value) -> Value {
 /// cancelled), so the model is never pointed at a dead id. User messages
 /// name no task and always pass through; each one is announced on the bus
 /// as sent before the caller puts it in front of the model.
+///
+/// The announcement carries every image pasted into the line, before any
+/// is loaded or left out: the full-screen UI finds the held line it sent
+/// by its text and images together.
 fn drain_live_notifications(ctx: &RequestContext) -> Vec<SystemNotification> {
     let events = ctx.notification_queue.drain();
     if events.is_empty() {
@@ -519,12 +525,17 @@ fn drain_live_notifications(ctx: &RequestContext) -> Vec<SystemNotification> {
 /// attachments as images (inside the tool result for Anthropic, Bedrock
 /// and OpenAI Responses, in a user message or turn right after the round's
 /// tool results for OpenAI Chat and Gemini). An image that cannot be read
-/// is left out with a warning, and its line says so to the model; the
+/// is left out with a warning, and its line says so to the model; so is
+/// every image past `room` (what the result's own attachments leave of
+/// the per-result cap) and every image on a model without vision. The
 /// line's `images` counts only the ones attached.
 async fn load_user_images(
     ctx: &RequestContext,
     notifications: &[SystemNotification],
+    room: usize,
 ) -> (Vec<Value>, Vec<ImageAttachment>) {
+    let model = ctx.current_model();
+    let vision = model.supports_vision();
     let mut values = Vec::with_capacity(notifications.len());
     let mut attachments = Vec::new();
     for notification in notifications {
@@ -532,7 +543,16 @@ async fn load_user_images(
         let mut failed = Vec::new();
         let mut attached = 0;
         for path in notification.named_images() {
-            match prepare_image_file_blocking(path.into()).await {
+            let prepared = if !vision {
+                Err(anyhow!(vision_unsupported_message(model)))
+            } else if attachments.len() >= room {
+                Err(anyhow!(
+                    "at most {MAX_ATTACHMENTS_PER_TOOL_RESULT} images per tool result"
+                ))
+            } else {
+                prepare_image_file_blocking(path.into()).await
+            };
+            match prepared {
                 Ok(image) => {
                     attachments.push(ImageAttachment::from_prepared(path, &image));
                     attached += 1;
@@ -691,6 +711,58 @@ impl ToolResult {
     pub fn with_attachments(mut self, attachments: Vec<ImageAttachment>) -> Self {
         self.attachments = attachments;
         self
+    }
+
+    /// Each attachment with the text that introduces it to a provider that
+    /// sends images apart from the tool output. The tool's own images name
+    /// `call`, the provider's way of pointing at this call; the trailing
+    /// `user_images` name the `[Image #N]` of the mid-turn line that sent
+    /// them, so the model does not take the user's image for tool output.
+    pub fn labeled_attachments<'a>(
+        &'a self,
+        call: &'a str,
+    ) -> impl Iterator<Item = (String, &'a ImageAttachment)> + 'a {
+        let tool_images = self
+            .attachments
+            .len()
+            .saturating_sub(self.user_images.len());
+        let (tool, user) = self.attachments.split_at(tool_images);
+        let tool = tool.iter().map(move |attachment| {
+            let label = format!("Image output from tool call {call}: {}", attachment.source);
+            (label, attachment)
+        });
+        let user = user
+            .iter()
+            .zip(self.user_image_numbers())
+            .map(|(attachment, number)| {
+                let label = format!("Image #{number} from the user's message sent mid-turn");
+                (label, attachment)
+            });
+        tool.chain(user)
+    }
+
+    /// The `[Image #N]` each of `user_images` was sent as, found by walking
+    /// the lines' placeholders in the order their images were loaded,
+    /// past any image that was left out.
+    fn user_image_numbers(&self) -> Vec<usize> {
+        let mut named = self
+            .user_messages
+            .iter()
+            .zip(&self.user_message_images)
+            .flat_map(|(text, images)| {
+                crate::repl::recorded_placeholder_indices(text, images.len())
+                    .map(move |(_, index)| (images[index].as_str(), index + 1))
+            });
+        self.user_images
+            .iter()
+            .enumerate()
+            .map(|(position, source)| {
+                named
+                    .by_ref()
+                    .find(|(path, _)| path == source)
+                    .map_or(position + 1, |(_, number)| number)
+            })
+            .collect()
     }
 
     pub fn truncate_if_needed(mut self, max_chars: usize) -> Self {
@@ -4108,6 +4180,16 @@ mod tests {
         );
     }
 
+    fn vision_ctx(supports_vision: bool) -> RequestContext {
+        use crate::client::{Model, ModelData};
+
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let mut data = ModelData::new("eyes");
+        data.supports_vision = supports_vision;
+        ctx.model = Model::from_config("openai", &[data]).remove(0);
+        ctx
+    }
+
     #[test]
     fn eval_tool_calls_attaches_a_user_messages_images_to_the_last_result() {
         let dir = temp_file("-user-images-", "");
@@ -4116,7 +4198,9 @@ mod tests {
         write_png(&shot, 3, 2);
         let shot = shot.display().to_string();
         let missing = dir.join("missing.png").display().to_string();
-        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let mut ctx = vision_ctx(true);
+        let probe = Arc::new(NoticeProbe::default());
+        ctx.ui = Arc::clone(&probe) as Arc<dyn UiSink>;
         ctx.notification_queue
             .push(SystemNotification::UserMessage {
                 text: "see [Image #1] and [Image #2]".into(),
@@ -4134,9 +4218,18 @@ mod tests {
         let last = &results[1];
         assert_eq!(last.user_messages, ["see [Image #1] and [Image #2]"]);
         assert_eq!(last.user_images, [shot.as_str()]);
-        assert_eq!(last.user_message_images, [[shot.clone(), missing]]);
+        assert_eq!(last.user_message_images, [[shot.clone(), missing.clone()]]);
         let sources: Vec<&str> = last.attachments.iter().map(|a| a.source.as_str()).collect();
         assert_eq!(sources, [shot.as_str()]);
+        let warnings = probe.notices();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, NoticeKind::ToolWarning);
+        assert!(
+            warnings[0]
+                .1
+                .starts_with(&format!("Could not attach '{missing}'")),
+            "{warnings:?}"
+        );
         assert_eq!(last.output["system_notifications"][0]["images"], 1);
         let not_attached = last.output["system_notifications"][0]["images_not_attached"]
             .as_array()
@@ -4160,7 +4253,7 @@ mod tests {
     #[test]
     fn a_user_message_whose_images_all_fail_claims_none_attached() {
         let missing = temp_file("-no-user-images-", ".png").display().to_string();
-        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let mut ctx = vision_ctx(true);
         ctx.notification_queue
             .push(SystemNotification::UserMessage {
                 text: "see [Image #1]".into(),
@@ -4179,6 +4272,79 @@ mod tests {
         assert_eq!(
             last.output["notification_instruction"],
             "The user sent a message while you were working; read it before continuing.",
+        );
+    }
+
+    /// On a model without vision the line still reaches the model, but
+    /// none of its images do, and the notification claims none.
+    #[test]
+    fn a_user_message_on_a_model_without_vision_claims_no_images() {
+        let shot = temp_file("-blind-user-image-", ".png");
+        write_png(&shot, 2, 2);
+        let shot = shot.display().to_string();
+        let mut ctx = vision_ctx(false);
+        ctx.notification_queue
+            .push(SystemNotification::UserMessage {
+                text: "see [Image #1]".into(),
+                images: vec![shot.clone()],
+            });
+
+        let calls = vec![call("unknown_a", Some("id-1"))];
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+        let _ = fs::remove_file(&shot);
+
+        let last = &results[0];
+        assert!(last.attachments.is_empty());
+        assert!(last.user_images.is_empty());
+        assert_eq!(last.user_messages, ["see [Image #1]"]);
+        let entry = &last.output["system_notifications"][0];
+        assert!(entry.get("images").is_none(), "{}", last.output);
+        let not_attached = entry["images_not_attached"][0].as_str().unwrap();
+        assert!(not_attached.starts_with(&shot), "{}", last.output);
+        assert!(
+            not_attached.contains("does not accept images"),
+            "{}",
+            last.output
+        );
+    }
+
+    /// The user's images share the per-result cap with the tool's own:
+    /// those past what is left are not sent, and both the model and the
+    /// user are told which.
+    #[test]
+    fn a_user_message_past_the_results_image_cap_names_each_image_not_sent() {
+        let dir = temp_file("-user-image-cap-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.png");
+        write_png(&first, 2, 2);
+        let second = dir.join("second.png");
+        write_png(&second, 2, 2);
+        let (first, second) = (first.display().to_string(), second.display().to_string());
+        let mut ctx = vision_ctx(true);
+        let probe = Arc::new(NoticeProbe::default());
+        ctx.ui = Arc::clone(&probe) as Arc<dyn UiSink>;
+        let line = SystemNotification::UserMessage {
+            text: "[Image #1] then [Image #2]".into(),
+            images: vec![first.clone(), second.clone()],
+        };
+
+        let (values, attachments) = run_async(load_user_images(&ctx, &[line], 1));
+        let _ = fs::remove_dir_all(&dir);
+
+        let sources: Vec<&str> = attachments.iter().map(|a| a.source.as_str()).collect();
+        assert_eq!(sources, [first.as_str()]);
+        assert_eq!(values[0]["images"], 1);
+        let reason = format!("at most {MAX_ATTACHMENTS_PER_TOOL_RESULT} images per tool result");
+        assert_eq!(
+            values[0]["images_not_attached"],
+            json!([format!("{second}: {reason}")])
+        );
+        assert_eq!(
+            probe.notices(),
+            [(
+                NoticeKind::ToolWarning,
+                format!("Could not attach '{second}' to your message: {reason}")
+            )]
         );
     }
 
@@ -7497,6 +7663,65 @@ mod tests {
 
         assert_eq!(result.output["output"], json!("DONE"));
         assert_eq!(result.attachments, attachments);
+    }
+
+    /// A saved session keeps what the user sent mid-turn, so `.undo` after
+    /// a reload still gives it back; a result without any saves no trace.
+    #[test]
+    fn a_tool_results_user_fields_survive_a_serde_round_trip() {
+        let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"))
+            .with_attachments(vec![attachment("/tmp/a.png", "aGVsbG8=")]);
+        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_images = vec!["/tmp/a.png".into()];
+        result.user_message_images = vec![vec!["/tmp/a.png".into(), "/tmp/gone.png".into()]];
+
+        let saved = serde_json::to_value(&result).unwrap();
+        let loaded: ToolResult = serde_json::from_value(saved).unwrap();
+
+        assert_eq!(loaded.attachments, result.attachments);
+        assert_eq!(loaded.user_messages, result.user_messages);
+        assert_eq!(loaded.user_images, result.user_images);
+        assert_eq!(loaded.user_message_images, result.user_message_images);
+        let plain =
+            serde_json::to_value(ToolResult::new(call("t", Some("id-1")), json!("DONE"))).unwrap();
+        for field in ["user_messages", "user_images", "user_message_images"] {
+            assert!(plain.get(field).is_none(), "{plain}");
+        }
+    }
+
+    /// A user's image is labeled with the `[Image #N]` its line named it
+    /// by, skipping an image of the line that was left out.
+    #[test]
+    fn labeled_attachments_name_the_tool_call_or_the_users_placeholder() {
+        let mut result =
+            ToolResult::new(call("t", Some("id-1")), json!("DONE")).with_attachments(vec![
+                attachment("/tmp/tool.png", "dG9vbA=="),
+                attachment("/tmp/b.png", "Yg=="),
+                attachment("/tmp/c.png", "Yw=="),
+            ]);
+        result.user_messages = vec![
+            "[Image #1] is gone, see [Image #2]".into(),
+            "and [Image #1]".into(),
+        ];
+        result.user_message_images = vec![
+            vec!["/tmp/gone.png".into(), "/tmp/b.png".into()],
+            vec!["/tmp/c.png".into()],
+        ];
+        result.user_images = vec!["/tmp/b.png".into(), "/tmp/c.png".into()];
+
+        let labels: Vec<String> = result
+            .labeled_attachments("t")
+            .map(|(label, _)| label)
+            .collect();
+
+        assert_eq!(
+            labels,
+            [
+                "Image output from tool call t: /tmp/tool.png",
+                "Image #2 from the user's message sent mid-turn",
+                "Image #1 from the user's message sent mid-turn",
+            ]
+        );
     }
 
     #[test]

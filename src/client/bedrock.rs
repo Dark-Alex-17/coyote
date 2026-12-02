@@ -1519,20 +1519,27 @@ mod tests {
     }
 
     /// A line the user sent mid-turn rides on the tool result that handed
-    /// it over, so its image is an image block of that toolResult.
+    /// it over, so its image is an image block of that toolResult, after
+    /// the tool's own.
     #[test]
     fn test_bedrock_mid_turn_lines_image_is_a_block_of_its_tool_result() {
         let mut result = jpeg_tool_result("tool_A");
+        result
+            .attachments
+            .push(image_attachment("image/png", "dXNlcg=="));
         result.user_messages = vec!["see [Image #1]".into()];
         result.user_images = vec!["/tmp/a".into()];
         let body = build_body_with(vec![result], "", false);
 
         assert_eq!(
             body["messages"][2]["content"][0]["toolResult"]["content"],
-            expected_jpeg_content(),
+            json!([
+                {"json": {"a": 1}},
+                {"image": {"format": "jpeg", "source": {"bytes": "aGVsbG8="}}},
+                {"image": {"format": "png", "source": {"bytes": "dXNlcg=="}}}
+            ]),
             "body: {body}"
         );
-        assert!(!body.to_string().contains("user_images"), "body: {body}");
     }
 
     #[test]

@@ -671,23 +671,23 @@ fn openai_chat_tool_images_message(tool_results: &[ToolResult]) -> Option<Value>
     let parts: Vec<Value> = tool_results
         .iter()
         .flat_map(|tool_result| {
-            tool_result.attachments.iter().flat_map(move |attachment| {
-                [
-                    json!({
-                        "type": "text",
-                        "text": format!(
-                            "Image output from tool call {} ({}): {}",
-                            tool_result.call.id.as_deref().unwrap_or_default(),
-                            tool_result.call.name,
-                            attachment.source,
-                        ),
-                    }),
-                    json!({
-                        "type": "image_url",
-                        "image_url": { "url": attachment.to_data_url() },
-                    }),
-                ]
-            })
+            let call = format!(
+                "{} ({})",
+                tool_result.call.id.as_deref().unwrap_or_default(),
+                tool_result.call.name,
+            );
+            tool_result
+                .labeled_attachments(&call)
+                .flat_map(|(label, attachment)| {
+                    [
+                        json!({ "type": "text", "text": label }),
+                        json!({
+                            "type": "image_url",
+                            "image_url": { "url": attachment.to_data_url() },
+                        }),
+                    ]
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     if parts.is_empty() {
@@ -1404,21 +1404,27 @@ mod tests {
 
     /// Chat carries a mid-turn line's images, which ride on the tool
     /// result that handed the line over, in the user message after the
-    /// round's tool messages.
+    /// round's tool messages, after the tool's own and labeled as the
+    /// user's.
     #[test]
     fn chat_puts_a_mid_turn_lines_images_after_the_rounds_tool_messages() {
-        let mut result = chat_tool_result("call_A", vec![png("/tmp/shot.png")]);
+        let mut result =
+            chat_tool_result("call_A", vec![png("/tmp/tool.png"), png("/tmp/shot.png")]);
         result.user_messages = vec!["see [Image #1]".into()];
         result.user_images = vec!["/tmp/shot.png".into()];
+        result.user_message_images = vec![vec!["/tmp/shot.png".into()]];
         let body = build_chat_body(vec![result], false);
 
+        let mut images =
+            image_message_json(&[("call_A", "/tmp/tool.png"), ("call_A", "/tmp/shot.png")]);
+        images["content"][2]["text"] = json!("Image #1 from the user's message sent mid-turn");
         assert_eq!(
             body["messages"],
             json!([
                 { "role": "user", "content": "hello" },
                 { "role": "assistant", "tool_calls": [tool_call_json("call_A")] },
                 tool_message_json("call_A"),
-                image_message_json(&[("call_A", "/tmp/shot.png")]),
+                images,
             ]),
             "body: {body}"
         );
@@ -1604,11 +1610,15 @@ mod tests {
     }
 
     /// Responses carries a mid-turn line's image inline in the output of
-    /// the tool call that handed the line over.
+    /// the tool call that handed the line over, after the tool's own.
     #[test]
     fn responses_carries_a_mid_turn_lines_image_in_its_tool_output() {
+        let user_image = ImageAttachment {
+            data: "dXNlcg==".into(),
+            ..png("/tmp/a.png")
+        };
         let mut result = responses_tool_result("call_A", None, vec![])
-            .with_attachments(vec![png("/tmp/a.png")]);
+            .with_attachments(vec![png("/tmp/tool.png"), user_image]);
         result.user_messages = vec!["see [Image #1]".into()];
         result.user_images = vec!["/tmp/a.png".into()];
 
@@ -1621,10 +1631,10 @@ mod tests {
             json!([
                 { "type": "input_text", "text": "\"ok\"" },
                 { "type": "input_image", "image_url": "data:image/png;base64,aGVsbG8=" },
+                { "type": "input_image", "image_url": "data:image/png;base64,dXNlcg==" },
             ]),
             "body: {body}"
         );
-        assert!(!body.to_string().contains("user_images"), "body: {body}");
     }
 
     #[test]
