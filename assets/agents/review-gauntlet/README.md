@@ -87,6 +87,13 @@ those rules are *structure*:
   `NEEDS-HUMAN` without 🔴 passes but
   is surfaced under *Human attention required*; probe `INCONCLUSIVE` blocks
   with an environment note — it is never treated as PASS or FAIL.
+- **A degraded context sub-lane is visible, not silent**: when code-reviewer's
+  `Degraded lanes:` line (directly under its verdict line) names faulted aux
+  lanes (org-context, prior-art), an otherwise green code-review row reads
+  DEGRADED, an attention item names the lanes, and a
+  `GAUNTLET_DEGRADED: code-review (<lanes>)` line follows the `GAUNTLET:`
+  line. It does not block on its own and does not trigger a re-run; a
+  DEGRADED row is not green, so a re-review never settles it.
 - **The report header is one line per item**: everything above
   `## Full lane reports` renders one line per table row, bullet or note.
   Every value that is not a gate literal is folded through

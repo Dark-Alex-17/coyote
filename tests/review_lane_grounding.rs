@@ -15,6 +15,8 @@
 //! - code-reviewer keeps an unverified finding at its stated severity (only a
 //!   verifier refutation drops one), and the review gauntlet reads a
 //!   verification that failed as a whole as an incomplete review;
+//! - a faulted code-reviewer context lane (org-context, prior-art) reaches
+//!   the gauntlet as a DEGRADED code-review row, never a clean one;
 //! - code-reviewer's anchor gate marks findings that do not point at a change
 //!   of this diff and keeps them whole, a severity with no icon keeps its
 //!   stated level, and facts.py keeps generated files out of review;
@@ -1368,6 +1370,153 @@ fn completed_verification_keeps_verified_criticals_blocking() {
         "{gauntlet}"
     );
     assert_eq!(gauntlet["gauntlet_incomplete_line"], "", "{gauntlet}");
+}
+
+/// A faulted aux context lane never leaves a clean code-review row: render.py
+/// names it under the verdict line, and the gauntlet turns a green row into
+/// DEGRADED (not green, so a re-review never settles it) with a machine line,
+/// while a blocked row stays blocked and names the lanes.
+#[test]
+fn degraded_aux_lanes_reach_the_gauntlet() {
+    if !python_available() {
+        return;
+    }
+    let aux_fault = |agents: Value| {
+        let mut state = json!({"aux_failure": "LLM node failed: timed out"});
+        for (key, agent) in agents.as_object().unwrap() {
+            state[key] = agent.clone();
+        }
+        run_script("code-reviewer/scripts/aux_fault.py", &state)["aux_faulted"].clone()
+    };
+    let both = aux_fault(json!({"org_context_agent": "org-ctx", "prior_art_agent": "prior"}));
+    let none = aux_fault(json!({"org_context_agent": "", "prior_art_agent": ""}));
+    let verified = r#"[{"id":"f1","verdict":"VERIFIED","evidence":"line 10","note":""}]"#;
+    // (label, aux_faulted, critical finding, gauntlet verdict, code-review row, degraded lanes)
+    for (label, aux_faulted, with_critical, verdict, row, lanes) in [
+        (
+            "org-context faulted",
+            json!(["org-context"]),
+            false,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: org-context |",
+            "org-context",
+        ),
+        (
+            "aux_fault with both lanes configured",
+            both,
+            false,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: org-context, prior-art |",
+            "org-context, prior-art",
+        ),
+        (
+            "aux_fault with no lane configured",
+            none,
+            false,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: aux |",
+            "aux",
+        ),
+        (
+            "not a list",
+            json!("org-context"),
+            false,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: aux |",
+            "aux",
+        ),
+        (
+            "a non-str item",
+            json!(["org-context", 7]),
+            false,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: org-context, aux |",
+            "org-context, aux",
+        ),
+        (
+            "no faulted lane",
+            json!([]),
+            false,
+            "PASS",
+            "| code-review | GREEN | MERGE-READY |",
+            "",
+        ),
+        (
+            "faulted lane with a critical",
+            json!(["prior-art"]),
+            true,
+            "BLOCKED",
+            "| code-review | BLOCKED | 1 🔴 finding(s); degraded: prior-art |",
+            "prior-art",
+        ),
+    ] {
+        let mut state = json!({
+            "changed_files": ["internal/plan.go"],
+            "domain_reports": ["clean report. DOMAIN_REVIEW_COMPLETE"],
+            "findings": [],
+            "verifier_output": "[]",
+            "aux_faulted": aux_faulted
+        });
+        if with_critical {
+            state["findings"] = json!([critical("f1", "internal/plan.go", "10")]);
+            state["verifier_output"] = json!(verified);
+        }
+        let (_, report, gauntlet) = review_round(state);
+        let under_verdict = report.lines().nth(3).unwrap_or_default();
+        let text = gauntlet["gauntlet_report"].as_str().unwrap();
+        assert_eq!(gauntlet["gauntlet_verdict"], verdict, "{label}: {gauntlet}");
+        assert_eq!(code_review_row(&gauntlet), row, "{label}: {gauntlet}");
+        if lanes.is_empty() {
+            assert!(
+                !under_verdict.starts_with("Degraded lanes:"),
+                "{label}: {report}"
+            );
+            assert_eq!(
+                gauntlet["gauntlet_degraded_line"], "",
+                "{label}: {gauntlet}"
+            );
+            assert!(!text.contains("DEGRADED"), "{label}: {text}");
+        } else {
+            assert_eq!(
+                under_verdict,
+                format!(
+                    "Degraded lanes: {lanes} -- faulted; their context is missing from this review"
+                ),
+                "{label}: {report}"
+            );
+            assert_eq!(
+                gauntlet["gauntlet_degraded_line"],
+                format!("\nGAUNTLET_DEGRADED: code-review ({lanes})"),
+                "{label}: {gauntlet}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "- code-review: DEGRADED -- sub-lane(s) {lanes} faulted; their context is missing from this review"
+                )),
+                "{label}: {text}"
+            );
+        }
+    }
+}
+
+/// The gauntlet's reply carries the degraded machine line right after the
+/// incomplete line, and the state default keeps it empty when the gate never
+/// ran.
+#[test]
+fn gauntlet_reply_interpolates_the_degraded_line() {
+    let doc = agent_doc("review-gauntlet/graph.yaml");
+    let output = doc["nodes"]["done"]["output"].as_str().unwrap();
+    assert!(
+        output.starts_with(
+            "GAUNTLET: {{gauntlet_verdict}}{{gauntlet_incomplete_line}}{{gauntlet_degraded_line}}\n"
+        ),
+        "{output}"
+    );
+    assert_eq!(
+        doc["initial_state"]["gauntlet_degraded_line"].as_str(),
+        Some(""),
+        "the reply must not render a raw placeholder when the gate never ran"
+    );
 }
 
 /// A git repository with a base commit and a head commit, the shape a PR

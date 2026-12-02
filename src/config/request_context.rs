@@ -30997,8 +30997,8 @@ print(json.dumps({
         );
         assert!(
             done.output
-                .contains("{{gauntlet_incomplete_line}}\n\n{{gauntlet_report}}"),
-            "the report must follow the incomplete line after one blank line: {}",
+                .contains("{{gauntlet_degraded_line}}\n\n{{gauntlet_report}}"),
+            "the report must follow the machine lines after one blank line: {}",
             done.output
         );
         assert_eq!(

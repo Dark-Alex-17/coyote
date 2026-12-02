@@ -44,6 +44,12 @@ re-reads, no judgment. The gate's hard rules:
     `nothing reviewed:` (only generated or binary files changed) blocks as
     a plain blocker, not a fault: a re-run reviews nothing either;
   - NEEDS-HUMAN without 🔴 passes but is surfaced as attention required;
+  - a code-review report whose line directly under its first verdict line
+    names faulted context sub-lanes (render.py's `Degraded lanes:` line)
+    turns an otherwise green row into DEGRADED and emits the
+    GAUNTLET_DEGRADED: machine line; it never blocks on its own, a BLOCKED
+    row names the lanes in its detail, and a DEGRADED row is not green in
+    the round record, so a later re-review never settles it;
   - probe INCONCLUSIVE blocks with an ENVIRONMENT note — it is never
     treated as PASS or FAIL (fix the environment per the plan's local-run
     recipe, then re-run);
@@ -158,6 +164,27 @@ def adversary_degraded(report):
             nxt = lines[i + 1] if i + 1 < len(lines) else ""
             return bool(ADVERSARY_DEGRADED_HEADER.match(nxt))
     return False
+
+
+# CONTRACT: code-reviewer/render.py emits this line.
+DEGRADED_LANES_LINE = re.compile(
+    r"Degraded lanes: (.+) -- faulted; their context is missing from this review"
+)
+
+
+def code_review_degraded(report):
+    """The sub-lane names on code-reviewer's `Degraded lanes:` line, read only
+    directly under the first verdict line (render.py emits it there, before
+    any model-written text), or [] when that line is absent. Split on `\\n`
+    only, the boundary render.py joins on, so another line-boundary character
+    inside the verdict reason cannot move the anchor."""
+    lines = [ln[:-1] if ln.endswith("\r") else ln for ln in report.split("\n")]
+    for i, ln in enumerate(lines):
+        if ln.startswith("**Verdict: "):
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            m = DEGRADED_LANES_LINE.fullmatch(nxt)
+            return [n.strip() for n in m.group(1).split(",") if n.strip()] if m else []
+    return []
 
 
 def selection_lines(summary):
@@ -372,6 +399,7 @@ def main():
     # when the finalize check never finished.
     incomplete_detail = {}
     malformed = set()
+    degraded_line = ""
     lane_attempts = state.get("lane_attempts")
     if not isinstance(lane_attempts, dict):
         lane_attempts = {}
@@ -540,6 +568,20 @@ def main():
                 "a missing verdict is never a pass"
             )
             record("code-review", "BLOCKED", "missing verdict sentinel")
+        degraded = code_review_degraded(cr)
+        if degraded:
+            names = one_line(", ".join(degraded))
+            status, detail = rows["code-review"]
+            record(
+                "code-review",
+                "DEGRADED" if status in GREEN_ROWS else status,
+                f"{detail}; degraded: {names}",
+            )
+            attention.append(
+                f"code-review: DEGRADED -- sub-lane(s) {names} faulted; their context is "
+                "missing from this review"
+            )
+            degraded_line = f"\nGAUNTLET_DEGRADED: code-review ({names})"
 
     # --- adversary --------------------------------------------------------
     adv = lane_report("adversary_results")
@@ -804,6 +846,7 @@ def main():
                 "gauntlet_verdict": verdict,
                 "gauntlet_report": md,
                 "gauntlet_incomplete_line": incomplete_line,
+                "gauntlet_degraded_line": degraded_line,
             }
         )
     )
@@ -821,6 +864,7 @@ except Exception as e:  # noqa: BLE001 — the gate must never crash into a sile
                 "gauntlet_verdict": "BLOCKED",
                 "gauntlet_report": f"verdict gate error: {error} \u2014 treat as a failed gate, not a pass.",
                 "gauntlet_incomplete_line": "\nGAUNTLET_REVIEW_INCOMPLETE: pipeline",
+                "gauntlet_degraded_line": "",
             }
         )
     )

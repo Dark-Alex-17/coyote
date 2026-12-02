@@ -91,6 +91,7 @@ initial_state:
   org_context_notes: ''
   prior_art_notes: ''
   aux_note: ''
+  aux_faulted: []
   downstream_notes: ''
   walkthrough: ''
   changes_rows: []
@@ -381,6 +382,11 @@ nodes:
       A lane whose trigger does not match, whose agent name is empty, or whose agent
       fails: skip it and say why in `aux_note` (one line each). Never invent lane
       content; empty results are valid results.
+
+      `aux_faulted` lists each lane ("org-context", "prior-art") whose agent you spawned
+      but that failed or returned no usable answer. A lane skipped because its trigger
+      did not match or its agent name is empty is not a fault; with no faulted lane it
+      is `[]`. The report shows every listed lane as degraded.
     prompt: |
       Change facts:
       - files: {{changed_files}}
@@ -400,7 +406,12 @@ nodes:
           type: string
         aux_note:
           type: string
-      required: [org_context_notes, prior_art_notes, aux_note]
+        aux_faulted:
+          type: array
+          items:
+            type: string
+            enum: [org-context, prior-art]
+      required: [org_context_notes, prior_art_notes, aux_note, aux_faulted]
     max_iterations: 10
     max_attempts: 2
     timeout: 3600
@@ -412,7 +423,7 @@ nodes:
   aux_fault:
     id: aux_fault
     type: script
-    description: Fail-closed marker for dead aux context lanes (reached only via aux_lanes' fallback) — records the failure as a PIPELINE-FAULT in aux_note, which synthesize surfaces as a lane skip. Aux lanes are enrichment; the degradation is visible but never blocks.
+    description: Fail-closed marker for dead aux context lanes (reached only via aux_lanes' fallback) -- records the failure as a PIPELINE-FAULT in aux_note, which synthesize surfaces as a lane skip, and lists the configured lanes in aux_faulted, which the report and the review gauntlet show as degraded. Aux lanes are enrichment; the degradation never blocks this graph's verdict.
     script: scripts/aux_fault.py
     timeout: 30
     next: synthesize
