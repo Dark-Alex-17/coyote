@@ -12,7 +12,9 @@
 
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
-use crate::mesh::lock::{ExistingInstanceLock, InstanceLock};
+use crate::mesh::lock::{
+    ExistingInstanceLock, InstanceLock, LockFileFailure, LockFileMode, LockWaitKind, open_and_lock,
+};
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
@@ -27,7 +29,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -1276,20 +1278,13 @@ impl EnvoySessions {
             })?;
         }
         let path = self.index_path().with_added_extension("lock");
-        let mut open = OpenOptions::new();
-        open.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open.mode(0o600);
-        }
-        let file = open.open(&path).map_err(|source| EnvoyMemoryError::Lock {
-            path: path.clone(),
-            source,
-        })?;
-        file.lock()
-            .map_err(|source| EnvoyMemoryError::Lock { path, source })?;
-        Ok(file)
+        open_and_lock(&path, LockFileMode::OwnerOnly, LockWaitKind::Blocking).map_err(|failure| {
+            let source = match failure {
+                LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
+                LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
+            };
+            EnvoyMemoryError::Lock { path, source }
+        })
     }
 
     fn read_index(&self) -> Result<EnvoySessionIndex, EnvoyMemoryError> {
@@ -1841,6 +1836,88 @@ mod tests {
             let path = store.dir().join(file);
             assert_eq!(mode_of(&path), 0o600, "{}", path.display());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_index_lock_file_is_owner_only_under_any_umask() {
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("envoy-sessions-lock-mode");
+        let store = store(&tmp, &enabled());
+
+        drop(store.file_lock().unwrap());
+
+        assert_eq!(
+            mode_of(&store.index_path().with_added_extension("lock")),
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_index_lock_follows_a_symlinked_lock_file() {
+        let tmp = TempDir::new("envoy-sessions-lock-symlink");
+        let store = store(&tmp, &enabled());
+        let lock_path = store.index_path().with_added_extension("lock");
+        let target = tmp.path.join("elsewhere.lock");
+        drop(store.file_lock().unwrap());
+        fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        drop(store.file_lock().unwrap());
+
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn the_index_lock_waits_for_its_holder() {
+        let tmp = TempDir::new("envoy-sessions-lock-wait");
+        let store = std::sync::Arc::new(store(&tmp, &enabled()));
+        drop(store.file_lock().unwrap());
+        let held = crate::mesh::jsonl::lock_waits::hold_file_lock(&store.index_path());
+
+        let (sent, taken) = std::sync::mpsc::channel();
+        let taker = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || sent.send(store.file_lock().map(drop)).unwrap()
+        });
+        let early = taken.recv_timeout(Duration::from_millis(500));
+        drop(held);
+        let late = taken.recv_timeout(Duration::from_secs(10));
+        taker.join().unwrap();
+
+        assert!(early.is_err(), "taken while held: {early:?}");
+        late.expect("taken once the holder lets go").unwrap();
+    }
+
+    #[test]
+    fn index_lock_failures_name_the_directory_or_the_lock() {
+        let tmp = TempDir::new("envoy-sessions-lock-failures");
+        let store = store(&tmp, &enabled());
+        fs::create_dir_all(store.dir().parent().unwrap()).unwrap();
+        fs::write(store.dir(), "").unwrap();
+        let err = store.file_lock().unwrap_err();
+        assert!(
+            matches!(&err, EnvoyMemoryError::Io { path, .. } if path == store.dir()),
+            "{err:?}"
+        );
+
+        fs::remove_file(store.dir()).unwrap();
+        let lock_path = store.index_path().with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+        let err = store.file_lock().unwrap_err();
+        assert!(
+            matches!(&err, EnvoyMemoryError::Lock { path, .. } if *path == lock_path),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().starts_with(&format!(
+                "Failed to lock mesh envoy memory lock '{}': ",
+                lock_path.display()
+            )),
+            "{err}"
+        );
     }
 
     #[test]

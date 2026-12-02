@@ -1452,7 +1452,10 @@ mod tests {
         fs::create_dir_all(store.path().parent().unwrap()).unwrap();
         fs::write(store.path(), "not json\n").unwrap();
         let store = std::sync::Arc::new(store);
+        let lock_path = store.path().with_added_extension("lock");
         let held = lock_waits::hold_file_lock(store.path());
+        let since = lock_waits::arrivals_on(&lock_path);
+        let (sent, checked) = std::sync::mpsc::channel();
         let checker = std::thread::spawn({
             let store = std::sync::Arc::clone(&store);
             move || {
@@ -1460,14 +1463,21 @@ mod tests {
                     identity: &destination,
                     destination: &destination,
                 };
-                store.consume(&peer, "docs/a.md", t_epoch(1_000))
+                sent.send(store.consume(&peer, "docs/a.md", t_epoch(1_000)))
+                    .unwrap();
             }
         });
 
-        std::thread::sleep(Duration::from_millis(500));
-        let waiting = !checker.is_finished();
+        lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
+        let early = checked.recv_timeout(Duration::from_millis(300));
+        let waiting = early.is_err();
         drop(held);
-        let err = checker.join().unwrap().unwrap_err().to_string();
+        let err = early
+            .or_else(|_| checked.recv_timeout(Duration::from_secs(10)))
+            .expect("the check returns once the holder lets go")
+            .unwrap_err()
+            .to_string();
+        checker.join().unwrap();
 
         assert!(waiting, "{err}");
         assert!(err.contains("no readable `version` field"), "{err}");

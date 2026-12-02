@@ -1312,16 +1312,25 @@ mod tests {
         let cache = std::sync::Arc::new(KnockCache::new(&tmp.path, 24));
         fs::create_dir_all(cache.path().parent().unwrap()).unwrap();
         fs::write(cache.path(), "not json\n").unwrap();
+        let lock_path = cache.path().with_added_extension("lock");
         let held = lock_waits::hold_file_lock(cache.path());
+        let since = lock_waits::arrivals_on(&lock_path);
+        let (sent, pruned) = std::sync::mpsc::channel();
         let pruner = std::thread::spawn({
             let cache = std::sync::Arc::clone(&cache);
-            move || cache.prune(t_epoch(1_000))
+            move || sent.send(cache.prune(t_epoch(1_000))).unwrap()
         });
 
-        std::thread::sleep(Duration::from_millis(500));
-        let waiting = !pruner.is_finished();
+        lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
+        let early = pruned.recv_timeout(Duration::from_millis(300));
+        let waiting = early.is_err();
         drop(held);
-        let err = pruner.join().unwrap().unwrap_err().to_string();
+        let err = early
+            .or_else(|_| pruned.recv_timeout(Duration::from_secs(10)))
+            .expect("the prune returns once the holder lets go")
+            .unwrap_err()
+            .to_string();
+        pruner.join().unwrap();
 
         assert!(waiting, "{err}");
         assert!(err.contains("no readable `version` field"), "{err}");
