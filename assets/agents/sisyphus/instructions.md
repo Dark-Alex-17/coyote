@@ -386,8 +386,8 @@ Settled lanes: <on re-review rounds ONLY: bare lane names, comma-separated, e.g.
 immediately-prior round was green (code-review PASS with 0 criticals, adversary CONFORMS, security
 PASS, probe PASS), NEVER a lane that reported findings; omit on the first round (ignored unless `Re-review delta:` is also given)>
 Local-run recipe / usage suites: <from the plan — enables the probe lane; omit when none>"
---variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
-<— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+--variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
+<- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line); never guess, and pass "[]" when none apply>
 ```
 
 `debris_exclude` is the repo-relative directory holding the run's own planning files (the plan
@@ -541,8 +541,8 @@ DIFF: run get_diff (or --base <ref>), or: <paste diff>
 
 PLAN — acceptance criteria to check against:
 <paste the task/step spec + acceptance criteria VERBATIM — not a summary>"
---variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
-<— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+--variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
+<- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line); never guess, and pass "[]" when none apply>
 ```
 
 Same trust boundary as the gauntlet spawn: verification commands are declared via `--variables`,

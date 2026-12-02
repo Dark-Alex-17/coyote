@@ -140,6 +140,25 @@ fn architect_prompt_pins_debris_rules() {
     );
 }
 
+/// Round-tier review spawns declare the build command and the coder's targeted
+/// and impacted commands; the full suite runs once, at the final tier.
+#[test]
+fn round_tier_review_spawns_declare_the_tier_line_commands() {
+    for rel in ["architect/instructions.md", "sisyphus/instructions.md"] {
+        let text = agent_file(rel);
+        assert_eq!(
+            text.matches("then declare the Tier-line commands, not the full suite")
+                .count(),
+            2,
+            "{rel}: both round-tier review templates must declare the Tier-line commands"
+        );
+        assert!(
+            !text.contains("cargo test --all"),
+            "{rel} still declares the full suite in a round-tier example"
+        );
+    }
+}
+
 /// The run-closing hygiene pass is only sound when every sweep and the lint
 /// diff the same run base: the acceptance text has the architect resolve
 /// `$base` ONCE from merge-base and STOP when it is empty (an empty base makes

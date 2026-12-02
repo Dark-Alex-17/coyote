@@ -503,8 +503,8 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
      Forced lanes: adversary<, probe — add probe when the task changed consumer-facing surface and the plan carries a local-run recipe>
      Plan / acceptance criteria: <the task's acceptance criteria, pasted verbatim>
      Local-run recipe / usage suites: <from the plan, when present>"
-     --variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
-     <— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+     --variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
+     <- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line, carried in Sisyphus's report); never guess, and pass "[]" when none apply>
      ```
 
      `debris_exclude` takes the same `<plans rel>` the run-closing hygiene pass computes for its
@@ -581,8 +581,8 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
      <paste the task index.md body + the relevant PLAN-<slug>.md section VERBATIM>
      <paste the plan's ## Quality bar section VERBATIM — recorded dropped practices are
      conformance facts, not divergences>"
-     --variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
-     <— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+     --variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
+     <- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line, carried in Sisyphus's report); never guess, and pass "[]" when none apply>
      ```
 
      Same trust boundary as the gauntlet spawn: verification commands are declared via
