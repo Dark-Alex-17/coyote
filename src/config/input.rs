@@ -1227,17 +1227,22 @@ fn limit_outgoing_images(messages: &mut [Message], model: &Model, current_user: 
             }
             MessageContent::ToolCalls(tool_calls) => {
                 for result in tool_calls.tool_results.iter_mut() {
-                    let total = result.attachments.len();
-                    result.attachments.retain(|_| budget.admit());
-                    let dropped = total - result.attachments.len();
-                    if dropped > 0 {
-                        result.output = json!({
-                            "result": result.output.take(),
-                            "images_omitted": format!(
-                                "{dropped} image(s) from this tool were omitted: {reason}"
-                            ),
-                        });
+                    let (tool_dropped, user_dropped) = result.retain_attachments(|| budget.admit());
+                    if tool_dropped + user_dropped == 0 {
+                        continue;
                     }
+                    let mut output = json!({ "result": result.output.take() });
+                    if tool_dropped > 0 {
+                        output["images_omitted"] = json!(format!(
+                            "{tool_dropped} image(s) from this tool were omitted: {reason}"
+                        ));
+                    }
+                    if user_dropped > 0 {
+                        output["user_images_omitted"] = json!(format!(
+                            "{user_dropped} image(s) from the user's message were omitted: {reason}"
+                        ));
+                    }
+                    result.output = output;
                 }
             }
             _ => {}
@@ -2952,6 +2957,88 @@ mod tests {
         );
         assert_eq!(as_json(&messages[3..]), as_json(&stored[3..]));
         assert_eq!(messages.iter().map(image_count).sum::<usize>(), 15);
+    }
+
+    /// A tool result holding two tool images and then the three images of
+    /// a line the user sent mid-turn.
+    fn tool_and_user_images() -> MessageContentToolCalls {
+        let user_paths: Vec<String> = (1..=3).map(|n| format!("/tmp/user-{n}.png")).collect();
+        let mut result = ToolResult::new(
+            ToolCall::new("fs_read".into(), json!({}), Some("t".into())),
+            json!("read"),
+        )
+        .with_attachments(
+            ["/tmp/tool-1.png", "/tmp/tool-2.png"]
+                .into_iter()
+                .chain(user_paths.iter().map(String::as_str))
+                .map(|source| attachment(source, 8))
+                .collect(),
+        );
+        result.user_messages = vec!["see [Image #1], [Image #2] and [Image #3]".into()];
+        result.user_message_images = vec![user_paths.clone()];
+        result.user_images = user_paths;
+        MessageContentToolCalls::new(vec![result], String::new())
+    }
+
+    fn labels(result: &ToolResult) -> Vec<String> {
+        result
+            .labeled_attachments("t")
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    #[test]
+    fn limit_outgoing_images_keeps_the_users_image_numbers_as_the_cut_reaches_them() {
+        let mut messages = vec![
+            user_images(8, 8),
+            tool_message(tool_and_user_images()),
+            user_images(11, 8),
+            text_message("and now?"),
+        ];
+
+        limit_outgoing_images(&mut messages, &model_with_vision(true), Some(3));
+
+        let result = &tool_results(&messages[1])[0];
+        assert_eq!(
+            labels(result),
+            [
+                "Image #1 from the user's message sent mid-turn",
+                "Image #2 from the user's message sent mid-turn",
+                "Image #3 from the user's message sent mid-turn",
+            ]
+        );
+        assert_eq!(result.user_images.len(), 3);
+        assert_eq!(
+            result.output,
+            json!({
+                "result": "read",
+                "images_omitted": format!("2 image(s) from this tool were omitted: {OVER_BUDGET_NOTE}"),
+            })
+        );
+
+        let mut messages = vec![
+            user_images(6, 8),
+            tool_message(tool_and_user_images()),
+            user_images(12, 8),
+            text_message("and now?"),
+        ];
+
+        limit_outgoing_images(&mut messages, &model_with_vision(true), Some(3));
+
+        let result = &tool_results(&messages[1])[0];
+        assert_eq!(
+            labels(result),
+            ["Image #3 from the user's message sent mid-turn"]
+        );
+        assert_eq!(result.user_images, ["/tmp/user-3.png"]);
+        assert_eq!(
+            result.output,
+            json!({
+                "result": "read",
+                "images_omitted": format!("2 image(s) from this tool were omitted: {OVER_BUDGET_NOTE}"),
+                "user_images_omitted": format!("2 image(s) from the user's message were omitted: {OVER_BUDGET_NOTE}"),
+            })
+        );
     }
 
     /// `n` user turns carrying one image each, then a text-only current turn.

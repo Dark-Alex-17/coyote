@@ -741,6 +741,23 @@ impl ToolResult {
         tool.chain(user)
     }
 
+    /// Keeps the attachments `admit` accepts, asked once per attachment in
+    /// order, and drops the user's dropped images from `user_images` too so
+    /// they stay the trailing attachments. Returns how many of the tool's
+    /// and how many of the user's images were dropped.
+    pub fn retain_attachments(&mut self, mut admit: impl FnMut() -> bool) -> (usize, usize) {
+        let keep: Vec<bool> = self.attachments.iter().map(|_| admit()).collect();
+        let tool_images = keep.len().saturating_sub(self.user_images.len());
+        let (tool_keep, user_keep) = keep.split_at(tool_images);
+        let dropped = |keep: &[bool]| keep.iter().filter(|kept| !**kept).count();
+        let (tool_dropped, user_dropped) = (dropped(tool_keep), dropped(user_keep));
+        let mut kept = keep.iter();
+        self.attachments.retain(|_| kept.next() == Some(&true));
+        let mut kept = user_keep.iter();
+        self.user_images.retain(|_| kept.next() == Some(&true));
+        (tool_dropped, user_dropped)
+    }
+
     /// The `[Image #N]` each of `user_images` was sent as, found by walking
     /// the lines' placeholders in the order their images were loaded,
     /// past any image that was left out.
