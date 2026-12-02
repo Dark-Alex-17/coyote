@@ -22,7 +22,9 @@ again.
 A lazy run takes the same claim, so two callers never run the same command
 at the same base at once while the claim's status can be read; one that
 finds the claim held by a job that has ended moves it aside and claims the
-key once more, and runs unclaimed only when that fails. A job is alive while
+key once more, waiting out another caller's takeover of it, and runs
+unclaimed only when the claim stays unreadable or the takeover unfinished for
+CLAIM_WAIT_SECS. A job is alive while
 its pid exists and its heartbeat is under STALE_SECS old, so a reused pid
 does not keep a dead job alive.
 Where the platform has no process groups (Windows) no job is started: start
@@ -72,6 +74,7 @@ HEARTBEAT_SECS = 10
 STALE_SECS = 300
 CLAIM_GRACE_SECS = 60
 AWAIT_POLL_SECS = 2
+CLAIM_WAIT_SECS = 5
 CHAIN = 50
 LIVE = ("claimed", "running")
 KILLED_ERROR = "the job process is gone and left no record"
@@ -748,17 +751,21 @@ def move_aside_ended_claim(root, key):
     The status is read again under a `<key>.takeover` lock directory: a claim
     is only ever replaced by the holder of that lock, so it cannot move aside
     a claim another caller has just taken. A claim whose status cannot be
-    read is left in place, since its owner may not have written it yet."""
+    read is left in place, since its owner may not have written it yet.
+
+    Returns "moved", "busy" when another caller holds the lock, or "left"."""
     directory = job_dir(root, key)
     lock = f"{directory}.takeover"
     try:
         os.mkdir(lock)
+    except FileExistsError:
+        return "busy"
     except OSError:
-        return
+        return "left"
     try:
         status = read_status(root, key)
         if status is None or job_alive(status):
-            return
+            return "left"
         if status.get("state") in LIVE:
             mark_killed(root, key, status)
         aside = tempfile.mkdtemp(prefix=f".{key}-ended-", dir=os.path.dirname(directory))
@@ -766,8 +773,9 @@ def move_aside_ended_claim(root, key):
             os.rename(directory, os.path.join(aside, key))
         finally:
             shutil.rmtree(aside, ignore_errors=True)
+        return "moved"
     except OSError:
-        pass
+        return "left"
     finally:
         os.rmdir(lock)
 
@@ -776,17 +784,21 @@ def run_foreground(root, base, cmd, timeout, mode):
     """A lazy run at `base`: the record when one exists, else a run under the job claim of its key.
 
     A live job holding the claim is awaited until `timeout` instead; the
-    claim of a job that has ended is moved aside and taken once more. The run
-    goes unclaimed, in its own worktree, only when the claim's status cannot
-    be read or that second try loses to a job that has ended too."""
+    claim of a job that has ended is moved aside, by this caller or by
+    another one holding the takeover lock, and taken once more. The run goes
+    unclaimed, in its own worktree, only when the claim stays held for
+    CLAIM_WAIT_SECS (since the last await) without a readable status or a
+    finished takeover."""
     key = record_key(base, rel_dir(root), cmd)
     record, _ = find_record(root, key)
     if record:
         return {"record": record}
     directory = job_dir(root, key)
     make_private_subdir(root, "jobs")
+    until = time.time() + (timeout or 3600)
+    deadline = time.monotonic() + CLAIM_WAIT_SECS
     claimed = False
-    for attempt in range(2):
+    while time.monotonic() < deadline:
         try:
             os.mkdir(directory)
             claimed = True
@@ -794,19 +806,17 @@ def run_foreground(root, base, cmd, timeout, mode):
         except FileExistsError:
             pass
         status = read_status(root, key)
-        # The winner writes its status just after its mkdir.
-        settle = time.monotonic() + 5
-        while status is None and time.monotonic() < settle:
-            time.sleep(0.05)
-            status = read_status(root, key)
         if status is not None and job_alive(status):
-            code, out = await_record(root, key, time.time() + (timeout or 3600))
+            code, out = await_record(root, key, until)
             if code == 0:
                 return {"record": out["record"]}
             if code == 4:
                 return {"state": "timed_out", "error": "another run of this command at the base was still running"}
-        if attempt == 0:
-            move_aside_ended_claim(root, key)
+            deadline = time.monotonic() + CLAIM_WAIT_SECS
+            continue
+        # An unreadable status is a winner that has not written it yet, just after its mkdir.
+        if status is None or move_aside_ended_claim(root, key) != "moved":
+            time.sleep(0.05)
     work = tempfile.mkdtemp(prefix="coyote-base-run-")
     try:
         if not claimed:
