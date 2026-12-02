@@ -1650,16 +1650,20 @@ fn open_saved_node(harness: &mut Harness, calls: usize) {
     open_with_entries(harness, "sess_5d6e", "planner", entries);
 }
 
-/// Whether a whole thread shows the folded line of each of `calls` calls
-/// under the node, or none of them; either way no call's output shows.
-fn node_shows(thread: &str, calls: usize) -> Option<bool> {
+/// Whether the thread on show draws the folded line of each of `calls`
+/// calls under the node, or none of them; either way no call's output
+/// shows anywhere in it. The lines are counted on the top frame alone,
+/// where the node row is drawn whole, as pages may overlap.
+fn node_shows(harness: &mut Harness, calls: usize) -> Option<bool> {
+    let thread = whole_thread(harness);
     let output = (0..calls).any(|n| thread.contains(&format!("node-out-{n}")));
-    let call_lines = thread
+    let call_lines = harness
+        .draw()
         .matches(&format!("{}execute_command(", cells::COLLAPSED_ARROW))
         .count();
     match (output, call_lines) {
         (false, 0) => Some(false),
-        (false, lines) if lines >= calls => Some(true),
+        (false, lines) if lines == calls => Some(true),
         _ => None,
     }
 }
@@ -1679,7 +1683,7 @@ fn node_state(harness: &mut Harness, calls: usize) -> bool {
         .unwrap_or_else(|| panic!("no node row: {thread}"));
     assert!(header.contains(&count), "{thread}");
     let open = header.contains(cells::EXPANDED_ARROW.trim_end());
-    assert_eq!(node_shows(&thread, calls), Some(open), "{thread}");
+    assert_eq!(node_shows(harness, calls), Some(open), "{thread}");
     open
 }
 
@@ -1690,12 +1694,9 @@ fn node_state(harness: &mut Harness, calls: usize) -> bool {
 fn assert_every_gesture_folds_the_node(harness: &mut Harness, calls: usize) {
     let start = node_state(harness, calls);
     let assert_open = |harness: &mut Harness, open: bool, after: &str| {
+        let shows = node_shows(harness, calls);
         let thread = whole_thread(harness);
-        assert_eq!(
-            node_shows(&thread, calls),
-            Some(open),
-            "after {after}: {thread}"
-        );
+        assert_eq!(shows, Some(open), "after {after}: {thread}");
     };
     for key in [KeyCode::Down, KeyCode::Up] {
         harness
@@ -1910,6 +1911,7 @@ fn a_node_row_whose_calls_share_an_id_gets_each_saved_output() {
             result: Ok(vec![saved("first-saved-out"), saved("second-saved-out")]),
         });
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+        // The first step focuses the node row, each next one a call to open.
         harness.app.handle_key(down);
         for _ in 0..2 {
             harness.app.handle_key(down);
@@ -2133,10 +2135,9 @@ fn child_calls(harness: &mut Harness, node: Option<&str>, calls: &[(&str, Value)
 }
 
 /// A child's tool rows, top-level or under a graph node, live or read
-/// back from its saved session, fold behind the header the main view
-/// gives the same call: the command cut to one line, the patch's path,
-/// and none of their output until opened. No tool argument is redacted
-/// in the main view, so the thread shows the same text, not less.
+/// back from its saved session, fold behind exactly the header text the
+/// main view gives the same call, and show none of their output until
+/// opened. Neither view redacts tool arguments.
 #[test]
 #[serial]
 fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
@@ -2182,5 +2183,69 @@ fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
             assert_eq!(recorded.matches(&folded).count(), 1, "{header}: {recorded}");
         }
         assert!(!recorded.contains("PATCH-DIFF"), "{recorded}");
+    });
+}
+
+/// A finished graph child's thread, read back from its saved session,
+/// draws each call under its node row behind the main view's header for
+/// the same call, with no output until the fold gestures open one.
+#[test]
+#[serial]
+fn a_finished_graph_childs_read_back_node_calls_take_the_main_views_headers() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-thread-finished-node-headers");
+        let mut ctx = chat_ctx();
+        ctx.child_session_root = Some(Arc::new(ChildSessionRoot::Proc { pid: 1, start: 46 }));
+        let tasks = supervisor();
+        tasks.write().register(finished_agent(AGENT)).unwrap();
+        ctx.supervisor = Some(Arc::clone(&tasks));
+        let mut harness = Harness::for_ctx(&ctx);
+        harness.app.sync_from_ctx(&mut ctx);
+        started(&mut harness);
+        let calls = summary_calls();
+        let headers = main_view_headers(&mut harness, &calls);
+
+        child_node(&mut harness, "plan", ChildNodeState::Started);
+        child_calls(&mut harness, Some("plan"), &calls);
+        child_node(
+            &mut harness,
+            "plan",
+            ChildNodeState::Completed {
+                duration_ms: Some(10),
+                route: None,
+            },
+        );
+        harness.app.handle_msg(UiMsg::AgentFinished {
+            agent_id: AGENT.to_string(),
+            outcome: AgentOutcome::Completed,
+        });
+        let entries = calls
+            .iter()
+            .enumerate()
+            .map(|(n, (name, args))| ChildEntry::Tool {
+                call_id: format!("call-plan-{n}"),
+                name: name.to_string(),
+                args: args.to_string(),
+                output: "PATCH-DIFF\n".to_string(),
+            })
+            .collect();
+        open_with_entries(&mut harness, "sess_5d6e", "planner", entries);
+        let thread = harness.draw();
+        assert!(thread.contains("node plan"), "{thread}");
+        for header in &headers {
+            let folded = format!("{}{header}", cells::COLLAPSED_ARROW);
+            assert_eq!(thread.matches(&folded).count(), 1, "{header}: {thread}");
+        }
+        assert!(!thread.contains("PATCH-DIFF"), "{thread}");
+
+        // The first step focuses the node row, the second its first call.
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL);
+        harness.app.handle_key(down);
+        harness.app.handle_key(down);
+        harness.press(KeyCode::Enter);
+        let thread = harness.draw();
+        let open = format!("{}{}", cells::EXPANDED_ARROW, headers[0]);
+        assert!(thread.contains(&open), "{thread}");
+        assert_eq!(thread.matches("PATCH-DIFF").count(), 1, "{thread}");
     });
 }
