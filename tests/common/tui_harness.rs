@@ -2128,16 +2128,51 @@ pub fn start_session(pty: &mut Pty, name: &str) {
     pty.read_for(Duration::from_millis(400));
 }
 
-/// The composer takes a command again: `.info` renders its table.
+/// The UI is idle again and its composer takes keys: a draft no earlier
+/// call typed shows up, and Ctrl+U clears it off the composer row again.
+/// The offset is read just before the keys go out, never earlier than
+/// `after`, so a late repaint of an earlier frame cannot pass for the
+/// draft. Callers time how long a turn held the UI by when this returns,
+/// hence the wait for no busy status row first. An editor that emptied
+/// the line can leave the composer without its placeholder, so neither
+/// wait looks for it.
 pub fn assert_composer_takes_keys(pty: &mut Pty, after: usize, what: &str) {
-    pty.send(b".info\r").unwrap();
+    static DRAFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let deadline = Instant::now() + PTY_DEADLINE;
+    loop {
+        let frame = repainted_in_place(pty);
+        if !frame.contains("Esc to interrupt") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a turn was still running {PTY_DEADLINE:?} after {what}:\n{frame}"
+        );
+    }
+    let draft = format!(
+        "composerdraft{}",
+        DRAFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let typed_at = pty.raw().len().max(after);
+    pty.send(draft.as_bytes()).unwrap();
     wait_for_painted_after(
         pty,
-        "log_path",
-        after,
+        &draft,
+        typed_at,
         &format!("keys were not handled after {what}"),
     );
-    pty.read_for(Duration::from_millis(300));
+    pty.send(b"\x15").unwrap();
+    let deadline = Instant::now() + PTY_DEADLINE;
+    loop {
+        let frame = repainted_in_place(pty);
+        if !composer_row(&frame).contains(&draft) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Ctrl+U did not clear the draft typed after {what}:\n{frame}"
+        );
+    }
 }
 
 /// The composer takes a fresh line: a `!echo` probe sent now shows its
