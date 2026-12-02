@@ -81,7 +81,7 @@ a rolling `NOTES.md`):
 ## Pro-Tip: Use an IDE MCP Server for Improved Performance
 Many modern IDEs (JetBrains, VS Code, Cursor, Zed, etc.) expose MCP servers that let LLMs use IDE tools directly. Using
 one dramatically improves the performance of coding agents. If you have one, add it to your coyote config (see the
-[MCP Server docs](https://github.com/Dark-Alex-17/loki/wiki/MCP-Servers)) and reference it in this agent's `mcp_servers:` list:
+[MCP Server docs](https://github.com/Dark-Alex-17/coyote/wiki/MCP-Servers)) and reference it in this agent's `mcp_servers:` list:
 
 ```yaml
 # ...
