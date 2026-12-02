@@ -31,7 +31,7 @@ use crate::client::{
 };
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
-    agents::AGENT_FUNCTION_PREFIX,
+    agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
     rag_query::RAG_FUNCTION_PREFIX,
@@ -3763,6 +3763,10 @@ impl RequestContext {
                         .filter(|v| !tool_names.contains(&v.name)),
                 );
                 functions = agent_functions;
+            }
+
+            if matches!(role.can_spawn_agents(), Some(false)) {
+                functions.retain(|v| !is_spawn_tool(&v.name));
             }
         }
 
@@ -13390,6 +13394,132 @@ mod tests {
         assert!(
             names.contains(&"todo__init"),
             "outside a node, todo__ tools must survive the agent filter, got: {names:?}"
+        );
+    }
+
+    fn ctx_in_node_with_spawning_agent(prefix: &str) -> RequestContext {
+        let mut ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+        let agent_name = format!(
+            "{prefix}_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {agent_name}\ninstructions: hi\ncan_spawn_agents: true\n"),
+        )
+        .unwrap();
+
+        let abort = utils::create_abort_signal();
+        run_async(ctx.use_agent(&app, &agent_name, None, abort)).unwrap();
+        ctx.in_graph_llm_node = true;
+        ctx
+    }
+
+    fn node_role(tools: &[&str], can_spawn_agents: Option<bool>) -> Role {
+        let mut role = Role::new("llm_node", "p");
+        role.set_enabled_tools(Some(tools.iter().map(|t| t.to_string()).collect()));
+        role.set_can_spawn_agents(can_spawn_agents);
+        role
+    }
+
+    fn selected_names(ctx: &RequestContext, role: &Role) -> Vec<String> {
+        ctx.select_functions(role)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn select_functions_graph_llm_node_can_spawn_agents_false_hides_spawn_tools() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = ctx_in_node_with_spawning_agent("test_no_spawn_agent");
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("fs_read"));
+
+        for tools in [&[][..], &["fs_read"][..]] {
+            let names = selected_names(&ctx, &node_role(tools, Some(false)));
+            assert!(
+                !names.iter().any(|n| is_spawn_tool(n)),
+                "flagged node with tools {tools:?} must see no spawn tools, got: {names:?}"
+            );
+            for kept in [
+                "agent__reply_escalation",
+                "agent__send_message",
+                "agent__check_inbox",
+            ] {
+                assert!(
+                    names.iter().any(|n| n == kept),
+                    "flagged node with tools {tools:?} keeps {kept}, got: {names:?}"
+                );
+            }
+            assert_eq!(
+                names.iter().any(|n| n == "fs_read"),
+                tools.contains(&"fs_read"),
+                "flagged node with tools {tools:?}, got: {names:?}"
+            );
+
+            for unflagged in [None, Some(true)] {
+                let names = selected_names(&ctx, &node_role(tools, unflagged));
+                assert!(
+                    names.iter().any(|n| n == "agent__spawn"),
+                    "node with tools {tools:?} and flag {unflagged:?} keeps agent__spawn, got: {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn select_functions_can_spawn_agents_is_read_per_role_under_concurrent_selection() {
+        let _guard = HelperConfigDirGuard::new();
+        let ctx = ctx_in_node_with_spawning_agent("test_no_spawn_concurrent_agent");
+        let flagged = node_role(&[], Some(false));
+        let unflagged = node_role(&[], None);
+
+        std::thread::scope(|s| {
+            let hidden = s.spawn(|| {
+                (0..50)
+                    .map(|_| selected_names(&ctx, &flagged))
+                    .collect::<Vec<_>>()
+            });
+            let kept = s.spawn(|| {
+                (0..50)
+                    .map(|_| selected_names(&ctx, &unflagged))
+                    .collect::<Vec<_>>()
+            });
+            for names in hidden.join().unwrap() {
+                assert!(!names.iter().any(|n| is_spawn_tool(n)), "{names:?}");
+            }
+            for names in kept.join().unwrap() {
+                assert!(names.iter().any(|n| n == "agent__spawn"), "{names:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn select_functions_can_spawn_agents_false_hides_spawn_tools_without_agent() {
+        let mut ctx = create_test_ctx();
+        ctx.tool_scope.functions.append_supervisor_functions();
+        ctx.in_graph_llm_node = true;
+
+        let names = selected_names(&ctx, &node_role(&["agent__spawn"], None));
+        assert!(names.iter().any(|n| n == "agent__spawn"), "{names:?}");
+
+        let role = node_role(&["agent__spawn", "agent__reply_escalation"], Some(false));
+        let names = selected_names(&ctx, &role);
+        assert!(!names.iter().any(|n| is_spawn_tool(n)), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "agent__reply_escalation"),
+            "{names:?}"
         );
     }
 

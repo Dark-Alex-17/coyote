@@ -113,6 +113,8 @@ pub struct Role {
     model: Model,
     #[serde(skip)]
     structured_output: Option<StructuredOutputSpec>,
+    #[serde(skip)]
+    can_spawn_agents: Option<bool>,
 }
 
 impl Role {
@@ -446,6 +448,14 @@ impl Role {
         self.structured_output = value;
     }
 
+    pub fn can_spawn_agents(&self) -> Option<bool> {
+        self.can_spawn_agents
+    }
+
+    pub fn set_can_spawn_agents(&mut self, value: Option<bool>) {
+        self.can_spawn_agents = value;
+    }
+
     pub fn echo_messages(&self, input: &Input) -> String {
         let input_markdown = input.render();
         if self.is_empty_prompt() {
@@ -726,6 +736,27 @@ mod tests {
         assert!(json.get("structured_output").is_none());
         assert!(!yaml.contains("structured_output"));
         assert!(!role.export().contains("structured_output"));
+    }
+
+    #[test]
+    fn role_front_matter_cannot_set_can_spawn_agents() {
+        let role = Role::new("test", "---\ncan_spawn_agents: false\n---\nPrompt");
+
+        assert!(role.can_spawn_agents().is_none());
+        assert_eq!(role.prompt(), "Prompt");
+    }
+
+    #[test]
+    fn role_serialization_omits_can_spawn_agents() {
+        let mut role = Role::new("test", "Prompt");
+        role.set_can_spawn_agents(Some(false));
+
+        let json = serde_json::to_value(&role).unwrap();
+        let yaml = serde_yaml::to_string(&role).unwrap();
+
+        assert!(json.get("can_spawn_agents").is_none());
+        assert!(!yaml.contains("can_spawn_agents"));
+        assert!(!role.export().contains("can_spawn_agents"));
     }
 
     #[test]
