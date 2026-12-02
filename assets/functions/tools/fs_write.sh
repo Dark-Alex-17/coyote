@@ -27,7 +27,7 @@ main() {
         # git names the side read from stdin `-`; name it after the file
         # it replaces, as the `--- a/` line does.
         printf "%s" "$argc_contents" | git diff --no-index "$argc_path" - | awk '
-            NR == 1 && / b\/-$/ { $0 = substr($0, 1, length($0) - 1) substr($0, 14, length($0) - 17) }
+            NR == 1 && /^diff --git a\// && / b\/-$/ { $0 = substr($0, 1, length($0) - 1) substr($0, 14, length($0) - 17) }
             /^--- a\// && old == "" { old = substr($0, 7) }
             /^\+\+\+ b\/-$/ && !named && old != "" { $0 = "+++ b/" old; named = 1 }
             { print }
