@@ -311,7 +311,7 @@ impl GroupKillOnDrop {
         };
         #[cfg(unix)]
         {
-            Ok(exited_unreaped(child.id() as libc::pid_t))
+            exited_unreaped(child.id() as libc::pid_t)
         }
         #[cfg(not(unix))]
         {
@@ -332,7 +332,9 @@ impl GroupKillOnDrop {
             // names its group.
             let _ = unsafe { libc::killpg(group, libc::SIGTERM) };
             let deadline = std::time::Instant::now() + TERM_GRACE;
-            while std::time::Instant::now() < deadline && !exited_unreaped(group) {
+            while std::time::Instant::now() < deadline
+                && matches!(exited_unreaped(group), Ok(false))
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
             // SAFETY: as above.
@@ -354,21 +356,30 @@ impl Drop for GroupKillOnDrop {
 /// Whether the child `pid` has exited, leaving it unreaped so its pid
 /// cannot be reused yet.
 #[cfg(unix)]
-fn exited_unreaped(pid: libc::pid_t) -> bool {
+fn exited_unreaped(pid: libc::pid_t) -> io::Result<bool> {
     // SAFETY: siginfo_t is plain data, valid when zeroed.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is a live siginfo_t for waitid to fill, and WNOWAIT
-    // leaves the child waitable.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    // SAFETY: waitid filled `info` or left it zeroed, so si_pid is set.
-    rc == 0 && unsafe { info.si_pid() } != 0
+    loop {
+        // SAFETY: `info` is a live siginfo_t for waitid to fill, and
+        // WNOWAIT leaves the child waitable.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: waitid filled `info` or left it zeroed, so si_pid
+            // is set.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
 /// The exit code to report for `status`; a child ended by a signal gets
