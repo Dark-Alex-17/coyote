@@ -69,10 +69,18 @@ impl SystemNotification {
     /// placeholder and in the order they appear, as a line sent after the
     /// turn attaches them. Empty for a task event.
     pub fn named_images(&self) -> Vec<&str> {
+        self.numbered_images()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    /// `named_images`, each with the N of the `[Image #N]` that named it.
+    pub fn numbered_images(&self) -> Vec<(usize, &str)> {
         match self {
             Self::UserMessage { text, images } => {
                 crate::repl::recorded_placeholder_indices(text, images.len())
-                    .map(|(_, index)| images[index].as_str())
+                    .map(|(_, index)| (index + 1, images[index].as_str()))
                     .collect()
             }
             Self::Task { .. } => Vec::new(),
@@ -286,6 +294,10 @@ mod tests {
         assert_eq!(
             event.named_images(),
             ["/tmp/b.png", "/tmp/a.png", "/tmp/b.png"]
+        );
+        assert_eq!(
+            event.numbered_images(),
+            [(2, "/tmp/b.png"), (1, "/tmp/a.png"), (2, "/tmp/b.png")]
         );
         assert_eq!(event.to_value()["images"], 3);
         assert!(

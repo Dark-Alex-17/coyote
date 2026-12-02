@@ -528,7 +528,9 @@ fn drain_live_notifications(ctx: &RequestContext) -> Vec<SystemNotification> {
 /// is left out with a warning, and its line says so to the model; so is
 /// every image past `room` (what the result's own attachments leave of
 /// the per-result cap) and every image on a model without vision. The
-/// line's `images` counts only the ones attached.
+/// line's `images` counts only the ones attached. The model is told which
+/// image was left out by its `[Image #N]`; the path appears only in the
+/// local warning.
 async fn load_user_images(
     ctx: &RequestContext,
     notifications: &[SystemNotification],
@@ -542,7 +544,7 @@ async fn load_user_images(
         let mut value = notification.to_value();
         let mut failed = Vec::new();
         let mut attached = 0;
-        for path in notification.named_images() {
+        for (number, path) in notification.numbered_images() {
             let prepared = if !vision {
                 Err(anyhow!(vision_unsupported_message(model)))
             } else if attachments.len() >= room {
@@ -565,7 +567,10 @@ async fn load_user_images(
                         &sanitize_display_text(&plain),
                         &plain,
                     );
-                    failed.push(format!("{path}: {err:#}"));
+                    failed.push(format!(
+                        "[Image #{number}]: {}",
+                        reason_without_path(&err, path)
+                    ));
                 }
             }
         }
@@ -582,6 +587,18 @@ async fn load_user_images(
         values.push(value);
     }
     (values, attachments)
+}
+
+/// `err` with `path` named only as "the image", for the model: the reasons
+/// `prepare_image_file` gives quote the path they failed on.
+fn reason_without_path(err: &anyhow::Error, path: &str) -> String {
+    let reason = format!("{err:#}");
+    if path.is_empty() {
+        return reason;
+    }
+    reason
+        .replace(&format!("'{path}'"), "the image")
+        .replace(path, "the image")
 }
 
 /// Single-pass merge of both system channels onto the last tool result of a
@@ -4266,7 +4283,10 @@ mod tests {
             .unwrap();
         assert_eq!(not_attached.len(), 1, "{}", last.output);
         assert!(
-            not_attached[0].as_str().unwrap().contains("missing.png"),
+            not_attached[0]
+                .as_str()
+                .unwrap()
+                .starts_with("[Image #2]: Unable to read the image: "),
             "{}",
             last.output
         );
@@ -4278,6 +4298,56 @@ mod tests {
             "{}",
             last.output
         );
+    }
+
+    /// What the model gets for a user's image, sent or not, names it by
+    /// its placeholder alone: the tool output every provider sends as text
+    /// and the labels some send beside the images hold no local path.
+    #[test]
+    fn a_user_messages_images_reach_the_model_without_their_paths() {
+        let dir = temp_file("-user-image-paths-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("shot.png");
+        write_png(&shot, 2, 2);
+        let shot = shot.display().to_string();
+        let missing = dir.join("missing.png").display().to_string();
+        let not_a_file = dir.display().to_string();
+        let mut ctx = vision_ctx(true);
+        ctx.notification_queue
+            .push(SystemNotification::UserMessage {
+                text: "see [Image #1], [Image #2] and [Image #3]".into(),
+                images: vec![shot.clone(), missing, not_a_file],
+            });
+
+        let calls = vec![call("unknown_a", Some("id-1"))];
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let last = &results[0];
+        assert_eq!(last.user_images, [shot.as_str()]);
+        let output = last.output.to_string();
+        let dir = dir.display().to_string();
+        assert!(!output.contains(&dir), "{output}");
+        let not_attached = last.output["system_notifications"][0]["images_not_attached"]
+            .as_array()
+            .unwrap();
+        assert_eq!(not_attached.len(), 2, "{output}");
+        assert!(
+            not_attached[0]
+                .as_str()
+                .unwrap()
+                .starts_with("[Image #2]: Unable to read the image: "),
+            "{output}"
+        );
+        assert_eq!(
+            not_attached[1], "[Image #3]: the image is not a regular file",
+            "{output}"
+        );
+        let labels: Vec<String> = last
+            .user_labeled_attachments()
+            .filter_map(|(label, _)| label)
+            .collect();
+        assert_eq!(labels, ["Image #1 from the user's message sent mid-turn"]);
     }
 
     #[test]
@@ -4330,7 +4400,8 @@ mod tests {
         let entry = &last.output["system_notifications"][0];
         assert!(entry.get("images").is_none(), "{}", last.output);
         let not_attached = entry["images_not_attached"][0].as_str().unwrap();
-        assert!(not_attached.starts_with(&shot), "{}", last.output);
+        assert!(not_attached.starts_with("[Image #1]: "), "{}", last.output);
+        assert!(!not_attached.contains(&shot), "{}", last.output);
         assert!(
             not_attached.contains("does not accept images"),
             "{}",
@@ -4367,7 +4438,7 @@ mod tests {
         let reason = format!("at most {MAX_ATTACHMENTS_PER_TOOL_RESULT} images per tool result");
         assert_eq!(
             values[0]["images_not_attached"],
-            json!([format!("{second}: {reason}")])
+            json!([format!("[Image #2]: {reason}")])
         );
         assert_eq!(
             probe.notices(),
