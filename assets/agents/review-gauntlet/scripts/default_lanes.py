@@ -2,7 +2,7 @@
 """Deterministic lane-selection fallback for the review gauntlet.
 
 Reached ONLY via select_lanes' `fallback:` route, when the additive LLM
-judgment dies after retries. Emits `forced_lanes` — code-review, plus
+judgment dies after retries. Emits `forced_lanes`: code-review, plus
 adversary when a plan context exists (forced lanes bypass build_items' context
 guards, so the guard is repeated here),
 plus probe when the deterministic signals flagged a consumer-facing surface
