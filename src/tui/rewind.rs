@@ -4,6 +4,7 @@ use super::cells::{Cell, RewindBarrier};
 use super::sink::UiMsg;
 use crate::config::RequestContext;
 use crate::events::NoticeKind;
+use crate::repl::strip_recorded_placeholders;
 use std::time::Duration;
 
 /// How close two idle Escs must come to open the rewind picker.
@@ -70,7 +71,8 @@ fn is_mid_turn(cell: &Cell) -> bool {
 /// What the composer gets back when the transcript is taken back to cell
 /// `at`: the line typed, the command, or every line of a mid-turn run,
 /// one per line as the session joins them; None for a cell that starts no
-/// undo step.
+/// undo step. The composer gets no images with it, so a line's
+/// placeholders naming its images are left out.
 fn undo_step_text(
     cells: &[Cell],
     at: usize,
@@ -87,14 +89,15 @@ fn undo_step_text(
                     Cell::User {
                         text,
                         mid_turn: true,
+                        images,
                         ..
-                    } => Some(text.as_str()),
+                    } => Some(strip_recorded_placeholders(text, *images)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
-        Cell::User { text, .. } => Some(text.clone()),
+        Cell::User { text, images, .. } => Some(strip_recorded_placeholders(text, *images)),
         Cell::Command { name, .. } => Some(name.clone()),
         _ => None,
     }

@@ -700,7 +700,7 @@ fn an_undone_image_line_comes_back_with_its_images() {
 
 #[test]
 fn undoing_an_answered_image_prompt_gives_the_line_back_with_its_image() {
-    let (mut ctx, mut harness, path) = answered_image_prompt();
+    let (mut ctx, mut harness, path, _shot) = answered_image_prompt();
     harness.app.begin_turn(".undo", true);
     ctx.undo_last_exchange().unwrap();
     harness.app.end_turn(true, &TurnOutcome::default());

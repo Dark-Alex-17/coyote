@@ -75,10 +75,16 @@ fn vision_model() -> Model {
 
 /// A vision session holding one answered prompt sent as `look at` and an
 /// image, the way the image route stores it, and a harness whose
-/// transcript shows that exchange. Returns the image's path too.
-fn answered_image_prompt() -> (RequestContext, Harness, String) {
+/// transcript shows that exchange. Returns the image's path too, and the
+/// guard that deletes the image when dropped.
+fn answered_image_prompt() -> (
+    RequestContext,
+    Harness,
+    String,
+    crate::utils::fs::TempFileGuard,
+) {
     let shot = crate::utils::temp_file("-undo-image-", ".png");
-    let _shot_guard = crate::utils::fs::TempFileGuard::new(vec![shot.clone()]);
+    let shot_guard = crate::utils::fs::TempFileGuard::new(vec![shot.clone()]);
     image::RgbaImage::new(2, 2)
         .save_with_format(&shot, image::ImageFormat::Png)
         .unwrap();
@@ -105,7 +111,7 @@ fn answered_image_prompt() -> (RequestContext, Harness, String) {
         .app
         .handle_msg(UiMsg::AssistantText("a reply".to_string()));
     harness.app.end_turn(false, &TurnOutcome::default());
-    (ctx, harness, path)
+    (ctx, harness, path, shot_guard)
 }
 
 struct Harness {

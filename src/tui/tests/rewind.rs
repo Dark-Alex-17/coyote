@@ -758,7 +758,7 @@ fn a_rewind_command_pops_the_session_and_truncates_the_transcript() {
 
 #[test]
 fn rewinding_to_an_image_prompt_gives_the_line_back_with_its_image() {
-    let (mut ctx, mut harness, path) = answered_image_prompt();
+    let (mut ctx, mut harness, path, _shot) = answered_image_prompt();
     let target = choose_rewind(&mut harness, 0);
     apply_rewind(&mut harness.app, &mut ctx, target);
     assert_eq!(turn_texts(&harness), Vec::<String>::new());
@@ -766,6 +766,24 @@ fn rewinding_to_an_image_prompt_gives_the_line_back_with_its_image() {
     assert_eq!(harness.app.composer_text(), "look at [Image #1]");
     assert_eq!(harness.app.pasted_images, [path]);
     assert!(!harness.draw().contains("Rewind stopped"));
+}
+
+#[test]
+fn rewinding_to_an_image_prompt_with_no_image_handed_back_drops_its_placeholders() {
+    let mut ctx = chat_ctx();
+    let mut harness = Harness::for_ctx(&ctx);
+    harness
+        .app
+        .begin_turn_with_images("[Image #1] look at [Image #2] [Image #3]", false, 2);
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("a reply".to_string()));
+    harness.app.end_turn(false, &TurnOutcome::default());
+    let target = choose_rewind(&mut harness, 0);
+    apply_rewind(&mut harness.app, &mut ctx, target);
+    assert_eq!(turn_texts(&harness), Vec::<String>::new());
+    assert_eq!(harness.app.composer_text(), "look at [Image #3]");
+    assert!(harness.app.pasted_images.is_empty());
 }
 
 /// A dry run keeps no session, so the prefill cannot come from a pop:
