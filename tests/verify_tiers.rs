@@ -2370,6 +2370,66 @@ fn concurrent_lazy_runs_take_over_the_claim_of_an_ended_job() {
     );
 }
 
+/// A lazy run that finds an ended claim while another caller holds its
+/// takeover lock waits for that takeover and then runs under the claim.
+#[test]
+fn lazy_run_waits_out_another_callers_takeover_of_an_ended_claim() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("lazy-takeover-wait");
+    let dir = committed(&root.0);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    let runs = root.0.join("runs.txt");
+    let cmd = format!("echo ran >> '{}'; sleep 1", runs.display());
+    let key = head_key(&dir, &cmd);
+    let jobs = store(&dir).join("jobs");
+    let job = jobs.join(&key);
+    fs::create_dir_all(&job).unwrap();
+    let ended = json!({
+        "version": 1, "key": key, "base": head, "state": "failed", "pid": null,
+        "pgid": null, "cmd_pgid": null, "timeout": 0, "started_at": "2001-01-01T00:00:00Z",
+        "heartbeat_at": "2001-01-01T00:00:00Z", "worktree": null, "error": "failed",
+    });
+    fs::write(job.join("status.json"), ended.to_string()).unwrap();
+    let lock = jobs.join(format!("{key}.takeover"));
+    fs::create_dir(&lock).unwrap();
+    let child = scrubbed(Path::new("python3"))
+        .arg(asset(".shared/base_suite.py"))
+        .args([
+            "run",
+            "--root",
+            path_str(&dir),
+            "--base",
+            &head,
+            "--cmd",
+            &cmd,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3");
+    let pid = child.id();
+    thread::sleep(Duration::from_millis(500));
+    fs::rename(&job, root.0.join("ended-claim")).unwrap();
+    fs::remove_dir(&lock).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let out = parse("base_suite.py run", &output);
+    assert!(out["record"].is_string(), "{out}");
+    let status: Value = fs::read_to_string(job.join("status.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .expect("the run left no status.json under its claim, so it ran unclaimed");
+    assert_eq!(str_field(&status, "state"), "done", "{status}");
+    assert_eq!(status["pid"], json!(pid), "{status}");
+    assert_eq!(
+        lines(&runs).len(),
+        1,
+        "the command did not run exactly once"
+    );
+}
+
 /// A run whose worktree vanished stores no record, and a symlinked
 /// worktrees directory is refused.
 #[cfg(unix)]
