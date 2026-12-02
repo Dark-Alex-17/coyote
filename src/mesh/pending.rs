@@ -6,7 +6,9 @@
 //! peer's reply can never be matched against one.
 
 use crate::mesh::access::{ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS};
-use crate::mesh::jsonl::{DirMode, FileMode, JsonlStore, LockWait, StoreOptions, StoreRecord};
+use crate::mesh::jsonl::{
+    DirMode, FileMode, JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord,
+};
 use crate::mesh::message::{Disposition, PEER_ID_MAX_CHARS, PeerMessage};
 use crate::mesh::notify::NoticeText;
 use crate::mesh::request::{redact_hashes, short};
@@ -150,10 +152,6 @@ impl StoreRecord for PendingRecord {
     // literal; this one names the literal above, which the scan does read.
     const NAMES: crate::mesh::schema::Store = PENDING_STORE;
 
-    fn id(&self) -> &str {
-        &self.id
-    }
-
     fn stamp(&self) -> (&'static str, &str) {
         ("sent_at", &self.sent_at)
     }
@@ -194,6 +192,12 @@ impl StoreRecord for PendingRecord {
             );
         }
         Ok(())
+    }
+}
+
+impl KeyedRecord for PendingRecord {
+    fn id(&self) -> &str {
+        &self.id
     }
 }
 
@@ -573,10 +577,6 @@ pub(crate) const INBOUND_STORE: Store = Store {
 impl StoreRecord for InboundRecord {
     const NAMES: crate::mesh::schema::Store = INBOUND_STORE;
 
-    fn id(&self) -> &str {
-        &self.id
-    }
-
     fn stamp(&self) -> (&'static str, &str) {
         ("received_at", &self.received_at)
     }
@@ -619,6 +619,12 @@ impl StoreRecord for InboundRecord {
             );
         }
         validate_kind_shape(self)
+    }
+}
+
+impl KeyedRecord for InboundRecord {
+    fn id(&self) -> &str {
+        &self.id
     }
 }
 
@@ -1236,33 +1242,6 @@ mod tests {
         }
     }
 
-    /// The pending and inbound stores hold what other sessions asked and sent, so only
-    /// their owner may read them, whatever the umask.
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial(umask)]
-    fn the_pending_and_inbound_stores_are_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let _umask = crate::testing::UmaskGuard::zero();
-        let tmp = TempDir::new("pending-owner-only");
-        let pending = PendingStore::new(&tmp.path, "0123456789abcdef0123456789abcdef");
-        pending
-            .upsert(
-                record("q1", SystemTime::now(), PendingState::Open),
-                SystemTime::now(),
-            )
-            .unwrap();
-        let inbound_store = InboundStore::new(&tmp.path, "0123456789abcdef0123456789abcdef");
-        inbound_store
-            .upsert(inbound("p1", SystemTime::now()), SystemTime::now())
-            .unwrap();
-
-        for path in [pending.path(), inbound_store.path()] {
-            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{}", path.display());
-        }
-    }
-
     /// The correlations held in memory are held to the store's rules as each one opens:
     /// one past its time-to-live goes, and past the cap the oldest go, as on disk.
     #[test]
@@ -1344,6 +1323,7 @@ mod tests {
             let correlations = Arc::new(Correlations::new());
             correlations.attach_store(store, SystemTime::now()).unwrap();
             setup(&correlations);
+            let since = lock_waits::arrivals_on(&lock_path);
             fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
             let held = fs::OpenOptions::new()
                 .read(true)
@@ -1358,7 +1338,7 @@ mod tests {
                 let correlations = Arc::clone(&correlations);
                 move || step(&correlations)
             });
-            lock_waits::wait_for_a_writer_on(&lock_path, Duration::from_secs(10));
+            lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
             let (read, answered) = std::sync::mpsc::channel();
             let reader = std::thread::spawn({
                 let correlations = Arc::clone(&correlations);
@@ -3585,22 +3565,6 @@ mod tests {
         );
     }
 
-    /// Locks `<store_path>.lock` as another process would, until the returned file is
-    /// unlocked or dropped.
-    fn hold_file_lock(store_path: &Path) -> fs::File {
-        let lock_path = store_path.with_added_extension("lock");
-        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .unwrap();
-        held.lock().unwrap();
-        held
-    }
-
     fn access(id: &str, received_at: SystemTime) -> InboundRecord {
         InboundRecord {
             kind: InboundKind::Access,
@@ -3668,8 +3632,8 @@ mod tests {
         let pending = Arc::new(PendingStore::new(&tmp.path, "inst"));
         let inbound_store = Arc::new(InboundStore::new(&tmp.path, "inst"));
         let held = [
-            hold_file_lock(pending.path()),
-            hold_file_lock(inbound_store.path()),
+            lock_waits::hold_file_lock(pending.path()),
+            lock_waits::hold_file_lock(inbound_store.path()),
         ];
         let writers = [
             std::thread::spawn({
@@ -3682,7 +3646,7 @@ mod tests {
             }),
         ];
 
-        std::thread::sleep(crate::utils::fs::EXCLUSIVE_LOCK_WAIT + Duration::from_secs(1));
+        std::thread::sleep(lock_waits::WELL_PAST_ANY_BOUNDED_WAIT);
         let waiting: Vec<bool> = writers.iter().map(|writer| !writer.is_finished()).collect();
         drop(held);
         let results: Vec<String> = writers

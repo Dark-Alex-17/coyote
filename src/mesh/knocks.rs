@@ -1,14 +1,13 @@
 use crate::mesh::announce::{MAX_DISPLAY_NAME_BYTES, is_control_or_invisible};
+use crate::mesh::jsonl::{DirMode, FileMode, JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::request::NAME_HASH_LEN;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
-use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339, write_atomically};
+use crate::mesh::schema::{Remedy, Store};
+use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339};
 
-use anyhow::{Context, Result, bail};
-use parking_lot::Mutex;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 pub(crate) const KNOCK_RECORD_VERSION: u64 = 2;
@@ -62,6 +61,87 @@ pub(crate) struct KnockRecord {
     pub hops: u8,
 }
 
+const KNOCK_STORE: Store = Store {
+    store: "knock cache",
+    record: "knock record",
+    version: KNOCK_RECORD_VERSION,
+    remedy: Remedy::Cache,
+};
+
+/// The data file, its directory and the lock all take the platform default. A write
+/// waits for a holder rather than refusing: a knock is never dropped for landing at the
+/// same time as another.
+const STORE_OPTIONS: StoreOptions = StoreOptions {
+    file_mode: FileMode::Default,
+    dir_mode: DirMode::Default,
+    lock_wait: LockWait::Blocking,
+};
+
+impl StoreRecord for KnockRecord {
+    // Spelled with its path because the schema scan takes every `: Store =` for a
+    // literal; this one names the literal above, which the scan does read.
+    const NAMES: crate::mesh::schema::Store = KNOCK_STORE;
+    const SERIALIZE_NOUN: &'static str = "knock";
+
+    fn stamp(&self) -> (&'static str, &str) {
+        ("received_at", &self.received_at)
+    }
+
+    /// Refuses anything the reader would refuse on the way back, so no caller can write
+    /// a line that poisons the whole cache.
+    fn validate(&self) -> Result<()> {
+        if self.version != KNOCK_RECORD_VERSION {
+            bail!(
+                "A knock record is version {} but this Coyote writes version {KNOCK_RECORD_VERSION}; refusing to cache it.",
+                self.version
+            );
+        }
+        if parse_rfc3339(&self.received_at).is_none() {
+            bail!("A knock's `received_at` is not an RFC 3339 timestamp; refusing to cache it.");
+        }
+        for (field, hash) in [
+            ("identity_hash", &self.identity_hash),
+            ("destination_hash", &self.destination_hash),
+        ] {
+            if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
+                bail!("A knock {field} is not 32 lowercase hex characters; refusing to cache it.");
+            }
+        }
+        if !self.name_hash.is_empty() && !is_lower_hex(&self.name_hash, NAME_HASH_HEX_LEN) {
+            bail!(
+                "A knock name_hash is neither empty nor {NAME_HASH_HEX_LEN} lowercase hex characters; refusing to cache it."
+            );
+        }
+        if self
+            .display_name
+            .as_deref()
+            .is_some_and(|name| name.len() > MAX_DISPLAY_NAME_BYTES)
+        {
+            bail!(
+                "A knock display_name is longer than {MAX_DISPLAY_NAME_BYTES} bytes; refusing to cache it."
+            );
+        }
+        if let Some(intro) = &self.intro
+            && intro.chars().count() > KNOCK_INTRO_MAX_CHARS
+        {
+            bail!(
+                "A knock intro is longer than {KNOCK_INTRO_MAX_CHARS} characters; refusing to cache it."
+            );
+        }
+        for (field, text) in [("intro", &self.intro), ("display_name", &self.display_name)] {
+            if text
+                .as_deref()
+                .is_some_and(|text| text.chars().any(is_control_or_invisible))
+            {
+                bail!(
+                    "A knock {field} contains control or invisible characters; refusing to cache it."
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Evicted {
     expired: usize,
     crowded: usize,
@@ -72,95 +152,47 @@ struct Evicted {
 /// parses the whole file and refuses it on the first bad line: a partial list would hide a
 /// knock the user has not seen, and the file is cache, so the remedy is to move it aside.
 pub(crate) struct KnockCache {
-    path: PathBuf,
+    file: JsonlStore<KnockRecord>,
     /// `None` when the configured hours overflow a `Duration`: the config has no upper
     /// bound, and an absurd value means "keep everything", never a panic.
     retention: Option<Duration>,
-    /// Orders the read-modify-write of `append` and `prune` within this process so two
-    /// knocks landing together cannot each rewrite the file from the same stale read;
-    /// `file_lock` does the same across processes.
-    write_lock: Mutex<()>,
 }
 
 impl KnockCache {
     pub(crate) fn new(cache_dir: &Path, retention_hours: u64) -> Self {
         Self {
-            path: mesh_cache_dir(cache_dir).join("knocks.jsonl"),
+            file: JsonlStore::new(
+                mesh_cache_dir(cache_dir).join("knocks.jsonl"),
+                STORE_OPTIONS,
+            ),
             retention: retention_hours.checked_mul(3_600).map(Duration::from_secs),
-            write_lock: Mutex::new(()),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.file.path()
     }
 
-    /// Refuses, with the file untouched, anything `read_all` would refuse on the way back,
-    /// so no caller can write a line that poisons the whole cache.
+    #[cfg(test)]
+    fn write_all(&self, records: &[KnockRecord]) -> Result<()> {
+        self.file.write_all(records)
+    }
+
+    /// Refuses, with the file untouched and before taking any lock, anything the reader
+    /// would refuse on the way back.
     pub(crate) fn append(&self, record: KnockRecord, now: SystemTime) -> Result<()> {
-        if record.version != KNOCK_RECORD_VERSION {
-            bail!(
-                "A knock record is version {} but this Coyote writes version {KNOCK_RECORD_VERSION}; refusing to cache it.",
-                record.version
-            );
-        }
-        if parse_rfc3339(&record.received_at).is_none() {
-            bail!("A knock's `received_at` is not an RFC 3339 timestamp; refusing to cache it.");
-        }
-        for (field, hash) in [
-            ("identity_hash", &record.identity_hash),
-            ("destination_hash", &record.destination_hash),
-        ] {
-            if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
-                bail!("A knock {field} is not 32 lowercase hex characters; refusing to cache it.");
-            }
-        }
-        if !record.name_hash.is_empty() && !is_lower_hex(&record.name_hash, NAME_HASH_HEX_LEN) {
-            bail!(
-                "A knock name_hash is neither empty nor {NAME_HASH_HEX_LEN} lowercase hex characters; refusing to cache it."
-            );
-        }
-        if record
-            .display_name
-            .as_deref()
-            .is_some_and(|name| name.len() > MAX_DISPLAY_NAME_BYTES)
-        {
-            bail!(
-                "A knock display_name is longer than {MAX_DISPLAY_NAME_BYTES} bytes; refusing to cache it."
-            );
-        }
-        if let Some(intro) = &record.intro
-            && intro.chars().count() > KNOCK_INTRO_MAX_CHARS
-        {
-            bail!(
-                "A knock intro is longer than {KNOCK_INTRO_MAX_CHARS} characters; refusing to cache it."
-            );
-        }
-        for (field, text) in [
-            ("intro", &record.intro),
-            ("display_name", &record.display_name),
-        ] {
-            if text
-                .as_deref()
-                .is_some_and(|text| text.chars().any(is_control_or_invisible))
-            {
-                bail!(
-                    "A knock {field} contains control or invisible characters; refusing to cache it."
-                );
-            }
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        records.insert(0, record);
-        self.evict(&mut records, now);
-        self.write_all(&records)
+        record.validate()?;
+        self.file.with_locked(|mut records| {
+            records.insert(0, record);
+            self.evict(&mut records, now);
+            self.file.write_all(&records)
+        })
     }
 
     /// Newest first, with expired knocks left out; the file is not touched.
     pub(crate) fn list(&self, now: SystemTime) -> Result<Vec<KnockRecord>> {
-        let mut records = self.read_all()?;
+        let mut records = self.file.list()?;
         records.retain(|record| !self.is_expired(record, now));
         Ok(records)
     }
@@ -169,39 +201,31 @@ impl KnockCache {
     /// runs when the user prunes the trust list and the cache sheds its dead weight
     /// alongside.
     pub(crate) fn prune(&self, now: SystemTime) -> Result<usize> {
-        // Nothing to prune means nothing to lock: taking the file lock would create the
-        // cache directory for a cache that does not exist yet.
-        if !self.path.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let evicted = self.evict(&mut records, now);
-        let removed = evicted.expired + evicted.crowded + evicted.overflowed;
-        if removed > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(removed)
+        let removed = self.file.with_locked_if_exists(|mut records| {
+            let evicted = self.evict(&mut records, now);
+            let removed = evicted.expired + evicted.crowded + evicted.overflowed;
+            if removed > 0 {
+                self.file.write_all(&records)?;
+            }
+            Ok(removed)
+        })?;
+        Ok(removed.unwrap_or(0))
     }
 
     /// Drops every knock `identity` left, expired or not, and returns how many went.
     /// `identity` is compared as canonical lower hex, as the cache stores it.
     pub(crate) fn forget_identity(&self, identity: &str) -> Result<usize> {
-        if !self.path.exists() {
-            return Ok(0);
-        }
         let identity = identity.trim().to_ascii_lowercase();
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let before = records.len();
-        records.retain(|record| record.identity_hash != identity);
-        let removed = before - records.len();
-        if removed > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(removed)
+        let removed = self.file.with_locked_if_exists(|mut records| {
+            let before = records.len();
+            records.retain(|record| record.identity_hash != identity);
+            let removed = before - records.len();
+            if removed > 0 {
+                self.file.write_all(&records)?;
+            }
+            Ok(removed)
+        })?;
+        Ok(removed.unwrap_or(0))
     }
 
     /// Expired first, then each identity's oldest past `KNOCK_CACHE_MAX_PER_IDENTITY`, then
@@ -240,119 +264,27 @@ impl KnockCache {
         }
     }
 
-    /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
-    /// Coyote process of one identity shares the cache, and `write_atomically` renames over
-    /// the file itself, so the lock lives on a sibling that is never replaced. Waits for a
-    /// holder rather than refusing: a knock is never dropped for landing at the same time
-    /// as another.
-    fn file_lock(&self) -> Result<File> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
-        }
-        let path = self.path.with_added_extension("lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| {
-                format!("Failed to open mesh knock cache lock '{}'", path.display())
-            })?;
-        file.lock().with_context(|| {
-            format!("Failed to lock mesh knock cache lock '{}'", path.display())
-        })?;
-        Ok(file)
-    }
-
     fn is_expired(&self, record: &KnockRecord, now: SystemTime) -> bool {
         let Some(retention) = self.retention else {
             return false;
         };
-        // `read_all` already refused a `received_at` that does not parse; a timestamp in
+        // The reader already refused a `received_at` that does not parse; a timestamp in
         // the future (clock stepped back) reads as just received.
         parse_rfc3339(&record.received_at).is_some_and(|received_at| {
             now.duration_since(received_at).unwrap_or_default() >= retention
         })
     }
-
-    fn read_all(&self) -> Result<Vec<KnockRecord>> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("Failed to read mesh knock cache '{}'", self.path.display())
-                });
-            }
-        };
-        let mut records = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let not_a_record = || {
-                format!(
-                    "Mesh knock cache '{}' line {} is not a knock record. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                )
-            };
-            // The version is read on its own first so a record from a newer Coyote is
-            // named as such rather than failing on whatever field the newer layout added.
-            let probe: VersionProbe = serde_json::from_str(line).with_context(|| {
-                unversioned_refusal(
-                    "knock cache",
-                    &self.path,
-                    Some(index + 1),
-                    KNOCK_RECORD_VERSION,
-                    Remedy::Cache,
-                )
-            })?;
-            if probe.version != KNOCK_RECORD_VERSION {
-                bail!(version_refusal(
-                    "knock cache",
-                    &self.path,
-                    Some(index + 1),
-                    probe.version,
-                    KNOCK_RECORD_VERSION,
-                    Remedy::Cache
-                ));
-            }
-            let record: KnockRecord = serde_json::from_str(line).with_context(not_a_record)?;
-            if parse_rfc3339(&record.received_at).is_none() {
-                bail!(
-                    "Mesh knock cache '{}' line {} has a `received_at` that is not an RFC 3339 timestamp. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                );
-            }
-            records.push(record);
-        }
-        Ok(records)
-    }
-
-    fn write_all(&self, records: &[KnockRecord]) -> Result<()> {
-        let mut text = String::new();
-        for record in records {
-            text.push_str(
-                &serde_json::to_string(record).context("Failed to serialize a mesh knock")?,
-            );
-            text.push('\n');
-        }
-        write_atomically(&self.path, text.as_bytes())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{TempDir, siblings_of, t_epoch};
+    use super::super::test_support::{TempDir, fake_hash, siblings_of, t_epoch};
     use super::*;
+    use crate::mesh::grants::GrantRecord;
+    use crate::mesh::jsonl::lock_waits;
     use crate::mesh::{hex_lower, rfc3339_utc};
     use crate::testing::{install_log_collector, warn_snapshot};
+    use std::fs;
 
     /// The hashes are the tag's bytes as canonical 32-hex, since `append` refuses any other shape.
     fn knock(tag: &str, received_at: SystemTime) -> KnockRecord {
@@ -418,6 +350,7 @@ mod tests {
 
         assert!(cache.list(t_epoch(1_000)).unwrap().is_empty());
         assert_eq!(cache.prune(t_epoch(1_000)).unwrap(), 0);
+        assert_eq!(cache.forget_identity(&"ab".repeat(16)).unwrap(), 0);
         assert!(!tmp.path.join("mesh").exists());
         assert_eq!(cache.path(), tmp.path.join("mesh").join("knocks.jsonl"));
     }
@@ -1151,5 +1084,321 @@ mod tests {
         fs::write(cache.path(), bad_stamp).unwrap();
         let err = cache.list(t_epoch(1_000)).unwrap_err().to_string();
         assert!(err.contains("RFC 3339"), "{err}");
+    }
+
+    const GOLDEN_KNOCKS: &str = concat!(
+        r#"{"version":2,"received_at":"1970-01-01T01:18:20Z","identity_hash":"66666666666666666666666666666666","destination_hash":"77777777777777777777777777777777","name_hash":"88888888888888888888","display_name":"new","intro":"hello","hops":3}"#,
+        "\n",
+        r#"{"version":2,"received_at":"1970-01-01T01:06:40Z","identity_hash":"44444444444444444444444444444444","destination_hash":"55555555555555555555555555555555","name_hash":"","display_name":null,"intro":"hi","hops":2}"#,
+        "\n",
+    );
+
+    /// The bytes on disk, field order and trailing newline included. Each append goes
+    /// to the head, and the eviction after it drops a knock past the retention.
+    #[test]
+    fn the_knock_cache_writes_these_exact_bytes_newest_first() {
+        let tmp = TempDir::new("knocks-golden");
+        let cache = KnockCache::new(&tmp.path, 1);
+        let old = KnockRecord {
+            version: KNOCK_RECORD_VERSION,
+            received_at: rfc3339_utc(t_epoch(1_000)),
+            identity_hash: fake_hash(0x11),
+            destination_hash: fake_hash(0x22),
+            name_hash: "33".repeat(NAME_HASH_LEN),
+            display_name: Some("old".to_string()),
+            intro: None,
+            hops: 1,
+        };
+        let mid = KnockRecord {
+            version: KNOCK_RECORD_VERSION,
+            received_at: rfc3339_utc(t_epoch(4_000)),
+            identity_hash: fake_hash(0x44),
+            destination_hash: fake_hash(0x55),
+            name_hash: String::new(),
+            display_name: None,
+            intro: Some("hi".to_string()),
+            hops: 2,
+        };
+        let new = KnockRecord {
+            version: KNOCK_RECORD_VERSION,
+            received_at: rfc3339_utc(t_epoch(4_700)),
+            identity_hash: fake_hash(0x66),
+            destination_hash: fake_hash(0x77),
+            name_hash: "88".repeat(NAME_HASH_LEN),
+            display_name: Some("new".to_string()),
+            intro: Some("hello".to_string()),
+            hops: 3,
+        };
+        cache.append(old.clone(), t_epoch(1_000)).unwrap();
+        cache.append(mid.clone(), t_epoch(4_000)).unwrap();
+        assert_eq!(cache.list(t_epoch(4_000)).unwrap(), [mid, old]);
+
+        cache.append(new, t_epoch(4_700)).unwrap();
+
+        assert_eq!(fs::read_to_string(cache.path()).unwrap(), GOLDEN_KNOCKS);
+    }
+
+    /// Each line the reader refuses, by the whole text of its refusal.
+    #[test]
+    fn every_load_refusal_is_pinned_word_for_word() {
+        let tmp = TempDir::new("knocks-refusal-text");
+        let cache = KnockCache::new(&tmp.path, 24);
+        cache
+            .append(knock("fine", t_epoch(1_000)), t_epoch(1_000))
+            .unwrap();
+        let path = cache.path().display().to_string();
+        let remedy = "It is cache: move the file aside to start fresh.";
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(Edit, String); 5] = [
+            (
+                |line| {
+                    line.as_object_mut().unwrap().remove("version");
+                },
+                format!(
+                    "Mesh knock cache '{path}' line 1 has no readable `version` field, so its shape is unknown; this Coyote writes version 2. {remedy}"
+                ),
+            ),
+            (
+                |line| line["version"] = serde_json::json!(3),
+                format!(
+                    "Mesh knock cache '{path}' line 1 is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. {remedy}"
+                ),
+            ),
+            (
+                |line| line["version"] = serde_json::json!(1),
+                format!(
+                    "Mesh knock cache '{path}' line 1 is version 1 but this Coyote writes version 2. It predates this layout and no migration exists for versions before 2. {remedy}"
+                ),
+            ),
+            (
+                |line| line["note"] = serde_json::json!("hand edited"),
+                format!("Mesh knock cache '{path}' line 1 is not a knock record. {remedy}"),
+            ),
+            (
+                |line| line["received_at"] = serde_json::json!("yesterday"),
+                format!(
+                    "Mesh knock cache '{path}' line 1 has a `received_at` that is not an RFC 3339 timestamp. {remedy}"
+                ),
+            ),
+        ];
+        for (edit, expected) in edits {
+            let mut line = serde_json::to_value(knock("fine", t_epoch(1_000))).unwrap();
+            edit(&mut line);
+            fs::write(cache.path(), format!("{line}\n")).unwrap();
+            assert_eq!(
+                cache.list(t_epoch(1_000)).unwrap_err().to_string(),
+                expected
+            );
+        }
+
+        fs::remove_file(cache.path()).unwrap();
+        fs::create_dir(cache.path()).unwrap();
+        assert_eq!(
+            cache.list(t_epoch(1_000)).unwrap_err().to_string(),
+            format!("Failed to read mesh knock cache '{path}'")
+        );
+    }
+
+    /// A record that fails to serialize cannot be built from these types, so the noun in
+    /// "Failed to serialize a mesh {}" is pinned here instead of through a write.
+    #[test]
+    fn the_serialize_failure_nouns_are_pinned_word_for_word() {
+        assert_eq!(<KnockRecord as StoreRecord>::SERIALIZE_NOUN, "knock");
+        assert_eq!(<GrantRecord as StoreRecord>::SERIALIZE_NOUN, "grant");
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_opened_is_named() {
+        let tmp = TempDir::new("knocks-lock-open");
+        let cache = KnockCache::new(&tmp.path, 24);
+        let lock_path = cache.path().with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+
+        let err = cache
+            .append(knock("fine", t_epoch(1_000)), t_epoch(1_000))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            err,
+            format!(
+                "Failed to open mesh knock cache lock '{}'",
+                lock_path.display()
+            )
+        );
+    }
+
+    /// Every record `append` refuses, by the whole text, each one refused while every
+    /// field checked after it is bad too, so the order of the checks is pinned.
+    fn append_refusals(cache: &KnockCache) -> Vec<String> {
+        let mut record = KnockRecord {
+            version: KNOCK_RECORD_VERSION + 1,
+            received_at: "yesterday".to_string(),
+            identity_hash: "AB".repeat(16),
+            destination_hash: "abc".to_string(),
+            name_hash: "a".repeat(NAME_HASH_HEX_LEN - 1),
+            display_name: Some(format!("{}\u{7}", "n".repeat(MAX_DISPLAY_NAME_BYTES))),
+            intro: Some(format!("{}\u{7}", "x".repeat(KNOCK_INTRO_MAX_CHARS))),
+            hops: 1,
+        };
+        let fixes: [fn(&mut KnockRecord); 9] = [
+            |_| {},
+            |record| record.version = KNOCK_RECORD_VERSION,
+            |record| record.received_at = rfc3339_utc(t_epoch(1_000)),
+            |record| record.identity_hash = fake_hash(0x11),
+            |record| record.destination_hash = fake_hash(0x22),
+            |record| record.name_hash = String::new(),
+            |record| record.display_name = Some("Bob\u{7}".to_string()),
+            |record| record.intro = Some("hi\u{7}".to_string()),
+            |record| record.intro = None,
+        ];
+        fixes
+            .into_iter()
+            .map(|fix| {
+                fix(&mut record);
+                cache
+                    .append(record.clone(), t_epoch(1_000))
+                    .unwrap_err()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    const APPEND_REFUSALS: [&str; 9] = [
+        "A knock record is version 3 but this Coyote writes version 2; refusing to cache it.",
+        "A knock's `received_at` is not an RFC 3339 timestamp; refusing to cache it.",
+        "A knock identity_hash is not 32 lowercase hex characters; refusing to cache it.",
+        "A knock destination_hash is not 32 lowercase hex characters; refusing to cache it.",
+        "A knock name_hash is neither empty nor 20 lowercase hex characters; refusing to cache it.",
+        "A knock display_name is longer than 64 bytes; refusing to cache it.",
+        "A knock intro is longer than 200 characters; refusing to cache it.",
+        "A knock intro contains control or invisible characters; refusing to cache it.",
+        "A knock display_name contains control or invisible characters; refusing to cache it.",
+    ];
+
+    /// A refused knock is refused before the lock: it creates no directory, and it does
+    /// not wait on a lock another process holds.
+    #[test]
+    fn append_refuses_word_for_word_before_taking_the_lock() {
+        let tmp = TempDir::new("knocks-refused-before-lock");
+        let cache = KnockCache::new(&tmp.path, 24);
+
+        assert_eq!(append_refusals(&cache), APPEND_REFUSALS);
+        assert!(!tmp.path.join("mesh").exists());
+
+        let cache = std::sync::Arc::new(cache);
+        let held = lock_waits::hold_file_lock(cache.path());
+        let (sent, refusals) = std::sync::mpsc::channel();
+        let refuser = std::thread::spawn({
+            let cache = std::sync::Arc::clone(&cache);
+            move || sent.send(append_refusals(&cache)).unwrap()
+        });
+        let refused = refusals.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        refuser.join().unwrap();
+
+        assert_eq!(
+            refused.expect("a refused knock waited on the lock"),
+            APPEND_REFUSALS
+        );
+        assert!(!cache.path().exists());
+    }
+
+    /// A bad line is found by a reader that already holds the lock, so a prune of a
+    /// corrupt cache waits for the holder before it refuses.
+    #[test]
+    fn a_prune_of_a_corrupt_cache_waits_for_the_lock_before_refusing() {
+        let tmp = TempDir::new("knocks-corrupt-under-lock");
+        let cache = std::sync::Arc::new(KnockCache::new(&tmp.path, 24));
+        fs::create_dir_all(cache.path().parent().unwrap()).unwrap();
+        fs::write(cache.path(), "not json\n").unwrap();
+        let held = lock_waits::hold_file_lock(cache.path());
+        let pruner = std::thread::spawn({
+            let cache = std::sync::Arc::clone(&cache);
+            move || cache.prune(t_epoch(1_000))
+        });
+
+        std::thread::sleep(Duration::from_millis(500));
+        let waiting = !pruner.is_finished();
+        drop(held);
+        let err = pruner.join().unwrap().unwrap_err().to_string();
+
+        assert!(waiting, "{err}");
+        assert!(err.contains("no readable `version` field"), "{err}");
+    }
+
+    /// A knock waits on the file lock for as long as another process holds it, well
+    /// past the bounded wait other stores give up after, and lands once it is let go.
+    #[test]
+    fn an_append_waits_on_the_file_lock_without_a_bound() {
+        let tmp = TempDir::new("knocks-unbounded-lock-wait");
+        let cache = std::sync::Arc::new(KnockCache::new(&tmp.path, 24));
+        let held = lock_waits::hold_file_lock(cache.path());
+        let writer = std::thread::spawn({
+            let cache = std::sync::Arc::clone(&cache);
+            move || cache.append(knock("late", t_epoch(1_000)), t_epoch(1_000))
+        });
+
+        std::thread::sleep(lock_waits::WELL_PAST_ANY_BOUNDED_WAIT);
+        let waiting = !writer.is_finished();
+        drop(held);
+        writer.join().unwrap().unwrap();
+
+        assert!(waiting);
+        assert_eq!(tags(&cache.list(t_epoch(1_000)).unwrap()), ["late"]);
+    }
+
+    /// A writer that took a free lock and let it go before anyone looked still counts as
+    /// having reached it.
+    #[test]
+    fn a_writer_past_a_free_lock_still_counts_as_having_reached_it() {
+        let tmp = TempDir::new("knocks-lock-arrival");
+        let cache = KnockCache::new(&tmp.path, 24);
+
+        cache
+            .append(knock("fine", t_epoch(1_000)), t_epoch(1_000))
+            .unwrap();
+
+        lock_waits::wait_for_a_writer_on(
+            &cache.path().with_added_extension("lock"),
+            0,
+            Duration::from_millis(100),
+        );
+    }
+
+    /// The data file is the temp file renamed into place, created under the umask like
+    /// the directory and the lock file, so umask 0 leaves all three whole.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_data_file_directory_and_lock_take_the_default_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("knocks-modes");
+        let cache = KnockCache::new(&tmp.path, 24);
+        let dir = cache.path().parent().unwrap().to_path_buf();
+        let lock_path = cache.path().with_added_extension("lock");
+        assert!(!dir.exists());
+
+        cache
+            .append(knock("first", t_epoch(1_000)), t_epoch(1_000))
+            .unwrap();
+
+        assert_eq!(mode(cache.path()), 0o666);
+        assert_eq!(mode(&dir), 0o777);
+        assert_eq!(mode(&lock_path), 0o666);
+        fs::set_permissions(cache.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        cache
+            .append(knock("second", t_epoch(1_000)), t_epoch(1_000))
+            .unwrap();
+        assert_eq!(mode(cache.path()), 0o666, "after a rewrite");
+        assert_eq!(
+            siblings_of(cache.path()),
+            ["knocks.jsonl", "knocks.jsonl.lock"],
+            "the atomic write leaves no temp file behind"
+        );
     }
 }
