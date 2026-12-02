@@ -778,6 +778,31 @@ fn shipped_execute_command_honours_every_answer() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// The diff fs_patch and fs_write show before asking names the file on
+/// both sides, not `-` for the new contents they pipe to git.
+#[test]
+fn shipped_fs_patch_and_fs_write_diffs_name_the_file_on_both_sides() {
+    require_tools();
+    let dir = scratch_dir("shipped-diff-header");
+    for (tool, content) in [
+        ("fs_patch.sh", "@@\n-old\n+new\n"),
+        ("fs_write.sh", "new\n"),
+    ] {
+        fs::write(dir.join("f.txt"), "old\n").unwrap();
+        let args = json!({"path": "f.txt", "content": content});
+        let body = shipped(tool, &format!("export LLM_TOOL_RAW_JSON='{args}'"));
+        let run = run_helper(&dir, Some(&[json!(true)]), &body, false);
+        assert_eq!(run.code, 0, "{tool}: {}\n{}", run.stdout, run.stderr);
+        let lines = run.other_lines();
+        for header in ["diff --git a/f.txt b/f.txt", "--- a/f.txt", "+++ b/f.txt"] {
+            assert!(lines.contains(&header), "{tool}: {}", run.stdout);
+        }
+        assert!(!run.stdout.contains("b/-"), "{tool}: {}", run.stdout);
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "new\n");
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn shipped_fs_rm_outside_the_working_directory_asks_and_fails_closed() {
     require_tools();
