@@ -434,6 +434,12 @@ impl FoldedCall {
     pub(super) fn foldable(&self) -> bool {
         !is_bookkeeping(&self.name)
     }
+
+    /// The arguments as a header shows them before the row width cuts
+    /// them further.
+    pub(super) fn short_args(&self) -> String {
+        short_args(&self.args.as_ref().map(Value::to_string).unwrap_or_default())
+    }
 }
 
 /// What a call printed: the tail of lines its row shows, whether the
@@ -1816,7 +1822,7 @@ fn folded_call_line(
     };
     let name = render::plain_text(&call.name);
     let state = tool_state(status, tick);
-    let args = short_args(&call.args.as_ref().map(Value::to_string).unwrap_or_default());
+    let args = call.short_args();
     let reserved = arrow.width() + name.width() + "()  ".len() + state.width();
     let args = fit_to_row(&args, reserved, width);
     let state_style = if matches!(status, ToolStatus::Failed { .. }) {

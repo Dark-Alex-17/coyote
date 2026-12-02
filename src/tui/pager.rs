@@ -1220,8 +1220,9 @@ impl Pager {
                 Some(ToolStatus::Failed { error, .. }) => error.as_str(),
                 _ => "",
             };
+            let header = format!("{}({})", call.name, call.short_args());
             call.foldable()
-                && [call.tail.full.text(), error]
+                && [header.as_str(), call.tail.full.text(), error]
                     .iter()
                     .any(|text| render::plain_text(text).to_lowercase().contains(&needle))
         };
@@ -2932,6 +2933,45 @@ mod tests {
         assert!(frame.contains("secrets.toml is locked"), "{frame}");
         assert!(!frame.contains("3 matches"), "{frame}");
         assert!(!pager.missed, "{frame}");
+    }
+
+    /// A find for what a node call's header shows, its tool name or an
+    /// argument, opens the folded node row on that call.
+    #[test]
+    fn a_find_over_a_folded_node_row_looks_in_its_call_headers() {
+        for (query, opened, still_folded) in [
+            ("src/lib.rs", "pub fn lib", "3 matches"),
+            ("FS_GREP", "3 matches", "pub fn lib"),
+        ] {
+            let mut cells = Vec::new();
+            let (mut live, mut pager) = one_node_thread(&[("fs_grep", "3 matches\n", None)]);
+            let now = Instant::now();
+            live.tool_started(
+                PLANNER,
+                Some("plan".to_string()),
+                "call-path".to_string(),
+                "fs_read".to_string(),
+                Some(serde_json::json!({"path": "src/lib.rs"})),
+                now,
+            );
+            live.tool_output(PLANNER, Some("plan"), "call-path", b"pub fn lib\n");
+            live.tool_finished(PLANNER, Some("plan"), "call-path", ok_end(300), now);
+            draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+            pager.step_focus(&live, false);
+            pager.toggle_focused(&mut live);
+            draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+            assert!(!live_rows(&live, "planner-b2")[0].expanded(), "{query}");
+
+            pager.open_find();
+            for c in query.chars() {
+                pager.find_char(c);
+            }
+            pager.submit_find();
+            let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+            assert!(!pager.missed, "{query}: {frame}");
+            assert!(frame.contains(opened), "{query}: {frame}");
+            assert!(!frame.contains(still_folded), "{query}: {frame}");
+        }
     }
 
     /// A bookkeeping call under a node row is drawn as its tool row is,
