@@ -44,11 +44,12 @@ emit() {
 
 # The results that keep a record from being green; a test that did not run
 # counts, since a finalize record needs a test that did.
-passing=$(python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import verify_record; print(json.dumps(verify_record.PASSING))' "$shared")
+passing=$(python3 -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import verify_record; print(json.dumps(verify_record.PASSING))' "$shared" 2>&1) ||
+  emit missing "" "could not read the passing verdicts from verify_record.py: ${passing:0:300}"
 FAILING='[.[] | select((.verdict as $v | '"$passing"' | any(. == $v) | not) or (.role == "test" and .verdict == "not_run"))
   | "\(.role) `\(.cmd)` \(.verdict)" + (if (.note // "") != "" then " (\(.note | .[0:300]))" else "" end)] | join("; ")'
 
-lookup=$(python3 "$shared/verify_record.py" lookup --root "$project_dir" --tier finalize 2>/dev/null) || lookup=''
+lookup=$(python3 -B "$shared/verify_record.py" lookup --root "$project_dir" --tier finalize 2>/dev/null) || lookup=''
 # The suite command exactly as the finalize gate would record it; the
 # subshell keeps utils.sh's errexit out of this script.
 test_cmd=$(
@@ -58,10 +59,11 @@ test_cmd=$(
 ) || test_cmd=''
 floor_sha=''
 if [[ -n "$floor" ]]; then
-  floor_sha=$(git -C "$project_dir" rev-parse --verify -q "$floor^{commit}" 2>/dev/null) || floor_sha=$floor
+  floor_sha=$(git -C "$project_dir" rev-parse --verify -q "$floor^{commit}" 2>/dev/null) || floor_sha=''
 fi
 # A record counts only when it was written with the same floor (none for
-# none) and its suite ran the same command: the floor decides both what fmt's
+# none; finalize_gate.sh records a floor that does not resolve as none) and
+# its suite ran the same command: the floor decides both what fmt's
 # rewrites belong to and which base pre-existing failures were judged against.
 if [[ $(jq -r '.status // "missing"' <<<"$lookup" 2>/dev/null) =~ ^(green|red)$ ]] &&
   FLOOR_SHA=$floor_sha TEST_CMD_RUN=$test_cmd jq -e '(.record.floor // "") == env.FLOOR_SHA

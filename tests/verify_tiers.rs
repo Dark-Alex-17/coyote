@@ -221,6 +221,8 @@ fn commit_file_dated_2001(dir: &Path, file: &str) -> String {
 fn scrubbed(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    // Keeps the scripts' python imports from writing __pycache__ into assets.
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     for name in CLEARED {
         cmd.env_remove(name);
     }
@@ -4354,6 +4356,52 @@ fn finalize_check_reuses_a_record_only_for_the_same_floor() {
     assert!(
         unfloored.starts_with("finalize gate ran on tree "),
         "{unfloored}"
+    );
+
+    let unresolved = check("no-such-ref");
+    assert!(
+        unresolved.ends_with(", reused"),
+        "a floor that does not resolve is recorded as none: {unresolved}"
+    );
+    assert_eq!(lines(&runs).len(), 3);
+}
+
+/// finalize_check reports missing with the reason when it cannot read
+/// verify_record's passing verdicts, rather than judging records without
+/// them. A sitecustomize seats a verify_record module without them, which
+/// only that import sees.
+#[test]
+fn finalize_check_is_missing_when_the_passing_verdicts_cannot_be_read() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-check-passing");
+    let dir = committed(&root.0);
+    write_finalize(&dir, json!([result_item("test", "green")]));
+    let site = root.0.join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(
+        site.join("sitecustomize.py"),
+        "import sys, types\nsys.modules['verify_record'] = types.ModuleType('verify_record')\n",
+    )
+    .unwrap();
+    let state = json!({
+        "project_dir": path_str(&dir),
+        "review_tree_before": worktree_tree(&dir),
+    });
+    let out = run_script(
+        FINALIZE_CHECK,
+        &dir,
+        &state,
+        &[("TEST_CMD", "run test"), ("PYTHONPATH", path_str(&site))],
+    );
+    let record = &out["full_suite_record"];
+    assert_eq!(str_field(record, "status"), "missing", "{out}");
+    let detail = str_field(record, "detail");
+    assert!(
+        detail.starts_with("could not read the passing verdicts from verify_record.py: ")
+            && detail.contains("PASSING"),
+        "{out}"
     );
 }
 
