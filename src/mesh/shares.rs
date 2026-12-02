@@ -906,6 +906,15 @@ impl ShareSet {
         if changed {
             let yaml =
                 serde_yaml::to_string(&next).context("Failed to serialize the mesh share list")?;
+            // The workspace config dir is shared with the rest of Coyote, which creates it
+            // under the umask, so its mode must not depend on which feature made it first.
+            if layer == Layer::Workspace
+                && let Some(parent) = path.parent()
+            {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create directory '{}'", parent.display())
+                })?;
+            }
             write_atomically(path, yaml.as_bytes())?;
             debug!(
                 "Mesh share list '{}' updated: {}",
@@ -2456,6 +2465,48 @@ mod tests {
         assert!(!locations.global.exists());
         assert!(set.workspace_exists);
         assert_eq!(set.write_target(WriteScope::Auto), Layer::Workspace);
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn a_workspace_share_write_creates_a_missing_workspace_config_dir_under_the_umask() {
+        let _umask = crate::testing::UmaskGuard::zero();
+        let fx = Fixture::new("shares-workspace-dir-mode");
+        let workspace = fx.locations().workspace;
+        let dir = workspace.parent().unwrap().to_path_buf();
+        assert!(!dir.exists());
+
+        fx.load()
+            .apply(allow("docs/**"), WriteScope::Workspace)
+            .unwrap();
+
+        assert_eq!(mode(&dir), 0o777);
+        assert_eq!(mode(&workspace), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn a_global_share_write_creates_a_missing_mesh_dir_owner_only_and_the_list_0600() {
+        let _umask = crate::testing::UmaskGuard::zero();
+        let fx = Fixture::new("shares-global-dir-mode");
+        let global = fx.locations().global;
+        let dir = global.parent().unwrap().to_path_buf();
+        assert!(!dir.exists());
+
+        fx.load()
+            .apply(allow("docs/**"), WriteScope::Global)
+            .unwrap();
+
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&global), 0o600);
     }
 
     /// Two sets loaded from one directory each apply an edit without reloading: both
