@@ -484,7 +484,9 @@ fn retrospective_docs_describe_follow_ups_first() {
     );
     assert_anchors(
         "design-retrospective/config.yaml",
-        &["the caller records them as follow-ups by default and adopts only small and safe ones in the run"],
+        &[
+            "the caller records them as follow-ups by default and adopts only small and safe ones in the run",
+        ],
     );
 }
 
