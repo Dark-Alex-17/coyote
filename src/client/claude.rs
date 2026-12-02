@@ -1459,8 +1459,9 @@ mod tests {
             "toolu_A",
             vec![png_attachment("dG9vbA=="), png_attachment("dXNlcg==")],
         );
-        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_messages = vec!["see [Image #2]".into()];
         result.user_images = vec!["/tmp/a.png".into()];
+        result.user_message_images = vec![vec!["/tmp/gone.png".into(), "/tmp/a.png".into()]];
         let body = build_body(vec![result], false);
 
         let blocks = tool_result_blocks(&body, 2);
@@ -1469,7 +1470,7 @@ mod tests {
             json!([
                 { "type": "text", "text": "\"ok\"" },
                 png_block("dG9vbA=="),
-                { "type": "text", "text": "Image #1 from the user's message sent mid-turn" },
+                { "type": "text", "text": "Image #2 from the user's message sent mid-turn" },
                 png_block("dXNlcg=="),
             ]),
             "body: {body}"

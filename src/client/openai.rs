@@ -1626,6 +1626,7 @@ mod tests {
             .with_attachments(vec![png("/tmp/tool.png"), user_image]);
         result.user_messages = vec!["see [Image #1]".into()];
         result.user_images = vec!["/tmp/a.png".into()];
+        result.user_message_images = vec![vec!["/tmp/a.png".into()]];
 
         let body = build_responses_body(vec![result], None);
 

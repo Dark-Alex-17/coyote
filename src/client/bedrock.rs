@@ -1533,6 +1533,7 @@ mod tests {
             .push(image_attachment("image/png", "dXNlcg=="));
         result.user_messages = vec!["see [Image #1]".into()];
         result.user_images = vec!["/tmp/a".into()];
+        result.user_message_images = vec![vec!["/tmp/a".into()]];
         let body = build_body_with(vec![result], "", false);
 
         assert_eq!(

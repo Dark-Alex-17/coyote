@@ -550,12 +550,13 @@ mod other_shells {
     /// streams byte for byte whatever locale the tool runs under.
     #[test]
     fn non_ascii_prompts_round_trip_under_every_locale() {
+        const UTF8_LOCALE: &str = "en_US.UTF-8";
         let question = "Go? caf\u{e9} \u{2713} \u{1f680}".to_owned();
         let answer = "Ada caf\u{e9} \u{2713} \u{1f680}".to_owned();
         for (ostype, locale) in [
             ("darwin24.0", Some("C")),
             ("linux-gnu", Some("POSIX")),
-            ("msys", Some("en_US.UTF-8")),
+            ("msys", Some(UTF8_LOCALE)),
             ("cygwin", None),
             ("msys", Some("C")),
         ] {
@@ -580,6 +581,11 @@ mod other_shells {
                 .env_remove("_COYOTE_PROMPT_OUT")
                 .env_remove("LANG")
                 .env_remove("LC_CTYPE")
+                .env_remove("LC_MESSAGES")
+                .env_remove("LC_COLLATE")
+                .env_remove("LC_NUMERIC")
+                .env_remove("LC_TIME")
+                .env_remove("LC_MONETARY")
                 .stdin(Stdio::from(reader))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -620,18 +626,17 @@ mod other_shells {
             let status = child.wait().unwrap();
             let stderr = drain.join().unwrap();
             assert!(status.success(), "{ostype} {locale:?}: {:?}", text(&stderr));
-            // A host without en_US.UTF-8 installed makes bash warn before the
-            // helper runs; those leading lines are the host's, not the
-            // helper's. C and POSIX always exist, so they never warn.
+            // A host without the UTF-8 locale installed makes bash warn
+            // before the helper runs; those leading lines are the host's,
+            // not the helper's. C and POSIX always exist, so they never warn.
             let host_warning = |line: &[u8]| {
                 let line = String::from_utf8_lossy(line);
-                line.contains("warning: setlocale:") && line.contains("(en_US.UTF-8)")
+                line.contains("warning: setlocale:") && line.contains(&format!("({UTF8_LOCALE})"))
             };
             let mut stderr_lines = stderr.split_inclusive(|&b| b == b'\n').peekable();
-            if locale == Some("en_US.UTF-8") && stderr_lines.peek().is_some_and(|l| host_warning(l))
-            {
+            if locale == Some(UTF8_LOCALE) && stderr_lines.peek().is_some_and(|l| host_warning(l)) {
                 eprintln!(
-                    "this host lacks en_US.UTF-8, so the {ostype} en_US.UTF-8 case only \
+                    "this host lacks {UTF8_LOCALE}, so the {ostype} {UTF8_LOCALE} case only \
                      checked bash's C fallback"
                 );
                 while stderr_lines.next_if(|l| host_warning(l)).is_some() {}
