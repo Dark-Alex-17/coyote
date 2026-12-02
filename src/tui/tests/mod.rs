@@ -2956,6 +2956,39 @@ fn a_tool_rows_secret_arguments_are_masked_wherever_the_row_is_drawn() {
     }
 }
 
+/// A styled narration line that loses its styling to the mask draws as
+/// plain text, with nothing of its escape codes left on the row.
+#[test]
+fn a_masked_styled_narration_leaves_no_escape_codes_behind() {
+    let mut harness = Harness::standalone(100, 24);
+    harness.app.begin_turn("call it", false);
+    let args = serde_json::json!({"password": "hunter2"});
+    harness.app.handle_msg(UiMsg::ToolNarration {
+        call_id: "call-1".to_string(),
+        name: "http_post".to_string(),
+        args: vec![args.to_string()],
+        line: format!("\x1b[1;36mCall\x1b[0m http_post \x1b[2m{args}\x1b[0m"),
+    });
+    start_tool(&mut harness, "call-1", "http_post", Some(args));
+    tool_output(&mut harness, "call-1", "done-k4\n");
+    finish_tool(&mut harness, "call-1", true, None);
+    harness.app.end_turn(false, &TurnOutcome::default());
+    harness.app.handle_key(ctrl(KeyCode::Up));
+    harness.press(KeyCode::Enter);
+    let open = harness.draw();
+    assert!(open.contains("done-k4"), "{open}");
+    let pager = pager_frame(&mut harness);
+    for frame in [&open, &pager] {
+        assert!(
+            frame.contains("Call http_post {\"password\":\"***\"}"),
+            "{frame}"
+        );
+        assert!(!frame.contains("hunter2"), "{frame}");
+        assert!(!frame.contains("[0m"), "{frame}");
+        assert!(!frame.contains('\x1b'), "{frame}");
+    }
+}
+
 #[test]
 fn a_failed_tool_row_shows_the_first_error_line_until_opened() {
     let mut harness = Harness::standalone(80, 24);

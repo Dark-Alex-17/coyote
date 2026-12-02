@@ -2191,7 +2191,7 @@ fn thread_rows_fold_behind_the_main_views_header_for_the_same_call() {
 }
 
 /// An open row of a child's thread masks a secret in the call line under
-/// its header as the main view's open row does.
+/// its header.
 #[test]
 #[serial]
 fn an_open_thread_row_masks_a_secret_in_its_call_line() {
@@ -2226,6 +2226,65 @@ fn an_open_thread_row_masks_a_secret_in_its_call_line() {
         assert!(open.contains("PATCH-DIFF"), "{open}");
         assert!(open.contains("API_TOKEN=*** curl -H"), "{open}");
         assert!(!open.contains("abc123"), "{open}");
+    });
+}
+
+/// The saved entry of the `http_post` call of `summary_calls`, which
+/// carries a password.
+fn password_entry() -> ChildEntry {
+    let (name, args) = &summary_calls()[2];
+    ChildEntry::Tool {
+        call_id: "call-top-0".to_string(),
+        name: name.to_string(),
+        args: args.to_string(),
+        output: "PATCH-DIFF\n".to_string(),
+    }
+}
+
+/// An open thread row whose masked arguments fit its header whole draws
+/// no call line under the header repeating them.
+#[test]
+#[serial]
+fn an_open_thread_row_with_masked_arguments_draws_them_once() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-thread-row-secret-once");
+        let mut harness = thread_harness(48);
+        child_calls(&mut harness, None, &summary_calls()[2..]);
+        open_with_entries(&mut harness, "sess_5d6e", "planner", vec![password_entry()]);
+        harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        harness.press(KeyCode::Enter);
+        let open = harness.draw();
+        assert!(open.contains("PATCH-DIFF"), "{open}");
+        assert_eq!(open.matches("\"password\":\"***\"").count(), 1, "{open}");
+        assert!(!open.contains("hunter2"), "{open}");
+    });
+}
+
+/// A find for a masked secret in a child's thread matches nothing, so
+/// it opens neither the folded row nor the node call carrying it.
+#[test]
+#[serial]
+fn a_find_for_a_masked_secret_in_a_thread_opens_no_row() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-thread-find-secret");
+        let mut harness = thread_harness(49);
+        let calls = &summary_calls()[2..];
+        child_calls(&mut harness, None, calls);
+        child_node(&mut harness, "plan", ChildNodeState::Started);
+        child_calls(&mut harness, Some("plan"), calls);
+        open_with_entries(&mut harness, "sess_5d6e", "planner", vec![password_entry()]);
+        assert!(harness.draw().contains("node plan"));
+
+        harness.press(KeyCode::Char('/'));
+        harness.type_text("hunter2");
+        harness.press(KeyCode::Enter);
+        let frame = harness.draw();
+        assert!(frame.contains("No match for \"hunter2\""), "{frame}");
+        assert_eq!(frame.matches("hunter2").count(), 1, "{frame}");
+        let thread = whole_thread(&mut harness);
+        assert!(!thread.contains("PATCH-DIFF"), "{thread}");
     });
 }
 
