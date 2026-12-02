@@ -1630,7 +1630,9 @@ fn records_left_in_the_common_git_dir_are_still_read() {
     let found = lookup_record(&dir, "round");
     assert_eq!(found["status"], "green", "{found}");
     assert!(
-        Path::new(str_field(&found, "path")).starts_with(common.join("coyote-verification")),
+        dunce::canonicalize(str_field(&found, "path"))
+            .unwrap()
+            .starts_with(common.join("coyote-verification")),
         "{found}"
     );
     assert_eq!(file_names(&store(&dir)), Vec::<String>::new());
