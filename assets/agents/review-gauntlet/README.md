@@ -266,7 +266,8 @@ The rules (all deterministic; the lines are split in `signals.py`, judged in
 - **The gauntlet checks the claim.** Every run's `verdict_gate` writes its
   lane table to `<cache>/<repo-id>/gauntlet-rounds/<HEAD sha>.json` in the
   user cache (`.shared/cache_root.py`: `COYOTE_CACHE_DIR`, else
-  `${XDG_CACHE_HOME:-~/.cache}/coyote`), each lane with its row status and
+  `${XDG_CACHE_HOME:-~/.cache}/coyote`, `%LOCALAPPDATA%\coyote` on
+  Windows), each lane with its row status and
   `green` by the definition above (a GREEN or GREEN (attention) row). A
   settled lane narrows only when the record at the `Re-review delta:` base,
   resolved to a full SHA with git, exists and shows that lane green.
