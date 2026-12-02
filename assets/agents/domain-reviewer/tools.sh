@@ -44,8 +44,9 @@ get_diff() {
   local diff_output=""
   if [[ -n "${base}" ]]; then
     local resolved rc=0
-    resolved=$(resolve_diff_base "${project_dir}" "${base}") || rc=$?
+    resolved=$(resolve_diff_base "${project_dir}" "${base}" 2>&1) || rc=$?
     if ((rc == 2)); then
+      echo "${resolved}" >> "$LLM_OUTPUT"
       return 1
     elif ((rc)); then
       echo "No merge-base between '${base}' and HEAD; diffing against '${base}' directly." >> "$LLM_OUTPUT"

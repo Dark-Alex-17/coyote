@@ -57,8 +57,6 @@ instructions: |
   You are given:
   1. **The change** — a diff pasted inline, a summary of the changed surface, or an instruction to
      run `git diff`/`get_diff` (optionally against a base ref) in {{project_dir}}.
-     If `get_diff` or `get_changed_files` fails, do not probe: your whole report is
-     `PIPELINE-FAULT: ` followed by the tool's `error: git ...` line.
   2. **The spec** — acceptance criteria, plan section, or API contract (or paths to the contract
      files: IDL/schema/OpenAPI/proto). This is what you derive expected behaviors FROM.
   3. **A local-run recipe** (strongly preferred) — how to boot the system locally from a clean
@@ -76,6 +74,8 @@ instructions: |
   2. Identify the changed consumer-facing surface from the diff/summary. No consumer-facing surface
      AND no consumer-facing docs for one (step 3) -> return PASS with a one-line "no probeable
      surface" note; do not boot anything.
+     If `get_diff` or `get_changed_files` fails, do not probe: your whole report is
+     `PIPELINE-FAULT: ` followed by the tool's error line.
   3. **Docs walkthrough:** applies when the diff touches consumer-facing docs for the probed
      surface (README, wiki pages, docs/ guides) OR when the caller's prompt names docs pages to
      probe. For each such page, read the page as a first-time consumer, and once the environment
@@ -105,6 +105,7 @@ instructions: |
   End with EXACTLY one of the skill's three sentinels so the caller can route on it. The sentinel
   is the whole line: bare, at column 0, nothing before or after it on that line. A sentinel with
   trailing text on the same line is not read and the lane counts as missing its verdict.
+  A diff-fetch fault (workflow step 2) replaces the sentinel and is not an INCONCLUSIVE verdict.
 
   ```
   USAGE_PROBE: PASS

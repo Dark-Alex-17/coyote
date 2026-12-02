@@ -1681,6 +1681,44 @@ fn completeness_gate_crash_counts_as_pipeline_fault() {
     );
 }
 
+/// A leader whose diff could not be fetched reports only the fault marker
+/// and the tool's error line. The gate keeps that report as it is instead of
+/// asking for the full sections, a retry that could drop the marker and let
+/// the slice read as clean.
+#[test]
+fn completeness_gate_keeps_a_fault_only_report_verbatim() {
+    if !python_available() {
+        return;
+    }
+    let report = "> ⚠️ PIPELINE-FAULT: error: git diff failed: fatal: bad revision 'no-such-ref'";
+    let gated = run_script(
+        "code-reviewer/scripts/completeness_gate.py",
+        &json!({
+            "domain_report": format!("\n{report}"),
+            "gate_attempts": 0,
+            "domain_group": {"domain": "x"}
+        }),
+    );
+    assert_eq!(
+        gated,
+        json!({}),
+        "the gate must not retry or rewrite: {gated}"
+    );
+    let state = json!({
+        "changed_files": ["a.go"],
+        "domain_reports": [report, "clean report. DOMAIN_REVIEW_COMPLETE"],
+        "findings": [],
+        "verifier_output": "[]",
+        "anchor_checked": true
+    });
+    let verdict = run_script("code-reviewer/scripts/verdict.py", &state)["verdict_out"].clone();
+    assert_eq!(verdict["verdict"], "NEEDS-HUMAN", "{verdict}");
+    assert!(
+        verdict.to_string().contains("1 of 2 domain review lane(s)"),
+        "{verdict}"
+    );
+}
+
 /// A report still missing a section after the retry is a pipeline fault the
 /// verdict counts, so it can never read MERGE-READY.
 #[test]

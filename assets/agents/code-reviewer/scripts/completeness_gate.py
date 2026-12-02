@@ -7,6 +7,10 @@ exactly once with the missing list; a second failure keeps the report,
 under a PIPELINE-FAULT banner that verdict.py counts, so the synthesis (and
 the human) can see the gap; a malformed report never sinks the whole review
 and never silently passes as complete.
+
+A report that starts with FAULT_MARKER is the lane's own fault (its diff could
+not be fetched) and is final: a retry asking for the full sections could make
+the model drop the marker, after which verdict.py would read the slice as clean.
 """
 
 import json
@@ -48,6 +52,10 @@ def main():
     attempts = state.get("gate_attempts")
     if not isinstance(attempts, int):
         attempts = 0
+
+    if report.lstrip().startswith(FAULT_MARKER):
+        print(json.dumps({}))
+        return
 
     missing = [desc for marker, desc in REQUIRED if marker not in report]
     if not missing:

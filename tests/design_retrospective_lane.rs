@@ -1,7 +1,8 @@
 //! Pins the design-retrospective agent and its wiring into the closing steps
 //! of sisyphus and architect: the agent stays read-only with its output
 //! contract, both orchestrators can spawn it, and the architect's Phase F
-//! numbering survives the inserted step.
+//! numbering survives the inserted step. Its read-only git scan also covers
+//! the review lanes' tools, which share the `_git` helper.
 
 use std::fs;
 use std::path::Path;
@@ -236,6 +237,35 @@ fn design_retrospective_git_tools_run_only_read_only_subcommands() {
             "{path} should run git; found no git invocations"
         );
         let mutating = mutating_subcommands(script);
+        assert!(
+            mutating.is_empty(),
+            "{path} must run only read-only git subcommands, got {mutating:?}"
+        );
+    }
+}
+
+/// The review lanes' diff tools share `_git` with design-retrospective, so
+/// the same scan keeps them read-only.
+#[test]
+fn review_lane_git_tools_run_only_read_only_subcommands() {
+    for lane in [
+        "code-reviewer",
+        "security-reviewer",
+        "probe",
+        "domain-reviewer",
+    ] {
+        let path = format!("{lane}/tools.sh");
+        let tools = agent_file(&path);
+        assert!(
+            !tools.contains("\n_git() {"),
+            "{path} must use the shared _git from .shared/utils.sh"
+        );
+        let subcommands = git_subcommands(&tools);
+        assert!(
+            subcommands.iter().any(|s| s == "diff"),
+            "the scan of {path} must see `diff`, got {subcommands:?}"
+        );
+        let mutating = mutating_subcommands(&tools);
         assert!(
             mutating.is_empty(),
             "{path} must run only read-only git subcommands, got {mutating:?}"
@@ -650,6 +680,7 @@ mod git_tools {
         );
         let scratch =
             ScratchDir(std::env::temp_dir().join(format!("coyote-design-retro-{unique}")));
+        let _ = fs::remove_dir_all(&scratch.0);
         let repo = scratch.0.join("repo");
         fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);

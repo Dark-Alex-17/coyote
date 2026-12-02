@@ -86,7 +86,7 @@ instructions: |
   1. **Fetch your slice's diff**: `get_diff --files <your files, comma-separated>` (add
      `--base <ref-or-range>` when the diff spec names one; omit it for staged/unstaged review).
      If `get_diff` fails, do not review: your whole report is `> ⚠️ PIPELINE-FAULT: `
-     followed by the tool's `error: git ...` line.
+     followed by the tool's error line.
   2. **Choose depth**:
      - **Direct** (slice is ≤3 files AND <400 changed lines): review each file's diff yourself,
        applying the loaded skill checklists exactly as a file-reviewer would.
@@ -172,7 +172,8 @@ instructions: |
      with the external location (repo + path:line) cited as evidence. A finding with no
      changed line to cite (missing code, a missing twin) is still reported at the location
      it is about; a script notes that it does not anchor, and never drops it.
-  8. **End with DOMAIN_REVIEW_COMPLETE** on its own line.
+  8. **End with DOMAIN_REVIEW_COMPLETE** on its own line. The one exception is a failed
+     `get_diff` (workflow step 1): that report is the fault marker and error line alone.
 
   ## Context
   - Project: {{project_dir}}

@@ -26,8 +26,9 @@ get_diff() {
 
   if [[ -n "${base}" ]]; then
     local resolved rc=0
-    resolved=$(resolve_diff_base "${project_dir}" "${base}") || rc=$?
+    resolved=$(resolve_diff_base "${project_dir}" "${base}" 2>&1) || rc=$?
     if ((rc == 2)); then
+      echo "${resolved}" >> "$LLM_OUTPUT"
       return 1
     elif ((rc)); then
       warn "No merge-base between '${base}' and HEAD; diffing against '${base}' directly" >> "$LLM_OUTPUT"
@@ -83,8 +84,9 @@ get_changed_files() {
 
   if [[ -n "${base}" ]]; then
     local resolved rc=0
-    resolved=$(resolve_diff_base "${project_dir}" "${base}") || rc=$?
+    resolved=$(resolve_diff_base "${project_dir}" "${base}" 2>&1) || rc=$?
     if ((rc == 2)); then
+      echo "${resolved}" >> "$LLM_OUTPUT"
       return 1
     elif ((rc)); then
       warn "No merge-base between '${base}' and HEAD; diffing against '${base}' directly" >> "$LLM_OUTPUT"
@@ -160,7 +162,7 @@ _argc_run() {
     _argc_tools=()
     _argc_parse
     if [ -n "${argc__fn:-}" ]; then
-        $argc__fn "${argc__positionals[@]}"
+        $argc__fn ${argc__positionals[@]+"${argc__positionals[@]}"}
     fi
 }
 

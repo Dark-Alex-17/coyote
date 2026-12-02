@@ -38,7 +38,7 @@ You are given:
 1. Load `security-review`.
 2. Get the diff (inline or via `get_diff`) and identify the changed files.
    If `get_diff` or `get_changed_files` fails, do not review: your whole report is
-   `PIPELINE-FAULT: ` followed by the tool's `error: git ...` line.
+   `PIPELINE-FAULT: ` followed by the tool's error line.
 2b. **Mechanized pre-pass (deterministic, read-only).** Before manual tracing, run whichever of
    these exist on PATH and fit the repo — never install anything, skip each silently when absent,
    time-box each to ~60s via `execute_command`:
@@ -63,7 +63,9 @@ You are given:
 
 ## Output — verdict (MANDATORY, exact format)
 
-End with EXACTLY one of these sentinels so the caller can route on it:
+When the diff could not be read (workflow step 2), the fault report replaces the sentinel: its
+first characters are `PIPELINE-FAULT:`, and `SECURITY_REVIEW: PASS` is never emitted.
+Otherwise, end with EXACTLY one of these sentinels so the caller can route on it:
 
 ```
 SECURITY_REVIEW: PASS

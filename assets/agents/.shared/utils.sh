@@ -524,14 +524,22 @@ resolve_diff_base() {
 
 # Prints the output of git run in <project_dir>. When git fails it prints
 # `error: git <subcommand> failed: <output>` instead and returns 1, so the
-# caller can tell a refused revision from an empty change.
+# caller can tell a refused revision from an empty change. Git's stderr only
+# ever appears in that message, so a warning never reads as output.
+# For commands whose nonzero status means failure, not --exit-code or --quiet.
 # Usage: _git <project_dir> <subcommand> [args...]
 _git() {
-  local project_dir="$1" output rc=0
+  local project_dir="$1" output err_file err rc=0
   shift
-  output=$(cd "${project_dir}" && git "$@" 2>&1) || rc=$?
+  if ! err_file=$(mktemp); then
+    printf 'error: git %s failed: could not create a temporary file' "${1:-}"
+    return 1
+  fi
+  output=$(cd "${project_dir}" && git "$@" 2>"${err_file}") || rc=$?
+  err=$(cat "${err_file}")
+  rm -f "${err_file}"
   if ((rc)); then
-    printf 'error: git %s failed: %s' "$1" "${output}"
+    printf 'error: git %s failed: %s' "${1:-}" "${err:-${output}}"
     return 1
   fi
   printf '%s' "${output}"
