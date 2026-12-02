@@ -7187,7 +7187,10 @@ const JQ_ARG_ALLOW_LIST: &[(&str, &[&str])] = &[
     ),
     ("coder/scripts/resolve_paths.sh", &["resolved"]),
     ("coder/scripts/route_review_result.sh", &["next_review"]),
-    ("coder/scripts/verify_build.sh", &["cmd", "exit_code", "timeout_route"]),
+    (
+        "coder/scripts/verify_build.sh",
+        &["cmd", "exit_code", "timeout_route"],
+    ),
     (
         "coder/scripts/verify_tests.sh",
         &[

@@ -790,7 +790,10 @@ fn round_selected_command_that_runs_no_test_is_a_selection_fault() {
     );
     assert_eq!(out["red_carry"], json!([]), "{out}");
     assert!(out.get("fix_attempts").is_none(), "{out}");
-    assert!(!dir.join("impacted.txt").exists(), "an impacted command ran");
+    assert!(
+        !dir.join("impacted.txt").exists(),
+        "an impacted command ran"
+    );
     let error = str_field(&out, "last_script_error");
     assert!(error.starts_with("script 'verify_tests' "), "{out}");
 
@@ -2936,7 +2939,11 @@ fn round_deadline_kill_reruns_verification_once_then_ends_the_run() {
         state["gate_retries"] = Value::from(retries);
         let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
         assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
-        assert_eq!(str_field(&out, "_next"), next, "gate_retries {retries}: {out}");
+        assert_eq!(
+            str_field(&out, "_next"),
+            next,
+            "gate_retries {retries}: {out}"
+        );
         assert!(
             str_field(&out, "gate_error").starts_with("verify_tests TIMED OUT after 1 s"),
             "{out}"

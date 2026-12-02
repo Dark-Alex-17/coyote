@@ -707,7 +707,9 @@ fn verify_gate_deadlines_keep_red_and_green_verdicts_and_refuse_bad_values() {
 }
 
 fn engine_timeout(node: &str) -> String {
-    format!("script '{node}' failed: Script '/agents/coder/scripts/{node}.sh' timed out after 3600s")
+    format!(
+        "script '{node}' failed: Script '/agents/coder/scripts/{node}.sh' timed out after 3600s"
+    )
 }
 
 fn engine_timeout_state(error: &str, gate_retries: u64) -> Value {
