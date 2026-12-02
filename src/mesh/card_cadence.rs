@@ -190,19 +190,27 @@ impl CardCadence {
             trigger,
             CardTrigger::Heard | CardTrigger::Answered | CardTrigger::Reheard
         ) {
-            self.state.update(decide)
-        } else {
-            let mut outcome = None;
-            self.state.change(
-                |state| {
-                    outcome = decide(state);
-                    outcome
-                        .is_some_and(|outcome| outcome.lifted)
-                        .then(|| state.refused.to_vec())
-                },
-                write_refusals,
-            );
+            let outcome = self.state.update(decide);
+            if let Some(Admission { lifted, .. }) = outcome {
+                debug_assert!(
+                    !lifted,
+                    "a hearing lifted a stop, and an update does not write it"
+                );
+            }
             outcome
+        } else {
+            self.state
+                .change(
+                    |state| {
+                        let outcome = decide(state);
+                        let refusals = outcome
+                            .is_some_and(|outcome| outcome.lifted)
+                            .then(|| state.refused.to_vec());
+                        (outcome, refusals)
+                    },
+                    write_refusals,
+                )
+                .0
         };
         let Some(Admission {
             admitted, deferred, ..
@@ -312,31 +320,30 @@ impl CardCadence {
     /// as a contact's skip is, and `true` says the caller may ask again at once.
     pub(crate) fn refused(&self, destination: &str) -> bool {
         let now = self.now();
-        let mut ask_again = false;
-        self.state.change(
-            |state| {
-                let contacted_since_asked = match (
-                    state.contacted.get(destination),
-                    state.last_asked.get(destination),
-                ) {
-                    (Some(contacted), Some(asked)) => contacted > asked,
-                    _ => false,
-                };
-                if contacted_since_asked && !Self::skipped_lately(state, destination, now) {
-                    state.last_asked.remove(destination);
-                    state.contact_skipped.insert(destination.to_string(), now);
-                    ask_again = true;
-                    return None;
-                }
-                if !state.refused.insert(destination.to_string()) {
-                    return None;
-                }
-                state.deferred.remove(destination);
-                Some(state.refused.to_vec())
-            },
-            write_refusals,
-        );
-        ask_again
+        self.state
+            .change(
+                |state| {
+                    let contacted_since_asked = match (
+                        state.contacted.get(destination),
+                        state.last_asked.get(destination),
+                    ) {
+                        (Some(contacted), Some(asked)) => contacted > asked,
+                        _ => false,
+                    };
+                    if contacted_since_asked && !Self::skipped_lately(state, destination, now) {
+                        state.last_asked.remove(destination);
+                        state.contact_skipped.insert(destination.to_string(), now);
+                        return (true, None);
+                    }
+                    if !state.refused.insert(destination.to_string()) {
+                        return (false, None);
+                    }
+                    state.deferred.remove(destination);
+                    (false, Some(state.refused.to_vec()))
+                },
+                write_refusals,
+            )
+            .0
     }
 
     /// The trust on the session's side may have changed (it sent this node a message,
@@ -345,10 +352,8 @@ impl CardCadence {
     pub(crate) fn lift(&self, destination: &str) {
         self.state.change(
             |state| {
-                state
-                    .refused
-                    .remove(destination)
-                    .then(|| state.refused.to_vec())
+                let lifted = state.refused.remove(destination);
+                ((), lifted.then(|| state.refused.to_vec()))
             },
             write_refusals,
         );
@@ -364,10 +369,8 @@ impl CardCadence {
                 state.contact_skipped.remove(destination);
                 state.contacted.remove(destination);
                 state.deferred.remove(destination);
-                state
-                    .refused
-                    .remove(destination)
-                    .then(|| state.refused.to_vec())
+                let lifted = state.refused.remove(destination);
+                ((), lifted.then(|| state.refused.to_vec()))
             },
             write_refusals,
         );
@@ -390,13 +393,13 @@ impl CardCadence {
                     .refused
                     .retain(|destination| !gone.contains(destination))
                 {
-                    return None;
+                    return ((), None);
                 }
                 debug!(
                     "Dropped the mesh card-fetch stops of {} sessions gone from the peer table",
                     gone.len()
                 );
-                Some(state.refused.to_vec())
+                ((), Some(state.refused.to_vec()))
             },
             write_refusals,
         );
@@ -1224,7 +1227,7 @@ mod tests {
     fn a_hearing_never_waits_on_a_refusals_write() {
         let tmp = crate::mesh::test_support::TempDir::new("card-cadence-hearing-unordered");
         let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
-        let cadence = CardCadence::persisted(path).unwrap();
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
         let wait = Duration::from_secs(2);
         let destinations = [D.to_string(), "e".repeat(32), "f".repeat(32)];
         let triggers = [
@@ -1255,6 +1258,16 @@ mod tests {
                 .all(|admitted| matches!(admitted, Ok((_, true)))),
             "a hearing waited on a refusals write: {admitted:?}"
         );
+        assert!(
+            state_free_at_writes(&path).is_empty(),
+            "a hearing wrote the refusals"
+        );
+        cadence.refused(D);
+        assert_eq!(
+            state_free_at_writes(&path),
+            [true],
+            "a write is recorded under this path"
+        );
     }
 
     /// The stops of sessions no longer known are dropped, on disk too, and the others
@@ -1274,6 +1287,10 @@ mod tests {
         assert!(cadence.is_refused(&kept));
         assert_eq!(load_card_refusals(&path).unwrap().to_vec(), [kept.as_str()]);
         let writes = state_free_at_writes(&path).len();
+        assert_eq!(
+            writes, 3,
+            "the two refusals and the prune are recorded under this path"
+        );
         cadence.prune_refusals(|_| true);
         assert_eq!(state_free_at_writes(&path).len(), writes);
     }

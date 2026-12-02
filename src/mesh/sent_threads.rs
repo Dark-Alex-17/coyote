@@ -203,7 +203,7 @@ impl SentThreads {
                     .iter()
                     .any(|recipient| recipient.thread == thread)
                 {
-                    return None;
+                    return ((), None);
                 }
                 recipients.push_back(SentRecipient {
                     thread: thread.to_string(),
@@ -217,9 +217,12 @@ impl SentThreads {
                     version: SENT_RECIPIENTS_VERSION,
                     recipients: recipients.iter().cloned().collect(),
                 };
-                Some(
-                    serde_json::to_vec(&file)
-                        .context("Failed to serialize the mesh sent-recipients list"),
+                (
+                    (),
+                    Some(
+                        serde_json::to_vec(&file)
+                            .context("Failed to serialize the mesh sent-recipients list"),
+                    ),
                 )
             },
             |path, json| {
@@ -270,7 +273,7 @@ impl SentThreads {
             .change(
                 |held| {
                     if !change(held) {
-                        return None;
+                        return ((), None);
                     }
                     held.evict_over_cap();
                     let file = SentThreadsFile {
@@ -278,13 +281,17 @@ impl SentThreads {
                         sent: held.sent.iter().cloned().collect(),
                         received: held.received.iter().cloned().collect(),
                     };
-                    Some(
-                        serde_json::to_vec(&file)
-                            .context("Failed to serialize the mesh sent-threads list"),
+                    (
+                        (),
+                        Some(
+                            serde_json::to_vec(&file)
+                                .context("Failed to serialize the mesh sent-threads list"),
+                        ),
                     )
                 },
                 |path, json| write_atomically_owner_only(path, &json?),
             )
+            .1
             .unwrap_or(Ok(()))
     }
 }

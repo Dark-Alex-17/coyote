@@ -38,26 +38,32 @@ impl<S> OrderedSnapshot<S> {
         f(&mut self.state.lock())
     }
 
-    /// Applies `f`, which returns the snapshot to write or `None` when nothing needs
-    /// writing, then hands that snapshot to `write` with the state let go. Returns what
-    /// `write` returned, or `None` when nothing was written.
-    pub(crate) fn change<T, W>(
+    /// Applies `f`, which returns its result and the snapshot to write or `None` when
+    /// nothing needs writing, then hands that snapshot to `write` with the state let go.
+    /// Returns `f`'s result and what `write` returned, or `None` when nothing was
+    /// written.
+    pub(crate) fn change<R, T, W>(
         &self,
-        f: impl FnOnce(&mut S) -> Option<T>,
+        f: impl FnOnce(&mut S) -> (R, Option<T>),
         write: impl FnOnce(&Path, T) -> W,
-    ) -> Option<W> {
+    ) -> (R, Option<W>) {
         #[cfg(test)]
         if let Some(path) = &self.path {
             observations::arrive(path);
         }
         let _order = self.order.lock();
         let mut state = self.state.lock();
-        let snapshot = f(&mut state);
+        let (result, snapshot) = f(&mut state);
         drop(state);
-        let (path, snapshot) = (self.path.as_deref()?, snapshot?);
+        let (Some(path), Some(snapshot)) = (self.path.as_deref(), snapshot) else {
+            return (result, None);
+        };
         #[cfg(test)]
-        observations::write_begins(path, self.state.try_lock().is_some());
-        Some(write(path, snapshot))
+        {
+            let state_free = self.state.try_lock().is_some();
+            observations::write_begins(path, state_free);
+        }
+        (result, Some(write(path, snapshot)))
     }
 
     #[cfg(test)]
@@ -148,13 +154,15 @@ mod tests {
 
     /// Pushes `value` and writes the whole list as text.
     fn push(snapshot: &OrderedSnapshot<Vec<u32>>, value: u32) -> Option<()> {
-        snapshot.change(
-            |state| {
-                state.push(value);
-                Some(format!("{state:?}"))
-            },
-            |path, text| fs::write(path, text).unwrap(),
-        )
+        snapshot
+            .change(
+                |state| {
+                    state.push(value);
+                    ((), Some(format!("{state:?}")))
+                },
+                |path, text| fs::write(path, text).unwrap(),
+            )
+            .1
     }
 
     #[test]
@@ -187,10 +195,10 @@ mod tests {
         let tmp = TempDir::new("ordered-snapshot-free-at-write");
         let snapshot = snapshot(&tmp);
 
-        let free = snapshot.change(
+        let ((), free) = snapshot.change(
             |state| {
                 state.push(1);
-                Some(())
+                ((), Some(()))
             },
             |_, ()| snapshot.state_for_test().try_lock().is_some(),
         );
@@ -214,18 +222,20 @@ mod tests {
             // first write go instead of leaving the scope waiting on it.
             let (finish_tx, finish_rx) = mpsc::channel::<()>();
             let first = scope.spawn(move || {
-                snapshot.change(
-                    |state| {
-                        state.push(1);
-                        Some(state.clone())
-                    },
-                    |path, state| {
-                        writing_tx.send(()).unwrap();
-                        finish_rx.recv().unwrap();
-                        fs::write(path, format!("{state:?}")).unwrap();
-                        written.lock().push(state);
-                    },
-                )
+                snapshot
+                    .change(
+                        |state| {
+                            state.push(1);
+                            ((), Some(state.clone()))
+                        },
+                        |path, state| {
+                            writing_tx.send(()).unwrap();
+                            finish_rx.recv().unwrap();
+                            fs::write(path, format!("{state:?}")).unwrap();
+                            written.lock().push(state);
+                        },
+                    )
+                    .1
             });
             writing_rx.recv_timeout(WAIT).unwrap();
             assert!(
@@ -234,16 +244,18 @@ mod tests {
             );
             let since = arrivals_on(&path);
             let second = scope.spawn(move || {
-                snapshot.change(
-                    |state| {
-                        state.push(2);
-                        Some(state.clone())
-                    },
-                    |path, state| {
-                        fs::write(path, format!("{state:?}")).unwrap();
-                        written.lock().push(state);
-                    },
-                )
+                snapshot
+                    .change(
+                        |state| {
+                            state.push(2);
+                            ((), Some(state.clone()))
+                        },
+                        |path, state| {
+                            fs::write(path, format!("{state:?}")).unwrap();
+                            written.lock().push(state);
+                        },
+                    )
+                    .1
             });
             wait_for_a_change_on(&path, since, WAIT);
             finish_tx.send(()).unwrap();
@@ -261,10 +273,10 @@ mod tests {
         let snapshot = snapshot(&tmp);
         let path = snapshot.path().unwrap().to_path_buf();
 
-        let written = snapshot.change(
+        let ((), written) = snapshot.change(
             |state| {
                 state.push(1);
-                None::<()>
+                ((), None::<()>)
             },
             |path, ()| fs::write(path, "written").unwrap(),
         );
@@ -273,16 +285,22 @@ mod tests {
         assert!(!path.exists());
         assert!(state_free_at_writes(&path).is_empty());
         assert_eq!(snapshot.read(Vec::clone), [1], "the change is kept");
+        push(&snapshot, 2);
+        assert_eq!(
+            state_free_at_writes(&path),
+            [true],
+            "a write is recorded under this path"
+        );
     }
 
     #[test]
     fn a_snapshot_without_a_path_is_kept_in_memory_only() {
         let snapshot = OrderedSnapshot::new(Vec::new(), None);
 
-        let written = snapshot.change(
+        let ((), written) = snapshot.change(
             |state| {
                 state.push(1);
-                Some(())
+                ((), Some(()))
             },
             |_, ()| panic!("a snapshot without a path was written"),
         );
@@ -328,5 +346,11 @@ mod tests {
         assert_eq!(updated, Ok(()), "an update waited on a write");
         assert_eq!(read, Ok(vec![1]), "a read waited on a write");
         assert!(state_free_at_writes(snapshot.path().unwrap()).is_empty());
+        push(&snapshot, 2);
+        assert_eq!(
+            state_free_at_writes(snapshot.path().unwrap()),
+            [true],
+            "a write is recorded under this path"
+        );
     }
 }
