@@ -113,6 +113,8 @@ pub struct Role {
     model: Model,
     #[serde(skip)]
     structured_output: Option<StructuredOutputSpec>,
+    #[serde(skip)]
+    can_spawn_agents: Option<bool>,
 }
 
 impl Role {
@@ -444,6 +446,14 @@ impl Role {
 
     pub fn set_structured_output(&mut self, value: Option<StructuredOutputSpec>) {
         self.structured_output = value;
+    }
+
+    pub fn can_spawn_agents(&self) -> Option<bool> {
+        self.can_spawn_agents
+    }
+
+    pub fn set_can_spawn_agents(&mut self, value: Option<bool>) {
+        self.can_spawn_agents = value;
     }
 
     pub fn echo_messages(&self, input: &Input) -> String {

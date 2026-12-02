@@ -609,6 +609,7 @@ fn build_inline_role(
             schema: schema.clone(),
         }));
     }
+    role.set_can_spawn_agents(node.can_spawn_agents);
 
     if node.tools.as_deref().unwrap_or_default().is_empty() {
         role.set_enabled_tools(Some(Vec::new()));
@@ -736,6 +737,7 @@ mod tests {
     use super::test_support::{boxed_completion, completion_runner, transport_call};
     use super::*;
     use crate::config::{Agent, AgentConfig, AppState, WorkingMode};
+    use crate::function::agents::AGENT_FUNCTION_PREFIX;
     use crate::utils::create_abort_signal;
     use serde_json::json;
     use std::collections::HashMap;
@@ -769,6 +771,8 @@ mod tests {
             enabled_skills: None,
             inject_skill_instructions: None,
             skill_instructions: None,
+            can_spawn_agents: None,
+            unknown_keys: Default::default(),
         }
     }
 
@@ -2006,6 +2010,55 @@ mod tests {
         );
     }
 
+    async fn declared_tools_for(node: &LlmNode, ctx: &mut RequestContext) -> HashSet<String> {
+        let mut state = manager_with(&[]);
+        let abort = create_abort_signal();
+        let mut declared = HashSet::new();
+        run(
+            "n",
+            node,
+            &mut state,
+            ctx,
+            &abort,
+            &mut completion_runner(|input, _ctx, _abort| {
+                declared = input.declared_function_names();
+                boxed_completion(async { Ok(("done".to_string(), vec![])) })
+            }),
+        )
+        .await
+        .unwrap();
+        declared
+    }
+
+    #[tokio::test]
+    async fn can_spawn_agents_false_hides_agent_tools_from_the_model_per_node() {
+        let mut agent = Agent::test_new(AgentConfig {
+            can_spawn_agents: true,
+            ..AgentConfig::default()
+        });
+        agent.functions_mut().append_supervisor_functions();
+        agent.functions_mut().append_teammate_functions();
+        let mut ctx = plain_ctx();
+        ctx.agent = Some(agent);
+        let unflagged = node_with(None);
+        let mut flagged = node_with(None);
+        flagged.can_spawn_agents = Some(false);
+
+        for _ in 0..2 {
+            let names = declared_tools_for(&flagged, &mut ctx).await;
+            assert!(
+                !names.iter().any(|n| n.starts_with(AGENT_FUNCTION_PREFIX)),
+                "flagged node must not see agent__ tools, got: {names:?}"
+            );
+
+            let names = declared_tools_for(&unflagged, &mut ctx).await;
+            assert!(
+                names.contains("agent__spawn") && names.contains("agent__send_message"),
+                "unflagged node keeps the agent's agent__ tools, got: {names:?}"
+            );
+        }
+    }
+
     /// The llm node's inline role detaches its input from the parent
     /// session, so the tool-loop checkpoint never commits node rounds —
     /// including the checkpoint's own User/Assistant pair — into that
@@ -2121,6 +2174,17 @@ mod tests {
             assert!(baseline.structured_output().is_none());
             assert_eq!(role.enabled_tools(), baseline.enabled_tools());
             assert_eq!(role.enabled_mcp_servers(), baseline.enabled_mcp_servers());
+        }
+    }
+
+    #[test]
+    fn build_inline_role_carries_can_spawn_agents() {
+        let ctx = plain_ctx();
+        for flag in [None, Some(false), Some(true)] {
+            let mut node = node_with(None);
+            node.can_spawn_agents = flag;
+
+            assert_eq!(inline_role_for("n", &node, &ctx).can_spawn_agents(), flag);
         }
     }
 
