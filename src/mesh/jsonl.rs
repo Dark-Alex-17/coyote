@@ -51,7 +51,7 @@ pub(crate) enum LockWait {
     /// For as long as it takes.
     Blocking,
     /// Up to the given time, then refuses with "The mesh {store} lock '{path}' is held;
-    /// try again."
+    /// try again." Off unix it waits as `Blocking` does.
     Bounded(Duration),
 }
 
@@ -187,7 +187,7 @@ impl<R: StoreRecord> JsonlStore<R> {
     /// Coyote process of one identity shares the cache directory, and the write renames
     /// over the file itself, so the lock lives on a sibling that is never replaced. The
     /// lock file, like the data file, is created 0600 on unix, in a directory created
-    /// owner-only; a symlinked lock file is refused.
+    /// owner-only, and there a symlinked lock file is refused.
     fn file_lock(&self) -> Result<File> {
         if let Some(parent) = self.path.parent() {
             create_private_dir(parent)?;
@@ -466,6 +466,7 @@ mod tests {
         late.expect("taken once the holder lets go").unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_bounded_wait_refuses_a_lock_still_held_at_its_deadline() {
         let tmp = TempDir::new("jsonl-lock-bounded");

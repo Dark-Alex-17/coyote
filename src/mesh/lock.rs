@@ -3,9 +3,11 @@ use crate::mesh::identity::create_private_dir;
 use crate::mesh::mesh_cache_dir;
 use crate::mesh::redact_hashes;
 use crate::utils::fs::{
-    ExclusiveLock, lock_file_options, lock_within, open_lock_file, read_holder_pid,
-    refuse_symlinked_file, refused_symlink_open, write_holder_pid,
+    ExclusiveLock, lock_file_options, open_lock_file, read_holder_pid, refused_symlink_open,
+    write_holder_pid,
 };
+#[cfg(unix)]
+use crate::utils::fs::{lock_within, refuse_symlinked_file};
 
 use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -157,7 +159,7 @@ pub(crate) enum LockWaitKind {
     /// Waits for as long as it is held.
     Blocking,
     /// Retries every `EXCLUSIVE_LOCK_RETRY` for up to the given time, then gives up with
-    /// `LockFileFailure::Held`.
+    /// `LockFileFailure::Held`. Off unix it waits as `Blocking` does.
     Bounded(Duration),
     /// Gives up at once with `LockFileFailure::Held`.
     Try,
@@ -175,10 +177,11 @@ pub(crate) enum LockFileFailure {
     Lock(io::Error),
 }
 
-/// Opens `path` as `open_lock_file` does, created without truncating, 0600 on unix and
-/// refused when it is a symlink, and takes the exclusive advisory lock on it, held until
-/// the returned `File` drops. The caller creates the directory and words the failure.
+/// Opens `path` created without truncating, on unix 0600 and refused when it is a
+/// symlink, and takes the exclusive advisory lock on it, held until the returned `File`
+/// drops. The caller creates the directory and words the failure.
 pub(crate) fn open_and_lock(path: &Path, wait: LockWaitKind) -> Result<File, LockFileFailure> {
+    #[cfg(unix)]
     refuse_symlinked_file(path).map_err(LockFileFailure::Refused)?;
     let file =
         lock_file_options()
@@ -189,11 +192,14 @@ pub(crate) fn open_and_lock(path: &Path, wait: LockWaitKind) -> Result<File, Loc
             })?;
     match wait {
         LockWaitKind::Blocking => file.lock().map_err(LockFileFailure::Lock)?,
+        #[cfg(unix)]
         LockWaitKind::Bounded(wait) => match lock_within(&file, wait) {
             Ok(true) => {}
             Ok(false) => return Err(LockFileFailure::Held(file)),
             Err(err) => return Err(LockFileFailure::Lock(err)),
         },
+        #[cfg(not(unix))]
+        LockWaitKind::Bounded(_) => file.lock().map_err(LockFileFailure::Lock)?,
         LockWaitKind::Try => match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(LockFileFailure::Held(file)),
@@ -431,6 +437,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "");
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_and_lock_gives_up_on_a_holder_once_the_bounded_wait_runs_out() {
         let dir = TempDir::new("lock-open-and-lock-bounded");

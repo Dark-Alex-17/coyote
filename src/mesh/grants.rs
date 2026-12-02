@@ -65,8 +65,8 @@ const GRANT_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// A write waits on another process's lock for up to `EXCLUSIVE_LOCK_WAIT`, then
-/// refuses.
+/// On unix a write waits on another process's lock for up to `EXCLUSIVE_LOCK_WAIT`,
+/// then refuses.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
     lock_wait: LockWait::Bounded(EXCLUSIVE_LOCK_WAIT),
 };
@@ -1484,6 +1484,7 @@ mod tests {
 
     /// A grant waits on the file lock for up to `EXCLUSIVE_LOCK_WAIT`, then refuses
     /// naming the lock, and stores nothing.
+    #[cfg(unix)]
     #[test]
     fn a_grant_refuses_a_file_lock_still_held_after_the_bounded_wait() {
         let (store, _tmp) = store("grants-bounded-lock-wait");

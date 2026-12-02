@@ -1244,8 +1244,8 @@ impl EnvoySessions {
     /// is renamed over on every write, so the lock lives on a sibling that is never
     /// replaced. The store directory is created here, owner-only, which is why nothing
     /// takes the lock for a store that does not exist yet; a store a sweep listed is not
-    /// created, so the lock fails once its directory has gone. A holder is waited for up
-    /// to `EXCLUSIVE_LOCK_WAIT`, and a symlinked lock file is refused.
+    /// created, so the lock fails once its directory has gone. On unix a holder is waited
+    /// for up to `EXCLUSIVE_LOCK_WAIT`, and a symlinked lock file is refused.
     fn file_lock(&self) -> Result<File, EnvoyMemoryError> {
         if self.create_dir {
             create_private_dir_all(&self.dir).map_err(|source| EnvoyMemoryError::Io {
@@ -1979,6 +1979,7 @@ mod tests {
         late.expect("taken once the holder lets go").unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_index_lock_refuses_a_holder_that_outlasts_the_bounded_wait() {
         let tmp = TempDir::new("envoy-sessions-lock-bounded");

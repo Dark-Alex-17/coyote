@@ -138,8 +138,8 @@ pub(crate) const PENDING_STORE: Store = Store {
 };
 
 /// Both stores hold what other sessions asked and sent; like every mesh store, the data
-/// file and its lock are owner-only. A write waits on another process's lock for up to
-/// `EXCLUSIVE_LOCK_WAIT`, then refuses.
+/// file and its lock are owner-only. On unix a write waits on another process's lock for
+/// up to `EXCLUSIVE_LOCK_WAIT`, then refuses.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
     lock_wait: LockWait::Bounded(EXCLUSIVE_LOCK_WAIT),
 };
@@ -3614,6 +3614,7 @@ mod tests {
 
     /// A write waits on the file lock for up to `EXCLUSIVE_LOCK_WAIT`, then refuses
     /// naming the lock, and writes nothing.
+    #[cfg(unix)]
     #[test]
     fn a_store_write_refuses_a_file_lock_still_held_after_the_bounded_wait() {
         let tmp = TempDir::new("pending-bounded-lock-wait");
