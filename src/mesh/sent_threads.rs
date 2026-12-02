@@ -46,7 +46,8 @@ pub(crate) const SENT_RECIPIENTS_VERSION: u64 = 1;
 
 /// `sent-recipients-<instance_id>.json`, oldest first. Cache: a file that cannot be read
 /// or parsed is set aside and the list starts empty, and a follow-up on a thread it no
-/// longer names goes to the one session that replied in it, or is refused.
+/// longer names goes to the one session that replied in it, or is refused. A readable
+/// version other than `SENT_RECIPIENTS_VERSION` is refused and the file left in place.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SentRecipientsFile {
@@ -129,17 +130,22 @@ impl SentThreads {
     }
 
     /// Loads the lists at `path`, and the recipients beside it, each as `ListFile::read`
-    /// says. Nothing is created until the first thread or recipient is recorded. The
-    /// lists read are normalized as `Held::normalized` says, in memory only until the
-    /// next write; recipients whose thread is not a wire id are dropped.
+    /// says. Both files are read before either is set aside, so a refused version stops
+    /// the load with neither file moved. Nothing is created until the first thread or
+    /// recipient is recorded. The lists read are normalized as `Held::normalized` says,
+    /// in memory only until the next write; recipients whose thread is not a wire id are
+    /// dropped.
     pub(crate) fn load(path: PathBuf) -> Result<Self> {
+        let recipients_path = recipients_path_of(&path);
+        let threads = ListFile::Threads.read(&path);
+        let recipients = ListFile::Recipients.read::<SentRecipientsFile>(&recipients_path);
+        let (threads, recipients) = (threads?, recipients?);
         let held = ListFile::Threads
-            .read(&path)?
+            .kept(&path, threads)
             .map(Held::normalized)
             .unwrap_or_default();
-        let recipients_path = recipients_path_of(&path);
         let recipients = ListFile::Recipients
-            .read::<SentRecipientsFile>(&recipients_path)?
+            .kept(&recipients_path, recipients)
             .map(|file| {
                 file.recipients
                     .into_iter()
@@ -332,12 +338,14 @@ fn remove_shared_leftovers(dir: &Path) {
 
 enum ListParse {
     Version(u64),
-    /// `cause` says in plain words what is wrong with the file; `error` is the parser's
-    /// own account.
-    Corrupt {
-        cause: String,
-        error: String,
-    },
+    Corrupt(Unusable),
+}
+
+/// Why a list file cannot be used: `cause` says in plain words what is wrong with it;
+/// `error` is the reader's or parser's own account.
+struct Unusable {
+    cause: String,
+    error: String,
 }
 
 impl ListFile {
@@ -355,14 +363,13 @@ impl ListFile {
         }
     }
 
-    /// The file at `path`, or `None` when the list starts empty. A missing file is
-    /// empty. A file that cannot be read or parsed, or whose version cannot be read, is
-    /// set aside as `set_aside` says. A readable version other than `version` is
-    /// refused and the file left in place.
-    fn read<T: DeserializeOwned>(self, path: &Path) -> Result<Option<T>> {
-        let (cause, error) = match fs::read(path) {
+    /// Reads the file at `path` without touching it. A readable version other than
+    /// `version` is refused, and the file is left in place. Otherwise the result is the
+    /// file, `None` when it is missing, or why it cannot be used, which `kept` acts on.
+    fn read<T: DeserializeOwned>(self, path: &Path) -> Result<Result<Option<T>, Unusable>> {
+        match fs::read(path) {
             Ok(bytes) => match self.parse(&bytes) {
-                Ok(file) => return Ok(Some(file)),
+                Ok(file) => Ok(Ok(Some(file))),
                 Err(ListParse::Version(found)) => bail!(version_refusal(
                     self.name(),
                     path,
@@ -371,30 +378,43 @@ impl ListFile {
                     self.version(),
                     Remedy::Cache
                 )),
-                Err(ListParse::Corrupt { cause, error }) => (cause, error),
+                Err(ListParse::Corrupt(unusable)) => Ok(Err(unusable)),
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => ("could not be read".to_string(), err.to_string()),
-        };
-        self.set_aside(path, &cause, &error);
-        Ok(None)
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Ok(None)),
+            Err(err) => Ok(Err(Unusable {
+                cause: "could not be read".to_string(),
+                error: err.to_string(),
+            })),
+        }
+    }
+
+    /// The file `read` returned, or `None` when the list starts empty: a file that
+    /// cannot be used is set aside as `set_aside` says.
+    fn kept<T>(self, path: &Path, read: Result<Option<T>, Unusable>) -> Option<T> {
+        read.unwrap_or_else(|unusable| {
+            self.set_aside(path, &unusable.cause, &unusable.error);
+            None
+        })
     }
 
     /// Reads the version alone first so a file from another layout is refused by its
     /// version rather than set aside as corrupt for whatever field that layout added or
     /// dropped.
     fn parse<T: DeserializeOwned>(self, bytes: &[u8]) -> Result<T, ListParse> {
-        let probe: VersionProbe =
-            serde_json::from_slice(bytes).map_err(|err| ListParse::Corrupt {
+        let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
+            ListParse::Corrupt(Unusable {
                 cause: unversioned_cause(self.version()),
                 error: err.to_string(),
-            })?;
+            })
+        })?;
         if probe.version != self.version() {
             return Err(ListParse::Version(probe.version));
         }
-        serde_json::from_slice(bytes).map_err(|err| ListParse::Corrupt {
-            cause: format!("is not a version-{} {}", self.version(), self.name()),
-            error: err.to_string(),
+        serde_json::from_slice(bytes).map_err(|err| {
+            ListParse::Corrupt(Unusable {
+                cause: format!("is not a version-{} {}", self.version(), self.name()),
+                error: err.to_string(),
+            })
         })
     }
 
@@ -404,8 +424,6 @@ impl ListFile {
     /// and nothing downstream depends on the move.
     fn set_aside(self, path: &Path, cause: &str, error: &str) {
         let aside = path.with_extension("json.corrupt");
-        // The cost is chosen inside the log macro: the scan for user-facing wording
-        // reads every literal outside one, and the threads text names the peer.
         warn!(
             "Mesh {} '{}' {} ({}). Starting with an empty list, so {}. Nothing else needs to be done; delete '{}' once you no longer need it.",
             self.name(),
@@ -1037,6 +1055,11 @@ mod tests {
                 ))),
             "no warning names {path_text}; captured: {warns:#?}"
         );
+        assert_warned(&threads_set_aside_warning(
+            &path,
+            &unversioned_cause(SENT_THREADS_VERSION),
+            &parse_error::<VersionProbe>(b"{not json"),
+        ));
     }
 
     /// A file with a readable version 1 but another shape is not a list this build can
@@ -1076,6 +1099,15 @@ mod tests {
         )
     }
 
+    /// The warning a threads file set aside at `path` is reported with.
+    fn threads_set_aside_warning(path: &Path, cause: &str, error: &str) -> String {
+        format!(
+            "Mesh sent-threads list '{}' {cause} ({error}). Starting with an empty list, so mesh__send and mesh__ask refuse an earlier thread until the peer writes in it again; omit thread to start a new conversation. Nothing else needs to be done; delete '{}' once you no longer need it.",
+            path.display(),
+            path.with_extension("json.corrupt").display()
+        )
+    }
+
     fn assert_warned(expected: &str) {
         let warns = warn_snapshot();
         assert!(
@@ -1109,6 +1141,7 @@ mod tests {
 
         assert!(store.contains("m-1"), "the threads list loads as before");
         assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
         assert!(!recipients.exists(), "the corrupt file must be moved aside");
         assert_eq!(fs::read(&aside).unwrap(), b"{not json");
         assert_warned(&recipients_set_aside_warning(
@@ -1131,6 +1164,7 @@ mod tests {
             SentThreads::load(path).expect("a recipients list set aside must not block the load");
 
         assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
         assert!(!recipients.exists(), "the file must be moved aside");
         assert_eq!(
             fs::read(recipients.with_extension("json.corrupt")).unwrap(),
@@ -1195,6 +1229,7 @@ mod tests {
             SentThreads::load(path).expect("a stuck recipients list must not block the load");
 
         assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
         assert_eq!(fs::read(&recipients).unwrap(), b"{not json");
         assert!(aside.join("keep").exists());
         assert_warned(&recipients_set_aside_warning(
@@ -1221,14 +1256,15 @@ mod tests {
         let recipients = recipients_path_of(&path);
         let aside = recipients.with_extension("json.corrupt");
         fs::create_dir_all(&recipients).unwrap();
+        let read_error = fs::read(&recipients).unwrap_err().to_string();
 
         let store =
             SentThreads::load(path).expect("an unreadable recipients list must not block the load");
 
         assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
         assert!(!recipients.exists(), "the path must be moved aside");
         assert!(aside.is_dir());
-        let read_error = fs::read(&aside).unwrap_err().to_string();
         assert_warned(&recipients_set_aside_warning(
             &recipients,
             "could not be read",
@@ -1283,6 +1319,47 @@ mod tests {
     #[test]
     fn load_refuses_a_pre_baseline_recipients_version_as_having_no_migration() {
         assert_recipients_version_is_refused("sent-recipients-older", 0, "no migration");
+    }
+
+    /// A refused recipients file stops the load before anything is set aside, so a
+    /// corrupt threads list beside it is left where it is and no warning claims it was
+    /// started empty.
+    #[test]
+    fn a_refused_recipients_version_leaves_a_corrupt_threads_list_in_place() {
+        install_log_collector();
+        let tmp = TempDir::new("sent-recipients-refused-beside-corrupt");
+        let path = tmp.path.join("sent-threads-inst.json");
+        let recipients = recipients_path_of(&path);
+        let recipients_bytes = br#"{"version":2,"recipients":[]}"#;
+        fs::write(&path, b"{not json").unwrap();
+        fs::write(&recipients, recipients_bytes).unwrap();
+
+        let err = match SentThreads::load(path.clone()) {
+            Ok(_) => panic!("a version 2 recipients list must be refused"),
+            Err(err) => err.to_string(),
+        };
+
+        assert_eq!(
+            err,
+            version_refusal(
+                "sent-recipients list",
+                &recipients,
+                None,
+                2,
+                SENT_RECIPIENTS_VERSION,
+                Remedy::Cache
+            )
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+        assert_eq!(fs::read(&recipients).unwrap(), recipients_bytes);
+        assert!(!path.with_extension("json.corrupt").exists());
+        assert!(!recipients.with_extension("json.corrupt").exists());
+        let path_text = path.display().to_string();
+        let warns = warn_snapshot();
+        assert!(
+            !warns.iter().any(|message| message.contains(&path_text)),
+            "a warning names {path_text}; captured: {warns:#?}"
+        );
     }
 
     /// A file this build did not write as it is now is read as `record` would have
