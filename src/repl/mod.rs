@@ -2289,7 +2289,7 @@ pub(crate) fn repl_help_text(prefix: CommandPrefix) -> String {
         .join("\n");
     let text = format!(
         r###"{head}
-{:<24} Run an arbitrary shell command (stdout/stderr stream to your terminal; Ctrl+C interrupts)
+{:<24} Run a shell command (in the TUI its output shows in the transcript; use Ctrl+Z to suspend to the shell for an interactive program)
 
 Custom commands (macros): macros are coyote's custom commands. An enabled
 macro <name> runs top-level as .<name> [args...], equivalent to ".macro <name>".
