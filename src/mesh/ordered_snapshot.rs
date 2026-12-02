@@ -31,8 +31,9 @@ impl<S> OrderedSnapshot<S> {
         f(&self.state.lock())
     }
 
-    /// Changes state that is never written, without waiting on any write: whatever `f`
-    /// changes reaches the disk only with the next `change` that writes.
+    /// Changes the state without waiting on any write, for the parts of it no `change`
+    /// writes: whatever `f` changes reaches the disk only with the next `change` that
+    /// writes.
     pub(crate) fn update<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
         f(&mut self.state.lock())
     }
@@ -73,7 +74,8 @@ impl<S> OrderedSnapshot<S> {
 /// What `change` did for each path: how many changes arrived to take `order`, counted
 /// just before they take it, and whether `state` could be locked as each write began.
 /// Never forgotten, and every test snapshot has a path of its own under its own temp
-/// directory.
+/// directory. A store reopened on the same path counts toward the same records, so a
+/// test reads them before any reopen that writes.
 #[cfg(test)]
 pub(crate) mod observations {
     use parking_lot::Mutex;
@@ -303,5 +305,28 @@ mod tests {
             "[1, 2]"
         );
         assert_eq!(state_free_at_writes(snapshot.path().unwrap()), [true]);
+    }
+
+    /// An update and a read take no order lock, so neither waits on a write in progress.
+    #[test]
+    fn an_update_or_a_read_never_waits_on_a_write() {
+        let tmp = TempDir::new("ordered-snapshot-update-unordered");
+        let snapshot = snapshot(&tmp);
+        let (updated_tx, updated_rx) = mpsc::channel();
+        let (read_tx, read_rx) = mpsc::channel();
+        let writing = snapshot.order_for_test().lock();
+        let (updated, read) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                snapshot.update(|state| state.push(1));
+                updated_tx.send(()).unwrap();
+                read_tx.send(snapshot.read(Vec::clone)).unwrap();
+            });
+            let seen = (updated_rx.recv_timeout(WAIT), read_rx.recv_timeout(WAIT));
+            drop(writing);
+            seen
+        });
+        assert_eq!(updated, Ok(()), "an update waited on a write");
+        assert_eq!(read, Ok(vec![1]), "a read waited on a write");
+        assert!(state_free_at_writes(snapshot.path().unwrap()).is_empty());
     }
 }

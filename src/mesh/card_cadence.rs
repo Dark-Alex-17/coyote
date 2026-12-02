@@ -479,6 +479,8 @@ impl CardCadence {
     }
 }
 
+/// The write `change` makes for the refusals: `save_card_refusals` on the list taken
+/// under the state.
 fn write_refusals(path: &Path, refused: Vec<String>) {
     save_card_refusals(path, &refused);
 }
@@ -1214,6 +1216,45 @@ mod tests {
         });
         assert_eq!(state_free_at_writes(&path), [true]);
         assert!(CardCadence::persisted(path).unwrap().is_refused(D));
+    }
+
+    /// A hearing changes nothing that is written, so it never queues behind a refusals
+    /// write.
+    #[test]
+    fn a_hearing_never_waits_on_a_refusals_write() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-hearing-unordered");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path).unwrap();
+        let wait = Duration::from_secs(2);
+        let destinations = [D.to_string(), "e".repeat(32), "f".repeat(32)];
+        let triggers = [
+            CardTrigger::Heard,
+            CardTrigger::Answered,
+            CardTrigger::Reheard,
+        ];
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        let writing = cadence.state.order_for_test().lock();
+        let admitted: Vec<_> = std::thread::scope(|scope| {
+            for (destination, trigger) in destinations.iter().zip(triggers) {
+                let (cadence, admitted_tx) = (&cadence, admitted_tx.clone());
+                scope.spawn(move || {
+                    let admitted = cadence.admit(destination, trigger, true);
+                    admitted_tx.send((trigger, admitted)).unwrap();
+                });
+            }
+            let admitted = triggers
+                .iter()
+                .map(|_| admitted_rx.recv_timeout(wait))
+                .collect();
+            drop(writing);
+            admitted
+        });
+        assert!(
+            admitted
+                .iter()
+                .all(|admitted| matches!(admitted, Ok((_, true)))),
+            "a hearing waited on a refusals write: {admitted:?}"
+        );
     }
 
     /// The stops of sessions no longer known are dropped, on disk too, and the others
