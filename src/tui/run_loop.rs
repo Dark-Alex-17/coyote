@@ -16,7 +16,7 @@ use crate::events::{EventSink, NoticeKind, SubscriptionId};
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, PreparedPaste, is_command, prepare_clipboard_paste,
 };
-use crate::supervisor::notification::NotificationQueue;
+use crate::supervisor::notification::{NotificationQueue, SystemNotification};
 use crate::utils::{AbortSignal, ClipboardContent, create_abort_signal};
 use anyhow::{Result, bail};
 use crossterm::event::EventStream;
@@ -885,7 +885,13 @@ pub(super) fn restore_held_back(queue: &NotificationQueue, held_back: &mut Vec<Q
         return;
     }
     let later = take_user_messages(queue);
-    carry_over(queue, &held_back.drain(..).chain(later).collect::<Vec<_>>());
+    for line in held_back.drain(..).chain(later) {
+        debug_assert!(!line.command, "only prompts are held back: {line:?}");
+        queue.push(SystemNotification::UserMessage {
+            text: line.text,
+            images: line.images,
+        });
+    }
 }
 
 /// Where a copy went.

@@ -811,8 +811,10 @@ fn a_turn_end_waits_for_a_setting_queued_behind_another_command() {
 fn a_held_line_runs_next_with_its_pasted_images() {
     run_async(async {
         let _guard = TestConfigDirGuard::new("tui-finish-turn-held-images");
-        let ctx = chat_ctx();
+        let mut ctx = chat_ctx();
+        ctx.model = vision_model();
         let mut harness = Harness::for_ctx(&ctx);
+        harness.app.sync_from_ctx(&mut ctx);
         let mut immediate = ImmediateCommands::default();
         harness.app.begin_turn("explain", false);
         harness.app.pasted_images = vec!["/tmp/shot.png".to_string()];
@@ -836,6 +838,55 @@ fn a_held_line_runs_next_with_its_pasted_images() {
         .await;
         let AfterTurn::Next(_, line, images) = after else {
             panic!("the held line did not run next");
+        };
+        assert_eq!(line, "see [Image #1]");
+        assert_eq!(images, ["/tmp/shot.png"]);
+    });
+}
+
+/// An image line an Esc held back goes back on the ended turn's queue
+/// with its images and runs next with them.
+#[test]
+#[serial]
+fn an_image_line_held_back_by_esc_runs_next_with_its_images() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-esc-held-back-images");
+        let mut ctx = chat_ctx();
+        ctx.model = vision_model();
+        let mut harness = Harness::for_ctx(&ctx);
+        harness.app.sync_from_ctx(&mut ctx);
+        let mut immediate = ImmediateCommands::default();
+        let queue = NotificationQueue::new();
+        harness.app.begin_turn("explain", false);
+        harness.app.pasted_images = vec!["/tmp/shot.png".to_string()];
+        harness.type_text("see [Image #1]");
+        let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
+            panic!("the image line typed during a turn was not queued");
+        };
+        queued::queue_user_message(&queue, &text, images);
+        assert_eq!(harness.press(KeyCode::Esc), Some(Command::Interrupt));
+        let mut held_back = take_user_messages(&queue);
+        assert_eq!(
+            held_back,
+            [QueuedLine::prompt(
+                "see [Image #1]",
+                vec!["/tmp/shot.png".to_string()]
+            )]
+        );
+
+        restore_held_back(&queue, &mut held_back);
+        let after = finish_turn(
+            &mut harness.app,
+            &mut immediate,
+            ctx,
+            false,
+            &TurnOutcome::default(),
+            &queue,
+            false,
+        )
+        .await;
+        let AfterTurn::Next(_, line, images) = after else {
+            panic!("the image line Esc held back did not run next");
         };
         assert_eq!(line, "see [Image #1]");
         assert_eq!(images, ["/tmp/shot.png"]);

@@ -109,10 +109,11 @@ fn mid_turn_turn_with_images(
     harness
         .app
         .handle_msg(UiMsg::AssistantText("partial reply u5m".to_string()));
-    for line in lines {
+    for (at, line) in lines.iter().enumerate() {
+        let pasted = images.get(at).cloned().unwrap_or_default();
         harness
             .app
-            .handle_msg(UiMsg::QueuedInputSent(line.to_string(), Vec::new()));
+            .handle_msg(UiMsg::QueuedInputSent(line.to_string(), pasted));
     }
     harness
         .app
