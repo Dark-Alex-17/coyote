@@ -613,14 +613,38 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
     });
 }
 
-/// A `!` line that prints nothing leaves no fold arrow on its row.
+/// A `!` line that prints nothing leaves no fold arrow on its row. The
+/// check runs in a process of its own: in a shared libtest process the
+/// result lines of tests finishing beside it reach fd 1 while the turn
+/// captures it, so the capture would not be empty.
 #[cfg(unix)]
 #[test]
-#[serial]
 fn a_silent_bang_line_is_not_foldable() {
     if !crate::testing::posix_shell() {
         return;
     }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "tui::tests::a_silent_bang_line_is_not_foldable_child",
+            "--test-threads=1",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn the test binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore] // child half of a_silent_bang_line_is_not_foldable, run by it via --ignored --exact; not a skipped test
+fn a_silent_bang_line_is_not_foldable_child() {
     run_async(async {
         let _guard = TestConfigDirGuard::new("tui-bang-silent");
         let _tui_on = OwnerGuard::tui_for_test();
@@ -640,19 +664,9 @@ fn a_silent_bang_line_is_not_foldable() {
         let Some(Cell::Command { output, fold, .. }) = harness.app.transcript.cells().last() else {
             panic!("the `!` turn left no Command cell");
         };
-        // The turn still captures the newline the dispatch ends on. Under
-        // a shared-process runner libtest's result lines for other tests
-        // can land in the capture too; nothing else may, and the fold is
-        // checked only when they did not.
-        assert!(
-            output
-                .lines()
-                .all(|row| row.trim().is_empty() || row.starts_with("test ")),
-            "{output:?}"
-        );
-        if output.trim().is_empty() {
-            assert_eq!(*fold, None);
-        }
+        // The capture may still hold the newline the dispatch ends on.
+        assert!(output.trim().is_empty(), "{output:?}");
+        assert_eq!(*fold, None);
     });
 }
 
