@@ -1345,8 +1345,10 @@ impl Cell {
                     } else {
                         COLLAPSED_ARROW
                     };
-                    let mut lines =
-                        vec![Line::from(Span::styled(format!("{arrow}{header}"), faded))];
+                    let mut lines = vec![Line::from(vec![
+                        Span::styled(arrow, faded),
+                        Span::styled(header, faded),
+                    ])];
                     if open {
                         lines.extend(shell_output_tail(output));
                     }
@@ -1541,7 +1543,7 @@ impl Cell {
         } = self
         {
             let mut lines = render::plain_lines(&format!("> {name}"), width, renderer.faded);
-            lines.extend(render::preformatted_lines(output));
+            lines.extend(render::hard_wrap(render::preformatted_lines(output), width));
             return lines;
         }
         let tick = Some(renderer.tick);
@@ -1851,15 +1853,17 @@ fn output_lines(lines: &[String]) -> Vec<Line<'static>> {
 }
 
 /// The last `TOOL_OUTPUT_TAIL` lines of a `!` line's output, under a
-/// note of how many came before them; the pager shows them all.
+/// note of how many came before them; the pager shows them all. The cut
+/// is made before parsing, so a long output costs only its tail.
 fn shell_output_tail(output: &str) -> Vec<Line<'static>> {
-    let mut lines = render::preformatted_lines(output);
-    let earlier = lines.len().saturating_sub(TOOL_OUTPUT_TAIL);
-    if earlier > 0 {
-        lines.drain(..earlier);
-        let note = format!("[... {earlier} earlier lines]");
-        lines.insert(0, Line::from(Span::styled(note, DIM)));
-    }
+    let output = output.trim_end_matches(['\n', '\r']);
+    let Some((cut, _)) = output.rmatch_indices('\n').nth(TOOL_OUTPUT_TAIL - 1) else {
+        return render::preformatted_lines(output);
+    };
+    let earlier = output[..cut].matches('\n').count() + 1;
+    let note = format!("[... {earlier} earlier lines]");
+    let mut lines = vec![Line::from(Span::styled(note, DIM))];
+    lines.extend(render::preformatted_lines(&output[cut + 1..]));
     lines
 }
 
