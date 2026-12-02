@@ -5272,6 +5272,50 @@ mod tests {
         );
     }
 
+    /// A stamp write that fails is warned about once and not tried again: with nothing
+    /// forgotten, the load ends without another index write.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_load_stamp_is_warned_once_and_not_retried() {
+        install_log_collector();
+        let tmp = TempDir::new("envoy-sessions-stamp-not-retried");
+        let store = store(&tmp, &enabled());
+        store
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
+            .unwrap();
+        let real = tmp.path.join("real-index.json");
+        fs::rename(store.index_path(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, store.index_path()).unwrap();
+        let before = backdate_index(&store);
+        let dir = store.dir().display().to_string();
+
+        let loaded = store
+            .load(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                t_epoch(1_000) + STORE_STAMP_REFRESH + Duration::from_secs(1),
+            )
+            .unwrap();
+
+        assert_eq!(
+            loaded.map(|record| record.thread),
+            Some("thread-one".into())
+        );
+        assert_index_untouched(&store, &before, "a failed stamp is not written again");
+        let warned: Vec<String> = warn_snapshot()
+            .into_iter()
+            .filter(|line| line.contains("could not be stamped as used") && line.contains(&dir))
+            .collect();
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+    }
+
     fn store_index(tmp: &TempDir, instance: &str) -> PathBuf {
         stores_dir(&tmp.path).join(instance).join(INDEX_FILE)
     }
