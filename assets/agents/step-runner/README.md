@@ -219,10 +219,12 @@ suite is not reused, since this gate fails any suite that exits non-zero.
 It writes no record: a finalize record counts only when
 `.shared/finalize_gate.sh` wrote it, since only that gate runs fmt, check,
 lint and the suite together on one tree. `STEP_COMPLETE` reports
-`Tests: <tests_status> | Lint: <lint_status>` as these gates set them: for
+`Build: <build_status> | Tests: <tests_status> | Lint: <lint_status>` as
+these gates set them, and the review question shows the same line: for
 example `passed (full suite at the step gate)`, `passed (finalize record for
-this tree reused; ...)` or `NOT RUN (no lint command configured or
-detected)`. Each coder lap ran only targeted and impacted tests.
+this tree reused; ...)` or `NOT RUN (no build/check command configured or
+detected)`. A fix lap resets all three to `NOT RUN`. Each coder lap ran only
+targeted and impacted tests.
 
 ## Tuning
 

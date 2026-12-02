@@ -4807,11 +4807,20 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     let output = graph["nodes"]["end_success"]["output"].as_str().unwrap();
     assert!(
         output.contains(
-            "\nBuild: passed | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: "
+            "\nBuild: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: "
         ),
         "{output}"
     );
-    for key in ["tests_status", "lint_status"] {
+    let review = graph["nodes"]["gate_user_review"]["question"]
+        .as_str()
+        .unwrap();
+    assert!(
+        review.contains(
+            "\nBuild: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | "
+        ),
+        "{review}"
+    );
+    for key in ["build_status", "tests_status", "lint_status"] {
         assert!(
             graph["initial_state"][key]
                 .as_str()
@@ -4923,6 +4932,44 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
             &[("FORMAT_CMD", "true"), ("LINT_CMD", lint)],
         );
         assert_eq!(str_field(&gate, "lint_status"), status, "{lint}: {gate}");
+    }
+
+    for (build, status) in [
+        ("true", "passed"),
+        ("exit 3", "failed (exit 3)"),
+        (
+            "",
+            "NOT RUN (no build/check command configured or detected)",
+        ),
+    ] {
+        let gate = run_script(
+            "step-runner/scripts/verify_build.sh",
+            &dir,
+            &project_state(&dir),
+            &[("BUILD_CMD", build)],
+        );
+        assert_eq!(str_field(&gate, "build_status"), status, "{build}: {gate}");
+    }
+
+    let reset = run_script(
+        "step-runner/scripts/fix_loop_gate.sh",
+        &dir,
+        &json!({
+            "build_ok": false,
+            "build_output": "Ran: make check\nExit code: 3",
+            "build_status": "failed (exit 3)",
+            "tests_status": "passed (full suite at the step gate)",
+            "lint_status": "passed",
+        }),
+        &[],
+    );
+    assert_eq!(str_field(&reset, "_next"), "implement", "{reset}");
+    for key in ["build_status", "tests_status", "lint_status"] {
+        assert_eq!(
+            str_field(&reset, key),
+            graph["initial_state"][key].as_str().unwrap(),
+            "{key}: {reset}"
+        );
     }
 }
 

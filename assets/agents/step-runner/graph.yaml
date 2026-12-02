@@ -110,6 +110,7 @@ initial_state:
   lint_status: 'NOT RUN (the lint gate did not run)'
   build_ok: true
   build_output: ''
+  build_status: 'NOT RUN (the build gate did not run)'
   tests_ok: true
   tests_output: ''
   tests_status: 'NOT RUN (the test gate did not run)'
@@ -705,7 +706,7 @@ nodes:
       {{step_summary}}
 
       Handoff: {{handoff_path}}
-      Build: {{build_ok}} | Tests: {{tests_ok}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
+      Build: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
 
       Approve this step? (Answer with anything else to send revision
       instructions straight to the implementer.)
@@ -745,7 +746,7 @@ nodes:
       Step: {{step_number}} ({{step_title}})
       Plan: {{step_plan_path}}
       Handoff: {{handoff_path}}
-      Build: passed | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
+      Build: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
 
       {{step_summary}}
 
