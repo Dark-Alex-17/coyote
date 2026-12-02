@@ -292,32 +292,40 @@ impl<R: KeyedRecord> JsonlStore<R> {
     }
 }
 
-/// The lock files a writer has ever reached, so a test can tell a writer that got to the
-/// file lock from one that has not yet. Arrivals are never forgotten: a writer that took
-/// the lock and let it go before the test looked still counts, and every test store has a
-/// lock path of its own under its own temp directory.
+/// How many writers have ever reached each lock file, so a test can tell a writer that got
+/// to the file lock from one that has not yet. Arrivals are never forgotten: a writer that
+/// took the lock and let it go before the test looked still counts, and every test store
+/// has a lock path of its own under its own temp directory.
 #[cfg(test)]
 pub(crate) mod lock_waits {
     use parking_lot::Mutex;
+    use std::collections::HashMap;
     use std::fs::{self, File, OpenOptions};
     use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
     use std::time::{Duration, Instant};
 
     /// Longer than any bounded wait a mesh store gives up after, so a writer still
     /// waiting this long is waiting without a bound.
     pub(crate) const WELL_PAST_ANY_BOUNDED_WAIT: Duration = Duration::from_secs(3);
 
-    static ARRIVED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static ARRIVED: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
 
     pub(super) fn arrive(lock_path: &Path) {
-        ARRIVED.lock().push(lock_path.to_path_buf());
+        *ARRIVED.lock().entry(lock_path.to_path_buf()).or_default() += 1;
     }
 
-    /// Returns once a writer has reached the file lock at `lock_path`, now or earlier,
-    /// panicking if none has within `within`.
-    pub(crate) fn wait_for_a_writer_on(lock_path: &Path, within: Duration) {
+    pub(crate) fn arrivals_on(lock_path: &Path) -> usize {
+        ARRIVED.lock().get(lock_path).copied().unwrap_or(0)
+    }
+
+    /// Returns once more than `since` writers have reached the file lock at `lock_path`,
+    /// counting ones that have already let it go, panicking if that has not happened
+    /// within `within`. Pass the `arrivals_on` count taken before starting a writer to wait
+    /// for that writer only.
+    pub(crate) fn wait_for_a_writer_on(lock_path: &Path, since: usize, within: Duration) {
         let deadline = Instant::now() + within;
-        while !ARRIVED.lock().iter().any(|path| path == lock_path) {
+        while arrivals_on(lock_path) <= since {
             assert!(
                 Instant::now() < deadline,
                 "no writer reached the file lock '{}' within {within:?}",

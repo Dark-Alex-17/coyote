@@ -174,6 +174,11 @@ impl KnockCache {
         self.file.path()
     }
 
+    #[cfg(test)]
+    fn write_all(&self, records: &[KnockRecord]) -> Result<()> {
+        self.file.write_all(records)
+    }
+
     /// Refuses, with the file untouched and before taking any lock, anything the reader
     /// would refuse on the way back.
     pub(crate) fn append(&self, record: KnockRecord, now: SystemTime) -> Result<()> {
@@ -275,6 +280,7 @@ impl KnockCache {
 mod tests {
     use super::super::test_support::{TempDir, fake_hash, siblings_of, t_epoch};
     use super::*;
+    use crate::mesh::grants::GrantRecord;
     use crate::mesh::jsonl::lock_waits;
     use crate::mesh::{hex_lower, rfc3339_utc};
     use crate::testing::{install_log_collector, warn_snapshot};
@@ -323,7 +329,7 @@ mod tests {
             .map(|n| knock(&format!("k{n}"), t_epoch(base)))
             .collect();
         records.extend((0..expired).map(|n| knock(&format!("stale{n}"), t_epoch(base - 3_600))));
-        cache.file.write_all(&records).unwrap();
+        cache.write_all(&records).unwrap();
         (cache, tmp)
     }
 
@@ -604,7 +610,7 @@ mod tests {
         let cache = KnockCache::new(&tmp.path, 24);
         let mut legacy = serde_json::to_value(knock("old", t_epoch(1_000))).unwrap();
         legacy.as_object_mut().unwrap().remove("name_hash");
-        cache.file.write_all(&[]).unwrap();
+        cache.write_all(&[]).unwrap();
         fs::write(cache.path(), format!("{legacy}\n")).unwrap();
 
         let listed = cache.list(t_epoch(1_000)).unwrap();
@@ -836,7 +842,7 @@ mod tests {
             .collect();
         records.push(knock("b", t_epoch(10_000)));
         records.push(knock("stale", t_epoch(10_000 - 3_600)));
-        cache.file.write_all(&records).unwrap();
+        cache.write_all(&records).unwrap();
 
         assert_eq!(cache.prune(t_epoch(10_000)).unwrap(), 5);
 
@@ -1193,6 +1199,14 @@ mod tests {
         );
     }
 
+    /// A record that fails to serialize cannot be built from these types, so the noun in
+    /// "Failed to serialize a mesh {}" is pinned here instead of through a write.
+    #[test]
+    fn the_serialize_failure_nouns_are_pinned_word_for_word() {
+        assert_eq!(<KnockRecord as StoreRecord>::SERIALIZE_NOUN, "knock");
+        assert_eq!(<GrantRecord as StoreRecord>::SERIALIZE_NOUN, "grant");
+    }
+
     #[test]
     fn a_lock_that_cannot_be_opened_is_named() {
         let tmp = TempDir::new("knocks-lock-open");
@@ -1347,6 +1361,7 @@ mod tests {
 
         lock_waits::wait_for_a_writer_on(
             &cache.path().with_added_extension("lock"),
+            0,
             Duration::from_millis(100),
         );
     }

@@ -1323,6 +1323,7 @@ mod tests {
             let correlations = Arc::new(Correlations::new());
             correlations.attach_store(store, SystemTime::now()).unwrap();
             setup(&correlations);
+            let since = lock_waits::arrivals_on(&lock_path);
             fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
             let held = fs::OpenOptions::new()
                 .read(true)
@@ -1337,7 +1338,7 @@ mod tests {
                 let correlations = Arc::clone(&correlations);
                 move || step(&correlations)
             });
-            lock_waits::wait_for_a_writer_on(&lock_path, Duration::from_secs(10));
+            lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
             let (read, answered) = std::sync::mpsc::channel();
             let reader = std::thread::spawn({
                 let correlations = Arc::clone(&correlations);
