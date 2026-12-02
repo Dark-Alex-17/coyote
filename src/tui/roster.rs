@@ -28,7 +28,8 @@ use unicode_width::UnicodeWidthStr;
 const TITLE: &str = "Tasks";
 const HINT: &str = "j/k = move  h/l = fold  x = cancel  o = open  Enter = answer  q/Esc = close";
 /// The hint on a frame too narrow for all of it: the bottom border cuts
-/// it from the right, so the way out comes first.
+/// it from the right, so the way out comes first. It fits the pop-up on
+/// an 80-column frame; the vi keys go because the arrows do the same.
 const NARROW_HINT: &str = "q/Esc = close  o = open  x = cancel  h/l = fold";
 const EMPTY: &str = "(no tasks and no questions)";
 /// Where a question row's text starts, so it lines up with the names of
@@ -721,6 +722,21 @@ pub(super) mod tests {
         );
         let planner = shown.lines().find(|line| line.contains("planner")).unwrap();
         assert!(planner.contains("finished  02:49:05"), "{planner}");
+    }
+
+    /// A frame wide enough for the whole hint shows it on the bottom
+    /// border, ending with the answer and close keys.
+    #[test]
+    fn a_wide_frame_shows_the_whole_hint() {
+        let state = RosterState::new(tree_rows());
+        let shown = text(&draw(&state, 120, 24, false));
+        let bottom = shown
+            .lines()
+            .rev()
+            .find(|line| line.contains('\u{2518}'))
+            .unwrap();
+        assert!(bottom.contains(HINT), "{bottom}");
+        assert!(bottom.contains("Enter = answer  q/Esc = close"), "{bottom}");
     }
 
     /// Folds hide a subtree and keep the highlight on the folded task;
