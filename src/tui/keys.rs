@@ -1080,7 +1080,7 @@ fn vi_normal(code: KeyCode) -> Action {
 }
 
 /// The key help's keys: it scrolls and closes, nothing under it is
-/// reached.
+/// reached. Alt is ignored on purpose, so Alt+q closes like a bare q.
 fn help_key(key: KeyEvent, code: KeyCode) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match code {
@@ -1154,7 +1154,9 @@ fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
 /// The pager's keys: less's motions over the text, a find field, Tab
 /// for the threads pop-up, and over a child's thread the transcript's
 /// fold keys. `code` is the case-folded key; `G` and `N` are told from
-/// `g` and `n` by the key as typed or by Shift.
+/// `g` and `n` by the key as typed or by Shift. Browse ignores Alt on
+/// purpose but for Alt+c over a child's thread, so Alt+q closes like a
+/// bare q.
 fn pager_key(
     key: KeyEvent,
     code: KeyCode,
@@ -1217,19 +1219,14 @@ fn threads_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Char('u') if ctrl => Action::ThreadPickerHalfPage(-1),
         KeyCode::Char('q') if alt && !ctrl => Action::CloseThreadPicker,
         _ if ctrl || alt => Action::Nothing,
-        KeyCode::Char('q') if !ctrl => Action::CloseThreadPicker,
-        KeyCode::Up => Action::ThreadPickerMove(-1),
-        KeyCode::Down => Action::ThreadPickerMove(1),
-        KeyCode::Char('k') if !ctrl => Action::ThreadPickerMove(-1),
-        KeyCode::Char('j') if !ctrl => Action::ThreadPickerMove(1),
-        KeyCode::Right => Action::ThreadPickerUnfold,
-        KeyCode::Left => Action::ThreadPickerFold,
-        KeyCode::Char('l') if !ctrl => Action::ThreadPickerUnfold,
-        KeyCode::Char('h') if !ctrl => Action::ThreadPickerFold,
-        KeyCode::Char(' ') if !ctrl => Action::ThreadPickerToggle,
+        KeyCode::Char('q') => Action::CloseThreadPicker,
+        KeyCode::Up | KeyCode::Char('k') => Action::ThreadPickerMove(-1),
+        KeyCode::Down | KeyCode::Char('j') => Action::ThreadPickerMove(1),
+        KeyCode::Right | KeyCode::Char('l') => Action::ThreadPickerUnfold,
+        KeyCode::Left | KeyCode::Char('h') => Action::ThreadPickerFold,
+        KeyCode::Char(' ') => Action::ThreadPickerToggle,
         // `o` opens, as in the tasks pop-up.
-        KeyCode::Enter => Action::ThreadPickerChoose,
-        KeyCode::Char('o') if !ctrl => Action::ThreadPickerChoose,
+        KeyCode::Enter | KeyCode::Char('o') => Action::ThreadPickerChoose,
         _ => Action::Nothing,
     }
 }
@@ -4634,11 +4631,15 @@ mod tests {
         assert_eq!(map_key(alt_x, &INPUT), Action::ModalInput(alt_x));
     }
 
-    /// Alt+Q closes every layer a bare q closes, Ctrl+Q closes none of
-    /// them, and the find field types the q.
+    /// Alt+Q closes every layer a bare q closes, Ctrl+Q and Ctrl+Alt+Q
+    /// close none of them, and the find field types the q.
     #[test]
     fn alt_q_closes_wherever_q_does() {
         let alt_q = press(KeyCode::Char('q'), KeyModifiers::ALT);
+        let ctrl_alt_q = press(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
         let cases = [
             (HELP, Action::ToggleHelp),
             (BROWSE, Action::ClosePager),
@@ -4650,6 +4651,7 @@ mod tests {
             assert_eq!(map_key(plain(KeyCode::Char('q')), &ctx), closes, "{ctx:?}");
             assert_eq!(map_key(alt_q, &ctx), closes, "{ctx:?}");
             assert_eq!(map_key(ctrl('q'), &ctx), Action::Nothing, "{ctx:?}");
+            assert_eq!(map_key(ctrl_alt_q, &ctx), Action::Nothing, "{ctx:?}");
         }
         assert_eq!(map_key(alt_q, &FIND), Action::PagerFindChar('q'));
     }
