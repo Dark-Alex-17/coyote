@@ -1783,26 +1783,30 @@ mod suspend_and_signals {
         pty.read_for(HOTKEY_GAP);
         let esc_at = pty.raw().len();
         pty.send(b"\x1b").unwrap();
-        // Polled until the UI has exited or a repaint shows the modal gone;
-        // keys typed while the modal is still up would answer it.
+        // Polled until the UI has exited or a repaint shows the idle
+        // composer with the modal gone; keys typed while the modal is still
+        // up would answer it, and an empty frame proves nothing. The
+        // deadline is checked before each repaint, so the poll ends within
+        // PTY_DEADLINE plus one slice and one repaint_in_place, which is
+        // at most two REPAINT_START_DEADLINEs and its two settles.
         let deadline = Instant::now() + PTY_DEADLINE;
         let exited = loop {
             pty.read_for(Duration::from_millis(100));
             if since(&pty, esc_at).contains("exit=") {
                 break true;
             }
-            let frame = repainted_in_place(&mut pty);
-            if since(&pty, esc_at).contains("exit=") {
-                break true;
-            }
-            if !squeezed(&frame).contains("Esc=cancel") {
-                break false;
-            }
             assert!(
                 Instant::now() < deadline,
                 "after Esc the save modal neither closed nor exited:\n{}",
                 since(&pty, esc_at)
             );
+            let frame = squeezed(&repainted_in_place(&mut pty));
+            if since(&pty, esc_at).contains("exit=") {
+                break true;
+            }
+            if shows_placeholder(&frame) && !frame.contains("Esc=cancel") {
+                break false;
+            }
         };
 
         let after_esc = since(&pty, esc_at);
