@@ -396,6 +396,9 @@ pub(super) struct FoldedCall {
     /// A node's call keeps its arguments, which pair it with its finish
     /// and its saved entry when the provider gave it no id.
     pub(super) args: Option<Value>,
+    /// `args` as the header shows them, masked and cut once where the
+    /// call is built rather than on every frame.
+    pub(super) shown_args: String,
     pub(super) tail: OutputTail,
     /// Only a call folded into a node row has one; a job or agent row
     /// tracks no state per call.
@@ -411,6 +414,7 @@ impl FoldedCall {
             call_id,
             name,
             args: None,
+            shown_args: String::new(),
             tail: OutputTail::default(),
             status: None,
             expanded: false,
@@ -424,6 +428,7 @@ impl FoldedCall {
         since: Instant,
     ) -> Self {
         Self {
+            shown_args: short_args(&args.as_ref().map(Value::to_string).unwrap_or_default()),
             args,
             status: Some(ToolStatus::Running { since }),
             ..Self::new(call_id, name)
@@ -438,8 +443,8 @@ impl FoldedCall {
 
     /// The arguments as a header shows them before the row width cuts
     /// them further.
-    pub(super) fn short_args(&self) -> String {
-        short_args(&self.args.as_ref().map(Value::to_string).unwrap_or_default())
+    pub(super) fn short_args(&self) -> &str {
+        &self.shown_args
     }
 }
 
@@ -1845,7 +1850,7 @@ fn folded_call_line(
     let state = tool_state(status, tick);
     let args = call.short_args();
     let reserved = arrow.width() + name.width() + "()  ".len() + state.width();
-    let args = fit_to_row(&args, reserved, width);
+    let args = fit_to_row(args, reserved, width);
     let state_style = if matches!(status, ToolStatus::Failed { .. }) {
         styles.failed
     } else {
