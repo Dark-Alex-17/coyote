@@ -7,7 +7,9 @@
 //! over the text. The pager also reads out a question too tall for the
 //! prompt modal, every line of it.
 
-use super::cells::{Cell, FoldedCall, ThreadRow, user_prompt_lines, without_think_spans};
+use super::cells::{
+    Cell, FoldedCall, ThreadRow, ToolStatus, user_prompt_lines, without_think_spans,
+};
 use super::child_live::{ChildLive, ChildThread, call_summary};
 use super::keys::PagerMode;
 use super::render::{self, Renderer};
@@ -428,7 +430,13 @@ impl ChildView {
         let call = match self.focus {
             Some(ChildRowKey::NodeCall { index, .. }) => self
                 .cell(self.rows[at], live)
-                .filter(|cell| cell.expanded() && index < cell.node_calls().len())
+                .filter(|cell| {
+                    cell.expanded()
+                        && cell
+                            .node_calls()
+                            .get(index)
+                            .is_some_and(FoldedCall::foldable)
+                })
                 .map(|_| index),
             _ => None,
         };
@@ -437,7 +445,7 @@ impl ChildView {
 
     /// Every place the focus can go, in the order they are drawn: each
     /// foldable row and, after an open node row's header, each call
-    /// under it.
+    /// under it that opens.
     fn targets(&self, live: &[Cell]) -> Vec<(usize, Option<usize>)> {
         let mut targets = Vec::new();
         for (index, &row) in self.rows.iter().enumerate() {
@@ -446,7 +454,13 @@ impl ChildView {
             };
             targets.push((index, None));
             if cell.expanded() {
-                targets.extend((0..cell.node_calls().len()).map(|call| (index, Some(call))));
+                targets.extend(
+                    cell.node_calls()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, call)| call.foldable())
+                        .map(|(call, _)| (index, Some(call))),
+                );
             }
         }
         targets
@@ -537,8 +551,8 @@ struct Piece {
     start: usize,
     lines: Arc<[Line<'static>]>,
     /// The line each call under an open node row starts on, from the
-    /// piece's first.
-    calls: Vec<usize>,
+    /// piece's first, with the call's index, in order.
+    calls: Vec<(usize, usize)>,
     /// Whether the lines are a user's, which the view tints.
     prompt: bool,
 }
@@ -614,15 +628,17 @@ impl PagerText {
         }
         let call = piece
             .calls
-            .partition_point(|&start| start <= offset)
-            .checked_sub(1);
+            .partition_point(|&(_, start)| start <= offset)
+            .checked_sub(1)
+            .map(|at| piece.calls[at].0);
         Some((piece.cell?, call))
     }
 
     /// The line call `call` under row `cell` is drawn on.
     fn call_start(&self, cell: usize, call: usize) -> Option<usize> {
         let piece = self.pieces.iter().find(|piece| piece.cell == Some(cell))?;
-        Some(piece.start + piece.calls.get(call)?)
+        let &(_, line) = piece.calls.iter().find(|&&(index, _)| index == call)?;
+        Some(piece.start + line)
     }
 }
 
@@ -890,7 +906,16 @@ impl Pager {
         let Some(&clicked) = view.rows.get(index) else {
             return;
         };
-        let key = view.key_of(live_rows(live, &view.session_id), index, call);
+        let cells = live_rows(live, &view.session_id);
+        let unfoldable = call.is_some_and(|call| {
+            view.cell(clicked, cells)
+                .and_then(|cell| cell.node_calls().get(call))
+                .is_some_and(|call| !call.foldable())
+        });
+        if unfoldable {
+            return;
+        }
+        let key = view.key_of(cells, index, call);
         let cells = live
             .by_session_mut(&view.session_id)
             .map_or(&mut [][..], ChildThread::rows_mut);
@@ -1191,9 +1216,14 @@ impl Pager {
         };
         let cells = live_rows(live, &view.session_id);
         let holds_match = |call: &FoldedCall| {
-            render::plain_text(call.tail.full.text())
-                .to_lowercase()
-                .contains(&needle)
+            let error = match &call.status {
+                Some(ToolStatus::Failed { error, .. }) => error.as_str(),
+                _ => "",
+            };
+            call.foldable()
+                && [call.tail.full.text(), error]
+                    .iter()
+                    .any(|text| render::plain_text(text).to_lowercase().contains(&needle))
         };
         let mut folded = Vec::new();
         for (index, &row) in view.rows.iter().enumerate() {
@@ -1351,7 +1381,10 @@ impl Pager {
                     };
                     let focused_line = match focused {
                         Some((at, None)) if at == index => Some(0),
-                        Some((at, Some(call))) if at == index => calls.get(call).copied(),
+                        Some((at, Some(call))) if at == index => calls
+                            .iter()
+                            .find(|&&(drawn, _)| drawn == call)
+                            .map(|&(_, line)| line),
                         _ => None,
                     };
                     if let Some(header) = focused_line.and_then(|line| lines.get_mut(line)) {
@@ -1681,7 +1714,8 @@ mod tests {
     use crate::config::child_sessions::{ChildMeta, ChildStatus, EffectiveStatus};
     use crate::tui::TOOL_OUTPUT_TAIL;
     use crate::tui::cells::{
-        AgentStatus, FoldedCall, JobStatus, LineCache, TaskRow, ToolStatus, append_output,
+        AgentStatus, COLLAPSED_ARROW, EXPANDED_ARROW, FoldedCall, JobStatus, LineCache, TaskRow,
+        ToolStatus, append_output,
     };
     use crate::tui::child_live::ToolEnd;
     use crate::tui::sink::ChildNodeState;
@@ -2627,8 +2661,14 @@ mod tests {
         let plan = frame.find("node plan").expect("a plan row");
         let build = frame.find("node build").expect("a build row");
         assert!(plan < build, "{frame}");
-        assert!(frame.contains("\u{25B8} fs_read()  0s  ok"), "{frame}");
-        assert!(frame.contains("\u{25B8} fs_grep()  0s  ok"), "{frame}");
+        assert!(
+            frame.contains(&format!("{COLLAPSED_ARROW}fs_read()  0s  ok")),
+            "{frame}"
+        );
+        assert!(
+            frame.contains(&format!("{COLLAPSED_ARROW}fs_grep()  0s  ok")),
+            "{frame}"
+        );
         assert!(!frame.contains("read Cargo.toml"), "{frame}");
         assert!(!frame.contains("3 matches"), "{frame}");
         assert!(frame.contains("failed: exit 3"), "{frame}");
@@ -2662,10 +2702,16 @@ mod tests {
         pager.step_focus(&live, true);
         pager.toggle_focused(&mut live);
         let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
-        assert!(frame.contains("\u{25BE} fs_read()"), "{frame}");
+        assert!(
+            frame.contains(&format!("{EXPANDED_ARROW}fs_read()")),
+            "{frame}"
+        );
         assert!(frame.contains("read Cargo.toml"), "{frame}");
         assert!(!frame.contains("3 matches"), "{frame}");
-        assert!(frame.contains("\u{25BE} node plan"), "{frame}");
+        assert!(
+            frame.contains(&format!("{EXPANDED_ARROW}node plan")),
+            "{frame}"
+        );
         let terminal = draw_terminal(
             &mut pager,
             None,
@@ -2704,13 +2750,16 @@ mod tests {
         pager.step_focus(&live, false);
         pager.toggle_focused(&mut live);
         let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
-        assert!(frame.contains("\u{25B8} node plan"), "{frame}");
+        assert!(
+            frame.contains(&format!("{COLLAPSED_ARROW}node plan")),
+            "{frame}"
+        );
         assert!(!frame.contains("fs_grep("), "{frame}");
         pager.step_focus(&live, true);
         pager.toggle_focused(&mut live);
         let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
         assert!(
-            line_of(&frame, "node build").contains('\u{25B8}'),
+            line_of(&frame, "node build").contains(COLLAPSED_ARROW),
             "the step past a folded node row missed the next row: {frame}"
         );
     }
@@ -2737,12 +2786,18 @@ mod tests {
         let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
         assert!(frame.contains("3 matches"), "{frame}");
         assert!(!frame.contains("read Cargo.toml"), "{frame}");
-        assert!(frame.contains("\u{25BE} node plan"), "{frame}");
+        assert!(
+            frame.contains(&format!("{EXPANDED_ARROW}node plan")),
+            "{frame}"
+        );
 
         pager.click(&mut live, 6, y(&frame, "3 matches"), area);
         let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
         assert!(!frame.contains("3 matches"), "{frame}");
-        assert!(frame.contains("\u{25BE} node plan"), "{frame}");
+        assert!(
+            frame.contains(&format!("{EXPANDED_ARROW}node plan")),
+            "{frame}"
+        );
     }
 
     /// A find whose match is in a folded call under an open node row
@@ -2763,6 +2818,128 @@ mod tests {
         assert!(!frame.contains("read Cargo.toml"), "{frame}");
         assert!(!pager.missed, "{frame}");
         assert!(pager.matched.is_some(), "{frame}");
+    }
+
+    /// The planner running node `plan`, which made each of `calls`, a
+    /// tool's name, what it printed and the error it failed with if it
+    /// did; and its thread, whose saved session holds only the prompt.
+    fn one_node_thread(calls: &[(&str, &str, Option<&str>)]) -> (ChildLive, Pager) {
+        let now = Instant::now();
+        let mut live = ChildLive::default();
+        live.agent_started(
+            PLANNER.to_string(),
+            "planner".to_string(),
+            Some("planner-b2".to_string()),
+            None,
+            None,
+            Utc::now(),
+        );
+        live.node(
+            PLANNER,
+            "plan".to_string(),
+            "llm".to_string(),
+            ChildNodeState::Started,
+            now,
+        );
+        for (n, &(name, printed, error)) in calls.iter().enumerate() {
+            let call_id = format!("call-b{n}");
+            live.tool_started(
+                PLANNER,
+                Some("plan".to_string()),
+                call_id.clone(),
+                name.to_string(),
+                None,
+                now,
+            );
+            live.tool_output(PLANNER, Some("plan"), &call_id, printed.as_bytes());
+            let end = ToolEnd {
+                ok: error.is_none(),
+                error: error.map(str::to_string),
+                ..ok_end(300)
+            };
+            live.tool_finished(PLANNER, Some("plan"), &call_id, end, now);
+        }
+        let mut pager = Pager::child(
+            "planner-b2".to_string(),
+            "planner".to_string(),
+            PathBuf::from("/nonexistent/planner-b2.yaml"),
+        );
+        deliver(
+            &mut pager,
+            "planner-b2",
+            Ok(vec![ChildEntry::User("plan the release".to_string())]),
+        );
+        (live, pager)
+    }
+
+    /// A find whose match is only in the whole error of a failed call
+    /// under an open node row opens that call on it.
+    #[test]
+    fn a_find_opens_the_failed_node_call_whose_error_matches() {
+        let mut cells = Vec::new();
+        let (mut live, mut pager) = one_node_thread(&[
+            ("fs_read", "", Some("denied\nsecrets.toml is locked")),
+            ("fs_grep", "3 matches\n", None),
+        ]);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(!frame.contains("is locked"), "{frame}");
+        pager.open_find();
+        for c in "IS LOCKED".chars() {
+            pager.find_char(c);
+        }
+        pager.submit_find();
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(frame.contains("secrets.toml is locked"), "{frame}");
+        assert!(!frame.contains("3 matches"), "{frame}");
+        assert!(!pager.missed, "{frame}");
+    }
+
+    /// A bookkeeping call under a node row is drawn as its tool row is,
+    /// with no fold arrow: the focus steps past it, and neither a click
+    /// on it nor a find for its output opens it.
+    #[test]
+    fn a_bookkeeping_call_under_a_node_never_opens() {
+        let mut cells = Vec::new();
+        let (mut live, mut pager) = one_node_thread(&[
+            ("memory__read", "remembered\n", None),
+            ("fs_read", "read it\n", None),
+        ]);
+        let area = Rect::new(0, 0, 80, 24);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        let line = line_of(&frame, "memory__read(");
+        assert!(line.contains("    memory__read()"), "{frame}");
+        assert!(!line.contains(COLLAPSED_ARROW.trim_end()), "{frame}");
+        assert!(!line.contains(EXPANDED_ARROW.trim_end()), "{frame}");
+
+        pager.step_focus(&live, true);
+        pager.step_focus(&live, true);
+        pager.toggle_focused(&mut live);
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(
+            frame.contains(&format!("{EXPANDED_ARROW}fs_read()")),
+            "{frame}"
+        );
+        assert!(frame.contains("read it"), "{frame}");
+        assert!(!frame.contains("remembered"), "{frame}");
+
+        let y = frame
+            .lines()
+            .position(|line| line.contains("memory__read("))
+            .unwrap();
+        pager.click(&mut live, 6, u16::try_from(y).unwrap(), area);
+        pager.open_find();
+        for c in "remembered".chars() {
+            pager.find_char(c);
+        }
+        pager.submit_find();
+        let frame = draw_live(&mut pager, &mut cells, &mut live, 80, 24);
+        assert!(pager.missed, "{frame}");
+        let calls = live_rows(&live, "planner-b2")[0].node_calls();
+        assert!(!calls[0].expanded, "{frame}");
+        assert!(
+            frame.contains(&format!("{EXPANDED_ARROW}fs_read()")),
+            "{frame}"
+        );
     }
 
     /// Calls with no id inside a node are shown once, folded under it:
@@ -2842,7 +3019,7 @@ mod tests {
         assert!(!frame.contains("done"), "{frame}");
         assert_eq!(frame.matches("fs_read(").count(), 2, "{frame}");
         for path in ["a.rs", "b.rs"] {
-            let call = format!("\u{25B8} fs_read({{\"path\":\"{path}\"}})");
+            let call = format!("{COLLAPSED_ARROW}fs_read({{\"path\":\"{path}\"}})");
             assert!(frame.contains(&call), "{frame}");
         }
     }

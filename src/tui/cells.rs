@@ -428,6 +428,12 @@ impl FoldedCall {
             ..Self::new(call_id, name)
         }
     }
+
+    /// Whether the call opens on its output; a bookkeeping call never
+    /// does, as its tool row never does.
+    pub(super) fn foldable(&self) -> bool {
+        !is_bookkeeping(&self.name)
+    }
 }
 
 /// What a call printed: the tail of lines its row shows, whether the
@@ -1051,6 +1057,7 @@ impl Cell {
     pub(super) fn set_call_expanded(&mut self, index: usize, open: bool) {
         if let Cell::Node { row, .. } = self
             && let Some(call) = row.calls.get_mut(index)
+            && call.foldable()
         {
             call.expanded = open;
         }
@@ -1661,10 +1668,12 @@ impl Cell {
                     ));
                 }
                 let output_width = body_width.saturating_sub(BODY_INDENT.len() as u16).max(1);
-                for call in &mut row.calls {
-                    calls.push(1 + body.len());
-                    body.extend(folded_call_line(call, tick, &styles, body_width));
-                    if !call.expanded {
+                for (index, call) in row.calls.iter_mut().enumerate() {
+                    if let Some(line) = folded_call_line(call, tick, &styles, body_width) {
+                        calls.push((index, 1 + body.len()));
+                        body.push(line);
+                    }
+                    if !call.expanded || !call.foldable() {
                         continue;
                     }
                     let mut output = Vec::new();
@@ -1774,9 +1783,9 @@ fn tool_state(status: &ToolStatus, tick: Option<Tick>) -> String {
 /// A row's lines in a child's thread.
 pub(super) struct ThreadRow {
     pub(super) lines: Vec<Line<'static>>,
-    /// The line each call under an open node row is drawn on, by call;
-    /// empty for every other row.
-    pub(super) calls: Vec<usize>,
+    /// The index of each call drawn under an open node row and the line
+    /// it is drawn on, in order; empty for every other row.
+    pub(super) calls: Vec<(usize, usize)>,
 }
 
 impl ThreadRow {
@@ -1800,10 +1809,10 @@ fn folded_call_line(
     width: u16,
 ) -> Option<Line<'static>> {
     let status = call.status.as_ref()?;
-    let arrow = if call.expanded {
-        EXPANDED_ARROW
-    } else {
-        COLLAPSED_ARROW
+    let arrow = match (call.foldable(), call.expanded) {
+        (false, _) => "  ",
+        (true, true) => EXPANDED_ARROW,
+        (true, false) => COLLAPSED_ARROW,
     };
     let name = render::plain_text(&call.name);
     let state = tool_state(status, tick);
@@ -3376,7 +3385,7 @@ mod tests {
                 format!("{BODY_INDENT}{BODY_INDENT}second-out"),
             ]
         );
-        assert_eq!(row.calls, [1, 2]);
+        assert_eq!(row.calls, [(0, 1), (1, 2)]);
 
         cell.set_call_expanded(1, false);
         assert_eq!(text(&mut cell, &mut renderer), folded);
