@@ -45,7 +45,9 @@ fn every_binary_spawn_in_the_harnesses_pins_the_config_dir_and_the_cache_dir() {
         let spawn_sites = source.matches(SPAWN_SITE).count();
         let config_sites = source.matches(CONFIG_ENV).count();
         let cache_sites = source.matches(CACHE_ENV).count();
-        if spawn_sites == 0 && config_sites == 0 && cache_sites == 0 {
+        // A harness that only runs agent scripts pins the cache dir for them
+        // and spawns no binary, so it has nothing for this pin to check.
+        if spawn_sites == 0 && config_sites == 0 {
             continue;
         }
         assert!(

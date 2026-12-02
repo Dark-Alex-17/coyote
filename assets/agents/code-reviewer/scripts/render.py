@@ -8,10 +8,17 @@ ever added or removed here.
 
 import json
 import os
+import sys
+
+# State, diffs and reports carry emoji and non-ASCII paths; never decode them
+# with the platform default (cp1252 on Windows).
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 def load_state():
     if path := os.environ.get("GRAPH_STATE_FILE"):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     return json.loads(os.environ.get("GRAPH_STATE", "{}"))
 
@@ -22,6 +29,26 @@ def one_line(x):
     return str(x).replace("\n", " ")
 
 
+AUX_LANES = ("org-context", "prior-art")
+
+
+# The names come from the model and the schema enum is not enforced by every
+# provider, so anything unexpected shows as the generic `aux` lane: it keeps
+# the gate's grammar intact and never reads as a clean review.
+def degraded_lanes(state):
+    if "aux_faulted" not in state:
+        return []
+    raw = state["aux_faulted"]
+    if not isinstance(raw, list):
+        return ["aux"]
+    names = []
+    for item in raw:
+        name = item if item in AUX_LANES else "aux"
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def main():
     state = load_state()
     v = state.get("verdict_out") or {}
@@ -29,24 +56,31 @@ def main():
     counts = v.get("counts") or {}
     changed = state.get("changed_files") or []
     rigor = one_line(state.get("resolved_rigor") or "production")
-
-    # A fault can leave changed_files empty (a parse fault dies before the
-    # diff is resolved; a verifier fault fires even on an empty diff) — a
-    # fault-degraded verdict must still render as a full report. parse_fault
-    # puts the marker in the reason; verdict.py prepends it to attention.
-    faulted = str(v.get("reason") or "").startswith("PIPELINE-FAULT:") or any(
-        isinstance(a, str) and a.startswith("PIPELINE-FAULT:") for a in v.get("attention") or []
-    )
-    if not changed and not faulted:
-        print(json.dumps({"final_report": "# Code Review Summary\n\nNo changes to review."}))
-        return
+    generated = [g for g in (state.get("generated_files") or []) if isinstance(g, str)]
+    binary = [b for b in (state.get("binary_files") or []) if isinstance(b, str)]
 
     verdict = v.get("verdict", "NEEDS-HUMAN")
+    reason = one_line(v.get("reason", ""))
+    # facts.py routes an empty diff to a fault before verdict runs; this keeps
+    # any other path from rendering a clean verdict over zero reviewed files.
+    # The two wordings are the fault reasons of verdict.py and parse_fault.py.
+    already_fault = "PIPELINE-FAULT:" in reason or "pipeline fault(s) recorded" in reason
+    if not changed and not generated and not binary and not already_fault:
+        verdict = "NEEDS-HUMAN"
+        reason = "PIPELINE-FAULT: no changed files reached the report; the review did not run"
+    degraded = degraded_lanes(state)
     lines = [
         "# Code Review Summary",
         "",
         # CONTRACT: review-gauntlet/verdict_gate.py anchors on this wording
-        f"**Verdict: {verdict}** — {one_line(v.get('reason', ''))}",
+        f"**Verdict: {verdict}** — {reason}",
+    ]
+    if degraded:
+        # CONTRACT: review-gauntlet/verdict_gate.py reads this line directly under the verdict line
+        lines.append(
+            f"Degraded lanes: {', '.join(degraded)} -- faulted; their context is missing from this review"
+        )
+    lines += [
         "",
         "## Walkthrough",
         state.get("walkthrough") or "(no walkthrough provided)",
@@ -83,6 +117,34 @@ def main():
                 lines += [x.get("block", ""), ""]
     else:
         lines += ["No blocking findings.", ""]
+
+    unanchored = [u for u in (state.get("unanchored") or []) if isinstance(u, dict)]
+    if unanchored:
+        icon_by_id = {str(x.get("id")): x.get("icon", "") for x in findings}
+        lines += [
+            "## Not anchored in the diff",
+            "",
+            "These findings cite a file or lines outside this diff's changes (a caller, a "
+            "consumer or missing code can be). Each went to verification with that fact and is "
+            "reported in full at its stated severity unless marked not reported:",
+            "",
+        ]
+        lines += [
+            f"- {icon_by_id.get(str(u.get('id')), '(not reported: refuted by the verifier or dropped by the quality bar)')} "
+            f"{one_line(u.get('title', ''))} -- "
+            f"`{one_line(u.get('file', ''))}:{one_line(u.get('lines', ''))}` "
+            f"({one_line(u.get('reason', ''))})"
+            for u in unanchored
+        ]
+        lines += [""]
+    if generated:
+        lines += ["## Generated, not reviewed", ""]
+        lines += [f"- `{one_line(g)}`" for g in generated]
+        lines += [""]
+    if binary:
+        lines += ["## Binary, not reviewed", ""]
+        lines += [f"- `{one_line(b)}`" for b in binary]
+        lines += [""]
 
     lines += ["## Cross-File Concerns", state.get("cross_file") or "None", ""]
     if (state.get("operational_history") or "").strip():

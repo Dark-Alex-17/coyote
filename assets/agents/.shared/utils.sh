@@ -371,13 +371,38 @@ gate_prefix() {
   printf '%s' "${LLM_AGENT_VAR_BUILD_LOCK:-}"
 }
 
+# gate_strip_prefix prints `cmd` without its leading copies of gate_prefix,
+# each followed by whitespace. A command copied from an earlier `Ran:` line
+# already holds the prefix, and a lock wrapper nested in itself waits on its
+# own lock forever.
+gate_strip_prefix() {
+  local cmd=$1 prefix
+  prefix=$(gate_prefix)
+  if [[ -n "$prefix" ]]; then
+    while [[ "$cmd" == "$prefix"[[:space:]]* ]]; do
+      cmd=${cmd#"$prefix"}
+      cmd=${cmd#"${cmd%%[![:space:]]*}"}
+    done
+  fi
+  printf '%s' "$cmd"
+}
+
 # gate_ran prints the command run_gate effectively ran for `cmd`: the prefix
 # and the command, or just the command when no prefix is set. Gate scripts
 # use it for their `Ran:` lines.
 gate_ran() {
   local ran
-  ran="$(gate_prefix) $1"
+  ran="$(gate_prefix) $(gate_strip_prefix "$1")"
   printf '%s' "${ran# }"
+}
+
+# gate_unexport_agent_vars drops the export of every LLM_AGENT_VAR_* variable
+# of the current shell, keeping its value.
+gate_unexport_agent_vars() {
+  local name
+  for name in $(compgen -e LLM_AGENT_VAR_); do
+    export -n "$name"
+  done
 }
 
 # run_gate evals a gate command string, under gate_prefix when one is set.
@@ -389,16 +414,47 @@ gate_ran() {
 # `pipefail` options the gate scripts run under, so a piped or unbound-variable
 # gate command fails the same way with or without a prefix. The inner shell
 # sees only exported variables; a gate command must not depend on the gate
-# script's own locals.
+# script's own locals. The command runs in a subshell where the agent's
+# LLM_AGENT_VAR_* variables keep their values (the prefix still resolves) but
+# are not exported, so nothing the command starts sees them.
 # Usage: output=$(cd "$dir" && run_gate "$cmd" 2>&1) || rc=$?
 run_gate() {
-  local cmd=$1 prefix
+  local cmd prefix
+  cmd=$(gate_strip_prefix "$1")
   prefix=$(gate_prefix)
-  if [[ -n "$prefix" ]]; then
-    GATE_CMD=$cmd eval "$prefix bash -c 'set -uo pipefail; eval \"\$GATE_CMD\"'"
+  (
+    gate_unexport_agent_vars
+    if [[ -n "$prefix" ]]; then
+      GATE_CMD=$cmd eval "$prefix bash -c 'set -uo pipefail; eval \"\$GATE_CMD\"'"
+    else
+      eval "$cmd"
+    fi
+  )
+}
+
+# gate_infra_failure_line prints the line a build_lock wrapper writes when it
+# could not run the gate at all, such as `<wrapper>: infra-failure <why>`: a
+# line matching `^[a-z0-9_-]+: infra-failure ` (the space is required) in gate
+# output `file` (stdin when omitted), taken only when exit code `rc` is 75 (no
+# capacity within the wrapper's wait) or 255 (a remote run lost after it
+# started). It fails when the run is not such an infra failure, which then
+# never produced a verdict and must not be judged red.
+# Usage: line=$(gate_infra_failure_line "$rc" "$out_file") || line=''
+gate_infra_failure_line() {
+  local rc=$1 line pattern='^[a-z0-9_-]+: infra-failure '
+  [[ "$rc" == 75 || "$rc" == 255 ]] || return 1
+  if (( $# > 1 )); then
+    line=$(grep -E -m 1 "$pattern" "$2" 2>/dev/null) || return 1
   else
-    eval "$cmd"
+    line=$(grep -E -m 1 "$pattern" 2>/dev/null) || return 1
   fi
+  printf '%s' "${line%$'\r'}"
+}
+
+# gate_infra_failure succeeds when gate_infra_failure_line finds a line.
+# Usage: if gate_infra_failure "$rc" "$out_file"; then ...
+gate_infra_failure() {
+  gate_infra_failure_line "$@" >/dev/null
 }
 
 # trim_output bounds a command transcript before it is embedded in graph
@@ -427,6 +483,66 @@ trim_output() {
   printf '\n\n[... %d bytes trimmed: output exceeded %d bytes; showing the first %d and last %d ...]\n\n' \
     "$(( bytes - head_bytes - tail_bytes ))" "${max}" "${head_bytes}" "${tail_bytes}"
   printf '%s' "${text:bytes-tail_bytes}"
+}
+
+##########################
+## GIT DIFF UTILITIES   ##
+##########################
+
+# Bare refs are diffed from their merge-base with HEAD (three-dot semantics) so
+# commits that landed on the base after branching never surface as changes.
+# Explicit `..` ranges pass through, and so does a checkpoint commit on top of
+# HEAD that no ref holds, whose merge-base would be HEAD. Prints the base to
+# diff from: an endpoint for `git diff <base>`, not always the start of a
+# `<base>..HEAD` range, since a checkpoint is ahead of HEAD and a base with no
+# merge-base shares no history with it. Returns 1 when there is no merge-base
+# (printing the base as given) and 2, printing nothing, for an option-shaped
+# base that git would read as a flag.
+# Usage: resolve_diff_base <project_dir> <base>
+resolve_diff_base() {
+  local project_dir="$1" base="$2" mb head commit held
+  case "${base}" in
+    -*) echo "error: --base '${base}' starts with '-'; pass a ref, a commit SHA or an a..b range" >&2; return 2 ;;
+    *..*) printf '%s' "${base}"; return ;;
+  esac
+  if mb=$(cd "${project_dir}" && git merge-base "${base}" HEAD 2>/dev/null) && [[ -n "${mb}" ]]; then
+    head=$(cd "${project_dir}" && git rev-parse HEAD 2>/dev/null) || head=""
+    commit=$(cd "${project_dir}" && git rev-parse --verify --quiet "${base}^{commit}" 2>/dev/null) || commit=""
+    if [[ -n "${head}" && -n "${commit}" && "${mb}" == "${head}" && "${commit}" != "${head}" ]]; then
+      # a commit some ref holds is a real base ahead of HEAD, never a checkpoint
+      if held=$(cd "${project_dir}" && git for-each-ref --count=1 --contains "${commit}" 2>/dev/null) && [[ -z "${held}" ]]; then
+        printf '%s' "${base}"
+        return
+      fi
+    fi
+    printf '%s' "${mb}"
+  else
+    printf '%s' "${base}"
+    return 1
+  fi
+}
+
+# Prints the output of git run in <project_dir>. When git fails it prints
+# `error: git <subcommand> failed: <output>` instead and returns 1, so the
+# caller can tell a refused revision from an empty change. Git's stderr only
+# ever appears in that message, so a warning never reads as output.
+# For commands whose nonzero status means failure, not --exit-code or --quiet.
+# Usage: _git <project_dir> <subcommand> [args...]
+_git() {
+  local project_dir="$1" output err_file err rc=0
+  shift
+  if ! err_file=$(mktemp); then
+    printf 'error: git %s failed: could not create a temporary file' "${1:-}"
+    return 1
+  fi
+  output=$(cd "${project_dir}" && git "$@" 2>"${err_file}") || rc=$?
+  err=$(cat "${err_file}")
+  rm -f "${err_file}"
+  if ((rc)); then
+    printf 'error: git %s failed: %s' "${1:-}" "${err:-${output}}"
+    return 1
+  fi
+  printf '%s' "${output}"
 }
 
 ###########################

@@ -29,6 +29,8 @@ plan: PLAN-<slug>.md
 blocked_by: []         # TASK ids that must be complete first
 created: YYYY-MM-DD
 surfaces: []           # this task's surfaces; omitted = inherit the plan's list
+batch: <slug>          # micro-grain plans only: the breakdown table's Batch value
+protected: true        # micro-grain plans only: set when the Protected column is set; omitted otherwise
 ---
 
 ## What
@@ -54,7 +56,7 @@ Status lives in frontmatter — there are no lifecycle directories. `status: com
 
 Append-only. Each entry is an H2: `## YYYY-MM-DD — <short label>` (`created`, `started`, `implemented`, `diverged`, `completed`, ...). Body is 1-3 sentences of prose; structured data lives in markdown links (branch URLs, commit SHAs, PR links). Never rewrite an old entry — add a new one.
 
-Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`.
+Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`, `retro-declined` and `retro-ran` (the design retrospective's declines and its once-per-run record).
 
 ## Numbering
 
