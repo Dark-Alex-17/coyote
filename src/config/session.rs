@@ -1890,7 +1890,11 @@ fn drop_mid_turn_messages(output: &mut Value, sent: &[String]) {
 /// Joins the lines one tool result handed over into one composer line.
 /// Each line's `[Image #N]` names its own Nth image, so a later line's
 /// placeholders are renumbered past the images of the lines before it.
+/// A placeholder that named none of its line's images is moved past all
+/// the joined images, where it still names none, rather than coming to
+/// name another line's.
 fn join_mid_turn_lines(lines: &[String], images: Vec<Vec<String>>) -> (String, Vec<String>) {
+    let total: usize = images.iter().map(Vec::len).sum();
     let mut images = images.into_iter();
     let mut joined_images = Vec::new();
     let texts: Vec<String> = lines
@@ -1900,9 +1904,16 @@ fn join_mid_turn_lines(lines: &[String], images: Vec<Vec<String>>) -> (String, V
             let offset = joined_images.len();
             let mut text = String::with_capacity(line.len());
             let mut copied = 0;
-            for (span, index) in recorded_placeholder_indices(line, own.len()) {
+            for (span, index) in recorded_placeholder_indices(line, usize::MAX) {
+                let number = if index < own.len() {
+                    offset + index + 1
+                } else if index < total {
+                    index + 1 + total - own.len()
+                } else {
+                    continue;
+                };
                 text.push_str(&line[copied..span.start]);
-                text.push_str(&image_marker(offset + index + 1));
+                text.push_str(&image_marker(number));
                 copied = span.end;
             }
             text.push_str(&line[copied..]);
@@ -2936,6 +2947,38 @@ last_run:
 
         let (text, images) = session.pop_last_exchange().unwrap();
         assert_eq!(text, "see [Image #1]\nand [Image #3] then [Image #2]");
+        assert_eq!(images, ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"]);
+    }
+
+    /// A placeholder typed past its line's images names nothing, and still
+    /// names nothing once the lines are joined, instead of another line's
+    /// image.
+    #[test]
+    fn undoing_mid_turn_lines_keeps_a_typed_placeholder_naming_nothing() {
+        let mut result = round_with(
+            "read",
+            json!("ok"),
+            &[
+                "see [Image #1] and [Image #3]",
+                "[Image #2] then [Image #9]",
+            ],
+        );
+        result.user_message_images = vec![
+            vec!["/tmp/a.png".to_string()],
+            vec!["/tmp/b.png".to_string(), "/tmp/c.png".to_string()],
+        ];
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        ));
+
+        let (text, images) = session.pop_last_exchange().unwrap();
+        assert_eq!(
+            text,
+            "see [Image #1] and [Image #5]\n[Image #3] then [Image #9]"
+        );
         assert_eq!(images, ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"]);
     }
 
