@@ -552,7 +552,7 @@ nodes:
   impact_facts:
     id: impact_facts
     type: script
-    description: Round tier only. Gathers the facts select_checks chooses from (changed paths and which are tests, test files mentioning a changed file's stem, test files beside each changed file, the full test command and the base suite's duration, the previous lap's selection and result) into impact_facts. A crash goes to select_fault, which runs the full test command.
+    description: Round tier only. Gathers the facts select_checks chooses from (changed paths and which are tests, test files mentioning a changed file's stem, test files beside each changed file, the full test command and the base suite's duration, the previous lap's selection and result) into impact_facts. The per-file sections stop at a time budget or a character cap, with a note counting the ones left out. A crash goes to select_fault, which runs the full test command.
     script: scripts/impact_facts.py
     timeout: 120
     fallback: select_fault

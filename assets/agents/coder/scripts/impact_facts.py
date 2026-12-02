@@ -7,9 +7,11 @@ file, the full test command with the base suite's duration, and the previous
 lap's selection and result. Every fact is additive: one git cannot produce
 becomes a one-line note and the others still print. Each section keeps its
 header and is cut to MAX_ITEMS lines of MAX_LINE_CHARS with a count of the
-rest. Nothing here knows a language or a test runner: a test is a path
-diff_signals.TESTS_RE matches, and a mention is a whole-word match of the
-stem.
+rest. The per-file sections stop, with a note saying how many were left
+out, once COYOTE_IMPACT_FACTS_SECS have passed or the next one would take
+the facts past COYOTE_IMPACT_FACTS_MAX_CHARS. Nothing here knows a language
+or a test runner: a test is a path diff_signals.TESTS_RE matches, and a
+mention is a whole-word match of the stem.
 """
 
 import json
@@ -17,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +32,9 @@ from diff_signals import TESTS_RE  # noqa: E402
 MAX_ITEMS = 20
 MAX_LINE_CHARS = 300
 GIT_SECS = 30
+# Under the node's 120 s timeout, so a slow tree still yields its facts.
+DEFAULT_SECS = 90
+DEFAULT_MAX_CHARS = 16000
 
 
 def load_state():
@@ -36,6 +42,11 @@ def load_state():
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     return json.loads(os.environ.get("GRAPH_STATE", "{}"))
+
+
+def env_limit(name, default):
+    value = os.environ.get(name, "")
+    return int(value) if value.isdigit() else default
 
 
 def gate_facts(state):
@@ -146,6 +157,9 @@ def previous_lap(state):
 
 def main():
     state = load_state()
+    deadline_secs = env_limit("COYOTE_IMPACT_FACTS_SECS", DEFAULT_SECS)
+    deadline = time.monotonic() + deadline_secs
+    max_chars = env_limit("COYOTE_IMPACT_FACTS_MAX_CHARS", DEFAULT_MAX_CHARS)
     parts = []
     try:
         root, cmd = gate_facts(state)
@@ -162,34 +176,51 @@ def main():
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         parts.append(failed("Changed paths:", e))
 
-    sources = [p for p in changed if not is_test(p)]
-    for path in sources[:MAX_ITEMS]:
+    tail = []
+    try:
+        tail.append(section("Full test command and base suite:",
+                            [f"command: {cmd or '(none configured or detected)'}", f"runs in: {root}"]
+                            + baseline_facts(root, state)))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+        tail.append(failed("Full test command and base suite:", e))
+    tail.append(section("Previous lap's selection and result:", previous_lap(state), empty="none (first lap)"))
+
+    def stem_section(path):
         try:
-            parts.append(section(f"Test files mentioning `{os.path.splitext(os.path.basename(path))[0]}` "
-                                 f"(stem of {path}):", mentions(root, path)))
+            return section(f"Test files mentioning `{os.path.splitext(os.path.basename(path))[0]}` "
+                           f"(stem of {path}):", mentions(root, path))
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-            parts.append(failed(f"Test files mentioning the stem of {path}:", e))
+            return failed(f"Test files mentioning the stem of {path}:", e)
+
+    def neighbour_section(directory):
+        try:
+            return section(f"Test files in {directory or '.'}/:", neighbours(root, directory))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            return failed(f"Test files in {directory or '.'}/:", e)
+
+    sources = [p for p in changed if not is_test(p)]
+    directories = sorted({os.path.dirname(p) for p in changed})
+    per_file = ([lambda p=p: stem_section(p) for p in sources[:MAX_ITEMS]]
+                + [lambda d=d: neighbour_section(d) for d in directories[:MAX_ITEMS]])
+    room = max_chars - len("\n\n".join(parts + tail))
+    for i, gather in enumerate(per_file):
+        left = len(per_file) - i
+        if time.monotonic() >= deadline:
+            parts.append(f"Facts cut short: the {deadline_secs} s budget ran out, "
+                         f"{left} per-file sections not gathered")
+            break
+        text = gather()
+        if len(text) + 2 > room:
+            parts.append(f"Facts cut short: the {max_chars}-character cap left out {left} per-file sections")
+            break
+        room -= len(text) + 2
+        parts.append(text)
     if len(sources) > MAX_ITEMS:
         parts.append(f"Stems not searched: {len(sources) - MAX_ITEMS} more changed files")
-
-    directories = sorted({os.path.dirname(p) for p in changed})
-    for directory in directories[:MAX_ITEMS]:
-        try:
-            parts.append(section(f"Test files in {directory or '.'}/:", neighbours(root, directory)))
-        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-            parts.append(failed(f"Test files in {directory or '.'}/:", e))
     if len(directories) > MAX_ITEMS:
         parts.append(f"Directories not listed: {len(directories) - MAX_ITEMS} more")
 
-    try:
-        parts.append(section("Full test command and base suite:",
-                             [f"command: {cmd or '(none configured or detected)'}", f"runs in: {root}"]
-                             + baseline_facts(root, state)))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
-        parts.append(failed("Full test command and base suite:", e))
-
-    parts.append(section("Previous lap's selection and result:", previous_lap(state), empty="none (first lap)"))
-    print(json.dumps({"impact_facts": "\n\n".join(parts), "_next": "select_checks"}))
+    print(json.dumps({"impact_facts": "\n\n".join(parts + tail), "_next": "select_checks"}))
     return 0
 
 

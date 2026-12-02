@@ -439,6 +439,9 @@ Environment overrides honored by the script nodes:
 - `TEST_CMD`: skip detection for tests (the `test_command` variable wins).
 - `COYOTE_GATE_OUTPUT_MAX_BYTES` — cap on each gate transcript kept in state
   (default 64 KiB; keeps the head ¼ and tail ¾, trimming the middle).
+- `COYOTE_IMPACT_FACTS_SECS` (default `90`) and
+  `COYOTE_IMPACT_FACTS_MAX_CHARS` (default `16000`): when `impact_facts`
+  stops gathering the per-file sections, noting how many it left out.
 - `CODER_AUTOAPPROVE=1` — bypass the approval gate (for non-interactive runs
   where complexity might trip the gate). Does not cover a crash of
   `route_complexity`, which asks for approval regardless.

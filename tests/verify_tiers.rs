@@ -32,7 +32,7 @@ const CACHE: &str = r#"{"type":"unknown","build":"","test":"","check":"","lint":
 
 /// Every variable the coder scripts read, cleared so the host's own run
 /// cannot leak into a pin.
-const CLEARED: [&str; 18] = [
+const CLEARED: [&str; 20] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -43,6 +43,8 @@ const CLEARED: [&str; 18] = [
     "TEST_TIMEOUT",
     "BUILD_TIMEOUT",
     "COYOTE_GATE_OUTPUT_MAX_BYTES",
+    "COYOTE_IMPACT_FACTS_SECS",
+    "COYOTE_IMPACT_FACTS_MAX_CHARS",
     "LLM_AGENT_VAR_BUILD_LOCK",
     "LLM_AGENT_VAR_PROJECT_DIR",
     "LLM_AGENT_VAR_TEST_COMMAND",
@@ -2178,6 +2180,56 @@ fn impact_facts_reports_every_section_for_a_changed_source_file() {
         sections[4],
         "Previous lap's selection and result:\n  targeted: [\"run a\"]\n  impacted: []\n  reason: pinned\n  result: passed"
     );
+}
+
+/// A spent time budget or a character cap stops the per-file sections with
+/// a note counting the ones left out; the changed paths, the full test
+/// command and the previous lap still print.
+#[test]
+fn impact_facts_cuts_the_per_file_sections_at_its_time_and_size_limits() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("impact-facts-limits");
+    let dir = committed(&root.0);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    fs::write(dir.join("src/widget.txt"), "edited\n").unwrap();
+    let state = json!({"project_dir": path_str(&dir), "baseline_base": head});
+    for (knob, value, note) in [
+        (
+            "COYOTE_IMPACT_FACTS_SECS",
+            "0",
+            "Facts cut short: the 0 s budget ran out, 2 per-file sections not gathered",
+        ),
+        (
+            "COYOTE_IMPACT_FACTS_MAX_CHARS",
+            "1",
+            "Facts cut short: the 1-character cap left out 2 per-file sections",
+        ),
+    ] {
+        let out = run_py(
+            "coder/scripts/impact_facts.py",
+            &dir,
+            &state,
+            &[("TEST_CMD", "run-suite"), (knob, value)],
+        );
+        let facts = str_field(&out, "impact_facts");
+        let sections: Vec<&str> = facts.split("\n\n").collect();
+        assert_eq!(sections.len(), 4, "{knob}: {facts}");
+        assert!(
+            sections[0].starts_with("Changed paths since "),
+            "{knob}: {facts}"
+        );
+        assert_eq!(sections[1], note, "{knob}: {facts}");
+        assert!(
+            sections[2].starts_with("Full test command and base suite:\n  command: run-suite"),
+            "{knob}: {facts}"
+        );
+        assert!(
+            sections[3].starts_with("Previous lap's selection and result:"),
+            "{knob}: {facts}"
+        );
+    }
 }
 
 /// impact_facts hands the state to gate_lib through the environment, never
