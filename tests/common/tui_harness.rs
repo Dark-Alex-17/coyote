@@ -1375,31 +1375,39 @@ pub fn read_repaint(pty: &mut Pty, from: usize, settle: Duration) {
     pty.read_for(settle);
 }
 
+/// How long [`ctrl_l_frame`] drains a UI that never goes quiet, such as
+/// one with a throbber, before it sends Ctrl+L anyway.
+const DRAIN_QUIET_CAP: Duration = Duration::from_secs(2);
+
 /// Sends Ctrl+L and reads until the full repaint it asks for is written:
 /// the UI clears the screen, then paints every cell in one
 /// synchronized-update frame, so the frame is whole at the first
 /// `CSI ? 2026 l` after the clear. Returns those bytes, from the clear
 /// on, and panics with everything read if the frame has not closed by
-/// [`PTY_DEADLINE`]. Unlike a fixed settle, a throbber repainting on every
-/// tick cannot keep the read open, add its diff frames after the result,
-/// or pass a frame it painted before the clear for the repaint.
+/// [`PTY_DEADLINE`] after the send. One call takes at most about
+/// [`DRAIN_QUIET_CAP`] plus [`PTY_DEADLINE`]. Unlike a fixed settle, a
+/// throbber repainting on every tick cannot keep the read open, add its
+/// diff frames after the result, or pass a frame it painted before the
+/// clear for the repaint.
 pub fn ctrl_l_frame(pty: &mut Pty) -> String {
     const CLEAR: &[u8] = b"\x1b[2J";
     const SYNC_END: &[u8] = b"\x1b[?2026l";
     // Drained until a slice brings nothing, so a clear still in flight from
     // an earlier repaint lands before `at` and is not taken for this one.
-    // The deadline caps the drain for a UI that never goes quiet.
-    let deadline = Instant::now() + PTY_DEADLINE;
-    loop {
+    let drain_deadline = Instant::now() + DRAIN_QUIET_CAP;
+    let drain_capped = loop {
         let before = pty.raw().len();
         pty.read_for(Duration::from_millis(20));
-        if pty.raw().len() == before || Instant::now() >= deadline {
-            break;
+        if pty.raw().len() == before {
+            break false;
         }
-    }
+        if Instant::now() >= drain_deadline {
+            break true;
+        }
+    };
     let at = pty.raw().len();
     pty.send(b"\x0c").unwrap();
-    let deadline = Instant::now() + PTY_DEADLINE;
+    let frame_deadline = Instant::now() + PTY_DEADLINE;
     loop {
         let raw = pty.raw();
         let frame =
@@ -1408,8 +1416,14 @@ pub fn ctrl_l_frame(pty: &mut Pty) -> String {
             return String::from_utf8_lossy(&raw[clear..end + SYNC_END.len()]).into_owned();
         }
         assert!(
-            Instant::now() < deadline,
-            "Ctrl+L painted no closed frame within {PTY_DEADLINE:?}; read since it:\n{:?}",
+            Instant::now() < frame_deadline,
+            "Ctrl+L painted no closed frame within {PTY_DEADLINE:?} (the drain before it \
+             {} its {DRAIN_QUIET_CAP:?} cap); read since it:\n{:?}",
+            if drain_capped {
+                "hit"
+            } else {
+                "went quiet before"
+            },
             String::from_utf8_lossy(&raw[at..])
         );
         pty.read_for(Duration::from_millis(20));
