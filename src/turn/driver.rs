@@ -802,8 +802,9 @@ mod tests {
     use crate::function::jobs::RingBuf;
     use crate::function::{ToolCall, eval_tool_calls};
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
+    use crate::supervisor::mailbox::Inbox;
     use crate::supervisor::notification::SystemNotification;
-    use crate::supervisor::{JobHandle, JobResult, JobState, JobStatus, Supervisor};
+    use crate::supervisor::{AgentHandle, JobHandle, JobResult, JobState, JobStatus, Supervisor};
     use crate::utils::create_abort_signal;
     use parking_lot::{Mutex, RwLock};
     use serde_json::{Value, json};
@@ -1139,35 +1140,58 @@ mod tests {
         abort
     }
 
-    /// An image line sent while the model waits in `job__collect` ends the
-    /// wait, and the next request body carries the line with its
-    /// placeholder in the tool message and the image itself, labeled as
-    /// the user's, in the user message right after it.
-    #[tokio::test]
-    #[serial]
-    async fn an_image_line_sent_mid_wait_reaches_the_next_request_body() {
-        let shot = std::env::temp_dir().join("driver-mid-wait-shot.png");
+    /// Registers an agent that never finishes unless aborted.
+    fn register_running_agent(ctx: &mut RequestContext, id: &str) -> tokio::task::AbortHandle {
+        let join_handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            anyhow::bail!("the agent outlived its test")
+        });
+        let abort = join_handle.abort_handle();
+        let supervisor = Arc::new(RwLock::new(Supervisor::new(4, 3)));
+        supervisor
+            .write()
+            .register(AgentHandle {
+                id: id.to_string(),
+                agent_name: "explore".to_string(),
+                depth: 1,
+                inbox: Arc::new(Inbox::new()),
+                abort_signal: create_abort_signal(),
+                join_handle,
+                child_supervisor: None,
+                session_id: None,
+                child_session_root: None,
+                succeeded: Default::default(),
+                started_at: std::time::Instant::now(),
+            })
+            .unwrap();
+        ctx.supervisor = Some(supervisor);
+        abort
+    }
+
+    fn vision_model() -> Model {
+        let mut data = ModelData::new("eyes");
+        data.supports_vision = true;
+        Model::from_config("openai", &[data]).remove(0)
+    }
+
+    /// Drives a turn whose first reply is `wait`, sends an image line
+    /// while it waits, and checks that the next request body carries the
+    /// line with its placeholder in the tool message and the image itself,
+    /// labeled as the user's, in the user message right after it.
+    async fn assert_an_image_line_sent_mid_wait_reaches_the_next_request_body(
+        ctx: &mut RequestContext,
+        wait: ToolCall,
+    ) {
+        let shot = std::env::temp_dir().join(format!("driver-mid-wait-{}.png", wait.name));
         image::RgbaImage::new(2, 2)
             .save_with_format(&shot, image::ImageFormat::Png)
             .unwrap();
         let shot = shot.display().to_string();
-        let mut data = ModelData::new("eyes");
-        data.supports_vision = true;
-        let model = Model::from_config("openai", &[data]).remove(0);
-        let mut ctx = silent_ctx();
-        ctx.model = model.clone();
-        ctx.tool_scope.functions.append_job_functions();
-        let job = register_running_job(&mut ctx, "job_wait_x7x");
-        let collect = ToolCall::new(
-            "job__collect".to_string(),
-            json!({"id": "job_wait_x7x"}),
-            Some("call_1".to_string()),
-        );
         let client = Arc::new(RecordingChatClient::new(
-            model,
+            ctx.model.clone(),
             vec![ChatCompletionsOutput {
                 text: String::new(),
-                tool_calls: vec![collect],
+                tool_calls: vec![wait],
                 thinking: vec![],
                 usage: None,
             }],
@@ -1192,10 +1216,9 @@ mod tests {
 
         let finished = tokio::time::timeout(
             Duration::from_secs(10),
-            drive(&mut ctx, TurnMode::Repl, "wait on the job", &mut runner),
+            drive(ctx, TurnMode::Repl, "wait on it", &mut runner),
         )
         .await;
-        job.abort();
         let _ = std::fs::remove_file(&shot);
         finished.expect("the wait did not end for the image line");
 
@@ -1222,6 +1245,40 @@ mod tests {
         let url = images["content"][1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"), "{url}");
         assert!(url.len() > "data:image/png;base64,".len(), "{url}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_image_line_sent_mid_wait_reaches_the_next_request_body() {
+        let mut ctx = silent_ctx();
+        ctx.model = vision_model();
+        ctx.tool_scope.functions.append_job_functions();
+        let job = register_running_job(&mut ctx, "job_wait_x7x");
+        let collect = ToolCall::new(
+            "job__collect".to_string(),
+            json!({"id": "job_wait_x7x"}),
+            Some("call_1".to_string()),
+        );
+
+        assert_an_image_line_sent_mid_wait_reaches_the_next_request_body(&mut ctx, collect).await;
+        job.abort();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_image_line_sent_mid_collect_reaches_the_next_request_body() {
+        let mut ctx = silent_ctx();
+        ctx.model = vision_model();
+        ctx.tool_scope.functions.append_supervisor_functions();
+        let agent = register_running_agent(&mut ctx, "agent_wait_x7x");
+        let collect = ToolCall::new(
+            "agent__collect".to_string(),
+            json!({"id": "agent_wait_x7x"}),
+            Some("call_1".to_string()),
+        );
+
+        assert_an_image_line_sent_mid_wait_reaches_the_next_request_body(&mut ctx, collect).await;
+        agent.abort();
     }
 
     /// The sent event marks the line joining the next request's history,
