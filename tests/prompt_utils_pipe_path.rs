@@ -620,20 +620,23 @@ mod other_shells {
             let status = child.wait().unwrap();
             let stderr = drain.join().unwrap();
             assert!(status.success(), "{ostype} {locale:?}: {:?}", text(&stderr));
-            // A host without the requested locale installed makes bash warn
-            // before the helper runs; that line is the host's, not the helper's.
+            // A host without en_US.UTF-8 installed makes bash warn before the
+            // helper runs; those leading lines are the host's, not the
+            // helper's. C and POSIX always exist, so they never warn.
             let host_warning = |line: &[u8]| {
                 let line = String::from_utf8_lossy(line);
-                locale.is_some_and(|lc| {
-                    line.contains("warning: setlocale:") && line.contains(&format!("({lc})"))
-                })
+                line.contains("warning: setlocale:") && line.contains("(en_US.UTF-8)")
             };
-            let helper_stderr: Vec<u8> = stderr
-                .split_inclusive(|&b| b == b'\n')
-                .filter(|line| !host_warning(line))
-                .flatten()
-                .copied()
-                .collect();
+            let mut stderr_lines = stderr.split_inclusive(|&b| b == b'\n').peekable();
+            if locale == Some("en_US.UTF-8") && stderr_lines.peek().is_some_and(|l| host_warning(l))
+            {
+                eprintln!(
+                    "this host lacks en_US.UTF-8, so the {ostype} en_US.UTF-8 case only \
+                     checked bash's C fallback"
+                );
+                while stderr_lines.next_if(|l| host_warning(l)).is_some() {}
+            }
+            let helper_stderr: Vec<u8> = stderr_lines.flatten().copied().collect();
             let expected = format!("first=0 [1]\nsecond=0 [{answer}]\nthird=0 [1]\n");
             assert_eq!(
                 helper_stderr,
