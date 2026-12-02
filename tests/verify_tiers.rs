@@ -309,7 +309,36 @@ fn finalize_with(dir: &Path, extra: &[&str], envs: &[(&str, &str)]) -> Value {
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
-    parse("finalize_gate.sh", &output)
+    let out = parse("finalize_gate.sh", &output);
+    assert_status_has_a_row_behind_it(&out);
+    out
+}
+
+/// A finalize status other than green must be explained by a row: a red
+/// status by a row that neither passes nor hit an infra failure.
+fn assert_status_has_a_row_behind_it(out: &Value) {
+    const PASSING: [&str; 3] = ["green", "pre-existing", "not_run"];
+    let verdicts: Vec<&str> = out["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("finalize result has no items: {out}"))
+        .iter()
+        .map(|item| str_field(item, "verdict"))
+        .collect();
+    let status = str_field(out, "status");
+    if status != "green" {
+        assert!(
+            verdicts.iter().any(|v| !PASSING.contains(v)),
+            "status {status} with only passing rows: {out}"
+        );
+    }
+    if status == "red" {
+        assert!(
+            verdicts
+                .iter()
+                .any(|v| !PASSING.contains(v) && *v != "infra_failure"),
+            "status red with no red row: {out}"
+        );
+    }
 }
 
 fn str_field<'a>(out: &'a Value, key: &str) -> &'a str {
