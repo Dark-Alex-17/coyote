@@ -15,9 +15,10 @@ use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use unicode_width::UnicodeWidthStr;
 
 const TITLE: &str = "Keys";
+const HINT: &str = "j/k scroll  PgUp/Dn page  q/Esc close";
 /// Fits the bottom border of the pop-up on the 40 columns of the
 /// narrowest frame the help is drawn at.
-pub(super) const HINT: &str = "j/k scroll  PgUp/Dn  q/Esc close";
+pub(super) const NARROW_HINT: &str = "j/k scroll  PgUp/Dn  q/Esc close";
 /// The transcript left showing around the pop-up.
 pub(super) const MARGIN: Margin = Margin::new(1, 1);
 /// Columns before a row's keys.
@@ -27,6 +28,15 @@ const GAP: usize = 2;
 /// The fewest columns a description keeps beside its keys; a frame with
 /// less room puts the description under them.
 const DOES_MIN_WIDTH: usize = 24;
+
+/// The hint for a pop-up `width` columns wide, borders included.
+pub(super) fn hint(width: u16) -> &'static str {
+    if HINT.width() + 2 <= usize::from(width) {
+        HINT
+    } else {
+        NARROW_HINT
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Help {
@@ -176,7 +186,7 @@ impl Widget for HelpView<'_> {
         }
         let block = Block::bordered()
             .title(Span::styled(TITLE, self.theme.heading))
-            .title_bottom(Line::styled(HINT, DIM));
+            .title_bottom(Line::styled(hint(area.width), DIM));
         let inner = block.inner(area);
         let body = Rect::new(
             inner.x,
@@ -388,7 +398,7 @@ mod tests {
         assert_eq!(rows[2], format!("x\u{2502}{}\u{2502}x", " ".repeat(36)));
         assert!(rows[3].starts_with("x\u{2502}Anywhere "), "{:?}", rows[3]);
         assert!(
-            rows[10].starts_with(&format!("x\u{2514}{HINT}")),
+            rows[10].starts_with(&format!("x\u{2514}{NARROW_HINT}")),
             "{:?}",
             rows[10]
         );

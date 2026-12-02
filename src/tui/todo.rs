@@ -6,7 +6,7 @@
 //! Alt+X, or a click on the panel's title, opens the whole list in a
 //! pop-up laid out like the key help, every item wrapped rather than cut.
 
-use super::help::{HINT, MARGIN};
+use super::help::{MARGIN, hint};
 use super::render;
 use super::theme::{DIM, Theme};
 use crate::config::todo::TodoItem;
@@ -222,7 +222,7 @@ impl Widget for TodoPopupView<'_> {
         }
         let block = Block::bordered()
             .title(Span::styled("Todo", self.theme.heading))
-            .title_bottom(Line::styled(HINT, DIM));
+            .title_bottom(Line::styled(hint(area.width), DIM));
         let inner = block.inner(area);
         let text = popup_lines(&self.panel.goal, &self.panel.items, inner.width, self.theme);
         let total = text.len();
