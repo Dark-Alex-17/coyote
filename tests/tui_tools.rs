@@ -5430,20 +5430,13 @@ mod binary {
 
     /// A `!shell` line is a command, not a message for the model: it runs
     /// with its output captured into the transcript, the alternate screen
-    /// never left, and the fake model is never asked.
+    /// never left, and the fake model is never asked. Its siblings below
+    /// cover a failing line, a bare `!`, a write to /dev/tty, multiline
+    /// output and the context of the next prompt.
     #[test]
     #[serial]
     fn a_bang_shell_line_shows_its_output_in_the_transcript_and_never_reaches_the_model() {
-        let dir = fresh_config_dir("bang-shell");
-        let _guard = TempDirGuard(dir.clone());
-        let fake = FakeLlm::start(vec![Reply::Text(
-            "fixture must not be served b4s".to_string(),
-        )]);
-        write_fake_llm_config(&dir, &fake);
-        let mut pty = spawn_tui(&dir, &[]);
-
-        pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.read_for(Duration::from_millis(300));
+        let (_guard, fake, mut pty) = bang_session("bang-shell", "fixture must not be served b4s");
         let before = pty.raw().len();
         // The shell expands what the typed line only spells out, so the
         // marker is the child's output and not the echo of the line.
@@ -5468,7 +5461,14 @@ mod binary {
             !since.contains("b4s"),
             "the model's reply landed for a `!shell` line:\n{since}"
         );
+        quit_after_bang_lines(pty, &fake);
+    }
 
+    /// A failing `!` line shows its exit code under its output.
+    #[test]
+    #[serial]
+    fn a_failing_bang_line_shows_its_exit_code() {
+        let (_guard, fake, mut pty) = bang_session("bang-exit", "fixture must not be served e3x");
         let exit_at = pty.raw().len();
         pty.send(b"!sh -c 'exit 3'\r").unwrap();
         wait_for_painted_after(
@@ -5478,6 +5478,14 @@ mod binary {
             "a failing `!` line did not show its exit code",
         );
         wait_until_idle(&mut pty, "the turn of the failing `!` line");
+        quit_after_bang_lines(pty, &fake);
+    }
+
+    /// A bare `!` names its usage instead of running a shell.
+    #[test]
+    #[serial]
+    fn a_bare_bang_shows_its_usage() {
+        let (_guard, fake, mut pty) = bang_session("bang-bare", "fixture must not be served u5g");
         let usage_at = pty.raw().len();
         pty.send(b"!\r").unwrap();
         wait_for_painted_after(
@@ -5487,12 +5495,20 @@ mod binary {
             "a bare `!` did not show its usage",
         );
         wait_until_idle(&mut pty, "the turn of the bare `!`");
+        quit_after_bang_lines(pty, &fake);
+    }
 
-        // The line has no controlling terminal, so what it writes to
-        // /dev/tty goes nowhere instead of over the alternate screen.
+    /// A `!` line has no controlling terminal, so what it writes to
+    /// /dev/tty goes nowhere instead of over the alternate screen.
+    #[test]
+    #[serial]
+    fn a_bang_line_cannot_write_to_the_terminal() {
+        let (_guard, fake, mut pty) = bang_session("bang-tty", "fixture must not be served t7y");
         let tty_at = pty.raw().len();
+        // Its stderr goes first, so the shell's failure to open /dev/tty
+        // does not land in the transcript either.
         pty.send(
-            b"!sh -c 'echo tty-leak-$((6*7)) > /dev/tty 2>/dev/null; echo tty-after-$((5*5))'\r",
+            b"!sh -c 'exec 2>/dev/null; echo tty-leak-$((6*7)) > /dev/tty; echo tty-after-$((5*5))'\r",
         )
         .unwrap();
         wait_for_painted_after(
@@ -5507,7 +5523,121 @@ mod binary {
             !since.contains("tty-leak-42"),
             "a `!` line wrote to the terminal:\n{since}"
         );
+        quit_after_bang_lines(pty, &fake);
+    }
 
+    /// A `!` line's lines show as consecutive rows of its own cell, under
+    /// its echo row, with the alternate screen never left.
+    #[test]
+    #[serial]
+    fn a_multiline_bang_line_shows_its_lines_in_order_under_its_echo_row() {
+        let (_guard, fake, mut pty) = bang_session("bang-lines", "fixture must not be served m2l");
+        let before = pty.raw().len();
+        // The markers are computed by the shell, so the echo row cannot
+        // match them.
+        pty.send(b"!printf 'bang-a-%s\\nbang-b-%s\\n' $((2*3)) $((3*3))\r")
+            .unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "bang-b-9",
+            before,
+            "the multiline `!` line did not finish",
+        );
+        wait_until_idle(&mut pty, "the turn of the multiline `!` line");
+        let (rows, cols) = pty.size().unwrap();
+        let mut screen = Vec::new();
+        let mut in_order = false;
+        for _ in 0..REPAINTS {
+            screen = screen_after(ctrl_l_frame(&mut pty).as_bytes(), 0, rows, cols);
+            in_order = screen
+                .iter()
+                .position(|row| row.contains("!printf"))
+                .is_some_and(|echo| {
+                    screen[echo + 1..]
+                        .windows(2)
+                        .any(|pair| pair[0].trim() == "bang-a-6" && pair[1].trim() == "bang-b-9")
+                });
+            if in_order {
+                break;
+            }
+        }
+        let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[before..]));
+        assert!(
+            in_order,
+            "the two lines are not consecutive rows under the echo row:\n{}",
+            screen.join("\n")
+        );
+        assert!(
+            find(pty.raw(), LEAVE_ALT, before).is_none(),
+            "the multiline `!` line left the alternate screen:\n{since}"
+        );
+        quit_after_bang_lines(pty, &fake);
+    }
+
+    /// What a `!` line prints stays in the transcript: neither the line
+    /// nor its output is in the request of the prompt sent after it.
+    #[test]
+    #[serial]
+    fn a_bang_lines_output_is_not_in_the_next_prompts_context() {
+        let (_guard, fake, mut pty) = bang_session("bang-context", "fixture answered c8n");
+        let bang_at = pty.raw().len();
+        pty.send(b"!echo bang-ctx-$((7*8))-k2w\r").unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "bang-ctx-56-k2w",
+            bang_at,
+            "the `!echo` line did not show its output",
+        );
+        wait_until_idle(&mut pty, "the turn of the `!echo` line");
+        let prompt_at = pty.raw().len();
+        pty.send(b"after the bang c8n\r").unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "fixture answered c8n",
+            prompt_at,
+            "the prompt after the `!` line was not answered",
+        );
+        wait_until_idle(&mut pty, "the turn of the prompt after the `!` line");
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert!(bodies[0].contains("after the bang c8n"), "{}", bodies[0]);
+        for leaked in ["bang-ctx-", "!echo"] {
+            assert!(
+                !bodies[0].contains(leaked),
+                "{leaked:?} reached the model: {}",
+                bodies[0]
+            );
+        }
+        let after = pty.raw().len();
+        pty.send(b".info\r").unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "log_path",
+            after,
+            "keys were not handled after the prompt",
+        );
+        pty.send(b"\x04").unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+        assert_tty_restored(&transcript);
+    }
+
+    /// A UI on a fresh config dir under a fake model serving `reply`, up
+    /// and idle.
+    fn bang_session(name: &str, reply: &str) -> (TempDirGuard, FakeLlm, Pty) {
+        let dir = fresh_config_dir(name);
+        let guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text(reply.to_string())]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.read_for(Duration::from_millis(300));
+        (guard, fake, pty)
+    }
+
+    /// Checks keys still work after the `!` lines, quits, and checks the
+    /// terminal came back and the model was never asked.
+    fn quit_after_bang_lines(mut pty: Pty, fake: &FakeLlm) {
         let after = pty.raw().len();
         pty.send(b".info\r").unwrap();
         wait_for_painted_after(
