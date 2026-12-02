@@ -16,6 +16,8 @@ A job is claimed with an atomic mkdir of `jobs/<key>/` under
 `<git-common-dir>/coyote-baselines/`; whoever loses the mkdir attaches to
 the job instead of starting a second one, and a job found dead is never
 restarted: its callers re-run what they need at the base themselves (lazy).
+A job cancelled for a later gate is no failure, so the next start runs it
+again.
 A lazy run takes the same claim, so two callers never run the same command
 at the same base at once while the claim's status can be read; one that
 finds the claim held by a job that has ended moves it aside and claims the
@@ -473,7 +475,16 @@ def start(root, cmd, floor="", timeout=0, base=""):
     try:
         os.mkdir(directory)
     except FileExistsError:
-        return attach(root, key, base)
+        # A cancelled job was stopped for another gate, not because the
+        # suite failed to run, so a later start may run it again.
+        status = read_status(root, key)
+        if status is None or status.get("state") != "cancelled":
+            return attach(root, key, base)
+        move_aside_ended_claim(root, key)
+        try:
+            os.mkdir(directory)
+        except FileExistsError:
+            return attach(root, key, base)
     status = new_status(root, key, base, cmd, timeout, "claimed")
     write_status(root, key, status)
     argv = [sys.executable, os.path.abspath(__file__), "run", "--job", "--root", os.path.realpath(root),

@@ -2234,6 +2234,40 @@ fn base_suite_cancel_stops_this_worktrees_jobs_before_the_step_gates() {
     assert_eq!(again["cancelled"], json!([]), "{again}");
 }
 
+/// A base suite job cancelled before the step gates is started again by
+/// the next lap's baseline, which then runs in the background rather than
+/// lazily for the rest of the run.
+#[cfg(unix)] // asserts the background job, which runs only where it gets its own process group
+#[test]
+fn round_baseline_starts_a_cancelled_base_job_again() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("cancel-restart");
+    let dir = committed(&root.0);
+    let release = root.0.join("release");
+    let cmd = format!("while [ ! -e '{}' ]; do sleep 0.2; done", release.display());
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &round(&cmd));
+    let key = str_field(&first, "baseline_key").to_string();
+    wait_for("the base command to start", || {
+        job_status(&dir, &key)["cmd_pgid"].is_i64()
+    });
+    let (code, cancelled) = shared_py("base_suite.py", &["cancel", "--root", path_str(&dir)]);
+    assert_eq!(code, Some(0), "{cancelled}");
+    assert_eq!(cancelled["cancelled"], json!([key]), "{cancelled}");
+
+    let again = run_script(BASELINE, &dir, &project_state(&dir), &round(&cmd));
+    assert_eq!(str_field(&again, "baseline_key"), key, "{again}");
+    assert_eq!(
+        str_field(&again, "baseline_mode"),
+        "background (pending)",
+        "{again}"
+    );
+    fs::write(&release, "").unwrap();
+    let record = await_base(&dir, &key);
+    assert_eq!(str_field(&record, "status"), "green", "{record}");
+}
+
 /// impact_facts names the changed paths, the test files mentioning a
 /// changed file's stem, the test files beside it, the full test command with
 /// the base suite, and the previous lap.
