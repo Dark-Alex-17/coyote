@@ -5541,7 +5541,8 @@ fn the_wheel_over_the_todo_panel_scrolls_it_under_a_question_too() {
 
 /// Alt+X opens the todo pop-up over the main screen without touching the
 /// panel, an update shows while it is open, and Esc, q, Ctrl+C and Alt+X
-/// each go back to the main screen with the draft as it was.
+/// each go back to the main screen with the draft as it was and the
+/// composer taking the next key.
 #[test]
 fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
     let close_keys = [
@@ -5577,6 +5578,8 @@ fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
         assert!(!frame.contains("j/k scroll"), "{close:?}: {frame}");
         assert_eq!(harness.app.composer_text(), "half a prompt", "{close:?}");
         assert!(!harness.app.todo.visible(), "{close:?}");
+        harness.type_text("!");
+        assert_eq!(harness.app.composer_text(), "half a prompt!", "{close:?}");
     }
 }
 
@@ -7124,6 +7127,22 @@ fn esc_closes_the_tasks_popup_and_the_status_row_offers_no_interrupt_under_it() 
     assert!(harness.draw().contains("Esc to interrupt"));
 }
 
+/// `q` closes the tasks pop-up opened over a draft: the draft is left as
+/// it was and the next key reaches the composer.
+#[test]
+fn q_closes_the_tasks_popup_and_the_composer_keeps_its_draft() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.type_text("half a prompt");
+    harness.app.handle_key(alt(KeyCode::Char('t')));
+    assert!(harness.app.roster().is_some());
+    assert_eq!(harness.press(KeyCode::Char('q')), None);
+    assert!(harness.app.roster().is_none());
+    assert!(harness.app.overlay.is_none());
+    assert_eq!(harness.app.composer_text(), "half a prompt");
+    harness.type_text("!");
+    assert_eq!(harness.app.composer_text(), "half a prompt!");
+}
+
 /// `.keys` opens the key help under the active prefix, between turns
 /// and during one, and is never handed on as a line to run or hold.
 #[test]
@@ -7242,6 +7261,23 @@ fn alt_s_opens_the_threads_popup_from_the_main_screen() {
         assert!(harness.app.overlay.is_none(), "{draft:?}");
         assert_eq!(harness.app.composer_text(), draft);
     }
+}
+
+/// `q` closes the threads pop-up opened from the main screen over a
+/// draft: the draft is left as it was and the next key reaches the
+/// composer.
+#[test]
+fn q_closes_the_threads_popup_and_the_composer_keeps_its_draft() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.type_text("half a prompt");
+    harness.app.handle_key(alt(KeyCode::Char('s')));
+    assert!(harness.draw().contains("Enter/o open  Esc back"));
+    harness.press(KeyCode::Char('q'));
+    assert!(harness.app.overlay.is_none());
+    assert!(!harness.draw().contains("Enter/o open  Esc back"));
+    assert_eq!(harness.app.composer_text(), "half a prompt");
+    harness.type_text("!");
+    assert_eq!(harness.app.composer_text(), "half a prompt!");
 }
 
 /// The threads pop-up opened from the main screen sits over the

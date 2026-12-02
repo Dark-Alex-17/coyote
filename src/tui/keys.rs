@@ -711,7 +711,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Roster, "Enter", "Answer the highlighted question"),
         row(Roster, "Ctrl+T", "Open the transcript view"),
         row(Roster, "Mouse wheel", "Move between the rows"),
-        row(Roster, "Esc / Ctrl+C / Alt+T", "Close the tasks pop-up"),
+        row(Roster, "q / Esc / Ctrl+C / Alt+T", "Close the tasks pop-up"),
         row(ViNormal, "h / j / k / l", "Move the cursor"),
         row(ViNormal, "w / b", "Next or previous word"),
         row(ViNormal, "0 / $", "Start or end of the line"),
@@ -1112,6 +1112,7 @@ fn tasks_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Char('t') if alt => Action::ToggleRoster,
         KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
         _ if ctrl || alt => Action::Nothing,
+        KeyCode::Char('q') => Action::ToggleRoster,
         KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => Action::RosterMove(-1),
         KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => Action::RosterMove(1),
         KeyCode::Right | KeyCode::Char('l') => Action::RosterUnfold,
@@ -2546,7 +2547,7 @@ mod tests {
 
     /// With the tasks pop-up up its letters act on the highlighted row
     /// and no other key reaches the composer or the transcript under it.
-    /// Esc, the quit chords and Alt+T close it, Enter answers the row even
+    /// q, Esc, the quit chords and Alt+T close it, Enter answers the row even
     /// mid-turn, and Ctrl+T opens the pager over it.
     #[test]
     fn tasks_keys() {
@@ -2579,7 +2580,12 @@ mod tests {
             (plain(KeyCode::Char('t')), roster, Action::OpenThreads),
             (plain(KeyCode::Char('a')), roster, Action::Nothing),
             (plain(KeyCode::Char('?')), roster, Action::Nothing),
-            (plain(KeyCode::Char('q')), roster, Action::Nothing),
+            (plain(KeyCode::Char('q')), roster, Action::ToggleRoster),
+            (
+                press(KeyCode::Char('q'), KeyModifiers::ALT),
+                roster,
+                Action::Nothing,
+            ),
             (plain(KeyCode::Backspace), roster, Action::Nothing),
             (ctrl('k'), roster, Action::Nothing),
             (ctrl('w'), roster, Action::Nothing),
@@ -3627,8 +3633,9 @@ mod tests {
             (H::Roster, "Mouse wheel", vec![]),
             (
                 H::Roster,
-                "Esc / Ctrl+C / Alt+T",
+                "q / Esc / Ctrl+C / Alt+T",
                 vec![
+                    (letter('q'), ROSTER, Action::ToggleRoster),
                     (plain(KeyCode::Esc), ROSTER, Action::ToggleRoster),
                     (ctrl('c'), RUNNING_ROSTER, Action::ToggleRoster),
                     (
