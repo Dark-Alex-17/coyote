@@ -273,14 +273,15 @@ mod tests {
         let snapshot = snapshot(&tmp);
         let path = snapshot.path().unwrap().to_path_buf();
 
-        let ((), written) = snapshot.change(
+        let (result, written) = snapshot.change(
             |state| {
                 state.push(1);
-                ((), None::<()>)
+                (7u32, None::<()>)
             },
             |path, ()| fs::write(path, "written").unwrap(),
         );
 
+        assert_eq!(result, 7);
         assert_eq!(written, None);
         assert!(!path.exists());
         assert!(state_free_at_writes(&path).is_empty());
@@ -297,14 +298,15 @@ mod tests {
     fn a_snapshot_without_a_path_is_kept_in_memory_only() {
         let snapshot = OrderedSnapshot::new(Vec::new(), None);
 
-        let ((), written) = snapshot.change(
+        let (result, written) = snapshot.change(
             |state| {
                 state.push(1);
-                ((), Some(()))
+                (7u32, Some(()))
             },
             |_, ()| panic!("a snapshot without a path was written"),
         );
 
+        assert_eq!(result, 7);
         assert_eq!(written, None::<()>);
         assert_eq!(snapshot.read(Vec::clone), [1]);
     }
