@@ -877,6 +877,22 @@ pub(super) fn unqueue_held(
     queued::unqueue_user_message(queue, line)
 }
 
+/// Queues a prompt typed during a turn for its model, or, once an Esc has
+/// the turn stopping, holds it back with the others so the stopping turn
+/// never hands it over.
+pub(super) fn queue_or_hold_back(
+    queue: &NotificationQueue,
+    stopping: bool,
+    held_back: &mut Vec<QueuedLine>,
+    line: QueuedLine,
+) {
+    if stopping {
+        held_back.push(line);
+    } else {
+        queued::queue_user_message(queue, &line.text, line.images);
+    }
+}
+
 /// Puts the lines an Esc held back on the ended turn's queue, ahead of any
 /// typed since, in the order they were typed, so the end of the turn
 /// finds them unsent and runs them next.
@@ -1131,12 +1147,13 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                         }
                     }
                     Some(Command::Queue(text, images)) => {
-                        // After an Esc the stopping turn must not hand a
-                        // line to its model either; it joins the held ones.
-                        if stopping {
-                            held_back.push(QueuedLine::prompt(text, images));
-                        } else if let Some(Task::Turn { queue, .. }) = &task {
-                            queued::queue_user_message(queue, &text, images);
+                        if let Some(Task::Turn { queue, .. }) = &task {
+                            queue_or_hold_back(
+                                queue,
+                                stopping,
+                                &mut held_back,
+                                QueuedLine::prompt(text, images),
+                            );
                         }
                     }
                     Some(Command::RunNow(line)) => immediate.push(line),
@@ -1151,7 +1168,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 });
                             }
                             if let Some(line) = draft {
-                                queued::queue_user_message(queue, &line.text, line.images);
+                                queue_or_hold_back(queue, stopping, &mut held_back, line);
                             }
                         }
                     }

@@ -2,8 +2,8 @@ use super::*;
 use crate::config::ExitedSession;
 use crate::tui::run_loop::{
     AfterTurn, ImmediateCommands, Join, TYPEAHEAD_LIMIT, Task, cancel_command, finish_turn,
-    flush_typeahead, join_unattended, purge_turn_queue, quit_abort, restore_held_back,
-    saved_session_line, unqueue_held,
+    flush_typeahead, join_unattended, purge_turn_queue, queue_or_hold_back, quit_abort,
+    restore_held_back, saved_session_line, unqueue_held,
 };
 #[cfg(unix)]
 use crate::tui::run_loop::{Termination, edit_in_editor};
@@ -838,6 +838,69 @@ fn a_held_line_runs_next_with_its_pasted_images() {
         .await;
         let AfterTurn::Next(_, line, images) = after else {
             panic!("the held line did not run next");
+        };
+        assert_eq!(line, "see [Image #1]");
+        assert_eq!(images, ["/tmp/shot.png"]);
+    });
+}
+
+/// The draft Alt+Up sets aside while an Esc has the turn stopping joins
+/// the held lines rather than the stopping turn's queue, and runs next
+/// with its images.
+#[test]
+#[serial]
+fn an_image_draft_set_aside_by_alt_up_while_stopping_runs_next_with_its_images() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-stopping-unqueue-draft");
+        let mut ctx = chat_ctx();
+        ctx.model = vision_model();
+        let mut harness = Harness::for_ctx(&ctx);
+        harness.app.sync_from_ctx(&mut ctx);
+        let mut immediate = ImmediateCommands::default();
+        let queue = NotificationQueue::new();
+        harness.app.begin_turn("explain", false);
+        harness.type_text("older u1");
+        let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
+            panic!("the line typed during a turn was not queued");
+        };
+        queued::queue_user_message(&queue, &text, images);
+        assert_eq!(harness.press(KeyCode::Esc), Some(Command::Interrupt));
+        let mut held_back = take_user_messages(&queue);
+        harness.app.pasted_images = vec!["/tmp/shot.png".to_string()];
+        harness.type_text("see [Image #1]");
+
+        let unqueue = harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        let Some(Command::Unqueue {
+            held: Some(held),
+            draft: Some(draft),
+        }) = unqueue
+        else {
+            panic!("Alt+Up did not trade the held line for the draft: {unqueue:?}");
+        };
+        assert!(unqueue_held(&queue, &mut held_back, &held));
+        queue_or_hold_back(&queue, true, &mut held_back, draft);
+        assert!(
+            !queue.has_user_message(),
+            "the stopping turn was handed the draft: {queue:?}"
+        );
+        let draft = QueuedLine::prompt("see [Image #1]", vec!["/tmp/shot.png".to_string()]);
+        assert_eq!(held_back, [draft]);
+
+        restore_held_back(&queue, &mut held_back);
+        let after = finish_turn(
+            &mut harness.app,
+            &mut immediate,
+            ctx,
+            false,
+            &TurnOutcome::default(),
+            &queue,
+            false,
+        )
+        .await;
+        let AfterTurn::Next(_, line, images) = after else {
+            panic!("the draft set aside while stopping did not run next");
         };
         assert_eq!(line, "see [Image #1]");
         assert_eq!(images, ["/tmp/shot.png"]);
