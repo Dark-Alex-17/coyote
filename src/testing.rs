@@ -511,6 +511,13 @@ fn is_outside_system32(path: &Path) -> bool {
         .any(|part| part.eq_ignore_ascii_case("system32"))
 }
 
+/// Whether the user's shell, which a `!` line runs in, reads the POSIX
+/// syntax that tests of `!` lines spell; a test returns early when not.
+#[cfg(unix)]
+pub(crate) fn posix_shell() -> bool {
+    matches!(utils::SHELL.name.as_str(), "sh" | "bash" | "zsh" | "dash")
+}
+
 /// Holds the stdout lock for the whole capture: the harness reports
 /// from the main thread through `io::stdout()`, and a report caught
 /// mid-`write(1)` while fd 1 is re-pointed fails with EPIPE and kills the run.

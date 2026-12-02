@@ -553,9 +553,13 @@ fn a_command_turn_becomes_one_preformatted_cell() {
 /// A `!` line's output lands in its cell, open under the echo row. The
 /// owner seated here has no loop to lend the terminal from, so a line
 /// that asked for the terminal would fail the turn instead.
+#[cfg(unix)]
 #[test]
 #[serial]
 fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
+    if !crate::testing::posix_shell() {
+        return;
+    }
     run_async(async {
         let _guard = TestConfigDirGuard::new("tui-bang");
         let _tui_on = OwnerGuard::tui_for_test();
@@ -598,9 +602,11 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
             .iter()
             .position(|row| row.ends_with(&format!("> {line}")))
             .unwrap_or_else(|| panic!("no echo row:\n{rendered}"));
+        let cell = rows
+            .get(echo + 1..echo + 1 + cell_rows)
+            .unwrap_or_else(|| panic!("the cell runs off the frame:\n{rendered}"));
         assert!(
-            rows[echo + 1..echo + 1 + cell_rows]
-                .windows(2)
+            cell.windows(2)
                 .any(|pair| pair == ["bang-first", "bang-second"]),
             "{rendered}"
         );
@@ -608,9 +614,13 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
 }
 
 /// A `!` line that prints nothing leaves no fold arrow on its row.
+#[cfg(unix)]
 #[test]
 #[serial]
 fn a_silent_bang_line_is_not_foldable() {
+    if !crate::testing::posix_shell() {
+        return;
+    }
     run_async(async {
         let _guard = TestConfigDirGuard::new("tui-bang-silent");
         let _tui_on = OwnerGuard::tui_for_test();
@@ -630,22 +640,31 @@ fn a_silent_bang_line_is_not_foldable() {
         let Some(Cell::Command { output, fold, .. }) = harness.app.transcript.cells().last() else {
             panic!("the `!` turn left no Command cell");
         };
-        // The line prints nothing, but the turn still captures the newline
-        // the dispatch ends on; under a shared-process runner another
-        // test's result line may land in the capture too, and folds.
-        assert_eq!(
-            *fold,
-            (!output.trim().is_empty()).then_some(true),
+        // The turn still captures the newline the dispatch ends on. Under
+        // a shared-process runner libtest's result lines for other tests
+        // can land in the capture too; nothing else may, and the fold is
+        // checked only when they did not.
+        assert!(
+            output
+                .lines()
+                .all(|row| row.trim().is_empty() || row.starts_with("test ")),
             "{output:?}"
         );
+        if output.trim().is_empty() {
+            assert_eq!(*fold, None);
+        }
     });
 }
 
 /// An abort ends a `!` line's turn at once instead of waiting on the
 /// command.
+#[cfg(unix)]
 #[test]
 #[serial]
 fn an_aborted_bang_line_ends_its_turn_promptly() {
+    if !crate::testing::posix_shell() {
+        return;
+    }
     run_async(async {
         let _guard = TestConfigDirGuard::new("tui-bang-abort");
         let _tui_on = OwnerGuard::tui_for_test();
