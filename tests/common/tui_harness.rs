@@ -278,6 +278,9 @@ pub fn base_env(cmd: &mut Command, dir: &Path) {
         .env_remove("IS_SANDBOX")
         .env_remove("COLORTERM")
         .env_remove("NO_COLOR");
+    // `!` lines run in $SHELL, and the tests spell them in POSIX syntax.
+    #[cfg(unix)]
+    cmd.env("SHELL", "/bin/sh");
 }
 
 /// The binary at `binary` set up to run with no terminal at all: the
