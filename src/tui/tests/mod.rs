@@ -558,11 +558,40 @@ fn a_command_turn_becomes_one_preformatted_cell() {
 
 /// A `!` line's output lands in its cell, open under the echo row. The
 /// owner seated here has no loop to lend the terminal from, so a line
-/// that asked for the terminal would fail the turn instead.
+/// that asked for the terminal would fail the turn instead. The check
+/// runs in a process of its own: in a shared libtest process the result
+/// lines of tests finishing beside it reach fd 1 while the turn captures
+/// it, and can push the line's output out of the cell's painted tail.
+#[cfg(unix)]
+#[test]
+fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
+    if !crate::testing::posix_shell() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "tui::tests::a_bang_line_shows_its_output_under_its_echo_row_without_a_lend_child",
+            "--test-threads=1",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn the test binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The child half of `a_bang_line_shows_its_output_under_its_echo_row_without_a_lend`.
 #[cfg(unix)]
 #[test]
 #[serial]
-fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
+#[ignore] // child half of a_bang_line_shows_its_output_under_its_echo_row_without_a_lend, run by it via --ignored --exact; not a skipped test
+fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend_child() {
     if !crate::testing::posix_shell() {
         return;
     }
@@ -586,8 +615,6 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
         let Some(Cell::Command { output, fold, .. }) = harness.app.transcript.cells().last() else {
             panic!("the `!` turn left no Command cell");
         };
-        // Other tests' result lines reach fd 1 while the turn holds it,
-        // so the capture may hold more than the command printed.
         assert!(output.contains("bang-first\nbang-second\n"), "{output:?}");
         assert_eq!(*fold, Some(true));
         // The cell paints at most the last TOOL_OUTPUT_TAIL lines, under
