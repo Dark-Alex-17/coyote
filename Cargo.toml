@@ -189,7 +189,8 @@ path = "src/main.rs"
 lto = true
 strip = true
 opt-level = "z"
-# Stated outright: the debug-only test hooks in src/tui/debug_timing.rs compile out only without it.
+# The debug-only test hooks in src/tui/debug_timing.rs compile out only
+# without debug assertions; tests/binary_harness_pins.rs pins this.
 debug-assertions = false
 
 # A dev build without debug assertions, for the unit test proving the

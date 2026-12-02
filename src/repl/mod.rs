@@ -2373,9 +2373,8 @@ async fn handle_shell_passthrough(cmd: &str, abort_signal: &AbortSignal) -> Resu
     }
 
     // While a TUI turn captures the standard outputs, the output goes
-    // into the transcript. The command gets no terminal, so an
-    // interactive program is run from the shell Ctrl+Z suspends to.
-    // Without the capture the terminal is lent as for any other command.
+    // into the transcript and the command gets no terminal; without the
+    // capture the terminal is lent as for any other command.
     let status = if crate::tui::output_captured() {
         run_shell_captured(cmd, abort_signal).await?
     } else {

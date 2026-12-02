@@ -49,9 +49,9 @@ pub const FULL_HOTKEY_IDLE: (&str, &str) = (HOTKEY_IDLE_ENV, "1000");
 /// [`FULL_HOTKEY_IDLE`].
 pub const FULL_HOTKEY_GAP: Duration = Duration::from_millis(1200);
 /// A debug binary's hook adding whole seconds to the elapsed times redrawn
-/// on every frame (running rows, the Working status, the roster; not a
-/// settled row's duration), so a test can read minutes without waiting one
-/// out.
+/// on every frame (running rows, the Working and Thinking status, the
+/// roster; not a settled row's duration), so a test can read minutes
+/// without waiting one out.
 pub const ELAPSED_OFFSET_ENV: &str = "COYOTE_TUI_ELAPSED_OFFSET_SECS";
 
 pub struct TempDirGuard(pub PathBuf);
