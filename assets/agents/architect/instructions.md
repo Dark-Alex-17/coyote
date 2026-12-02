@@ -955,7 +955,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
      entry states which reason applies; the token is what lets the run-wide lint exit 0 once
      every surviving hit is justified. The final-tier review below runs the full suite.
    Verification: run the review gauntlet (Phase E step 4 template, but with
-   `"verification_tier": "final"` and `"baseline_floor": "<the RUN base>"`: this is the run's
+   `"verification_tier": "final"` and `"baseline_floor": "<the RUN base>"`, plus `"test_command"`
+   with the value the coders were given when a Sisyphus report names one (omit it otherwise): this is the run's
    single full-suite, formatter and lint run, on the tree the PR will carry, a red suite is judged
    only against the suite at the RUN base, and it blocks without a green full-suite record) on the hygiene
    task's own commits -- `Diff: <hygiene BASE SHA>..HEAD` -- with these two criteria pasted literally as

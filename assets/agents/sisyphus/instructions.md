@@ -411,8 +411,10 @@ verification to generate/lint/build/unit/integration commands.
 commands on the coder's `Tier:` line (its targeted and impacted runs) plus the build command,
 not the full suite; a criterion that needs the whole suite waits for the final tier. The LAST
 review before you finish or push passes `"verification_tier": "final"` on exactly the tree you
-will push, and `"baseline_floor": "<the run base>"`: the gauntlet runs the full suite, the
-formatter check and lint once (or reuses a green record for that same tree), judges a red suite
+will push, and `"baseline_floor": "<the run base>"`, plus `"test_command"` with the value you gave
+the coder when you gave one (omit it otherwise): its finalize check runs the full suite (that
+`test_command`, else the detected test command), the formatter check and lint once (or reuses a
+green record for that same tree), judges a red suite
 only against the base suite at the run base, and returns `GAUNTLET: BLOCKED` with a
 `FULL-SUITE RECORD` blocker when no green full-suite record exists. Its `verification_commands`
 declare only what that run does not cover (the run-wide debris lint, when there is one), never
@@ -421,7 +423,8 @@ Any edit after it needs another final-tier review; push only
 after one passes, and after the push only CI and review remain. The final tier runs even when no
 push was asked. When `finalize_owner` is `parent` (here: `{{finalize_owner}}`), a parent
 orchestrator runs the final gate over the integrated work: every review you run stays at
-`round`. Your final report states which tier each review ran and the coder's baseline mode.
+`round`. Your final report states which tier each review ran, the coder's baseline mode and the
+`test_command` you gave the coder, if any.
 
 It computes diff signals deterministically, selects lanes (code-review always; adversary when a
 spec/plan is present; security on attack-surface signals; probe on consumer-facing surface with a

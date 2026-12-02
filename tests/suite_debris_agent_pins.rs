@@ -159,6 +159,37 @@ fn round_tier_review_spawns_declare_the_tier_line_commands() {
     }
 }
 
+/// The final-tier review runs the full suite the coder was told to use, so it
+/// gets the same `test_command` when one was given.
+#[test]
+fn final_tier_review_passes_the_coders_test_command() {
+    let fold = |rel: &str| {
+        agent_file(rel)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (rel, anchor) in [
+        (
+            "sisyphus/instructions.md",
+            "plus `\"test_command\"` with the value you gave the coder when you gave one (omit it otherwise)",
+        ),
+        (
+            "architect/instructions.md",
+            "plus `\"test_command\"` with the value the coders were given when a Sisyphus report names one (omit it otherwise)",
+        ),
+    ] {
+        assert!(fold(rel).contains(anchor), "{rel} lost anchor {anchor:?}");
+    }
+    let sisyphus = fold("sisyphus/instructions.md");
+    assert!(
+        sisyphus
+            .contains("runs the full suite (that `test_command`, else the detected test command)")
+            && !sisyphus.contains("the gauntlet runs the full suite, the formatter check"),
+        "sisyphus must say the finalize check runs the given test_command as the full suite"
+    );
+}
+
 /// The run-closing hygiene pass is only sound when every sweep and the lint
 /// diff the same run base: the acceptance text has the architect resolve
 /// `$base` ONCE from merge-base and STOP when it is empty (an empty base makes
