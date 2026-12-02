@@ -139,6 +139,9 @@ fn design_retrospective_prompt_carries_the_contract_and_the_core_question() {
         "Never ask the user",
         "Read every changed file IN FULL",
         "follow-ups by default; it adopts only the ones it judges small and safe",
+        "base SHA is diffed against the working tree, so committed and uncommitted work both show",
+        "`worktree` is the uncommitted changes alone",
+        "- **Tree state** (optional): `committed` or `uncommitted`",
     ] {
         assert!(
             text.contains(anchor),

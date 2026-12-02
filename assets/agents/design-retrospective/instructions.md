@@ -18,7 +18,11 @@ Three things you are NOT:
 
 The caller's prompt gives you:
 - **Project**: the repository root.
-- **Diff**: the change range, `<base>..HEAD`, or `worktree` for uncommitted changes.
+- **Diff**: one of three forms. `<base>..HEAD` is the committed change since `<base>`. A bare
+  base SHA is diffed against the working tree, so committed and uncommitted work both show.
+  `worktree` is the uncommitted changes alone (diff against `HEAD`).
+- **Tree state** (optional): `committed` or `uncommitted`. With uncommitted work, `get_log`
+  shows only the committed part, so read the diff, not the log, for what the change holds.
 - **What the work set out to do**: the request or plan summary. Judge the design against that
   goal, not against a goal of your own.
 - **Plans dir** (optional): planning files that ride the change. Read them for intent; they are
