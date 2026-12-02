@@ -362,6 +362,88 @@ fn a_line_with_images_is_queued_mid_turn_with_its_images() {
     assert!(frame.contains("pending: 1"), "{frame}");
 }
 
+/// The whole way of an image line typed mid-turn: Enter queues it, the
+/// next tool round hands it to the model with the image attached to that
+/// round's result, the request built next still carries the image, and
+/// the transcript records the line with its placeholder.
+#[test]
+#[serial]
+fn an_image_line_queued_mid_turn_reaches_the_next_request_and_the_transcript() {
+    let recording = crate::events::RecordingSink::install();
+    let name = "mid-turn-request-shot.png";
+    let shot = std::env::temp_dir().join(name);
+    image::RgbaImage::new(2, 2)
+        .save_with_format(&shot, image::ImageFormat::Png)
+        .unwrap();
+    let mut harness = Harness::new(120, 24, plain_config(), FooterInfo::default());
+    harness.app.begin_turn("explain", false);
+    harness.type_text("look at ");
+    let path = paste_image(&mut harness, name);
+    let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
+        panic!("the image line was not queued");
+    };
+
+    let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+    queued::queue_user_message(&ctx.notification_queue, &text, images);
+    let call = crate::function::ToolCall::new(
+        "unknown_tool".into(),
+        serde_json::json!({}),
+        Some("call_1".into()),
+    );
+    let results = run_async(crate::function::eval_tool_calls(&mut ctx, vec![call])).unwrap();
+    let _ = std::fs::remove_file(&shot);
+    let sources: Vec<&str> = results[0]
+        .attachments
+        .iter()
+        .map(|image| image.source.as_str())
+        .collect();
+    assert_eq!(sources, [path.as_str()]);
+
+    let mut data = crate::client::ModelData::new("eyes");
+    data.supports_vision = true;
+    let model = Model::from_config("openai", &[data]).remove(0);
+    let mut input = Input::from_str(&ctx, "explain", None)
+        .unwrap()
+        .merge_tool_results(String::new(), results);
+    input.set_role_model(model.clone());
+    let request = input.prepare_completion_data(&model, false).unwrap();
+    let round = request
+        .messages
+        .iter()
+        .find_map(|message| match &message.content {
+            crate::client::MessageContent::ToolCalls(calls) => Some(calls),
+            _ => None,
+        })
+        .expect("the request has the tool round");
+    let result = &round.tool_results[0];
+    assert_eq!(result.attachments.len(), 1, "{:?}", result.output);
+    assert!(!result.attachments[0].data.is_empty());
+    assert_eq!(
+        result.output["system_notifications"][0]["text"],
+        "look at [Image #1]"
+    );
+
+    let sent = recording
+        .drain()
+        .into_iter()
+        .find_map(|event| match event {
+            Event::QueuedInputSent { text, images } if text == "look at [Image #1]" => {
+                Some((text, images))
+            }
+            _ => None,
+        })
+        .expect("the line was not reported sent");
+    harness
+        .app
+        .handle_msg(UiMsg::QueuedInputSent(sent.0, sent.1));
+    assert!(harness.app.queued.is_empty());
+    let frame = harness.draw();
+    assert!(
+        frame.contains("look at [Image #1] (sent mid-turn)"),
+        "{frame}"
+    );
+}
+
 /// A model without vision refuses the line mid-turn as it would after
 /// the turn, and the draft stays for the user to change.
 #[test]
