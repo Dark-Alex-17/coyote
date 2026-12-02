@@ -1504,7 +1504,7 @@ fn round_base_worktrees_are_removed_and_swept_after_a_dead_job() {
 
 /// The absolute common git dir of the repository holding `dir`.
 fn common_git_dir(dir: &Path) -> PathBuf {
-    fs::canonicalize(git(
+    dunce::canonicalize(git(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     ))
