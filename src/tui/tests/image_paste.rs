@@ -370,15 +370,15 @@ fn a_line_with_images_is_queued_mid_turn_with_its_images() {
 #[serial]
 fn an_image_line_queued_mid_turn_reaches_the_next_request_and_the_transcript() {
     let recording = crate::events::RecordingSink::install();
-    let name = "mid-turn-request-shot.png";
-    let shot = std::env::temp_dir().join(name);
+    let shot = crate::utils::temp_file("-mid-turn-request-", ".png");
+    let _shot_guard = crate::utils::fs::TempFileGuard::new(vec![shot.clone()]);
     image::RgbaImage::new(2, 2)
         .save_with_format(&shot, image::ImageFormat::Png)
         .unwrap();
     let mut harness = Harness::new(120, 24, plain_config(), FooterInfo::default());
     harness.app.begin_turn("explain", false);
     harness.type_text("look at ");
-    let path = paste_image(&mut harness, name);
+    let path = paste_image(&mut harness, shot.file_name().unwrap().to_str().unwrap());
     let Some(Command::Queue(text, images)) = harness.press(KeyCode::Enter) else {
         panic!("the image line was not queued");
     };
@@ -393,7 +393,6 @@ fn an_image_line_queued_mid_turn_reaches_the_next_request_and_the_transcript() {
         Some("call_1".into()),
     );
     let results = run_async(crate::function::eval_tool_calls(&mut ctx, vec![call])).unwrap();
-    let _ = std::fs::remove_file(&shot);
     let sources: Vec<&str> = results[0]
         .attachments
         .iter()

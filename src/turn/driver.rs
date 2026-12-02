@@ -1182,7 +1182,8 @@ mod tests {
         ctx: &mut RequestContext,
         wait: ToolCall,
     ) {
-        let shot = std::env::temp_dir().join(format!("driver-mid-wait-{}.png", wait.name));
+        let shot = crate::utils::temp_file("-mid-turn-request-", ".png");
+        let _shot_guard = crate::utils::fs::TempFileGuard::new(vec![shot.clone()]);
         image::RgbaImage::new(2, 2)
             .save_with_format(&shot, image::ImageFormat::Png)
             .unwrap();
@@ -1219,7 +1220,6 @@ mod tests {
             drive(ctx, TurnMode::Repl, "wait on it", &mut runner),
         )
         .await;
-        let _ = std::fs::remove_file(&shot);
         finished.expect("the wait did not end for the image line");
 
         let bodies = recorded.bodies();
