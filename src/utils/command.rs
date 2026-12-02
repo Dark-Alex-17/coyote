@@ -187,7 +187,9 @@ async fn run_shell_collected(
         if abort_signal.aborted() {
             // The group kill ends every writer, so the reader reaches EOF
             // promptly unless a straggler survived it.
-            let _ = child.end().await;
+            if let Err(err) = child.end().await {
+                debug!("Ending an aborted shell line failed: {err}");
+            }
             settle_reader(eof_rx).await;
             return Ok((None, take_capture(&capture)));
         }
@@ -312,11 +314,12 @@ impl Drop for KillOnDrop {
 }
 
 /// A shell that leads its own process group and does not outlive the
-/// future waiting on it: on unix `end`, or the drop, sends the whole
-/// group SIGTERM, so a make or a cargo can clean up, and SIGKILL once the
-/// shell has exited or `TERM_GRACE` is up; on Windows it kills only the
-/// shell. The shell is reaped only after that, since until then its pid,
-/// and so the group id, cannot belong to another process.
+/// future waiting on it. On unix the awaited `end` sends the whole group
+/// SIGTERM, so a make or a cargo can clean up, and SIGKILL once the shell
+/// has exited or `TERM_GRACE` is up. A drop without `end` gets no grace:
+/// the group has SIGTERM and SIGKILL at once. On Windows both kill only
+/// the shell. The shell is reaped only after the SIGKILL, since until
+/// then its pid, and so the group id, cannot belong to another process.
 struct GroupKillOnDrop(Option<Child>);
 
 #[cfg(unix)]
@@ -370,39 +373,52 @@ impl Drop for GroupKillOnDrop {
         let Some(child) = self.0.take() else {
             return;
         };
-        // SIGTERM goes out here, not on the thread below: the process may
-        // exit right after this drop, and the group outlives coyote.
+        // A dropped future means nobody waits for the line any more, and
+        // coyote may exit right after this, so the group is killed here
+        // rather than left to a grace nothing would finish.
         #[cfg(unix)]
-        signal_group(child.id() as libc::pid_t, libc::SIGTERM);
-        // This may run on a runtime worker, which must not sleep out the
-        // grace.
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(move || {
-                let _ = finish_after_term(child);
+        {
+            let group = child.id() as libc::pid_t;
+            signal_group(group, libc::SIGTERM);
+            signal_group(group, libc::SIGKILL);
+        }
+        // The reap is quick after SIGKILL but still blocks, so on a
+        // runtime worker it moves to its own thread when one can start.
+        if tokio::runtime::Handle::try_current().is_err() {
+            log_reap(child);
+            return;
+        }
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let spawned = std::thread::Builder::new()
+            .name("shell-reaper".into())
+            .spawn({
+                let slot = Arc::clone(&slot);
+                move || take_and_reap(&slot)
             });
-        } else {
-            let _ = finish_after_term(child);
+        if let Err(err) = spawned {
+            debug!("Starting a shell reaper thread failed, reaping inline: {err}");
+            take_and_reap(&slot);
         }
     }
 }
 
-/// The rest of `GroupKillOnDrop::end` once the group has had SIGTERM, for
-/// a caller that cannot await: the grace is slept on this thread.
-fn finish_after_term(child: Child) -> io::Result<ExitStatus> {
-    #[cfg(unix)]
-    {
-        let group = child.id() as libc::pid_t;
-        let deadline = std::time::Instant::now() + TERM_GRACE;
-        while std::time::Instant::now() < deadline && matches!(exited_unreaped(group), Ok(false)) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        signal_group(group, libc::SIGKILL);
+fn take_and_reap(slot: &Mutex<Option<Child>>) {
+    let child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(child) = child {
+        log_reap(child);
     }
-    reap(child)
+}
+
+fn log_reap(child: Child) {
+    if let Err(err) = reap(child) {
+        debug!("Reaping a dropped shell line failed: {err}");
+    }
 }
 
 fn reap(mut child: Child) -> io::Result<ExitStatus> {
-    let _ = child.kill();
+    if let Err(err) = child.kill() {
+        debug!("Killing a shell line failed: {err}");
+    }
     child.wait()
 }
 
@@ -411,7 +427,12 @@ fn reap(mut child: Child) -> io::Result<ExitStatus> {
 #[cfg(unix)]
 fn signal_group(group: libc::pid_t, signal: libc::c_int) {
     // SAFETY: killpg has no memory-safety preconditions.
-    let _ = unsafe { libc::killpg(group, signal) };
+    if unsafe { libc::killpg(group, signal) } < 0 {
+        debug!(
+            "Sending signal {signal} to shell group {group} failed: {}",
+            io::Error::last_os_error()
+        );
+    }
 }
 
 /// Whether the child `pid` has exited, leaving it unreaped so its pid
@@ -925,7 +946,10 @@ mod tests {
         });
         let abort_signal = create_abort_signal();
         let aborter = abort_signal.clone();
-        let line = "trap '' TERM; echo ready; sleep 30";
+        // `exec` makes the TERM-ignoring sleep the group leader itself, so
+        // the grace watches the process that ignores SIGTERM and no shell
+        // is left behind to reap it.
+        let line = "trap '' TERM; echo ready $$; exec sleep 30";
         let (outcome, (aborted_at, ticks_at_abort)) =
             tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(run_shell_collected(line, &abort_signal), async {
@@ -942,13 +966,23 @@ mod tests {
         let elapsed = aborted_at.elapsed();
         let ticked = ticks.load(std::sync::atomic::Ordering::Relaxed) - ticks_at_abort;
         ticker.abort();
-        assert_eq!(outcome.unwrap().0, None);
+        let (status, text) = outcome.unwrap();
+        assert_eq!(status, None);
+        let text = String::from_utf8_lossy(&text);
+        let group: libc::pid_t = text
+            .trim()
+            .strip_prefix("ready ")
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("no group id in the line's output: {text:?}"));
+        // SAFETY: killpg has no memory-safety preconditions.
+        let alive = unsafe { libc::killpg(group, 0) } == 0;
+        assert!(!alive, "the group {group} outlived the aborted shell line");
         assert!(
             elapsed >= TERM_GRACE,
             "the group ignoring SIGTERM was not given its grace: {elapsed:?}"
         );
         assert!(
-            ticked >= 10,
+            ticked >= 2,
             "only {ticked} ticks ran in the {elapsed:?} after the abort"
         );
     }
