@@ -44,6 +44,28 @@ use uuid::Uuid;
 
 pub const AGENT_FUNCTION_PREFIX: &str = "agent__";
 
+/// The helper-agent spawn and child-lifecycle tools that `can_spawn_agents:
+/// false` on a graph llm node hides. Escalation replies and teammate
+/// messaging stay available.
+const SPAWN_TOOL_NAMES: &[&str] = &[
+    "agent__spawn",
+    "agent__check",
+    "agent__collect",
+    "agent__wait",
+    "agent__list_running",
+    "agent__list_sessions",
+    "agent__list_available",
+    "agent__cancel",
+    "agent__task_create",
+    "agent__task_list",
+    "agent__task_complete",
+    "agent__task_fail",
+];
+
+pub fn is_spawn_tool(name: &str) -> bool {
+    SPAWN_TOOL_NAMES.contains(&name)
+}
+
 pub const PENDING_TASKS_GUARDRAIL_MAX: u32 = 3;
 
 pub const PARENT_ALIAS: &str = "parent";
@@ -763,6 +785,19 @@ pub async fn handle_agent_tool(
     cmd_name: &str,
     args: &Value,
 ) -> Result<Value> {
+    if ctx.in_graph_llm_node
+        && is_spawn_tool(cmd_name)
+        && !ctx.declared_function_names.contains(cmd_name)
+    {
+        return Ok(json!({
+            "error": format!(
+                "This graph node cannot spawn helper agents (can_spawn_agents: false), so \
+                 '{cmd_name}' is unavailable here. Do the work with the tools declared to \
+                 you in this request."
+            )
+        }));
+    }
+
     let action = cmd_name
         .strip_prefix(AGENT_FUNCTION_PREFIX)
         .unwrap_or(cmd_name);
@@ -16056,6 +16091,84 @@ mod tests {
                 .to_string()
                 .contains("Unknown agent action")
         );
+    }
+
+    #[test]
+    fn spawn_tools_are_the_supervisor_tools_without_escalation_or_teammate_tools() {
+        for decl in agent_function_declarations() {
+            assert!(is_spawn_tool(&decl.name), "{}", decl.name);
+        }
+        for decl in escalation_function_declarations()
+            .into_iter()
+            .chain(teammate_function_declarations())
+        {
+            assert!(!is_spawn_tool(&decl.name), "{}", decl.name);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn graph_node_refuses_an_undeclared_spawn_tool_at_dispatch() {
+        let _guard = TestConfigDirGuard::new("agents-tests");
+        let agent_name = unique_agent_name("test_node_spawn_refused");
+        write_graph_agent(&agent_name);
+        let mut ctx = ctx_with_supervisor(4, 3);
+        ctx.in_graph_llm_node = true;
+        let spawn = format!("{AGENT_FUNCTION_PREFIX}spawn");
+        let args = json!({"agent": agent_name, "prompt": "hi"});
+
+        let refused = run_async(handle_agent_tool(&mut ctx, &spawn, &args)).unwrap();
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("can_spawn_agents: false")),
+            "{refused}"
+        );
+        assert_eq!(ctx.supervisor.as_ref().unwrap().read().active_count(), 0);
+
+        let inbox = run_async(handle_agent_tool(
+            &mut ctx,
+            &format!("{AGENT_FUNCTION_PREFIX}check_inbox"),
+            &json!({}),
+        ))
+        .unwrap();
+        assert!(inbox.get("error").is_none(), "{inbox}");
+    }
+
+    #[test]
+    #[serial]
+    fn graph_node_with_a_declared_spawn_tool_still_spawns() {
+        let _guard = TestConfigDirGuard::new("agents-tests");
+        let agent_name = unique_agent_name("test_node_spawn_declared");
+        write_graph_agent(&agent_name);
+        let mut ctx = ctx_with_supervisor(4, 3);
+        ctx.in_graph_llm_node = true;
+        let spawn = format!("{AGENT_FUNCTION_PREFIX}spawn");
+        ctx.declared_function_names.insert(spawn.clone());
+
+        run_async(async {
+            let spawned = handle_agent_tool(
+                &mut ctx,
+                &spawn,
+                &json!({"agent": agent_name, "prompt": "hi"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(spawned["status"], "ok", "{spawned}");
+            let id = spawned["id"].as_str().unwrap().to_string();
+            let handle = ctx
+                .supervisor
+                .as_ref()
+                .unwrap()
+                .write()
+                .take(&id)
+                .expect("spawned agent must be registered");
+            handle
+                .join_handle
+                .await
+                .expect("spawn task must not panic")
+                .expect("spawn task must return an AgentResult");
+        });
     }
 
     #[test]

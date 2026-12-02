@@ -2,9 +2,10 @@ use crate::config::AgentVariable;
 use crate::hooks::HooksMap;
 use anyhow::Result;
 use indexmap::IndexMap;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::slice;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -413,7 +414,40 @@ pub struct LlmNode {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_instructions: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_spawn_agents: Option<bool>,
+
+    /// Keys no field above reads; the validator warns on each one instead of
+    /// rejecting the graph, so a graph written for a newer engine still loads.
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_keys: BTreeMap<String, IgnoredAny>,
 }
+
+pub const LLM_NODE_KEYS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "tools",
+    "mcp_tools",
+    "model",
+    "temperature",
+    "top_p",
+    "reasoning_effort",
+    "fallback",
+    "max_attempts",
+    "max_iterations",
+    "state_updates",
+    "output_schema",
+    "timeout",
+    "skills_enabled",
+    "enabled_skills",
+    "inject_skill_instructions",
+    "skill_instructions",
+    "can_spawn_agents",
+];
+
+/// Keys every node carries beside its type-specific ones.
+pub const NODE_KEYS: &[&str] = &["id", "description", "type", "next"];
 
 fn default_max_attempts() -> u32 {
     1
@@ -1805,5 +1839,117 @@ nodes:
         assert!(block.chat.model.is_none());
         assert!(!block.chat.memory);
         assert!(block.chat.tools.is_empty());
+    }
+
+    #[test]
+    fn llm_node_unknown_keys_capture_only_unread_keys() {
+        let yaml = r#"
+id: think
+description: Think it over
+type: llm
+prompt: p
+instructions: i
+tools: [fs_read]
+mcp_tools:
+  github: [all]
+model: openai:gpt-4o
+temperature: 0.2
+top_p: 0.9
+reasoning_effort: low
+fallback: done
+max_attempts: 2
+max_iterations: 3
+state_updates:
+  r: "{{output}}"
+output_schema:
+  type: object
+timeout: 30
+skills_enabled: true
+enabled_skills: [notes]
+inject_skill_instructions: true
+skill_instructions: s
+can_spawn_agents: false
+can_spawn_agent: false
+bogus: 1
+next: done
+"#;
+        let node: Node = serde_yaml::from_str(yaml).unwrap();
+
+        assert_eq!(node.id, "think");
+        assert_eq!(node.description, "Think it over");
+        assert!(node.next.is_some());
+        let NodeType::Llm(llm) = &node.node_type else {
+            panic!("expected an llm node");
+        };
+        assert_eq!(llm.temperature, Some(0.2));
+        assert_eq!(llm.max_attempts, 2);
+        assert_eq!(llm.can_spawn_agents, Some(false));
+        let unknown: Vec<&str> = llm.unknown_keys.keys().map(String::as_str).collect();
+        assert_eq!(unknown, ["bogus", "can_spawn_agent"]);
+    }
+
+    #[test]
+    fn llm_node_keys_match_the_serialized_fields() {
+        let value = serde_json::to_value(fully_populated_llm_node()).unwrap();
+        let mut serialized: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        serialized.sort_unstable();
+        let mut declared = LLM_NODE_KEYS.to_vec();
+        declared.sort_unstable();
+
+        assert_eq!(serialized, declared);
+    }
+
+    #[test]
+    fn node_keys_are_the_serialized_fields_outside_the_llm_node() {
+        let node = Node {
+            id: "n".into(),
+            description: "d".into(),
+            node_type: NodeType::Llm(fully_populated_llm_node()),
+            next: Some(NextTargets::One("end".into())),
+        };
+
+        let value = serde_json::to_value(&node).unwrap();
+        let mut serialized: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !LLM_NODE_KEYS.contains(key))
+            .collect();
+        serialized.sort_unstable();
+        let mut declared = NODE_KEYS.to_vec();
+        declared.sort_unstable();
+
+        assert_eq!(serialized, declared);
+    }
+
+    fn fully_populated_llm_node() -> LlmNode {
+        LlmNode {
+            prompt: "p".into(),
+            instructions: Some("i".into()),
+            tools: Some(vec!["fs_read".into()]),
+            mcp_tools: Some(IndexMap::from([("github".into(), vec!["all".into()])])),
+            model: Some("m".into()),
+            temperature: Some(0.2),
+            top_p: Some(0.9),
+            reasoning_effort: Some("low".into()),
+            fallback: Some("done".into()),
+            max_attempts: 2,
+            max_iterations: 3,
+            state_updates: Some(HashMap::from([("r".into(), "{{output}}".into())])),
+            output_schema: Some(json!({"type": "object"})),
+            timeout: Some(30),
+            skills_enabled: Some(true),
+            enabled_skills: Some(vec!["notes".into()]),
+            inject_skill_instructions: Some(true),
+            skill_instructions: Some("s".into()),
+            can_spawn_agents: Some(false),
+            unknown_keys: BTreeMap::from([("bogus".into(), IgnoredAny)]),
+        }
     }
 }
