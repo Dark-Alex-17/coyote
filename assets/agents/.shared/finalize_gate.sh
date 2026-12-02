@@ -82,7 +82,7 @@ literals=$(python3 -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); imp
   echo "finalize_gate.sh: could not read the verdicts from verify_record.py: ${literals:0:300}" >&2
   exit 2
 }
-passing=$(jq -c '.passing' <<<"$literals")
+passing=$(jq -r '.passing | join("\n")' <<<"$literals")
 unclassified_note=$(jq -r '.unclassified' <<<"$literals")
 
 out_file=$(mktemp)
@@ -409,9 +409,10 @@ else
   fi
 fi
 
-summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --argjson passing "$passing" \
+summary=$(FINALIZE_UNAVAILABLE=$unavailable FINALIZE_PASSING=$passing jq -nc --arg tree "$tree" \
   --slurpfile items "$results_file" '
   (env.FINALIZE_UNAVAILABLE) as $unavailable
+  | (env.FINALIZE_PASSING | split("\n")) as $passing
   | def passing: .verdict as $v | $passing | index($v) != null;
   ($items | map(select(.role != "test")) | all(passing)) as $others_ok
   | ($items | any(.verdict == "infra_failure")
@@ -430,10 +431,10 @@ summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --argjson 
 
 # A test that did not run or was not classified decides nothing, so
 # verify_record.decides() would read its record as missing anyway.
-if jq -e --arg unclassified "$unclassified_note" '.status == "unavailable"
+if FINALIZE_UNCLASSIFIED=$unclassified_note jq -e '.status == "unavailable"
   or any(.items[]; .verdict == "timed_out" or .verdict == "infra_failure")
   or any(.items[]; .role == "test"
-    and (.verdict == "not_run" or (.verdict == "red" and ((.note // "") | startswith($unclassified)))))' >/dev/null <<<"$summary"; then
+    and (.verdict == "not_run" or (.verdict == "red" and ((.note // "") | startswith(env.FINALIZE_UNCLASSIFIED)))))' >/dev/null <<<"$summary"; then
   echo "finalize_gate.sh: no record was written: a step timed out or hit an infra failure, or the suite could not be judged" >&2
 elif [[ -n "$tree" ]]; then
   python3 "$shared/verify_record.py" write --root "$dir" --tier finalize --writer "$writer" \
