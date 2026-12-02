@@ -601,7 +601,12 @@ impl Repl {
                             if exit {
                                 break;
                             }
-                            if let Some(text) = self.ctx.write().pending_prefill.take() {
+                            let prefill = {
+                                let mut ctx = self.ctx.write();
+                                ctx.pending_prefill_images.clear();
+                                ctx.pending_prefill.take()
+                            };
+                            if let Some(text) = prefill {
                                 self.editor
                                     .run_edit_commands(&[EditCommand::InsertString(text)]);
                             }

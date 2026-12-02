@@ -669,7 +669,8 @@ pub struct RequestContext {
     pub auto_continue_paused: Option<String>,
     pub pending_prefill: Option<String>,
     /// The images `pending_prefill`'s `[Image #N]` placeholders name. The
-    /// REPL never reads them: only the TUI sends image lines mid-turn.
+    /// REPL drops them when it takes the text: only the TUI sends image
+    /// lines mid-turn.
     pub pending_prefill_images: Vec<String>,
     pub pending_images: Vec<String>,
     /// Images pasted into the line being edited; `[Image #N]` in that line
