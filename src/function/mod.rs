@@ -722,21 +722,34 @@ impl ToolResult {
         &'a self,
         call: &'a str,
     ) -> impl Iterator<Item = (String, &'a ImageAttachment)> + 'a {
+        self.user_labeled_attachments()
+            .map(move |(label, attachment)| {
+                let label = label.unwrap_or_else(|| {
+                    format!("Image output from tool call {call}: {}", attachment.source)
+                });
+                (label, attachment)
+            })
+    }
+
+    /// Each attachment with, for the trailing `user_images` only, the text
+    /// naming the `[Image #N]` of the mid-turn line that sent it. The tool's
+    /// own images get `None`, for a provider that sends them inside the
+    /// tool result unlabeled.
+    pub fn user_labeled_attachments(
+        &self,
+    ) -> impl Iterator<Item = (Option<String>, &ImageAttachment)> + '_ {
         let tool_images = self
             .attachments
             .len()
             .saturating_sub(self.user_images.len());
         let (tool, user) = self.attachments.split_at(tool_images);
-        let tool = tool.iter().map(move |attachment| {
-            let label = format!("Image output from tool call {call}: {}", attachment.source);
-            (label, attachment)
-        });
+        let tool = tool.iter().map(|attachment| (None, attachment));
         let user = user
             .iter()
             .zip(self.user_image_numbers())
             .map(|(attachment, number)| {
                 let label = format!("Image #{number} from the user's message sent mid-turn");
-                (label, attachment)
+                (Some(label), attachment)
             });
         tool.chain(user)
     }

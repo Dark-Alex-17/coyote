@@ -730,14 +730,17 @@ fn bedrock_tool_result_content(output: &Value) -> Value {
 
 fn bedrock_tool_result_blocks(tool_result: &ToolResult) -> Vec<Value> {
     let mut blocks = vec![bedrock_tool_result_content(&tool_result.output)];
-    blocks.extend(tool_result.attachments.iter().map(|attachment| {
-        json!({
+    for (label, attachment) in tool_result.user_labeled_attachments() {
+        if let Some(label) = label {
+            blocks.push(json!({ "text": label }));
+        }
+        blocks.push(json!({
             "image": {
                 "format": attachment.mime_type.replace("image/", ""),
                 "source": { "bytes": attachment.data },
             }
-        })
-    }));
+        }));
+    }
     blocks
 }
 
@@ -1520,7 +1523,8 @@ mod tests {
 
     /// A line the user sent mid-turn rides on the tool result that handed
     /// it over, so its image is an image block of that toolResult, after
-    /// the tool's own.
+    /// the tool's own and after a text block naming it as the user's. The
+    /// tool's own image keeps its unlabeled shape.
     #[test]
     fn test_bedrock_mid_turn_lines_image_is_a_block_of_its_tool_result() {
         let mut result = jpeg_tool_result("tool_A");
@@ -1536,6 +1540,7 @@ mod tests {
             json!([
                 {"json": {"a": 1}},
                 {"image": {"format": "jpeg", "source": {"bytes": "aGVsbG8="}}},
+                {"text": "Image #1 from the user's message sent mid-turn"},
                 {"image": {"format": "png", "source": {"bytes": "dXNlcg=="}}}
             ]),
             "body: {body}"

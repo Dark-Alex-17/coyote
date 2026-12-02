@@ -640,23 +640,27 @@ pub fn claude_build_chat_completions_body(
 
 /// Anthropic only accepts tool-result images inside the `tool_result` block,
 /// so attachments turn `content` into a block array. Results without
-/// attachments keep the plain string form.
+/// attachments keep the plain string form. An image the user sent mid-turn
+/// follows a text block saying so.
 fn claude_tool_result_content(tool_result: &ToolResult) -> Value {
     let text = tool_result.output.to_string();
     if tool_result.attachments.is_empty() {
         return Value::String(text);
     }
     let mut blocks = vec![json!({ "type": "text", "text": text })];
-    blocks.extend(tool_result.attachments.iter().map(|attachment| {
-        json!({
+    for (label, attachment) in tool_result.user_labeled_attachments() {
+        if let Some(label) = label {
+            blocks.push(json!({ "type": "text", "text": label }));
+        }
+        blocks.push(json!({
             "type": "image",
             "source": {
                 "type": "base64",
                 "media_type": attachment.mime_type,
                 "data": attachment.data,
             }
-        })
-    }));
+        }));
+    }
     Value::Array(blocks)
 }
 
@@ -1447,7 +1451,8 @@ mod tests {
 
     /// A line the user sent mid-turn rides on the tool result that handed
     /// it over, so its images are image blocks of that tool_result, after
-    /// the tool's own.
+    /// the tool's own, each after a text block naming it as the user's.
+    /// The tool's own image keeps its unlabeled shape.
     #[test]
     fn a_mid_turn_lines_images_are_blocks_of_its_tool_result() {
         let mut result = image_tool_result(
@@ -1464,6 +1469,7 @@ mod tests {
             json!([
                 { "type": "text", "text": "\"ok\"" },
                 png_block("dG9vbA=="),
+                { "type": "text", "text": "Image #1 from the user's message sent mid-turn" },
                 png_block("dXNlcg=="),
             ]),
             "body: {body}"

@@ -703,9 +703,12 @@ fn openai_responses_tool_output(tool_result: &ToolResult) -> Value {
         return text.into();
     }
     let mut parts = vec![json!({ "type": "input_text", "text": text })];
-    parts.extend(tool_result.attachments.iter().map(|attachment| {
-        json!({ "type": "input_image", "image_url": attachment.to_data_url() })
-    }));
+    for (label, attachment) in tool_result.user_labeled_attachments() {
+        if let Some(label) = label {
+            parts.push(json!({ "type": "input_text", "text": label }));
+        }
+        parts.push(json!({ "type": "input_image", "image_url": attachment.to_data_url() }));
+    }
     Value::Array(parts)
 }
 
@@ -1610,7 +1613,9 @@ mod tests {
     }
 
     /// Responses carries a mid-turn line's image inline in the output of
-    /// the tool call that handed the line over, after the tool's own.
+    /// the tool call that handed the line over, after the tool's own and
+    /// after a text part naming it as the user's. The tool's own image
+    /// keeps its unlabeled shape.
     #[test]
     fn responses_carries_a_mid_turn_lines_image_in_its_tool_output() {
         let user_image = ImageAttachment {
@@ -1631,6 +1636,7 @@ mod tests {
             json!([
                 { "type": "input_text", "text": "\"ok\"" },
                 { "type": "input_image", "image_url": "data:image/png;base64,aGVsbG8=" },
+                { "type": "input_text", "text": "Image #1 from the user's message sent mid-turn" },
                 { "type": "input_image", "image_url": "data:image/png;base64,dXNlcg==" },
             ]),
             "body: {body}"
