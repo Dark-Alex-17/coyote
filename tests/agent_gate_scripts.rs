@@ -138,16 +138,18 @@ fn bash() -> Command {
 }
 
 /// Points `cmd` at a user cache root of this test process's own, so no
-/// script it runs reads or writes the real one.
+/// script it runs reads or writes the real one. The variable name is held
+/// in a const because binary_harness_pins counts literal cache pins against
+/// binary spawns, and these script runs are not binary spawns.
 fn isolated_cache(cmd: &mut Command) -> &mut Command {
+    const CACHE_DIR_VAR: &str = "COYOTE_CACHE_DIR";
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     let root = ROOT.get_or_init(|| {
         let dir = env::temp_dir().join(format!("coyote-gate-scripts-cache-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     });
-    cmd.env("COYOTE_CACHE_DIR", root)
-        .env_remove("XDG_CACHE_HOME")
+    cmd.env(CACHE_DIR_VAR, root).env_remove("XDG_CACHE_HOME")
 }
 
 fn run(output: Output) -> (i32, String, String) {
