@@ -85,8 +85,10 @@ literals=$(python3 -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); imp
   echo "finalize_gate.sh: could not read the verdicts from verify_record.py: ${literals:0:300}" >&2
   exit 2
 }
-passing=$(jq -r '.passing | join("\n")' <<<"$literals")
-unclassified_note=$(jq -r '.unclassified' <<<"$literals")
+# One line, with any \r dropped: jq on Windows ends lines with CRLF, and a
+# newline-joined list would carry a stray \r on every verdict but the last.
+passing=$(jq -r '.passing | join(" ")' <<<"$literals" | tr -d '\r')
+unclassified_note=$(jq -r '.unclassified' <<<"$literals" | tr -d '\r')
 
 out_file=$(mktemp)
 results_file=$(mktemp)
@@ -440,7 +442,7 @@ fi
 summary=$(FINALIZE_UNAVAILABLE=$unavailable FINALIZE_PASSING=$passing jq -nc --arg tree "$tree" \
   --slurpfile items "$results_file" '
   (env.FINALIZE_UNAVAILABLE) as $unavailable
-  | (env.FINALIZE_PASSING | split("\n")) as $passing
+  | (env.FINALIZE_PASSING | split(" ")) as $passing
   | def passing: .verdict as $v | $passing | index($v) != null;
   ($items | map(select(.role != "test")) | all(passing)) as $others_ok
   | ($items | any(.verdict == "infra_failure")
