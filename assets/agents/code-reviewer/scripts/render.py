@@ -29,17 +29,21 @@ def one_line(x):
     return str(x).replace("\n", " ")
 
 
-# A value that is not a list of lane names still means some lane faulted, so
-# it shows as the generic `aux` lane rather than as a clean review.
-def degraded_lanes(raw):
-    if raw is None:
+AUX_LANES = ("org-context", "prior-art")
+
+
+# The names come from the model and the schema enum is not enforced by every
+# provider, so anything unexpected shows as the generic `aux` lane: it keeps
+# the gate's grammar intact and never reads as a clean review.
+def degraded_lanes(state):
+    if "aux_faulted" not in state:
         return []
+    raw = state["aux_faulted"]
     if not isinstance(raw, list):
         return ["aux"]
     names = []
     for item in raw:
-        name = " ".join(item.split()) if isinstance(item, str) else ""
-        name = name or "aux"
+        name = item if item in AUX_LANES else "aux"
         if name not in names:
             names.append(name)
     return names
@@ -64,7 +68,7 @@ def main():
     if not changed and not generated and not binary and not already_fault:
         verdict = "NEEDS-HUMAN"
         reason = "PIPELINE-FAULT: no changed files reached the report; the review did not run"
-    degraded = degraded_lanes(state.get("aux_faulted"))
+    degraded = degraded_lanes(state)
     lines = [
         "# Code Review Summary",
         "",

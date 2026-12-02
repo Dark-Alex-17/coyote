@@ -384,9 +384,10 @@ nodes:
       content; empty results are valid results.
 
       `aux_faulted` lists each lane ("org-context", "prior-art") whose agent you spawned
-      but that failed or returned no usable answer. A lane skipped because its trigger
-      did not match or its agent name is empty is not a fault; with no faulted lane it
-      is `[]`. The report shows every listed lane as degraded.
+      and that errored, timed out or could not be collected. An agent that answers
+      "nothing found" is not a fault, and neither is a lane skipped because its trigger
+      did not match or its agent name is empty; with no faulted lane it is `[]`. The
+      report shows every listed lane as degraded.
     prompt: |
       Change facts:
       - files: {{changed_files}}

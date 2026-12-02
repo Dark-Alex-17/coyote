@@ -175,15 +175,19 @@ DEGRADED_LANES_LINE = re.compile(
 def code_review_degraded(report):
     """The sub-lane names on code-reviewer's `Degraded lanes:` line, read only
     directly under the first verdict line (render.py emits it there, before
-    any model-written text), or [] when that line is absent. Split on `\\n`
-    only, the boundary render.py joins on, so another line-boundary character
-    inside the verdict reason cannot move the anchor."""
+    any model-written text), or [] when that line is absent. A line that opens
+    with `Degraded lanes:` but has drifted from the contract wording reads as
+    the generic `aux` lane, never as clean. Split on `\\n` only, the boundary
+    render.py joins on, so another line-boundary character inside the verdict
+    reason cannot move the anchor."""
     lines = [ln[:-1] if ln.endswith("\r") else ln for ln in report.split("\n")]
     for i, ln in enumerate(lines):
         if ln.startswith("**Verdict: "):
             nxt = lines[i + 1] if i + 1 < len(lines) else ""
             m = DEGRADED_LANES_LINE.fullmatch(nxt)
-            return [n.strip() for n in m.group(1).split(",") if n.strip()] if m else []
+            if m:
+                return [n.strip() for n in m.group(1).split(",") if n.strip()] or ["aux"]
+            return ["aux"] if nxt.startswith("Degraded lanes:") else []
     return []
 
 
@@ -400,6 +404,7 @@ def main():
     incomplete_detail = {}
     malformed = set()
     degraded_line = ""
+    degraded_suffix = {}
     lane_attempts = state.get("lane_attempts")
     if not isinstance(lane_attempts, dict):
         lane_attempts = {}
@@ -571,15 +576,16 @@ def main():
         degraded = code_review_degraded(cr)
         if degraded:
             names = one_line(", ".join(degraded))
+            degraded_suffix["code-review"] = f"; degraded: {names}"
             status, detail = rows["code-review"]
             record(
                 "code-review",
                 "DEGRADED" if status in GREEN_ROWS else status,
-                f"{detail}; degraded: {names}",
+                f"{detail}{degraded_suffix['code-review']}",
             )
             attention.append(
-                f"code-review: DEGRADED -- sub-lane(s) {names} faulted; their context is "
-                "missing from this review"
+                f"code-review: sub-lane(s) {names} faulted -- their context is missing "
+                "from this review"
             )
             degraded_line = f"\nGAUNTLET_DEGRADED: code-review ({names})"
 
@@ -755,7 +761,7 @@ def main():
         blockers.append(
             f"{lane}: review incomplete{after} — the lane never produced a usable verdict"
         )
-        record(lane, "BLOCKED", f"review incomplete{after}")
+        record(lane, "BLOCKED", f"review incomplete{after}{degraded_suffix.get(lane, '')}")
 
     # A gauntlet-level fault (build_items crash, dead parse stage) means the
     # lanes above were never built — SKIPPED rows alone must not read as PASS.

@@ -23974,6 +23974,15 @@ mod tests {
                     "{name} README lost review-incomplete contract anchor: {anchor:?}"
                 );
             }
+            for anchor in [
+                "`GAUNTLET_DEGRADED:` line marks a degraded pass",
+                "never a clean one",
+            ] {
+                assert!(
+                    readme.contains(anchor),
+                    "{name} README lost degraded-pass anchor: {anchor:?}"
+                );
+            }
             assert!(
                 provenance_leak(&readme).is_none(),
                 "{name} README must not carry run-local provenance: {:?}",
@@ -30983,16 +30992,17 @@ print(json.dumps({
     }
 
     #[test]
-    fn gauntlet_done_template_carries_incomplete_line() {
+    fn gauntlet_done_template_carries_the_machine_lines() {
         use crate::graph::NodeType;
         let graph = load_bundled_graph("review-gauntlet");
         let NodeType::End(done) = &graph.get_node("done").unwrap().node_type else {
             panic!("done must be an end node")
         };
         assert!(
-            done.output
-                .contains("GAUNTLET: {{gauntlet_verdict}}{{gauntlet_incomplete_line}}"),
-            "the incomplete line must follow the verdict immediately: {}",
+            done.output.starts_with(
+                "GAUNTLET: {{gauntlet_verdict}}{{gauntlet_incomplete_line}}{{gauntlet_degraded_line}}\n"
+            ),
+            "the incomplete and degraded lines must follow the verdict immediately: {}",
             done.output
         );
         assert!(
@@ -31001,11 +31011,13 @@ print(json.dumps({
             "the report must follow the machine lines after one blank line: {}",
             done.output
         );
-        assert_eq!(
-            graph.initial_state.get("gauntlet_incomplete_line"),
-            Some(&json!("")),
-            "initial_state must declare the incomplete line so the template key resolves"
-        );
+        for key in ["gauntlet_incomplete_line", "gauntlet_degraded_line"] {
+            assert_eq!(
+                graph.initial_state.get(key),
+                Some(&json!("")),
+                "initial_state must declare {key} so the template key resolves"
+            );
+        }
     }
 
     /// MAX_RETRY_ELAPSED_SECS in retry_gate.py and settings.timeout in
@@ -32467,6 +32479,11 @@ print(json.dumps({
         assert!(
             note.contains("fault-marker script error"),
             "the crash must be named: {note}"
+        );
+        assert_eq!(
+            out["aux_faulted"],
+            json!(["aux"]),
+            "a crashed fault marker must still report a degraded lane: {out}"
         );
     }
 

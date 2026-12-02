@@ -34,7 +34,7 @@ flowchart TD
     mcr & madv & msec & mpb --> rgate["retry_gate<br/>(script: fault-only re-run gate;<br/>stash + restore, ≤3 attempts,<br/>wall-clock budget)"]
     rgate -. "_next: retry faulted lanes" .-> build
     rgate --> gate["verdict_gate<br/>(script: sentinel regex — deterministic)"]
-    gate --> done(["GAUNTLET: PASS | BLOCKED<br/>(+ GAUNTLET_REVIEW_INCOMPLETE: … when any lane or the pipeline was incomplete)"])
+    gate --> done(["GAUNTLET: PASS | BLOCKED<br/>(+ GAUNTLET_REVIEW_INCOMPLETE: ... when any lane or the pipeline was incomplete)<br/>(+ GAUNTLET_DEGRADED: code-review ... when a context sub-lane faulted)"])
 ```
 
 ## Why a graph
@@ -200,7 +200,7 @@ still appear under `## Blockers` and must be fixed as usual.
 
 | Lane | Sentinel | Blocks on |
 |------|----------|-----------|
-| code-reviewer | `**Verdict: MERGE-READY \| NEEDS-HUMAN**` | critical count from the report's summary line (raw 🔴 count if absent); missing sentinel; own verdict line records a pipeline fault; own verdict reason opens with `review incomplete:` (incomplete review) |
+| code-reviewer | `**Verdict: MERGE-READY \| NEEDS-HUMAN**`; the `Degraded lanes:` line directly under it (a DEGRADED row and `GAUNTLET_DEGRADED: code-review (<lanes>)`, never a block on its own) | critical count from the report's summary line (raw 🔴 count if absent); missing sentinel; own verdict line records a pipeline fault; own verdict reason opens with `review incomplete:` (incomplete review) |
 | adversary | `ADVERSARIAL_REVIEW: CONFORMS \| DIVERGES` | DIVERGES (each numbered item under the report's `Complaints:` line becomes its own blocker, so a fix round can act on it: at most 8, each clipped to 600 characters, the rest folded into one line of their heads); own degraded-run header (pipeline fault, died criterion checks, or its verdict script's crash stub); missing sentinel |
 | security-reviewer | `SECURITY_REVIEW: PASS \| FAIL` (whole line only; the last such line wins -- a sentinel quoted inside the body is not read; a sentinel followed by text on the same line is treated as missing and re-runs the lane) | FAIL; missing sentinel |
 | probe | `USAGE_PROBE: PASS \| FAIL \| INCONCLUSIVE` (whole line only; the last such line wins -- a sentinel quoted inside the body is not read; a sentinel followed by text on the same line is treated as missing and re-runs the lane) | FAIL; INCONCLUSIVE (environment note); missing sentinel |
@@ -315,7 +315,8 @@ coyote -a review-gauntlet --agent-variable project_dir /abs/path/to/repo \
 ```
 
 The reply opens with `GAUNTLET: PASS` or `GAUNTLET: BLOCKED` (plus the
-`GAUNTLET_REVIEW_INCOMPLETE:` line when applicable), followed by a lane status
+`GAUNTLET_REVIEW_INCOMPLETE:` line, then the `GAUNTLET_DEGRADED:` line, when
+applicable), followed by a lane status
 table, the lane-selection reasons, blockers, attention items, and each lane's
 full report in a collapsible section. On BLOCKED with a
 `GAUNTLET_REVIEW_INCOMPLETE:` line: the named lanes never completed — this is an
@@ -327,7 +328,8 @@ report / PR body), or abort — never route it through your findings-handling
 rules. On BLOCKED without it: fix the findings per your own findings-handling
 rules, then spawn a **fresh** gauntlet run. On PASS with *Human attention
 required*: complete the work but carry those items into your final report
-verbatim.
+verbatim. A PASS carrying a `GAUNTLET_DEGRADED:` line is a degraded pass, never
+a clean one: finish the work and carry the line verbatim into your final report.
 
 ### Verification tiers
 

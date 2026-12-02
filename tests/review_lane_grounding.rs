@@ -1148,22 +1148,28 @@ fn critical(id: &str, file: &str, lines: &str) -> Value {
 }
 
 /// verdict.py, render.py and the gauntlet's verdict_gate.py over one state.
-fn review_round(mut state: Value) -> (Value, String, Value) {
+fn review_round(state: Value) -> (Value, String, Value) {
+    review_round_with(state, json!({}))
+}
+
+/// `review_round` with `gauntlet_extra`'s keys added to the gauntlet's state.
+fn review_round_with(mut state: Value, gauntlet_extra: Value) -> (Value, String, Value) {
     let verdict = run_script("code-reviewer/scripts/verdict.py", &state)["verdict_out"].clone();
     state["verdict_out"] = verdict.clone();
     let report = run_script("code-reviewer/scripts/render.py", &state)["final_report"]
         .as_str()
         .unwrap()
         .to_string();
-    let gauntlet = run_script(
-        "review-gauntlet/scripts/verdict_gate.py",
-        &json!({
-            "code_review_results": [report],
-            "adversary_results": [],
-            "security_results": [],
-            "probe_results": []
-        }),
-    );
+    let mut gauntlet_state = json!({
+        "code_review_results": [report],
+        "adversary_results": [],
+        "security_results": [],
+        "probe_results": []
+    });
+    for (key, value) in gauntlet_extra.as_object().unwrap() {
+        gauntlet_state[key] = value.clone();
+    }
+    let gauntlet = run_script("review-gauntlet/scripts/verdict_gate.py", &gauntlet_state);
     (verdict, report, gauntlet)
 }
 
@@ -1389,14 +1395,22 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
         run_script("code-reviewer/scripts/aux_fault.py", &state)["aux_faulted"].clone()
     };
     let both = aux_fault(json!({"org_context_agent": "org-ctx", "prior_art_agent": "prior"}));
+    let prior_only = aux_fault(json!({"org_context_agent": "", "prior_art_agent": "prior"}));
     let none = aux_fault(json!({"org_context_agent": "", "prior_art_agent": ""}));
     let verified = r#"[{"id":"f1","verdict":"VERIFIED","evidence":"line 10","note":""}]"#;
-    // (label, aux_faulted, critical finding, gauntlet verdict, code-review row, degraded lanes)
-    for (label, aux_faulted, with_critical, verdict, row, lanes) in [
+    let critical_finding = json!({
+        "findings": [critical("f1", "internal/plan.go", "10")],
+        "verifier_output": verified
+    });
+    let none_extra = json!({});
+    // (label, aux_faulted, code-reviewer state extra, gauntlet state extra,
+    //  gauntlet verdict, code-review row, degraded lanes)
+    for (label, aux_faulted, review_extra, gauntlet_extra, verdict, row, lanes) in [
         (
             "org-context faulted",
             json!(["org-context"]),
-            false,
+            &none_extra,
+            &none_extra,
             "PASS",
             "| code-review | DEGRADED | MERGE-READY; degraded: org-context |",
             "org-context",
@@ -1404,15 +1418,26 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
         (
             "aux_fault with both lanes configured",
             both,
-            false,
+            &none_extra,
+            &none_extra,
             "PASS",
             "| code-review | DEGRADED | MERGE-READY; degraded: org-context, prior-art |",
             "org-context, prior-art",
         ),
         (
+            "aux_fault with one lane configured",
+            prior_only,
+            &none_extra,
+            &none_extra,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: prior-art |",
+            "prior-art",
+        ),
+        (
             "aux_fault with no lane configured",
             none,
-            false,
+            &none_extra,
+            &none_extra,
             "PASS",
             "| code-review | DEGRADED | MERGE-READY; degraded: aux |",
             "aux",
@@ -1420,7 +1445,17 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
         (
             "not a list",
             json!("org-context"),
-            false,
+            &none_extra,
+            &none_extra,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: aux |",
+            "aux",
+        ),
+        (
+            "explicit null",
+            Value::Null,
+            &none_extra,
+            &none_extra,
             "PASS",
             "| code-review | DEGRADED | MERGE-READY; degraded: aux |",
             "aux",
@@ -1428,15 +1463,44 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
         (
             "a non-str item",
             json!(["org-context", 7]),
-            false,
+            &none_extra,
+            &none_extra,
             "PASS",
             "| code-review | DEGRADED | MERGE-READY; degraded: org-context, aux |",
             "org-context, aux",
         ),
         (
+            "an unknown lane name",
+            json!(["security"]),
+            &none_extra,
+            &none_extra,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: aux |",
+            "aux",
+        ),
+        (
+            "a lane name carrying the line's separators",
+            json!(["org-context", "prior-art, x)"]),
+            &none_extra,
+            &none_extra,
+            "PASS",
+            "| code-review | DEGRADED | MERGE-READY; degraded: org-context, aux |",
+            "org-context, aux",
+        ),
+        (
+            "faulted lane on a NEEDS-HUMAN review",
+            json!(["org-context"]),
+            &json!({"touches_auth": true}),
+            &none_extra,
+            "PASS",
+            "| code-review | DEGRADED | NEEDS-HUMAN, no 🔴; degraded: org-context |",
+            "org-context",
+        ),
+        (
             "no faulted lane",
             json!([]),
-            false,
+            &none_extra,
+            &none_extra,
             "PASS",
             "| code-review | GREEN | MERGE-READY |",
             "",
@@ -1444,10 +1508,20 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
         (
             "faulted lane with a critical",
             json!(["prior-art"]),
-            true,
+            &critical_finding,
+            &none_extra,
             "BLOCKED",
             "| code-review | BLOCKED | 1 🔴 finding(s); degraded: prior-art |",
             "prior-art",
+        ),
+        (
+            "faulted lane on an incomplete code review",
+            json!(["org-context"]),
+            &none_extra,
+            &json!({"review_incomplete": ["code-review"]}),
+            "BLOCKED",
+            "| code-review | BLOCKED | review incomplete; degraded: org-context |",
+            "org-context",
         ),
     ] {
         let mut state = json!({
@@ -1457,11 +1531,10 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
             "verifier_output": "[]",
             "aux_faulted": aux_faulted
         });
-        if with_critical {
-            state["findings"] = json!([critical("f1", "internal/plan.go", "10")]);
-            state["verifier_output"] = json!(verified);
+        for (key, value) in review_extra.as_object().unwrap() {
+            state[key] = value.clone();
         }
-        let (_, report, gauntlet) = review_round(state);
+        let (_, report, gauntlet) = review_round_with(state, gauntlet_extra.clone());
         let under_verdict = report.lines().nth(3).unwrap_or_default();
         let text = gauntlet["gauntlet_report"].as_str().unwrap();
         assert_eq!(gauntlet["gauntlet_verdict"], verdict, "{label}: {gauntlet}");
@@ -1491,12 +1564,35 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
             );
             assert!(
                 text.contains(&format!(
-                    "- code-review: DEGRADED -- sub-lane(s) {lanes} faulted; their context is missing from this review"
+                    "- code-review: sub-lane(s) {lanes} faulted -- their context is missing from this review"
                 )),
                 "{label}: {text}"
             );
         }
     }
+
+    // A `Degraded lanes:` line that drifted from the contract wording still
+    // degrades the row.
+    let label = "reworded Degraded lanes line";
+    let gauntlet = run_script(
+        "review-gauntlet/scripts/verdict_gate.py",
+        &json!({
+            "code_review_results": ["**Verdict: MERGE-READY**\nDegraded lanes: org-context faulted"],
+            "adversary_results": [],
+            "security_results": [],
+            "probe_results": []
+        }),
+    );
+    assert_eq!(gauntlet["gauntlet_verdict"], "PASS", "{label}: {gauntlet}");
+    assert_eq!(
+        code_review_row(&gauntlet),
+        "| code-review | DEGRADED | MERGE-READY; degraded: aux |",
+        "{label}: {gauntlet}"
+    );
+    assert_eq!(
+        gauntlet["gauntlet_degraded_line"], "\nGAUNTLET_DEGRADED: code-review (aux)",
+        "{label}: {gauntlet}"
+    );
 }
 
 /// The gauntlet's reply carries the degraded machine line right after the
