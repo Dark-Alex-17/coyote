@@ -7,7 +7,9 @@ pub(crate) mod replay;
 pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candidates, split_line};
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
 use self::highlighter::{MacroNames, ReplHighlighter};
-use self::placeholder_edit::{PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot};
+use self::placeholder_edit::{
+    PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot, strip_recorded_placeholders,
+};
 pub(crate) use self::placeholder_edit::{
     placeholder_ending_at, placeholder_starting_at, recorded_placeholder_indices,
 };
@@ -603,8 +605,10 @@ impl Repl {
                             }
                             let prefill = {
                                 let mut ctx = self.ctx.write();
-                                ctx.pending_prefill_images.clear();
-                                ctx.pending_prefill.take()
+                                let images = std::mem::take(&mut ctx.pending_prefill_images);
+                                ctx.pending_prefill
+                                    .take()
+                                    .map(|text| strip_recorded_placeholders(&text, images.len()))
                             };
                             if let Some(text) = prefill {
                                 self.editor
