@@ -1681,6 +1681,39 @@ fn completeness_gate_crash_counts_as_pipeline_fault() {
     );
 }
 
+/// A report still missing a section after the retry is a pipeline fault the
+/// verdict counts, so it can never read MERGE-READY.
+#[test]
+fn completeness_gate_missing_section_after_retry_counts_as_pipeline_fault() {
+    if !python_available() {
+        return;
+    }
+    let flagged = run_script(
+        "code-reviewer/scripts/completeness_gate.py",
+        &json!({
+            "domain_report": "## Domain: x\n### Findings\nnone\nDOMAIN_REVIEW_COMPLETE",
+            "gate_attempts": 1,
+            "domain_group": {"domain": "x"}
+        }),
+    );
+    let report = flagged["domain_report"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{flagged}"));
+    let state = json!({
+        "changed_files": ["a.go"],
+        "domain_reports": [report, "clean report. DOMAIN_REVIEW_COMPLETE"],
+        "findings": [],
+        "verifier_output": "[]",
+        "anchor_checked": true
+    });
+    let verdict = run_script("code-reviewer/scripts/verdict.py", &state)["verdict_out"].clone();
+    assert_ne!(verdict["verdict"], "MERGE-READY", "{verdict}");
+    assert!(
+        verdict.to_string().contains("1 of 2 domain review lane(s)"),
+        "{verdict}"
+    );
+}
+
 /// A gate that never ran (state still at its seeded false) or crashed is a
 /// pipeline fault, never an unchecked pass; an unanchored critical is listed
 /// under "Not anchored in the diff" and still counts and blocks.

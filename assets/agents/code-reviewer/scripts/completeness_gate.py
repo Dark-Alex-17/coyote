@@ -4,9 +4,9 @@
 "Silence reads as not done": the mandatory sections must be PRESENT even when
 clean. A report missing required sections is rejected back to the leader
 exactly once with the missing list; a second failure keeps the report,
-banner-flagged, so the synthesis (and the human) can see the gap — a
-malformed report never sinks the whole review and never silently passes as
-complete.
+under a PIPELINE-FAULT banner that verdict.py counts, so the synthesis (and
+the human) can see the gap; a malformed report never sinks the whole review
+and never silently passes as complete.
 """
 
 import json
@@ -87,7 +87,7 @@ def main():
     group = state.get("domain_group")
     domain = group.get("domain", "?") if isinstance(group, dict) else "?"
     banner = (
-        f"> ⚠️ COMPLETENESS GATE: this domain report ({domain}) is missing required "
+        f"{FAULT_MARKER}COMPLETENESS GATE: this domain report ({domain}) is missing required "
         f"sections after one retry: {'; '.join(missing)}. Treat the missing checks as "
         "NOT DONE, not as clean.\n\n"
     )
