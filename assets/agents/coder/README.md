@@ -179,8 +179,8 @@ stored so a later run on the same commit reuses it:
 
 - The record lives at `<cache>/<repo-id>/coyote-baselines/tests-<key>.json`,
   outside the repository. `<cache>` is `COYOTE_CACHE_DIR` when set, else
-  `${XDG_CACHE_HOME:-~/.cache}/coyote` (`%LOCALAPPDATA%\coyote` on Windows
-  without `XDG_CACHE_HOME`), and `<repo-id>` is the first 16 hex characters
+  `${XDG_CACHE_HOME:-~/.cache}/coyote` (`%LOCALAPPDATA%\coyote` on
+  Windows), and `<repo-id>` is the first 16 hex characters
   of the sha256 of the real path of `git rev-parse --git-common-dir` plus
   the repository's directory name, so every linked worktree of the
   repository shares it (`.shared/cache_root.py`). The

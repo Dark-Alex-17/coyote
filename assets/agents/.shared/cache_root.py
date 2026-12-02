@@ -3,8 +3,9 @@
 every repository, one subdirectory per repository.
 
 The cache root is COYOTE_CACHE_DIR when it is set (the engine's own cache
-override), else `$XDG_CACHE_HOME/coyote`, else `%LOCALAPPDATA%\\coyote` on
-Windows and `~/.cache/coyote` everywhere else, macOS included. Under it,
+override), else `%LOCALAPPDATA%\\coyote` on Windows, matching the engine's
+dirs::cache_dir(), and `${XDG_CACHE_HOME:-~/.cache}/coyote` everywhere else,
+macOS included. Under it,
 `<repo-id>` is the first 16 hex digits of the sha256 of the real path of
 `git rev-parse --git-common-dir`, then `-` and the repository's directory
 name, so every linked worktree of one repository shares it and two
@@ -67,11 +68,11 @@ def root():
     override = os.environ.get("COYOTE_CACHE_DIR")
     if override:
         return os.path.realpath(override)
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    if xdg:
-        return os.path.join(os.path.realpath(xdg), APP)
     if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
         return os.path.join(os.path.realpath(os.environ["LOCALAPPDATA"]), APP)
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg and os.name != "nt":
+        return os.path.join(os.path.realpath(xdg), APP)
     return os.path.join(os.path.realpath(os.path.expanduser("~")), ".cache", APP)
 
 

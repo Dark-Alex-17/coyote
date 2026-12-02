@@ -765,7 +765,7 @@ def load_base_run(saved_runs, cmd):
     return None
 
 
-def save_base_run(saved_runs, cmd, base, base_path, deadline):
+def save_base_run(saved_runs, top, cmd, base, base_path, deadline):
     """Keep a completed base run for later rounds. A timed-out or signal-killed run is
     never kept, and an existing record is never replaced: the first writer wins."""
     code = base["exit"]
@@ -778,12 +778,13 @@ def save_base_run(saved_runs, cmd, base, base_path, deadline):
             output = f.read()
     except (GateUnavailable, OSError):
         return
-    records = saved_runs[0][0]
     record = {"version": BASE_RUN_FORMAT, "cmd": cmd, "exit": code, "output": output}
+    import cache_root
+
     try:
-        os.makedirs(records, mode=0o700, exist_ok=True)
+        records = cache_root.kind_dir(top, BASE_RUN_KIND, create=True, timeout=left(deadline))
         fd, tmp = tempfile.mkstemp(dir=records, prefix=".adversary-")
-    except OSError:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -909,7 +910,7 @@ def compare_with_base(results, outputs, reds, diff_base, top, subdir, prefix, de
                 f"the gate wrapper could not run the command on the diff base ({base['infra_failure']})"
             )
             continue
-        save_base_run(saved_runs, results[i]["cmd"], base, base_path, deadline)
+        save_base_run(saved_runs, top, results[i]["cmd"], base, base_path, deadline)
         compare(i, base, base_path)
 
 
