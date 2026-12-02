@@ -1071,6 +1071,7 @@ fn every_close_key_takes_the_threads_popup_back_to_where_it_was_opened() {
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            alt(KeyCode::Char('q')),
             ctrl(KeyCode::Char('c')),
         ];
         for (origin, open, kind) in threads_origins() {

@@ -186,6 +186,13 @@ impl Harness {
         command
     }
 
+    /// A key with its modifiers, followed by the palette refresh.
+    fn press_event(&mut self, key: KeyEvent) -> Option<Command> {
+        let command = self.app.handle_key(key);
+        self.app.refresh_palette(None);
+        command
+    }
+
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             self.press(KeyCode::Char(c));
@@ -5667,8 +5674,8 @@ fn the_wheel_over_the_todo_panel_scrolls_it_under_a_question_too() {
 }
 
 /// Alt+X opens the todo pop-up over the main screen without touching the
-/// panel, an update shows while it is open, and Esc, q, Ctrl+C and Alt+X
-/// each go back to the main screen with the draft as it was and the
+/// panel, an update shows while it is open, and Esc, q, Alt+Q, Ctrl+C and
+/// Alt+X each go back to the main screen with the draft as it was and the
 /// composer taking the next key.
 #[test]
 fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
@@ -7267,13 +7274,27 @@ fn q_closes_the_tasks_popup_and_the_composer_keeps_its_draft() {
         harness.type_text("half a prompt");
         harness.app.handle_key(alt(KeyCode::Char('t')));
         assert!(harness.app.roster().is_some(), "{close:?}");
-        harness.app.handle_key(close);
+        assert_eq!(harness.press_event(close), None, "{close:?}");
         assert!(harness.app.roster().is_none(), "{close:?}");
         assert!(harness.app.overlay.is_none(), "{close:?}");
         assert_eq!(harness.app.composer_text(), "half a prompt", "{close:?}");
         harness.type_text("q");
         assert_eq!(harness.app.composer_text(), "half a promptq", "{close:?}");
     }
+}
+
+/// With no pop-up open Alt+Q has nothing to close: the main screen
+/// stays as it is, no overlay opens and the draft keeps no q.
+#[test]
+fn alt_q_on_the_main_screen_leaves_the_draft_and_opens_nothing() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.type_text("half a prompt");
+    assert_eq!(harness.press_event(alt(KeyCode::Char('q'))), None);
+    assert!(harness.app.overlay.is_none());
+    assert!(harness.app.overlay_stack.is_empty());
+    assert!(harness.app.roster().is_none());
+    assert!(harness.app.help_mut().is_none());
+    assert_eq!(harness.app.composer_text(), "half a prompt");
 }
 
 /// `.keys` opens the key help under the active prefix, between turns
@@ -7414,10 +7435,16 @@ fn q_closes_the_threads_popup_and_the_composer_keeps_its_draft() {
         let mut harness = Harness::standalone(80, 24);
         harness.type_text("half a prompt");
         harness.app.handle_key(alt(KeyCode::Char('s')));
-        assert!(harness.draw().contains("Enter/o open  q/Esc back"));
-        harness.app.handle_key(close);
+        assert!(
+            harness.draw().contains("Enter/o open  q/Esc back"),
+            "{close:?}"
+        );
+        assert_eq!(harness.press_event(close), None, "{close:?}");
         assert!(harness.app.overlay.is_none(), "{close:?}");
-        assert!(!harness.draw().contains("Enter/o open  q/Esc back"));
+        assert!(
+            !harness.draw().contains("Enter/o open  q/Esc back"),
+            "{close:?}"
+        );
         assert_eq!(harness.app.composer_text(), "half a prompt", "{close:?}");
         harness.type_text("q");
         assert_eq!(harness.app.composer_text(), "half a promptq", "{close:?}");

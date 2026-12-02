@@ -1184,6 +1184,11 @@ mod key_help_and_chords {
             !squeezed(&frame).contains(&squeezed(HELP_MARK)),
             "the key help is still up after {by}:\n{frame}"
         );
+        let composer = composer_row(&frame);
+        assert!(
+            !composer.contains('q'),
+            "{by} reached the composer as {composer:?}:\n{frame}"
+        );
     }
 
     #[test]
