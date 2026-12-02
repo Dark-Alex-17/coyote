@@ -33,7 +33,7 @@ pub(crate) const QUIET_GAP: Duration = Duration::from_millis(10);
 
 /// Most of a command's output kept for its cell; a runaway writer is
 /// cut here and the tail is counted rather than stored.
-const CAPTURE_LIMIT: usize = 1024 * 1024;
+pub(crate) const CAPTURE_LIMIT: usize = 1024 * 1024;
 
 const READ_CHUNK: usize = 64 * 1024;
 

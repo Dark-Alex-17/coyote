@@ -109,16 +109,25 @@ pub fn run_command<T: AsRef<OsStr>>(
     wait_for_status(cmd, args, envs, Stdio::inherit())
 }
 
-/// Runs `cmd` in the user's shell with stdin at /dev/null and stdout and
-/// stderr on the inherited descriptors, which during a TUI turn are the
-/// turn's capture pipe, and returns its exit code. On unix the shell
-/// starts a new session with no controlling terminal, so the line can
-/// neither paint over the TUI through /dev/tty nor stop on a read from
-/// it, and a caller that drops this future kills everything the line
-/// started. On Windows only the shell itself is killed.
+/// Runs `cmd` in the user's shell with stdin at /dev/null and returns its
+/// exit code. Its stdout and stderr share one pipe of its own, so the two
+/// stay in order; once the line's processes have all closed it, the text
+/// (cut at `CAPTURE_LIMIT`, with a note of what was dropped) goes to this
+/// process's stdout in one write, which during a TUI turn lands it in the
+/// turn's cell as a single block. On unix the shell starts a new session
+/// with no controlling terminal, so the line can neither paint over the
+/// TUI through /dev/tty nor stop on a read from it, and a caller that
+/// drops this future ends everything the line started. On Windows the
+/// child stays attached to the console, so an interactive program there
+/// can disturb the UI, and a drop kills only the shell itself.
 pub async fn run_shell_captured(cmd: &str) -> Result<i32> {
+    let (reader, writer) = io::pipe()?;
     let mut command = Command::new(&SHELL.cmd);
-    command.args([SHELL.arg.as_str(), cmd]).stdin(Stdio::null());
+    command
+        .args([SHELL.arg.as_str(), cmd])
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
     #[cfg(unix)]
     // SAFETY: setsid is async-signal-safe and touches no shared state.
     unsafe {
@@ -130,11 +139,50 @@ pub async fn run_shell_captured(cmd: &str) -> Result<i32> {
         });
     }
     let mut child = GroupKillOnDrop(Some(command.spawn()?));
+    // The command holds this process's copies of the write end; without
+    // them the reader sees EOF as soon as the line's processes are done.
+    drop(command);
+    let output = std::thread::spawn(move || read_capped(reader));
+    let mut status = None;
     loop {
-        if let Some(status) = child.try_wait()? {
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        if let Some(status) = status
+            && output.is_finished()
+        {
+            let (mut text, dropped) = output
+                .join()
+                .map_err(|_| anyhow!("The shell output reader panicked"))??;
+            if dropped > 0 {
+                text.extend_from_slice(format!("\n... {dropped} bytes dropped\n").as_bytes());
+            }
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&text)?;
+            stdout.flush()?;
             return Ok(exit_code(status));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Reads `reader` to EOF, keeping the first `CAPTURE_LIMIT` bytes and
+/// counting the rest.
+fn read_capped(mut reader: impl io::Read) -> io::Result<(Vec<u8>, usize)> {
+    let mut kept = Vec::new();
+    let mut dropped = 0;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => return Ok((kept, dropped)),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let room = crate::tui::CAPTURE_LIMIT.saturating_sub(kept.len());
+        let keep = n.min(room);
+        kept.extend_from_slice(&chunk[..keep]);
+        dropped += n - keep;
     }
 }
 
@@ -206,11 +254,15 @@ impl Drop for KillOnDrop {
 }
 
 /// A shell that leads its own process group and does not outlive the
-/// future waiting on it: on unix the drop signals the whole group, on
-/// Windows it kills only the shell. The child is taken out once reaped,
-/// since from then on its pid, and so the group id, may belong to
-/// another process.
+/// future waiting on it: on unix the drop sends the whole group SIGTERM,
+/// so a make or a cargo can clean up, and SIGKILL once the shell has
+/// exited or `TERM_GRACE` is up; on Windows it kills only the shell. The
+/// child is taken out once reaped, since from then on its pid, and so the
+/// group id, may belong to another process.
 struct GroupKillOnDrop(Option<Child>);
+
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_millis(200);
 
 impl GroupKillOnDrop {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -232,13 +284,41 @@ impl Drop for GroupKillOnDrop {
         };
         #[cfg(unix)]
         {
+            let group = child.id() as libc::pid_t;
             // SAFETY: killpg has no memory-safety preconditions. The
-            // shell is not reaped yet, so its pid still names its group.
-            let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            // shell stays unreaped until the wait below, so its pid still
+            // names its group.
+            let _ = unsafe { libc::killpg(group, libc::SIGTERM) };
+            let deadline = std::time::Instant::now() + TERM_GRACE;
+            while std::time::Instant::now() < deadline && !exited_unreaped(group) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // SAFETY: as above.
+            let _ = unsafe { libc::killpg(group, libc::SIGKILL) };
         }
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+/// Whether the child `pid` has exited, leaving it unreaped so its pid
+/// cannot be reused yet.
+#[cfg(unix)]
+fn exited_unreaped(pid: libc::pid_t) -> bool {
+    // SAFETY: siginfo_t is plain data, valid when zeroed.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a live siginfo_t for waitid to fill, and WNOWAIT
+    // leaves the child waitable.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: waitid filled `info` or left it zeroed, so si_pid is set.
+    rc == 0 && unsafe { info.si_pid() } != 0
 }
 
 /// The exit code to report for `status`; a child ended by a signal gets
@@ -639,6 +719,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_shell_line_cannot_reach_the_terminal() {
+        if !posix_shell() {
+            return;
+        }
         for line in [
             "exec 2>/dev/null; echo x > /dev/tty",
             "exec 2>/dev/null; read -r x < /dev/tty",
@@ -655,6 +738,9 @@ mod tests {
     /// started, not just the shell: a background child of it is gone too.
     #[tokio::test]
     async fn a_dropped_shell_line_takes_its_background_children_with_it() {
+        if !posix_shell() {
+            return;
+        }
         let started = temp_file("-bang-started-", "");
         let survived = temp_file("-bang-survived-", "");
         let line = format!(
@@ -675,5 +761,11 @@ mod tests {
         let outlived = survived.exists();
         let _ = std::fs::remove_file(&survived);
         assert!(!outlived, "the line's background child outlived it");
+    }
+
+    /// Whether the user's shell, which `run_shell_captured` runs, reads
+    /// the POSIX syntax the cases above spell.
+    fn posix_shell() -> bool {
+        matches!(SHELL.name.as_str(), "sh" | "bash" | "zsh" | "dash")
     }
 }

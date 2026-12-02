@@ -88,7 +88,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use ratatui_textarea::TextArea;
-pub(crate) use redirect::output_captured;
+pub(crate) use redirect::{CAPTURE_LIMIT, output_captured};
 use render::Renderer;
 pub(crate) use render::plain_text;
 use rewind::opens_exchange;
