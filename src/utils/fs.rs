@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, warn};
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError, copy, read_dir, remove_file, rename};
@@ -107,13 +107,67 @@ pub(crate) fn refuse_symlinked_dir(dir: &Path, reason: &str) -> bool {
 /// writing is never a link to somewhere else. A missing file passes.
 pub(crate) fn refuse_symlinked_file(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            bail!("{} is a symlink; expected a regular file", path.display())
-        }
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(symlink_refusal(path)),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("Failed to inspect {}", path.display())),
     }
+}
+
+fn symlink_refusal(path: &Path) -> anyhow::Error {
+    anyhow!("{} is a symlink; expected a regular file", path.display())
+}
+
+/// The `refuse_symlinked_file` refusal when `error` is the ELOOP a
+/// `lock_file_options` open of `path` fails with because `path` is a
+/// symlink; `None` for any other error.
+pub(crate) fn refused_symlink_open(path: &Path, error: &io::Error) -> Option<anyhow::Error> {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return Some(symlink_refusal(path));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, error);
+    None
+}
+
+/// Read-write, created without truncating; on unix created 0600 and never
+/// opened through a symlink.
+pub(crate) fn lock_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+}
+
+/// Retries `try_lock` every `EXCLUSIVE_LOCK_RETRY` for up to `wait`.
+/// `Ok(false)` when the lock is still held at the deadline.
+pub(crate) fn lock_within(file: &File, wait: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(EXCLUSIVE_LOCK_RETRY);
+            }
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// The refusal for a lock still held when the wait ran out, naming `what`
+/// it guards and the holder when `file` holds its pid.
+pub(crate) fn lock_held_message(what: &str, lock_path: &Path, file: &mut File) -> String {
+    format!(
+        "The {what} lock '{}' is held{}; try again.",
+        lock_path.display(),
+        holder_suffix(read_holder_pid(file))
+    )
 }
 
 /// How long `ExclusiveLock::acquire` keeps retrying before it refuses.
@@ -149,23 +203,13 @@ impl ExclusiveLock {
     /// its pid can be read.
     pub(crate) fn acquire(lock_path: &Path, what: &str, wait: Duration) -> Result<Self> {
         let mut file = open_lock_file(lock_path)?;
-        let deadline = Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    thread::sleep(EXCLUSIVE_LOCK_RETRY);
-                }
-                Err(TryLockError::WouldBlock) => bail!(
-                    "The {what} lock '{}' is held{}; try again.",
-                    lock_path.display(),
-                    holder_suffix(read_holder_pid(&mut file))
-                ),
-                Err(TryLockError::Error(error)) => {
-                    return Err(error).with_context(|| {
-                        format!("Failed to take the {what} lock '{}'", lock_path.display())
-                    });
-                }
+        match lock_within(&file, wait) {
+            Ok(true) => {}
+            Ok(false) => bail!(lock_held_message(what, lock_path, &mut file)),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to take the {what} lock '{}'", lock_path.display())
+                });
             }
         }
         if let Err(error) = write_holder_pid(&mut file) {
@@ -210,26 +254,12 @@ pub(crate) fn open_lock_file(lock_path: &Path) -> Result<File> {
 /// a symlink too, so a link planted between the lstat check and the open
 /// is still refused, with the same wording as the check.
 fn open_lock_file_unchecked(lock_path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    match options.open(lock_path) {
-        Ok(file) => Ok(file),
-        #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            bail!(
-                "{} is a symlink; expected a regular file",
-                lock_path.display()
-            )
-        }
-        Err(error) => {
-            Err(error).with_context(|| format!("Failed to open lock file {}", lock_path.display()))
-        }
-    }
+    lock_file_options().open(lock_path).map_err(|error| {
+        refused_symlink_open(lock_path, &error).unwrap_or_else(|| {
+            anyhow::Error::new(error)
+                .context(format!("Failed to open lock file {}", lock_path.display()))
+        })
+    })
 }
 
 /// For `read_holder_pid` in a process that finds the lock taken.

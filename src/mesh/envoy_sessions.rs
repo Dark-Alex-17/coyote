@@ -13,14 +13,15 @@
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{
-    ExistingInstanceLock, InstanceLock, LockFileFailure, LockFileMode, LockWaitKind, open_and_lock,
+    ExistingInstanceLock, InstanceLock, LockFileFailure, LockWaitKind, open_and_lock,
 };
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
-    write_atomically_owner_only,
+    write_atomically,
 };
+use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, lock_held_message};
 
 use log::warn;
 use parking_lot::Mutex;
@@ -234,6 +235,9 @@ pub(crate) enum EnvoyMemoryError {
         path: PathBuf,
         source: io::Error,
     },
+    /// The lock beside the index is a symlink, or was still held when the bounded wait
+    /// ran out; the text is the shared lock refusal, shown as it is.
+    LockRefused(String),
     /// The record under `key` names another identity than the one asking; it is not
     /// handed back.
     WrongIdentity {
@@ -292,6 +296,7 @@ impl fmt::Display for EnvoyMemoryError {
                 "Failed to lock mesh {STORE_NAME} lock '{}': {source}",
                 path.display()
             ),
+            Self::LockRefused(refusal) => f.write_str(refusal),
             Self::WrongIdentity { key, asked, found } => write!(
                 f,
                 "Mesh {STORE_NAME} record {key} belongs to identity {found}, not {asked}; refusing to hand it over"
@@ -320,6 +325,7 @@ impl std::error::Error for EnvoyMemoryError {
             Self::Version { .. }
             | Self::Unversioned { .. }
             | Self::NotARecord { .. }
+            | Self::LockRefused(_)
             | Self::WrongIdentity { .. }
             | Self::WrongDestination { .. }
             | Self::NotAnIdentity(_)
@@ -1238,7 +1244,8 @@ impl EnvoySessions {
     /// is renamed over on every write, so the lock lives on a sibling that is never
     /// replaced. The store directory is created here, owner-only, which is why nothing
     /// takes the lock for a store that does not exist yet; a store a sweep listed is not
-    /// created, so the lock fails once its directory has gone.
+    /// created, so the lock fails once its directory has gone. A holder is waited for up
+    /// to `EXCLUSIVE_LOCK_WAIT`, and a symlinked lock file is refused.
     fn file_lock(&self) -> Result<File, EnvoyMemoryError> {
         if self.create_dir {
             create_dirs_owner_only(&self.dir).map_err(|source| EnvoyMemoryError::Io {
@@ -1247,12 +1254,18 @@ impl EnvoySessions {
             })?;
         }
         let path = self.index_path().with_added_extension("lock");
-        open_and_lock(&path, LockFileMode::OwnerOnly, LockWaitKind::Blocking).map_err(|failure| {
-            let source = match failure {
-                LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
-                LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
-            };
-            EnvoyMemoryError::Lock { path, source }
+        open_and_lock(&path, LockWaitKind::Bounded(EXCLUSIVE_LOCK_WAIT)).map_err(|failure| {
+            match failure {
+                LockFileFailure::Open(source) | LockFileFailure::Lock(source) => {
+                    EnvoyMemoryError::Lock { path, source }
+                }
+                LockFileFailure::Refused(refusal) => {
+                    EnvoyMemoryError::LockRefused(format!("{refusal:#}"))
+                }
+                LockFileFailure::Held(mut file) => EnvoyMemoryError::LockRefused(
+                    lock_held_message(&format!("mesh {STORE_NAME}"), &path, &mut file),
+                ),
+            }
         })
     }
 
@@ -1608,10 +1621,10 @@ fn evict(
     removed
 }
 
-/// `write_atomically_owner_only` with its whole cause chain kept, since the typed error
+/// `write_atomically` with its whole cause chain kept, since the typed error
 /// shows one line.
 fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
-    write_atomically_owner_only(path, bytes).map_err(|err| EnvoyMemoryError::Io {
+    write_atomically(path, bytes).map_err(|err| EnvoyMemoryError::Io {
         path: path.to_path_buf(),
         source: io::Error::other(format!("{err:#}")),
     })
@@ -1938,7 +1951,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_index_lock_follows_a_symlinked_lock_file() {
+    fn the_index_lock_refuses_a_symlinked_lock_file() {
         let tmp = TempDir::new("envoy-sessions-lock-symlink");
         let store = store(&tmp, &enabled());
         let lock_path = store.index_path().with_added_extension("lock");
@@ -1947,9 +1960,16 @@ mod tests {
         fs::remove_file(&lock_path).unwrap();
         std::os::unix::fs::symlink(&target, &lock_path).unwrap();
 
-        drop(store.file_lock().unwrap());
+        let err = store.file_lock().unwrap_err();
 
-        assert!(target.is_file());
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is a symlink; expected a regular file",
+                lock_path.display()
+            )
+        );
+        assert!(!target.exists());
     }
 
     #[test]
@@ -1971,6 +1991,27 @@ mod tests {
 
         assert!(early.is_err(), "taken while held: {early:?}");
         late.expect("taken once the holder lets go").unwrap();
+    }
+
+    #[test]
+    fn the_index_lock_refuses_a_holder_that_outlasts_the_bounded_wait() {
+        let tmp = TempDir::new("envoy-sessions-lock-bounded");
+        let store = store(&tmp, &enabled());
+        drop(store.file_lock().unwrap());
+        let lock_path = store.index_path().with_added_extension("lock");
+        let _held = crate::mesh::jsonl::lock_waits::hold_file_lock(&store.index_path());
+
+        let started = std::time::Instant::now();
+        let err = store.file_lock().unwrap_err();
+
+        assert!(started.elapsed() >= EXCLUSIVE_LOCK_WAIT);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The mesh envoy memory lock '{}' is held; try again.",
+                lock_path.display()
+            )
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::mesh::propagation::{
 use crate::mesh::propagation_fetch::FetchError;
 use crate::mesh::request::{redact_hashes, short};
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
-use crate::mesh::write_atomically_owner_only;
+use crate::mesh::write_atomically;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -279,7 +279,7 @@ impl PropagationNodeTable {
         };
         let json = serde_json::to_vec_pretty(&file)
             .context("Failed to serialize the mesh propagation node table")?;
-        write_atomically_owner_only(&self.path, &json)
+        write_atomically(&self.path, &json)
     }
 
     /// Files one received announce when it is a propagation node's. Returns `false` for

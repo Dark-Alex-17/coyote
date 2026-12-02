@@ -6,9 +6,7 @@
 //! peer's reply can never be matched against one.
 
 use crate::mesh::access::{ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS};
-use crate::mesh::jsonl::{
-    DirMode, FileMode, JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord,
-};
+use crate::mesh::jsonl::{JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{Disposition, PEER_ID_MAX_CHARS, PeerMessage};
 use crate::mesh::notify::NoticeText;
 use crate::mesh::request::{redact_hashes, short};
@@ -17,6 +15,7 @@ use crate::mesh::sent_threads::instances_holding_thread;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339};
 use crate::render::QuotingError;
+use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -138,13 +137,11 @@ pub(crate) const PENDING_STORE: Store = Store {
     remedy: Remedy::Cache,
 };
 
-/// Both stores hold what other sessions asked and sent, so only their owner may read the
-/// data file; the directory and the lock file take the platform default. A write waits
-/// on another process's lock for as long as it is held.
+/// Both stores hold what other sessions asked and sent; like every mesh store, the data
+/// file and its lock are owner-only. A write waits on another process's lock for up to
+/// `EXCLUSIVE_LOCK_WAIT`, then refuses.
 const STORE_OPTIONS: StoreOptions = StoreOptions {
-    file_mode: FileMode::OwnerOnly,
-    dir_mode: DirMode::Default,
-    lock_wait: LockWait::Blocking,
+    lock_wait: LockWait::Bounded(EXCLUSIVE_LOCK_WAIT),
 };
 
 impl StoreRecord for PendingRecord {
@@ -3571,12 +3568,11 @@ mod tests {
 
     /// The data file is the temp file renamed into place, so its `0o600` under umask 0
     /// is the temp's create mode; a file left `0o644` by hand is replaced the same way.
-    /// The directory and the lock file are created with the platform default, which
-    /// umask 0 leaves whole.
+    /// The directory and the lock file are created owner-only too, whatever the umask.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(umask)]
-    fn the_data_file_is_owner_only_and_the_directory_and_lock_take_the_default_modes() {
+    fn the_data_file_directory_and_lock_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         fn mode(path: &Path) -> u32 {
             fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -3586,9 +3582,9 @@ mod tests {
             assert!(!dir.exists(), "{}", dir.display());
             write();
             assert_eq!(mode(path), 0o600, "{}", path.display());
-            assert_eq!(mode(dir), 0o777, "{}", dir.display());
+            assert_eq!(mode(dir), 0o700, "{}", dir.display());
             let lock_path = path.with_added_extension("lock");
-            assert_eq!(mode(&lock_path), 0o666, "{}", lock_path.display());
+            assert_eq!(mode(&lock_path), 0o600, "{}", lock_path.display());
             fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
             write();
             assert_eq!(mode(path), 0o600, "{} after a rewrite", path.display());
@@ -3616,11 +3612,11 @@ mod tests {
         });
     }
 
-    /// A write waits on the file lock for as long as another process holds it, well
-    /// past the bounded wait other stores give up after, and lands once it is let go.
+    /// A write waits on the file lock for up to `EXCLUSIVE_LOCK_WAIT`, then refuses
+    /// naming the lock, and writes nothing.
     #[test]
-    fn a_store_write_waits_on_the_file_lock_without_a_bound() {
-        let tmp = TempDir::new("pending-unbounded-lock-wait");
+    fn a_store_write_refuses_a_file_lock_still_held_after_the_bounded_wait() {
+        let tmp = TempDir::new("pending-bounded-lock-wait");
         let now = SystemTime::now();
         let pending = Arc::new(PendingStore::new(&tmp.path, "inst"));
         let inbound_store = Arc::new(InboundStore::new(&tmp.path, "inst"));
@@ -3639,9 +3635,8 @@ mod tests {
             }),
         ];
 
-        std::thread::sleep(lock_waits::WELL_PAST_ANY_BOUNDED_WAIT);
+        std::thread::sleep(EXCLUSIVE_LOCK_WAIT / 2);
         let waiting: Vec<bool> = writers.iter().map(|writer| !writer.is_finished()).collect();
-        drop(held);
         let results: Vec<String> = writers
             .into_iter()
             .map(|writer| {
@@ -3651,11 +3646,27 @@ mod tests {
                 )
             })
             .collect();
+        drop(held);
 
         assert_eq!(waiting, [true, true], "{results:?}");
-        assert_eq!(results, ["Ok(())", "Ok(())"]);
-        assert_eq!(ids(&pending.list(now).unwrap()), ["q1"]);
-        assert_eq!(inbound_ids(&inbound_store.list(now).unwrap()), ["p1"]);
+        let refusal = |store: &str, path: &Path| {
+            format!(
+                "Err({:?})",
+                format!(
+                    "The mesh {store} lock '{}' is held; try again.",
+                    path.with_added_extension("lock").display()
+                )
+            )
+        };
+        assert_eq!(
+            results,
+            [
+                refusal("pending store", pending.path()),
+                refusal("inbound store", inbound_store.path()),
+            ]
+        );
+        assert!(pending.list(now).unwrap().is_empty());
+        assert!(inbound_store.list(now).unwrap().is_empty());
     }
 
     /// Every call on a store with no file answers as an empty store, and none of them,

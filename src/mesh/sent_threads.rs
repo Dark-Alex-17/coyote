@@ -1,7 +1,7 @@
 use crate::mesh::message::is_wire_id;
 use crate::mesh::ordered_snapshot::OrderedSnapshot;
 use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
-use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
+use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, warn};
@@ -232,7 +232,7 @@ impl SentThreads {
                 )
             },
             |path, json| {
-                let written = json.and_then(|json| write_atomically_owner_only(path, &json));
+                let written = json.and_then(|json| write_atomically(path, &json));
                 if let Err(err) = written {
                     warn!(
                         "Mesh sent-recipients list '{}' could not be written ({}); a follow-up on this thread works until the node stops",
@@ -295,7 +295,7 @@ impl SentThreads {
                         ),
                     )
                 },
-                |path, json| write_atomically_owner_only(path, &json?),
+                |path, json| write_atomically(path, &json?),
             )
             .1
             .unwrap_or(Ok(()))

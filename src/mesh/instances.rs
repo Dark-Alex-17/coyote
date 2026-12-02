@@ -1,7 +1,7 @@
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::peers::PEER_TTL;
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
-use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
+use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically};
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 use crate::utils::process::ProcessStamp;
 
@@ -261,7 +261,7 @@ fn rewrite(path: &Path, change: impl FnOnce(&mut BTreeMap<String, InstanceRow>))
     };
     let json =
         serde_json::to_vec(&file).context("Failed to serialize the mesh instance registry")?;
-    write_atomically_owner_only(path, &json)
+    write_atomically(path, &json)
 }
 
 fn refusal(path: &Path, found: u64) -> String {
