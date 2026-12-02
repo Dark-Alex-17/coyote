@@ -779,26 +779,41 @@ fn shipped_execute_command_honours_every_answer() {
 }
 
 /// The diff fs_patch and fs_write show before asking names the file on
-/// both sides, not `-` for the new contents they pipe to git.
+/// both sides, not `-` for the new contents they pipe to git, a path
+/// with a space or a non-ASCII letter included, and leaves a changed
+/// line that reads like a header as it is.
 #[test]
 fn shipped_fs_patch_and_fs_write_diffs_name_the_file_on_both_sides() {
     require_tools();
     let dir = scratch_dir("shipped-diff-header");
-    for (tool, content) in [
-        ("fs_patch.sh", "@@\n-old\n+new\n"),
-        ("fs_write.sh", "new\n"),
-    ] {
-        fs::write(dir.join("f.txt"), "old\n").unwrap();
-        let args = json!({"path": "f.txt", "content": content});
-        let body = shipped(tool, &format!("export LLM_TOOL_RAW_JSON='{args}'"));
-        let run = run_helper(&dir, Some(&[json!(true)]), &body, false);
-        assert_eq!(run.code, 0, "{tool}: {}\n{}", run.stdout, run.stderr);
-        let lines = run.other_lines();
-        for header in ["diff --git a/f.txt b/f.txt", "--- a/f.txt", "+++ b/f.txt"] {
-            assert!(lines.contains(&header), "{tool}: {}", run.stdout);
+    for path in ["f.txt", "my notes.txt", "caf\u{e9}.txt"] {
+        for (tool, content, written) in [
+            ("fs_patch.sh", "@@\n-old\n+new\n", "new\n"),
+            ("fs_write.sh", "new\n++ b/-\n", "new\n++ b/-\n"),
+        ] {
+            fs::write(dir.join(path), "old\n").unwrap();
+            let args = json!({"path": path, "content": content});
+            let body = shipped(tool, &format!("export LLM_TOOL_RAW_JSON='{args}'"));
+            let run = run_helper(&dir, Some(&[json!(true)]), &body, false);
+            assert_eq!(run.code, 0, "{tool}: {}\n{}", run.stdout, run.stderr);
+            // git ends a `---` or `+++` line with a tab when the path has a space.
+            let lines: Vec<&str> = run.other_lines().into_iter().map(str::trim_end).collect();
+            for header in [
+                format!("diff --git a/{path} b/{path}"),
+                format!("--- a/{path}"),
+                format!("+++ b/{path}"),
+            ] {
+                assert!(lines.contains(&header.as_str()), "{tool}: {}", run.stdout);
+            }
+            let header_like_line = lines.contains(&"+++ b/-");
+            assert_eq!(
+                header_like_line,
+                tool == "fs_write.sh",
+                "{tool}: {}",
+                run.stdout
+            );
+            assert_eq!(fs::read_to_string(dir.join(path)).unwrap(), written);
         }
-        assert!(!run.stdout.contains("b/-"), "{tool}: {}", run.stdout);
-        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "new\n");
     }
     fs::remove_dir_all(&dir).ok();
 }
