@@ -1,9 +1,9 @@
 use super::state::{is_lone_template, template_root_keys};
-use super::types::{ConcurrencyCap, Graph, LLM_NODE_KEYS, NextTargets, Node, NodeType};
+use super::types::{ConcurrencyCap, Graph, LLM_NODE_KEYS, NODE_KEYS, NextTargets, Node, NodeType};
 use crate::client::{Model, ModelType};
 use crate::config;
 use crate::config::{Agent, AppConfig, RoleLike, paths};
-use crate::function::agents::AGENT_FUNCTION_PREFIX;
+use crate::function::agents::is_spawn_tool;
 use crate::function::skill::SKILL_FUNCTION_PREFIX;
 use crate::function::todo::TODO_FUNCTION_PREFIX;
 use crate::function::user_interaction::USER_FUNCTION_PREFIX;
@@ -731,25 +731,34 @@ impl GraphValidator {
             let NodeType::Llm(llm) = &node.node_type else {
                 continue;
             };
-            if llm.can_spawn_agents != Some(false) {
-                continue;
-            }
-            let listed: Vec<&str> = llm
-                .tools
-                .iter()
-                .flatten()
-                .map(|t| t.trim())
-                .filter(|t| t.starts_with(AGENT_FUNCTION_PREFIX))
-                .collect();
-            if !listed.is_empty() {
-                result.error(ValidationError::with_node(
-                    node_id,
-                    format!(
-                        "llm node sets `can_spawn_agents: false` but lists agent tools in \
-                         `tools:` ({}); remove them or drop the flag",
-                        listed.join(", ")
-                    ),
-                ));
+            match llm.can_spawn_agents {
+                Some(false) => {
+                    let listed: Vec<&str> = llm
+                        .tools
+                        .iter()
+                        .flatten()
+                        .map(|t| t.trim())
+                        .filter(|t| is_spawn_tool(t))
+                        .collect();
+                    if !listed.is_empty() {
+                        result.error(ValidationError::with_node(
+                            node_id,
+                            format!(
+                                "llm node sets `can_spawn_agents: false` but lists agent spawn \
+                                 tools in `tools:` ({}); remove them or drop the flag",
+                                listed.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                Some(true) if graph.can_spawn_agents == Some(false) => {
+                    result.warning(ValidationError::with_node(
+                        node_id,
+                        "llm node sets `can_spawn_agents: true` but the graph sets \
+                         `can_spawn_agents: false`; the node flag can only narrow, never grant",
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -1370,6 +1379,7 @@ fn closest_llm_node_key(key: &str) -> Option<&'static str> {
     let limit = 2.min(key.chars().count() / 3);
     LLM_NODE_KEYS
         .iter()
+        .chain(NODE_KEYS)
         .map(|known| (edit_distance(key, known), *known))
         .filter(|(distance, _)| *distance <= limit)
         .min_by_key(|(distance, _)| *distance)
@@ -2386,6 +2396,12 @@ mod tests {
         assert_eq!(closest_llm_node_key("mdl"), None);
         assert_eq!(closest_llm_node_key("promptxxx"), None);
         assert_eq!(closest_llm_node_key("color"), None);
+    }
+
+    #[test]
+    fn closest_llm_node_key_also_suggests_node_level_keys() {
+        assert_eq!(closest_llm_node_key("nexts"), Some("next"));
+        assert_eq!(closest_llm_node_key("descripton"), Some("description"));
     }
 
     #[test]
@@ -6121,6 +6137,46 @@ mod tests {
         assert_eq!(spawn_contradiction_errors(&[], Some(false)), 0);
         assert_eq!(spawn_contradiction_errors(&["agent__spawn"], Some(true)), 0);
         assert_eq!(spawn_contradiction_errors(&["agent__spawn"], None), 0);
+    }
+
+    #[test]
+    fn llm_node_can_spawn_agents_false_allows_escalation_and_teammate_tools() {
+        assert_eq!(
+            spawn_contradiction_errors(
+                &[
+                    "agent__reply_escalation",
+                    "agent__send_message",
+                    "agent__check_inbox"
+                ],
+                Some(false)
+            ),
+            0
+        );
+    }
+
+    fn node_grant_warnings(graph_flag: Option<bool>, node_flag: Option<bool>) -> usize {
+        let mut node = llm_node("l", None, Some("end"));
+        if let NodeType::Llm(ref mut n) = node.node_type {
+            n.can_spawn_agents = node_flag;
+        }
+        let mut graph = graph_with(vec![("l", node), ("end", end_node("end"))], "l");
+        graph.can_spawn_agents = graph_flag;
+
+        validator()
+            .validate(&graph)
+            .warnings
+            .iter()
+            .filter(|w| w.node_id.as_deref() == Some("l") && w.message.contains("never grant"))
+            .count()
+    }
+
+    #[test]
+    fn llm_node_can_spawn_agents_true_under_a_graph_that_disables_it_warns() {
+        assert_eq!(node_grant_warnings(Some(false), Some(true)), 1);
+        assert_eq!(node_grant_warnings(Some(false), Some(false)), 0);
+        assert_eq!(node_grant_warnings(Some(false), None), 0);
+        assert_eq!(node_grant_warnings(Some(true), Some(true)), 0);
+        assert_eq!(node_grant_warnings(None, Some(true)), 0);
     }
 
     #[test]

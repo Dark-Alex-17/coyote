@@ -31,7 +31,7 @@ use crate::client::{
 };
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
-    agents::AGENT_FUNCTION_PREFIX,
+    agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
     rag_query::RAG_FUNCTION_PREFIX,
@@ -3766,7 +3766,7 @@ impl RequestContext {
             }
 
             if matches!(role.can_spawn_agents(), Some(false)) {
-                functions.retain(|v| !v.name.starts_with(AGENT_FUNCTION_PREFIX));
+                functions.retain(|v| !is_spawn_tool(&v.name));
             }
         }
 
@@ -13427,15 +13427,33 @@ mod tests {
 
     #[test]
     #[serial]
-    fn select_functions_graph_llm_node_can_spawn_agents_false_hides_agent_tools() {
+    fn select_functions_graph_llm_node_can_spawn_agents_false_hides_spawn_tools() {
         let _guard = HelperConfigDirGuard::new();
-        let ctx = ctx_in_node_with_spawning_agent("test_no_spawn_agent");
+        let mut ctx = ctx_in_node_with_spawning_agent("test_no_spawn_agent");
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("fs_read"));
 
         for tools in [&[][..], &["fs_read"][..]] {
             let names = selected_names(&ctx, &node_role(tools, Some(false)));
             assert!(
-                !names.iter().any(|n| n.starts_with(AGENT_FUNCTION_PREFIX)),
-                "flagged node with tools {tools:?} must see no agent__ tools, got: {names:?}"
+                !names.iter().any(|n| is_spawn_tool(n)),
+                "flagged node with tools {tools:?} must see no spawn tools, got: {names:?}"
+            );
+            for kept in [
+                "agent__reply_escalation",
+                "agent__send_message",
+                "agent__check_inbox",
+            ] {
+                assert!(
+                    names.iter().any(|n| n == kept),
+                    "flagged node with tools {tools:?} keeps {kept}, got: {names:?}"
+                );
+            }
+            assert_eq!(
+                names.iter().any(|n| n == "fs_read"),
+                tools.contains(&"fs_read"),
+                "flagged node with tools {tools:?}, got: {names:?}"
             );
 
             for unflagged in [None, Some(true)] {
@@ -13468,10 +13486,7 @@ mod tests {
                     .collect::<Vec<_>>()
             });
             for names in hidden.join().unwrap() {
-                assert!(
-                    !names.iter().any(|n| n.starts_with(AGENT_FUNCTION_PREFIX)),
-                    "{names:?}"
-                );
+                assert!(!names.iter().any(|n| is_spawn_tool(n)), "{names:?}");
             }
             for names in kept.join().unwrap() {
                 assert!(names.iter().any(|n| n == "agent__spawn"), "{names:?}");
@@ -13480,7 +13495,7 @@ mod tests {
     }
 
     #[test]
-    fn select_functions_can_spawn_agents_false_hides_agent_tools_without_agent() {
+    fn select_functions_can_spawn_agents_false_hides_spawn_tools_without_agent() {
         let mut ctx = create_test_ctx();
         ctx.tool_scope.functions.append_supervisor_functions();
         ctx.in_graph_llm_node = true;
@@ -13488,9 +13503,11 @@ mod tests {
         let names = selected_names(&ctx, &node_role(&["agent__spawn"], None));
         assert!(names.iter().any(|n| n == "agent__spawn"), "{names:?}");
 
-        let names = selected_names(&ctx, &node_role(&["agent__spawn"], Some(false)));
+        let role = node_role(&["agent__spawn", "agent__reply_escalation"], Some(false));
+        let names = selected_names(&ctx, &role);
+        assert!(!names.iter().any(|n| is_spawn_tool(n)), "{names:?}");
         assert!(
-            !names.iter().any(|n| n.starts_with(AGENT_FUNCTION_PREFIX)),
+            names.iter().any(|n| n == "agent__reply_escalation"),
             "{names:?}"
         );
     }

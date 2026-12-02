@@ -739,6 +739,27 @@ mod tests {
     }
 
     #[test]
+    fn role_front_matter_cannot_set_can_spawn_agents() {
+        let role = Role::new("test", "---\ncan_spawn_agents: false\n---\nPrompt");
+
+        assert!(role.can_spawn_agents().is_none());
+        assert_eq!(role.prompt(), "Prompt");
+    }
+
+    #[test]
+    fn role_serialization_omits_can_spawn_agents() {
+        let mut role = Role::new("test", "Prompt");
+        role.set_can_spawn_agents(Some(false));
+
+        let json = serde_json::to_value(&role).unwrap();
+        let yaml = serde_yaml::to_string(&role).unwrap();
+
+        assert!(json.get("can_spawn_agents").is_none());
+        assert!(!yaml.contains("can_spawn_agents"));
+        assert!(!role.export().contains("can_spawn_agents"));
+    }
+
+    #[test]
     fn role_new_parses_prompt() {
         let role = Role::new("test", "You are a helpful assistant");
 

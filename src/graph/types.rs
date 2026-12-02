@@ -2,6 +2,7 @@ use crate::config::AgentVariable;
 use crate::hooks::HooksMap;
 use anyhow::Result;
 use indexmap::IndexMap;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -420,7 +421,7 @@ pub struct LlmNode {
     /// Keys no field above reads; the validator warns on each one instead of
     /// rejecting the graph, so a graph written for a newer engine still loads.
     #[serde(flatten, default, skip_serializing)]
-    pub unknown_keys: BTreeMap<String, serde_yaml::Value>,
+    pub unknown_keys: BTreeMap<String, IgnoredAny>,
 }
 
 pub const LLM_NODE_KEYS: &[&str] = &[
@@ -444,6 +445,9 @@ pub const LLM_NODE_KEYS: &[&str] = &[
     "skill_instructions",
     "can_spawn_agents",
 ];
+
+/// Keys every node carries beside its type-specific ones.
+pub const NODE_KEYS: &[&str] = &["id", "description", "type", "next"];
 
 fn default_max_attempts() -> u32 {
     1
@@ -1886,7 +1890,46 @@ next: done
 
     #[test]
     fn llm_node_keys_match_the_serialized_fields() {
-        let node = LlmNode {
+        let value = serde_json::to_value(fully_populated_llm_node()).unwrap();
+        let mut serialized: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        serialized.sort_unstable();
+        let mut declared = LLM_NODE_KEYS.to_vec();
+        declared.sort_unstable();
+
+        assert_eq!(serialized, declared);
+    }
+
+    #[test]
+    fn node_keys_are_the_serialized_fields_outside_the_llm_node() {
+        let node = Node {
+            id: "n".into(),
+            description: "d".into(),
+            node_type: NodeType::Llm(fully_populated_llm_node()),
+            next: Some(NextTargets::One("end".into())),
+        };
+
+        let value = serde_json::to_value(&node).unwrap();
+        let mut serialized: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !LLM_NODE_KEYS.contains(key))
+            .collect();
+        serialized.sort_unstable();
+        let mut declared = NODE_KEYS.to_vec();
+        declared.sort_unstable();
+
+        assert_eq!(serialized, declared);
+    }
+
+    fn fully_populated_llm_node() -> LlmNode {
+        LlmNode {
             prompt: "p".into(),
             instructions: Some("i".into()),
             tools: Some(vec!["fs_read".into()]),
@@ -1906,20 +1949,7 @@ next: done
             inject_skill_instructions: Some(true),
             skill_instructions: Some("s".into()),
             can_spawn_agents: Some(false),
-            unknown_keys: BTreeMap::from([("bogus".into(), serde_yaml::Value::Bool(true))]),
-        };
-
-        let value = serde_json::to_value(&node).unwrap();
-        let mut serialized: Vec<&str> = value
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        serialized.sort_unstable();
-        let mut declared = LLM_NODE_KEYS.to_vec();
-        declared.sort_unstable();
-
-        assert_eq!(serialized, declared);
+            unknown_keys: BTreeMap::from([("bogus".into(), IgnoredAny)]),
+        }
     }
 }

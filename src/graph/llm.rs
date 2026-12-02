@@ -737,7 +737,7 @@ mod tests {
     use super::test_support::{boxed_completion, completion_runner, transport_call};
     use super::*;
     use crate::config::{Agent, AgentConfig, AppState, WorkingMode};
-    use crate::function::agents::AGENT_FUNCTION_PREFIX;
+    use crate::function::agents::is_spawn_tool;
     use crate::utils::create_abort_signal;
     use serde_json::json;
     use std::collections::HashMap;
@@ -2031,7 +2031,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn can_spawn_agents_false_hides_agent_tools_from_the_model_per_node() {
+    async fn can_spawn_agents_false_hides_spawn_tools_from_the_model_per_node() {
         let mut agent = Agent::test_new(AgentConfig {
             can_spawn_agents: true,
             ..AgentConfig::default()
@@ -2047,8 +2047,10 @@ mod tests {
         for _ in 0..2 {
             let names = declared_tools_for(&flagged, &mut ctx).await;
             assert!(
-                !names.iter().any(|n| n.starts_with(AGENT_FUNCTION_PREFIX)),
-                "flagged node must not see agent__ tools, got: {names:?}"
+                !names.iter().any(|n| is_spawn_tool(n))
+                    && names.contains("agent__reply_escalation")
+                    && names.contains("agent__send_message"),
+                "flagged node sees no spawn tools but keeps escalation and teammate tools, got: {names:?}"
             );
 
             let names = declared_tools_for(&unflagged, &mut ctx).await;
@@ -2057,6 +2059,25 @@ mod tests {
                 "unflagged node keeps the agent's agent__ tools, got: {names:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn node_can_spawn_agents_true_cannot_grant_what_the_agent_lacks() {
+        let mut agent = Agent::test_new(AgentConfig {
+            can_spawn_agents: false,
+            ..AgentConfig::default()
+        });
+        agent.functions_mut().append_teammate_functions();
+        let mut ctx = plain_ctx();
+        ctx.agent = Some(agent);
+        let mut node = node_with(None);
+        node.can_spawn_agents = Some(true);
+
+        let names = declared_tools_for(&node, &mut ctx).await;
+        assert!(
+            !names.iter().any(|n| is_spawn_tool(n)) && names.contains("agent__send_message"),
+            "got: {names:?}"
+        );
     }
 
     /// The llm node's inline role detaches its input from the parent
