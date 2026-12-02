@@ -1278,8 +1278,8 @@ impl EnvoySessions {
     }
 
     /// One locked read-modify-write of the index: under `write_lock` then `file_lock`,
-    /// both held until `f` returns, `f` gets the index as read and the index is written
-    /// back once at the end only when `f` marked it changed and returned `Ok`. A
+    /// both held until the write-back is done, `f` gets the index as read and the index
+    /// is written back once at the end only when `f` marked it changed and returned `Ok`. A
     /// directory that does not exist yields `T::default()` with no lock taken unless
     /// `create`, which goes on to `file_lock` and lets it create the directory or fail.
     fn with_index<T: Default>(
@@ -1422,7 +1422,6 @@ struct IndexTxn<'a> {
 }
 
 /// When `IndexTxn::forget_entry` writes the index.
-#[derive(Clone, Copy)]
 enum Persist {
     /// At once, so the forget stays on disk whatever fails after it.
     Now,
