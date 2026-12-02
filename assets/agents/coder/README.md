@@ -304,7 +304,11 @@ the untouched tree and the whole test command every lap.
   can read, no target killed by a signal) is a selection fault, not a red
   lap: the lap stops, no fix attempt is spent, and `select_fault` runs the
   full test command instead. If that fails too, it is judged as an ordinary
-  red run.
+  red run. Either way the faulting command stays in the report: the next
+  lap's `Tests:` line reads, for example, ``passed (full test command);
+  selected `<cmd>` exited <rc> without a readable test result``, and the
+  same finding heads the baseline report and the test output that
+  `self_review` reads.
 - Each lap writes a round verification record for the worktree tree under
   `<cache>/<repo-id>/coyote-verification/` (see below; records older
   versions wrote under `$(git rev-parse --git-common-dir)/coyote-verification/`

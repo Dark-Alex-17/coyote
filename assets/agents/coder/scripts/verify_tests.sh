@@ -388,8 +388,13 @@ if [[ "$tier" == "round" ]]; then
   ROUND_ACCEPTED=$(printf '%s\n' ${accepted[@]+"${accepted[@]}"})
   export ROUND_TIER ROUND_REPORT ROUND_ACCEPTED ROUND_RECORD="$record_line" ROUND_TIMED_CMD="$timed_cmd" ROUND_MODE="$mode_now"
   export ROUND_INFRA_CMD="$infra_cmd" ROUND_INFRA_LINE="$infra_line" ROUND_FAULT_CMD="$fault_cmd"
+  ROUND_RAN_FULL=$(jq -r '(.targeted + .impacted) | any(. == (env.ROUND_FULL | sub("\\s+\\z"; "")))' <<<"$selection")
+  export ROUND_RAN_FULL
   timeout_route=$(gate_timeout_route "$state")
   printf '%s\n' "$record_line" >>"$sections_file"
+  # A selection fault is recorded in selection_fault and named on the next
+  # lap that judges its commands, so a passing full command never hides
+  # that the selected one failed unread. A lap that judged nothing keeps it.
   jq -nc \
     --rawfile sections "$sections_file" \
     --arg outcome "$outcome" \
@@ -399,13 +404,16 @@ if [[ "$tier" == "round" ]]; then
     --slurpfile st "$state_copy" \
     --argjson route "$timeout_route" \
     '(env.ROUND_ACCEPTED | split("\n") | map(select(. != ""))) as $accepted
+    | ($st[0].selection_fault | if type == "string" then . else "" end) as $fault
+    | (if $fault == "" or $outcome == "select_fault" then ""
+       else "Selection fault: " + $fault + "." end) as $fault_line
     | (if $outcome == "ok" or $outcome == "failed" then $red
        else ($st[0].red_carry | if type == "array" then map(strings) else [] end) + $red
          | reduce .[] as $c ([]; if any(.[]; . == $c) then . else . + [$c] end)
        end) as $carry
     | {
         "tests_ok": ($outcome == "ok"),
-        "tests_output": $sections,
+        "tests_output": ((if $fault_line == "" then "" else $fault_line + "\n\n" end) + $sections),
         "tests_verdict": (
           if $outcome == "timed_out" then "TIMED OUT after " + env.GATE_DEADLINE + " s"
           elif $outcome == "infra_failure" then "INFRA FAILURE: " + env.ROUND_INFRA_LINE
@@ -413,10 +421,12 @@ if [[ "$tier" == "round" ]]; then
           elif $outcome == "failed" then "failed (exit \($fail_rc))"
           elif ($accepted | length) > 0 then
             "red, matches the pre-run baseline (exit \($accepted_rc)); accepted pre-existing failures: " + ($accepted | join(", "))
+          elif $fault_line != "" and env.ROUND_RAN_FULL == "true" then "passed (full test command)"
           else "passed"
-          end),
+          end)
+          + (if $fault_line == "" then "" else "; " + $fault end),
         "tests_tier": env.ROUND_TIER,
-        "baseline_report": env.ROUND_REPORT,
+        "baseline_report": ((if $fault_line == "" then "" else "\n" + $fault_line end) + env.ROUND_REPORT),
         "baseline_mode": env.ROUND_MODE,
         "red_carry": $carry,
         "_next": (if $outcome == "infra_failure" then "end_failure"
@@ -429,8 +439,9 @@ if [[ "$tier" == "round" ]]; then
       elif $outcome == "infra_failure" then
         {"gate_error": ("verify_tests INFRA FAILURE on `" + env.ROUND_INFRA_CMD + "`: " + env.ROUND_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it.")}
       elif $outcome == "select_fault" then
-        {"last_script_error": ("script '"'"'verify_tests'"'"' found a selection fault: `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without running any test")}
-      else {} end)'
+        {"last_script_error": ("script '"'"'verify_tests'"'"' found a selection fault: `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without running any test"),
+         "selection_fault": ("selected `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without a readable test result")}
+      else {"selection_fault": ""} end)'
   exit 0
 fi
 

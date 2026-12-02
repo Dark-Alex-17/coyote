@@ -926,6 +926,64 @@ fn round_selected_command_that_runs_no_test_is_a_selection_fault() {
     );
 }
 
+/// A selected command that fails with output no parser reads (here a
+/// coverage threshold) goes to select_fault, and when the full test command
+/// then passes, the verdict and both reports still name the command and its
+/// exit code. The next lap that judges its commands clears the finding.
+#[test]
+fn round_selection_fault_stays_named_after_the_full_command_passes() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("select-fault-named");
+    let dir = committed(&root.0);
+    let full = "printf 'test known ... ok\\n'";
+    let envs = round(full);
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, full);
+
+    let unread = "echo 'coverage 42% is below the 80% threshold'; exit 2";
+    let mut lap = lap_state(&dir, &base, &[unread], &[]);
+    let out = run_script(VERIFY_TESTS, &dir, &lap, &envs);
+    assert_eq!(str_field(&out, "_next"), "select_fault", "{out}");
+    for key in ["last_script_error", "selection_fault"] {
+        lap[key] = out[key].clone();
+    }
+    let picked = run_script(SELECT_FAULT, &dir, &lap, &envs);
+    for key in ["targeted", "impacted", "reason", "last_script_error"] {
+        lap[key] = picked[key].clone();
+    }
+    let out = run_script(VERIFY_TESTS, &dir, &lap, &envs);
+    let fault = format!("selected `{unread}` exited 2 without a readable test result");
+    assert_eq!(out["tests_ok"], Value::Bool(true), "{out}");
+    assert_eq!(
+        str_field(&out, "tests_verdict"),
+        format!("passed (full test command); {fault}"),
+        "{out}"
+    );
+    let line = format!("Selection fault: {fault}.");
+    assert!(
+        str_field(&out, "baseline_report").starts_with(&format!("\n{line}\n")),
+        "{out}"
+    );
+    assert!(
+        str_field(&out, "tests_output").starts_with(&format!("{line}\n\n")),
+        "{out}"
+    );
+    let rendered = graph()["nodes"]["end_success"]["output"]
+        .as_str()
+        .unwrap()
+        .replace("{{tests_verdict}}", str_field(&out, "tests_verdict"))
+        .replace("{{baseline_report}}", str_field(&out, "baseline_report"));
+    assert!(
+        rendered.contains(&format!(
+            "Tests: passed (full test command); {fault}\n{line}\n"
+        )),
+        "{rendered}"
+    );
+    assert_eq!(str_field(&out, "selection_fault"), "", "{out}");
+}
+
 /// An empty selection runs nothing and reports NOT RUN, never passed.
 #[test]
 fn round_empty_selection_is_not_run() {
