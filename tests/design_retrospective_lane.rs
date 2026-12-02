@@ -436,6 +436,7 @@ fn design_retrospective_readme_describes_follow_ups_first() {
         "one bounded re-review",
         "reverted to the passing tree",
         "never loops a passing run",
+        "spawning orchestrator's brief says the parent runs the retrospective",
     ] {
         assert!(
             callers.contains(anchor),

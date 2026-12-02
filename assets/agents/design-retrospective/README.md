@@ -22,7 +22,8 @@ Three things it is deliberately **not**:
 - [`sisyphus`](../sisyphus/README.md) runs it once after the review passes are green on a change
   it judges to be a large body of work (a new module or subsystem, several modules changed
   together, a new abstraction other code will build on). Under `review_cadence: batch` the
-  parent orchestrator runs it instead, over the whole batch.
+  parent orchestrator runs it instead, over the whole batch, and Sisyphus also skips it when the
+  spawning orchestrator's brief says the parent runs the retrospective.
 - [`architect`](../architect/README.md) runs it once at run close (Phase F), over the run diff,
   before the hygiene pass. Adopted items become one refactor task, and the hygiene pass then
   sweeps that task's debris too.
