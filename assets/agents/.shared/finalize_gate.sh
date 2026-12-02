@@ -22,6 +22,9 @@
 # are not ignored) is not formatted, and turns the fmt result red with its
 # path; one outside the change is only noted. Without FLOOR the change cannot
 # be measured, so any rewrite makes the fmt result unavailable.
+# The exception is a tracked submodule that already held uncommitted or
+# untracked work before fmt changed it: resetting it would destroy that work,
+# so it is left as fmt left it and the fmt result is red whatever else holds.
 #
 # A step the build_lock wrapper could not run (gate_infra_failure) is run once
 # more; still failing that way, its verdict is `infra_failure`, and with
@@ -182,19 +185,27 @@ fi
 # repository) hold no bytes of their own and are skipped. A tracked submodule
 # counts as rewritten only when its state differs from the one saved in
 # SUB_STATES before fmt, and is then reset to its checked-out commit, which is
-# all the reviewed tree holds of it.
+# all the reviewed tree holds of it. One that was dirty before fmt (SUB_CLEAN
+# 0) is not reset, since the reset would also wipe the work fmt did not
+# create; it goes to UNRESTORED instead of REWRITTEN.
 restore_rewritten() {
   local path i sub_known
   REWRITTEN=()
+  UNRESTORED=()
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     sub_known=0
     for i in ${SUB_PATHS[@]+"${!SUB_PATHS[@]}"}; do
       [[ "${SUB_PATHS[$i]}" == "$path" ]] || continue
       sub_known=1
-      if [[ "$(submodule_state "$path")" != "${SUB_STATES[$i]}" ]]; then
+      if [[ "$(submodule_state "$path")" == "${SUB_STATES[$i]}" ]]; then
+        continue
+      fi
+      if (( SUB_CLEAN[i] == 1 )); then
         git -C "$top/$path" checkout -q -- . 2>/dev/null && git -C "$top/$path" clean -fdq 2>/dev/null
         REWRITTEN+=("$path")
+      else
+        UNRESTORED+=("$path")
       fi
     done
     (( sub_known == 0 )) || continue
@@ -230,10 +241,16 @@ else
   before=$(dirty_paths)
   SUB_PATHS=()
   SUB_STATES=()
+  SUB_CLEAN=()
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     SUB_PATHS+=("$path")
     SUB_STATES+=("$(submodule_state "$path")")
+    if [[ -z "$(git -C "$top/$path" status --porcelain --untracked-files=all 2>/dev/null)" ]]; then
+      SUB_CLEAN+=(1)
+    else
+      SUB_CLEAN+=(0)
+    fi
   done < <(submodule_paths)
   while IFS= read -r path; do
     if [[ -n "$path" && ( -f "$top/$path" || -L "$top/$path" ) ]]; then
@@ -266,8 +283,19 @@ else
   if (( ${#outside[@]} > 0 )); then
     note+="${note:+; }restored files outside the change fmt rewrote: ${outside[*]}"
   fi
+  if (( ${#UNRESTORED[@]} > 0 )); then
+    note+="${note:+; }fmt rewrote submodules that were not restored because they already held uncommitted or untracked work a reset would destroy: ${UNRESTORED[*]}"
+  fi
   note=${note:0:1500}
-  if (( STEP_TIMED_OUT == 1 )); then
+  if (( ${#UNRESTORED[@]} > 0 )); then
+    lead=''
+    if (( STEP_TIMED_OUT == 1 )); then
+      lead="$STEP_LIMIT_NOTE; "
+    elif [[ -n "$STEP_INFRA_LINE" ]]; then
+      lead="$STEP_INFRA_NOTE; "
+    fi
+    add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" red "$lead$note"
+  elif (( STEP_TIMED_OUT == 1 )); then
     add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE${note:+; $note}"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
     add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE${note:+; $note}"

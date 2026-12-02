@@ -3330,6 +3330,41 @@ fn finalize_gate_leaves_an_untouched_dirty_submodule_alone() {
     );
 }
 
+/// A submodule that was already dirty and that fmt also changed is not reset,
+/// since that would wipe the edit and the untracked file fmt did not make;
+/// it stays as fmt left it and the gate is red, saying why.
+#[test]
+fn finalize_gate_keeps_the_work_in_a_dirty_submodule_fmt_touched() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-fmt-dirty-touched-submodule");
+    let dir = committed(&root.0);
+    let floor = git(&dir, &["rev-parse", "HEAD"]);
+    let sub = with_submodule(&dir, "touch sub/made.txt");
+    fs::write(sub.join("inner.txt"), "edited\n").unwrap();
+    fs::write(sub.join("loose.txt"), "loose\n").unwrap();
+    let out = finalize_with(&dir, &["verify-tiers", &floor], &[("TEST_CMD", "true")]);
+    assert_eq!(str_field(&out, "status"), "red", "{out}");
+    let fmt = item(&out, "fmt");
+    assert_eq!(str_field(fmt, "verdict"), "red", "{out}");
+    assert_eq!(
+        str_field(fmt, "note"),
+        "fmt rewrote submodules that were not restored because they already held uncommitted \
+         or untracked work a reset would destroy: sub",
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(sub.join("inner.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sub.join("loose.txt")).unwrap(),
+        "loose\n"
+    );
+    assert!(sub.join("made.txt").exists(), "{out}");
+}
+
 /// A detected lint runs once and lands in the record; a failing lint makes
 /// the gate red and blocks the final-tier gauntlet; a lint command that is
 /// missing (exit 127) is unavailable, never green.
