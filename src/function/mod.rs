@@ -450,12 +450,17 @@ pub async fn eval_tool_calls(
         } else {
             vec![]
         };
-        let notifications = drain_live_notifications(ctx);
-        let (notifications, user_images) = load_user_images(ctx, &notifications).await;
+        let live = drain_live_notifications(ctx);
+        let (notifications, user_images) = load_user_images(ctx, &live).await;
         merge_system_channel(last, escalations, notifications);
         last.user_images
             .extend(user_images.iter().map(|image| image.source.clone()));
         last.attachments.extend(user_images);
+        last.user_message_images
+            .extend(live.into_iter().filter_map(|event| match event {
+                SystemNotification::UserMessage { images, .. } => Some(images),
+                SystemNotification::Task { .. } => None,
+            }));
     }
 
     Ok(output)
@@ -514,7 +519,8 @@ fn drain_live_notifications(ctx: &RequestContext) -> Vec<SystemNotification> {
 /// attachments as images (inside the tool result for Anthropic, Bedrock
 /// and OpenAI Responses, in a user message or turn right after the round's
 /// tool results for OpenAI Chat and Gemini). An image that cannot be read
-/// is left out with a warning, and its line says so to the model.
+/// is left out with a warning, and its line says so to the model; the
+/// line's `images` counts only the ones attached.
 async fn load_user_images(
     ctx: &RequestContext,
     notifications: &[SystemNotification],
@@ -524,9 +530,13 @@ async fn load_user_images(
     for notification in notifications {
         let mut value = notification.to_value();
         let mut failed = Vec::new();
+        let mut attached = 0;
         for path in notification.named_images() {
             match prepare_image_file_blocking(path.into()).await {
-                Ok(image) => attachments.push(ImageAttachment::from_prepared(path, &image)),
+                Ok(image) => {
+                    attachments.push(ImageAttachment::from_prepared(path, &image));
+                    attached += 1;
+                }
                 Err(err) => {
                     let plain = format!("Could not attach '{path}' to your message: {err:#}");
                     emit_tool_warning(
@@ -541,6 +551,13 @@ async fn load_user_images(
         }
         if !failed.is_empty() {
             value["images_not_attached"] = json!(failed);
+            if attached == 0 {
+                if let Some(map) = value.as_object_mut() {
+                    map.remove("images");
+                }
+            } else {
+                value["images"] = json!(attached);
+            }
         }
         values.push(value);
     }
@@ -650,6 +667,11 @@ pub struct ToolResult {
     /// messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_images: Vec<String>,
+    /// The images pasted into each of `user_messages`, one list per
+    /// message, whose `[Image #N]` names its Nth: what `.undo` gives back
+    /// to the composer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_message_images: Vec<Vec<String>>,
 }
 
 impl ToolResult {
@@ -662,6 +684,7 @@ impl ToolResult {
             attachments: vec![],
             user_messages: vec![],
             user_images: vec![],
+            user_message_images: vec![],
         }
     }
 
@@ -4097,7 +4120,7 @@ mod tests {
         ctx.notification_queue
             .push(SystemNotification::UserMessage {
                 text: "see [Image #1] and [Image #2]".into(),
-                images: vec![shot.clone(), missing],
+                images: vec![shot.clone(), missing.clone()],
             });
 
         let calls = vec![
@@ -4111,9 +4134,10 @@ mod tests {
         let last = &results[1];
         assert_eq!(last.user_messages, ["see [Image #1] and [Image #2]"]);
         assert_eq!(last.user_images, [shot.as_str()]);
+        assert_eq!(last.user_message_images, [[shot.clone(), missing]]);
         let sources: Vec<&str> = last.attachments.iter().map(|a| a.source.as_str()).collect();
         assert_eq!(sources, [shot.as_str()]);
-        assert_eq!(last.output["system_notifications"][0]["images"], 2);
+        assert_eq!(last.output["system_notifications"][0]["images"], 1);
         let not_attached = last.output["system_notifications"][0]["images_not_attached"]
             .as_array()
             .unwrap();
@@ -4130,6 +4154,31 @@ mod tests {
                 .contains("with images attached to this result"),
             "{}",
             last.output
+        );
+    }
+
+    #[test]
+    fn a_user_message_whose_images_all_fail_claims_none_attached() {
+        let missing = temp_file("-no-user-images-", ".png").display().to_string();
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.notification_queue
+            .push(SystemNotification::UserMessage {
+                text: "see [Image #1]".into(),
+                images: vec![missing],
+            });
+
+        let calls = vec![call("unknown_a", Some("id-1"))];
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+
+        let last = &results[0];
+        assert!(last.attachments.is_empty());
+        assert!(last.user_images.is_empty());
+        let entry = &last.output["system_notifications"][0];
+        assert!(entry.get("images").is_none(), "{}", last.output);
+        assert_eq!(entry["images_not_attached"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            last.output["notification_instruction"],
+            "The user sent a message while you were working; read it before continuing.",
         );
     }
 

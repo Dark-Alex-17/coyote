@@ -91,6 +91,14 @@ fn mid_turn_turn() -> (RequestContext, Harness) {
 /// [`mid_turn_turn`] with `lines` sent mid-way, all taken in one drain:
 /// one cell each, and one tool result carrying them all.
 fn mid_turn_turn_with(lines: &[&str]) -> (RequestContext, Harness) {
+    mid_turn_turn_with_images(lines, Vec::new())
+}
+
+/// [`mid_turn_turn_with`] where each line had the `images` pasted into it.
+fn mid_turn_turn_with_images(
+    lines: &[&str],
+    images: Vec<Vec<String>>,
+) -> (RequestContext, Harness) {
     let mut ctx = chat_ctx();
     let mut session = Session::default();
     session.set_name("temp".to_string());
@@ -127,6 +135,7 @@ fn mid_turn_turn_with(lines: &[&str]) -> (RequestContext, Harness) {
                 }),
             );
             result.user_messages = lines.iter().map(|line| line.to_string()).collect();
+            result.user_message_images = images;
             result
         }],
         "partial reply u5m".to_string(),
@@ -191,6 +200,22 @@ fn two_mid_turn_lines_taken_together_are_one_undo_step() {
         harness.app.set_composer_text("");
     }
     assert!(!ctx.session.as_ref().unwrap().has_user_messages());
+}
+
+/// An image line taken mid-turn comes back from `.undo` with the images
+/// its placeholders name, so the line can be sent again as it was.
+#[test]
+fn an_undo_after_a_mid_turn_image_line_gives_back_its_images() {
+    let (mut ctx, mut harness) = mid_turn_turn_with_images(
+        &["see [Image #1] u5m"],
+        vec![vec!["/tmp/shot-u5m.png".to_string()]],
+    );
+    harness.app.begin_turn(".undo", true);
+    ctx.undo_last_exchange().unwrap();
+    harness.app.end_turn(true, &TurnOutcome::default());
+    harness.app.sync_from_ctx(&mut ctx);
+    assert_eq!(harness.app.composer_text(), "see [Image #1] u5m");
+    assert_eq!(harness.app.pasted_images, ["/tmp/shot-u5m.png"]);
 }
 
 #[test]

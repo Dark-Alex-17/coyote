@@ -1481,6 +1481,7 @@ mod tests {
             attachments: vec![],
             user_messages: vec![],
             user_images: vec![],
+            user_message_images: vec![],
         }
     }
 

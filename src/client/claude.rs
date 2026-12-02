@@ -800,6 +800,7 @@ mod tests {
             attachments: vec![],
             user_messages: vec![],
             user_images: vec![],
+            user_message_images: vec![],
         }
     }
 
@@ -1185,6 +1186,7 @@ mod tests {
             attachments: vec![],
             user_messages: vec![],
             user_images: vec![],
+            user_message_images: vec![],
         };
 
         for sequence in [false, true] {

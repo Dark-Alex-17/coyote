@@ -668,6 +668,9 @@ pub struct RequestContext {
     pub last_continuation_response: Option<String>,
     pub auto_continue_paused: Option<String>,
     pub pending_prefill: Option<String>,
+    /// The images `pending_prefill`'s `[Image #N]` placeholders name. The
+    /// REPL never reads them: only the TUI sends image lines mid-turn.
+    pub pending_prefill_images: Vec<String>,
     pub pending_images: Vec<String>,
     /// Images pasted into the line being edited; `[Image #N]` in that line
     /// refers to entry N - 1.
@@ -764,6 +767,7 @@ impl RequestContext {
             last_continuation_response: None,
             auto_continue_paused: None,
             pending_prefill: None,
+            pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: None,
@@ -862,6 +866,7 @@ impl RequestContext {
             last_continuation_response: None,
             auto_continue_paused: None,
             pending_prefill: None,
+            pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: None,
@@ -993,6 +998,7 @@ impl RequestContext {
             last_continuation_response: None,
             auto_continue_paused: self.auto_continue_paused.clone(),
             pending_prefill: None,
+            pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: self.session_abort.clone(),
@@ -1072,6 +1078,7 @@ impl RequestContext {
             last_continuation_response: None,
             auto_continue_paused: None,
             pending_prefill: None,
+            pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: None,
@@ -2060,13 +2067,14 @@ impl RequestContext {
     }
 
     pub fn undo_last_exchange(&mut self) -> Result<()> {
-        let text = match self.session.as_mut() {
+        let undone = match self.session.as_mut() {
             Some(session) => session.pop_last_exchange(),
             None => bail!("No session"),
         };
-        match text {
-            Some(text) => {
+        match undone {
+            Some((text, images)) => {
                 self.pending_prefill = Some(text);
+                self.pending_prefill_images = images;
                 self.discontinuous_last_message();
                 Ok(())
             }
@@ -8442,6 +8450,7 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             attachments,
             user_messages: _,
             user_images: _,
+            user_message_images: _,
         } = result;
         let thinking = thinking
             .iter()

@@ -9,7 +9,9 @@ use crate::graph::LastRun;
 use crate::hooks::HooksMap;
 use crate::prompt::{PromptAction, PromptRequest, Prompter, ask};
 use crate::render::MarkdownRender;
+use crate::repl::recorded_placeholder_indices;
 use crate::supervisor::notification::{TASK_NOTIFICATION_INSTRUCTION, USER_MESSAGE_EVENT};
+use crate::utils::image_marker;
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
@@ -1733,10 +1735,11 @@ impl Session {
 
     /// Takes back the newest thing the user said and all that followed:
     /// what was sent while the last turn ran when there is some, else the
-    /// last prompt with its reply. Returns what the user had typed.
-    pub fn pop_last_exchange(&mut self) -> Option<String> {
-        if let Some(text) = self.pop_mid_turn_message() {
-            return Some(text);
+    /// last prompt with its reply. Returns what the user had typed and the
+    /// paths of the images its `[Image #N]` placeholders name.
+    pub fn pop_last_exchange(&mut self) -> Option<(String, Vec<String>)> {
+        if let Some(sent) = self.pop_mid_turn_message() {
+            return Some(sent);
         }
         let user_idx = self.messages.iter().rposition(|m| m.role.is_user())?;
         let user_text = self.messages[user_idx].content.as_text()?.to_string();
@@ -1754,7 +1757,7 @@ impl Session {
         }) {
             self.last_run = None;
         }
-        Some(user_text)
+        Some((user_text, Vec::new()))
     }
 
     /// Takes back what the user last sent while the last turn ran (the
@@ -1762,7 +1765,7 @@ impl Session {
     /// the turn keeps its prompt and the tool rounds up to that one, minus
     /// the messages, and closes as an interrupted turn. None when the last
     /// turn took no such message.
-    fn pop_mid_turn_message(&mut self) -> Option<String> {
+    fn pop_mid_turn_message(&mut self) -> Option<(String, Vec<String>)> {
         let user_idx = self.messages.iter().rposition(|m| m.role.is_user())?;
         let (at, result) = self.messages[user_idx + 1..]
             .iter()
@@ -1784,18 +1787,19 @@ impl Session {
         calls.round_starts.retain(|&start| start <= result);
         let result = &mut calls.tool_results[result];
         let sent = std::mem::take(&mut result.user_messages);
+        let images = std::mem::take(&mut result.user_message_images);
         let user_images = std::mem::take(&mut result.user_images).len();
         let kept = result.attachments.len().saturating_sub(user_images);
         result.attachments.truncate(kept);
         drop_mid_turn_messages(&mut result.output, &sent);
-        let text = sent.join("\n");
+        let undone = join_mid_turn_lines(&sent, images);
         self.messages.push(Message::new(
             MessageRole::Assistant,
             MessageContent::Text(TURN_INTERRUPTED_TEXT.to_string()),
         ));
         self.dirty = true;
         self.update_tokens();
-        Some(text)
+        Some(undone)
     }
 
     pub fn echo_messages(&self, input: &Input) -> String {
@@ -1881,6 +1885,32 @@ fn drop_mid_turn_messages(output: &mut Value, sent: &[String]) {
             json!(TASK_NOTIFICATION_INSTRUCTION),
         );
     }
+}
+
+/// Joins the lines one tool result handed over into one composer line.
+/// Each line's `[Image #N]` names its own Nth image, so a later line's
+/// placeholders are renumbered past the images of the lines before it.
+fn join_mid_turn_lines(lines: &[String], images: Vec<Vec<String>>) -> (String, Vec<String>) {
+    let mut images = images.into_iter();
+    let mut joined_images = Vec::new();
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            let own = images.next().unwrap_or_default();
+            let offset = joined_images.len();
+            let mut text = String::with_capacity(line.len());
+            let mut copied = 0;
+            for (span, index) in recorded_placeholder_indices(line, own.len()) {
+                text.push_str(&line[copied..span.start]);
+                text.push_str(&image_marker(offset + index + 1));
+                copied = span.end;
+            }
+            text.push_str(&line[copied..]);
+            joined_images.extend(own);
+            text
+        })
+        .collect();
+    (texts.join("\n"), joined_images)
 }
 
 impl RoleLike for Session {
@@ -2705,7 +2735,7 @@ last_run:
         assert_eq!(stored.content.to_text(), "run");
         session.set_last_run(Some(sample_last_run(&prompt)));
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert_eq!(session.last_run(), None);
         assert!(!session.has_user_messages());
     }
@@ -2723,6 +2753,10 @@ last_run:
 
     fn mid_turn(text: &str) -> Value {
         json!({"event": USER_MESSAGE_EVENT, "text": text})
+    }
+
+    fn undo_text(session: &mut Session) -> Option<String> {
+        session.pop_last_exchange().map(|(text, _)| text)
     }
 
     /// `round` carrying `texts` the way the tool loop records the user's
@@ -2769,7 +2803,7 @@ last_run:
             .push(text(MessageRole::Assistant, "done with tests"));
 
         assert_eq!(
-            session.pop_last_exchange().as_deref(),
+            undo_text(&mut session).as_deref(),
             Some("and the tests too")
         );
         let [user, tool, closing] = &session.messages[..] else {
@@ -2799,7 +2833,7 @@ last_run:
         assert_eq!(closing.content.to_text(), TURN_INTERRUPTED_TEXT);
         assert!(session.dirty());
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("first prompt"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("first prompt"));
         assert!(session.messages.is_empty());
     }
 
@@ -2828,7 +2862,7 @@ last_run:
             .messages
             .push(text(MessageRole::Assistant, "stopped"));
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("stop there"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("stop there"));
         let MessageContent::ToolCalls(calls) = &session.messages[1].content else {
             panic!("{:?}", session.messages);
         };
@@ -2855,6 +2889,7 @@ last_run:
         );
         result.attachments = vec![image("mcp:browser"), image("/tmp/shot.png")];
         result.user_images = vec!["/tmp/shot.png".to_string()];
+        result.user_message_images = vec![vec!["/tmp/shot.png".to_string()]];
         let mut session = Session::default();
         session.messages.push(text(MessageRole::User, "go"));
         session.messages.push(Message::new(
@@ -2863,8 +2898,11 @@ last_run:
         ));
 
         assert_eq!(
-            session.pop_last_exchange().as_deref(),
-            Some("see [Image #1]")
+            session.pop_last_exchange(),
+            Some((
+                "see [Image #1]".to_string(),
+                vec!["/tmp/shot.png".to_string()]
+            ))
         );
         let MessageContent::ToolCalls(calls) = &session.messages[1].content else {
             panic!("{:?}", session.messages);
@@ -2872,7 +2910,33 @@ last_run:
         let result = &calls.tool_results[0];
         assert_eq!(result.attachments, [image("mcp:browser")]);
         assert!(result.user_images.is_empty());
+        assert!(result.user_message_images.is_empty());
         assert_eq!(result.output, json!({"output": "ok"}));
+    }
+
+    /// Two image lines handed over together come back as one line whose
+    /// placeholders name the joined images.
+    #[test]
+    fn undoing_two_mid_turn_image_lines_renumbers_the_second_lines_images() {
+        let mut result = round_with(
+            "read",
+            json!("ok"),
+            &["see [Image #1]", "and [Image #2] then [Image #1]"],
+        );
+        result.user_message_images = vec![
+            vec!["/tmp/a.png".to_string()],
+            vec!["/tmp/b.png".to_string(), "/tmp/c.png".to_string()],
+        ];
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        ));
+
+        let (text, images) = session.pop_last_exchange().unwrap();
+        assert_eq!(text, "see [Image #1]\nand [Image #3] then [Image #2]");
+        assert_eq!(images, ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"]);
     }
 
     /// A tool whose output looks like a mid-turn message is not one: the
@@ -2896,7 +2960,7 @@ last_run:
             .messages
             .push(text(MessageRole::Assistant, "fetched"));
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("go"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("go"));
         assert!(session.messages.is_empty());
     }
 
@@ -2925,10 +2989,10 @@ last_run:
         let chat = Input::from_str(&ctx, "chat", None).unwrap();
         session.add_message(&chat, "reply").unwrap();
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("chat"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("chat"));
         assert!(session.last_run().is_some());
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert_eq!(session.last_run(), None);
     }
 
@@ -2944,10 +3008,10 @@ last_run:
 
         // Same text as the run, but the exchange was added after the run was
         // recorded, so the length condition must keep the run.
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert!(session.last_run().is_some());
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert_eq!(session.last_run(), None);
     }
 
@@ -2969,7 +3033,7 @@ last_run:
         let chat = Input::from_str(&ctx, "chat", None).unwrap();
         session.add_message(&chat, "reply").unwrap();
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("chat"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("chat"));
         assert!(
             session.messages.len() < 4,
             "the length condition alone must not clear the run"

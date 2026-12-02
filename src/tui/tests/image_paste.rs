@@ -642,3 +642,23 @@ fn a_prefill_replacing_the_draft_forgets_the_pasted_images() {
         Some(Command::Submit("edited line".to_string(), Vec::new()))
     );
 }
+
+#[test]
+fn an_undone_image_line_comes_back_with_its_images() {
+    let mut ctx = chat_ctx();
+    let mut harness = Harness::for_ctx(&ctx);
+    paste_image(&mut harness, "shot.png");
+    ctx.pending_prefill = Some("look at [Image #1]".to_string());
+    ctx.pending_prefill_images = vec!["/tmp/undone.png".to_string()];
+    harness.app.sync_from_ctx(&mut ctx);
+    assert_eq!(harness.app.composer_text(), "look at [Image #1]");
+    assert_eq!(harness.app.pasted_images, ["/tmp/undone.png"]);
+    assert!(ctx.pending_prefill_images.is_empty());
+    assert_eq!(
+        harness.press(KeyCode::Enter),
+        Some(Command::Submit(
+            "look at [Image #1]".to_string(),
+            vec!["/tmp/undone.png".to_string()]
+        ))
+    );
+}

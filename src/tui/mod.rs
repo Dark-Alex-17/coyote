@@ -870,6 +870,7 @@ impl App {
         if let Some(text) = ctx.pending_prefill.take() {
             self.set_composer_text(&text);
             self.forget_pasted_images();
+            self.pasted_images = std::mem::take(&mut ctx.pending_prefill_images);
         }
         self.todo
             .set(ctx.todo_list.goal.clone(), ctx.todo_list.todos.clone());
