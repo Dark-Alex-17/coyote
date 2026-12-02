@@ -77,8 +77,10 @@ before its first review of the finished work, and cuts what slipped through.
 2. Read every comment the diff adds or rewrites (code, doc, YAML and script comments) beside the
    code it sits on, and decide one of three outcomes against the rule above:
    - **keep**: it earns its keep, or it matches a register or declared policy the repo has;
-   - **cut**: it restates easily read code, repeats a name or a signature, or narrates the plan or
-     the implementation steps;
+   - **cut**: it restates easily read code, repeats a name or a signature, narrates the plan or
+     the implementation steps, restates what a called module or function already does or
+     documents, or explains a failure the code already reports loudly (an error it raises, a
+     non-zero exit, a fault the caller is shown);
    - **reduce**: one sentence of real context is buried in narration; keep that sentence.
 3. This is a judgement pass, not a pattern match: no grep result decides an outcome, because only a
    reading of the code shows whether a comment tells the reader something new.

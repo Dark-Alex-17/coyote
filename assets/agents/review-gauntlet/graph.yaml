@@ -466,6 +466,13 @@ nodes:
       Plan / acceptance-criteria context (may be empty):
       {{plan_context}}
 
+      A factual premise in the plan, brief or PR description about how the
+      code is deployed or used (for example that nothing consumes it, or that
+      it is safe to restart at any time) is a claim to verify against the
+      repo's deployment configuration, not a settled decision. A premise the
+      production or staging configuration contradicts is a critical finding
+      that cites the config file and line.
+
       {{extra_context}}
 
       {{bookkeeping_note}}
@@ -504,6 +511,13 @@ nodes:
       The spec / plan / acceptance criteria it must satisfy:
       {{plan_context}}
 
+      A criterion or premise that states a fact about how the code is
+      deployed or used (for example that nothing consumes it, or that it is
+      safe to restart at any time) is a claim to verify against the repo's
+      deployment configuration, not a settled decision. One the production or
+      staging configuration contradicts does not hold: that is a complaint,
+      citing the config file and line.
+
       Verification commands arrive as a structured input (the verification_commands variable), not in this prompt.
 
       {{extra_context}}
@@ -528,6 +542,13 @@ nodes:
       Security review of the code changes in {{project_dir}} (diff: {{diff_spec}}).
 
       Security posture: {{security_posture}}.
+
+      A factual premise in the context below about how the code is deployed
+      or used (for example that nothing consumes it, or that it is safe to
+      restart at any time) is a claim to verify against the repo's deployment
+      configuration, not a settled decision. A premise the production or
+      staging configuration contradicts is a critical finding that cites the
+      config file and line.
 
       {{extra_context}}
 

@@ -32,6 +32,8 @@ You are given:
 <!-- end -->
 3. **Deployment context** (optional but valuable) — what the code is for, who can reach it,
    whether it will be deployed/shared. Use it to calibrate severity; never to skip the review.
+   Factual claims in it (who can reach the code, what consumes it) are premises to verify against
+   the repo's deployment configuration before calibrating on them.
 
 ## Workflow
 

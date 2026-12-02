@@ -112,6 +112,7 @@ These are review findings that only surface in a diff context, not in a whole-fi
 
 - **Removed guards, checks, and validations** — for EVERY removed guard/branch/validation/limit, name where that responsibility now lives ("moved to X at path:line") or flag it as a regression risk. Deleted code had a reason; "nothing now does what the deleted code did" is a 🟡 finding by default, and 🔴 when the guard protected money, auth, or data integrity. Reviews fixate on added lines — the removed lines are where incidents come from.
 - **The "dog that didn't bark"** — what's obvious by its ABSENCE? A new field with no migration, a new error path with no test, a public API change with no changelog, a new config option with no documentation. Flag these as missing pieces, not as things to add later.
+- **Removed patterns still taught** -- when the diff removes or replaces a pattern (a config key, a dependency or ordering mechanism, a call or file convention), search the repo's scaffolds, templates, skills, prompts, examples and docs for anything that still teaches or generates it. Each one left behind is a finding naming its file:line, because the next change copied from it brings the pattern back.
 
 #### Introduced artifacts
 
@@ -202,6 +203,13 @@ These are review findings that only surface in a diff context, not in a whole-fi
   or renamed → that is itself the finding. This is the in-repo twin of the pinned-dependency
   check below; the design pass's "parallel twins kept in sync by a comment" flags the
   coupling as a smell — this bullet checks whether the claim is TRUE.
+- **Premises in the brief** -- a factual premise in the plan, brief or PR description about
+  how the code is deployed or used (nothing consumes it, it is safe to restart at any time) is
+  a claim to verify, not a settled decision. Check it against the repo's deployment
+  configuration: whatever the repo uses to deploy and run the code (environment overlays,
+  service and job definitions, schedules, infrastructure files). A premise you cannot verify
+  is reported as unverified, never assumed. A premise the production or staging configuration
+  contradicts is critical, citing the config file and line.
 - **Dependency-behaviour claims in comments** — an added comment asserts how a third-party
   library or service behaves ("X always/never sets Y", "the API returns Z when …"). Open the
   PINNED dependency (module cache, vendor dir, lockfile version) and cite the line that proves
@@ -421,9 +429,12 @@ calls the reviewer makes.
   constraint such as a spec clause or an upstream bug), documents behaviour used elsewhere in the
   codebase that is not visible here, or gives the reason for a choice (why this approach over the
   obvious one, in a sentence beside the code it explains). It fails when it
-  restates what easily read code already says, repeats a name or a signature, or narrates the
-  plan or the implementation ("now we handle the retry case", "this round adds"). The repo's own
-  standards come first: a comment matching a comment-heavy register or a declared policy passes.
+  restates what easily read code already says, repeats a name or a signature, narrates the
+  plan or the implementation ("now we handle the retry case", "this round adds"), restates
+  what a called module or function already does or documents, or explains a failure the code
+  already reports loudly (an error it raises, a non-zero exit, a fault the caller is shown).
+  The repo's own standards come first: a comment matching a comment-heavy register or a
+  declared policy passes.
   Only reading decides; never flag a comment for its shape alone.
   Title each finding `Comment hygiene: <file:line>` and give the fix as `cut` or
   `reduce to: <the sentence worth keeping>`; several in one file may share one finding that
