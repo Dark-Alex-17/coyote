@@ -482,6 +482,11 @@ with a lane table, blockers, attention items, and every lane's full report.
 <!-- end -->
 - `GAUNTLET: PASS` with a "Human attention required" section: finish the work and carry those
   items into your final report verbatim.
+- `GAUNTLET_DEGRADED: <lane> (<sub-lanes>)` (under the `GAUNTLET:` line, after
+  `GAUNTLET_REVIEW_INCOMPLETE:` when both appear) means that lane's review ran without the named
+  sub-lanes. A PASS carrying it is a degraded pass, not a clean one: finish the work, carry the
+  line verbatim into your final report (and the PR body when you author one), and never call the
+  review clean. It is not a code finding and not a review fault; it changes no BLOCKED handling.
 - The reviewer sections below remain authoritative for HANDLING each lane's findings, and are the
   spawn fallback when `review-gauntlet` is not installed.
 

@@ -1519,6 +1519,137 @@ fn gauntlet_reply_interpolates_the_degraded_line() {
     );
 }
 
+/// The reply's first lines as a caller reads them: the verdict alone on line
+/// one, the incomplete line directly under it, then the degraded line.
+#[test]
+fn gauntlet_reply_orders_the_machine_lines() {
+    let doc = agent_doc("review-gauntlet/graph.yaml");
+    let template = doc["nodes"]["done"]["output"].as_str().unwrap();
+    let render = |verdict: &str, incomplete: &str| {
+        template
+            .replace("{{gauntlet_verdict}}", verdict)
+            .replace("{{gauntlet_incomplete_line}}", incomplete)
+            .replace(
+                "{{gauntlet_degraded_line}}",
+                "\nGAUNTLET_DEGRADED: code-review (org-context)",
+            )
+            .replace("{{gauntlet_report}}", "report")
+    };
+    let blocked = render("BLOCKED", "\nGAUNTLET_REVIEW_INCOMPLETE: probe");
+    assert_eq!(
+        blocked.lines().take(3).collect::<Vec<_>>(),
+        [
+            "GAUNTLET: BLOCKED",
+            "GAUNTLET_REVIEW_INCOMPLETE: probe",
+            "GAUNTLET_DEGRADED: code-review (org-context)"
+        ],
+        "{blocked}"
+    );
+    let pass = render("PASS", "");
+    assert_eq!(
+        pass.lines().take(2).collect::<Vec<_>>(),
+        [
+            "GAUNTLET: PASS",
+            "GAUNTLET_DEGRADED: code-review (org-context)"
+        ],
+        "{pass}"
+    );
+}
+
+const DEGRADED_MERGE_READY: &str = "**Verdict: MERGE-READY**\nDegraded lanes: org-context -- faulted; their context is missing from this review";
+
+/// An incomplete lane blocks as before, and a degraded code-review report on
+/// the same run still reaches the caller as its own line.
+#[test]
+fn incomplete_and_degraded_lanes_both_reach_the_reply() {
+    if !python_available() {
+        return;
+    }
+    let out = run_script(
+        "review-gauntlet/scripts/verdict_gate.py",
+        &json!({
+            "code_review_results": [DEGRADED_MERGE_READY],
+            "adversary_results": [],
+            "security_results": [],
+            "probe_results": [],
+            "review_incomplete": ["probe"]
+        }),
+    );
+    assert_eq!(out["gauntlet_verdict"], "BLOCKED", "{out}");
+    assert_eq!(
+        out["gauntlet_incomplete_line"], "\nGAUNTLET_REVIEW_INCOMPLETE: probe",
+        "{out}"
+    );
+    assert_eq!(
+        out["gauntlet_degraded_line"], "\nGAUNTLET_DEGRADED: code-review (org-context)",
+        "{out}"
+    );
+}
+
+/// The round record never shows a degraded code-review lane as green, so a
+/// later re-review cannot settle it.
+#[test]
+fn a_degraded_lane_is_recorded_not_green() {
+    if !python_available() || which::which("git").is_err() {
+        return;
+    }
+    let dir = temp_dir("degraded-round");
+    let repo = dir.0.join("repo");
+    let cache = dir.0.join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let out = run_script_env(
+        "review-gauntlet/scripts/verdict_gate.py",
+        &json!({
+            "project_dir": repo.to_string_lossy(),
+            "code_review_results": [DEGRADED_MERGE_READY],
+            "adversary_results": [],
+            "security_results": [],
+            "probe_results": []
+        }),
+        &[("COYOTE_CACHE_DIR", cache.to_str().unwrap())],
+    );
+    assert_eq!(out["gauntlet_verdict"], "PASS", "{out}");
+    let repos: Vec<PathBuf> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(repos.len(), 1, "{repos:?}");
+    let record_path = repos[0]
+        .join("gauntlet-rounds")
+        .join(format!("{head}.json"));
+    let record: Value = serde_json::from_str(&fs::read_to_string(record_path).unwrap()).unwrap();
+    let lane = record["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["lane"] == "code-review")
+        .unwrap_or_else(|| panic!("{record}"));
+    assert_eq!(lane["verdict"], "DEGRADED", "{record}");
+    assert_eq!(lane["green"], false, "{record}");
+}
+
+/// Both callers read a degraded line as a degraded pass, never a clean one.
+#[test]
+fn callers_never_read_a_degraded_pass_as_clean() {
+    for rel in ["sisyphus/instructions.md", "architect/instructions.md"] {
+        let text = fs::read_to_string(manifest().join("assets/agents").join(rel))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for needle in [
+            "`GAUNTLET_DEGRADED: <lane> (<sub-lanes>)`",
+            "is a degraded pass, not a clean one",
+            "never call the review clean",
+        ] {
+            assert!(text.contains(needle), "{rel} lacks {needle:?}");
+        }
+    }
+}
+
 /// A git repository with a base commit and a head commit, the shape a PR
 /// review checks out: `internal/plan.go` grows from 30 to 38 lines with line 5
 /// changed, and the head adds generated files of every recognised kind.

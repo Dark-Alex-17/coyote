@@ -522,9 +522,14 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
      fixed ports) — the probe lane owns end-to-end runs and WILL collide with them in
      parallel; keep verification to generate/lint/build/unit/integration commands.
 
-     It returns `GAUNTLET: PASS/BLOCKED`. On BLOCKED with real review findings apply the same
-     fix-and-rerun rules as below (resume the SAME Sisyphus session with the findings verbatim,
-     then a FRESH gauntlet run). A BLOCKED whose only blockers are review faults (`PIPELINE-FAULT`
+     It returns `GAUNTLET: PASS/BLOCKED`. A `GAUNTLET_DEGRADED: <lane> (<sub-lanes>)` line under
+     it (after `GAUNTLET_REVIEW_INCOMPLETE:` when both appear) means that lane ran without the
+     named sub-lanes: a PASS carrying it is a degraded pass, not a clean one, so finish, carry
+     the line verbatim into your final report and any PR body, and never call the review clean;
+     it is not a finding or a review fault and changes no BLOCKED handling. On BLOCKED with real
+     review findings apply the same fix-and-rerun rules as below (resume the SAME Sisyphus session
+     with the findings verbatim, then a FRESH gauntlet run). A BLOCKED whose only blockers are
+     review faults (`PIPELINE-FAULT`
      / `review incomplete` entries) is NOT a code failure. A `GAUNTLET_REVIEW_INCOMPLETE: <lane>[,
      <lane>]` line directly under `GAUNTLET: BLOCKED` means the review could NOT be completed: the
      named lanes still faulted after 3 attempts, or the gauntlet pipeline itself faulted
