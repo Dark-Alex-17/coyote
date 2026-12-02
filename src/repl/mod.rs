@@ -2282,15 +2282,24 @@ fn dump_repl_help(prefix: CommandPrefix) {
 }
 
 pub(crate) fn repl_help_text(prefix: CommandPrefix) -> String {
+    help_text_for(prefix, crate::tui::active())
+}
+
+/// The help text, with the TUI-only guidance when `tui` is set.
+fn help_text_for(prefix: CommandPrefix, tui: bool) -> String {
     let head = REPL_COMMANDS
         .iter()
         .map(|cmd| format!("{:<24} {}", cmd.name, cmd.description))
         .collect::<Vec<String>>()
         .join("\n");
+    let suspend = if tui {
+        "\nFor an interactive program in the TUI, press Ctrl+Z to suspend to your shell."
+    } else {
+        ""
+    };
     let text = format!(
         r###"{head}
-{:<24} Run a shell command (output below; Ctrl+C interrupts)
-For an interactive program in the TUI, press Ctrl+Z to suspend to your shell.
+{:<24} Run a shell command (Ctrl+C interrupts; in the TUI the output shows in the transcript){suspend}
 
 Custom commands (macros): macros are coyote's custom commands. An enabled
 macro <name> runs top-level as .<name> [args...], equivalent to ".macro <name>".
@@ -8679,6 +8688,25 @@ local_hello() {\n\
         assert!(help.contains(r#""/macro <name>""#), "{help}");
         assert!(help.contains(r#""/list macros""#), "{help}");
         assert!(help.contains(r#""/redraw""#), "{help}");
+        assert!(
+            help.lines().any(|line| line.starts_with("!<command> ")
+                && line.ends_with(
+                    " Run a shell command (Ctrl+C interrupts; in the TUI the output shows in the transcript)"
+                )),
+            "{help}"
+        );
+        let suspend = "press Ctrl+Z to suspend to your shell";
+        assert!(
+            !help_text_for(CommandPrefix::Slash, false).contains(suspend),
+            "{help}"
+        );
+        let tui_help = help_text_for(CommandPrefix::Slash, true);
+        assert!(
+            tui_help
+                .lines()
+                .any(|line| line == format!("For an interactive program in the TUI, {suspend}.")),
+            "{tui_help}"
+        );
     }
 
     fn slash_ctx() -> RequestContext {
