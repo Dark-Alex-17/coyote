@@ -236,6 +236,7 @@ nodes:
           has_major_deviation,
           deviation_summary,
         ]
+    max_attempts: 2
     state_updates:
       orient_failure: '{{output}}'
     fallback: note_llm_fault

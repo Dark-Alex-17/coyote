@@ -26857,6 +26857,49 @@ mod tests {
         );
     }
 
+    /// The client does not retry a 429 or 5xx, so an llm node at the default
+    /// of 1 attempt dies on one transient provider error. Every llm node of
+    /// these graphs retries once, except the ones a replay from turn 0 is
+    /// unsafe for: they write files (or, for coder's self_review, may run
+    /// any command) on the tree a dead attempt already touched.
+    #[test]
+    fn bundled_graph_llm_nodes_retry_once_except_the_side_effecting_ones() {
+        use crate::graph::NodeType;
+
+        const ONE_SHOT: [&str; 4] = [
+            "coder/implement",
+            "coder/self_review",
+            "step-runner/edge_case_sweep",
+            "step-runner/write_handoff",
+        ];
+        let mut seen = Vec::new();
+        for name in ["coder", "deep-research", "step-runner"] {
+            let graph = load_bundled_graph(name);
+            for (id, node) in &graph.nodes {
+                let NodeType::Llm(llm) = &node.node_type else {
+                    continue;
+                };
+                let label = format!("{name}/{id}");
+                let expected = if ONE_SHOT.contains(&label.as_str()) {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(
+                    llm.max_attempts, expected,
+                    "{label} must have max_attempts {expected}"
+                );
+                seen.push(label);
+            }
+        }
+        for label in ONE_SHOT {
+            assert!(
+                seen.iter().any(|s| s == label),
+                "{label} is no longer an llm node; drop it from the one-shot list"
+            );
+        }
+    }
+
     /// An llm/agent node without a fallback sinks its whole map or graph
     /// when the model dies after retries. Every such node in the bundled
     /// graphs currently declares one; any future exemption must be listed

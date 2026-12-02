@@ -220,6 +220,7 @@ nodes:
     tools: [ast_grep, fs_cat, fs_ls, fs_grep, fs_glob]
     max_iterations: 60
     timeout: 1200
+    max_attempts: 2
     output_schema:
       type: object
       properties:
@@ -589,6 +590,7 @@ nodes:
     tools: [fs_cat, fs_ls, fs_grep, fs_glob, ast_grep]
     max_iterations: 30
     timeout: 600
+    max_attempts: 2
     output_schema:
       type: object
       properties:
