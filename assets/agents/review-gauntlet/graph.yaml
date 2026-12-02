@@ -169,6 +169,7 @@ initial_state:
   gauntlet_verdict: ''
   gauntlet_report: ''
   gauntlet_incomplete_line: ''
+  gauntlet_degraded_line: ''
 
 start: parse
 
@@ -601,6 +602,6 @@ nodes:
     id: done
     type: end
     output: |
-      GAUNTLET: {{gauntlet_verdict}}{{gauntlet_incomplete_line}}
+      GAUNTLET: {{gauntlet_verdict}}{{gauntlet_incomplete_line}}{{gauntlet_degraded_line}}
 
       {{gauntlet_report}}
