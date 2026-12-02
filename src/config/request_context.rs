@@ -23860,10 +23860,9 @@ mod tests {
         let _guard = HelperConfigDirGuard::new();
         Agent::install_builtin_agents(InstallMode::Skip).unwrap();
 
-        const VARIABLES_FORM: &str =
-            "--variables {\"verification_commands\": \"[\\\"cargo test --all\\\"";
+        const VARIABLES_FORM: &str = "--variables {\"verification_commands\": \"[\\\"";
         const EXAMPLE_CUE: &str =
-            "only an EXAMPLE: replace them with THIS project's exact build/test/lint commands";
+            "the cargo commands above are only an EXAMPLE: list THIS project's";
         for name in ["architect", "sisyphus"] {
             // The spawn templates live in instructions.md since the
             // dynamic-instructions split; config.yaml keeps only the stub.
