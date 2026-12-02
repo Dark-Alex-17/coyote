@@ -114,7 +114,7 @@ pub fn run_command<T: AsRef<OsStr>>(
 /// exit code. Its stdout and stderr share one pipe of its own, so the two
 /// stay in order. Once the shell has exited and the pipe is closed, or
 /// `EXIT_SETTLE` after the exit when a background child keeps it open,
-/// the text (cut at `CAPTURE_LIMIT`, with a note of what was dropped)
+/// the text (cut at `SHELL_CAPTURE_LIMIT`, with a note of what was dropped)
 /// goes to this process's stdout in one write, which during a TUI turn
 /// lands it in the turn's cell as a single block. An abort writes what
 /// was read so far the same way and fails with "Aborted.".
@@ -136,6 +136,16 @@ pub async fn run_shell_captured(cmd: &str, abort_signal: &AbortSignal) -> Result
 /// How long a shell line's output may keep arriving after the shell
 /// exits; past it a background child still holding the pipe is cut off.
 const EXIT_SETTLE: Duration = Duration::from_millis(100);
+
+/// How much of a shell line's output is kept. It stays well under the
+/// TUI turn capture's own cap so that the text, the dropped-bytes note and
+/// the `[exit N]` line after it always reach the cell whole.
+pub(crate) const SHELL_CAPTURE_LIMIT: usize = 512 * 1024;
+
+/// Room left under the turn capture's cap for what follows the kept text.
+const SHELL_NOTE_MARGIN: usize = 4 * 1024;
+
+const _: () = assert!(SHELL_CAPTURE_LIMIT + SHELL_NOTE_MARGIN <= crate::tui::CAPTURE_LIMIT);
 
 /// The work of `run_shell_captured`: the exit code, or `None` on an
 /// abort, with the text read by then. The shell is reaped, and its group
@@ -198,7 +208,7 @@ async fn settle_reader(eof_rx: tokio::sync::oneshot::Receiver<io::Result<()>>) {
 }
 
 /// What a shell line's reader has kept so far, and how many bytes past
-/// `CAPTURE_LIMIT` it has dropped.
+/// `SHELL_CAPTURE_LIMIT` it has dropped.
 #[derive(Default)]
 struct Capture {
     kept: Vec<u8>,
@@ -206,7 +216,7 @@ struct Capture {
 }
 
 /// Reads `reader` to EOF into `capture`, keeping the first
-/// `CAPTURE_LIMIT` bytes and counting the rest.
+/// `SHELL_CAPTURE_LIMIT` bytes and counting the rest.
 fn read_capped(mut reader: impl io::Read, capture: &Mutex<Capture>) -> io::Result<()> {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
@@ -217,7 +227,7 @@ fn read_capped(mut reader: impl io::Read, capture: &Mutex<Capture>) -> io::Resul
             Err(err) => return Err(err),
         };
         let mut capture = capture.lock().unwrap_or_else(|p| p.into_inner());
-        let room = crate::tui::CAPTURE_LIMIT.saturating_sub(capture.kept.len());
+        let room = SHELL_CAPTURE_LIMIT.saturating_sub(capture.kept.len());
         let keep = n.min(room);
         capture.kept.extend_from_slice(&chunk[..keep]);
         capture.dropped += n - keep;
@@ -804,6 +814,30 @@ mod tests {
         .unwrap();
         assert_eq!(status, Some(0));
         assert_eq!(String::from_utf8_lossy(&text), "started\n");
+    }
+
+    /// Output past `SHELL_CAPTURE_LIMIT` is cut there and noted once,
+    /// with the count of bytes that did not fit.
+    #[tokio::test]
+    async fn a_shell_line_past_the_limit_is_cut_with_one_dropped_note() {
+        if !posix_shell() {
+            return;
+        }
+        let total = SHELL_CAPTURE_LIMIT + 1000;
+        let line = format!("head -c {total} /dev/zero | tr '\\0' a");
+        let (status, text) = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_shell_collected(&line, &create_abort_signal()),
+        )
+        .await
+        .expect("the shell line did not finish")
+        .unwrap();
+        assert_eq!(status, Some(0));
+        let text = String::from_utf8_lossy(&text);
+        let note = format!("\n... {} bytes dropped\n", total - SHELL_CAPTURE_LIMIT);
+        assert_eq!(text.matches("bytes dropped").count(), 1);
+        assert_eq!(text.get(SHELL_CAPTURE_LIMIT..), Some(note.as_str()));
+        assert!(text[..SHELL_CAPTURE_LIMIT].bytes().all(|b| b == b'a'));
     }
 
     /// An aborted shell line hands back what it printed before the abort.
