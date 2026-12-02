@@ -421,7 +421,7 @@ impl App {
             };
             *output = outcome.captured.clone();
             *opened = turn.requested;
-            if is_shell_line(name) && !output.is_empty() {
+            if is_shell_line(name) && !output.trim().is_empty() {
                 *fold = Some(true);
             }
             // A command that failed before asking the model changed

@@ -580,6 +580,14 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
         // so the capture may hold more than the command printed.
         assert!(output.contains("bang-first\nbang-second\n"), "{output:?}");
         assert_eq!(*fold, Some(true));
+        // The cell paints at most the last TOOL_OUTPUT_TAIL lines, under
+        // a note row once there are more.
+        let output_lines = output.trim_end().lines().count();
+        let cell_rows = if output_lines > TOOL_OUTPUT_TAIL {
+            TOOL_OUTPUT_TAIL + 1
+        } else {
+            output_lines
+        };
         harness.resize(200, 60);
         let rendered = harness.draw();
         let rows: Vec<&str> = rendered
@@ -591,10 +599,44 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
             .position(|row| row.ends_with(&format!("> {line}")))
             .unwrap_or_else(|| panic!("no echo row:\n{rendered}"));
         assert!(
-            rows[echo + 1..]
+            rows[echo + 1..echo + 1 + cell_rows]
                 .windows(2)
                 .any(|pair| pair == ["bang-first", "bang-second"]),
             "{rendered}"
+        );
+    });
+}
+
+/// A `!` line that prints nothing leaves no fold arrow on its row.
+#[test]
+#[serial]
+fn a_silent_bang_line_is_not_foldable() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-bang-silent");
+        let _tui_on = OwnerGuard::tui_for_test();
+        let mut ctx = chat_ctx();
+        let (tx, mut rx) = seat_tui(&mut ctx);
+        let mut harness = Harness::for_ctx(&ctx);
+        harness.app.begin_turn("!true", true);
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), "!true".to_string(), tx)
+            .await
+            .unwrap();
+        while let Ok(msg) = rx.try_recv() {
+            harness.app.handle_msg(msg);
+        }
+        assert_eq!(outcome.error, None);
+        harness.app.end_turn(true, &outcome);
+
+        let Some(Cell::Command { output, fold, .. }) = harness.app.transcript.cells().last() else {
+            panic!("the `!` turn left no Command cell");
+        };
+        // The line prints nothing, but the turn still captures the newline
+        // the dispatch ends on; under a shared-process runner another
+        // test's result line may land in the capture too, and folds.
+        assert_eq!(
+            *fold,
+            (!output.trim().is_empty()).then_some(true),
+            "{output:?}"
         );
     });
 }
