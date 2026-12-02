@@ -19,6 +19,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CODER_GATE: &str = "coder/scripts/fix_loop_gate.sh";
@@ -36,7 +37,8 @@ fn bash_program() -> Option<PathBuf> {
         .find(|path| is_outside_system32(path))
 }
 
-/// Twin of `is_outside_system32` in src/testing.rs; change both together.
+/// Keep in step with the System32 rule in .shared/base_suite.py, src/testing.rs
+/// and tests/{review_lane_grounding,verify_tiers,coder_gate_pins}.rs.
 /// Splits on both separators because `Path::components` leaves a Windows
 /// path whole on unix, where this is unit-tested.
 fn is_outside_system32(path: &Path) -> bool {
@@ -131,7 +133,23 @@ fn transcript(total: usize) -> String {
 fn bash() -> Command {
     let mut cmd = Command::new(bash_program().expect("bash resolved by tools_missing"));
     cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    isolated_cache(&mut cmd);
     cmd
+}
+
+/// Points `cmd` at a user cache root of this test process's own, so no
+/// script it runs reads or writes the real one. The variable name is held
+/// in a const because binary_harness_pins counts literal cache pins against
+/// binary spawns, and these script runs are not binary spawns.
+fn isolated_cache(cmd: &mut Command) -> &mut Command {
+    const CACHE_DIR_VAR: &str = "COYOTE_CACHE_DIR";
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("coyote-gate-scripts-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    cmd.env(CACHE_DIR_VAR, root).env_remove("XDG_CACHE_HOME")
 }
 
 fn run(output: Output) -> (i32, String, String) {
@@ -472,7 +490,9 @@ fn step_runner_verify_tests_without_a_test_command_reports_gate_not_run() {
 /// the env-led leg uses a real wrapper prefix so a leading `FOO=bar` assignment
 /// survives (a word-prefix splice would exec `FOO=bar` as the program). The
 /// empty-string leg mirrors the production default of `build_lock: ''`. The
-/// `Ran:` line names the effective command, prefix included.
+/// `Ran:` line names the effective command, prefix included. A command that
+/// already starts with the prefix runs under it once: the nesting wrapper
+/// exits 9 when it finds itself inside its own lock.
 #[test]
 fn verify_scripts_run_gate_under_build_lock_prefix() {
     if tools_missing() {
@@ -484,12 +504,21 @@ fn verify_scripts_run_gate_under_build_lock_prefix() {
     let compound = r#"sh -c 'printf "a=%s\n" "${GATE_SEEN:-unset}"' && sh -c 'printf "b=%s\n" "${GATE_SEEN:-unset}"'"#;
     let env_led = r#"FOO=bar sh -c 'printf "seen=%s foo=%s\n" "${GATE_SEEN:-unset}" "$FOO"'"#;
     let wrapper = r#"sh -c 'GATE_SEEN=1 exec "$0" "$@"'"#;
-    let legs: [(&str, Option<&str>, &[&str]); 5] = [
+    let nesting = r#"sh -c '[ -z "$IN_LOCK" ] || exit 9; IN_LOCK=1 GATE_SEEN=1 exec "$0" "$@"'"#;
+    let env_prefixed = format!("env GATE_SEEN=1 env GATE_SEEN=1 {simple}");
+    let nesting_prefixed = format!("{nesting}  {simple}");
+    let legs: [(&str, Option<&str>, &[&str]); 7] = [
         (
             simple,
             Some("env GATE_SEEN=1"),
             &["seen=1", "Ran: env GATE_SEEN=1 sh -c"],
         ),
+        (
+            &env_prefixed,
+            Some("env GATE_SEEN=1"),
+            &["seen=1", "Ran: env GATE_SEEN=1 sh -c"],
+        ),
+        (&nesting_prefixed, Some(nesting), &["seen=1"]),
         (compound, Some("env GATE_SEEN=1"), &["a=1", "b=1"]),
         (env_led, Some(wrapper), &["seen=1 foo=bar"]),
         (simple, Some(""), &["seen=unset", "Ran: sh -c"]),
@@ -888,13 +917,18 @@ fn coder_verify_retry_after_an_infra_failure_stays_inside_the_deadline() {
             elapsed < std::time::Duration::from_secs(TIMEOUT_SECS + SLACK_SECS),
             "{rel}: took {elapsed:?} against a {TIMEOUT_SECS} s deadline: {out}"
         );
-        assert_eq!(str_field(&out, "_next"), "end_failure", "{rel}: {out}");
         assert_eq!(out[ok_key], Value::Bool(false), "{rel}: {out}");
         let verdict = str_field(&out, verdict_key);
         assert!(
             verdict.starts_with("INFRA FAILURE: ") || verdict.contains("TIMED OUT"),
             "{rel}: {verdict}"
         );
+        let next = if verdict.contains("TIMED OUT") {
+            "verify_build"
+        } else {
+            "end_failure"
+        };
+        assert_eq!(str_field(&out, "_next"), next, "{rel}: {out}");
         assert!(
             runs(&counter) <= 2,
             "{rel}: the gate may retry at most once"
@@ -1045,8 +1079,9 @@ fn sisyphus_cadence_blocks_render_exclusively_and_share_the_debris_rule() {
 }
 
 /// The gauntlet hands `build_lock` to the adversary lane through `inputs:`
-/// (the same structured channel as `verification_commands`, `carried_failures`
-/// and `debris_exclude`, the last so the adversary's debris lint leaves out
+/// (the same structured channel as `verification_commands`, `carried_failures`,
+/// `baseline_floor` and `debris_exclude`, the last so the adversary's debris
+/// lint leaves out
 /// what the gauntlet's own debris lane leaves out), and every
 /// spawn template that forwards the variable spells it the same way, so an
 /// empty value travels too rather than being dropped by a conditional.
@@ -1073,6 +1108,21 @@ fn build_lock_forwarding_is_unconditional_in_templates_and_gauntlet_inputs() {
         inputs["carried_failures"],
         serde_yaml::Value::from("{{carried_failures}}"),
         "the adversary lane must match red runs against the gauntlet's carried_failures"
+    );
+    assert_eq!(
+        inputs["baseline_floor"],
+        serde_yaml::Value::from("{{baseline_floor}}"),
+        "the adversary lane must judge a finalize record's floor against the gauntlet's own"
+    );
+    let adversary: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(asset("adversary/graph.yaml")).unwrap()).unwrap();
+    assert!(
+        adversary["variables"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"].as_str() == Some("baseline_floor")),
+        "the adversary graph must declare the baseline_floor the gauntlet forwards"
     );
 
     let forwarded = r#""build_lock": "{{build_lock}}""#;
@@ -1599,7 +1649,7 @@ fn adversary_run_checks_runs_declared_commands_under_build_lock() {
             lock.map_or("absent", |p| if p.is_empty() { "empty" } else { "set" })
         ));
         fs::write(&state_file, state.to_string()).unwrap();
-        let out = Command::new("python3")
+        let out = isolated_cache(&mut Command::new("python3"))
             .arg(&script)
             .env("GRAPH_STATE_FILE", &state_file)
             .env("ADVERSARY_STACK_LOCK_PATH", dir.0.join("stack.lock"))
@@ -1648,7 +1698,7 @@ fn adversary_run_checks_runs_declared_commands_under_build_lock() {
     });
     let state_file = dir.0.join("state-non-string.json");
     fs::write(&state_file, state.to_string()).unwrap();
-    let out = Command::new("python3")
+    let out = isolated_cache(&mut Command::new("python3"))
         .arg(&script)
         .env("GRAPH_STATE_FILE", &state_file)
         .env("ADVERSARY_STACK_LOCK_PATH", dir.0.join("stack.lock"))
@@ -1900,6 +1950,30 @@ fn assemble_pr_body_reads_ledger_blocks_whole() {
         stderr.contains("NOTE TASK-1: Follow-ups: tag with nothing under it"),
         "{stderr}"
     );
+}
+
+/// A retrospective decline written as a bullet right under a `Follow-ups:`
+/// block ends that block, so it never turns into a follow-up task.
+#[cfg(unix)]
+#[test]
+fn assemble_pr_body_ends_a_follow_ups_block_at_a_retro_decline() {
+    if which::which("python3").is_err() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let dir = pr_body_fixture(
+        "assemble-pr-body-retro-decline",
+        "Follow-ups:\n\
+         - kept item\n\
+         - retro-declined: merge the two parsers -- they diverge on purpose\n\n",
+    );
+    let (code, stdout, stderr) = assemble_pr_body(&dir.0);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let followups: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.starts_with("- [ ] (TASK-1) "))
+        .collect();
+    assert_eq!(followups, ["- [ ] (TASK-1) kept item"], "{stdout}");
 }
 
 /// A complete task whose index.md has no `plan:` or no `status:` field is
@@ -3890,7 +3964,8 @@ fn gauntlet_bookkeeping_note_names_the_configured_dirs_in_every_lane() {
 /// git calls kept off the caller's repository and config.
 fn gauntlet_script(script: &str, state: &Value, extra_env: &[(&str, &Path)]) -> Value {
     let mut cmd = Command::new("python3");
-    cmd.arg(asset(&format!("review-gauntlet/scripts/{script}")))
+    isolated_cache(&mut cmd)
+        .arg(asset(&format!("review-gauntlet/scripts/{script}")))
         .env("GRAPH_STATE", state.to_string())
         .env_remove("GRAPH_STATE_FILE")
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -4905,6 +4980,32 @@ fn coder_route_review_result_does_not_coerce_false_review_clean_to_true() {
     for (state, expected) in cases {
         let out = run_script_json("coder/scripts/route_review_result.sh", &dir.0, &state, &[]);
         assert_eq!(str_field(&out, "_next"), expected, "state {state} → {out}");
+    }
+}
+
+/// A review_clean that is neither a boolean nor missing is a verdict nobody
+/// can read. The gates were green, so the run ends unreviewed with the
+/// value quoted, never failed and never read as clean or as findings.
+#[test]
+fn coder_route_review_result_reports_an_unreadable_verdict_as_not_run() {
+    if tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("route-review-unreadable");
+    for (value, quoted) in [
+        (Value::from("yes"), "\"yes\""),
+        (Value::from(1), "1"),
+        (Value::from("true"), "\"true\""),
+    ] {
+        let state = serde_json::json!({"review_clean": value, "design_notes": "n/a"});
+        let out = run_script_json("coder/scripts/route_review_result.sh", &dir.0, &state, &[]);
+        assert_eq!(str_field(&out, "_next"), "end_success", "{state}: {out}");
+        assert_eq!(
+            str_field(&out, "review_verdict"),
+            format!("NOT RUN: self-review verdict unreadable (review_clean={quoted})"),
+            "{state}: {out}"
+        );
+        assert_eq!(str_field(&out, "design_notes"), "n/a", "{state}: {out}");
     }
 }
 
@@ -7145,7 +7246,10 @@ const JQ_ARG_ALLOW_LIST: &[(&str, &[&str])] = &[
     ),
     ("coder/scripts/resolve_paths.sh", &["resolved"]),
     ("coder/scripts/route_review_result.sh", &["next_review"]),
-    ("coder/scripts/verify_build.sh", &["cmd", "exit_code"]),
+    (
+        "coder/scripts/verify_build.sh",
+        &["cmd", "exit_code", "timeout_route"],
+    ),
     (
         "coder/scripts/verify_tests.sh",
         &[
@@ -7161,6 +7265,7 @@ const JQ_ARG_ALLOW_LIST: &[(&str, &[&str])] = &[
             "outcome",
             "fail_rc",
             "accepted_rc",
+            "timeout_route",
         ],
     ),
     ("librarian/scripts/final_format.sh", &["next"]),
@@ -7939,7 +8044,8 @@ fn bash_program_skips_a_system32_launcher_that_leads_path() {
 /// where each crash goes. The step-runner README also keeps its engineered
 /// fail-open edges, the debt_scan hop between verify_tests and
 /// edge_case_sweep, and check_handoff's "failed twice" edge into
-/// end_failure. Every README names where a crashed gate's error surfaces.
+/// end_failure; the coder README keeps the edges into select_fault. Every
+/// README names where a crashed gate's error surfaces.
 #[test]
 fn readme_diagrams_draw_the_fail_closed_gate_edges_and_keep_the_open_ones() {
     for (agent, crash_edges, open_edges) in [
@@ -7967,8 +8073,13 @@ fn readme_diagrams_draw_the_fail_closed_gate_edges_and_keep_the_open_ones() {
                 ("self_review_fault", "end_failure"),
                 ("analyze_fault", "end_failure"),
                 ("implement_fault", "end_failure"),
+                ("impact_facts", "select_fault"),
+                ("select_fault", "end_failure"),
             ][..],
-            &[][..],
+            &[
+                "select_checks -. \"selection died\" .-> select_fault",
+                "verify_tests -->|\"selected command ran no test\"| select_fault",
+            ][..],
         ),
     ] {
         let readme = fs::read_to_string(asset(&format!("{agent}/README.md"))).unwrap();

@@ -63,15 +63,16 @@ export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline" GATE_INFRA_LINE
 # See verify_tests.sh for the failure mode this prevents, and for why a
 # timed-out or infra-failed gate ends the run instead of entering the fix loop.
 if (( GATE_TIMED_OUT == 1 )); then
+  timeout_route=$(gate_timeout_route "$state")
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \
+    --argjson route "$timeout_route" \
     '{
       "build_ok": false,
       "build_output": ("Ran: " + $cmd + "\nRan in: " + env.GATE_DIR + "\nTIMED OUT after " + env.GATE_DEADLINE + " s (build_timeout); the build was killed before it finished.\n\n" + .),
       "build_verdict": ("TIMED OUT after " + env.GATE_DEADLINE + " s"),
-      "gate_error": ("verify_build TIMED OUT after " + env.GATE_DEADLINE + " s (build_timeout) before the build finished. This is not a red run: raise build_timeout."),
-      "_next": "end_failure"
-    }'
+      "gate_error": ("verify_build TIMED OUT after " + env.GATE_DEADLINE + " s (build_timeout) before the build finished. This is not a red run: raise build_timeout.")
+    } + $route'
 elif [[ -n "$GATE_INFRA_LINE" ]]; then
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \

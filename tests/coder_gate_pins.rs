@@ -5,8 +5,8 @@
 //! itself, or by fix_loop_gate when the engine killed the node), and the
 //! baseline of tests that already failed before `implement`, against which
 //! verify_tests tells pre-existing failures from new ones. On unix
-//! `bash`, `jq` and `git` must be on PATH (asserted, so a missing tool cannot
-//! hide the pins); elsewhere the script pins skip without them.
+//! `bash`, `jq`, `git` and `python3` must be on PATH (asserted, so a missing
+//! tool cannot hide the pins); elsewhere the script pins skip without them.
 
 use serde_json::Value;
 use std::env;
@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,6 +51,8 @@ struct Gate {
 }
 
 /// The first bash on PATH outside System32, whose bash is the WSL launcher.
+/// Keep in step with the System32 rule in .shared/base_suite.py, src/testing.rs
+/// and tests/{agent_gate_scripts,review_lane_grounding,verify_tiers}.rs.
 fn bash_program() -> Option<PathBuf> {
     which::which_all("bash").ok()?.find(|path| {
         !path
@@ -62,14 +65,16 @@ fn bash_program() -> Option<PathBuf> {
 fn tools_missing() -> bool {
     if cfg!(unix) {
         assert!(bash_program().is_some(), "bash must resolve on unix");
-        for tool in ["jq", "git"] {
+        for tool in ["jq", "git", "python3"] {
             assert!(which::which(tool).is_ok(), "{tool} must be on PATH on unix");
         }
     }
-    let missing =
-        bash_program().is_none() || which::which("jq").is_err() || which::which("git").is_err();
+    let missing = bash_program().is_none()
+        || ["jq", "git", "python3"]
+            .iter()
+            .any(|tool| which::which(tool).is_err());
     if missing {
-        eprintln!("skipping: bash/jq/git not available");
+        eprintln!("skipping: bash/jq/git/python3 not available");
     }
     missing
 }
@@ -81,6 +86,17 @@ fn asset(rel: &str) -> PathBuf {
 }
 
 struct TempDirGuard(PathBuf);
+
+/// The user cache root every script spawned here keeps its records under:
+/// one temp dir for this test process, so no pin touches the real cache.
+fn test_cache_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("coyote-coder-gates-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -192,7 +208,9 @@ fn run_script(rel: &str, dir: &Path, state: &Value, envs: &[(&str, &str)]) -> Va
         .env_remove("LLM_AGENT_VAR_BUILD_TIMEOUT")
         .env_remove("LLM_AGENT_VAR_TEST_TIMEOUT")
         .env_remove("LLM_AGENT_VAR_BASELINE_FLOOR")
-        .env_remove("LLM_AGENT_VAR_VERIFY_TIER");
+        .env_remove("LLM_AGENT_VAR_VERIFY_TIER")
+        .env_remove("XDG_CACHE_HOME")
+        .env("COYOTE_CACHE_DIR", test_cache_root());
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -545,10 +563,11 @@ fn grandchild_died(_label: &str, _pid: &str) -> bool {
     false
 }
 
-/// A gate that outlives its deadline is killed with its whole process group
-/// and ends the run with a TIMED OUT gate_error: not a red run, so no fix
-/// attempt is spent and no `Exit code:` verdict is reported. The grandchild
-/// that would write `late.txt` after the deadline must die with the gate.
+/// A gate that outlives its deadline after its one re-run is killed with its
+/// whole process group and ends the run with a TIMED OUT gate_error: not a
+/// red run, so no fix attempt is spent and no `Exit code:` verdict is
+/// reported. The grandchild that would write `late.txt` after the deadline
+/// must die with the gate.
 #[test]
 fn verify_gates_report_a_deadline_kill_apart_from_a_red_run() {
     if tools_missing() {
@@ -556,7 +575,10 @@ fn verify_gates_report_a_deadline_kill_apart_from_a_red_run() {
     }
     let dir = temp_dir("deadline");
     committed_project(&dir.0, "here");
-    let state = serde_json::json!({ "project_dir": dir.0.to_string_lossy() });
+    let state = serde_json::json!({
+        "project_dir": dir.0.to_string_lossy(),
+        "gate_retries": 1,
+    });
     for gate in &GATES {
         let started = Instant::now();
         let out = run_script(
@@ -605,6 +627,40 @@ fn verify_gates_report_a_deadline_kill_apart_from_a_red_run() {
         str_field(&out, "baseline_note").contains("timed out after 1 s"),
         "{out}"
     );
+}
+
+/// The first deadline kill of a cycle re-runs verification from
+/// verify_build instead of ending the run: a slow host can clear on a
+/// re-run, and fix_loop_gate is skipped because nothing showed red code.
+#[test]
+fn verify_gates_rerun_verification_once_after_a_deadline_kill() {
+    if tools_missing() {
+        return;
+    }
+    let dir = temp_dir("deadline-retry");
+    committed_project(&dir.0, "here");
+    for retries in [None, Some(0)] {
+        let mut state = serde_json::json!({ "project_dir": dir.0.to_string_lossy() });
+        if let Some(n) = retries {
+            state["gate_retries"] = Value::from(n);
+        }
+        for gate in &GATES {
+            let out = run_script(
+                gate.rel,
+                &dir.0,
+                &state,
+                &[(gate.cmd_env, "sleep 30"), (gate.timeout_var, "1")],
+            );
+            let label = format!("{} at gate_retries {retries:?}", gate.rel);
+            assert_eq!(out[gate.ok_key], Value::Bool(false), "{label}: {out}");
+            assert_eq!(str_field(&out, "_next"), "verify_build", "{label}: {out}");
+            assert_eq!(out["gate_retries"], Value::from(1), "{label}: {out}");
+            assert!(
+                str_field(&out, "gate_error").contains("TIMED OUT after 1 s"),
+                "{label}: {out}"
+            );
+        }
+    }
 }
 
 /// Within the deadline (or with it disabled) the verdict is the command's
@@ -668,28 +724,66 @@ fn verify_gate_deadlines_keep_red_and_green_verdicts_and_refuse_bad_values() {
     }
 }
 
+fn engine_timeout(node: &str) -> String {
+    format!(
+        "script '{node}' failed: Script '/agents/coder/scripts/{node}.sh' timed out after 3600s"
+    )
+}
+
+fn engine_timeout_state(error: &str, gate_retries: u64) -> Value {
+    serde_json::json!({
+        "fix_attempts": 0,
+        "max_fix_attempts": 5,
+        "build_ok": true,
+        "tests_ok": true,
+        "gate_retries": gate_retries,
+        "last_script_error": error,
+    })
+}
+
 /// The engine's own node timeout (it kills the script, then takes the
-/// fallback edge) is a timeout too: fix_loop_gate ends the run with a
-/// TIMED OUT gate_error instead of re-running the gate as a crash.
+/// fallback edge) is a timeout, not a red run: the first one of a cycle
+/// re-runs verification from verify_build without spending a fix attempt.
 #[test]
-fn fix_loop_gate_ends_an_engine_timeout_as_timed_out_not_a_crash() {
+fn fix_loop_gate_reruns_verification_once_after_an_engine_timeout() {
+    if tools_missing() {
+        return;
+    }
+    let dir = temp_dir("node-timeout-retry");
+    for node in ["verify_build", "verify_tests"] {
+        let error = engine_timeout(node);
+        let out = run_script(
+            "coder/scripts/fix_loop_gate.sh",
+            &dir.0,
+            &engine_timeout_state(&error, 0),
+            &[],
+        );
+        assert_eq!(str_field(&out, "_next"), "verify_build", "{node}: {out}");
+        assert_eq!(out["gate_retries"], Value::from(1), "{node}: {out}");
+        assert!(out.get("fix_attempts").is_none(), "{node}: {out}");
+        let gate_error = str_field(&out, "gate_error");
+        assert!(gate_error.starts_with("TIMED OUT"), "{node}: {gate_error}");
+        assert!(gate_error.ends_with(&error), "{node}: {gate_error}");
+        assert_eq!(str_field(&out, "last_script_error"), "", "{node}");
+    }
+}
+
+/// A second engine timeout in the same cycle ends the run with a TIMED OUT
+/// gate_error, not the crashed-again verdict.
+#[test]
+fn fix_loop_gate_ends_a_second_engine_timeout_as_timed_out_not_a_crash() {
     if tools_missing() {
         return;
     }
     let dir = temp_dir("node-timeout");
     for node in ["verify_build", "verify_tests"] {
-        let error = format!(
-            "script '{node}' failed: Script '/agents/coder/scripts/{node}.sh' timed out after 3600s"
+        let error = engine_timeout(node);
+        let out = run_script(
+            "coder/scripts/fix_loop_gate.sh",
+            &dir.0,
+            &engine_timeout_state(&error, 1),
+            &[],
         );
-        let state = serde_json::json!({
-            "fix_attempts": 0,
-            "max_fix_attempts": 5,
-            "build_ok": true,
-            "tests_ok": true,
-            "gate_retries": 0,
-            "last_script_error": error,
-        });
-        let out = run_script("coder/scripts/fix_loop_gate.sh", &dir.0, &state, &[]);
         assert_eq!(str_field(&out, "_next"), "end_failure", "{node}: {out}");
         let gate_error = str_field(&out, "gate_error");
         assert!(gate_error.starts_with("TIMED OUT"), "{node}: {gate_error}");
@@ -2039,13 +2133,39 @@ fn verify_tests_fails_an_identified_run_against_an_unidentified_baseline() {
     assert!(!output.contains("New failures:"), "{out}");
 }
 
+/// The directory baseline_tests keeps the records of the repository holding
+/// `dir` in, as .shared/cache_root.py names it (creating it), or None when
+/// `dir` is in no repository.
+fn cache_store(dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("python3")
+        .args(["-B"])
+        .arg(asset(".shared/cache_root.py"))
+        .arg("cache-root")
+        .arg(dir)
+        .arg("coyote-baselines")
+        .env("COYOTE_CACHE_DIR", test_cache_root())
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .expect("spawn python3");
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(PathBuf::from)
+}
+
 fn baseline_store(dir: &Path) -> PathBuf {
-    dir.join(".git").join("coyote-baselines")
+    cache_store(dir).expect("cache_root.py names the baselines store")
 }
 
 /// The baseline records stored for work tree `dir`, sorted.
 fn stored_records(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(baseline_store(dir)) else {
+    let Some(Ok(entries)) = cache_store(dir).map(fs::read_dir) else {
         return Vec::new();
     };
     let mut records: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
@@ -2079,10 +2199,11 @@ fn sha256_hex(text: &str) -> String {
         .to_string()
 }
 
-/// A baseline taken on a clean committed tree is stored under the git dir,
-/// keyed by HEAD, directory and command, and reused as is on later runs at
-/// that commit, even once the tree holds an edit that breaks the suite. A
-/// stored record is never rewritten: a planted one wins over the suite.
+/// A baseline taken on a clean committed tree is stored in the repository's
+/// store in the user cache, keyed by HEAD, directory and command, and
+/// reused as is on later runs at that commit, even once the tree holds an
+/// edit that breaks the suite. A stored record is never rewritten: a planted
+/// one wins over the suite.
 #[test]
 fn baseline_tests_reuses_the_record_stored_on_a_clean_tree() {
     if tools_missing() {
@@ -2255,24 +2376,15 @@ fn baseline_tests_reuses_an_ancestor_record_above_the_floor() {
     assert_eq!(stored_records(&dir).len(), 1, "a reuse stores nothing");
 }
 
-/// The ancestor record is not reused without a floor, when the floor is not
-/// an ancestor of the record's commit, across a merge, or past a commit
-/// dated before the record: each of those runs the suite as before.
+/// The ancestor record is not reused when the floor is not an ancestor of
+/// the record's commit, across a merge, or past a commit dated before the
+/// record: each of those runs the suite as before.
 #[test]
 fn baseline_tests_runs_the_suite_when_an_ancestor_record_cannot_be_trusted() {
     if tools_missing() {
         return;
     }
     let root = temp_dir("baseline-floor-refused");
-
-    let (dir, _, cmd) = recorded_project(&root.0, "no-floor");
-    commit_file(&dir, "one.txt");
-    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
-    assert_eq!(
-        suite_runs(&root.0, "no-floor"),
-        2,
-        "no floor reuses nothing"
-    );
 
     let (dir, _, cmd) = recorded_project(&root.0, "above");
     let one = commit_file(&dir, "one.txt");
@@ -2324,6 +2436,145 @@ fn baseline_tests_runs_the_suite_when_an_ancestor_record_cannot_be_trusted() {
     );
 }
 
+/// With no floor, or a floor naming HEAD itself, a clean tree whose HEAD has
+/// no record reuses the nearest ancestor record, and the note says the
+/// implicit rule chose it.
+#[test]
+fn baseline_tests_reuses_an_ancestor_record_with_an_implicit_floor() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("baseline-floor-implicit");
+    for (name, floor_is_head) in [("empty", false), ("head", true)] {
+        let (dir, recorded, cmd) = recorded_project(&root.0, name);
+        let head = commit_file(&dir, "one.txt");
+        let floor = if floor_is_head {
+            head.clone()
+        } else {
+            String::new()
+        };
+        let out = run_script(
+            BASELINE,
+            &dir,
+            &project_state(&dir),
+            &[("TEST_CMD", &cmd), ("LLM_AGENT_VAR_BASELINE_FLOOR", &floor)],
+        );
+        assert_eq!(suite_runs(&root.0, name), 1, "the suite ran again: {out}");
+        assert_eq!(baseline_ids(&out), ["known"], "{out}");
+        let stored: Value =
+            serde_json::from_str(&fs::read_to_string(&stored_records(&dir)[0]).unwrap()).unwrap();
+        let note = str_field(&out, "baseline_note");
+        assert!(
+            note.ends_with(&format!(
+                "\n\nNo baseline_floor named this run's base, so the nearest stored baseline on HEAD's first-parent chain was reused: it was recorded on {} ({}), 1 commit(s) before HEAD {} ({}), all made after it; the suite was not run again.",
+                &recorded[..7],
+                str_field(&stored, "recorded_at"),
+                &head[..7],
+                &head[..7]
+            )),
+            "{name}: {note}"
+        );
+        assert_eq!(
+            str_field(&out, "baseline_reused_from"),
+            format!("{}, 1 commit(s) before HEAD {}", &recorded[..7], &head[..7]),
+            "{out}"
+        );
+        assert_eq!(stored_records(&dir).len(), 1, "a reuse stores nothing");
+    }
+}
+
+/// The implicit rule keeps the merge and date conditions: with no floor, the
+/// record is reused until a merge or a commit dated before the record lands,
+/// and then the suite runs.
+#[test]
+fn baseline_tests_implicit_floor_runs_the_suite_across_a_merge_or_an_older_commit() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("baseline-floor-implicit-refused");
+
+    let (dir, _, cmd) = recorded_project(&root.0, "merge");
+    git(&dir, &["checkout", "-q", "-b", "side"]);
+    commit_file(&dir, "side.txt");
+    git(&dir, &["checkout", "-q", "main"]);
+    commit_file(&dir, "one.txt");
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(suite_runs(&root.0, "merge"), 1, "no merge yet reuses");
+    git(&dir, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(suite_runs(&root.0, "merge"), 2, "a merge reuses nothing");
+
+    let (dir, _, cmd) = recorded_project(&root.0, "older");
+    commit_file(&dir, "one.txt");
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(suite_runs(&root.0, "older"), 1, "a later commit reuses");
+    fs::write(dir.join("old.txt"), "old").unwrap();
+    git(&dir, &["add", "-A"]);
+    git_with_env(
+        &dir,
+        &["commit", "-q", "-m", "old"],
+        &[("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")],
+    );
+    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(
+        suite_runs(&root.0, "older"),
+        2,
+        "a commit older than the record reuses nothing"
+    );
+}
+
+/// The implicit-floor reuse needs a clean tree: with an edited tracked file
+/// and no floor, the ancestor record is not reused and the baseline stays
+/// dirty. With no record anywhere, an implicit floor runs the suite once and
+/// stores a record.
+#[test]
+fn baseline_tests_implicit_floor_reuses_nothing_on_a_dirty_tree() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("baseline-floor-dirty");
+    let (dir, _, cmd) = recorded_project(&root.0, "dirty");
+    commit_file(&dir, "one.txt");
+    fs::write(dir.join("one.txt"), "edited").unwrap();
+    let out = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    assert_eq!(str_field(&out, "baseline_status"), "dirty", "{out}");
+    assert_eq!(str_field(&out, "baseline_reused_from"), "", "{out}");
+    assert_eq!(baseline_ids(&out), Vec::<&str>::new(), "{out}");
+    assert_eq!(stored_records(&dir).len(), 1, "a dirty run stores nothing");
+    assert!(
+        !out["baseline_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nearest stored baseline"),
+        "{out}"
+    );
+
+    let fresh = root.0.join("fresh");
+    committed_project(&fresh, "here");
+    let counter = root.0.join("fresh-runs.txt");
+    let cmd = format!(
+        "echo run >> '{}'; printf 'test known ... FAILED\\n'; exit 101",
+        counter.display()
+    );
+    let out = run_script(
+        BASELINE,
+        &fresh,
+        &project_state(&fresh),
+        &[("TEST_CMD", &cmd)],
+    );
+    assert_eq!(suite_runs(&root.0, "fresh"), 1, "{out}");
+    assert_eq!(str_field(&out, "baseline_status"), "red", "{out}");
+    assert_eq!(baseline_ids(&out), ["known"], "{out}");
+    assert!(
+        !out["baseline_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nearest stored baseline"),
+        "{out}"
+    );
+    assert_eq!(stored_records(&fresh).len(), 1, "{out}");
+}
+
 fn empty_commits(dir: &Path, count: usize) {
     for n in 0..count {
         git(
@@ -2372,7 +2623,16 @@ fn baseline_tests_reuses_the_nearest_record_above_the_floor() {
     let root = temp_dir("baseline-floor-nearest");
     let (dir, floor, cmd) = recorded_project(&root.0, "nearest");
     let mid = commit_file(&dir, "one.txt");
-    run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", &cmd)]);
+    // A floor naming no commit reuses nothing, so the suite runs on mid.
+    run_script(
+        BASELINE,
+        &dir,
+        &project_state(&dir),
+        &[
+            ("TEST_CMD", &cmd),
+            ("LLM_AGENT_VAR_BASELINE_FLOOR", "no-such-commit"),
+        ],
+    );
     assert_eq!(suite_runs(&root.0, "nearest"), 2);
     let two = commit_file(&dir, "two.txt");
     let three = commit_file(&dir, "three.txt");

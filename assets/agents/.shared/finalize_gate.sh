@@ -5,12 +5,16 @@
 # command, check (BUILD_CMD, else the detected check or build), lint, then the
 # full test suite, each through the coder gates' run_gate (so under the
 # build_lock prefix) and killed after TEST_TIMEOUT seconds (default 1800, 0
-# for none). A red suite is compared with a base suite record so failures the
+# for none). With FINALIZE_BUDGET_SECS set, the whole gate, the base suite
+# wait and run included, fits in that many seconds: each step gets at most
+# what is left, and one with nothing left is not started and counts as timed
+# out. A red suite is compared with a base suite record so failures the
 # base already had are accepted. With FLOOR (the commit the run started from)
 # that is only the record at FLOOR, run there on demand when there is none.
 # Without, it is the record for HEAD or the nearest commit on its
 # first-parent chain (at most 50 back), used only when no merge commit and no
 # commit older than the record lies between it and HEAD.
+# A run at the base evaluates the base_env variable just before its command.
 #
 # fmt runs over the tree but never changes it: every file it rewrote gets
 # its exact earlier bytes back. With FLOOR, a rewritten file that belongs to
@@ -18,6 +22,9 @@
 # are not ignored) is not formatted, and turns the fmt result red with its
 # path; one outside the change is only noted. Without FLOOR the change cannot
 # be measured, so any rewrite makes the fmt result unavailable.
+# The exception is a tracked submodule that already held uncommitted or
+# untracked work before fmt changed it: resetting it would destroy that work,
+# so it is left as fmt left it and the fmt result is red whatever else holds.
 #
 # A step the build_lock wrapper could not run (gate_infra_failure) is run once
 # more; still failing that way, its verdict is `infra_failure`, and with
@@ -51,6 +58,12 @@ if [[ ! "$deadline" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 deadline=$((10#$deadline))
+budget=${FINALIZE_BUDGET_SECS:-0}
+if [[ ! "$budget" =~ ^[0-9]+$ ]]; then
+  echo "finalize_gate.sh: FINALIZE_BUDGET_SECS must be a whole number of seconds, got \"$budget\"" >&2
+  exit 2
+fi
+budget_until=$(( $(date +%s) + 10#$budget ))
 top=$(gate_tree_root "$dir") || {
   echo "finalize_gate.sh: $dir is not inside a git work tree" >&2
   exit 2
@@ -65,6 +78,15 @@ else
 fi
 lint_cmd=$(jq -r '.lint // ""' <<<"$project_info")
 test_cmd=$(gate_test_command_for_run "$(gate_test_command "$dir")")
+
+# The verdicts that do not block and the note that marks an unclassified
+# test, as verify_record.py judges stored records with them.
+literals=$(python3 -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import verify_record as r; print(json.dumps({"passing": r.PASSING, "unclassified": r.UNCLASSIFIED_NOTE}))' "$shared" 2>&1) || {
+  echo "finalize_gate.sh: could not read the verdicts from verify_record.py: ${literals:0:300}" >&2
+  exit 2
+}
+passing=$(jq -r '.passing | join("\n")' <<<"$literals")
+unclassified_note=$(jq -r '.unclassified' <<<"$literals")
 
 out_file=$(mktemp)
 results_file=$(mktemp)
@@ -86,16 +108,37 @@ add_result() {
 }
 
 # run_step runs command $1 and sets STEP_RC, STEP_SECS, STEP_TIMED_OUT and
-# STEP_INFRA_LINE.
+# STEP_INFRA_LINE, and STEP_LIMIT_NOTE to why a timed-out step stopped.
 run_step() {
-  local t0=$SECONDS
+  local t0=$SECONDS secs=$deadline left
   : >"$out_file"
   STEP_RC=0
-  run_gate_until_retrying "$dir" "$1" "$deadline" "$out_file" || STEP_RC=$?
+  STEP_LIMIT_NOTE="killed after ${deadline} s (TEST_TIMEOUT)"
+  if (( budget > 0 )); then
+    left=$(budget_left)
+    if (( left < 1 )); then
+      STEP_RC=124
+      STEP_SECS=0
+      STEP_TIMED_OUT=1
+      STEP_INFRA_LINE=''
+      STEP_LIMIT_NOTE="not started: the gate's ${budget} s budget was spent"
+      return
+    fi
+    if (( secs == 0 || left < secs )); then
+      secs=$left
+      STEP_LIMIT_NOTE="killed after ${secs} s, what was left of the gate's ${budget} s budget"
+    fi
+  fi
+  run_gate_until_retrying "$dir" "$1" "$secs" "$out_file" || STEP_RC=$?
   STEP_SECS=$((SECONDS - t0))
   STEP_TIMED_OUT=$GATE_TIMED_OUT
   STEP_INFRA_LINE=$GATE_INFRA_LINE
   STEP_INFRA_NOTE="INFRA FAILURE: $GATE_INFRA_LINE; the gate wrapper could not run it"
+}
+
+# budget_left prints the seconds left of FINALIZE_BUDGET_SECS.
+budget_left() {
+  echo $(( budget_until - $(date +%s) ))
 }
 
 # dirty_paths prints the repository-relative paths git status lists, one per
@@ -103,6 +146,22 @@ run_step() {
 dirty_paths() {
   git -C "$top" status --porcelain --no-renames --untracked-files=all -z 2>/dev/null |
     tr '\0' '\n' | cut -c4- | LC_ALL=C sort -u
+}
+
+# submodule_paths prints the paths of the tracked submodules (gitlinks), one
+# per line.
+submodule_paths() {
+  git -C "$top" ls-files -s -z 2>/dev/null | tr '\0' '\n' | awk -F'\t' '$1 ~ /^160000 / { print $2 }'
+}
+
+# submodule_state prints what fmt could change in submodule $1: its HEAD, its
+# status, and hashes of its diff from HEAD and of its untracked files.
+submodule_state() {
+  local sub="$top/$1"
+  git -C "$sub" rev-parse HEAD 2>/dev/null
+  git -C "$sub" status --porcelain --untracked-files=all 2>/dev/null
+  git -C "$sub" diff --binary HEAD 2>/dev/null | git hash-object --stdin 2>/dev/null
+  git -C "$sub" ls-files --others --exclude-standard 2>/dev/null | git -C "$sub" hash-object --stdin-paths 2>/dev/null
 }
 
 # change_paths prints the paths of the change measured from commit $1: what
@@ -123,13 +182,33 @@ fi
 # ran: dirty paths from the copies under $saved, clean tracked ones from the
 # index, and files fmt created are removed. Sets REWRITTEN to those paths.
 # Untracked directories that were already dirty (an untracked nested
-# repository) hold no bytes of their own and are skipped; a tracked submodule
-# fmt dirtied still counts as rewritten.
+# repository) hold no bytes of their own and are skipped. A tracked submodule
+# counts as rewritten only when its state differs from the one saved in
+# SUB_STATES before fmt, and is then reset to its checked-out commit, which is
+# all the reviewed tree holds of it. One that was dirty before fmt (SUB_CLEAN
+# 0) is not reset, since the reset would also wipe the work fmt did not
+# create; it goes to UNRESTORED instead of REWRITTEN.
 restore_rewritten() {
-  local path
+  local path i sub_known
   REWRITTEN=()
+  UNRESTORED=()
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
+    sub_known=0
+    for i in ${SUB_PATHS[@]+"${!SUB_PATHS[@]}"}; do
+      [[ "${SUB_PATHS[$i]}" == "$path" ]] || continue
+      sub_known=1
+      if [[ "$(submodule_state "$path")" == "${SUB_STATES[$i]}" ]]; then
+        continue
+      fi
+      if (( SUB_CLEAN[i] == 1 )); then
+        git -C "$top/$path" checkout -q -- . 2>/dev/null && git -C "$top/$path" clean -fdq 2>/dev/null
+        REWRITTEN+=("$path")
+      else
+        UNRESTORED+=("$path")
+      fi
+    done
+    (( sub_known == 0 )) || continue
     if [[ -d "$top/$path" && ! -L "$top/$path" ]] &&
       printf '%s\n' "$before" | grep -Fqx -- "$path" &&
       ! git -C "$top" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
@@ -160,6 +239,19 @@ if [[ -z "$fmt_cmd" ]]; then
   add_result fmt "" 0 0 not_run "no fmt command detected"
 else
   before=$(dirty_paths)
+  SUB_PATHS=()
+  SUB_STATES=()
+  SUB_CLEAN=()
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    SUB_PATHS+=("$path")
+    SUB_STATES+=("$(submodule_state "$path")")
+    if [[ -z "$(git -C "$top/$path" status --porcelain --untracked-files=all 2>/dev/null)" ]]; then
+      SUB_CLEAN+=(1)
+    else
+      SUB_CLEAN+=(0)
+    fi
+  done < <(submodule_paths)
   while IFS= read -r path; do
     if [[ -n "$path" && ( -f "$top/$path" || -L "$top/$path" ) ]]; then
       mkdir -p "$(dirname "$saved/$path")"
@@ -191,9 +283,20 @@ else
   if (( ${#outside[@]} > 0 )); then
     note+="${note:+; }restored files outside the change fmt rewrote: ${outside[*]}"
   fi
+  if (( ${#UNRESTORED[@]} > 0 )); then
+    note+="${note:+; }fmt rewrote submodules that were not restored because they already held uncommitted or untracked work a reset would destroy: ${UNRESTORED[*]}"
+  fi
   note=${note:0:1500}
-  if (( STEP_TIMED_OUT == 1 )); then
-    add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s${note:+; $note}"
+  if (( ${#UNRESTORED[@]} > 0 )); then
+    lead=''
+    if (( STEP_TIMED_OUT == 1 )); then
+      lead="$STEP_LIMIT_NOTE; "
+    elif [[ -n "$STEP_INFRA_LINE" ]]; then
+      lead="$STEP_INFRA_NOTE; "
+    fi
+    add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" red "$lead$note"
+  elif (( STEP_TIMED_OUT == 1 )); then
+    add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE${note:+; $note}"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
     add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE${note:+; $note}"
   elif (( STEP_RC == 0 )) && [[ -z "$floor_sha" ]] && (( ${#REWRITTEN[@]} > 0 )); then
@@ -219,7 +322,7 @@ for role in check lint; do
   fi
   run_step "$c"
   if (( STEP_TIMED_OUT == 1 )); then
-    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s"
+    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
     add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE"
   elif (( STEP_RC == 0 )); then
@@ -235,7 +338,7 @@ done
 # against, BASE_SHA and BASE_MODE; it fails with BASE_WHY set when there is
 # none.
 base_record() {
-  local found key code=0 json until
+  local found key code=0 json until secs=$deadline left
   BASE_MODE=none
   BASE_RECORD=''
   BASE_SHA=''
@@ -257,6 +360,9 @@ base_record() {
   else
     until=$(jq -r '.deadline // empty' <<<"$found")
     [[ -n "$until" ]] || until=$(($(date +%s) + (deadline > 0 ? deadline : 3600)))
+    if (( budget > 0 && budget_until < until )); then
+      until=$budget_until
+    fi
     json=$(python3 "$shared/base_suite.py" await --root "$dir" --key "$key" --until "$until" 2>/dev/null) || code=$?
     if (( code == 0 )); then
       BASE_MODE=background
@@ -270,9 +376,19 @@ base_record() {
     fi
     BASE_MODE="lazy (background job $(jq -r '(.state // "unknown") + ": " + (.error // "")' <<<"$json" 2>/dev/null))"
   fi
+  if (( budget > 0 )); then
+    left=$(budget_left)
+    if (( left < 1 )); then
+      BASE_WHY="no time was left of the gate's ${budget} s budget for the base run at ${BASE_SHA:0:7}"
+      return 1
+    fi
+    if (( secs == 0 || left < secs )); then
+      secs=$left
+    fi
+  fi
   code=0
   json=$(python3 "$shared/base_suite.py" run --root "$dir" --base "$BASE_SHA" --cmd "$test_cmd" \
-    --timeout "$deadline" 2>/dev/null) || code=$?
+    --timeout "$secs" 2>/dev/null) || code=$?
   if (( code != 0 )); then
     BASE_WHY="the full base run at ${BASE_SHA:0:7} failed: $(jq -r '.error // "no record"' <<<"$json" 2>/dev/null)"
     return 1
@@ -289,7 +405,7 @@ if [[ -z "$test_cmd" ]]; then
 else
   run_step "$test_cmd"
   if (( STEP_TIMED_OUT == 1 )); then
-    add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s (TEST_TIMEOUT)"
+    add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
     add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE"
   elif (( STEP_RC == 0 )); then
@@ -304,7 +420,8 @@ else
         if .pass then "pre-existing failures: " + (if (.cur | length) > 0 then .cur | gate_cap(", ") else "unidentified, output matches the base" end)
         elif .base_status != "red" then "the base suite was green, so these failures are new"
         elif (.cur | length) == 0 then "no failing test could be identified (\(.reason))"
-        else "new failures: " + (.cur - .base | gate_cap(", "))
+        elif (.cur - .base | length) > 0 then "new failures: " + (.cur - .base | gate_cap(", "))
+        else "does not match the baseline (exit code or output differs)"
         end' <<<"$verdict_json")
       note+=" (judged against the base suite at ${BASE_SHA:0:7}, $BASE_MODE)"
       verdict=red
@@ -313,18 +430,21 @@ else
       fi
     else
       verdict=red
-      note="not classified: $BASE_WHY"
+      note="$unclassified_note $BASE_WHY"
       unavailable=$BASE_WHY
     fi
     add_result test "$test_cmd" "$rc" "$secs" "$verdict" "$note"
   fi
 fi
 
-summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --slurpfile items "$results_file" '
+summary=$(FINALIZE_UNAVAILABLE=$unavailable FINALIZE_PASSING=$passing jq -nc --arg tree "$tree" \
+  --slurpfile items "$results_file" '
   (env.FINALIZE_UNAVAILABLE) as $unavailable
-  | ($items | map(select(.role != "test")) | all(.verdict == "green" or .verdict == "pre-existing" or .verdict == "not_run")) as $others_ok
+  | (env.FINALIZE_PASSING | split("\n")) as $passing
+  | def passing: .verdict as $v | $passing | index($v) != null;
+  ($items | map(select(.role != "test")) | all(passing)) as $others_ok
   | ($items | any(.verdict == "infra_failure")
-      and all(.verdict == "green" or .verdict == "pre-existing" or .verdict == "not_run" or .verdict == "infra_failure")) as $infra
+      and all(passing or .verdict == "infra_failure")) as $infra
   | ($items | map(select(.role == "test")) | .[0]) as $test
   | {
       status: (
@@ -337,11 +457,16 @@ summary=$(FINALIZE_UNAVAILABLE=$unavailable jq -nc --arg tree "$tree" --slurpfil
       items: $items
     }')
 
-if jq -e '.status == "unavailable" or any(.items[]; .verdict == "timed_out" or .verdict == "infra_failure")' >/dev/null <<<"$summary"; then
+# A test that did not run or was not classified decides nothing, so
+# verify_record.decides() would read its record as missing anyway.
+if FINALIZE_UNCLASSIFIED=$unclassified_note jq -e '.status == "unavailable"
+  or any(.items[]; .verdict == "timed_out" or .verdict == "infra_failure")
+  or any(.items[]; .role == "test"
+    and (.verdict == "not_run" or (.verdict == "red" and ((.note // "") | startswith(env.FINALIZE_UNCLASSIFIED)))))' >/dev/null <<<"$summary"; then
   echo "finalize_gate.sh: no record was written: a step timed out or hit an infra failure, or the suite could not be judged" >&2
 elif [[ -n "$tree" ]]; then
   python3 "$shared/verify_record.py" write --root "$dir" --tier finalize --writer "$writer" \
-    --tree "$tree" --floor "$floor_sha" --baseline-mode "$BASE_MODE${BASE_SHA:+ at $BASE_SHA}" \
+    --tree "$tree" --floor "$floor_sha" --baseline-mode "$BASE_MODE${BASE_SHA:+ at $BASE_SHA}" --source finalize_gate \
     < <(jq -sc '.' "$results_file") >/dev/null 2>&1 ||
     echo "finalize_gate.sh: the finalize record could not be written" >&2
 else

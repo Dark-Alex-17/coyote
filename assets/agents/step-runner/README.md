@@ -199,7 +199,10 @@ is made absolute by `resolve_step`, and `implement` and
 `implement` seats the coder at its round tier (`inputs: verify_tier: 'round'`,
 see the coder's [Verify tiers](../coder/README.md#verify-tiers)), with
 `baseline_floor` set to the HEAD `resolve_step` found when the step started,
-so the coder's base suite stays anchored there. Each coder lap runs only the
+so the coder's base suite stays anchored there. While that floor is still
+HEAD, the coder treats it as implicit and may take its base from the nearest
+recorded commit on HEAD's first-parent chain (see the coder's
+[Baseline tests](../coder/README.md#baseline-tests)). Each coder lap runs only the
 targeted and impacted tests its change can break; the full suite and lint run
 once per step, at this graph's own format/lint, build and test gates, which
 act as the step's finalize gate. Before them, `verify_format_lint` cancels
@@ -209,15 +212,19 @@ worktrees removed) and names them at the top of `format_output`: these gates
 fail any red suite, so they never need that base, and a job holding
 `build_lock` would make them wait. `verify_tests` reuses a finalize record
 (`.shared/verify_record.py`) for the worktree tree whose every test result is
-green with exit 0 instead of running the suite again, saying so in
-`tests_output`. A record green only because its failures matched the base
+green with exit 0 and ran this step's test command instead of running the
+suite again, saying so in `tests_output`. A record of another test command
+is not reused. A record green only because its failures matched the base
 suite is not reused, since this gate fails any suite that exits non-zero.
-After a green run it writes one
-holding the build and lint gates that preceded it and the suite, so a
-final-tier review-gauntlet on the same tree reuses it too. A red run writes
-nothing: this gate compares no base suite, so its reds are not finalize
-results. `STEP_COMPLETE` reports `Tests: passed (full suite and lint at the
-step gate; the coder ran targeted and impacted tests per lap)`.
+It writes no record: a finalize record counts only when
+`.shared/finalize_gate.sh` wrote it, since only that gate runs fmt, check,
+lint and the suite together on one tree. `STEP_COMPLETE` reports
+`Build: <build_status> | Tests: <tests_status> | Lint: <lint_status>` as
+these gates set them, and the review question shows the same line: for
+example `passed (full suite at the step gate)`, `passed (finalize record for
+this tree reused; ...)` or `NOT RUN (no build/check command configured or
+detected)`. A fix lap resets all three to `NOT RUN`. Each coder lap ran only
+targeted and impacted tests.
 
 ## Tuning
 
@@ -245,6 +252,11 @@ step gate; the coder ran targeted and impacted tests per lap)`.
   expands when the gate runs.
   `flock` is util-linux (not shipped on macOS); any wrapper that
   serialises its argument command works.
+- `base_env` (default empty): a shell fragment the spawned coder runs under
+  the `build_lock` prefix just before every base suite command, never
+  before a worktree gate, e.g. `export OUT_DIR="$PWD/out"`, so the base
+  checkout does not share a build output dir with the worktree (see the
+  coder's [Variables](../coder/README.md)).
 
 Environment overrides honored by the script nodes:
 

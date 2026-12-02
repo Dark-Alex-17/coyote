@@ -371,12 +371,28 @@ gate_prefix() {
   printf '%s' "${LLM_AGENT_VAR_BUILD_LOCK:-}"
 }
 
+# gate_strip_prefix prints `cmd` without its leading copies of gate_prefix,
+# each followed by whitespace. A command copied from an earlier `Ran:` line
+# already holds the prefix, and a lock wrapper nested in itself waits on its
+# own lock forever.
+gate_strip_prefix() {
+  local cmd=$1 prefix
+  prefix=$(gate_prefix)
+  if [[ -n "$prefix" ]]; then
+    while [[ "$cmd" == "$prefix"[[:space:]]* ]]; do
+      cmd=${cmd#"$prefix"}
+      cmd=${cmd#"${cmd%%[![:space:]]*}"}
+    done
+  fi
+  printf '%s' "$cmd"
+}
+
 # gate_ran prints the command run_gate effectively ran for `cmd`: the prefix
 # and the command, or just the command when no prefix is set. Gate scripts
 # use it for their `Ran:` lines.
 gate_ran() {
   local ran
-  ran="$(gate_prefix) $1"
+  ran="$(gate_prefix) $(gate_strip_prefix "$1")"
   printf '%s' "${ran# }"
 }
 
@@ -403,7 +419,8 @@ gate_unexport_agent_vars() {
 # are not exported, so nothing the command starts sees them.
 # Usage: output=$(cd "$dir" && run_gate "$cmd" 2>&1) || rc=$?
 run_gate() {
-  local cmd=$1 prefix
+  local cmd prefix
+  cmd=$(gate_strip_prefix "$1")
   prefix=$(gate_prefix)
   (
     gate_unexport_agent_vars
@@ -476,9 +493,11 @@ trim_output() {
 # commits that landed on the base after branching never surface as changes.
 # Explicit `..` ranges pass through, and so does a checkpoint commit on top of
 # HEAD that no ref holds, whose merge-base would be HEAD. Prints the base to
-# diff from. Returns 1 when there is no merge-base (printing the base as given)
-# and 2, printing nothing, for an option-shaped base that git would read as a
-# flag.
+# diff from: an endpoint for `git diff <base>`, not always the start of a
+# `<base>..HEAD` range, since a checkpoint is ahead of HEAD and a base with no
+# merge-base shares no history with it. Returns 1 when there is no merge-base
+# (printing the base as given) and 2, printing nothing, for an option-shaped
+# base that git would read as a flag.
 # Usage: resolve_diff_base <project_dir> <base>
 resolve_diff_base() {
   local project_dir="$1" base="$2" mb head commit held

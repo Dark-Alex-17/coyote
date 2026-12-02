@@ -25,6 +25,21 @@ _diff_base() {
   fi
 }
 
+# Prints the output of git run in <project_dir>. When git fails it prints
+# `error: git <subcommand> failed: <output>` instead and returns 1, so the
+# caller can tell a refused revision from an empty change.
+# Usage: _git <project_dir> <subcommand> [args...]
+_git() {
+  local project_dir="$1" output rc=0
+  shift
+  output=$(cd "${project_dir}" && git "$@" 2>&1) || rc=$?
+  if ((rc)); then
+    printf 'error: git %s failed: %s' "$1" "${output}"
+    return 1
+  fi
+  printf '%s' "${output}"
+}
+
 # @cmd Internal dynamic-instructions hook - renders instructions.md against the agent variables. Not for model use.
 _instructions() {
   render_instructions "$LLM_AGENT_ROOT_DIR/instructions.md" >> "$LLM_OUTPUT"
@@ -38,8 +53,14 @@ get_changed_files() {
   # shellcheck disable=SC2154
   _diff_base "${project_dir}" "${argc_base}" || return 1
   local stat_output status_output
-  stat_output=$(cd "${project_dir}" && git diff --stat --no-ext-diff --no-textconv "${REPLY}" -- 2>&1) || true
-  status_output=$(cd "${project_dir}" && git diff --name-status --no-ext-diff --no-textconv "${REPLY}" -- 2>&1) || true
+  if ! stat_output=$(_git "${project_dir}" diff --stat --no-ext-diff --no-textconv "${REPLY}" --); then
+    echo "${stat_output}" >> "$LLM_OUTPUT"
+    return 1
+  fi
+  if ! status_output=$(_git "${project_dir}" diff --name-status --no-ext-diff --no-textconv "${REPLY}" --); then
+    echo "${status_output}" >> "$LLM_OUTPUT"
+    return 1
+  fi
   if [[ -z "${stat_output}" ]]; then
     echo "No changes found in ${project_dir} against '${argc_base}'." >> "$LLM_OUTPUT"
     return 0
@@ -66,11 +87,15 @@ get_diff() {
   if [[ -n "${argc_path:-}" ]]; then
     paths=("${argc_path}")
   fi
-  local diff_output
+  local diff_output rc=0
   if ((${#paths[@]})); then
-    diff_output=$(cd "${project_dir}" && git diff --no-ext-diff --no-textconv "${REPLY}" -- "${paths[@]}" 2>&1) || true
+    diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv "${REPLY}" -- "${paths[@]}") || rc=$?
   else
-    diff_output=$(cd "${project_dir}" && git diff --no-ext-diff --no-textconv "${REPLY}" -- 2>&1) || true
+    diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv "${REPLY}" --) || rc=$?
+  fi
+  if ((rc)); then
+    echo "${diff_output}" >> "$LLM_OUTPUT"
+    return 1
   fi
   if [[ -z "${diff_output}" ]]; then
     echo "No changes found in ${project_dir} against '${argc_base}'." >> "$LLM_OUTPUT"
@@ -80,15 +105,28 @@ get_diff() {
 }
 
 # @cmd List the commits of the change, oldest last, to see how the work was sliced.
-# @option --base! Base of the change: a ref, a commit SHA, or an explicit "a..b" range. Bare refs start at their merge-base with HEAD.
+# @option --base! Base of the change: a ref, a commit SHA, or an explicit "a..b" range. Bare refs start at their merge-base with HEAD; for a checkpoint commit ahead of HEAD it lists the commits the checkpoint is ahead by.
 get_log() {
   local project_dir
   project_dir=$(_project_dir)
   _diff_base "${project_dir}" "${argc_base}" || return 1
   local range="${REPLY}"
-  [[ "${range}" == *..* ]] || range="${range}..HEAD"
+  if [[ "${range}" != *..* ]]; then
+    # A checkpoint base sits on top of HEAD, so REPLY..HEAD would be empty;
+    # list the commits it is ahead by instead and say so.
+    if (cd "${project_dir}" && git merge-base --is-ancestor HEAD "${REPLY}" 2>/dev/null) &&
+      ! (cd "${project_dir}" && git merge-base --is-ancestor "${REPLY}" HEAD 2>/dev/null); then
+      range="HEAD..${REPLY}"
+      echo "'${argc_base}' is ahead of HEAD, so the change is the uncommitted work on top of it. Commits in ${range}:" >> "$LLM_OUTPUT"
+    else
+      range="${range}..HEAD"
+    fi
+  fi
   local log_output
-  log_output=$(cd "${project_dir}" && git log --oneline --no-decorate "${range}" -- 2>&1) || true
+  if ! log_output=$(_git "${project_dir}" log --oneline --no-decorate "${range}" --); then
+    echo "${log_output}" >> "$LLM_OUTPUT"
+    return 1
+  fi
   if [[ -z "${log_output}" ]]; then
     echo "No commits in ${range}." >> "$LLM_OUTPUT"
     return 0

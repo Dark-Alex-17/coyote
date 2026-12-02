@@ -42,9 +42,15 @@ fi
 # order, targeted then impacted, under one shared deadline. A red command is
 # judged against the base suite (reused, awaited, or re-run at the base on
 # demand) and the run stops at the first red that is not pre-existing. The
-# full suite and lint are left to the finalize gate. A selected command
-# holding a carriage return or line feed is dropped: one could forge a line
-# of the report.
+# full suite and lint are left to the finalize gate. Trailing whitespace is
+# stripped from each selected command; one still holding a carriage return
+# or line feed could forge a line of the report, so it is dropped and named,
+# JSON-quoted, on a Dropped: line. The configured full test command is never
+# dropped. The commands red in the previous lap (red_carry) run first
+# whatever this lap selected, so a red lap is never followed by a NOT RUN.
+# A lap that ends without judging its commands (timed out, infra failure,
+# selection fault) keeps the previous carry, or the re-run after it could
+# select nothing and pass as NOT RUN.
 if [[ "$tier" == "round" ]]; then
   shared="$(dirname "$0")/../../.shared"
   started=$SECONDS
@@ -52,25 +58,39 @@ if [[ "$tier" == "round" ]]; then
   pinned_base=$(printf '%s' "$state" | jq -r '.baseline_base // "" | strings')
   budget=$deadline
   (( budget > 0 )) || budget=3300
+  ROUND_FULL=$(gate_test_command "$project_dir")
+  round_full=${ROUND_FULL%"${ROUND_FULL##*[![:space:]]}"}
+  export ROUND_FULL
   selection=$(printf '%s' "$state" | jq -c '
-    def picked: if type == "array" then map(strings | select(test("\\S")) | select(test("[\\r\\n]") | not)) else [] end;
-    {
-      targeted: (.targeted | picked),
-      impacted: (.impacted | picked),
+    (env.ROUND_FULL | sub("\\s+\\z"; "")) as $full
+    | def cleaned: if type == "array" then map(strings | sub("\\s+\\z"; "") | select(test("\\S"))) else [] end;
+    def picked: cleaned | map(select((test("[\\r\\n]") | not) or . == $full));
+    def dropped: cleaned | map(select(test("[\\r\\n]") and . != $full));
+    (.red_carry | picked) as $carry
+    | {
+      targeted: ($carry + ((.targeted | picked) - $carry)),
+      impacted: ((.impacted | picked) - $carry),
+      dropped: [(.red_carry, .targeted, .impacted) | dropped[]],
       reason: ((.reason // "") | tostring | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")
         | if . == "" then "no reason given" else . end)
+        + (if ($carry | length) > 0 then "; the previous lap'"'"'s red commands run again" else "" end)
     }')
   ROUND_REASON=$(jq -r '.reason' <<<"$selection")
-  export ROUND_REASON
+  ROUND_DROPPED=$(jq -r 'if (.dropped | length) > 0
+    then "Dropped: " + (.dropped | map(@json) | join(", ")) + " (a selected command holding a line break never runs)"
+    else "" end' <<<"$selection")
+  export ROUND_REASON ROUND_DROPPED
   count=$(jq '(.targeted + .impacted) | length' <<<"$selection")
   ntargeted=$(jq '.targeted | length' <<<"$selection")
   if (( count == 0 )); then
     printf '%s' "$state" | jq -c '{
       "tests_ok": true,
-      "tests_output": ("(GATE NOT RUN: no targeted or impacted tests were selected (" + env.ROUND_REASON + "). This is NOT evidence that tests passed, and never report the tests as green.)"),
+      "tests_output": ("(GATE NOT RUN: no targeted or impacted tests were selected (" + env.ROUND_REASON + "). This is NOT evidence that tests passed, and never report the tests as green.)"
+        + (if env.ROUND_DROPPED == "" then "" else "\n" + env.ROUND_DROPPED end)),
       "tests_verdict": ("NOT RUN: no targeted or impacted tests selected: " + env.ROUND_REASON),
       "tests_tier": "round: no targeted or impacted tests selected; full suite and lint deferred to the finalize gate",
       "baseline_report": ("\nBaseline mode: " + (.baseline_mode | if type == "string" and . != "" then . else "none" end)),
+      "red_carry": [],
       "_next": "self_review"
     }'
     exit 0
@@ -197,11 +217,18 @@ if [[ "$tier" == "round" ]]; then
   out_file=$(mktemp)
   sections_file=$(mktemp)
   results_file=$(mktemp)
-  trap 'rm -f "$out_file" "$sections_file" "$results_file"' EXIT
+  red_file=$(mktemp)
+  state_copy=$(mktemp)
+  trap 'rm -f "$out_file" "$sections_file" "$results_file" "$red_file" "$state_copy"' EXIT
+  printf '%s' "$state" >"$state_copy"
+  if [[ -n "$ROUND_DROPPED" ]]; then
+    printf '%s\n\n' "$ROUND_DROPPED" >"$sections_file"
+  fi
   outcome=ok
   fail_rc=0
   accepted_rc=''
   timed_cmd=''
+  fault_cmd=''
   infra_cmd=''
   infra_line=''
   targeted_labels=()
@@ -212,7 +239,7 @@ if [[ "$tier" == "round" ]]; then
 
   for ((i = 0; i < count; i++)); do
     raw=$(jq -r --argjson i "$i" '(.targeted + .impacted)[$i]' <<<"$selection")
-    c=$(gate_test_command_for_run "$raw")
+    c=$(gate_strip_prefix "$(gate_test_command_for_run "$raw")")
     role=impacted
     if (( i < ntargeted )); then
       role=targeted
@@ -256,6 +283,16 @@ if [[ "$tier" == "round" ]]; then
           note="INFRA FAILURE: $GATE_INFRA_LINE; the gate wrapper could not run it, so it produced no verdict"
         elif (( rc == 0 )); then
           verdict=green
+        elif [[ -n "$round_full" && "$raw" != "$round_full" ]] && gate_ran_no_test "$out_file"; then
+          # A selected command that fails before any test runs (a target the
+          # package does not have) says nothing about the code. The lap stops
+          # without counting red, and select_fault runs the full test
+          # command, whose own failure is an ordinary red lap.
+          outcome=select_fault
+          fault_cmd=$raw
+          fail_rc=$rc
+          verdict=select_fault
+          note="SELECTION FAULT: it exited without running any test, so this lap is not counted red; the full test command runs instead"
         else
           round_classify "$c" "$rc" "$out_file"
           verdict=$CLASS_VERDICT
@@ -267,6 +304,7 @@ if [[ "$tier" == "round" ]]; then
           else
             outcome=failed
             fail_rc=$rc
+            printf '%s' "$raw" | jq -Rsc '.' >>"$red_file"
           fi
         fi
         {
@@ -349,36 +387,61 @@ if [[ "$tier" == "round" ]]; then
   ROUND_REPORT=$(printf '\n%s' "${report_lines[@]}")
   ROUND_ACCEPTED=$(printf '%s\n' ${accepted[@]+"${accepted[@]}"})
   export ROUND_TIER ROUND_REPORT ROUND_ACCEPTED ROUND_RECORD="$record_line" ROUND_TIMED_CMD="$timed_cmd" ROUND_MODE="$mode_now"
-  export ROUND_INFRA_CMD="$infra_cmd" ROUND_INFRA_LINE="$infra_line"
+  export ROUND_INFRA_CMD="$infra_cmd" ROUND_INFRA_LINE="$infra_line" ROUND_FAULT_CMD="$fault_cmd"
+  ROUND_RAN_FULL=$(jq -r '(.targeted + .impacted) | any(. == (env.ROUND_FULL | sub("\\s+\\z"; "")))' <<<"$selection")
+  export ROUND_RAN_FULL
+  timeout_route=$(gate_timeout_route "$state")
   printf '%s\n' "$record_line" >>"$sections_file"
+  # A selection fault is recorded in selection_fault and named on the next
+  # lap that judges its commands, so a passing full command never hides
+  # that the selected one failed unread. A lap that judged nothing keeps it.
   jq -nc \
     --rawfile sections "$sections_file" \
     --arg outcome "$outcome" \
     --argjson fail_rc "$fail_rc" \
     --arg accepted_rc "$accepted_rc" \
+    --slurpfile red "$red_file" \
+    --slurpfile st "$state_copy" \
+    --argjson route "$timeout_route" \
     '(env.ROUND_ACCEPTED | split("\n") | map(select(. != ""))) as $accepted
+    | ($st[0].selection_fault | if type == "string" then . else "" end) as $fault
+    | (if $fault == "" or $outcome == "select_fault" then ""
+       else "Selection fault: " + $fault + "." end) as $fault_line
+    | (if $outcome == "ok" or $outcome == "failed" then $red
+       else ($st[0].red_carry | if type == "array" then map(strings) else [] end) + $red
+         | reduce .[] as $c ([]; if any(.[]; . == $c) then . else . + [$c] end)
+       end) as $carry
     | {
         "tests_ok": ($outcome == "ok"),
-        "tests_output": $sections,
+        "tests_output": ((if $fault_line == "" then "" else $fault_line + "\n\n" end) + $sections),
         "tests_verdict": (
           if $outcome == "timed_out" then "TIMED OUT after " + env.GATE_DEADLINE + " s"
           elif $outcome == "infra_failure" then "INFRA FAILURE: " + env.ROUND_INFRA_LINE
+          elif $outcome == "select_fault" then "SELECTION FAULT: `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without running any test"
           elif $outcome == "failed" then "failed (exit \($fail_rc))"
           elif ($accepted | length) > 0 then
             "red, matches the pre-run baseline (exit \($accepted_rc)); accepted pre-existing failures: " + ($accepted | join(", "))
+          elif $fault_line != "" and env.ROUND_RAN_FULL == "true" then "passed (full test command)"
           else "passed"
-          end),
+          end)
+          + (if $fault_line == "" then "" else "; " + $fault end),
         "tests_tier": env.ROUND_TIER,
-        "baseline_report": env.ROUND_REPORT,
+        "baseline_report": ((if $fault_line == "" then "" else "\n" + $fault_line end) + env.ROUND_REPORT),
         "baseline_mode": env.ROUND_MODE,
-        "_next": (if $outcome == "timed_out" or $outcome == "infra_failure" then "end_failure"
+        "red_carry": $carry,
+        "_next": (if $outcome == "infra_failure" then "end_failure"
+          elif $outcome == "select_fault" then "select_fault"
           elif $outcome == "failed" then "fix_loop_gate" else "self_review" end)
       }
     + (if $outcome == "timed_out" then
         {"gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before `" + env.ROUND_TIMED_CMD + "` finished. This is not a red run: raise test_timeout or select fewer tests.")}
+        + $route
       elif $outcome == "infra_failure" then
         {"gate_error": ("verify_tests INFRA FAILURE on `" + env.ROUND_INFRA_CMD + "`: " + env.ROUND_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it.")}
-      else {} end)'
+      elif $outcome == "select_fault" then
+        {"last_script_error": ("script '"'"'verify_tests'"'"' found a selection fault: `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without running any test"),
+         "selection_fault": ("selected `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without a readable test result")}
+      else {"selection_fault": ""} end)'
   exit 0
 fi
 
@@ -398,20 +461,22 @@ export GATE_DIR="$project_dir" GATE_DEADLINE="$deadline" GATE_FAILURE_HASH='' GA
 # on a large crate exceeds that. With `--arg out "$output"` the exec failed
 # E2BIG (exit 126), the node fell back to fix_loop_gate with tests_ok still
 # true, and the loop burned every fix attempt on a suite that had passed.
-# A suite killed at its deadline did not fail: it ends the run with a
-# timed-out verdict instead of sending the implementer to fix green code.
+# A suite killed at its deadline did not fail: verification re-runs once
+# from verify_build, then the run ends with a timed-out verdict, instead of
+# sending the implementer to fix green code.
 # Neither did a suite the build_lock wrapper could not run (an infra failure
-# that one retry did not clear), which ends the run the same way.
+# that one retry did not clear), which ends the run at once.
 if (( GATE_TIMED_OUT == 1 )); then
+  timeout_route=$(gate_timeout_route "$state")
   trim_output "$output" | jq -Rsc \
     --arg cmd "$cmd" \
+    --argjson route "$timeout_route" \
     '{
       "tests_ok": false,
       "tests_output": ("Ran: " + $cmd + "\nRan in: " + env.GATE_DIR + "\nTIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout); the suite was killed before it finished.\n\n" + .),
       "tests_verdict": ("TIMED OUT after " + env.GATE_DEADLINE + " s"),
-      "gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before the suite finished. This is not a red run: raise test_timeout or pass a narrower test_command."),
-      "_next": "end_failure"
-    }'
+      "gate_error": ("verify_tests TIMED OUT after " + env.GATE_DEADLINE + " s (test_timeout) before the suite finished. This is not a red run: raise test_timeout or pass a narrower test_command.")
+    } + $route'
   exit 0
 fi
 if [[ -n "$GATE_INFRA_LINE" ]]; then

@@ -84,6 +84,7 @@ if [[ -n "$fmt_infra" ]]; then
       "format_output": $fo,
       "lint_ok": false,
       "lint_output": "(GATE NOT RUN: the format step hit an infra failure first.)",
+      "lint_status": "NOT RUN (the format step hit an infra failure first)",
       "gate_error": ("verify_format_lint INFRA FAILURE (format): " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
       "_next": "end_failure"
     }'
@@ -96,6 +97,7 @@ if [[ -z "$lint_cmd" || "$lint_cmd" == "null" ]]; then
       "format_output": $fo,
       "lint_ok": true,
       "lint_output": "(GATE NOT RUN: no lint command configured or detected. This is NOT evidence that linting passed — set LINT_CMD or add a Taskfile lint target, and never report linting as covered.)",
+      "lint_status": "NOT RUN (no lint command configured or detected)",
       "_next": "verify_build"
     }'
   exit 0
@@ -118,6 +120,7 @@ if [[ -n "$lint_infra" ]]; then
       "format_output": $fo,
       "lint_ok": false,
       "lint_output": ("Ran: " + $cmd + "\nINFRA FAILURE: " + env.GATE_INFRA_LINE + "\n\n" + .),
+      "lint_status": "NOT RUN (infra failure)",
       "gate_error": ("verify_format_lint INFRA FAILURE (lint): " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
       "_next": "end_failure"
     }'
@@ -129,6 +132,7 @@ elif (( lint_rc == 0 )); then
       "format_output": $fo,
       "lint_ok": true,
       "lint_output": ("Ran: " + $cmd + "\n\n" + .),
+      "lint_status": "passed",
       "_next": "verify_build"
     }'
 else
@@ -140,6 +144,7 @@ else
       "format_output": $fo,
       "lint_ok": false,
       "lint_output": ("Ran: " + $cmd + "\nExit code: " + ($rc | tostring) + "\n\n" + .),
+      "lint_status": ("failed (exit " + ($rc | tostring) + ")"),
       "_next": "fix_loop_gate"
     }'
 fi

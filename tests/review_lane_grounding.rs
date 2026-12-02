@@ -63,7 +63,8 @@ fn bash_program() -> Option<PathBuf> {
         .find(|path| is_outside_system32(path))
 }
 
-/// Twin of `is_outside_system32` in src/testing.rs; change both together.
+/// Keep in step with the System32 rule in .shared/base_suite.py, src/testing.rs
+/// and tests/{agent_gate_scripts,verify_tiers,coder_gate_pins}.rs.
 /// Splits on both separators because `Path::components` leaves a Windows
 /// path whole on unix, where this is unit-tested.
 fn is_outside_system32(path: &Path) -> bool {
@@ -248,6 +249,8 @@ fn run_script_tool(
         .env("TOOL_UNDER_TEST", script)
         .env("LLM_OUTPUT", &output)
         .env("COYOTE_REVIEW_ORIGIN_CACHE", cache)
+        .env("COYOTE_CACHE_DIR", scratch.0.join("cache"))
+        .env_remove("XDG_CACHE_HOME")
         .env_remove("LLM_PROMPT_UTILS_FILE")
         .env_remove("LLM_AGENT_VAR_PROJECT_DIR")
         .env_remove("LLM_AGENT_VAR_REVIEW_GROUNDING");
@@ -1111,6 +1114,8 @@ fn run_script_env(rel: &str, state: &Value, envs: &[(&str, &str)]) -> Value {
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONUTF8", "0")
         .env("PYTHONIOENCODING", "cp1252")
+        .env("COYOTE_CACHE_DIR", dir.0.join("cache"))
+        .env_remove("XDG_CACHE_HOME")
         .env_remove("GRAPH_STATE");
     for (k, v) in envs {
         cmd.env(k, v);
@@ -1640,6 +1645,72 @@ fn anchor_gate_marks_unanchored_findings_and_keeps_them_whole() {
     assert!(
         detailed.contains("still passes the old unit"),
         "the unanchored finding renders as a full finding: {report}"
+    );
+}
+
+/// A completeness gate that crashes leaves a report verdict.py counts as a
+/// faulted lane, so the slice never reads as reviewed.
+#[test]
+fn completeness_gate_crash_counts_as_pipeline_fault() {
+    if !python_available() {
+        return;
+    }
+    let crashed = run_script(
+        "code-reviewer/scripts/completeness_gate.py",
+        &json!(["not an object"]),
+    );
+    let report = crashed["domain_report"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{crashed}"));
+    assert!(
+        report.starts_with("> ⚠️ PIPELINE-FAULT: completeness gate crashed: "),
+        "{report}"
+    );
+    let state = json!({
+        "changed_files": ["a.go"],
+        "domain_reports": [report, "clean report. DOMAIN_REVIEW_COMPLETE"],
+        "findings": [],
+        "verifier_output": "[]",
+        "anchor_checked": true
+    });
+    let verdict = run_script("code-reviewer/scripts/verdict.py", &state)["verdict_out"].clone();
+    assert_eq!(verdict["verdict"], "NEEDS-HUMAN", "{verdict}");
+    assert!(
+        verdict.to_string().contains("1 of 2 domain review lane(s)"),
+        "{verdict}"
+    );
+}
+
+/// A report still missing a section after the retry is a pipeline fault the
+/// verdict counts, so it can never read MERGE-READY.
+#[test]
+fn completeness_gate_missing_section_after_retry_counts_as_pipeline_fault() {
+    if !python_available() {
+        return;
+    }
+    let flagged = run_script(
+        "code-reviewer/scripts/completeness_gate.py",
+        &json!({
+            "domain_report": "## Domain: x\n### Findings\nnone\nDOMAIN_REVIEW_COMPLETE",
+            "gate_attempts": 1,
+            "domain_group": {"domain": "x"}
+        }),
+    );
+    let report = flagged["domain_report"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{flagged}"));
+    let state = json!({
+        "changed_files": ["a.go"],
+        "domain_reports": [report, "clean report. DOMAIN_REVIEW_COMPLETE"],
+        "findings": [],
+        "verifier_output": "[]",
+        "anchor_checked": true
+    });
+    let verdict = run_script("code-reviewer/scripts/verdict.py", &state)["verdict_out"].clone();
+    assert_ne!(verdict["verdict"], "MERGE-READY", "{verdict}");
+    assert!(
+        verdict.to_string().contains("1 of 2 domain review lane(s)"),
+        "{verdict}"
     );
 }
 

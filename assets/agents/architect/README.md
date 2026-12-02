@@ -44,7 +44,7 @@ flowchart TD
 
     taskdone --> more{"More tasks?"}
     more -->|"yes"| claim
-    more -->|"no"| finish["Phase F: full build + tests<br/>on the integrated run branch<br/>+ run-closing design retrospective (one refactor<br/>task when items are adopted)<br/>+ run-closing hygiene pass (one chore task,<br/>sweeps the whole run diff for debris)"]
+    more -->|"no"| finish["Phase F: full build + tests<br/>on the integrated run branch<br/>+ run-closing design retrospective (items default<br/>to follow-ups; small safe ones become one<br/>refactor task)<br/>+ run-closing hygiene pass (one chore task,<br/>sweeps the whole run diff for debris)"]
 
     finish --> pr["ONE DRAFT PR: run branch -> base_branch<br/>(never marked ready; user reviews first)<br/>body: task checklist + Hygiene pass + Design decisions<br/>+ Design retrospective + Follow-up / manual actions"]
     pr --> checks{"PR runs/checks<br/>green?"}
@@ -188,6 +188,9 @@ model (the Problem/Approach summary, acceptance verdicts):
 
 Both fail open to the manual path they replace: a non-zero return or a `NOTE` leaves the
 architect exactly where the prose would have had it, and says what to fix.
+
+The PR's `## Design retrospective` section is written by hand: `collect_ledger_lines` does not
+collect it, and a `retro-declined` line only ends the ledger block above it.
 
 ## Autonomy
 

@@ -83,13 +83,28 @@ the tree signals.py recorded before the lanes ran, as finalize_check.sh left
 it in full_suite_record: a missing, other-tree, red or unavailable record
 adds a `FULL-SUITE RECORD MISSING|RED|UNAVAILABLE: <detail>` blocker and a
 BLOCKED `full-suite` row, whatever the lanes said. An empty or `round` tier
-adds nothing, and any other value blocks as a PIPELINE-FAULT.
+adds nothing, and any other value blocks as a PIPELINE-FAULT and names
+`pipeline` on the GAUNTLET_REVIEW_INCOMPLETE: line. A record that is absent
+or unreadable means finalize_check never finished, so `full-suite` is named
+there too; a red, other-tree or unavailable record is a blocker only.
+
+Every run whose state names a project_dir also writes its lane table to
+`<cache>/<repo-id>/gauntlet-rounds/<HEAD sha>.json` (.shared/cache_root.py),
+atomically: each row's lane, status as `verdict`, detail and `green` (a
+GREEN or GREEN (attention) row), plus the run's verdict, tier and time.
+build_items.py narrows a settled lane on a later re-review only when the
+record at the delta's base shows it green. A record that cannot be written
+changes no verdict; the report says so, and the next re-review runs its
+settled lanes.
 """
 
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 
 # State, diffs and reports carry emoji and non-ASCII paths; never decode them
 # with the platform default (cp1252 on Windows).
@@ -223,24 +238,79 @@ def adversary_divergence_blockers(report):
 PROBE_TREE_ITEMS_MAX = 50
 TIERS = ("", "round", "final")
 FULL_SUITE_STATUSES = ("green", "red", "unavailable", "missing")
+ROUND_KIND = "gauntlet-rounds"
+ROUND_VERSION = 1
+GREEN_ROWS = ("GREEN", "GREEN (attention)")
+# Each of the round record's two git calls; the node timeout budgets both.
+GIT_SECS = 10
+
+
+def write_round_record(state, rows, verdict, tier):
+    """Writes this run's lane table for the HEAD of state's project_dir; returns
+    why nothing was written, or "" when it was written or there is no project_dir."""
+    proj = state.get("project_dir")
+    if not isinstance(proj, str) or not proj.strip():
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", proj, "rev-parse", "--verify", "-q", "HEAD^{commit}"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_SECS,
+            stdin=subprocess.DEVNULL,
+        )
+        head = r.stdout.strip()
+        if r.returncode != 0 or not head:
+            return f"git could not resolve HEAD in {proj}"
+        import cache_root
+
+        directory = cache_root.kind_dir(proj, ROUND_KIND, create=True, timeout=GIT_SECS)
+        record = {
+            "version": ROUND_VERSION,
+            "head": head,
+            "tier": tier,
+            "verdict": verdict,
+            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "lanes": [
+                {"lane": lane, "verdict": status, "detail": detail, "green": status in GREEN_ROWS}
+                for lane, (status, detail) in rows.items()
+            ],
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".round-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(record, f, indent=2)
+            os.replace(tmp, os.path.join(directory, f"{head}.json"))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except (ImportError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as e:
+        return one_line(e)
+    return ""
 
 
 def full_suite_check(state):
-    """(status, detail) of the finalize record for the tree recorded before the lanes."""
+    """(status, detail, unfinished) of the finalize record for the tree recorded
+    before the lanes; unfinished when finalize_check left no readable record."""
     record = state.get("full_suite_record")
     if not isinstance(record, dict) or record.get("status") not in FULL_SUITE_STATUSES:
-        return "missing", "the finalize check did not finish, so no record was looked up or written"
+        return "missing", "the finalize check did not finish, so no record was looked up or written", True
     before = state.get("review_tree_before") or ""
     if not before:
-        return "missing", state.get("review_tree_error") or "the worktree tree before the lanes was not recorded"
+        return (
+            "missing",
+            state.get("review_tree_error") or "the worktree tree before the lanes was not recorded",
+            False,
+        )
     status = record["status"]
     detail = record.get("detail") if isinstance(record.get("detail"), str) else ""
     if record.get("tree") != before:
         other = record.get("tree") or "no tree"
         mismatch = f"the record is for {other}, not the reviewed tree {before}"
         detail = f"{detail}; {mismatch}" if detail else mismatch
-        return ("missing" if status == "green" else status), detail
-    return status, detail
+        return ("missing" if status == "green" else status), detail, False
+    return status, detail, False
 
 
 def tree_change_lines(state, probe_report):
@@ -294,7 +364,8 @@ def main():
     blockers, attention, reports = [], [], []
     rows = {}
     # lane -> the "Review incomplete" line for a lane that completed with a
-    # verdict but reported its own review as incomplete.
+    # verdict but reported its own review as incomplete, or for full-suite
+    # when the finalize check never finished.
     incomplete_detail = {}
     malformed = set()
     lane_attempts = state.get("lane_attempts")
@@ -588,18 +659,20 @@ def main():
                 record("debris", "BLOCKED", f"malformed findings ({shape})")
 
     tier = state.get("verification_tier") or ""
+    tier_fault = None
     if tier not in TIERS:
-        blockers.append(
-            f"pipeline: PIPELINE-FAULT -- verification_tier {tier!r} is not '', round or final -- never a pass"
-        )
+        tier_fault = f"PIPELINE-FAULT -- verification_tier {tier!r} is not '', round or final"
+        blockers.append(f"pipeline: {tier_fault} -- never a pass")
         record("full-suite", "BLOCKED", "unknown verification_tier")
     elif tier == "final":
-        status, detail = full_suite_check(state)
+        status, detail, unfinished = full_suite_check(state)
         if status == "green":
             record("full-suite", "GREEN", detail)
         else:
             blockers.append(f"FULL-SUITE RECORD {status.upper()}: {detail}")
             record("full-suite", "BLOCKED", f"finalize record {status}")
+            if unfinished:
+                incomplete_detail["full-suite"] = f"full-suite: {detail}"
 
     # retry_gate restores an exhausted lane's LAST report, which may be an
     # earlier clean verdict — an incomplete lane must block regardless of
@@ -615,6 +688,8 @@ def main():
         malformed_bookkeeping = repr(declared)[:80]
     if debris_incomplete is not None:
         incomplete.add("debris")
+    if tier_fault is not None:
+        incomplete.add("pipeline")
     incomplete.update(incomplete_detail)
     for lane in sorted(incomplete - {"pipeline"}):
         if rows.get(lane, ("", ""))[0] == "BLOCKED":
@@ -645,15 +720,16 @@ def main():
         )
 
     verdict = "BLOCKED" if blockers or incomplete else "PASS"
+    round_error = write_round_record(state, rows, verdict, tier)
 
     incomplete_lines = []
     for name in sorted(incomplete):
-        if name == "pipeline":
-            incomplete_lines.append(
-                f"pipeline: {signals_error}"
-                if pipeline_fault
-                else "pipeline: review incomplete (no fault text recorded)"
-            )
+        if name == "pipeline" and pipeline_fault:
+            incomplete_lines.append(f"pipeline: {signals_error}")
+        elif name == "pipeline" and tier_fault is not None:
+            incomplete_lines.append(f"pipeline: {tier_fault}")
+        elif name == "pipeline":
+            incomplete_lines.append("pipeline: review incomplete (no fault text recorded)")
         elif name == "debris" and debris_incomplete is not None:
             incomplete_lines.append(f"debris: {debris_incomplete}")
         elif name in incomplete_detail:
@@ -701,6 +777,8 @@ def main():
         )
     if probe_lines:
         md += "\n\n## Probe-written tests\n" + "\n".join(one_line(line) for line in probe_lines)
+    if round_error:
+        md += f"\n\n> No round record was written ({one_line(round_error)}), so a later re-review runs its settled lanes."
     md += "\n\n## Full lane reports\n"
     for lane, rep in reports:
         md += f"\n<details><summary>{lane}</summary>\n\n{rep}\n\n</details>\n"

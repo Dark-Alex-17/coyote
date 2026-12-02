@@ -503,8 +503,8 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
      Forced lanes: adversary<, probe — add probe when the task changed consumer-facing surface and the plan carries a local-run recipe>
      Plan / acceptance criteria: <the task's acceptance criteria, pasted verbatim>
      Local-run recipe / usage suites: <from the plan, when present>"
-     --variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
-     <— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+     --variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
+     <- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line, carried in Sisyphus's report); never guess, and pass "[]" when none apply>
      ```
 
      `debris_exclude` takes the same `<plans rel>` the run-closing hygiene pass computes for its
@@ -581,8 +581,8 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
      <paste the task index.md body + the relevant PLAN-<slug>.md section VERBATIM>
      <paste the plan's ## Quality bar section VERBATIM — recorded dropped practices are
      conformance facts, not divergences>"
-     --variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
-     <— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+     --variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans rel>\"]", "verification_tier": "round"}
+     <- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line, carried in Sisyphus's report); never guess, and pass "[]" when none apply>
      ```
 
      Same trust boundary as the gauntlet spawn: verification commands are declared via
@@ -802,8 +802,10 @@ these substitutions:
   the GROUP's tasks into the GROUP's PR body.
 - `$base` (steps 2 and 3) = the group's GROUP BASE SHA recorded at branch creation -- NOT
   `merge-base {{base_branch}} HEAD`, which on a stacked branch reaches back through earlier
-  groups' work and re-sweeps their diffs. The refactor task is `TASK-NNN-g<N>-refactor` and the
-  hygiene task `TASK-NNN-g<N>-hygiene`, each `blocked_by` every other task in the group.
+  groups' work and re-sweeps their diffs. The refactor task is `TASK-NNN-g<N>-refactor`,
+  `blocked_by` every other implementation task in the group; the hygiene task is
+  `TASK-NNN-g<N>-hygiene`, `blocked_by` every other task in the group, the refactor task
+  included unless step 2 turned it into a follow-up.
 - The PR (step 4) goes from the group branch to its PR-strategy target: group 1 ->
   {{base_branch}}; group N+1 → group N's branch while that PR is unmerged. Title:
   `PLAN-<slug> [g<N>/<total>]: <group title>`. The body's task checklist lists the GROUP's tasks,
@@ -813,7 +815,7 @@ these substitutions:
 - Step 5 (checks green) also gates STARTING the next group: do not fork group N+1 until group N's
   PR checks are green.
 - Step 2 tags each decline it records in the PLAN file with the group:
-  `retro-declined (g<N>): <item> -- <reason>`, so each group's PR body lists its own.
+  `retro-declined: (g<N>) <item> -- <reason>`, so each group's PR body lists its own.
 - Steps 6-9 run once, at the end: create follow-up tasks from ALL groups' rollups and append each
   created TASK id to the group PR body it belongs to; set the PLAN `status: implemented` with
   EVERY group PR link; the final report lists every group's draft PR URL in stack order.
@@ -848,34 +850,51 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    your judgement: keep it as a follow-up, adopt it, or decline it with a reason recorded as
    `retro-declined: <item> -- <reason>` in the refactor task's `log.md` (in the PLAN file when no
    refactor task is created). Then:
-   - **Follow-ups (the default)** -> a `Follow-ups:` line prefixed `Design retrospective:`, in
-     the refactor task's `log.md` or, when no refactor task exists, in the PLAN file next to the
-     decline lines; it becomes a step-6 follow-up task.
+   - **Follow-ups (the default)** -> a `Follow-ups:` line prefixed `Design retrospective:`, kept
+     in a todo item until step 3 creates `TASK-NNN-run-hygiene` and then written into that
+     task's `log.md`: the rollup reads only complete tasks, the hygiene task is complete before
+     step 4 rolls up, and a refactor task reverted below stays pending. Each becomes a step-6
+     follow-up task.
    - **Items you judge small and safe** (your judgement of the item, not its labels) -> per
      `task-tracking`, create ONE task `TASK-NNN-run-refactor` (`type: chore`, `blocked_by` every
      other implementation task, a row appended to the PLAN's `## Task breakdown`) whose
      `## Acceptance criteria` ARE the adopted items: each item's Better shape, plus "Behaviour
      unchanged: the full build and test suite is green". Claim it per Phase E step 1 (record its
-     BASE SHA), spawn ONE Sisyphus with a self-contained brief in the Phase E step 2 shape, and
-     run the Phase E step 4 review gauntlet with those criteria ONCE, with no fix round. It
-     passes -> close it per Phase E step 5.
+     BASE SHA), then snapshot the passing tree in {{project_dir}}, committed or not, without the
+     plans dir:
+     `git add -A && git rm -r -q --cached --ignore-unmatch -- <plans rel> && git write-tree && git reset -q`
+     prints its id and leaves nothing staged (`<plans rel>` as step 3 computes it; drop the
+     `git rm` when that is `.` or starts with `..`); keep the id in a todo item. Spawn ONE
+     Sisyphus with a self-contained brief in the Phase E step 2 shape, and run the Phase E step 4
+     review gauntlet with those criteria ONCE, with no fix round. It passes -> close it per
+     Phase E step 5.
    - **That one gauntlet blocks, or the refactor's build or tests fail** -> revert the refactor
-     so the run branch's tree equals the task's recorded BASE SHA: `git revert` its commits (no
-     history rewrite) or, in parallel mode, do not merge its task branch; `git diff --quiet
-     <BASE SHA> HEAD` confirms it. Then turn the task into a follow-up (`type: followup`,
-     `status: pending`, the gauntlet blockers logged verbatim in its `log.md`) so step 6 rolls it
-     up, and go on to step 3.
+     to the passing tree: `git revert` its commits since the task's recorded BASE SHA (no history
+     rewrite) or, in parallel mode, do not merge its task branch, and remove anything it left
+     uncommitted. The same snapshot printing the passing tree's id confirms it; the plans dir
+     stays out of both because the task bookkeeping there changes in between. Then turn the task
+     into a follow-up (`type: followup`, `status: pending`, the gauntlet blockers logged verbatim
+     in its `log.md`) so step 6 rolls it up, and go on to step 3.
+     A `GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block: revert and record
+     the follow-up the same way, with no retry and no escalation, since the run already passed
+     without the refactor.
    - **Changes the plan's agreed interface or scope** -> escalate to the user; never
      self-answered.
    - **`DESIGN_RETROSPECTIVE: CLEAN`, or the step was skipped** -> no task; one line in the
      report.
    A retrospective that faults never blocks the run: note it in the report and go on to step 3.
+   Run it ONCE per run (per group under multi): the refactor task it produced does not get a
+   second retrospective. Whatever the outcome, record one line in the PLAN file,
+   `retro-ran: <judgement> -- <CLEAN | REFACTORS <n> | not run: <reason>>` (tagged `(g<N>)` under
+   multi like the declines), and when you re-enter this step, a `retro-ran:` line already there
+   means the step is done: go on to step 3.
 3. **Run-closing hygiene pass.** Debris reviewed per task is never reviewed per run: a marker
    one task left "for a later task" looks fine in that task's diff and is only visible as debt
    across the whole run. Per `task-tracking`, create ONE task `TASK-NNN-run-hygiene` (`type:
    chore`, `blocked_by` every other task, `TASK-NNN-run-refactor` from step 2 included unless
-   step 2 turned it into a follow-up, a row appended to the PLAN's `## Task breakdown`),
-   whose `## Acceptance criteria` ARE the two gauntlet criteria quoted below (single source),
+   step 2 turned it into a follow-up, a row appended to the PLAN's `## Task breakdown`, step 2's
+   `Design retrospective:` follow-up lines written into its `log.md`), whose
+   `## Acceptance criteria` ARE the two gauntlet criteria quoted below (single source),
    claim it per Phase E step 1 (record its BASE SHA), then spawn ONE Sisyphus with a
    self-contained brief in the Phase E step 2 shape. State these carve-outs explicitly: it MAY
    touch any task's files; it MAY delete opt-in-only or CI-duplicate tests and lapsed
@@ -937,7 +956,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
      entry states which reason applies; the token is what lets the run-wide lint exit 0 once
      every surviving hit is justified. The final-tier review below runs the full suite.
    Verification: run the review gauntlet (Phase E step 4 template, but with
-   `"verification_tier": "final"` and `"baseline_floor": "<the RUN base>"`: this is the run's
+   `"verification_tier": "final"` and `"baseline_floor": "<the RUN base>"`, plus `"test_command"`
+   with the value the coders were given when a Sisyphus report names one (omit it otherwise): this is the run's
    single full-suite, formatter and lint run, on the tree the PR will carry, a red suite is judged
    only against the suite at the RUN base, and it blocks without a green full-suite record) on the hygiene
    task's own commits -- `Diff: <hygiene BASE SHA>..HEAD` -- with these two criteria pasted literally as
@@ -951,8 +971,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    (context, not criteria):" so the adversary can check it without reading its rows as
    criteria (a criterion that cites a list it cannot see is unverifiable). The gauntlet's own
    debris row only covers the hygiene
-   commits, so add the lint command above (same `--exclude <plans rel>` rule; over `$base`,
-   the RUN base, not the hygiene BASE SHA)
+   commits, so declare only the run-wide lint command: write the lint command above (same
+   `--exclude <plans rel>` rule; over `$base`, the RUN base, not the hygiene BASE SHA)
    to that spawn's `verification_commands` variable, and declare nothing else there: the full
    suite, formatter and lint come from the gauntlet's finalize record, while every declared
    command still runs at this tier. The run-wide lint is then a recorded
@@ -983,9 +1003,9 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
      completed tasks' `log.md` files (the pattern, the files it lives in, the call sites it
      touched); omit the section entirely when there are none,
    - a **`## Design retrospective`** section: one line saying whether step 2 ran or was skipped
-     and why, the refactor task id when one was created (its row also lands in the task
-     checklist), every `retro-declined:` line, and beside them every item step 2 deferred as
-     too large (its `Design retrospective:` follow-up line),
+     and why, the refactor task id when one was created (a closed one's row also lands in the
+     task checklist), every `retro-declined:` line, every `Design retrospective:` follow-up line, and
+     a reverted refactor task's id with its gauntlet blockers,
 <!-- when:escalation_policy=autonomous -->
    - a **`## Decisions taken autonomously`** section (only when `escalation_policy: autonomous`
      resolved anything): one line per self-resolved decision with its basis and what changed —

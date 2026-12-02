@@ -136,6 +136,16 @@ fi
 # lock ahead of them; its base is still fixed here, so a HEAD that moves
 # before the job starts cannot change what the change is judged against.
 if [[ $(gate_verify_tier) == "round" ]]; then
+  # implicit_base_note prints the paragraph naming a base that no floor chose,
+  # from the implicit_depth field of base_suite.py output $1, or nothing.
+  implicit_base_note() {
+    local depth base
+    depth=$(jq -r '.implicit_depth // 0' <<<"$1")
+    base=$(jq -r '.base // ""' <<<"$1")
+    if [[ "$depth" =~ ^[1-9][0-9]*$ ]]; then
+      printf "No baseline_floor named this run's base, so the base is %s, the nearest commit on HEAD's first-parent chain with a base suite record or job, %s commit(s) before HEAD." "${base:0:7}" "$depth"
+    fi
+  }
   if ! command -v python3 >/dev/null 2>&1; then
     BASELINE_MODE=none
     BASELINE_NOTE="python3 is not available to run the base suite, so no baseline was recorded and every failing test counts as this run's to fix."
@@ -147,6 +157,7 @@ if [[ $(gate_verify_tier) == "round" ]]; then
       --floor "${LLM_AGENT_VAR_BASELINE_FLOOR:-}" 2>/dev/null) || resolved='{}'
     BASELINE_KEY=$(jq -r '.key // ""' <<<"$resolved")
     BASELINE_BASE=$(jq -r '.base // ""' <<<"$resolved")
+    BASELINE_EXTRA=$(implicit_base_note "$resolved")
     BASELINE_MODE="background (deferred: build_lock)"
     BASELINE_STATUS=pending
     BASELINE_NOTE="The baseline is pending: the base suite starts once this lap's selected tests release build_lock, and failures are classified against it when a test goes red."
@@ -159,11 +170,14 @@ if [[ $(gate_verify_tier) == "round" ]]; then
   BASELINE_BASE=$(jq -r '.base // ""' <<<"$started")
   short_base=${BASELINE_BASE:0:7}
   error=$(jq -r '.error // ""' <<<"$started")
+  implicit=$(implicit_base_note "$started")
+  BASELINE_EXTRA=$implicit
   case $(jq -r '.mode // ""' <<<"$started") in
     reused)
       BASELINE_MODE=reused
       record=$(jq -r '.record' <<<"$started")
       BASELINE_EXTRA="This baseline was recorded at $short_base ($(jq -r '.recorded_at // ""' "$record")) and reused; the suite was not run again."
+      [[ -z "$implicit" ]] || BASELINE_EXTRA+=" $implicit"
       reuse_record "$record"
       exit 0
       ;;
@@ -240,13 +254,23 @@ if [[ -n "$porcelain" ]]; then
   exit 0
 fi
 
-# When the caller names the commit its run started from (baseline_floor), the
-# nearest record on HEAD's first-parent chain is reused only when the floor is
-# an ancestor of the record's commit, no merge commit lies between that commit
-# and HEAD, and every commit in between has a committer date on or after the
-# record's recorded_at. Anything else runs the suite.
+# The nearest record on HEAD's first-parent chain is reused only when no merge
+# commit lies between that commit and HEAD and every commit in between has a
+# committer date on or after the record's recorded_at. A baseline_floor naming
+# a commit before HEAD must also be an ancestor of the record's commit; with
+# no floor, or one naming HEAD, the rule is implicit, so a resumed run that
+# already committed is not baselined on its own edits. A floor naming no
+# commit runs the suite.
 floor=${LLM_AGENT_VAR_BASELINE_FLOOR:-}
-if [[ -n "$floor" ]] && floor=$(git -C "$workdir" rev-parse --verify -q "$floor^{commit}" 2>/dev/null); then
+walk=implicit
+if [[ -n "$floor" ]]; then
+  if ! floor=$(git -C "$workdir" rev-parse --verify -q "$floor^{commit}" 2>/dev/null); then
+    walk=''
+  elif [[ "$floor" != "$head" ]]; then
+    walk=explicit
+  fi
+fi
+if [[ -n "$walk" ]]; then
   ancestor=''
   ancestor_record=''
   while IFS= read -r sha; do
@@ -258,7 +282,7 @@ if [[ -n "$floor" ]] && floor=$(git -C "$workdir" rev-parse --verify -q "$floor^
     fi
   done < <(git -C "$workdir" rev-list --first-parent --skip=1 --max-count=50 HEAD 2>/dev/null)
   if [[ -n "$ancestor" ]] && valid_record "$ancestor_record" &&
-    git -C "$workdir" merge-base --is-ancestor "$floor" "$ancestor" 2>/dev/null &&
+    { [[ $walk == implicit ]] || git -C "$workdir" merge-base --is-ancestor "$floor" "$ancestor" 2>/dev/null; } &&
     merges=$(git -C "$workdir" rev-list --merges "$ancestor..HEAD" 2>/dev/null) && [[ -z "$merges" ]]; then
     recorded_at=$(jq -r '.recorded_at // ""' "$ancestor_record")
     # Fixed-width UTC timestamps compare as strings, so the earliest committer
@@ -269,7 +293,11 @@ if [[ -n "$floor" ]] && floor=$(git -C "$workdir" rev-parse --verify -q "$floor^
       [[ -n "$earliest" && ! "$earliest" < "$recorded_at" ]]; then
       between=$(git -C "$workdir" rev-list --reverse --abbrev-commit --abbrev=7 "$ancestor..HEAD" | paste -sd ' ' -)
       count=$(printf '%s\n' "$dates" | wc -l | tr -d ' ')
-      BASELINE_EXTRA="This baseline was recorded on ${ancestor:0:7} ($recorded_at), $count commit(s) before HEAD $short_head ($between), all made after it, and reused; the suite was not run again."
+      if [[ $walk == implicit ]]; then
+        BASELINE_EXTRA="No baseline_floor named this run's base, so the nearest stored baseline on HEAD's first-parent chain was reused: it was recorded on ${ancestor:0:7} ($recorded_at), $count commit(s) before HEAD $short_head ($between), all made after it; the suite was not run again."
+      else
+        BASELINE_EXTRA="This baseline was recorded on ${ancestor:0:7} ($recorded_at), $count commit(s) before HEAD $short_head ($between), all made after it, and reused; the suite was not run again."
+      fi
       BASELINE_REUSED_FROM="${ancestor:0:7}, $count commit(s) before HEAD $short_head"
       reuse_record "$ancestor_record"
       exit 0

@@ -6,25 +6,37 @@ the live tree is never touched and an edited tree does not stop it. A
 separate worktree directory means a separate in-tree build output; a build
 directory shared through the environment is what build_lock serialises, and
 the job runs its command under that prefix like every other gate. The
-command never sees the caller's LLM_AGENT_VAR_* variables.
+command never sees the caller's LLM_AGENT_VAR_* variables. A shared build
+directory would let the worktree reuse artifacts built in the base checkout,
+which is removed after the run, so the base_env variable (a shell fragment
+evaluated under the prefix before the command, kept in the job status) lets
+a host point the base run somewhere else.
 
 A job is claimed with an atomic mkdir of `jobs/<key>/` under
-`<git-common-dir>/coyote-baselines/`; whoever loses the mkdir attaches to
+the repository's coyote-baselines directory in the user cache
+(cache_root.py); whoever loses the mkdir attaches to
 the job instead of starting a second one, and a job found dead is never
 restarted: its callers re-run what they need at the base themselves (lazy).
+A job cancelled for a later gate is no failure, so the next start runs it
+again.
 A lazy run takes the same claim, so two callers never run the same command
-at the same base at once; one that loses to a dead job runs unclaimed. A job
-is alive while its pid exists and its heartbeat is under STALE_SECS old, so
-a reused pid does not keep a dead job alive.
+at the same base at once while the claim's status can be read; one that
+finds the claim held by a job that has ended moves it aside and claims the
+key once more, and runs unclaimed only when that fails. A job is alive while
+its pid exists and its heartbeat is under STALE_SECS old, so a reused pid
+does not keep a dead job alive.
 Where the platform has no process groups (Windows) no job is started: start
 reports the lazy mode and why, and callers re-run what they need at the base.
 Each run gets its own 0700 worktree directory (mkdtemp) under
 `coyote-baselines/worktrees/`; nothing outside that directory is ever
-removed, and a run whose worktree vanished stores no record.
+removed, and a run whose worktree vanished stores no record. The sweep also
+removes the ended jobs' worktrees under the in-git `worktrees/` older runs
+used, and writes nothing there.
 The record `tests-<key>.json` keeps the format baseline_tests stores, so a
 record taken synchronously at the same commit, directory and command is
-reused, and the per-worktree `--git-path coyote-baselines` directory is still
-read (never written). An existing record is never replaced.
+reused, and the in-git directories older runs wrote records to
+(cache_root.legacy_dirs) are still read, never written. An existing record
+is never replaced.
 
 CLI (every action prints one JSON object):
   start   --root DIR --cmd CMD [--floor SHA | --base SHA] [--timeout SECS]
@@ -54,11 +66,13 @@ import time
 SHARED = os.path.dirname(os.path.abspath(__file__))
 UTILS = os.path.join(SHARED, "utils.sh")
 GATE_LIB = os.path.join(SHARED, "..", "coder", "scripts", "gate_lib.sh")
+KIND = "coyote-baselines"
 GIT_SECS = 60
 HEARTBEAT_SECS = 10
 STALE_SECS = 300
 CLAIM_GRACE_SECS = 60
 AWAIT_POLL_SECS = 2
+CHAIN = 50
 LIVE = ("claimed", "running")
 KILLED_ERROR = "the job process is gone and left no record"
 NO_GROUPS_ERROR = "this platform has no process groups, so the base suite cannot run as a background job"
@@ -83,7 +97,9 @@ def bash_program():
     """The first bash on PATH outside System32.
 
     Windows resolves a bare `bash` in System32 before PATH, and that bash is
-    the WSL launcher, not the Git Bash the gate scripts run under."""
+    the WSL launcher, not the Git Bash the gate scripts run under. Keep in
+    step with the copies in src/testing.rs and tests/{agent_gate_scripts,
+    review_lane_grounding,verify_tiers,coder_gate_pins}.rs."""
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         found = shutil.which("bash", path=directory) if directory else None
         if found and "system32" not in found.replace("\\", "/").lower().split("/"):
@@ -122,28 +138,32 @@ def rel_dir(root):
     return "." if rel == os.curdir else rel.replace(os.sep, "/")
 
 
-def _absolute(root, path):
-    return os.path.realpath(path if os.path.isabs(path) else os.path.join(root, path))
+def _cache_root():
+    if SHARED not in sys.path:
+        sys.path.insert(0, SHARED)
+    import cache_root
+
+    return cache_root
 
 
-def records_dir(root):
-    return os.path.join(_absolute(root, git(root, "rev-parse", "--git-common-dir")), "coyote-baselines")
+def records_dir(root, create=False):
+    return _cache_root().kind_dir(root, KIND, create)
 
 
 def worktrees_dir(root):
     return os.path.join(records_dir(root), "worktrees")
 
 
-def stores(root):
-    """The directory records are written to, then the per-worktree one read as a fallback."""
-    found = [records_dir(root)]
+def legacy_dirs(root):
     try:
-        old = _absolute(root, git(root, "rev-parse", "--git-path", "coyote-baselines"))
-    except RuntimeError:
-        return found
-    if old not in found:
-        found.append(old)
-    return found
+        return _cache_root().legacy_dirs(root, KIND)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return []
+
+
+def stores(root):
+    """The directory records are written to, then the in-git ones older runs wrote, read as a fallback."""
+    return [records_dir(root), *legacy_dirs(root)]
 
 
 def agent_free_env(**extra):
@@ -176,6 +196,13 @@ def find_record(root, key):
 
 def job_dir(root, key):
     return os.path.join(records_dir(root), "jobs", key)
+
+
+def make_private_subdir(root, name):
+    """Creates `name` under the records directory, both 0700, and returns its path."""
+    directory = os.path.join(records_dir(root, create=True), name)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    return directory
 
 
 def read_status(root, key):
@@ -262,6 +289,7 @@ def own_group():
 
 
 def kill_group(pgid, sig=None):
+    """Kills process group `pgid`; where there are no groups, the process tree rooted at that pid."""
     if not isinstance(pgid, int) or pgid <= 0:
         return
     if sig is None:
@@ -269,9 +297,13 @@ def kill_group(pgid, sig=None):
     try:
         if hasattr(os, "killpg"):
             os.killpg(pgid, sig)
+        elif os.name == "nt":
+            # os.kill would end only the bash that heads the tree.
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pgid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=GIT_SECS, check=False)
         else:
             os.kill(pgid, sig)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
 
@@ -282,9 +314,16 @@ def inside(path, directory):
         return False
 
 
+def worktree_parents(root):
+    """The worktrees directory base runs are made in, then the in-git ones older runs used."""
+    return [worktrees_dir(root), *(os.path.join(d, "worktrees") for d in legacy_dirs(root))]
+
+
 def remove_worktree(root, path):
-    """Removes base worktree `path`; a path outside the worktrees directory is left alone."""
-    if not path or not inside(path, worktrees_dir(root)) or os.path.realpath(path) == os.path.realpath(worktrees_dir(root)):
+    """Removes base worktree `path`; a path outside the worktrees directories is left alone."""
+    if not path or not any(
+        inside(path, parent) and os.path.realpath(path) != os.path.realpath(parent) for parent in worktree_parents(root)
+    ):
         return
     top = toplevel(root)
     for args in (["worktree", "remove", "--force", path], ["worktree", "prune"]):
@@ -312,7 +351,8 @@ def mark_killed(root, key, status, error=KILLED_ERROR):
 def sweep(root):
     """Marks every live-looking job whose process is gone as killed and removes its worktree.
 
-    A worktree is removed only for a job that has ended or is dead by job_alive's rule."""
+    A worktree is removed only for a job that has ended or is dead by job_alive's rule.
+    Jobs older runs kept in git only lose their worktrees; their status is not rewritten."""
     swept = []
     jobs = os.path.join(records_dir(root), "jobs")
     try:
@@ -329,11 +369,30 @@ def sweep(root):
                 swept.append(key)
         elif status.get("worktree") and os.path.exists(status["worktree"]):
             remove_worktree(root, status["worktree"])
+    for legacy in legacy_dirs(root):
+        sweep_legacy_jobs(root, os.path.join(legacy, "jobs"))
     try:
         git(toplevel(root), "worktree", "prune")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
     return {"swept": swept}
+
+
+def sweep_legacy_jobs(root, jobs):
+    try:
+        keys = sorted(os.listdir(jobs))
+    except OSError:
+        return
+    for key in keys:
+        try:
+            with open(os.path.join(jobs, key, "status.json"), encoding="utf-8") as f:
+                status = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(status, dict) or job_alive(status):
+            continue
+        if status.get("worktree") and os.path.exists(status["worktree"]):
+            remove_worktree(root, status["worktree"])
 
 
 def cancel(root):
@@ -366,16 +425,34 @@ def commit_of(root, rev):
     return git(root, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}")
 
 
-def resolve_base(root, floor):
+def resolve_base(root, floor, cmd):
+    """(base commit, commits it lies before HEAD when no floor chose it, else 0).
+
+    A floor that is a strict ancestor of HEAD is the base. With no floor, or
+    one naming HEAD, the base is the nearest commit on HEAD's first-parent
+    chain with a record or a live job that nearest() lets stand for HEAD's,
+    so a resumed run that already committed is not judged against its own
+    edits. Anything else is HEAD."""
     head = commit_of(root, "HEAD")
+    floor_sha = ""
     if floor:
         try:
             floor_sha = commit_of(root, floor)
-            git(root, "merge-base", "--is-ancestor", floor_sha, head)
-            return floor_sha
         except RuntimeError:
-            pass
-    return head
+            return head, 0
+    if floor_sha and floor_sha != head:
+        try:
+            git(root, "merge-base", "--is-ancestor", floor_sha, head)
+            return floor_sha, 0
+        except RuntimeError:
+            return head, 0
+    if find_record(root, record_key(head, rel_dir(root), cmd))[1]:
+        return head, 0
+    found = nearest(root, cmd, CHAIN)
+    base = found.get("base")
+    if not found["found"] or base == head or not (found["record"] or job_alive(found["job"] or {})):
+        return head, 0
+    return base, int(git(root, "rev-list", "--count", f"{base}..HEAD"))
 
 
 def attach(root, key, base):
@@ -414,15 +491,20 @@ def new_status(root, key, base, cmd, timeout, state):
         "worktree": None,
         "error": "",
         "lock_prefix": os.environ.get("LLM_AGENT_VAR_BUILD_LOCK", ""),
+        "base_env": os.environ.get("LLM_AGENT_VAR_BASE_ENV", ""),
     }
 
 
 def start(root, cmd, floor="", timeout=0, base=""):
     top = toplevel(root)
     rel = rel_dir(root)
-    base = commit_of(root, base) if base else resolve_base(root, floor)
+    depth = 0
+    if base:
+        base = commit_of(root, base)
+    else:
+        base, depth = resolve_base(root, floor, cmd)
     key = record_key(base, rel, cmd)
-    out = {"key": key, "base": base}
+    out = {"key": key, "base": base, **({"implicit_depth": depth} if depth else {})}
     sweep(root)
     record, corrupt = find_record(root, key)
     if record:
@@ -432,11 +514,20 @@ def start(root, cmd, floor="", timeout=0, base=""):
     if not has_process_groups():
         return {**out, "mode": "lazy", "state": "unsupported", "error": NO_GROUPS_ERROR}
     directory = job_dir(root, key)
-    os.makedirs(os.path.dirname(directory), exist_ok=True)
+    make_private_subdir(root, "jobs")
     try:
         os.mkdir(directory)
     except FileExistsError:
-        return attach(root, key, base)
+        # A cancelled job was stopped for another gate, not because the
+        # suite failed to run, so a later start may run it again.
+        status = read_status(root, key)
+        if status is None or status.get("state") != "cancelled":
+            return attach(root, key, base)
+        move_aside_ended_claim(root, key)
+        try:
+            os.mkdir(directory)
+        except FileExistsError:
+            return attach(root, key, base)
     status = new_status(root, key, base, cmd, timeout, "claimed")
     write_status(root, key, status)
     argv = [sys.executable, os.path.abspath(__file__), "run", "--job", "--root", os.path.realpath(root),
@@ -474,17 +565,20 @@ def classify(output_file):
     return json.loads(r.stdout)
 
 
-def run_command(cwd, cmd, timeout, output_file, lock_prefix, on_spawn=None, on_tick=None):
+def run_command(cwd, cmd, timeout, output_file, lock_prefix, base_env, on_spawn=None, on_tick=None):
     """(exit code, timed out) of `cmd` run through gate_lib's run_gate in its own process group.
 
     run_gate reads the lock prefix from a shell variable that is not exported,
-    so the command itself sees no LLM_AGENT_VAR_* variable."""
-    env = agent_free_env(GATE_BASE_CMD=cmd, GATE_BASE_LOCK=lock_prefix)
+    so the command itself sees no LLM_AGENT_VAR_* variable. `base_env` is
+    evaluated under the prefix just before the command, so a host can keep
+    the base checkout's build output apart from the worktree's."""
+    env = agent_free_env(GATE_BASE_CMD=cmd, GATE_BASE_LOCK=lock_prefix, GATE_BASE_ENV=base_env)
     with open(output_file, "wb") as out:
         proc = subprocess.Popen(
             [bash_program(), "-c",
              'source "$1"; source "$2"; LLM_AGENT_VAR_BUILD_LOCK=$GATE_BASE_LOCK; unset GATE_BASE_LOCK; '
-             '(cd "$3" && run_gate "$GATE_BASE_CMD")',
+             'run=$(gate_strip_prefix "$GATE_BASE_CMD"); [[ -z $GATE_BASE_ENV ]] || run=$GATE_BASE_ENV$\'\\n\'$run; '
+             'unset GATE_BASE_CMD GATE_BASE_ENV; (cd "$3" && run_gate "$run")',
              "base-suite", UTILS, GATE_LIB, cwd],
             stdin=subprocess.DEVNULL,
             stdout=out,
@@ -516,8 +610,7 @@ def run_command(cwd, cmd, timeout, output_file, lock_prefix, on_spawn=None, on_t
 
 def store_record(root, key, record):
     """Writes `record` as tests-<key>.json unless one exists; returns the path of the record that won."""
-    directory = records_dir(root)
-    os.makedirs(directory, exist_ok=True)
+    directory = records_dir(root, create=True)
     path = os.path.join(directory, f"tests-{key}.json")
     fd, tmp = tempfile.mkstemp(prefix=f".tests-{key}.", dir=directory)
     try:
@@ -540,11 +633,11 @@ def new_worktree_dir(root, key):
     parent = worktrees_dir(root)
     if os.path.islink(parent) or os.path.islink(os.path.dirname(parent)):
         raise RuntimeError(f"{parent} or its parent is a symlink, so no base worktree is made there")
-    os.makedirs(parent, mode=0o700, exist_ok=True)
+    make_private_subdir(root, "worktrees")
     return tempfile.mkdtemp(prefix=f"coyote-base-{key}-", dir=parent)
 
 
-def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, on_spawn=None, on_tick=None,
+def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, base_env, on_spawn=None, on_tick=None,
                 on_worktree=None, still_ours=None):
     """Runs `cmd` at `base` in a temporary detached worktree and stores its record.
 
@@ -568,7 +661,7 @@ def run_at_base(root, base, cmd, timeout, mode, work, lock_prefix, on_spawn=None
             on_tick()
         cwd = worktree if rel == "." else os.path.join(worktree, rel)
         output = os.path.join(work, "output.txt")
-        rc, timed_out = run_command(cwd, cmd, timeout, output, lock_prefix, on_spawn, on_tick)
+        rc, timed_out = run_command(cwd, cmd, timeout, output, lock_prefix, base_env, on_spawn, on_tick)
         if timed_out:
             return {"state": "timed_out", "error": f"the base suite was killed after {timeout} s (test_timeout)"}
         with open(output, encoding="utf-8", errors="replace") as f:
@@ -619,7 +712,7 @@ def run_claimed(root, key, status, base, cmd, timeout, mode, work):
         return current is not None and current.get("state") == "running" and current.get("pid") == os.getpid()
 
     result = run_at_base(
-        root, base, cmd, timeout, mode, work, status.get("lock_prefix") or "",
+        root, base, cmd, timeout, mode, work, status.get("lock_prefix") or "", status.get("base_env") or "",
         on_spawn=lambda pgid: update(cmd_pgid=pgid),
         on_tick=lambda: update(heartbeat_at=now_iso()),
         on_worktree=lambda path: update(worktree=path),
@@ -649,22 +742,57 @@ def run_job(root, base, cmd, timeout):
     return run_claimed(root, key, status, base, cmd, timeout, "background", directory)
 
 
+def move_aside_ended_claim(root, key):
+    """Moves the claim of `key` out of the way when its job has ended, so the key can be claimed again.
+
+    The status is read again under a `<key>.takeover` lock directory: a claim
+    is only ever replaced by the holder of that lock, so it cannot move aside
+    a claim another caller has just taken. A claim whose status cannot be
+    read is left in place, since its owner may not have written it yet."""
+    directory = job_dir(root, key)
+    lock = f"{directory}.takeover"
+    try:
+        os.mkdir(lock)
+    except OSError:
+        return
+    try:
+        status = read_status(root, key)
+        if status is None or job_alive(status):
+            return
+        if status.get("state") in LIVE:
+            mark_killed(root, key, status)
+        aside = tempfile.mkdtemp(prefix=f".{key}-ended-", dir=os.path.dirname(directory))
+        try:
+            os.rename(directory, os.path.join(aside, key))
+        finally:
+            shutil.rmtree(aside, ignore_errors=True)
+    except OSError:
+        pass
+    finally:
+        os.rmdir(lock)
+
+
 def run_foreground(root, base, cmd, timeout, mode):
     """A lazy run at `base`: the record when one exists, else a run under the job claim of its key.
 
-    A live job holding the claim is awaited until `timeout` instead; a dead
-    one leaves the run unclaimed, in its own worktree."""
+    A live job holding the claim is awaited until `timeout` instead; the
+    claim of a job that has ended is moved aside and taken once more. The run
+    goes unclaimed, in its own worktree, only when the claim's status cannot
+    be read or that second try loses to a job that has ended too."""
     key = record_key(base, rel_dir(root), cmd)
     record, _ = find_record(root, key)
     if record:
         return {"record": record}
     directory = job_dir(root, key)
-    os.makedirs(os.path.dirname(directory), exist_ok=True)
-    claimed = True
-    try:
-        os.mkdir(directory)
-    except FileExistsError:
-        claimed = False
+    make_private_subdir(root, "jobs")
+    claimed = False
+    for attempt in range(2):
+        try:
+            os.mkdir(directory)
+            claimed = True
+            break
+        except FileExistsError:
+            pass
         status = read_status(root, key)
         # The winner writes its status just after its mkdir.
         settle = time.monotonic() + 5
@@ -677,10 +805,13 @@ def run_foreground(root, base, cmd, timeout, mode):
                 return {"record": out["record"]}
             if code == 4:
                 return {"state": "timed_out", "error": "another run of this command at the base was still running"}
+        if attempt == 0:
+            move_aside_ended_claim(root, key)
     work = tempfile.mkdtemp(prefix="coyote-base-run-")
     try:
         if not claimed:
-            return run_at_base(root, base, cmd, timeout, mode, work, os.environ.get("LLM_AGENT_VAR_BUILD_LOCK", ""))
+            return run_at_base(root, base, cmd, timeout, mode, work, os.environ.get("LLM_AGENT_VAR_BUILD_LOCK", ""),
+                               os.environ.get("LLM_AGENT_VAR_BASE_ENV", ""))
         status = new_status(root, key, base, cmd, timeout, "running")
         # The caller's process group is not this run's to kill, so pgid stays unset.
         status.update(pid=os.getpid())
@@ -801,7 +932,7 @@ def main(argv=None):
     p.add_argument("--root", required=True)
     p.add_argument("--key", default="")
     p.add_argument("--cmd", default="")
-    p.add_argument("--chain", type=int, default=50)
+    p.add_argument("--chain", type=int, default=CHAIN)
     p.add_argument("--floor", default="")
     p = sub.add_parser("await")
     p.add_argument("--root", required=True)
@@ -824,8 +955,9 @@ def main(argv=None):
     if args.action == "start":
         out = start(args.root, args.cmd, args.floor, args.timeout, args.base)
     elif args.action == "resolve":
-        base = resolve_base(args.root, args.floor)
-        out = {"base": base, "key": record_key(base, rel_dir(args.root), args.cmd)}
+        base, depth = resolve_base(args.root, args.floor, args.cmd)
+        out = {"base": base, "key": record_key(base, rel_dir(args.root), args.cmd),
+               **({"implicit_depth": depth} if depth else {})}
     elif args.action == "status":
         if args.key:
             out = status_of(args.root, args.key)

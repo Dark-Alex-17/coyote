@@ -54,6 +54,19 @@ fn section<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
     &text[from..to]
 }
 
+const SISYPHUS_RETRO: &str = "### Design retrospective (after a large body of work)";
+const SISYPHUS_RETRO_END: &str = "### Continuous improvement (whetstone)";
+const ARCHITECT_RETRO: &str = "2. **Run-closing design retrospective.**";
+const ARCHITECT_HYGIENE: &str = "3. **Run-closing hygiene pass.**";
+const ARCHITECT_ROLLUP: &str = "4. **Roll up follow-ups";
+
+fn assert_anchors(rel: &str, anchors: &[&str]) {
+    let text = agent_file(rel);
+    for anchor in anchors {
+        assert!(text.contains(anchor), "{rel} lost anchor {anchor:?}");
+    }
+}
+
 #[test]
 fn design_retrospective_agent_ships_read_only_with_explore_as_its_only_child() {
     for file in ["config.yaml", "instructions.md", "README.md", "tools.sh"] {
@@ -125,12 +138,20 @@ fn design_retrospective_prompt_carries_the_contract_and_the_core_question() {
         "Never modify repository files.",
         "Never ask the user",
         "Read every changed file IN FULL",
+        "follow-ups by default; it adopts only the ones it judges small and safe",
+        "base SHA is diffed against the working tree, so committed and uncommitted work both show",
+        "`worktree` is the uncommitted changes alone",
+        "- **Tree state** (optional): `committed` or `uncommitted`",
     ] {
         assert!(
             text.contains(anchor),
             "design-retrospective/instructions.md lost anchor {anchor:?}"
         );
     }
+    assert!(
+        !text.contains("under its own review gates"),
+        "design-retrospective/instructions.md still says the caller implements adopted items under its own review gates"
+    );
     for file in ["instructions.md", "README.md", "config.yaml", "tools.sh"] {
         assert!(
             agent_file(&format!("design-retrospective/{file}")).is_ascii(),
@@ -139,19 +160,24 @@ fn design_retrospective_prompt_carries_the_contract_and_the_core_question() {
     }
 }
 
-/// The subcommand of every `git` invocation in `script`: the first word
-/// after `git` that is not an option, skipping the argument `-C` takes.
+/// The subcommand of every `git` invocation in `script`, bare or opening a
+/// `$(git` or `(git` substitution: the first word after `git` that is not an
+/// option, skipping the argument `-C` or `-c` takes.
 fn git_subcommands(script: &str) -> Vec<String> {
     let mut subcommands = Vec::new();
     for line in script.lines().filter(|l| !l.trim_start().starts_with('#')) {
         let words: Vec<&str> = line.split_whitespace().collect();
-        for (i, _) in words.iter().enumerate().filter(|(_, w)| **w == "git") {
+        for (i, _) in words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w == "git" || w.ends_with("(git"))
+        {
             let mut rest = words[i + 1..].iter();
             while let Some(word) = rest.next() {
-                if *word == "-C" {
+                if *word == "-C" || *word == "-c" {
                     rest.next();
                 } else if !word.starts_with('-') {
-                    subcommands.push(word.trim_matches(['"', '\'']).to_string());
+                    subcommands.push(word.trim_matches(['"', '\'', ')']).to_string());
                     break;
                 }
             }
@@ -178,17 +204,33 @@ fn design_retrospective_git_tools_run_only_read_only_subcommands() {
         tools.contains("resolve_diff_base "),
         "design-retrospective/tools.sh must resolve --base through the shared resolve_diff_base"
     );
-    let subcommands = git_subcommands(&tools);
-    assert!(
-        !subcommands.is_empty(),
-        "design-retrospective/tools.sh should run git; found no git invocations"
-    );
-    for verb in MUTATING_GIT_VERBS {
+    let utils = agent_file(".shared/utils.sh");
+    for (path, script) in [
+        ("design-retrospective/tools.sh", tools.as_str()),
+        (".shared/utils.sh", utils.as_str()),
+    ] {
+        let subcommands = git_subcommands(script);
         assert!(
-            !subcommands.iter().any(|s| s == verb),
-            "design-retrospective/tools.sh must not run `git {verb}`, got {subcommands:?}"
+            !subcommands.is_empty(),
+            "{path} should run git; found no git invocations"
         );
+        for verb in MUTATING_GIT_VERBS {
+            assert!(
+                !subcommands.iter().any(|s| s == verb),
+                "{path} must not run `git {verb}`, got {subcommands:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn git_subcommands_reads_substitutions_and_skips_config_arguments() {
+    let script =
+        "out=$(git commit -m x)\n(git push)\ngit -c core.pager=cat stash\ngit -C dir reset\n";
+    assert_eq!(
+        git_subcommands(script),
+        ["commit", "push", "stash", "reset"]
+    );
 }
 
 #[test]
@@ -205,11 +247,7 @@ fn both_orchestrators_can_spawn_the_design_retrospective() {
 #[test]
 fn sisyphus_runs_the_retrospective_in_both_cadences_before_whetstone() {
     let text = agent_file("sisyphus/instructions.md");
-    let retro = section(
-        &text,
-        "### Design retrospective (after a large body of work)",
-        "### Continuous improvement (whetstone)",
-    );
+    let retro = section(&text, SISYPHUS_RETRO, SISYPHUS_RETRO_END);
     assert!(
         !retro.contains("<!-- when:") && !retro.contains("<!-- end -->"),
         "the design retrospective section must sit outside every conditional block"
@@ -221,6 +259,7 @@ fn sisyphus_runs_the_retrospective_in_both_cadences_before_whetstone() {
         "agent__spawn --agent design-retrospective",
         "`Design question:`",
         "Run it ONCE per run",
+        "Tree state: <committed | uncommitted; get_log sees only committed work>",
     ] {
         assert!(
             retro.contains(anchor),
@@ -241,26 +280,34 @@ fn sisyphus_runs_the_retrospective_in_both_cadences_before_whetstone() {
 #[test]
 fn architect_runs_the_retrospective_before_the_hygiene_pass() {
     let text = agent_file("architect/instructions.md");
-    let retro = section(
-        &text,
-        "2. **Run-closing design retrospective.**",
-        "3. **Run-closing hygiene pass.**",
-    );
+    let retro = section(&text, ARCHITECT_RETRO, ARCHITECT_HYGIENE);
     for anchor in [
         "`TASK-NNN-run-refactor`",
         "agent__spawn --agent design-retrospective",
         "`retro-declined: <item> -- <reason>`",
+        "Run it ONCE per run (per group under multi)",
+        "a `retro-ran:` line already there",
     ] {
         assert!(
             retro.contains(anchor),
             "architect design retrospective step lost anchor {anchor:?}"
         );
     }
-    let hygiene = section(
-        &text,
-        "3. **Run-closing hygiene pass.**",
-        "4. **Roll up follow-ups",
+    assert!(
+        text.contains(
+            "`blocked_by` every other implementation task in the group; the hygiene task is"
+        ) && text.contains("`blocked_by` every other task in the group, the refactor task")
+            && text.contains("included unless step 2 turned it into a follow-up.")
+            && !text.contains("each `blocked_by` every other task in the group"),
+        "under multi the refactor task waits on the implementation tasks and the hygiene task on \
+         the refactor task unless it became a follow-up, never the two on each other"
     );
+    assert!(
+        text.contains("`retro-declined: (g<N>) <item> -- <reason>`")
+            && !text.contains("`retro-declined (g<N>):"),
+        "a group's decline keeps the retro-declined: label first, the group tag after it"
+    );
+    let hygiene = section(&text, ARCHITECT_HYGIENE, ARCHITECT_ROLLUP);
     assert!(
         hygiene.contains("`TASK-NNN-run-refactor`"),
         "the hygiene task must also be blocked by the refactor task"
@@ -277,11 +324,7 @@ fn architect_runs_the_retrospective_before_the_hygiene_pass() {
 #[test]
 fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
     let text = agent_file("sisyphus/instructions.md");
-    let retro = section(
-        &text,
-        "### Design retrospective (after a large body of work)",
-        "### Continuous improvement (whetstone)",
-    );
+    let retro = section(&text, SISYPHUS_RETRO, SISYPHUS_RETRO_END);
     for anchor in [
         "FOLLOW-UPS by default",
         "you judge small and safe",
@@ -291,10 +334,12 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
         "--no-edit` any commits it made",
         "`git add -A && git read-tree -u --reset <passing tree> && git reset -q`",
         "record the adopted items as FOLLOW-UPS",
+        "`GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block",
+        "blocked and reverted, with the blockers verbatim",
     ] {
         assert!(
             retro.contains(anchor),
-            "sisyphus design retrospective section lacks anchor {anchor:?}"
+            "sisyphus design retrospective section lost anchor {anchor:?}"
         );
     }
     for stale in [
@@ -314,11 +359,7 @@ fn sisyphus_never_loops_a_passing_run_on_retrospective_items() {
 #[test]
 fn architect_never_loops_a_passing_run_on_retrospective_items() {
     let text = agent_file("architect/instructions.md");
-    let retro = section(
-        &text,
-        "2. **Run-closing design retrospective.**",
-        "3. **Run-closing hygiene pass.**",
-    );
+    let retro = section(&text, ARCHITECT_RETRO, ARCHITECT_HYGIENE);
     for anchor in [
         "follow-ups by default",
         "you judge small and safe",
@@ -326,31 +367,62 @@ fn architect_never_loops_a_passing_run_on_retrospective_items() {
         "`git revert`",
         "recorded BASE SHA",
         "`type: followup`",
+        "`TASK-NNN-run-hygiene`",
+        "git write-tree",
+        "git rm -r -q --cached --ignore-unmatch -- <plans rel>",
+        "`GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block",
     ] {
         assert!(
             retro.contains(anchor),
-            "architect design retrospective step lacks anchor {anchor:?}"
+            "architect design retrospective step lost anchor {anchor:?}"
         );
     }
-    let hygiene = section(
-        &text,
-        "3. **Run-closing hygiene pass.**",
-        "4. **Roll up follow-ups",
-    );
+    let hygiene = section(&text, ARCHITECT_HYGIENE, ARCHITECT_ROLLUP);
     assert!(
         hygiene.contains("step 2 turned it into a follow-up"),
         "a refactor task reverted to a follow-up must not keep the hygiene task blocked"
     );
+    assert!(
+        hygiene.contains("`Design retrospective:` follow-up lines written into its `log.md`"),
+        "the hygiene task's log must carry the retrospective follow-ups to the rollup"
+    );
     for stale in [
-        "exactly like",
+        "Implement it exactly like",
         "route findings per the Phase E rules",
         "**Size**",
+        "in the PLAN file next to the",
+        "git diff --quiet",
     ] {
         assert!(
             !retro.contains(stale),
             "architect design retrospective step still says {stale:?}"
         );
     }
+}
+
+/// The PR body's retrospective section carries every follow-up line the step
+/// wrote and a reverted refactor task, not only the items too large to adopt.
+#[test]
+fn architect_pr_section_lists_every_retrospective_outcome() {
+    let text = agent_file("architect/instructions.md");
+    let pr_section = section(
+        &text,
+        "a **`## Design retrospective`** section",
+        "a **`## Follow-up / manual actions`** section",
+    );
+    for anchor in [
+        "every `Design retrospective:` follow-up line",
+        "a reverted refactor task's id with its gauntlet blockers",
+    ] {
+        assert!(
+            pr_section.contains(anchor),
+            "architect Design retrospective PR section lost anchor {anchor:?}"
+        );
+    }
+    assert!(
+        !pr_section.contains("deferred as"),
+        "architect Design retrospective PR section still lists only deferred items"
+    );
 }
 
 /// The agent README describes the same follow-ups-first rule its callers apply.
@@ -364,15 +436,57 @@ fn design_retrospective_readme_describes_follow_ups_first() {
         "one bounded re-review",
         "reverted to the passing tree",
         "never loops a passing run",
+        "spawning orchestrator's brief says the parent runs the retrospective",
     ] {
         assert!(
             callers.contains(anchor),
-            "design-retrospective README lacks anchor {anchor:?}"
+            "design-retrospective README lost anchor {anchor:?}"
         );
     }
     assert!(
         !callers.contains("implemented like any other task"),
         "design-retrospective README still says adopted items are implemented like any other task"
+    );
+    assert!(
+        text.contains("items default to follow-ups; the caller adopts only small and safe ones"),
+        "design-retrospective README lost anchor on the follow-up default"
+    );
+    assert!(
+        !text.contains("implements the adopted ones itself"),
+        "design-retrospective README still says the caller implements the adopted items itself"
+    );
+}
+
+/// The orchestrators' READMEs and the agent's own description state the same
+/// follow-ups-first rule as the prompts.
+#[test]
+fn retrospective_docs_describe_follow_ups_first() {
+    assert_anchors(
+        "architect/README.md",
+        &[
+            "design retrospective (items default<br/>to follow-ups; small safe ones become one<br/>refactor task)",
+            "default to follow-ups, small and safe ones become one refactor task with a single review",
+            "gauntlet (reverted to a follow-up if it blocks), each decline is logged with a reason",
+            "Refactor items default to follow-ups; small and safe ones become one refactor task reviewed once and reverted if it blocks",
+            "The PR's `## Design retrospective` section is written by hand: `collect_ledger_lines` does not",
+        ],
+    );
+    assert!(
+        !agent_file("architect/README.md").contains("task when items are adopted"),
+        "the architect README flowchart still frames adoption as the retrospective's outcome"
+    );
+    assert_anchors(
+        "sisyphus/README.md",
+        &[
+            "they become follow-ups by default",
+            "one fresh review gauntlet with no fix rounds (reverting the refactor if that blocks)",
+        ],
+    );
+    assert_anchors(
+        "design-retrospective/config.yaml",
+        &[
+            "the caller records them as follow-ups by default and adopts only small and safe ones in the run",
+        ],
     );
 }
 
@@ -424,8 +538,20 @@ mod git_tools {
         }
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+    /// `cmd` with the caller's repository variables removed and the host's
+    /// global and system git config shut out, so neither the scratch-repo git
+    /// calls nor the tools' own reach the repository running the tests.
+    fn isolated_git_env(cmd: &mut Command) -> &mut Command {
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+    }
+
+    /// Runs git in `dir`, returning its trimmed stdout.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = isolated_git_env(&mut Command::new("git"))
             .arg("-C")
             .arg(dir)
             .args([
@@ -437,9 +563,14 @@ mod git_tools {
                 "commit.gpgsign=false",
             ])
             .args(args)
-            .status()
+            .output()
             .expect("spawn git");
-        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}: {output:?}",
+            dir.display()
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     /// Runs one tool with the argc variables in `envs`, returning
@@ -456,7 +587,7 @@ mod git_tools {
     ) -> (i32, String, String) {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         let agent = assets.join("agents/design-retrospective");
-        let output = Command::new(bash)
+        let output = isolated_git_env(&mut Command::new(bash))
             .arg("-c")
             .arg(format!(
                 "source '{}'; {function}",
@@ -477,15 +608,13 @@ mod git_tools {
         )
     }
 
-    /// With one base commit and one change commit, the tools report exactly
-    /// the change, and an option-shaped `--base` that git would read as
-    /// `--output=<file>` is refused by every tool without writing.
-    #[test]
-    fn design_retrospective_git_tools_read_the_range_and_refuse_option_bases() {
+    /// A scratch repository with a `seed the base` commit tagged `start` and
+    /// an `add the feature` commit on top, or None when bash or git is missing.
+    fn feature_repo() -> Option<(ScratchDir, PathBuf)> {
         for binary in ["bash", "git"] {
             if which::which(binary).is_err() {
                 eprintln!("skipping: {binary} not available");
-                return;
+                return None;
             }
         }
         let unique = SystemTime::now()
@@ -504,6 +633,17 @@ mod git_tools {
         fs::write(repo.join("feature.txt"), "feature body\n").unwrap();
         git(&repo, &["add", "feature.txt"]);
         git(&repo, &["commit", "-q", "-m", "add the feature"]);
+        Some((scratch, repo))
+    }
+
+    /// With one base commit and one change commit, the tools report exactly
+    /// the change, and an option-shaped `--base` that git would read as
+    /// `--output=<file>` is refused by every tool without writing.
+    #[test]
+    fn design_retrospective_git_tools_read_the_range_and_refuse_option_bases() {
+        let Some((scratch, repo)) = feature_repo() else {
+            return;
+        };
 
         let (code, out, err) = run_tool(&repo, "get_changed_files", &[("argc_base", "start")]);
         assert_eq!(code, 0, "get_changed_files failed: {err}");
@@ -558,5 +698,84 @@ mod git_tools {
                 target.display()
             );
         }
+    }
+
+    /// A base git cannot resolve fails the tool with git's own error rather
+    /// than printing that error as if it were the change.
+    #[test]
+    fn design_retrospective_git_tools_fail_on_a_bad_revision() {
+        let Some((_scratch, repo)) = feature_repo() else {
+            return;
+        };
+        for (function, subcommand) in [
+            ("get_changed_files", "diff"),
+            ("get_diff", "diff"),
+            ("get_log", "log"),
+        ] {
+            let (code, out, err) = run_tool(&repo, function, &[("argc_base", "no-such-ref")]);
+            assert_eq!(
+                code, 1,
+                "{function} must fail on a bad revision: out={out} err={err}"
+            );
+            assert!(
+                out.contains(&format!("error: git {subcommand} failed: "))
+                    && out.contains("no-such-ref"),
+                "{function} must report git's failure: {out}"
+            );
+        }
+    }
+
+    /// get_log reads the commits of the change for every kind of base: a
+    /// checkpoint commit on top of HEAD that no ref holds lists the commits
+    /// it is ahead by, a base sharing no history with HEAD lists all of
+    /// HEAD's, and an explicit range is read as given.
+    #[test]
+    fn design_retrospective_get_log_reads_checkpoint_orphan_and_range_bases() {
+        let Some((_scratch, repo)) = feature_repo() else {
+            return;
+        };
+        let checkpoint = git(
+            &repo,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "checkpoint",
+            ],
+        );
+        let orphan = git(&repo, &["commit-tree", "HEAD^{tree}", "-m", "orphan root"]);
+
+        let (code, out, err) = run_tool(&repo, "get_log", &[("argc_base", &checkpoint)]);
+        assert_eq!(code, 0, "get_log failed: {err}");
+        assert!(
+            out.contains("is ahead of HEAD") && out.contains("checkpoint"),
+            "get_log on a checkpoint base must list the checkpoint's commits: {out}"
+        );
+        assert!(
+            !out.contains("add the feature"),
+            "get_log on a checkpoint base must not list HEAD's history: {out}"
+        );
+
+        let (code, out, err) = run_tool(&repo, "get_log", &[("argc_base", &orphan)]);
+        assert_eq!(code, 0, "get_log failed: {err}");
+        assert!(
+            out.contains("No merge-base")
+                && out.contains("add the feature")
+                && out.contains("seed the base")
+                && !out.contains("orphan root"),
+            "get_log on a base with no merge-base must list HEAD's history: {out}"
+        );
+
+        let range = format!("start..{checkpoint}");
+        let (code, out, err) = run_tool(&repo, "get_log", &[("argc_base", &range)]);
+        assert_eq!(code, 0, "get_log failed: {err}");
+        assert!(
+            out.contains("checkpoint")
+                && out.contains("add the feature")
+                && !out.contains("seed the base"),
+            "get_log must read an explicit range as given: {out}"
+        );
     }
 }

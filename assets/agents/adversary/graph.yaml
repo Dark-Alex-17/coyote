@@ -97,6 +97,14 @@ variables:
       run_checks looks up the finalize record of this tree instead of the
       worktree as it stands. Empty uses the worktree as it stands.
     default: ''
+  - name: baseline_floor
+    description: |
+      Final tier only: the commit the run started from, as review-gauntlet
+      forwards it. A finalize record counts only when it was written with
+      this floor, resolved to a commit id the way .shared/finalize_gate.sh
+      records it (empty, or a value that names no commit, is none); a
+      record written with another floor reads as missing.
+    default: ''
 
 settings:
   max_loop_iterations: 10

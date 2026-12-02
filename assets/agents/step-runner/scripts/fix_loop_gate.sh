@@ -84,16 +84,21 @@ fix_instructions=$(printf '## Fix loop status (step-level attempt %d of %d)\n\nT
 # fix_instructions embeds a gate transcript; feed it to jq on stdin so it can
 # never hit the 128 KiB per-argument cap (see verify_tests.sh). The flags are
 # reset so a crash on the next lap is not masked by this lap's `false`, and the
-# crash bookkeeping so a recovered crash is neither reported later nor denied
-# its own retry on a later lap (each lap still burns a fix attempt).
+# statuses to graph.yaml's NOT RUN defaults so a gate that does not run next
+# lap never reports this lap's result. The crash bookkeeping is reset so a
+# recovered crash is neither reported later nor denied its own retry on a
+# later lap (each lap still burns a fix attempt).
 printf '%s' "$fix_instructions" | jq -Rsc \
   --argjson n "$next_attempts" \
   '{
     "fix_attempts": $n,
     "fix_instructions": .,
     "lint_ok": true,
+    "lint_status": "NOT RUN (the lint gate did not run)",
     "build_ok": true,
+    "build_status": "NOT RUN (the build gate did not run)",
     "tests_ok": true,
+    "tests_status": "NOT RUN (the test gate did not run)",
     "last_script_error": "",
     "gate_error": "",
     "gate_retries": 0,

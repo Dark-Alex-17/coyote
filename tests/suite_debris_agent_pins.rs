@@ -140,6 +140,56 @@ fn architect_prompt_pins_debris_rules() {
     );
 }
 
+/// Round-tier review spawns declare the build command and the coder's targeted
+/// and impacted commands; the full suite runs once, at the final tier.
+#[test]
+fn round_tier_review_spawns_declare_the_tier_line_commands() {
+    for rel in ["architect/instructions.md", "sisyphus/instructions.md"] {
+        let text = agent_file(rel);
+        assert_eq!(
+            text.matches("then declare the Tier-line commands, not the full suite")
+                .count(),
+            2,
+            "{rel}: both round-tier review templates must declare the Tier-line commands"
+        );
+        assert!(
+            !text.contains("cargo test --all"),
+            "{rel} still declares the full suite in a round-tier example"
+        );
+    }
+}
+
+/// The final-tier review runs the full suite the coder was told to use, so it
+/// gets the same `test_command` when one was given.
+#[test]
+fn final_tier_review_passes_the_coders_test_command() {
+    let fold = |rel: &str| {
+        agent_file(rel)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (rel, anchor) in [
+        (
+            "sisyphus/instructions.md",
+            "plus `\"test_command\"` with the value you gave the coder when you gave one (omit it otherwise)",
+        ),
+        (
+            "architect/instructions.md",
+            "plus `\"test_command\"` with the value the coders were given when a Sisyphus report names one (omit it otherwise)",
+        ),
+    ] {
+        assert!(fold(rel).contains(anchor), "{rel} lost anchor {anchor:?}");
+    }
+    let sisyphus = fold("sisyphus/instructions.md");
+    assert!(
+        sisyphus
+            .contains("runs the full suite (that `test_command`, else the detected test command)")
+            && !sisyphus.contains("the gauntlet runs the full suite, the formatter check"),
+        "sisyphus must say the finalize check runs the given test_command as the full suite"
+    );
+}
+
 /// The run-closing hygiene pass is only sound when every sweep and the lint
 /// diff the same run base: the acceptance text has the architect resolve
 /// `$base` ONCE from merge-base and STOP when it is empty (an empty base makes
@@ -182,6 +232,11 @@ fn usage_probe_architect_hygiene_pass_resolves_the_run_base_once_and_reads_lint_
             "to that spawn's `verification_commands` variable, and declare nothing else there: the full suite, formatter and lint come from the gauntlet's finalize record, while every declared command still runs at this tier"
         ),
         "the final-tier hygiene gauntlet declares only the run-wide lint, which still runs there"
+    );
+    assert!(
+        folded.contains("so declare only the run-wide lint command: write the lint command above")
+            && !folded.contains("so add the lint command above"),
+        "the hygiene gauntlet's verification_commands hold the run-wide lint alone, not an addition to the template's"
     );
     // os.path.relpath against the git toplevel is what makes `<plans rel>` a
     // plain repo-relative literal the CLI accepts, on every platform.

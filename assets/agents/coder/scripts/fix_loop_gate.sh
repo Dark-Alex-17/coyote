@@ -22,18 +22,29 @@ gate_retries=$(echo "$state" | jq -r '.gate_retries // 0')
 last_script_error=$(echo "$state" | jq -r '.last_script_error // ""')
 
 # The engine killed a verify_* gate at its node timeout. The gate never
-# finished, so nothing says the code is red, and a re-run would only wait out
-# the same ceiling: end the run with a timed-out verdict, not a crash or a
-# fix attempt.
+# finished, so nothing says the code is red and a fix attempt cannot help.
+# A slow host can clear on a re-run, so verification runs once more, as after
+# a crash; a second timeout ends the run with a timed-out verdict.
 if [[ "$last_script_error" == "script 'verify_"* && "$last_script_error" == *" timed out after "* ]]; then
   gate_error="TIMED OUT before the gate finished; this is not a red run. Keep build_timeout / test_timeout below the node timeout, or pass a narrower test_command. ${last_script_error}"
-  jq -nc \
-    --arg err "$gate_error" \
-    '{
-      "gate_error": $err,
-      "last_script_error": "",
-      "_next": "end_failure"
-    }'
+  if (( gate_retries < 1 )); then
+    jq -nc \
+      --arg err "$gate_error" \
+      '{
+        "gate_retries": 1,
+        "gate_error": $err,
+        "last_script_error": "",
+        "_next": "verify_build"
+      }'
+  else
+    jq -nc \
+      --arg err "$gate_error" \
+      '{
+        "gate_error": $err,
+        "last_script_error": "",
+        "_next": "end_failure"
+      }'
+  fi
   exit 0
 fi
 

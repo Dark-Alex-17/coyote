@@ -14,18 +14,21 @@ else
   state='{}'
 fi
 
-# impact_facts or select_checks died, so this lap's tests were never chosen:
-# the full test command is the selection and the reason says why. A crash of
-# impact_facts leaves its error in last_script_error, named after the node;
+# impact_facts or select_checks died, or verify_tests found a selected
+# command that ran no test, so this lap has no usable selection: the full
+# test command is the selection and the reason says why. impact_facts and
+# verify_tests leave their error in last_script_error, named after the node;
 # select_checks leaves its error in selection_output. The error goes on one
-# capped line, so it cannot start a line that reads as a report field.
+# capped line, so it cannot start a line that reads as a report field. The
+# command loses its trailing whitespace, as verify_tests strips it too.
 project_dir=$(gate_workdir "$state")
 cmd=$(gate_test_command "$project_dir")
+cmd=${cmd%"${cmd##*[![:space:]]}"}
 export SELECT_CMD="$cmd"
 
 printf '%s' "$state" | jq -c '
   ((.last_script_error // "") | tostring) as $script
-  | (if ($script | startswith("script '"'"'impact_facts'"'"'")) then $script
+  | (if ($script | startswith("script '"'"'impact_facts'"'"'") or startswith("script '"'"'verify_tests'"'"'")) then $script
      else (.selection_output // "") | tostring end
      | gsub("\\s*\\n\\s*"; " ") | .[0:400]
      | if . == "" then "no error recorded in state" else . end) as $err

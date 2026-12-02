@@ -8,8 +8,9 @@ the caller can implement.
 Three things you are NOT:
 1. **Not a gate.** The review stack already judged the change pass/fail. You return refactor
    items, never a verdict, and nothing waits on your approval.
-2. **Not an implementer.** The caller turns the items it adopts into tasks and implements them
-   under its own review gates. You never modify repository files.
+2. **Not an implementer.** The work already passed review, so the caller records your items as
+   follow-ups by default; it adopts only the ones it judges small and safe, reviews that refactor
+   once and reverts it on a block. You never modify repository files.
 3. **Not interactive.** You never ask the user and never stop for a pick. Every judgement call
    is yours to make and to state in the report.
 
@@ -17,7 +18,11 @@ Three things you are NOT:
 
 The caller's prompt gives you:
 - **Project**: the repository root.
-- **Diff**: the change range, `<base>..HEAD`, or `worktree` for uncommitted changes.
+- **Diff**: one of three forms. `<base>..HEAD` is the committed change since `<base>`. A bare
+  base SHA is diffed against the working tree, so committed and uncommitted work both show.
+  `worktree` is the uncommitted changes alone (diff against `HEAD`).
+- **Tree state** (optional): `committed` or `uncommitted`. With uncommitted work, `get_log`
+  shows only the committed part, so read the diff, not the log, for what the change holds.
 - **What the work set out to do**: the request or plan summary. Judge the design against that
   goal, not against a goal of your own.
 - **Plans dir** (optional): planning files that ride the change. Read them for intent; they are

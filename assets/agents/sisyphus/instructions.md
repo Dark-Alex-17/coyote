@@ -386,8 +386,8 @@ Settled lanes: <on re-review rounds ONLY: bare lane names, comma-separated, e.g.
 immediately-prior round was green (code-review PASS with 0 criticals, adversary CONFORMS, security
 PASS, probe PASS), NEVER a lane that reported findings; omit on the first round (ignored unless `Re-review delta:` is also given)>
 Local-run recipe / usage suites: <from the plan — enables the probe lane; omit when none>"
---variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
-<— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+--variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
+<- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line); never guess, and pass "[]" when none apply>
 ```
 
 `debris_exclude` is the repo-relative directory holding the run's own planning files (the plan
@@ -411,8 +411,10 @@ verification to generate/lint/build/unit/integration commands.
 commands on the coder's `Tier:` line (its targeted and impacted runs) plus the build command,
 not the full suite; a criterion that needs the whole suite waits for the final tier. The LAST
 review before you finish or push passes `"verification_tier": "final"` on exactly the tree you
-will push, and `"baseline_floor": "<the run base>"`: the gauntlet runs the full suite, the
-formatter check and lint once (or reuses a green record for that same tree), judges a red suite
+will push, and `"baseline_floor": "<the run base>"`, plus `"test_command"` with the value you gave
+the coder when you gave one (omit it otherwise): its finalize check runs the full suite (that
+`test_command`, else the detected test command), the formatter check and lint once (or reuses a
+green record for that same tree), judges a red suite
 only against the base suite at the run base, and returns `GAUNTLET: BLOCKED` with a
 `FULL-SUITE RECORD` blocker when no green full-suite record exists. Its `verification_commands`
 declare only what that run does not cover (the run-wide debris lint, when there is one), never
@@ -421,7 +423,8 @@ Any edit after it needs another final-tier review; push only
 after one passes, and after the push only CI and review remain. The final tier runs even when no
 push was asked. When `finalize_owner` is `parent` (here: `{{finalize_owner}}`), a parent
 orchestrator runs the final gate over the integrated work: every review you run stays at
-`round`. Your final report states which tier each review ran and the coder's baseline mode.
+`round`. Your final report states which tier each review ran, the coder's baseline mode and the
+`test_command` you gave the coder, if any.
 
 It computes diff signals deterministically, selects lanes (code-review always; adversary when a
 spec/plan is present; security on attack-surface signals; probe on consumer-facing surface with a
@@ -541,8 +544,8 @@ DIFF: run get_diff (or --base <ref>), or: <paste diff>
 
 PLAN — acceptance criteria to check against:
 <paste the task/step spec + acceptance criteria VERBATIM — not a summary>"
---variables {"verification_commands": "[\"cargo test --all\", \"cargo clippy -- -D warnings\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
-<— the cargo commands above are only an EXAMPLE: replace them with THIS project's exact build/test/lint commands; never guess, and pass "[]" when none apply>
+--variables {"verification_commands": "[\"cargo build\", \"cargo test --test parser\"]", "build_lock": "{{build_lock}}", "debris_exclude": "[\"<plans dir>\"]", "verification_tier": "round"}
+<- the cargo commands above are only an EXAMPLE: list THIS project's build command, then declare the Tier-line commands, not the full suite (the targeted and impacted test commands on the coder's `Tier:` line); never guess, and pass "[]" when none apply>
 ```
 
 Same trust boundary as the gauntlet spawn: verification commands are declared via `--variables`,
@@ -702,6 +705,7 @@ brief says the parent orchestrator runs the run-closing retrospective.
 agent__spawn --agent design-retrospective --prompt "Run-closing design retrospective.
 Project: <absolute repo path>
 Diff: <the task's base commit>
+Tree state: <committed | uncommitted; get_log sees only committed work>
 What the work set out to do: <the request or plan summary, verbatim>
 Plans dir: <the run's planning files, read as bookkeeping; omit when none>"
 --variables {"project_dir": "<absolute repo path>"}
@@ -728,7 +732,11 @@ Handling the result:
   `git add -A && git read-tree -u --reset <passing tree> && git reset -q` restores the passing
   tree, new files included, and leaves nothing staged, so no untracked local file is ever
   committed. The snapshot command printing that same id confirms it.
-  Then record the adopted items as FOLLOW-UPS lines and finish.
+  Then record the adopted items as FOLLOW-UPS lines, note under `Design retrospective:` what was
+  adopted and that it was blocked and reverted, with the blockers verbatim, and finish.
+  A `GAUNTLET_REVIEW_INCOMPLETE` line on that gauntlet counts as a block: revert and record the
+  follow-ups the same way, with no retry and no escalation, since the change already passed
+  without the refactor.
 - **Declined** -> one line `retro-declined: <item> -- <reason>` in your final report. No bare
   declines.
 - **Would restructure code outside the task's scope** -> put it to the user as a

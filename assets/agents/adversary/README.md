@@ -59,10 +59,14 @@ the `Debris:` line echoes the lint's summary as evidence that it ran.
   compared with the coder agent's `gate_lib.sh` helpers, by the same rule as its verify_tests gate.
   The worktree is added with the user's git hooks disabled and is removed on normal exit.
   A base run that completed (not timed out, not killed by a signal) is saved with its full output
-  as `$(git rev-parse --git-path coyote-baselines)/adversary-<key>.json`, keyed by the base tree,
+  as `<cache>/<repo-id>/coyote-baselines/adversary-<key>.json` in the user cache, outside the
+  repository (`.shared/cache_root.py`; the coder README's baseline section says how `<cache>` and
+  `<repo-id>` are found), keyed by the base tree,
   subdirectory, command, build lock prefix and per-command timeout; later reviews of the same
   base compare against it without running the command again, and add the worktree only for
   commands with no saved run. A flaky base keeps the one sample saved; delete the file to retake it.
+  Runs older versions saved under `$(git rev-parse --git-path coyote-baselines)` are still read,
+  never written.
   `pre-existing` failures are listed under `Pre-existing failures (not blocking):`; `regression`
   and `not-run` (no diff base, deadline spent, worktree or helper failure, the command timed out
   here or on the base) block, and the complaint names the outcome.
@@ -352,6 +356,12 @@ the worktree tree as `run_checks` finds it, where a tree that differs from a rec
 `debris_exclude` matches too.
 
 Any other value executes nothing and records a `PIPELINE-FAULT`.
+
+A record counts only when it was written with the run's `baseline_floor` (default `''`), which
+`review-gauntlet` forwards: the floor is resolved with `git rev-parse --verify -q
+<floor>^{commit}` the way `.shared/finalize_gate.sh` records it, and an empty floor or one that
+names no commit is none. A record written with another floor reads as missing, so a gate run
+that judged the suite against a different base never passes this review.
 
 ### Tools
 

@@ -2,7 +2,9 @@
 """Deterministic lane-selection fallback for the review gauntlet.
 
 Reached ONLY via select_lanes' `fallback:` route, when the additive LLM
-judgment dies after retries. Emits `forced_lanes` — code-review + adversary,
+judgment dies after retries. Emits `forced_lanes`: code-review, plus
+adversary when a plan context exists (forced lanes bypass build_items' context
+guards, so the guard is repeated here),
 plus probe when the deterministic signals flagged a consumer-facing surface
 AND a local-run recipe exists (build_items gates probe the same way — a
 probe without a recipe is INCONCLUSIVE by construction),
@@ -63,7 +65,10 @@ def load_state():
 
 def main():
     state = load_state()
-    lanes = {"code-review", "adversary"}
+    lanes = {"code-review"}
+    plan_context = state.get("plan_context")
+    if isinstance(plan_context, str) and plan_context.strip():
+        lanes.add("adversary")
     probe_context = state.get("probe_context")
     if (
         state.get("consumer_surface")

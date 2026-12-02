@@ -18,6 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
@@ -32,7 +33,7 @@ const CACHE: &str = r#"{"type":"unknown","build":"","test":"","check":"","lint":
 
 /// Every variable the coder scripts read, cleared so the host's own run
 /// cannot leak into a pin.
-const CLEARED: [&str; 17] = [
+const CLEARED: [&str; 23] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -41,8 +42,11 @@ const CLEARED: [&str; 17] = [
     "BUILD_CMD",
     "TEST_CMD",
     "TEST_TIMEOUT",
+    "FINALIZE_BUDGET_SECS",
     "BUILD_TIMEOUT",
     "COYOTE_GATE_OUTPUT_MAX_BYTES",
+    "COYOTE_IMPACT_FACTS_SECS",
+    "COYOTE_IMPACT_FACTS_MAX_CHARS",
     "LLM_AGENT_VAR_BUILD_LOCK",
     "LLM_AGENT_VAR_PROJECT_DIR",
     "LLM_AGENT_VAR_TEST_COMMAND",
@@ -50,9 +54,25 @@ const CLEARED: [&str; 17] = [
     "LLM_AGENT_VAR_TEST_TIMEOUT",
     "LLM_AGENT_VAR_BASELINE_FLOOR",
     "LLM_AGENT_VAR_VERIFY_TIER",
+    "LLM_AGENT_VAR_BASE_ENV",
+    "COYOTE_CACHE_DIR",
+    "XDG_CACHE_HOME",
 ];
 
+/// The user cache root every script spawned here keeps its records under:
+/// one temp dir for this test process, so no pin touches the real cache.
+fn test_cache_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("coyote-tiers-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
+
 /// The first bash on PATH outside System32, whose bash is the WSL launcher.
+/// Keep in step with the System32 rule in .shared/base_suite.py, src/testing.rs
+/// and tests/{agent_gate_scripts,review_lane_grounding,coder_gate_pins}.rs.
 fn bash_program() -> Option<PathBuf> {
     which::which_all("bash").ok()?.find(|path| {
         !path
@@ -88,8 +108,14 @@ struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let jobs = self.0.join("proj/.git/coyote-baselines/jobs");
-        for entry in fs::read_dir(jobs).into_iter().flatten().flatten() {
+        let proj = self.0.join("proj");
+        let store = if proj.join(".git").exists() {
+            cache_store(&proj, "coyote-baselines")
+        } else {
+            None
+        };
+        let jobs = store.as_ref().map(|s| s.join("jobs"));
+        for entry in jobs.into_iter().flat_map(fs::read_dir).flatten().flatten() {
             let Ok(text) = fs::read_to_string(entry.path().join("status.json")) else {
                 continue;
             };
@@ -106,6 +132,9 @@ impl Drop for TempDirGuard {
             }
         }
         let _ = fs::remove_dir_all(&self.0);
+        if let Some(repo) = store.as_ref().and_then(|s| s.parent()) {
+            let _ = fs::remove_dir_all(repo);
+        }
     }
 }
 
@@ -217,9 +246,12 @@ fn commit_file_dated_2001(dir: &Path, file: &str) -> String {
 fn scrubbed(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    // Keeps the scripts' python imports from writing __pycache__ into assets.
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     for name in CLEARED {
         cmd.env_remove(name);
     }
+    cmd.env("COYOTE_CACHE_DIR", test_cache_root());
     cmd
 }
 
@@ -327,8 +359,30 @@ fn lap_state(dir: &Path, baseline: &Value, targeted: &[&str], impacted: &[&str])
     state
 }
 
+/// The directory the scripts keep `kind` records in for the repository
+/// holding `dir`, as .shared/cache_root.py names it (creating it), or None
+/// when it cannot say.
+fn cache_store(dir: &Path, kind: &str) -> Option<PathBuf> {
+    let output = scrubbed(Path::new("python3"))
+        .arg(asset(".shared/cache_root.py"))
+        .args(["cache-root", path_str(dir), kind])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(PathBuf::from)
+}
+
 fn store(dir: &Path) -> PathBuf {
-    dir.join(".git/coyote-baselines")
+    cache_store(dir, "coyote-baselines").expect("cache_root.py names the baselines store")
+}
+
+fn verification_store(dir: &Path) -> PathBuf {
+    cache_store(dir, "coyote-verification").expect("cache_root.py names the verification store")
 }
 
 #[cfg(unix)]
@@ -393,7 +447,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(60),
             "timed out waiting for {what}"
         );
         thread::sleep(Duration::from_millis(100));
@@ -444,20 +498,22 @@ fn record_cli(args: &[&str], stdin: &str) -> std::process::Output {
 }
 
 /// Writes the `tier` record of `results` for the tree of `dir` through the
-/// CLI the gates use and returns its path.
+/// CLI the gates use and returns its path. A finalize record is stamped as
+/// the finalize gate's, the only writer whose finalize records count.
 fn write_record(dir: &Path, tier: &str, results: &Value) -> String {
-    let output = record_cli(
-        &[
-            "write",
-            "--root",
-            path_str(dir),
-            "--tier",
-            tier,
-            "--writer",
-            "verify-tiers",
-        ],
-        &results.to_string(),
-    );
+    let mut args = vec![
+        "write",
+        "--root",
+        path_str(dir),
+        "--tier",
+        tier,
+        "--writer",
+        "verify-tiers",
+    ];
+    if tier == "finalize" {
+        args.extend(["--source", FINALIZE_SOURCE]);
+    }
+    let output = record_cli(&args, &results.to_string());
     assert!(
         output.status.success(),
         "verify_record.py write exited {:?}\nstderr: {}",
@@ -497,6 +553,7 @@ fn record_py(expr: &str, path: &str, tier: &str) -> Value {
 
 const IS_GREEN: &str = "r.is_green(json.load(open(path)), tier)";
 const READ: &str = "r._read(path, tier)";
+const FINALIZE_SOURCE: &str = "finalize_gate";
 
 fn result_item(role: &str, verdict: &str) -> Value {
     json!({
@@ -605,6 +662,97 @@ fn round_red_targeted_command_leaves_the_impacted_commands_unrun() {
     assert_eq!(str_field(&round_lookup(&dir), "status"), "red");
 }
 
+/// A lap after a red one runs the red command again first, even when its
+/// own selection is empty, and a green lap carries nothing forward.
+#[test]
+fn round_lap_reruns_last_red_command_when_selection_is_empty() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("red-carry");
+    let dir = committed(&root.0);
+    let envs = round("true");
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, "true");
+    let red = "echo run >> runs.txt; printf 'test fresh ... FAILED\\n'; exit 101";
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[red], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    let mut state = lap_state(&dir, &base, &[], &[]);
+    state["red_carry"] = out["red_carry"].clone();
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert!(
+        !str_field(&out, "tests_output").contains("GATE NOT RUN"),
+        "{out}"
+    );
+    assert_eq!(lines(&dir.join("runs.txt")).len(), 2, "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    let mut state = lap_state(&dir, &base, &[], &["true"]);
+    state["red_carry"] = json!(["true"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    assert!(
+        str_field(&out, "tests_tier").starts_with("round: targeted `true`; impacted none;"),
+        "{out}"
+    );
+    assert_eq!(out["red_carry"], json!([]), "{out}");
+}
+
+/// A lap killed at its deadline judged nothing, so it keeps the previous
+/// lap's carry: the re-run after it, with an empty selection, still runs
+/// the red command instead of passing as NOT RUN.
+#[test]
+fn round_timed_out_lap_keeps_the_previous_red_carry() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("red-carry-timeout");
+    let dir = committed(&root.0);
+    let envs = round("true");
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, "true");
+    let red = "echo run >> runs.txt; if [ -f slow ]; then sleep 30; fi; printf 'test fresh ... FAILED\\n'; exit 101";
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[red], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    fs::write(dir.join("slow"), "").unwrap();
+    let mut timed_envs = envs.clone();
+    timed_envs.push(("LLM_AGENT_VAR_TEST_TIMEOUT", "1"));
+    let mut state = lap_state(&dir, &base, &[], &[]);
+    state["red_carry"] = out["red_carry"].clone();
+    let out = run_script(VERIFY_TESTS, &dir, &state, &timed_envs);
+    assert_eq!(str_field(&out, "_next"), "verify_build", "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    fs::remove_file(dir.join("slow")).unwrap();
+    let runs = lines(&dir.join("runs.txt")).len();
+    let mut state = lap_state(&dir, &base, &[], &[]);
+    state["red_carry"] = out["red_carry"].clone();
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert!(
+        !str_field(&out, "tests_output").contains("GATE NOT RUN"),
+        "{out}"
+    );
+    assert_eq!(lines(&dir.join("runs.txt")).len(), runs + 1, "{out}");
+}
+
 /// A command narrower than the full suite passes red only when it names
 /// its failing tests and every one failed in the base suite.
 #[test]
@@ -646,7 +794,7 @@ fn round_narrow_command_passes_only_on_identified_base_failures() {
         "{out}"
     );
 
-    let unidentified = "echo boom; exit 101";
+    let unidentified = "printf 'boom\\n=== 1 failed in 0.10s ===\\n'; exit 101";
     let out = run_script(
         VERIFY_TESTS,
         &dir,
@@ -711,6 +859,129 @@ fn select_fault_runs_the_full_suite_and_says_why() {
         "{out}"
     );
     assert_eq!(out["tests_ok"], Value::Bool(true), "{out}");
+}
+
+/// A selected command that fails before running any test (here a target
+/// the package does not have) is a selection fault, not a red lap: the lap
+/// stops, nothing is carried red, and select_fault quotes the finding and
+/// runs the full test command. The same output from the full command
+/// itself is judged against the base suite as usual.
+#[test]
+fn round_selected_command_that_runs_no_test_is_a_selection_fault() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("select-no-target");
+    let dir = committed(&root.0);
+    let full = "printf 'test known ... ok\\n'";
+    let envs = round(full);
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, full);
+
+    let missing = "echo 'error: no test target named `missing` in this package' >&2; exit 1";
+    let state = lap_state(&dir, &base, &[missing], &["touch impacted.txt"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+    assert_eq!(str_field(&out, "_next"), "select_fault", "{out}");
+    assert_eq!(
+        str_field(&out, "tests_verdict"),
+        format!("SELECTION FAULT: `{missing}` exited 1 without running any test"),
+        "{out}"
+    );
+    assert_eq!(out["red_carry"], json!([]), "{out}");
+    assert!(out.get("fix_attempts").is_none(), "{out}");
+    assert!(
+        !dir.join("impacted.txt").exists(),
+        "an impacted command ran"
+    );
+    let error = str_field(&out, "last_script_error");
+    assert!(error.starts_with("script 'verify_tests' "), "{out}");
+
+    let mut lap = state.clone();
+    lap["last_script_error"] = json!(error);
+    let picked = run_script(SELECT_FAULT, &dir, &lap, &envs);
+    assert_eq!(picked["targeted"], json!([full]), "{picked}");
+    assert!(
+        str_field(&picked, "reason").contains(&format!("({error})")),
+        "{picked}"
+    );
+    assert_eq!(str_field(&picked, "last_script_error"), "", "{picked}");
+    for key in ["targeted", "impacted", "reason"] {
+        lap[key] = picked[key].clone();
+    }
+    let out = run_script(VERIFY_TESTS, &dir, &lap, &envs);
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+
+    let envs = round(missing);
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[missing], &[]),
+        &envs,
+    );
+    assert_ne!(str_field(&out, "_next"), "select_fault", "{out}");
+    assert!(
+        !str_field(&out, "tests_verdict").starts_with("SELECTION FAULT"),
+        "{out}"
+    );
+}
+
+/// A selected command that fails with output no parser reads (here a
+/// coverage threshold) goes to select_fault, and when the full test command
+/// then passes, the verdict and both reports still name the command and its
+/// exit code. The next lap that judges its commands clears the finding.
+#[test]
+fn round_selection_fault_stays_named_after_the_full_command_passes() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("select-fault-named");
+    let dir = committed(&root.0);
+    let full = "printf 'test known ... ok\\n'";
+    let envs = round(full);
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, full);
+
+    let unread = "echo 'coverage 42% is below the 80% threshold'; exit 2";
+    let mut lap = lap_state(&dir, &base, &[unread], &[]);
+    let out = run_script(VERIFY_TESTS, &dir, &lap, &envs);
+    assert_eq!(str_field(&out, "_next"), "select_fault", "{out}");
+    for key in ["last_script_error", "selection_fault"] {
+        lap[key] = out[key].clone();
+    }
+    let picked = run_script(SELECT_FAULT, &dir, &lap, &envs);
+    for key in ["targeted", "impacted", "reason", "last_script_error"] {
+        lap[key] = picked[key].clone();
+    }
+    let out = run_script(VERIFY_TESTS, &dir, &lap, &envs);
+    let fault = format!("selected `{unread}` exited 2 without a readable test result");
+    assert_eq!(out["tests_ok"], Value::Bool(true), "{out}");
+    assert_eq!(
+        str_field(&out, "tests_verdict"),
+        format!("passed (full test command); {fault}"),
+        "{out}"
+    );
+    let line = format!("Selection fault: {fault}.");
+    assert!(
+        str_field(&out, "baseline_report").starts_with(&format!("\n{line}\n")),
+        "{out}"
+    );
+    assert!(
+        str_field(&out, "tests_output").starts_with(&format!("{line}\n\n")),
+        "{out}"
+    );
+    let rendered = graph()["nodes"]["end_success"]["output"]
+        .as_str()
+        .unwrap()
+        .replace("{{tests_verdict}}", str_field(&out, "tests_verdict"))
+        .replace("{{baseline_report}}", str_field(&out, "baseline_report"));
+    assert!(
+        rendered.contains(&format!(
+            "Tests: passed (full test command); {fault}\n{line}\n"
+        )),
+        "{rendered}"
+    );
+    assert_eq!(str_field(&out, "selection_fault"), "", "{out}");
 }
 
 /// An empty selection runs nothing and reports NOT RUN, never passed.
@@ -884,17 +1155,33 @@ fn round_baseline_returns_at_once_and_leaves_the_live_tree_alone() {
     }
     let root = temp_dir("returns-at-once");
     let dir = committed(&root.0);
-    let envs = round("echo ran > ran.txt; sleep 20");
+    // The base command holds until the pin releases it, so baseline_tests
+    // returning at all shows it did not wait for the suite.
+    let release = root.0.join("release");
+    let cmd = format!(
+        "echo ran > ran.txt; while [ ! -e '{}' ]; do sleep 0.2; done",
+        release.display()
+    );
     let head = git(&dir, &["rev-parse", "HEAD"]);
     let status_before = git(&dir, &["status", "--porcelain"]);
     let tree_before = worktree_tree(&dir);
-    let started = Instant::now();
-    let out = run_script(BASELINE, &dir, &project_state(&dir), &envs);
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "took {:?}",
-        started.elapsed()
-    );
+    let state_file = dir.join("state-returns-at-once.json");
+    fs::write(&state_file, project_state(&dir).to_string()).unwrap();
+    let mut child = scrubbed(&bash_program().expect("bash resolved by tools_missing"))
+        .arg(asset(BASELINE))
+        .current_dir(&dir)
+        .env("GRAPH_STATE_FILE", &state_file)
+        .envs(round(&cmd))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bash");
+    wait_for("baseline_tests to return while the base suite runs", || {
+        child.try_wait().unwrap().is_some()
+    });
+    let output = child.wait_with_output().expect("wait for bash");
+    assert!(output.status.success(), "{output:?}");
+    let out = parse(BASELINE, &output);
     assert_eq!(
         str_field(&out, "baseline_mode"),
         "background (pending)",
@@ -907,6 +1194,7 @@ fn round_baseline_returns_at_once_and_leaves_the_live_tree_alone() {
     let status = job_status(&dir, key);
     assert_eq!(str_field(&status, "base"), head, "{status}");
 
+    fs::write(&release, "").unwrap();
     let record = await_base(&dir, key);
     assert_eq!(str_field(&record, "status"), "green", "{record}");
     assert!(
@@ -956,7 +1244,7 @@ fn round_baseline_attaches_to_a_running_job_then_reuses_its_record() {
     }
     let root = temp_dir("attach");
     let dir = committed(&root.0);
-    let envs = round("sleep 10");
+    let envs = round("sleep 30");
     let first = run_script(BASELINE, &dir, &project_state(&dir), &envs);
     let key = str_field(&first, "baseline_key").to_string();
     let pid = job_status(&dir, &key)["pid"].clone();
@@ -1154,6 +1442,10 @@ fn round_base_worktrees_are_removed_and_swept_after_a_dead_job() {
     assert!(worktree.contains("coyote-base-"), "{worktree}");
     let worktrees = fs::canonicalize(store(&dir)).unwrap().join("worktrees");
     assert!(Path::new(&worktree).starts_with(&worktrees), "{worktree}");
+    assert!(
+        Path::new(&worktree).starts_with(fs::canonicalize(test_cache_root()).unwrap()),
+        "{worktree} is not under the cache root"
+    );
     assert!(!Path::new(&worktree).exists(), "{worktree} left behind");
     assert_eq!(worktree_count(&dir), 1);
 
@@ -1182,6 +1474,223 @@ fn round_base_worktrees_are_removed_and_swept_after_a_dead_job() {
     assert_eq!(str_field(&job_status(&dir, &key), "state"), "killed");
     assert!(!Path::new(&worktree).exists(), "{worktree} not swept");
     assert_eq!(worktree_count(&dir), 1);
+}
+
+/// The absolute common git dir of the repository holding `dir`.
+fn common_git_dir(dir: &Path) -> PathBuf {
+    fs::canonicalize(git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ))
+    .unwrap()
+}
+
+/// The entries of the common git dir of `dir` named `coyote-*`.
+fn coyote_dirs_in_git(dir: &Path) -> Vec<String> {
+    fs::read_dir(common_git_dir(dir))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("coyote-"))
+        .collect()
+}
+
+/// The names of the files in `dir`, sorted; none when it does not exist.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The repo id cache_root.py should give the repository of `dir`, computed
+/// here on its own: the first 16 hex digits of the sha256 of the real path
+/// of its common git dir, then `-` and the repository's directory name.
+fn expected_repo_id(dir: &Path, name: &str) -> String {
+    let common = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])",
+            common.as_str(),
+        ])
+        .output()
+        .expect("spawn python3");
+    format!("{}-{name}", String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// The baseline and the finalize record land in the cache root under the
+/// repository's id, in 0700 directories, and nothing appears in git.
+#[test]
+fn records_land_under_the_cache_root_and_never_in_git() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("cache-writes");
+    let dir = committed(&root.0);
+    let cache = root.0.join("cache");
+    let envs = [("COYOTE_CACHE_DIR", path_str(&cache)), ("TEST_CMD", "true")];
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    assert_eq!(str_field(&base, "baseline_status"), "green", "{base}");
+    let out = finalize(&dir, &envs);
+    assert_eq!(str_field(&out, "status"), "green", "{out}");
+
+    let repo = fs::canonicalize(&cache)
+        .unwrap()
+        .join(expected_repo_id(&dir, "proj"));
+    let verification = file_names(&repo.join("coyote-verification"));
+    assert!(
+        verification.len() == 1 && verification[0].ends_with("-finalize.json"),
+        "{verification:?} in {}",
+        repo.display()
+    );
+    let baselines = file_names(&repo.join("coyote-baselines"));
+    assert!(
+        baselines.len() == 1 && baselines[0].starts_with("tests-"),
+        "{baselines:?} in {}",
+        repo.display()
+    );
+    assert_eq!(coyote_dirs_in_git(&dir), Vec::<String>::new());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for private in [
+            repo.clone(),
+            repo.join("coyote-verification"),
+            repo.join("coyote-baselines"),
+        ] {
+            let mode = fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", private.display());
+        }
+    }
+}
+
+/// Records older runs wrote under the common git dir are still read where
+/// the cache root has none, and are not copied into it.
+#[test]
+fn records_left_in_the_common_git_dir_are_still_read() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("legacy-common");
+    let dir = committed(&root.0);
+    let cmd = "printf 'test known ... FAILED\\n'; exit 101";
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&first, "baseline_status"), "red", "{first}");
+    write_record(&dir, "round", &json!([result_item("test", "green")]));
+    let common = common_git_dir(&dir);
+    for kind in ["coyote-baselines", "coyote-verification"] {
+        let old = common.join(kind);
+        fs::create_dir_all(&old).unwrap();
+        let new = cache_store(&dir, kind).unwrap();
+        let names = file_names(&new);
+        assert_eq!(names.len(), 1, "{kind}: {names:?}");
+        fs::rename(new.join(&names[0]), old.join(&names[0])).unwrap();
+    }
+
+    let reused = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&reused, "baseline_status"), "red", "{reused}");
+    assert!(
+        str_field(&reused, "baseline_note").contains("reused"),
+        "{reused}"
+    );
+    let found = lookup_record(&dir, "round");
+    assert_eq!(found["status"], "green", "{found}");
+    assert!(
+        Path::new(str_field(&found, "path")).starts_with(common.join("coyote-verification")),
+        "{found}"
+    );
+    assert_eq!(file_names(&store(&dir)), Vec::<String>::new());
+    assert_eq!(file_names(&verification_store(&dir)), Vec::<String>::new());
+}
+
+/// Two linked worktrees of one repository share its store in the cache
+/// root; another repository gets its own.
+#[test]
+fn linked_worktrees_share_a_repo_id_and_repositories_do_not() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("repo-id");
+    let main = committed(&root.0);
+    let linked = root.0.join("linked");
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", path_str(&linked)],
+    );
+    let other_root = temp_dir("repo-id-other");
+    let other = committed(&other_root.0);
+
+    let shared = cache_store(&main, "coyote-verification").unwrap();
+    assert_eq!(cache_store(&linked, "coyote-verification").unwrap(), shared);
+    assert_eq!(
+        shared
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        expected_repo_id(&main, "proj")
+    );
+    let apart = cache_store(&other, "coyote-verification").unwrap();
+    assert_ne!(apart, shared);
+    assert_eq!(
+        apart
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        expected_repo_id(&other, "proj")
+    );
+    assert_eq!(
+        apart.parent().unwrap().parent(),
+        shared.parent().unwrap().parent()
+    );
+}
+
+/// A base worktree an older run left in the in-git store is removed by the
+/// sweep once its job has ended, and the job's status there is not rewritten.
+#[test]
+fn sweep_removes_base_worktrees_older_runs_left_in_git() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("legacy-sweep");
+    let dir = committed(&root.0);
+    let legacy = common_git_dir(&dir).join("coyote-baselines");
+    let worktree = legacy.join("worktrees").join("coyote-base-old");
+    fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+    git(
+        &dir,
+        &["worktree", "add", "-q", "--detach", path_str(&worktree)],
+    );
+    let job = legacy.join("jobs").join("0123456789abcdef");
+    fs::create_dir_all(&job).unwrap();
+    let status = json!({
+        "version": 1,
+        "key": "0123456789abcdef",
+        "state": "done",
+        "worktree": path_str(&worktree),
+    })
+    .to_string();
+    fs::write(job.join("status.json"), &status).unwrap();
+
+    let (code, swept) = shared_py("base_suite.py", &["sweep", "--root", path_str(&dir)]);
+    assert_eq!(code, Some(0), "{swept}");
+    assert!(!worktree.exists(), "{} not swept", worktree.display());
+    assert!(
+        !git(&dir, &["worktree", "list", "--porcelain"]).contains("coyote-base-old"),
+        "the old worktree is still registered"
+    );
+    assert_eq!(fs::read_to_string(job.join("status.json")).unwrap(), status);
 }
 
 /// Under build_lock the job starts only after the lap's selected commands,
@@ -1262,8 +1771,66 @@ fn round_base_job_waits_for_the_selected_commands_under_build_lock() {
     assert!(ran[1].contains("coyote-base-"), "{ran:?}");
 }
 
-/// A base record taken from a linked worktree is in the common git dir, so
-/// the main worktree reuses it.
+/// A selected command that already starts with the build_lock prefix runs
+/// under it once: one wrapper call for the command and one for the base job.
+#[test]
+fn round_selected_command_holding_the_build_lock_prefix_runs_under_it_once() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("build-lock-prefixed");
+    let dir = committed(&root.0);
+    let log = root.0.join("lock.log");
+    let wrapper = root.0.join("wrap.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nexec \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .args(["+x", path_str(&wrapper)])
+        .status()
+        .unwrap();
+    let lock = path_str(&wrapper).replace('\\', "/");
+    let mut envs = round("true");
+    envs.push(("LLM_AGENT_VAR_BUILD_LOCK", &lock));
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    let selected = format!("{lock} echo targeted");
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[&selected], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    assert!(
+        str_field(&out, "tests_output").contains(&format!("Ran: {lock} echo targeted (targeted)")),
+        "{out}"
+    );
+    if !cfg!(unix) {
+        assert_eq!(lines(&log).len(), 1, "{:?}", lines(&log));
+        return;
+    }
+    let key = fs::read_dir(store(&dir).join("jobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    await_base(&dir, &key);
+    let ran = lines(&log);
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert!(!ran[0].contains("coyote-base-"), "{ran:?}");
+    assert!(ran[1].contains("coyote-base-"), "{ran:?}");
+}
+
+/// A base record taken from a linked worktree is in the store the whole
+/// repository shares, so the main worktree reuses it.
 #[test]
 fn round_record_from_a_linked_worktree_is_reused_by_the_main_one() {
     if tools_missing() {
@@ -1280,9 +1847,8 @@ fn round_record_from_a_linked_worktree_is_reused_by_the_main_one() {
     let out = run_script(BASELINE, &linked, &project_state(&linked), &envs);
     let key = str_field(&out, "baseline_key").to_string();
     settle_base(&linked, &out, "true");
-    let common = fs::canonicalize(main.join(".git"))
-        .unwrap()
-        .join("coyote-baselines");
+    let common = store(&main);
+    assert_eq!(store(&linked), common);
     assert!(
         common.join(format!("tests-{key}.json")).is_file(),
         "no record for {key} in {}",
@@ -1386,6 +1952,63 @@ fn head_key(dir: &Path, cmd: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// With no floor, or one naming HEAD, the round tier's base is the nearest
+/// commit on HEAD's first-parent chain with a base record, and the note says
+/// the implicit rule chose it.
+#[test]
+fn round_baseline_with_an_implicit_floor_takes_the_nearest_recorded_base() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("implicit-floor");
+    let dir = committed(&root.0);
+    let cmd = "true";
+    let recorded = git(&dir, &["rev-parse", "HEAD"]);
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    settle_base(&dir, &first, cmd);
+    let head = commit_file(&dir, "later.txt");
+    for floor in ["", head.as_str()] {
+        let mut envs = round(cmd);
+        envs.push(("LLM_AGENT_VAR_BASELINE_FLOOR", floor));
+        let out = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+        assert_eq!(str_field(&out, "baseline_base"), recorded, "{floor}: {out}");
+        assert_eq!(str_field(&out, "baseline_mode"), "reused", "{out}");
+        assert!(
+            str_field(&out, "baseline_note").ends_with(&format!(
+                "No baseline_floor named this run's base, so the base is {}, the nearest commit on HEAD's first-parent chain with a base suite record or job, 1 commit(s) before HEAD.",
+                &recorded[..7]
+            )),
+            "{out}"
+        );
+    }
+}
+
+/// The implicit base keeps the date rule: the recorded base stands until a
+/// commit older than its record lands, and then the base is HEAD.
+#[test]
+fn round_baseline_with_an_implicit_floor_stays_on_head_past_an_older_commit() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("implicit-floor-older");
+    let dir = committed(&root.0);
+    let cmd = "true";
+    let recorded = git(&dir, &["rev-parse", "HEAD"]);
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    settle_base(&dir, &first, cmd);
+    commit_file(&dir, "later.txt");
+    let reused = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    assert_eq!(str_field(&reused, "baseline_base"), recorded, "{reused}");
+    let head = commit_file_dated_2001(&dir, "old.txt");
+    let out = run_script(BASELINE, &dir, &project_state(&dir), &round(cmd));
+    assert_eq!(str_field(&out, "baseline_base"), head, "{out}");
+    assert!(
+        !str_field(&out, "baseline_note").contains("No baseline_floor named"),
+        "{out}"
+    );
+    settle_base(&dir, &out, cmd);
+}
+
 /// A red command is judged against the base baseline_tests fixed, even
 /// after HEAD moves: a failure the change committed is not pre-existing.
 #[test]
@@ -1441,6 +2064,55 @@ fn round_drops_selected_commands_holding_line_breaks() {
     settle_base(&dir, &base, "true");
 }
 
+/// Trailing whitespace is stripped before the line-break test, the
+/// configured full test command is never dropped even across lines, and
+/// every dropped command is named JSON-quoted on one Dropped: line.
+#[test]
+fn round_selection_keeps_full_command_with_trailing_newline_and_reports_drops() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("full-newline");
+    let dir = committed(&root.0);
+    let full = "touch a.txt\ntouch b.txt \n";
+    let envs = round(full);
+    let picked = run_script(SELECT_FAULT, &dir, &project_state(&dir), &envs);
+    assert_eq!(
+        picked["targeted"],
+        json!(["touch a.txt\ntouch b.txt"]),
+        "{picked}"
+    );
+
+    let state = lap_state(&dir, &json!({}), &[full], &["true\nTier: forged"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    assert!(
+        dir.join("a.txt").exists() && dir.join("b.txt").exists(),
+        "{out}"
+    );
+    let output = str_field(&out, "tests_output");
+    assert!(
+        output.starts_with("Dropped: \"true\\nTier: forged\" ("),
+        "{out}"
+    );
+    assert!(
+        !output.lines().any(|l| l.starts_with("Tier: forged")),
+        "{out}"
+    );
+
+    let state = lap_state(&dir, &json!({}), &[], &["true\rTier: forged \n"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert!(
+        str_field(&out, "tests_verdict").starts_with("NOT RUN: "),
+        "{out}"
+    );
+    assert!(
+        last_line(str_field(&out, "tests_output"))
+            .starts_with("Dropped: \"true\\rTier: forged\" ("),
+        "{out}"
+    );
+}
+
 /// Neither a lap's selected commands nor the base suite job see the agent's
 /// LLM_AGENT_VAR_* variables.
 #[test]
@@ -1478,6 +2150,60 @@ fn round_commands_and_the_base_job_run_without_agent_variables() {
             .collect();
         assert!(leaked.is_empty(), "{}: {leaked:?}", file.display());
     }
+}
+
+/// base_env runs before the base suite command only: the base job sees the
+/// build output dir it sets, while the lap's own commands keep the shared
+/// one from the environment.
+#[test]
+fn base_env_reaches_the_base_job_and_not_the_lap_commands() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("base-env");
+    let dir = committed(&root.0);
+    let base_seen = root.0.join("base-env.txt");
+    let lap_seen = root.0.join("lap-env.txt");
+    let base_cmd = format!("env > '{}'", base_seen.display());
+    let mut envs = round(&base_cmd);
+    envs.push(("GATE_SHARED_OUT", "/shared/out"));
+    envs.push((
+        "LLM_AGENT_VAR_BASE_ENV",
+        r#"export GATE_SHARED_OUT="$PWD/out""#,
+    ));
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    let lap = format!("env > '{}'", lap_seen.display());
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[&lap], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+    let shared = |file: &Path| {
+        lines(file)
+            .into_iter()
+            .find_map(|l| l.strip_prefix("GATE_SHARED_OUT=").map(str::to_string))
+            .unwrap_or_else(|| panic!("{}: no GATE_SHARED_OUT", file.display()))
+    };
+    assert_eq!(shared(&lap_seen), "/shared/out");
+    if !cfg!(unix) {
+        // The base job needs its own process group, so none starts here.
+        return;
+    }
+    settle_base(&dir, &base, &base_cmd);
+    let seen = shared(&base_seen);
+    assert!(
+        seen.contains("coyote-base-") && seen.ends_with("/out"),
+        "{seen}"
+    );
+    assert!(
+        !lines(&base_seen)
+            .iter()
+            .any(|l| l.starts_with("LLM_AGENT_VAR_") || l.starts_with("GATE_BASE_")),
+        "{:?}",
+        lines(&base_seen)
+    );
 }
 
 fn utc_now() -> String {
@@ -1589,6 +2315,63 @@ fn concurrent_lazy_runs_at_one_base_run_the_command_once() {
     assert_eq!(lines(&runs).len(), 1, "the command ran more than once");
 }
 
+/// Two lazy runs at a key whose job already ended without a record take the
+/// claim over between them: the command still runs once.
+#[test]
+fn concurrent_lazy_runs_take_over_the_claim_of_an_ended_job() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("lazy-takeover");
+    let dir = committed(&root.0);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    let runs = root.0.join("runs.txt");
+    let cmd = format!("echo ran >> '{}'; sleep 2", runs.display());
+    let key = head_key(&dir, &cmd);
+    let job = store(&dir).join("jobs").join(&key);
+    fs::create_dir_all(&job).unwrap();
+    let ended = json!({
+        "version": 1, "key": key, "base": head, "state": "cancelled", "pid": null,
+        "pgid": null, "cmd_pgid": null, "timeout": 0, "started_at": "2001-01-01T00:00:00Z",
+        "heartbeat_at": "2001-01-01T00:00:00Z", "worktree": null, "error": "cancelled",
+    });
+    fs::write(job.join("status.json"), ended.to_string()).unwrap();
+    let spawn = || {
+        scrubbed(Path::new("python3"))
+            .arg(asset(".shared/base_suite.py"))
+            .args([
+                "run",
+                "--root",
+                path_str(&dir),
+                "--base",
+                &head,
+                "--cmd",
+                &cmd,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3")
+    };
+    let first = spawn();
+    let second = spawn();
+    let outs: Vec<Value> = [first, second]
+        .into_iter()
+        .map(|child| {
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            parse("base_suite.py run", &output)
+        })
+        .collect();
+    assert_eq!(outs[0]["record"], outs[1]["record"], "{outs:?}");
+    assert_eq!(lines(&runs).len(), 1, "the command ran more than once");
+    assert_eq!(
+        fs::read_dir(store(&dir).join("jobs")).unwrap().count(),
+        1,
+        "the old claim or the takeover lock was left behind"
+    );
+}
+
 /// A run whose worktree vanished stores no record, and a symlinked
 /// worktrees directory is refused.
 #[cfg(unix)]
@@ -1643,6 +2426,38 @@ fn base_run_stores_nothing_from_a_vanished_or_symlinked_worktree() {
     assert!(str_field(&out, "error").contains("is a symlink"), "{out}");
     assert_eq!(records(), 0);
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+/// On Windows, which has no process groups, killing a base run's group
+/// ends the whole process tree with taskkill rather than only the bash at
+/// its head. The pin stands in os.name and a recording subprocess.run, so
+/// every platform takes that branch.
+#[test]
+fn base_suite_kills_the_process_tree_on_windows() {
+    if tools_missing() {
+        return;
+    }
+    let program = "import json, os, sys\n\
+        sys.path.insert(0, sys.argv[1])\n\
+        import base_suite\n\
+        calls = []\n\
+        base_suite.subprocess.run = lambda argv, **kw: calls.append(argv)\n\
+        base_suite.os.kill = lambda *a: calls.append(['os.kill', *map(str, a)])\n\
+        if hasattr(os, 'killpg'):\n    del os.killpg\n\
+        os.name = 'nt'\n\
+        base_suite.kill_group(4242)\n\
+        print(json.dumps(calls))";
+    let output = scrubbed(Path::new("python3"))
+        .args(["-B", "-c", program])
+        .arg(asset(".shared"))
+        .output()
+        .expect("spawn python3");
+    assert_eq!(
+        parse("base_suite kill_group", &output),
+        json!([["taskkill", "/T", "/F", "/PID", "4242"]]),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Where the platform has no process groups, base_suite.py imports and kills
@@ -1754,8 +2569,14 @@ fn base_suite_cancel_stops_this_worktrees_jobs_before_the_step_gates() {
         });
         key
     };
-    let ours = started(&dir, "sleep 30");
-    let theirs = started(&linked, "sleep 31");
+    // Each command runs until its release file appears, which it never does,
+    // so neither job can finish on its own however slow the host is.
+    let held = |name: &str| {
+        let release = root.0.join(name);
+        format!("while [ ! -e '{}' ]; do sleep 0.2; done", release.display())
+    };
+    let ours = started(&dir, &held("release-ours"));
+    let theirs = started(&linked, &held("release-theirs"));
     let status = job_status(&dir, &ours);
     let pid = status["pid"].as_i64().unwrap();
     let worktree = str_field(&status, "worktree").to_string();
@@ -1781,6 +2602,40 @@ fn base_suite_cancel_stops_this_worktrees_jobs_before_the_step_gates() {
     let (code, again) = shared_py("base_suite.py", &["cancel", "--root", path_str(&dir)]);
     assert_eq!(code, Some(0), "{again}");
     assert_eq!(again["cancelled"], json!([]), "{again}");
+}
+
+/// A base suite job cancelled before the step gates is started again by
+/// the next lap's baseline, which then runs in the background rather than
+/// lazily for the rest of the run.
+#[cfg(unix)] // asserts the background job, which runs only where it gets its own process group
+#[test]
+fn round_baseline_starts_a_cancelled_base_job_again() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("cancel-restart");
+    let dir = committed(&root.0);
+    let release = root.0.join("release");
+    let cmd = format!("while [ ! -e '{}' ]; do sleep 0.2; done", release.display());
+    let first = run_script(BASELINE, &dir, &project_state(&dir), &round(&cmd));
+    let key = str_field(&first, "baseline_key").to_string();
+    wait_for("the base command to start", || {
+        job_status(&dir, &key)["cmd_pgid"].is_i64()
+    });
+    let (code, cancelled) = shared_py("base_suite.py", &["cancel", "--root", path_str(&dir)]);
+    assert_eq!(code, Some(0), "{cancelled}");
+    assert_eq!(cancelled["cancelled"], json!([key]), "{cancelled}");
+
+    let again = run_script(BASELINE, &dir, &project_state(&dir), &round(&cmd));
+    assert_eq!(str_field(&again, "baseline_key"), key, "{again}");
+    assert_eq!(
+        str_field(&again, "baseline_mode"),
+        "background (pending)",
+        "{again}"
+    );
+    fs::write(&release, "").unwrap();
+    let record = await_base(&dir, &key);
+    assert_eq!(str_field(&record, "status"), "green", "{record}");
 }
 
 /// impact_facts names the changed paths, the test files mentioning a
@@ -1852,6 +2707,56 @@ fn impact_facts_reports_every_section_for_a_changed_source_file() {
         sections[4],
         "Previous lap's selection and result:\n  targeted: [\"run a\"]\n  impacted: []\n  reason: pinned\n  result: passed"
     );
+}
+
+/// A spent time budget or a character cap stops the per-file sections with
+/// a note counting the ones left out; the changed paths, the full test
+/// command and the previous lap still print.
+#[test]
+fn impact_facts_cuts_the_per_file_sections_at_its_time_and_size_limits() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("impact-facts-limits");
+    let dir = committed(&root.0);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    fs::write(dir.join("src/widget.txt"), "edited\n").unwrap();
+    let state = json!({"project_dir": path_str(&dir), "baseline_base": head});
+    for (knob, value, note) in [
+        (
+            "COYOTE_IMPACT_FACTS_SECS",
+            "0",
+            "Facts cut short: the 0 s budget ran out, 2 per-file sections not gathered",
+        ),
+        (
+            "COYOTE_IMPACT_FACTS_MAX_CHARS",
+            "1",
+            "Facts cut short: the 1-character cap left out 2 per-file sections",
+        ),
+    ] {
+        let out = run_py(
+            "coder/scripts/impact_facts.py",
+            &dir,
+            &state,
+            &[("TEST_CMD", "run-suite"), (knob, value)],
+        );
+        let facts = str_field(&out, "impact_facts");
+        let sections: Vec<&str> = facts.split("\n\n").collect();
+        assert_eq!(sections.len(), 4, "{knob}: {facts}");
+        assert!(
+            sections[0].starts_with("Changed paths since "),
+            "{knob}: {facts}"
+        );
+        assert_eq!(sections[1], note, "{knob}: {facts}");
+        assert!(
+            sections[2].starts_with("Full test command and base suite:\n  command: run-suite"),
+            "{knob}: {facts}"
+        );
+        assert!(
+            sections[3].starts_with("Previous lap's selection and result:"),
+            "{knob}: {facts}"
+        );
+    }
 }
 
 /// impact_facts hands the state to gate_lib through the environment, never
@@ -2026,6 +2931,56 @@ fn finalize_record_without_a_passing_test_result_is_not_green() {
     assert_eq!(record_py(IS_GREEN, &path, "finalize"), json!(true));
 }
 
+/// A finalize record another writer stored reads as missing even when every
+/// row is green: only the finalize gate runs fmt, check, lint and the suite
+/// on one tree, so only its records can be reused or cited.
+#[test]
+fn finalize_record_counts_only_when_the_finalize_gate_wrote_it() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-source");
+    let dir = committed(&root.0);
+    let rows: Vec<Value> = ["fmt", "check", "lint", "test"]
+        .into_iter()
+        .map(|role| result_item(role, "green"))
+        .collect();
+    let rows = json!(rows);
+    let base = [
+        "write",
+        "--root",
+        path_str(&dir),
+        "--tier",
+        "finalize",
+        "--writer",
+        "step-runner",
+    ];
+    for extra in [&[][..], &["--source", "step-runner"][..]] {
+        let args: Vec<&str> = base.iter().chain(extra).copied().collect();
+        let output = record_cli(&args, &rows.to_string());
+        assert!(output.status.success(), "{output:?}");
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let lookup = lookup_record(&dir, "finalize");
+        assert_eq!(
+            str_field(&lookup, "status"),
+            "missing",
+            "{extra:?}: {lookup}"
+        );
+        assert_eq!(
+            record_py(IS_GREEN, &path, "finalize"),
+            json!(false),
+            "{extra:?}"
+        );
+    }
+
+    let path = write_record(&dir, "finalize", &rows);
+    assert_eq!(
+        str_field(&lookup_record(&dir, "finalize"), "status"),
+        "green"
+    );
+    assert_eq!(record_py(IS_GREEN, &path, "finalize"), json!(true));
+}
+
 /// A round record that ran nothing is not green.
 #[test]
 fn round_record_with_no_results_is_not_green() {
@@ -2113,6 +3068,7 @@ fn full_tier_is_unchanged() {
         assert!(out.get("tests_tier").is_none(), "{out}");
         assert!(out.get("baseline_mode").is_none(), "{out}");
         assert!(!dir.join(".git/coyote-verification").exists());
+        assert_eq!(stored_records(&dir), 0);
         assert!(!store(&dir).join("jobs").exists());
         assert_eq!(fs::read_dir(store(&dir)).unwrap().count(), 1);
     }
@@ -2292,15 +3248,9 @@ fn finalize_gate_does_not_report_an_untouched_nested_repository_as_rewritten() {
     );
 }
 
-/// A tracked submodule is also a directory path in `git status`, but when fmt
-/// dirtied it the gate is red and names it rather than skipping it.
-#[test]
-fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
-    if tools_missing() {
-        return;
-    }
-    let root = temp_dir("finalize-fmt-submodule");
-    let dir = committed(&root.0);
+/// Adds a submodule at `dir/sub` holding a committed `inner.txt` and commits
+/// `fmt` as the detected fmt command.
+fn with_submodule(dir: &Path, fmt: &str) -> PathBuf {
     let sub = dir.join("sub");
     fs::create_dir_all(&sub).unwrap();
     git(&sub, &["init", "-q"]);
@@ -2309,7 +3259,7 @@ fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
     git(&sub, &["commit", "-q", "-m", "inner"]);
     let inner_head = git(&sub, &["rev-parse", "HEAD"]);
     git(
-        &dir,
+        dir,
         &[
             "update-index",
             "--add",
@@ -2317,17 +3267,102 @@ fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
             &format!("160000,{},sub", inner_head.trim()),
         ],
     );
-    detect_commands(
+    detect_commands(dir, fmt, "");
+    sub
+}
+
+/// A tracked submodule is also a directory path in `git status`, but when fmt
+/// dirtied it the gate is red, names it, and resets it to its commit.
+#[test]
+fn finalize_gate_fails_when_fmt_rewrites_a_tracked_submodule() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-fmt-submodule");
+    let dir = committed(&root.0);
+    let floor = git(&dir, &["rev-parse", "HEAD"]);
+    let sub = with_submodule(
         &dir,
-        "tr a-z A-Z < sub/inner.txt > sub/inner.t && mv sub/inner.t sub/inner.txt",
-        "",
+        "tr a-z A-Z < sub/inner.txt > sub/inner.t && mv sub/inner.t sub/inner.txt && touch sub/made.txt",
     );
     assert_eq!(git(&dir, &["status", "--porcelain"]), "");
-    let floor = git(&dir, &["rev-parse", "HEAD"]);
     let out = finalize_with(&dir, &["verify-tiers", &floor], &[("TEST_CMD", "true")]);
     let fmt = item(&out, "fmt");
     assert_eq!(str_field(fmt, "verdict"), "red", "{out}");
-    assert!(str_field(fmt, "note").contains("sub"), "{out}");
+    assert_eq!(
+        str_field(fmt, "note"),
+        "fmt rewrote files in the change, so they are not formatted: sub; each was restored to \
+         its submitted bytes",
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(sub.join("inner.txt")).unwrap(),
+        "inner\n"
+    );
+    assert!(!sub.join("made.txt").exists(), "{out}");
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+}
+
+/// A submodule that was already dirty and that fmt left alone is neither
+/// reported as rewritten nor touched.
+#[test]
+fn finalize_gate_leaves_an_untouched_dirty_submodule_alone() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-fmt-dirty-submodule");
+    let dir = committed(&root.0);
+    let floor = git(&dir, &["rev-parse", "HEAD"]);
+    let sub = with_submodule(&dir, "true");
+    fs::write(sub.join("inner.txt"), "edited\n").unwrap();
+    fs::write(sub.join("loose.txt"), "loose\n").unwrap();
+    let out = finalize_with(&dir, &["verify-tiers", &floor], &[("TEST_CMD", "true")]);
+    let fmt = item(&out, "fmt");
+    assert_eq!(str_field(fmt, "verdict"), "green", "{out}");
+    assert_eq!(str_field(fmt, "note"), "", "{out}");
+    assert_eq!(
+        fs::read_to_string(sub.join("inner.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sub.join("loose.txt")).unwrap(),
+        "loose\n"
+    );
+}
+
+/// A submodule that was already dirty and that fmt also changed is not reset,
+/// since that would wipe the edit and the untracked file fmt did not make;
+/// it stays as fmt left it and the gate is red, saying why.
+#[test]
+fn finalize_gate_keeps_the_work_in_a_dirty_submodule_fmt_touched() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-fmt-dirty-touched-submodule");
+    let dir = committed(&root.0);
+    let floor = git(&dir, &["rev-parse", "HEAD"]);
+    let sub = with_submodule(&dir, "touch sub/made.txt");
+    fs::write(sub.join("inner.txt"), "edited\n").unwrap();
+    fs::write(sub.join("loose.txt"), "loose\n").unwrap();
+    let out = finalize_with(&dir, &["verify-tiers", &floor], &[("TEST_CMD", "true")]);
+    assert_eq!(str_field(&out, "status"), "red", "{out}");
+    let fmt = item(&out, "fmt");
+    assert_eq!(str_field(fmt, "verdict"), "red", "{out}");
+    assert_eq!(
+        str_field(fmt, "note"),
+        "fmt rewrote submodules that were not restored because they already held uncommitted \
+         or untracked work a reset would destroy: sub",
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(sub.join("inner.txt")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sub.join("loose.txt")).unwrap(),
+        "loose\n"
+    );
+    assert!(sub.join("made.txt").exists(), "{out}");
 }
 
 /// A detected lint runs once and lands in the record; a failing lint makes
@@ -2440,6 +3475,55 @@ fn finalize_gate_writes_no_record_that_decides_nothing() {
     assert_eq!(lines(&runs).len(), 1, "the undecided record was trusted");
 }
 
+/// FINALIZE_BUDGET_SECS bounds the whole gate: a step gets only what is left
+/// of it, a step with nothing left is not started, and the gate writes no
+/// record, so a caller's node timeout above the budget never kills it first.
+#[test]
+fn finalize_gate_fits_every_step_inside_one_budget() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-budget");
+    let dir = committed(&root.0);
+    detect_commands(&dir, "sleep 2", "");
+    let runs = root.0.join("suite-runs.txt");
+    let suite = format!("echo ran >> '{}'", runs.display());
+    let started = Instant::now();
+    let out = finalize(
+        &dir,
+        &[
+            ("BUILD_CMD", "sleep 120"),
+            ("TEST_CMD", &suite),
+            ("TEST_TIMEOUT", "600"),
+            ("FINALIZE_BUDGET_SECS", "20"),
+        ],
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(90),
+        "the gate ran past its budget: {elapsed:?}"
+    );
+    let check = item(&out, "check");
+    assert_eq!(str_field(check, "verdict"), "timed_out", "{out}");
+    assert!(
+        str_field(check, "note").contains("of the gate's 20 s budget"),
+        "{out}"
+    );
+    let test = item(&out, "test");
+    assert_eq!(str_field(test, "verdict"), "timed_out", "{out}");
+    assert_eq!(
+        str_field(test, "note"),
+        "not started: the gate's 20 s budget was spent",
+        "{out}"
+    );
+    assert!(!runs.exists(), "a step with no budget left ran");
+    assert_eq!(
+        stored_records(&dir),
+        0,
+        "a gate out of budget wrote a record"
+    );
+}
+
 const INFRA_LINE: &str = "gatewrap: infra-failure no capacity within 600s";
 
 /// A command that appends to `counter` on every run and, for its first
@@ -2539,6 +3623,43 @@ fn round_infra_failure_ends_the_run_instead_of_the_fix_loop() {
     );
 }
 
+/// A selected command killed at test_timeout re-runs verification once from
+/// verify_build; a second kill in the same cycle ends the run. Neither
+/// spends a fix attempt.
+#[test]
+fn round_deadline_kill_reruns_verification_once_then_ends_the_run() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("round-deadline");
+    let dir = committed(&root.0);
+    let mut envs = round("true");
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, "true");
+    envs.push(("LLM_AGENT_VAR_TEST_TIMEOUT", "1"));
+    for (retries, next) in [(0, "verify_build"), (1, "end_failure")] {
+        let mut state = lap_state(&dir, &base, &["sleep 30"], &[]);
+        state["gate_retries"] = Value::from(retries);
+        let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+        assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+        assert_eq!(
+            str_field(&out, "_next"),
+            next,
+            "gate_retries {retries}: {out}"
+        );
+        assert!(
+            str_field(&out, "gate_error").starts_with("verify_tests TIMED OUT after 1 s"),
+            "{out}"
+        );
+        assert!(out.get("fix_attempts").is_none(), "{out}");
+        if retries == 0 {
+            assert_eq!(out["gate_retries"], Value::from(1), "{out}");
+        } else {
+            assert!(out.get("gate_retries").is_none(), "{out}");
+        }
+    }
+}
+
 /// A base suite run the build_lock wrapper could not run stores no record.
 #[test]
 fn base_run_stores_nothing_from_an_infra_failure() {
@@ -2577,13 +3698,56 @@ fn base_run_stores_nothing_from_an_infra_failure() {
 
 /// How many verification records the store of `dir`'s repository holds.
 fn stored_records(dir: &Path) -> usize {
-    let common = git(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    fs::read_dir(Path::new(&common).join("coyote-verification"))
+    fs::read_dir(verification_store(dir))
         .map(|entries| entries.count())
         .unwrap_or(0)
+}
+
+/// A red gate whose test could not be classified writes no record, since
+/// the record would decide nothing.
+#[test]
+fn finalize_gate_writes_no_record_with_an_unclassified_test() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-unclassified");
+    let dir = committed(&root.0);
+    detect_commands(&dir, "", "exit 3");
+    let cmd = "printf 'test known ... FAILED\\n'; exit 101";
+    let out = finalize_with(
+        &dir,
+        &["verify-tiers", "no-such-floor"],
+        &[("TEST_CMD", cmd)],
+    );
+    assert_eq!(str_field(&out, "status"), "red", "{out}");
+    let test = item(&out, "test");
+    assert!(
+        str_field(test, "note").starts_with("not classified: "),
+        "{out}"
+    );
+    assert_eq!(stored_records(&dir), 0, "{out}");
+}
+
+/// A red suite failing the same tests as the base but with another exit
+/// code says it does not match the base, not that it has new failures.
+#[test]
+fn finalize_gate_notes_a_red_suite_whose_exit_code_differs_from_the_base() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-rc-mismatch");
+    let dir = committed(&root.0);
+    let cmd = "printf 'test known ... FAILED\\n'; if [ -e alt.txt ]; then exit 1; fi; exit 101";
+    let sync = run_script(BASELINE, &dir, &project_state(&dir), &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&sync, "baseline_status"), "red", "{sync}");
+    fs::write(dir.join("alt.txt"), "alt").unwrap();
+    let out = finalize(&dir, &[("TEST_CMD", cmd)]);
+    assert_eq!(str_field(&out, "status"), "red", "{out}");
+    let note = str_field(item(&out, "test"), "note");
+    assert!(
+        note.starts_with("does not match the baseline (exit code or output differs) (judged against the base suite at "),
+        "{out}"
+    );
 }
 
 /// A test the run's first commit broke is red at the second commit's base
@@ -2687,8 +3851,15 @@ fn agent_graph(rel: &str) -> serde_yaml::Value {
     serde_yaml::from_str(&fs::read_to_string(asset(rel)).unwrap()).unwrap()
 }
 
-/// Writes the finalize record of the worktree tree of `dir` holding `results`.
+/// Writes the finalize record of the worktree tree of `dir` holding
+/// `results`, stamped as the finalize gate's.
 fn write_finalize(dir: &Path, results: Value) {
+    write_finalize_with_floor(dir, results, "");
+}
+
+/// Writes the finalize record of the worktree tree of `dir` holding `results`,
+/// measured from `floor`.
+fn write_finalize_with_floor(dir: &Path, results: Value, floor: &str) {
     let mut child = scrubbed(Path::new("python3"))
         .arg(asset(".shared/verify_record.py"))
         .args([
@@ -2699,6 +3870,10 @@ fn write_finalize(dir: &Path, results: Value) {
             "finalize",
             "--writer",
             "verify-tiers",
+            "--floor",
+            floor,
+            "--source",
+            FINALIZE_SOURCE,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -2785,7 +3960,8 @@ fn report_line(report: &str, n: usize) -> &str {
 }
 
 /// At the final tier a worktree tree with no finalize record diverges, even
-/// with every criterion met and the declared command run green.
+/// with every criterion met and the declared command run green. The reason
+/// leads exec_results as a note that is not a run.
 #[test]
 fn final_tier_adversary_without_a_finalize_record_diverges_with_every_criterion_met() {
     if tools_missing() {
@@ -2802,8 +3978,14 @@ fn final_tier_adversary_without_a_finalize_record_diverges_with_every_criterion_
         format!("FULL-SUITE RECORD MISSING: no finalize record for the worktree tree {tree}"),
         "{checks}"
     );
-    assert_eq!(checks["exec_results"][0]["cmd"], "true", "{checks}");
-    assert_eq!(checks["exec_results"][0]["exit"], 0, "{checks}");
+    let note = format!("{line}; the finalize gate writes this record");
+    assert_eq!(
+        checks["exec_results"][0],
+        json!({"cmd": "", "skipped": "finalize record", "note": note}),
+        "{checks}"
+    );
+    assert_eq!(checks["exec_results"][1]["cmd"], "true", "{checks}");
+    assert_eq!(checks["exec_results"][1]["exit"], 0, "{checks}");
 
     let met = verdict_of("MET", "the recorded run exits 0", "");
     let report = adversary_report(&dir, &checks, met.clone(), "final");
@@ -2814,6 +3996,8 @@ fn final_tier_adversary_without_a_finalize_record_diverges_with_every_criterion_
     );
     assert_eq!(report_line(&report, 2), line, "{report}");
     assert!(report.contains(&format!("\n1. {line}\n")), "{report}");
+    assert!(report.contains(&format!("\n- {note}\n")), "{report}");
+    assert!(!report.contains("not run (deadline)"), "{report}");
 
     let unchecked = adversary_report(&dir, &json!({}), met, "final");
     assert!(
@@ -2913,6 +4097,121 @@ fn final_tier_adversary_looks_up_the_named_review_tree() {
     assert_eq!(
         gauntlet["nodes"]["run_adversary"]["inputs"]["review_tree"].as_str(),
         Some("{{review_tree_before}}")
+    );
+}
+
+/// A finalize record counts only when it was written with the baseline
+/// floor the review runs with, resolved to a commit; a floor that names no
+/// commit is none, as the finalize gate records it.
+#[test]
+fn final_tier_adversary_reuses_a_record_only_for_the_same_floor() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("adversary-floor");
+    let dir = committed(&root.0);
+    let first = git(&dir, &["rev-parse", "HEAD"]);
+    let head = commit_file(&dir, "later.txt");
+    write_finalize_with_floor(&dir, test_result("run-suite", 0, "green", ""), &first);
+    let tree = worktree_tree(&dir);
+    let lock = dir.with_file_name("review-stack.lock");
+    let checks_for = |review_tree: &str, floor: &str| {
+        let state = json!({
+            "project_dir": path_str(&dir),
+            "verification_tier": "final",
+            "review_tree": review_tree,
+            "baseline_floor": floor,
+            "verification_commands": "[]",
+            "criteria": [{"id": "c1", "text": SUITE_CRITERION}],
+        });
+        run_py(
+            RUN_CHECKS,
+            &dir,
+            &state,
+            &[("ADVERSARY_STACK_LOCK_PATH", path_str(&lock))],
+        )
+    };
+
+    for review_tree in ["", tree.as_str()] {
+        let unfloored = checks_for(review_tree, "");
+        assert_eq!(
+            str_field(&unfloored["full_suite_record"], "line"),
+            format!(
+                "FULL-SUITE RECORD MISSING: the finalize record for the tree {tree} was written \
+                 with floor {first}, not the baseline_floor (none)"
+            ),
+            "{unfloored}"
+        );
+        let other = checks_for(review_tree, &head);
+        assert_eq!(other["full_suite_record"]["status"], "missing", "{other}");
+        for floor in [first.as_str(), "HEAD~1"] {
+            let same = checks_for(review_tree, floor);
+            assert_eq!(same["full_suite_record"]["status"], "green", "{same}");
+        }
+    }
+
+    write_finalize(&dir, test_result("run-suite", 0, "green", ""));
+    let unresolvable = checks_for("", "no-such-ref");
+    assert_eq!(
+        unresolvable["full_suite_record"]["status"], "green",
+        "{unresolvable}"
+    );
+
+    let gauntlet = agent_graph("review-gauntlet/graph.yaml");
+    assert_eq!(
+        gauntlet["nodes"]["run_adversary"]["inputs"]["baseline_floor"].as_str(),
+        Some("{{baseline_floor}}")
+    );
+}
+
+/// A record lookup that the file system fails is a missing record naming
+/// the error, not a runner error. The dangling link in the store fails the
+/// scan for a record that differs only under debris_exclude.
+#[cfg(unix)]
+#[test]
+fn final_tier_adversary_reports_a_failed_record_lookup_as_missing() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("adversary-lookup-error");
+    let dir = committed(&root.0);
+    let gated = worktree_tree(&dir);
+    write_finalize(&dir, test_result("run-suite", 0, "green", ""));
+    let store = verification_store(&dir);
+    let record = fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with("-finalize.json"))
+        .unwrap();
+    let suffix = record.strip_prefix(gated.as_str()).unwrap();
+    std::os::unix::fs::symlink(
+        root.0.join("gone.json"),
+        store.join(format!("dangling{suffix}")),
+    )
+    .unwrap();
+    fs::write(dir.join("src/widget.txt"), "changed after the gate\n").unwrap();
+    let tree = worktree_tree(&dir);
+    let lock = dir.with_file_name("review-stack.lock");
+    let state = json!({
+        "project_dir": path_str(&dir),
+        "verification_tier": "final",
+        "debris_exclude": "[\"plans\"]",
+        "verification_commands": "[]",
+        "criteria": [{"id": "c1", "text": SUITE_CRITERION}],
+    });
+    let checks = run_py(
+        RUN_CHECKS,
+        &dir,
+        &state,
+        &[("ADVERSARY_STACK_LOCK_PATH", path_str(&lock))],
+    );
+    assert_eq!(checks["full_suite_record"]["status"], "missing", "{checks}");
+    assert_eq!(str_field(&checks["full_suite_record"], "tree"), tree);
+    assert!(
+        str_field(&checks["full_suite_record"], "line").starts_with(
+            "FULL-SUITE RECORD MISSING: the finalize record lookup failed: [Errno 2] "
+        ),
+        "{checks}"
     );
 }
 
@@ -3199,10 +4498,7 @@ fn final_tier_gauntlet_runs_the_finalize_gate_once_and_blocks_without_a_green_re
     );
 
     fs::write(dir.join("src/widget.txt"), "red under review\n").unwrap();
-    write_finalize(
-        &dir,
-        test_result("run-suite", 101, "red", "new failures: fresh"),
-    );
+    write_finalize(&dir, test_result(&suite, 101, "red", "new failures: fresh"));
     let red_before = worktree_tree(&dir);
     let red_state = json!({"project_dir": path_str(&dir), "review_tree_before": red_before});
     let red = run_script(FINALIZE_CHECK, &dir, &red_state, &[("TEST_CMD", &suite)]);
@@ -3225,7 +4521,7 @@ fn final_tier_gauntlet_runs_the_finalize_gate_once_and_blocks_without_a_green_re
         "{report}"
     );
     assert!(
-        report.contains("test `run-suite` red (new failures: fresh)"),
+        report.contains(&format!("test `{suite}` red (new failures: fresh)")),
         "{report}"
     );
 
@@ -3263,7 +4559,15 @@ fn final_tier_gauntlet_runs_the_finalize_gate_once_and_blocks_without_a_green_re
         Some("{{verification_tier}}")
     );
     let script = fs::read_to_string(asset(FINALIZE_CHECK)).unwrap();
-    assert!(script.contains("DEADLINE_SECS=3300\n"), "{script}");
+    let budget: u64 = script
+        .lines()
+        .find_map(|l| l.strip_prefix("BUDGET_SECS="))
+        .and_then(|v| v.parse().ok())
+        .expect("finalize_check.sh must set BUDGET_SECS");
+    assert!(
+        node["timeout"].as_u64().unwrap() >= budget + 300,
+        "the finalize_check node timeout must sit at least 300 s above the {budget} s budget"
+    );
 }
 
 /// A finalize gate whose fmt step rewrites a reviewed file reports fmt red
@@ -3406,6 +4710,87 @@ fn empty_verification_tier_changes_nothing() {
     }
 }
 
+/// An unknown verification_tier names `pipeline` on the machine line, and
+/// its Review incomplete entry quotes the tier fault.
+#[test]
+fn gauntlet_unknown_tier_is_reported_incomplete() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("unknown-tier-incomplete");
+    let dir = committed(&root.0);
+    let before = worktree_tree(&dir);
+    let out = run_py(
+        GAUNTLET_GATE,
+        &dir,
+        &green_lanes(&dir, &before, "Final"),
+        &[],
+    );
+    assert_eq!(str_field(&out, "gauntlet_verdict"), "BLOCKED", "{out}");
+    assert_eq!(
+        str_field(&out, "gauntlet_incomplete_line"),
+        "\nGAUNTLET_REVIEW_INCOMPLETE: pipeline",
+        "{out}"
+    );
+    assert!(
+        str_field(&out, "gauntlet_report").contains(
+            "\n- pipeline: PIPELINE-FAULT -- verification_tier 'Final' is not '', round or final\n"
+        ),
+        "{out}"
+    );
+}
+
+/// A finalize check that left no record, or an unreadable one, never
+/// finished: full-suite is named on the machine line as well as blocking.
+#[test]
+fn gauntlet_killed_finalize_check_is_reported_incomplete() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("killed-finalize");
+    let dir = committed(&root.0);
+    let before = worktree_tree(&dir);
+    let absent = green_lanes(&dir, &before, "final");
+    let mut unreadable = absent.clone();
+    unreadable["full_suite_record"] = json!({"status": "half-written"});
+    for state in [absent, unreadable] {
+        let out = run_py(GAUNTLET_GATE, &dir, &state, &[]);
+        assert_eq!(str_field(&out, "gauntlet_verdict"), "BLOCKED", "{out}");
+        assert_eq!(
+            str_field(&out, "gauntlet_incomplete_line"),
+            "\nGAUNTLET_REVIEW_INCOMPLETE: full-suite",
+            "{out}"
+        );
+        assert!(
+            str_field(&out, "gauntlet_report").contains(
+                "\n- full-suite: the finalize check did not finish, so no record was looked up or written\n"
+            ),
+            "{out}"
+        );
+    }
+}
+
+/// A red finalize record for the reviewed tree is a finding: it blocks, but
+/// the review is not incomplete.
+#[test]
+fn gauntlet_red_finalize_record_is_not_reported_incomplete() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("red-finalize");
+    let dir = committed(&root.0);
+    let before = worktree_tree(&dir);
+    let mut state = green_lanes(&dir, &before, "final");
+    state["full_suite_record"] = json!({"status": "red", "tree": before, "detail": "new failures"});
+    let out = run_py(GAUNTLET_GATE, &dir, &state, &[]);
+    assert_eq!(str_field(&out, "gauntlet_verdict"), "BLOCKED", "{out}");
+    assert_eq!(str_field(&out, "gauntlet_incomplete_line"), "", "{out}");
+    assert!(
+        str_field(&out, "gauntlet_report").contains("\n- FULL-SUITE RECORD RED: new failures"),
+        "{out}"
+    );
+}
+
 /// step-runner seats its coder at the round tier with the commit the step
 /// started from as baseline_floor, and its verify_tests gate writes a
 /// finalize record after a green suite and reuses it for the same tree.
@@ -3422,11 +4807,27 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     let output = graph["nodes"]["end_success"]["output"].as_str().unwrap();
     assert!(
         output.contains(
-            "\nBuild: passed | Tests: passed (full suite and lint at the step gate; the coder ran \
-             targeted and impacted tests per lap)"
+            "\nBuild: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: "
         ),
         "{output}"
     );
+    let review = graph["nodes"]["gate_user_review"]["question"]
+        .as_str()
+        .unwrap();
+    assert!(
+        review.contains(
+            "\nBuild: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | "
+        ),
+        "{review}"
+    );
+    for key in ["build_status", "tests_status", "lint_status"] {
+        assert!(
+            graph["initial_state"][key]
+                .as_str()
+                .is_some_and(|s| s.starts_with("NOT RUN")),
+            "{key} must default to NOT RUN"
+        );
+    }
 
     if tools_missing() {
         return;
@@ -3461,36 +4862,22 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
     let first = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &suite)]);
     assert_eq!(first["tests_ok"], Value::Bool(true), "{first}");
     assert_eq!(str_field(&first, "_next"), "debt_scan", "{first}");
+    assert_eq!(
+        str_field(&first, "tests_status"),
+        "passed (full suite at the step gate)"
+    );
     assert!(
         str_field(&first, "tests_output").starts_with("Ran: "),
         "{first}"
     );
     assert_eq!(lines(&runs).len(), 1);
-    let lookup = finalize_lookup(&dir);
-    assert_eq!(str_field(&lookup, "status"), "green", "{lookup}");
-    let record = &lookup["record"];
-    assert_eq!(str_field(record, "writer"), "step-runner", "{lookup}");
-    let results: Vec<(&str, &str, &str)> = record["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            (
-                str_field(r, "role"),
-                str_field(r, "cmd"),
-                str_field(r, "verdict"),
-            )
-        })
-        .collect();
     assert_eq!(
-        results,
-        [
-            ("check", "make check", "green"),
-            ("lint", "", "not_run"),
-            ("test", suite.as_str(), "green"),
-        ]
+        stored_records(&dir),
+        0,
+        "the step gates must write no finalize record"
     );
 
+    write_finalize(&dir, test_result(&suite, 0, "green", ""));
     let second = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &suite)]);
     assert_eq!(second["tests_ok"], Value::Bool(true), "{second}");
     assert_eq!(str_field(&second, "_next"), "debt_scan", "{second}");
@@ -3498,27 +4885,92 @@ fn step_runner_seats_its_coder_at_round_and_reuses_its_finalize_record() {
         str_field(&second, "tests_output").starts_with("Reused the finalize record "),
         "{second}"
     );
+    assert_eq!(
+        str_field(&second, "tests_status"),
+        "passed (finalize record for this tree reused; the suite was not run again)"
+    );
     assert_eq!(lines(&runs).len(), 1, "a record hit ran the suite again");
 
+    write_finalize(&dir, test_result("another-suite", 0, "green", ""));
+    let other = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &suite)]);
+    assert!(
+        str_field(&other, "tests_output").starts_with("Ran: "),
+        "a record of another test command must not be reused: {other}"
+    );
+    assert_eq!(lines(&runs).len(), 2);
+
     fs::write(dir.join("src/widget.txt"), "known failure\n").unwrap();
+    let failing = format!("{suite}; exit 1");
     write_finalize(
         &dir,
         test_result(
-            "run-suite",
+            &failing,
             101,
             "pre-existing",
             "pre-existing failures: known",
         ),
     );
-    let failing = format!("{suite}; exit 1");
     let known = run_script(STEP_VERIFY_TESTS, &dir, &state, &[("TEST_CMD", &failing)]);
     assert_eq!(known["tests_ok"], Value::Bool(false), "{known}");
     assert_eq!(str_field(&known, "_next"), "fix_loop_gate", "{known}");
+    assert_eq!(str_field(&known, "tests_status"), "failed (exit 1)");
     assert_eq!(
         lines(&runs).len(),
-        2,
+        3,
         "a record green only through pre-existing failures was reused"
     );
+
+    for (lint, status) in [
+        ("true", "passed"),
+        ("exit 3", "failed (exit 3)"),
+        ("", "NOT RUN (no lint command configured or detected)"),
+    ] {
+        let gate = run_script(
+            "step-runner/scripts/verify_format_lint.sh",
+            &dir,
+            &project_state(&dir),
+            &[("FORMAT_CMD", "true"), ("LINT_CMD", lint)],
+        );
+        assert_eq!(str_field(&gate, "lint_status"), status, "{lint}: {gate}");
+    }
+
+    for (build, status) in [
+        ("true", "passed"),
+        ("exit 3", "failed (exit 3)"),
+        (
+            "",
+            "NOT RUN (no build/check command configured or detected)",
+        ),
+    ] {
+        let gate = run_script(
+            "step-runner/scripts/verify_build.sh",
+            &dir,
+            &project_state(&dir),
+            &[("BUILD_CMD", build)],
+        );
+        assert_eq!(str_field(&gate, "build_status"), status, "{build}: {gate}");
+    }
+
+    let reset = run_script(
+        "step-runner/scripts/fix_loop_gate.sh",
+        &dir,
+        &json!({
+            "build_ok": false,
+            "build_output": "Ran: make check\nExit code: 3",
+            "build_status": "failed (exit 3)",
+            "tests_status": "passed (full suite at the step gate)",
+            "lint_status": "passed",
+        }),
+        &[],
+    );
+    assert_eq!(str_field(&reset, "_next"), "implement", "{reset}");
+    for key in ["build_status", "tests_status", "lint_status"] {
+        assert_eq!(
+            str_field(&reset, key),
+            graph["initial_state"][key].as_str().unwrap(),
+            "{key}: {reset}"
+        );
+    }
 }
 
 /// Without a floor the gate cannot tell a committed misformatted file from
@@ -3601,6 +5053,108 @@ fn finalize_check_reuses_a_record_only_for_the_same_floor() {
         unfloored.starts_with("finalize gate ran on tree "),
         "{unfloored}"
     );
+
+    let unresolved = check("no-such-ref");
+    assert!(
+        unresolved.ends_with(", reused"),
+        "a floor that does not resolve is recorded as none: {unresolved}"
+    );
+    assert_eq!(lines(&runs).len(), 3);
+}
+
+/// finalize_check reports missing with the reason when it cannot read
+/// verify_record's passing verdicts, rather than judging records without
+/// them. A sitecustomize seats a verify_record module without them, which
+/// only that import sees.
+#[test]
+fn finalize_check_is_missing_when_the_passing_verdicts_cannot_be_read() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-check-passing");
+    let dir = committed(&root.0);
+    write_finalize(&dir, json!([result_item("test", "green")]));
+    let site = root.0.join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(
+        site.join("sitecustomize.py"),
+        "import sys, types\nsys.modules['verify_record'] = types.ModuleType('verify_record')\n",
+    )
+    .unwrap();
+    let state = json!({
+        "project_dir": path_str(&dir),
+        "review_tree_before": worktree_tree(&dir),
+    });
+    let out = run_script(
+        FINALIZE_CHECK,
+        &dir,
+        &state,
+        &[("TEST_CMD", "run test"), ("PYTHONPATH", path_str(&site))],
+    );
+    let record = &out["full_suite_record"];
+    assert_eq!(str_field(record, "status"), "missing", "{out}");
+    let detail = str_field(record, "detail");
+    assert!(
+        detail.starts_with("could not read the passing verdicts from verify_record.py: ")
+            && detail.contains("PASSING"),
+        "{out}"
+    );
+}
+
+/// The gauntlet's test_command variable reaches the finalize gate ahead of
+/// TEST_CMD, and a record whose suite ran another command is not reused.
+#[test]
+fn finalize_check_runs_the_test_command_variable_and_reuses_only_its_record() {
+    let gauntlet = agent_graph("review-gauntlet/graph.yaml");
+    let declared = gauntlet["variables"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"].as_str() == Some("test_command"))
+        .expect("review-gauntlet must declare test_command");
+    assert_eq!(declared["default"].as_str(), Some(""));
+
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-check-test-command");
+    let dir = committed(&root.0);
+    let runs = root.0.join("suite-runs.txt");
+    let suite = format!("echo ran >> '{}'", runs.display());
+    let envs = [("TEST_CMD", "exit 9")];
+    let check = |test_command: &str| {
+        let state = json!({
+            "project_dir": path_str(&dir),
+            "review_tree_before": worktree_tree(&dir),
+            "test_command": test_command,
+        });
+        run_script(FINALIZE_CHECK, &dir, &state, &envs)["full_suite_record"].clone()
+    };
+
+    let first = check(&suite);
+    assert_eq!(str_field(&first, "status"), "green", "{first}");
+    assert_eq!(lines(&runs).len(), 1, "{first}");
+    let lookup = finalize_lookup(&dir);
+    let tests: Vec<&str> = lookup["record"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["role"] == "test")
+        .map(|r| str_field(r, "cmd"))
+        .collect();
+    assert_eq!(tests, [suite.as_str()], "{lookup}");
+
+    let again = check(&suite);
+    assert!(str_field(&again, "detail").ends_with(", reused"), "{again}");
+    assert_eq!(lines(&runs).len(), 1);
+
+    let other = format!("{suite} && echo other >> '{}'", runs.display());
+    let rerun = check(&other);
+    assert!(
+        str_field(&rerun, "detail").starts_with("finalize gate ran on tree "),
+        "a record of another test command must not be reused: {rerun}"
+    );
+    assert_eq!(lines(&runs).len(), 3);
 }
 
 /// Every result outside verify_record's passing verdicts names itself in
@@ -3623,7 +5177,7 @@ fn finalize_check_names_a_lint_that_could_not_run() {
         "project_dir": path_str(&dir),
         "review_tree_before": worktree_tree(&dir),
     });
-    let out = run_script(FINALIZE_CHECK, &dir, &state, &[("TEST_CMD", "true")]);
+    let out = run_script(FINALIZE_CHECK, &dir, &state, &[("TEST_CMD", "run test")]);
     let record = &out["full_suite_record"];
     assert_eq!(str_field(record, "status"), "red", "{out}");
     assert!(

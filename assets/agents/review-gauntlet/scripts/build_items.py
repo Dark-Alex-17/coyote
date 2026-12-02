@@ -22,13 +22,20 @@ verdict in the immediately-prior round was green) alongside a
 would NOT have selected it under the same hard rules (security: no
 attack-surface signals in the delta; probe: no consumer-facing surface;
 adversary: delta is docs-only — a fix that touches tests ALWAYS re-runs
-adversary, since its whole job is checking the tests prove the criteria).
+adversary, since its whole job is checking the tests prove the criteria)
+AND the gauntlet's own round record at the delta's base commit (written by
+verdict_gate.py as `<cache>/<repo-id>/gauntlet-rounds/<sha>.json`, see
+.shared/cache_root.py) shows that lane green, so the caller's claim is
+checked against what the prior round actually recorded.
 Everything about it fails open:
 unavailable primary or delta signals disable narrowing entirely; a lane
 the select_lanes judgment explicitly re-added (add_* flag) is never
 narrowed; caller-forced lanes are unioned AFTER narrowing and resurrect
 anything; code-review is never narrowed; a lane that was NOT settled
-(it found problems last round) always re-runs.
+(it found problems last round) always re-runs; a delta base git cannot
+resolve, or a round record that is missing or unreadable, means no record,
+and the lane runs. Every settled lane that still runs gets a
+`settled but NOT narrowed -- <why>` line in lanes_summary.
 
 A re-run pass (retry_gate emitted `retry_lanes`) skips selection: only the
 named lanes get an item, stamped with their attempt number, and every other
@@ -41,6 +48,7 @@ never kills the graph.
 
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -53,6 +61,10 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 sys.dont_write_bytecode = True
 # Under PYTHONSAFEPATH sys.path[0] is not this directory.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SHARED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".shared")
+ROUND_KIND = "gauntlet-rounds"
+# Each of the round lookup's two git calls, inside the node's 30 s timeout.
+GIT_SECS = 10
 
 # A missing helper module or name must still end in the crash stub below, so
 # the import error is kept here and raised inside the crash guard by main().
@@ -99,6 +111,56 @@ def load_state():
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     return json.loads(os.environ.get("GRAPH_STATE", "{}"))
+
+
+def delta_base(spec):
+    """The revision a re-review delta starts from: `a` of `a..b` or `a...b`, else the spec itself."""
+    for sep in ("...", ".."):
+        if sep in spec:
+            return spec.split(sep, 1)[0]
+    return spec
+
+
+def round_at(proj, spec):
+    """(commit, {lane: green}) of the gauntlet round record at the base of delta `spec`.
+
+    The commit is the full SHA git resolves the base to, or the base as
+    written when git cannot resolve it. The lane map is None when there is
+    no readable record there."""
+    base = delta_base(spec)
+    if not base:
+        return "(no re-review delta base)", None
+    try:
+        r = subprocess.run(
+            ["git", "-C", proj, "rev-parse", "--verify", "-q", f"{base}^{{commit}}"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_SECS,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return base, None
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not sha:
+        return base, None
+    try:
+        if SHARED_DIR not in sys.path:
+            sys.path.append(SHARED_DIR)
+        import cache_root
+
+        directory = cache_root.kind_dir(proj, ROUND_KIND, timeout=GIT_SECS)
+        with open(os.path.join(directory, f"{sha}.json"), encoding="utf-8") as f:
+            record = json.load(f)
+    except (ImportError, OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        return sha, None
+    if not isinstance(record, dict) or record.get("head") != sha or not isinstance(record.get("lanes"), list):
+        return sha, None
+    return sha, {
+        entry["lane"]: entry.get("green") is True
+        for entry in record["lanes"]
+        if isinstance(entry, dict) and isinstance(entry.get("lane"), str)
+    }
 
 
 def main():
@@ -228,44 +290,71 @@ def main():
         "delta signals unavailable"
     )
     if settled and delta_ok and text("signals_summary") != "signals unavailable":
+        round_sha, round_green = round_at(text("project_dir") or ".", text("rereview_spec"))
 
-        def narrow(lane, delta_unaffected, why):
+        def narrow(lane, touches, why):
+            """Skips settled `lane` unless `touches` names what in the delta
+            can affect it, the judgment re-added it, or the round record at
+            the delta base does not show it green."""
             flag = f"add_{lane.replace('-', '_')}"
-            if lane in lanes and lane in settled and delta_unaffected:
-                if state.get(flag):
-                    reasons.append(
-                        f"{lane}: settled and delta-unaffected, but the lane "
-                        "judgment explicitly re-added it — running"
-                    )
-                    return
-                lanes.discard(lane)
+            if lane not in lanes or lane not in settled:
+                return
+            if touches:
+                reasons.append(f"{lane}: settled but NOT narrowed -- {touches}")
+                return
+            if state.get(flag):
                 reasons.append(
-                    f"{lane}: SKIPPED (narrowed) — caller settled it green last "
-                    f"round and {why}"
+                    f"{lane}: settled and delta-unaffected, but the lane "
+                    "judgment explicitly re-added it -- running"
                 )
+                return
+            if round_green is None:
+                reasons.append(f"{lane}: settled but NOT narrowed -- no round record at {round_sha}")
+                return
+            if not round_green.get(lane):
+                reasons.append(
+                    f"{lane}: settled but NOT narrowed -- the round at {round_sha} did not record {lane} green"
+                )
+                return
+            lanes.discard(lane)
+            reasons.append(
+                f"{lane}: SKIPPED (narrowed) -- caller settled it green last "
+                f"round, the round at {round_sha} recorded it green, and {why}"
+            )
 
         # Security narrows only on a tests/docs-only delta: a source change
         # with no auth/deps/exec signal can still alter input handling.
+        security_touches = [
+            name
+            for key, name in (
+                ("delta_touches_auth", "auth"),
+                ("delta_touches_deps", "dependencies"),
+                ("delta_touches_exec", "exec"),
+            )
+            if state.get(key)
+        ]
+        if not state.get("delta_tests_docs_only"):
+            security_touches.insert(0, "files beyond tests and docs")
+        if security_touches:
+            security_why = "the delta touches " + ", ".join(security_touches)
+        elif state.get("security_posture") == "hardened":
+            security_why = "the security posture is hardened"
+        else:
+            security_why = ""
         narrow(
             "security",
-            bool(state.get("delta_tests_docs_only"))
-            and not (
-                state.get("delta_touches_auth")
-                or state.get("delta_touches_deps")
-                or state.get("delta_touches_exec")
-                or state.get("security_posture") == "hardened"
-            ),
+            security_why,
             f"the re-review delta ({delta_summary}) is tests/docs-only with no "
             "attack-surface signals",
         )
         narrow(
             "probe",
-            not state.get("delta_consumer_surface"),
+            "the delta touches a consumer-facing surface" if state.get("delta_consumer_surface") else "",
             f"the re-review delta ({delta_summary}) touches no consumer-facing surface",
         )
         narrow(
             "adversary",
-            bool(state.get("delta_docs_only")),
+            "" if state.get("delta_docs_only") else "the delta touches files beyond docs",
             f"the re-review delta ({delta_summary}) is docs-only — the "
             "always-on code-review lane still reviews doc changes",
         )

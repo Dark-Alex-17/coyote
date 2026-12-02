@@ -25,6 +25,7 @@ fi
 if [[ -z "$cmd" || "$cmd" == "null" ]]; then
   jq -nc '{
     "build_ok": true,
+    "build_status": "NOT RUN (no build/check command configured or detected)",
     "build_output": "(GATE NOT RUN: no build/check command configured or detected. This is NOT evidence that the build passed — set BUILD_CMD, and never report the build as verified.)",
     "_next": "verify_tests"
   }'
@@ -49,6 +50,7 @@ if [[ -n "$infra_line" ]]; then
     --arg cmd "$cmd" \
     '{
       "build_ok": false,
+      "build_status": "NOT RUN (infra failure)",
       "build_output": ("Ran: " + $cmd + "\nINFRA FAILURE: " + env.GATE_INFRA_LINE + "\n\n" + .),
       "gate_error": ("verify_build INFRA FAILURE: " + env.GATE_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it."),
       "_next": "end_failure"
@@ -58,6 +60,7 @@ elif (( exit_code == 0 )); then
     --arg cmd "$cmd" \
     '{
       "build_ok": true,
+      "build_status": "passed",
       "build_output": ("Ran: " + $cmd + "\n\n" + .),
       "_next": "verify_tests"
     }'
@@ -67,6 +70,7 @@ else
     --argjson rc "$exit_code" \
     '{
       "build_ok": false,
+      "build_status": ("failed (exit " + ($rc | tostring) + ")"),
       "build_output": ("Ran: " + $cmd + "\nExit code: " + ($rc | tostring) + "\n\n" + .),
       "_next": "fix_loop_gate"
     }'

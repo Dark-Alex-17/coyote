@@ -44,7 +44,8 @@ flowchart TD
     verify_build -->|pass| verify_tests
     verify_build -->|"pass, round tier"| impact_facts
     verify_build -->|fail| fix_loop_gate
-    verify_build -->|"timed out or infra failure"| end_failure
+    verify_build -->|"timed out, 1st time"| verify_build
+    verify_build -->|"timed out again or infra failure"| end_failure
     verify_build -. "script crashed" .-> fix_loop_gate
     impact_facts{"impact_facts<br/>script"} --> select_checks
     impact_facts -. "script crashed" .-> select_fault
@@ -55,19 +56,22 @@ flowchart TD
     verify_tests{"verify_tests<br/>script"}
     verify_tests -->|pass| self_review
     verify_tests -->|fail| fix_loop_gate
-    verify_tests -->|"timed out or infra failure"| end_failure
+    verify_tests -->|"selected command ran no test"| select_fault
+    verify_tests -->|"timed out, 1st time"| verify_build
+    verify_tests -->|"timed out again or infra failure"| end_failure
     verify_tests -. "script crashed" .-> fix_loop_gate
     fix_loop_gate{"fix_loop_gate<br/>script"}
     fix_loop_gate -->|"budget left"| implement
     fix_loop_gate -->|"budget spent"| end_failure
     fix_loop_gate -->|"gate crashed, 1st time"| verify_build
-    fix_loop_gate -->|"gate hit its node timeout"| end_failure
+    fix_loop_gate -->|"gate hit its node timeout, 1st time"| verify_build
+    fix_loop_gate -->|"gate hit its node timeout again"| end_failure
     self_review["self_review<br/>llm + skills"] --> route_review_result
     self_review -. "review died" .-> self_review_fault
     self_review_fault{"self_review_fault<br/>script"} --> end_success
     self_review_fault -. "script crashed" .-> end_failure
     route_review_result{"route_review_result<br/>script"}
-    route_review_result -->|"clean or budget spent"| end_success
+    route_review_result -->|"clean, unreadable or budget spent"| end_success
     route_review_result -->|findings| implement
     route_review_result -. "script crashed" .-> end_failure
 
@@ -138,7 +142,8 @@ End nodes emit one of three sentinel outcomes for the caller:
   `Verification gate error:` starts with `verify_build TIMED OUT` /
   `verify_tests TIMED OUT` (killed at `build_timeout` / `test_timeout`) or
   with `TIMED OUT` (killed by the engine at the node timeout), and the run
-  ends at once instead of spending fix attempts on code nothing showed broken.
+  re-runs verification once from `verify_build`, then ends, instead of
+  spending fix attempts on code nothing showed broken.
   Neither is a gate the `build_lock` wrapper could not run. A run that exits
   75 (no capacity within the wrapper's wait) or 255 (a remote run lost after
   it started) and prints a line matching `^[a-z0-9_-]+: infra-failure `, such
@@ -172,24 +177,32 @@ this run", and fix-loop instructions name them as pre-existing.
 The baseline is only taken from a tree known to be untouched, and it is
 stored so a later run on the same commit reuses it:
 
-- The record lives at
-  `$(git rev-parse --git-common-dir)/coyote-baselines/tests-<key>.json`,
-  shared by every linked worktree of the repository, where the
+- The record lives at `<cache>/<repo-id>/coyote-baselines/tests-<key>.json`,
+  outside the repository. `<cache>` is `COYOTE_CACHE_DIR` when set, else
+  `${XDG_CACHE_HOME:-~/.cache}/coyote` (`%LOCALAPPDATA%\coyote` on
+  Windows), and `<repo-id>` is the first 16 hex characters
+  of the sha256 of the real path of `git rev-parse --git-common-dir` plus
+  the repository's directory name, so every linked worktree of the
+  repository shares it (`.shared/cache_root.py`). The
   key is the first 16 hex characters of the sha256 of the HEAD commit, the
   directory relative to the work tree root (`.` for the root) and the test
   command as the gate runs it (after the `--no-fail-fast` rewrite), one per
   line. Only green and red runs are stored, and an existing
-  record is never replaced. Records an older version kept under
+  record is never replaced. Records older versions kept under
+  `$(git rev-parse --git-common-dir)/coyote-baselines` and
   `$(git rev-parse --git-path coyote-baselines)` are still read, never
   written.
 - A stored record is reused whether or not the tree has changed since; the
   suite is not run again.
-- With no record for HEAD on a clean tree and a `baseline_floor` commit set,
-  the nearest record on HEAD's first-parent chain (at most 50 commits back)
-  is reused when the floor is an ancestor of that record's commit, no merge
-  commit lies between it and HEAD, and every commit since was made after the
-  record. The note names the record's commit and the commits since. Without
-  a floor only HEAD's own record counts. With a floor, failures introduced by
+- With no record for HEAD on a clean tree, the nearest record on HEAD's
+  first-parent chain (at most 50 commits back) is reused when no merge
+  commit lies between it and HEAD and every commit since was made after the
+  record. A `baseline_floor` naming a commit before HEAD must also be an
+  ancestor of that record's commit. With no floor, or one naming HEAD
+  itself, the rule is implicit, so a run resumed after it already committed
+  is not baselined on its own edits; the note then says the implicit rule
+  chose the record. A floor that names no commit reuses nothing. The note
+  names the record's commit and the commits since. Failures introduced by
   the calling run's own later commits count as this run's to fix: the record
   taken before them is the baseline. Such a reuse sets
   `baseline_reused_from` to `<record commit>, N commit(s) before HEAD <head>`,
@@ -255,15 +268,18 @@ the untouched tree and the whole test command every lap.
 
 - `baseline_tests` returns at once. It starts the base suite as a background
   job (`.shared/base_suite.py`) in a temporary detached worktree of the base
-  commit (`baseline_floor` when it is an ancestor of HEAD, else HEAD), so
-  edits in the live tree never reach it and the live tree is never touched.
+  commit (`baseline_floor` when it is a strict ancestor of HEAD; with no
+  floor, or one naming HEAD, the nearest commit on HEAD's first-parent chain
+  with a base suite record or a live job under the merge and date rules
+  above, said in the note; else HEAD), so edits in the live tree never reach
+  it and the live tree is never touched.
   The job outlives the node that started it, a second start attaches to the
   running job instead of starting another, and a stored record for the same
   commit, directory and command (including one a `full` run stored) is
   reused. Under `build_lock` the job is only started after `verify_tests` has
   run the lap's selected commands, so it never holds the lock ahead of them.
   The job keeps its state in
-  `$(git rev-parse --git-common-dir)/coyote-baselines/jobs/<key>/status.json`
+  `<cache>/<repo-id>/coyote-baselines/jobs/<key>/status.json`
   and writes its record where `full` runs do.
   The job needs process groups; without them (Windows) no job starts and the
   round tier runs the lazy baseline, reported as `Baseline mode: lazy (...)`.
@@ -283,8 +299,20 @@ the untouched tree and the whole test command every lap.
   re-run at the base instead (`Baseline mode: lazy (background job killed:
   ...)`). A base still running at the deadline leaves the failures
   unclassified, which is red. An empty selection reports `Tests: NOT RUN`.
+  A selected command other than the full test command that exits non-zero
+  with no sign of a test having run (no test id or failure total the gate
+  can read, no target killed by a signal) is a selection fault, not a red
+  lap: the lap stops, no fix attempt is spent, and `select_fault` runs the
+  full test command instead. If that fails too, it is judged as an ordinary
+  red run. Either way the faulting command stays in the report: the next
+  lap's `Tests:` line reads, for example, ``passed (full test command);
+  selected `<cmd>` exited <rc> without a readable test result``, and the
+  same finding heads the baseline report and the test output that
+  `self_review` reads.
 - Each lap writes a round verification record for the worktree tree under
-  `$(git rev-parse --git-common-dir)/coyote-verification/` (see below), and
+  `<cache>/<repo-id>/coyote-verification/` (see below; records older
+  versions wrote under `$(git rev-parse --git-common-dir)/coyote-verification/`
+  are still read), and
   the report always ends with `Baseline mode: <mode>`: `background`,
   `reused`, `lazy` or `none`, with ` (pending)` while the job still runs or
   ` (deferred: build_lock)` when it waits for the lock.
@@ -321,11 +349,13 @@ base to compare a red suite with), and `infra_failure` that nothing else was
 red but a step the `build_lock` wrapper could not run, even once retried.
 
 Each base suite run gets its own 0700 worktree under
-`coyote-baselines/worktrees/` and never sees the agent's `LLM_AGENT_VAR_*`
+`<cache>/<repo-id>/coyote-baselines/worktrees/` and never sees the agent's `LLM_AGENT_VAR_*`
 variables (neither does any gate command run through `run_gate_until`). A
 job counts as alive only while its pid exists and its heartbeat is under
 five minutes old; a lazy re-run at the base takes the same job claim, and a
-run whose worktree vanished stores no record. `base_suite.py cancel --root
+run whose worktree vanished stores no record. The sweep before each start
+also removes the worktrees ended jobs of older versions left under
+`$(git rev-parse --git-common-dir)/coyote-baselines/worktrees/`. `base_suite.py cancel --root
 DIR` kills every live job started from DIR's worktree and removes its
 worktree; step-runner calls it before its own gates.
 
@@ -375,7 +405,8 @@ working directory; each gate's transcript names the directory on its
   already has it.
 - `build_timeout` (default `900`) and `test_timeout` (default `1800`): whole
   seconds each gate may run before it kills the command's whole process
-  group and ends the run with a `TIMED OUT` gate error rather than a red
+  group. Verification then runs once more from `verify_build`; a second
+  kill ends the run with a `TIMED OUT` gate error rather than a red
   verdict. `0` disables the deadline. Keep them below the nodes' own
   timeouts (1800 s build, 3600 s tests); a gate the engine kills there is
   also reported as `TIMED OUT`, but its children are not reaped.
@@ -397,10 +428,19 @@ working directory; each gate's transcript names the directory on its
   coyote -a coder --agent-variable build_lock 'flock -w 240 /tmp/coyote-cargo.lock' "Add..."
   ```
 
+- `base_env` (default empty): a shell fragment run under the `build_lock`
+  prefix just before every base suite command (the background or lazy base
+  suite in its detached worktree), never before the worktree's own gates,
+  e.g. `export OUT_DIR="$PWD/out"`. The base checkout must not share a build
+  output dir with the worktree: when the environment or the prefix points
+  the build output at a shared dir, the worktree reuses artifacts whose
+  baked-in paths point into the base checkout, which is removed after the
+  run. A background job keeps the fragment it was started with.
 - `baseline_floor` (default empty): the commit a calling run started from.
   It lets `baseline_tests` reuse a record taken on one of that run's own
-  earlier commits instead of running the suite again on a later one (see
-  [Baseline tests](#baseline-tests)).
+  earlier commits instead of running the suite again on a later one. Empty,
+  or naming HEAD, the nearest record on HEAD's first-parent chain is reused
+  under the same merge and date rules (see [Baseline tests](#baseline-tests)).
 - `verify_tier` (default `full`): `full` or `round` (see
   [Verify tiers](#verify-tiers)).
 
@@ -412,6 +452,9 @@ Environment overrides honored by the script nodes:
 - `TEST_CMD`: skip detection for tests (the `test_command` variable wins).
 - `COYOTE_GATE_OUTPUT_MAX_BYTES` — cap on each gate transcript kept in state
   (default 64 KiB; keeps the head ¼ and tail ¾, trimming the middle).
+- `COYOTE_IMPACT_FACTS_SECS` (default `90`) and
+  `COYOTE_IMPACT_FACTS_MAX_CHARS` (default `16000`): when `impact_facts`
+  stops gathering the per-file sections, noting how many it left out.
 - `CODER_AUTOAPPROVE=1` — bypass the approval gate (for non-interactive runs
   where complexity might trip the gate). Does not cover a crash of
   `route_complexity`, which asks for approval regardless.

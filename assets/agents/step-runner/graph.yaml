@@ -64,6 +64,13 @@ variables:
       shipped on macOS); any wrapper that serialises its argument command
       works. Empty (the default) runs the gate command bare.
     default: ''
+  - name: base_env
+    description: |
+      Shell fragment the spawned coder runs under the build_lock prefix just
+      before every base suite command, never before a worktree gate, e.g.
+      `export OUT_DIR="$PWD/out"`, so the base checkout does not share a
+      build output dir with the worktree. Empty (the default) adds nothing.
+    default: ''
 
 settings:
   max_loop_iterations: 20
@@ -100,10 +107,13 @@ initial_state:
   format_output: ''
   lint_ok: true
   lint_output: ''
+  lint_status: 'NOT RUN (the lint gate did not run)'
   build_ok: true
   build_output: ''
+  build_status: 'NOT RUN (the build gate did not run)'
   tests_ok: true
   tests_output: ''
+  tests_status: 'NOT RUN (the test gate did not run)'
   gate_retries: 0
   gate_error: ''
   last_script_error: ''
@@ -229,6 +239,7 @@ nodes:
           has_major_deviation,
           deviation_summary,
         ]
+    max_attempts: 2
     state_updates:
       orient_failure: '{{output}}'
     fallback: note_llm_fault
@@ -359,7 +370,7 @@ nodes:
   verify_tests:
     id: verify_tests
     type: script
-    description: FULL test suite - regressions in untouched code fail the step too. A green finalize record for the worktree tree (.shared/verify_record.py) is reused instead of running the suite again; a green run writes one, with the build and lint gates that preceded it. An infra failure that one retry does not clear (see verify_format_lint) sets gate_error and routes to end_failure.
+    description: FULL test suite - regressions in untouched code fail the step too. A green finalize record for the worktree tree (.shared/verify_record.py) is reused instead of running the suite again; this gate writes none, since only .shared/finalize_gate.sh writes a record that counts. An infra failure that one retry does not clear (see verify_format_lint) sets gate_error and routes to end_failure.
     script: scripts/verify_tests.sh
     timeout: 1200
     fallback: fix_loop_gate
@@ -695,7 +706,7 @@ nodes:
       {{step_summary}}
 
       Handoff: {{handoff_path}}
-      Build: {{build_ok}} | Tests: {{tests_ok}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
+      Build: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
 
       Approve this step? (Answer with anything else to send revision
       instructions straight to the implementer.)
@@ -735,7 +746,7 @@ nodes:
       Step: {{step_number}} ({{step_title}})
       Plan: {{step_plan_path}}
       Handoff: {{handoff_path}}
-      Build: passed | Tests: passed (full suite and lint at the step gate; the coder ran targeted and impacted tests per lap) | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
+      Build: {{build_status}} | Tests: {{tests_status}} | Lint: {{lint_status}} | Fix attempts: {{fix_attempts}}/{{max_fix_attempts}}
 
       {{step_summary}}
 

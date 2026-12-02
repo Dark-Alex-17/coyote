@@ -55,13 +55,17 @@ on normal exit. A record that timed out here gets a not-run baseline without
 a base run, so it does not spend the shared deadline.
 A base run that completed (neither timed out nor killed by a signal) is saved
 with its full output and exit code as `adversary-<key>.json` under
-`git rev-parse --git-path coyote-baselines`, keyed by the diff base's tree,
+the repository's coyote-baselines directory in the user cache
+(.shared/cache_root.py), keyed by the diff base's tree,
 the subdirectory, the command, the lock prefix and the per-command timeout.
 A later run with the same key compares against the saved output instead of
 running the command again, and the worktree is only added when some red
-command has no saved run. An unreadable record counts as absent.
+command has no saved run. An unreadable record counts as absent. Runs older
+versions saved under `git rev-parse --git-path coyote-baselines` are still
+read, never written.
 The two full outputs are compared with the coder agent's own gate_lib.sh
-helpers through bash, by the rule its verify_tests gate applies: the failure
+helpers through the first bash on PATH outside System32
+(base_suite.bash_program), by the rule its verify_tests gate applies: the failure
 is pre-existing only when the base run is red (and did not time out) with
 the same exit code, the current run was not killed by a signal, and either
 every currently failing test id already failed on the base, or neither run
@@ -172,13 +176,20 @@ run-wide lint), and its runs come first in `exec_results`. With
 `review_tree` set, that is the record for exactly that tree
 (`verify_record.lookup_exact`) and no `debris_exclude` match applies; with it
 empty, the fallback is the worktree tree as it stands (`verify_record.lookup`,
-a tree differing only under `debris_exclude` matching too). There is one
+a tree differing only under `debris_exclude` matching too). Either way the
+record counts only when its `floor` equals `baseline_floor` as
+finalize_gate.sh records it: `git rev-parse --verify -q <floor>^{commit}`,
+or '' when that is empty or names no commit. A lookup that git or the file
+system fails reads as missing, with the error in its line. There is one
 run per record result that ran, each with `source:
 "finalize record <tree> @ <recorded_at>"`, its pre-existing failures as a
 pre-existing baseline and its other reds as a regression (or not-run when
 the gate could not classify them). `full_suite_record` gets {status:
 green|red|missing, tree, line}; verdict.py forces DIVERGES on its
-`FULL-SUITE RECORD MISSING|RED: <detail>` line unless it is green. Carried
+`FULL-SUITE RECORD MISSING|RED: <detail>` line unless it is green. When no
+record counts and commands are declared, `exec_results` starts with
+{"cmd": "", "skipped": "finalize record", "note": <the MISSING line>} ahead
+of their runs; it is not a run. Carried
 failures are matched only against the declared runs at this tier: the
 record keeps only output tails.
 """
@@ -217,6 +228,7 @@ GIT_CLEANUP_TIMEOUT_SECS = 20
 SNAPSHOT_GIT_TIMEOUT_SECS = 120
 GATE_CALL_MIN_TIMEOUT_SECS = 10
 BASE_RUN_FORMAT = 1
+BASE_RUN_KIND = "coyote-baselines"
 SHARED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".shared")
 CARRIED_OUTPUT_CAP = 4 * 1024 * 1024
 CARRIED_DEADLINE_NOTE = "the run's deadline was spent"
@@ -229,6 +241,7 @@ UNKNOWN_TREE_NOTE = ", candidate tree state unknown"
 UNKNOWN_CHANGE_NOTE = ", candidate tree dirty, whether the declared commands modified it is unknown"
 MODIFIED_TREE_NOTE = ", the declared commands modified the tree"
 FULL_SUITE_PREFIX = "FULL-SUITE RECORD "
+FINALIZE_RECORD_NOTE = "finalize record"
 UNCLASSIFIED_NOTE = "not classified:"
 TIER_NOTES = {
     "": "",
@@ -458,9 +471,13 @@ def gate_call(fn, path, budget):
     """Run one gate_lib.sh helper on output file `path`; return (status, stdout)."""
     if not os.path.isfile(GATE_LIB):
         raise GateUnavailable(f"{os.path.normpath(GATE_LIB)} not found")
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    import base_suite
+
     try:
         r = subprocess.run(
-            ["bash", "-c", 'source "$1" || exit 90; "$2" "$3"', "gate", GATE_LIB, fn, path],
+            [base_suite.bash_program(), "-c", 'source "$1" || exit 90; "$2" "$3"', "gate", GATE_LIB, fn, path],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -705,43 +722,50 @@ def held_to_exit_0(record):
 # against that sample instead of drawing a new one, the same trade-off the
 # coder's stored test baseline makes.
 def base_run_store(proj, diff_base, subdir, prefix, deadline):
-    """(records dir, base tree, subdir, prefix) for saved diff-base runs, or None when git
-    cannot name them."""
+    """(records dirs, base tree, subdir, prefix) for saved diff-base runs, or None when git
+    cannot name them. The first dir is the one written to (.shared/cache_root.py); the
+    in-git ones older runs wrote to follow and are only read."""
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    import cache_root
+
     try:
         tree = git_text(["rev-parse", f"{diff_base}^{{tree}}"], proj, left(deadline))
-        records = git_text(["rev-parse", "--git-path", "coyote-baselines"], proj, left(deadline))
+        records = cache_root.read_dirs(proj, BASE_RUN_KIND, timeout=left(deadline))
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return None
-    if not tree or not records:
+    if not tree:
         return None
-    return os.path.join(proj, records), tree, subdir, prefix
+    return records, tree, subdir, prefix
 
 
-def base_run_path(saved_runs, cmd):
-    records, tree, subdir, prefix = saved_runs
+def base_run_name(saved_runs, cmd):
+    _, tree, subdir, prefix = saved_runs
     parts = [BASE_RUN_FORMAT, tree, subdir, cmd, prefix, PER_COMMAND_TIMEOUT_SECS]
     key = hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:16]
-    return os.path.join(records, f"adversary-{key}.json")
+    return f"adversary-{key}.json"
 
 
 def load_base_run(saved_runs, cmd):
     """The saved (exit, output) of `cmd` at the diff base; None when absent or unreadable."""
     if saved_runs is None:
         return None
-    try:
-        with open(base_run_path(saved_runs, cmd), encoding="utf-8") as f:
-            saved = json.load(f)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(saved, dict) or saved.get("version") != BASE_RUN_FORMAT:
-        return None
-    code, output = saved.get("exit"), saved.get("output")
-    if type(code) is not int or not isinstance(output, str):
-        return None
-    return code, output
+    for records in saved_runs[0]:
+        try:
+            with open(os.path.join(records, base_run_name(saved_runs, cmd)), encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, dict) or saved.get("version") != BASE_RUN_FORMAT:
+            continue
+        code, output = saved.get("exit"), saved.get("output")
+        if type(code) is not int or not isinstance(output, str):
+            continue
+        return code, output
+    return None
 
 
-def save_base_run(saved_runs, cmd, base, base_path, deadline):
+def save_base_run(saved_runs, top, cmd, base, base_path, deadline):
     """Keep a completed base run for later rounds. A timed-out or signal-killed run is
     never kept, and an existing record is never replaced: the first writer wins."""
     code = base["exit"]
@@ -754,17 +778,18 @@ def save_base_run(saved_runs, cmd, base, base_path, deadline):
             output = f.read()
     except (GateUnavailable, OSError):
         return
-    records = saved_runs[0]
     record = {"version": BASE_RUN_FORMAT, "cmd": cmd, "exit": code, "output": output}
+    import cache_root
+
     try:
-        os.makedirs(records, exist_ok=True)
+        records = cache_root.kind_dir(top, BASE_RUN_KIND, create=True, timeout=left(deadline))
         fd, tmp = tempfile.mkstemp(dir=records, prefix=".adversary-")
-    except OSError:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(record, f)
-        os.link(tmp, base_run_path(saved_runs, cmd))
+        os.link(tmp, os.path.join(records, base_run_name(saved_runs, cmd)))
     except OSError:
         pass
     finally:
@@ -885,7 +910,7 @@ def compare_with_base(results, outputs, reds, diff_base, top, subdir, prefix, de
                 f"the gate wrapper could not run the command on the diff base ({base['infra_failure']})"
             )
             continue
-        save_base_run(saved_runs, results[i]["cmd"], base, base_path, deadline)
+        save_base_run(saved_runs, top, results[i]["cmd"], base, base_path, deadline)
         compare(i, base, base_path)
 
 
@@ -1022,6 +1047,18 @@ def failing_results(record, passing):
     return "; ".join(parts) or "no green or pre-existing test result"
 
 
+def resolved_floor(proj, floor, timeout):
+    """`floor` as the commit id finalize_gate.sh records for it, "" when it is empty or
+    names no commit."""
+    floor = floor.strip() if isinstance(floor, str) else ""
+    if not floor:
+        return ""
+    try:
+        return git_text(["rev-parse", "--verify", "-q", f"{floor}^{{commit}}"], proj, timeout)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return ""
+
+
 def finalize_record_runs(state):
     """exec_results and full_suite_record from the finalize record of the reviewed tree, at
     the final tier. Nothing here runs: the finalize gate already ran the full suite on this
@@ -1051,6 +1088,7 @@ def finalize_record_runs(state):
     review_tree = state.get("review_tree")
     review_tree = review_tree.strip() if isinstance(review_tree, str) else ""
     if review_tree:
+        tree = review_tree
         try:
             _, record = verify_record.lookup_exact(proj, "finalize", review_tree)
         except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -1061,9 +1099,22 @@ def finalize_record_runs(state):
         tree = verify_record.worktree_tree(proj)
         if not tree:
             return missing("", "git could not write a tree of the worktree")
-        _, record = verify_record.lookup(proj, "finalize", excludes)
+        try:
+            _, record = verify_record.lookup_exact(proj, "finalize", tree)
+            if record is None and excludes:
+                _, record = verify_record.lookup(proj, "finalize", excludes)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            return missing(tree, f"the finalize record lookup failed: {e}")
         if record is None:
             return missing(tree, f"no finalize record for the worktree tree {tree}")
+    floor = resolved_floor(proj, state.get("baseline_floor"), verify_record.TREE_SECS)
+    recorded_floor = record.get("floor") or ""
+    if recorded_floor != floor:
+        return missing(
+            tree,
+            f"the finalize record for the tree {tree} was written with floor {recorded_floor or '(none)'}, "
+            f"not the baseline_floor {floor or '(none)'}",
+        )
     source = f"finalize record {record['tree']} @ {record.get('recorded_at') or '?'}"
     runs = [
         recorded_run(r, source, state)
@@ -1164,7 +1215,9 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
     out = {"exec_results": results}
     if recorded is not None:
-        runs = recorded["exec_results"] if isinstance(recorded["exec_results"], list) else []
+        runs = recorded["exec_results"]
+        if isinstance(runs, str):
+            runs = [{"cmd": "", "skipped": FINALIZE_RECORD_NOTE, "note": runs}]
         out = {"exec_results": runs + results, "full_suite_record": recorded["full_suite_record"]}
     if carried_error:
         out["carried_error"] = carried_error

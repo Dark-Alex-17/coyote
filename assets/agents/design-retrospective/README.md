@@ -12,8 +12,9 @@ Three things it is deliberately **not**:
    lanes) judges a change pass/fail, lane by lane, on diff signals. The retrospective reads the
    finished change once and returns refactor items, never a verdict; nothing waits on it.
 2. **Not an implementer.** It never edits files: its tools are the read-only file tools plus
-   three fixed git views (`get_changed_files`, `get_diff`, `get_log`), and it has no shell. The
-   caller adopts or declines each item and implements the adopted ones itself (see below).
+   three fixed git views (`get_changed_files`, `get_diff`, `get_log`), and it has no shell. Its
+   items default to follow-ups; the caller adopts only small and safe ones, reviews them once
+   and reverts them on a block (see below).
 3. **Not interactive.** It never asks the user and never stops for a pick.
 
 ## When callers spawn it
@@ -21,7 +22,8 @@ Three things it is deliberately **not**:
 - [`sisyphus`](../sisyphus/README.md) runs it once after the review passes are green on a change
   it judges to be a large body of work (a new module or subsystem, several modules changed
   together, a new abstraction other code will build on). Under `review_cadence: batch` the
-  parent orchestrator runs it instead, over the whole batch.
+  parent orchestrator runs it instead, over the whole batch, and Sisyphus also skips it when the
+  spawning orchestrator's brief says the parent runs the retrospective.
 - [`architect`](../architect/README.md) runs it once at run close (Phase F), over the run diff,
   before the hygiene pass. Adopted items become one refactor task, and the hygiene pass then
   sweeps that task's debris too.

@@ -44,6 +44,9 @@ variables:
   - name: build_lock
     description: Command prefix for every declared verification command, e.g. `flock -w 240 /path/to/lock`; empty runs them bare.
     default: ''
+  - name: base_env
+    description: Final tier only. Shell fragment run under the build_lock prefix just before the base suite command finalize_check runs at the base, never before a worktree check, e.g. `export OUT_DIR="$PWD/out"`, so the base checkout does not share a build output dir with the worktree; empty adds nothing.
+    default: ''
   - name: debris_exclude
     description: Repo-relative directories holding the run's own planning files, as a JSON array string (e.g. '["plans"]') or one directory name; empty = none. The debris lint leaves them out of its diff, and every review lane is told they are bookkeeping, not scope drift.
     default: ''
@@ -78,6 +81,13 @@ variables:
       pre-existing. Empty judges it against the nearest base record on
       HEAD's first-parent chain that no merge and no older commit separates
       from HEAD.
+    default: ''
+  - name: test_command
+    description: |
+      Final tier only: the test command the finalize gate runs as the full
+      suite instead of the detected one, as the coder's test_command
+      variable does. A finalize record whose suite ran another command is
+      not reused. Empty (the default) uses TEST_CMD, then detection.
     default: ''
 
 settings:
@@ -259,7 +269,7 @@ nodes:
   finalize_check:
     id: finalize_check
     type: script
-    description: Final tier only (signals routes here). Looks up the finalize record for the worktree tree signals recorded and, on a miss, runs .shared/finalize_gate.sh there (fmt, check, lint, then the full suite, each killed after 3300s, a red suite judged against the base at baseline_floor when one is set) to write one; records full_suite_record {status, tree, detail} for the verdict gate. If the node is killed, full_suite_record stays unset and the verdict gate blocks on a missing record.
+    description: Final tier only (signals routes here). Looks up the finalize record for the worktree tree signals recorded and, on a miss, runs .shared/finalize_gate.sh there (fmt, check, lint, then the full suite, all inside one 3300s budget that the base suite wait and run share, a red suite judged against the base at baseline_floor when one is set) to write one; records full_suite_record {status, tree, detail} for the verdict gate. The node timeout leaves 300s above that budget for the record lookup and write. If the node is killed anyway, full_suite_record stays unset and the verdict gate blocks on a missing record.
     script: scripts/finalize_check.sh
     timeout: 3600
     fallback: debris_lint
@@ -371,7 +381,7 @@ nodes:
   default_lanes:
     id: default_lanes
     type: script
-    description: Deterministic lane-selection fallback (reached only via select_lanes' fallback) — when the additive LLM judgment dies, forces code-review + adversary, plus probe when consumer_surface AND a probe_context (local-run recipe) is present, plus security on attack-surface signals (auth/deps/exec) or hardened posture, unioned with any caller-forced lanes. Selection degrades WIDER, never narrower; the degradation note flows into lanes_summary via build_items.
+    description: Deterministic lane-selection fallback (reached only via select_lanes' fallback). When the additive LLM judgment dies, it forces code-review, plus adversary when a plan_context is present, plus probe when consumer_surface AND a probe_context (local-run recipe) is present, plus security on attack-surface signals (auth/deps/exec) or hardened posture, unioned with any caller-forced lanes. Selection degrades WIDER, never narrower; the degradation note flows into lanes_summary via build_items.
     script: scripts/default_lanes.py
     timeout: 30
     next: build_items
@@ -479,6 +489,7 @@ nodes:
       carried_failures: '{{carried_failures}}'
       verification_tier: '{{verification_tier}}'
       review_tree: '{{review_tree_before}}'
+      baseline_floor: '{{baseline_floor}}'
     prompt: |
       Adversarial plan-conformance review in {{project_dir}}.
 
@@ -576,7 +587,7 @@ nodes:
   verdict_gate:
     id: verdict_gate
     type: script
-    description: Deterministic sentinel parser and gate. A missing sentinel is a lane failure, never a pass; probe INCONCLUSIVE blocks with an environment note; the code-review critical count is read from render.py's summary line (raw 🔴 count if absent) and blocks regardless of the lane's own verdict line; a code-review verdict line that records the nested graph's own pipeline fault blocks as a degraded lane. Lanes retry_gate gave up on, and any pipeline-level fault, are named on a GAUNTLET_REVIEW_INCOMPLETE machine line so a caller can tell an incomplete review from a failed one. When the probe lane ran, the after-tree and its diff against the before-tree each share one 40s deadline across their git calls; with the 60s parse envelope the node timeout is 140s.
+    description: Deterministic sentinel parser and gate. A missing sentinel is a lane failure, never a pass; probe INCONCLUSIVE blocks with an environment note; the code-review critical count is read from render.py's summary line (raw 🔴 count if absent) and blocks regardless of the lane's own verdict line; a code-review verdict line that records the nested graph's own pipeline fault blocks as a degraded lane. Lanes retry_gate gave up on, and any pipeline-level fault, are named on a GAUNTLET_REVIEW_INCOMPLETE machine line so a caller can tell an incomplete review from a failed one. It writes the lane table as the round record build_items reads on a re-review (gauntlet-rounds/<HEAD sha>.json in the user cache). When the probe lane ran, the after-tree and its diff against the before-tree each share one 40s deadline across their git calls, and the round record takes two more of at most 10s each; with the 60s parse envelope the node timeout is 140s.
     script: scripts/verdict_gate.py
     timeout: 140
     next: done

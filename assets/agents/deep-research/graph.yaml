@@ -112,6 +112,7 @@ nodes:
           maxItems: 6
           description: 3-5 specific, self-contained sub-questions.
       required: [research_plan, questions]
+    max_attempts: 2
     # On success plan_failure holds the node's structured JSON output; on
     # failure the engine writes "LLM node ...failed: <chain>" into it BEFORE
     # routing to the fallback (schema properties are only merged on success).
@@ -207,6 +208,7 @@ nodes:
     tools:
       - classify_source
     max_iterations: 15
+    max_attempts: 2
     state_updates:
       source_assessment: '{{output}}'
     fallback: vet_fault
@@ -256,6 +258,7 @@ nodes:
       Source credibility assessment:
       {{source_assessment}}
     tools: []
+    max_attempts: 2
     state_updates:
       critique: '{{output}}'
     fallback: critique_fault

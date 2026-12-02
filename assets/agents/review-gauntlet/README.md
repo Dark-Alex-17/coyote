@@ -121,8 +121,8 @@ those rules are *structure*:
   lane result (`lane_fault.py`) that the gate reports as BLOCKED *naming the
   lane* — distinct from SKIPPED (not selected). A dead `parse` records a fault
   and jumps straight to the gate (`parse_fault.py`). A dead `select_lanes`
-  degrades to a deterministic selection (`default_lanes.py`): code-review +
-  adversary, plus probe on consumer surface *with a local-run recipe*, plus
+  degrades to a deterministic selection (`default_lanes.py`): code-review,
+  plus adversary when a plan context exists, plus probe on consumer surface *with a local-run recipe*, plus
   security on auth/deps/exec
   signals or hardened posture, unioned with caller-forced lanes — wider, never
   narrower. A crashed `build_items` records a fault so an all-SKIPPED gate
@@ -263,6 +263,20 @@ The rules (all deterministic; the lines are split in `signals.py`, judged in
   (code-review PASS with 0 criticals / adversary CONFORMS / security PASS /
   probe PASS). A lane that found problems is not settled — leave it off and it
   re-runs to verify the fix.
+- **The gauntlet checks the claim.** Every run's `verdict_gate` writes its
+  lane table to `<cache>/<repo-id>/gauntlet-rounds/<HEAD sha>.json` in the
+  user cache (`.shared/cache_root.py`: `COYOTE_CACHE_DIR`, else
+  `${XDG_CACHE_HOME:-~/.cache}/coyote`, `%LOCALAPPDATA%\coyote` on
+  Windows), each lane with its row status and
+  `green` by the definition above (a GREEN or GREEN (attention) row). A
+  settled lane narrows only when the record at the `Re-review delta:` base,
+  resolved to a full SHA with git, exists and shows that lane green.
+  Otherwise it runs, and the Lane selection section says why:
+  `<lane>: settled but NOT narrowed -- no round record at <sha>` (an
+  unreadable record counts as none), `-- the round at <sha> did not record
+  <lane> green`, or `-- the delta touches <what>`. A lane the round skipped
+  by narrowing is recorded SKIPPED, not green, so the round after it runs
+  that lane again.
 - **Fail-open everywhere**: no delta line, an unusable range, a failed delta
   diff, or unavailable primary signals → narrowing is disabled and the full
   selection runs. The `select_lanes` judgment can VETO a skip by re-adding the
@@ -316,10 +330,13 @@ in the run's verification, and is forwarded to the adversary lane through
   (node timeout 3600s), which looks up the finalize record for that tree
   (`.shared/verify_record.py`) and reuses it as it stands, green or red. On a
   miss it runs `.shared/finalize_gate.sh` there (fmt, check, lint, then the
-  full suite under the build_lock prefix, each killed after 3300s), which writes the
+  full suite under the build_lock prefix, all inside one 3300s budget that
+  the base suite wait and run share; a step with nothing left is not started
+  and counts as timed out), which writes the
   record. A record that decides nothing (a step timed out, or the suite could
   not be judged) is a miss, and so is one that accepted pre-existing failures
-  against another base than `baseline_floor`. The verdict gate then needs a
+  against another base than `baseline_floor`, and one the finalize gate did
+  not write. The verdict gate then needs a
   green record for the recorded tree:
   otherwise it blocks with a `FULL-SUITE RECORD MISSING|RED|UNAVAILABLE:
   <detail>` line and a BLOCKED `full-suite` row, even when every lane is
@@ -345,6 +362,11 @@ otherwise the record could belong to an earlier task whose regressions would
 pass as pre-existing.
 
 Any other value blocks as a `PIPELINE-FAULT`.
+
+`test_command` (default empty, final tier only) is the test command the
+finalize gate runs as the full suite, as the coder's variable of the same
+name; empty uses `TEST_CMD`, then the detected one. A finalize record whose
+suite ran another command is not reused.
 
 ## Notes
 
@@ -377,6 +399,11 @@ Any other value blocks as a `PIPELINE-FAULT`.
   under that prefix (e.g. `flock -w 240 /path/to/lock`), the same way the coder and
   step-runner gates do, so a parallel batch sharing one target directory
   serialises its verification runs too.
+- The `base_env` variable (default empty, final tier only) is a shell
+  fragment `finalize_check` runs under the `build_lock` prefix just before
+  the base suite command it runs at the base, never before a worktree check,
+  e.g. `export OUT_DIR="$PWD/out"`, so the base checkout does not share a
+  build output dir with the worktree.
 - Every lane node passes the resolved `project_dir` (the checkout `signals`
   settled on: the caller's named directory, else the variable) through
   `inputs:`. A child that declares the variable takes an `inputs:` value as
