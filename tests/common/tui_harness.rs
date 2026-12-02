@@ -2135,6 +2135,25 @@ pub fn assert_composer_takes_keys(pty: &mut Pty, after: usize, what: &str) {
     pty.read_for(Duration::from_millis(300));
 }
 
+/// The composer takes a fresh line: a `!echo` probe sent now shows its
+/// output. The offset is read just before the send and the shell
+/// computes a marker no earlier probe printed, so a late repaint of an
+/// earlier frame cannot pass for it.
+pub fn assert_composer_takes_fresh_keys(pty: &mut Pty, what: &str) {
+    static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let probe = PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = pty.raw().len();
+    pty.send(format!("!echo composer-probe-{probe}-$((6*7))\r").as_bytes())
+        .unwrap();
+    wait_for_painted_after(
+        pty,
+        &format!("composer-probe-{probe}-42"),
+        at,
+        &format!("keys were not handled after {what}"),
+    );
+    pty.read_for(Duration::from_millis(300));
+}
+
 /// Waits for the terminal to be handed away and taken back: alt-screen
 /// leave, re-enter and bracketed paste back on. Returns the re-entry
 /// offset.

@@ -100,15 +100,13 @@ mod palette_and_rewind {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(300));
 
-        let first = pty.raw().len();
         pty.send(b"!true\r").unwrap();
         wait_until_idle(&mut pty, "the first `!true`");
-        assert_composer_takes_keys(&mut pty, first, "the first `!true`");
+        assert_composer_takes_fresh_keys(&mut pty, "the first `!true`");
 
-        let second = pty.raw().len();
         pty.send(b"!true\r").unwrap();
         wait_until_idle(&mut pty, "the second `!true`");
-        assert_composer_takes_keys(&mut pty, second, "the second `!true`");
+        assert_composer_takes_fresh_keys(&mut pty, "the second `!true`");
 
         let transcript = quit_and_check(&mut pty);
         assert_eq!(
@@ -142,10 +140,9 @@ mod palette_and_rewind {
         let back = wait_for_lend_and_return(&mut pty, edit_at, "`.edit config`");
         assert_composer_takes_keys(&mut pty, back, "`.edit config`");
 
-        let bang_at = pty.raw().len();
         pty.send(b"!true\r").unwrap();
         wait_until_idle(&mut pty, "`!true` after `.edit`");
-        assert_composer_takes_keys(&mut pty, bang_at, "`!true` after `.edit`");
+        assert_composer_takes_fresh_keys(&mut pty, "`!true` after `.edit`");
 
         let transcript = quit_and_check(&mut pty);
         assert_eq!(

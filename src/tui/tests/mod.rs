@@ -562,7 +562,7 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
         let mut ctx = chat_ctx();
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut harness = Harness::for_ctx(&ctx);
-        let line = "!printf 'a\\nb\\n'";
+        let line = "!printf 'bang-first\\nbang-second\\n'";
         harness.app.begin_turn(line, true);
         let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), tx)
             .await
@@ -578,7 +578,7 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
         };
         // Other tests' result lines reach fd 1 while the turn holds it,
         // so the capture may hold more than the command printed.
-        assert!(output.contains("a\nb\n"), "{output:?}");
+        assert!(output.contains("bang-first\nbang-second\n"), "{output:?}");
         assert_eq!(*fold, Some(true));
         harness.resize(200, 60);
         let rendered = harness.draw();
@@ -591,7 +591,9 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend() {
             .position(|row| row.ends_with(&format!("> {line}")))
             .unwrap_or_else(|| panic!("no echo row:\n{rendered}"));
         assert!(
-            rows[echo + 1..].windows(2).any(|pair| pair == ["a", "b"]),
+            rows[echo + 1..]
+                .windows(2)
+                .any(|pair| pair == ["bang-first", "bang-second"]),
             "{rendered}"
         );
     });
@@ -608,8 +610,23 @@ fn an_aborted_bang_line_ends_its_turn_promptly() {
         let mut ctx = chat_ctx();
         let (tx, _rx) = seat_tui(&mut ctx);
         let abort = create_abort_signal();
-        let turn = spawn_turn(ctx, abort.clone(), "!sleep 30".to_string(), tx);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::env::temp_dir().join(format!(
+            "coyote-tui-bang-abort-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let line = format!("!touch '{}'; sleep 30", started.display());
+        let turn = spawn_turn(ctx, abort.clone(), line, tx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the command never started");
+        let _ = std::fs::remove_file(&started);
         let aborted_at = std::time::Instant::now();
         abort.set_ctrlc();
         let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), turn)

@@ -346,6 +346,57 @@ fn an_undo_looks_past_a_command_that_opened_no_exchange() {
     assert!(harness.draw().contains(WELCOME_VERSION));
 }
 
+fn bang_line(harness: &mut Harness) {
+    harness.app.begin_turn("!echo bang-out", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: "bang-out\n".to_string(),
+            ..TurnOutcome::default()
+        },
+    );
+    assert!(matches!(
+        harness.app.transcript.cells().last(),
+        Some(Cell::Command {
+            fold: Some(true),
+            rewind_barrier: None,
+            ..
+        })
+    ));
+}
+
+/// A `!` line never reaches the model, so an `.undo` after it takes the
+/// exchange before it, the line's output row going with it.
+#[test]
+fn an_undo_looks_past_a_bang_line() {
+    let mut harness = Harness::standalone(80, 24);
+    three_exchanges(&mut harness);
+    bang_line(&mut harness);
+    harness.app.begin_turn(".undo", true);
+    harness.app.end_turn(true, &TurnOutcome::default());
+    assert_eq!(harness.app.transcript.len(), 4);
+    let frame = harness.draw();
+    assert!(!frame.contains("bang-out"), "{frame}");
+    assert!(!frame.contains("third question"), "{frame}");
+}
+
+/// The rewind picker offers no row for a `!` line and is not stopped by
+/// one: every exchange above it stays reachable.
+#[test]
+fn the_rewind_picker_looks_past_a_bang_line() {
+    let mut harness = Harness::standalone(80, 24);
+    three_exchanges(&mut harness);
+    bang_line(&mut harness);
+    harness.press(KeyCode::Esc);
+    harness.press(KeyCode::Esc);
+    let picker = rewind(&harness).expect("the second Esc opens it");
+    let titles: Vec<&str> = picker.rows.iter().map(|row| row.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["third question", "second\nwith detail", "first question"]
+    );
+}
+
 /// A `.file` whose request reached the model and failed before any
 /// reply (the connection dropped, Esc before the first delta) left
 /// the session holding an exchange with an interrupted reply, so the
