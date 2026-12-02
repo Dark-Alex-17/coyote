@@ -87,12 +87,24 @@ adds nothing, and any other value blocks as a PIPELINE-FAULT and names
 `pipeline` on the GAUNTLET_REVIEW_INCOMPLETE: line. A record that is absent
 or unreadable means finalize_check never finished, so `full-suite` is named
 there too; a red, other-tree or unavailable record is a blocker only.
+
+Every run whose state names a project_dir also writes its lane table to
+`<cache>/<repo-id>/gauntlet-rounds/<HEAD sha>.json` (.shared/cache_root.py),
+atomically: each row's lane, status as `verdict`, detail and `green` (a
+GREEN or GREEN (attention) row), plus the run's verdict, tier and time.
+build_items.py narrows a settled lane on a later re-review only when the
+record at the delta's base shows it green. A record that cannot be written
+changes no verdict; the report says so, and the next re-review runs its
+settled lanes.
 """
 
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 
 # State, diffs and reports carry emoji and non-ASCII paths; never decode them
 # with the platform default (cp1252 on Windows).
@@ -226,6 +238,56 @@ def adversary_divergence_blockers(report):
 PROBE_TREE_ITEMS_MAX = 50
 TIERS = ("", "round", "final")
 FULL_SUITE_STATUSES = ("green", "red", "unavailable", "missing")
+ROUND_KIND = "gauntlet-rounds"
+ROUND_VERSION = 1
+GREEN_ROWS = ("GREEN", "GREEN (attention)")
+# Each of the round record's two git calls; the node timeout budgets both.
+GIT_SECS = 10
+
+
+def write_round_record(state, rows, verdict, tier):
+    """Writes this run's lane table for the HEAD of state's project_dir; returns
+    why nothing was written, or "" when it was written or there is no project_dir."""
+    proj = state.get("project_dir")
+    if not isinstance(proj, str) or not proj.strip():
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", proj, "rev-parse", "--verify", "-q", "HEAD^{commit}"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_SECS,
+            stdin=subprocess.DEVNULL,
+        )
+        head = r.stdout.strip()
+        if r.returncode != 0 or not head:
+            return f"git could not resolve HEAD in {proj}"
+        import cache_root
+
+        directory = cache_root.kind_dir(proj, ROUND_KIND, create=True, timeout=GIT_SECS)
+        record = {
+            "version": ROUND_VERSION,
+            "head": head,
+            "tier": tier,
+            "verdict": verdict,
+            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "lanes": [
+                {"lane": lane, "verdict": status, "detail": detail, "green": status in GREEN_ROWS}
+                for lane, (status, detail) in rows.items()
+            ],
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".round-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(record, f, indent=2)
+            os.replace(tmp, os.path.join(directory, f"{head}.json"))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except (ImportError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as e:
+        return one_line(e)
+    return ""
 
 
 def full_suite_check(state):
@@ -658,6 +720,7 @@ def main():
         )
 
     verdict = "BLOCKED" if blockers or incomplete else "PASS"
+    round_error = write_round_record(state, rows, verdict, tier)
 
     incomplete_lines = []
     for name in sorted(incomplete):
@@ -714,6 +777,8 @@ def main():
         )
     if probe_lines:
         md += "\n\n## Probe-written tests\n" + "\n".join(one_line(line) for line in probe_lines)
+    if round_error:
+        md += f"\n\n> No round record was written ({one_line(round_error)}), so a later re-review runs its settled lanes."
     md += "\n\n## Full lane reports\n"
     for lane, rep in reports:
         md += f"\n<details><summary>{lane}</summary>\n\n{rep}\n\n</details>\n"

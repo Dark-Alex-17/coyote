@@ -30330,8 +30330,8 @@ print(json.dumps({
 
     /// A re-review state whose primary signals select security and probe
     /// and whose delta is tests/docs-only with no attack-surface or consumer
-    /// signals, so settling both lanes is the only thing standing between
-    /// them and a narrowed SKIP.
+    /// signals, so settling both lanes (and a round record showing them
+    /// green) is all that stands between them and a narrowed SKIP.
     fn gauntlet_narrowable_state(settled_lanes: &[&str]) -> serde_json::Value {
         json!({
             "settled_lanes": settled_lanes,
@@ -30344,16 +30344,113 @@ print(json.dumps({
         })
     }
 
+    /// A committed repository for the round-record pins: (scratch dir to
+    /// remove, the repository, the cache root its scripts use, HEAD).
+    fn gauntlet_round_repo(label: &str) -> (PathBuf, PathBuf, PathBuf, String) {
+        let root = utils::temp_file(&format!("-gauntlet-round-{label}-"), "");
+        let repo = root.join("repo");
+        create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let cache = root.join("cache");
+        (root, repo, cache, head)
+    }
+
+    /// gauntlet_narrowable_state for `repo`, re-reviewed from delta `spec`.
+    fn gauntlet_narrowable_state_in(
+        settled_lanes: &[&str],
+        repo: &Path,
+        spec: &str,
+    ) -> serde_json::Value {
+        let mut state = gauntlet_narrowable_state(settled_lanes);
+        state["project_dir"] = json!(repo.to_string_lossy());
+        state["rereview_spec"] = json!(spec);
+        state
+    }
+
+    /// Runs verdict_gate on `repo` with code-review green and the given
+    /// security and probe verdicts, which writes the round record at HEAD.
+    fn gauntlet_record_round(
+        repo: &Path,
+        cache: &Path,
+        security: &str,
+        probe: &str,
+    ) -> serde_json::Value {
+        let cache_env = get_env_name("cache_dir");
+        run_gauntlet_script_env(
+            "verdict_gate.py",
+            &json!({
+                "project_dir": repo.to_string_lossy(),
+                "code_review_results": ["**Verdict: MERGE-READY**"],
+                "adversary_results": [],
+                "security_results": [format!("SECURITY_REVIEW: {security}")],
+                "probe_results": [format!("USAGE_PROBE: {probe}")],
+            }),
+            &[(cache_env.as_str(), cache.to_str().unwrap())],
+        )
+    }
+
+    /// The round record verdict_gate wrote for `head` under `cache`.
+    fn gauntlet_round_record_path(cache: &Path, head: &str) -> PathBuf {
+        let repos: Vec<PathBuf> = std::fs::read_dir(cache)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(repos.len(), 1, "{repos:?}");
+        repos[0]
+            .join("gauntlet-rounds")
+            .join(format!("{head}.json"))
+    }
+
+    fn gauntlet_build_items_in(state: &serde_json::Value, cache: &Path) -> serde_json::Value {
+        let cache_env = get_env_name("cache_dir");
+        run_gauntlet_script_env(
+            "build_items.py",
+            state,
+            &[(cache_env.as_str(), cache.to_str().unwrap())],
+        )
+    }
+
     #[test]
     fn gauntlet_build_items_bare_settled_lane_names_narrow() {
         if !cmd_available("python3") {
             eprintln!("skipping: python3 not available");
             return;
         }
-        let out = run_gauntlet_script(
-            "build_items.py",
-            &gauntlet_narrowable_state(&["security", "probe"]),
+        let (root, repo, cache, head) = gauntlet_round_repo("green");
+        gauntlet_record_round(&repo, &cache, "PASS", "PASS");
+        let state = gauntlet_narrowable_state_in(
+            &["security", "probe"],
+            &repo,
+            &format!("{}..HEAD", &head[..7]),
         );
+        let out = gauntlet_build_items_in(&state, &cache);
         assert_eq!(out["security_items"], json!([]), "{out}");
         assert_eq!(out["probe_items"], json!([]), "{out}");
         let summary = out["lanes_summary"].as_str().unwrap();
@@ -30362,6 +30459,147 @@ print(json.dumps({
                 && summary.contains("probe: SKIPPED (narrowed)"),
             "both settled lanes must narrow on a quiet delta: {summary}"
         );
+        assert!(
+            summary.contains(&format!("the round at {head} recorded it green")),
+            "the delta base must be resolved to the full commit: {summary}"
+        );
+
+        std::fs::write(gauntlet_round_record_path(&cache, &head), "{not json").unwrap();
+        let out = gauntlet_build_items_in(&state, &cache);
+        let _ = remove_dir_all(&root);
+        assert_eq!(
+            out["security_items"],
+            json!([{"lane": "security"}]),
+            "{out}"
+        );
+        assert_eq!(out["probe_items"], json!([{"lane": "probe"}]), "{out}");
+        let summary = out["lanes_summary"].as_str().unwrap();
+        assert!(
+            summary.contains(&format!(
+                "security: settled but NOT narrowed -- no round record at {head}"
+            )),
+            "an unreadable record must count as none: {summary}"
+        );
+    }
+
+    /// A settled lane runs when the gauntlet left no round record at the
+    /// delta base: the caller's claim alone narrows nothing.
+    #[test]
+    fn gauntlet_build_items_settled_lane_without_a_round_record_runs() {
+        if !cmd_available("python3") {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let (root, repo, cache, head) = gauntlet_round_repo("none");
+        let state = gauntlet_narrowable_state_in(&["security", "probe"], &repo, &head);
+        let out = gauntlet_build_items_in(&state, &cache);
+        let _ = remove_dir_all(&root);
+        assert_eq!(
+            out["security_items"],
+            json!([{"lane": "security"}]),
+            "{out}"
+        );
+        assert_eq!(out["probe_items"], json!([{"lane": "probe"}]), "{out}");
+        let summary = out["lanes_summary"].as_str().unwrap();
+        for lane in ["security", "probe"] {
+            assert!(
+                summary.contains(&format!(
+                    "{lane}: settled but NOT narrowed -- no round record at {head}"
+                )),
+                "{summary}"
+            );
+        }
+        assert!(!summary.contains("SKIPPED (narrowed)"), "{summary}");
+    }
+
+    /// A settled lane the round record at the delta base shows red runs,
+    /// whatever the caller says; one it shows green still narrows.
+    #[test]
+    fn gauntlet_build_items_settled_lane_recorded_red_runs() {
+        if !cmd_available("python3") {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let (root, repo, cache, head) = gauntlet_round_repo("red");
+        gauntlet_record_round(&repo, &cache, "FAIL", "PASS");
+        let state = gauntlet_narrowable_state_in(&["security", "probe"], &repo, &head);
+        let out = gauntlet_build_items_in(&state, &cache);
+        let _ = remove_dir_all(&root);
+        assert_eq!(
+            out["security_items"],
+            json!([{"lane": "security"}]),
+            "{out}"
+        );
+        assert_eq!(out["probe_items"], json!([]), "{out}");
+        let summary = out["lanes_summary"].as_str().unwrap();
+        assert!(
+            summary.contains(&format!(
+                "security: settled but NOT narrowed -- the round at {head} did not record security green"
+            )),
+            "{summary}"
+        );
+        assert!(summary.contains("probe: SKIPPED (narrowed)"), "{summary}");
+    }
+
+    /// verdict_gate writes the run's lane table, keyed by HEAD, with each
+    /// lane's status and whether it was green, the run's verdict and tier.
+    #[test]
+    fn gauntlet_verdict_gate_writes_the_round_record() {
+        if !cmd_available("python3") {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let (root, repo, cache, head) = gauntlet_round_repo("writer");
+        let out = gauntlet_record_round(&repo, &cache, "FAIL", "PASS");
+        let path = gauntlet_round_record_path(&cache, &head);
+        let record: serde_json::Value =
+            serde_json::from_str(&read_to_string(&path).unwrap()).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let _ = remove_dir_all(&root);
+        assert_eq!(out["gauntlet_verdict"], "BLOCKED", "{out}");
+        assert!(
+            !out["gauntlet_report"]
+                .as_str()
+                .unwrap()
+                .contains("No round record"),
+            "{out}"
+        );
+        assert_eq!(record["version"], 1, "{record}");
+        assert_eq!(record["head"], json!(head), "{record}");
+        assert_eq!(record["tier"], "", "{record}");
+        assert_eq!(record["verdict"], "BLOCKED", "{record}");
+        assert!(
+            record["recorded_at"]
+                .as_str()
+                .is_some_and(|t| t.ends_with('Z')),
+            "{record}"
+        );
+        let lane = |name: &str| {
+            record["lanes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["lane"] == name)
+                .unwrap_or_else(|| panic!("no {name} lane in {record}"))
+                .clone()
+        };
+        assert_eq!(
+            lane("code-review"),
+            json!({"lane": "code-review", "verdict": "GREEN", "detail": "MERGE-READY", "green": true})
+        );
+        assert_eq!(
+            lane("security"),
+            json!({"lane": "security", "verdict": "BLOCKED", "detail": "FAIL", "green": false})
+        );
+        assert_eq!(
+            lane("probe"),
+            json!({"lane": "probe", "verdict": "GREEN", "detail": "PASS", "green": true})
+        );
+        assert_eq!(lane("adversary")["green"], false, "{record}");
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
     }
 
     /// A settled security lane re-runs when the delta touches source, even
@@ -30373,9 +30611,12 @@ print(json.dumps({
             eprintln!("skipping: python3 not available");
             return;
         }
-        let mut state = gauntlet_narrowable_state(&["security", "probe"]);
+        let (root, repo, cache, head) = gauntlet_round_repo("source");
+        gauntlet_record_round(&repo, &cache, "PASS", "PASS");
+        let mut state = gauntlet_narrowable_state_in(&["security", "probe"], &repo, &head);
         state["delta_tests_docs_only"] = json!(false);
-        let out = run_gauntlet_script("build_items.py", &state);
+        let out = gauntlet_build_items_in(&state, &cache);
+        let _ = remove_dir_all(&root);
         assert_eq!(
             out["security_items"],
             json!([{"lane": "security"}]),
@@ -30385,6 +30626,12 @@ print(json.dumps({
         let summary = out["lanes_summary"].as_str().unwrap();
         assert!(
             !summary.contains("security: SKIPPED (narrowed)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(
+                "security: settled but NOT narrowed -- the delta touches files beyond tests and docs"
+            ),
             "{summary}"
         );
         assert!(summary.contains("probe: SKIPPED (narrowed)"), "{summary}");
@@ -38791,7 +39038,7 @@ print(json.dumps({
                 );
             }
         }
-        assert_eq!(fields, 8, "the render walk found {fields} fields");
+        assert_eq!(fields, 9, "the render walk found {fields} fields");
 
         let (_, handler) = gate
             .split_once("\n    main()\nexcept Exception as e:")
