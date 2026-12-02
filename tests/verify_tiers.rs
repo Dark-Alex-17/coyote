@@ -707,6 +707,52 @@ fn round_lap_reruns_last_red_command_when_selection_is_empty() {
     assert_eq!(out["red_carry"], json!([]), "{out}");
 }
 
+/// A lap killed at its deadline judged nothing, so it keeps the previous
+/// lap's carry: the re-run after it, with an empty selection, still runs
+/// the red command instead of passing as NOT RUN.
+#[test]
+fn round_timed_out_lap_keeps_the_previous_red_carry() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("red-carry-timeout");
+    let dir = committed(&root.0);
+    let envs = round("true");
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, "true");
+    let red = "echo run >> runs.txt; if [ -f slow ]; then sleep 30; fi; printf 'test fresh ... FAILED\\n'; exit 101";
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[red], &[]),
+        &envs,
+    );
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    fs::write(dir.join("slow"), "").unwrap();
+    let mut timed_envs = envs.clone();
+    timed_envs.push(("LLM_AGENT_VAR_TEST_TIMEOUT", "1"));
+    let mut state = lap_state(&dir, &base, &[], &[]);
+    state["red_carry"] = out["red_carry"].clone();
+    let out = run_script(VERIFY_TESTS, &dir, &state, &timed_envs);
+    assert_eq!(str_field(&out, "_next"), "verify_build", "{out}");
+    assert_eq!(out["red_carry"], json!([red]), "{out}");
+
+    fs::remove_file(dir.join("slow")).unwrap();
+    let runs = lines(&dir.join("runs.txt")).len();
+    let mut state = lap_state(&dir, &base, &[], &[]);
+    state["red_carry"] = out["red_carry"].clone();
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+    assert_eq!(str_field(&out, "_next"), "fix_loop_gate", "{out}");
+    assert!(
+        !str_field(&out, "tests_output").contains("GATE NOT RUN"),
+        "{out}"
+    );
+    assert_eq!(lines(&dir.join("runs.txt")).len(), runs + 1, "{out}");
+}
+
 /// A command narrower than the full suite passes red only when it names
 /// its failing tests and every one failed in the base suite.
 #[test]

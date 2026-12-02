@@ -48,6 +48,9 @@ fi
 # JSON-quoted, on a Dropped: line. The configured full test command is never
 # dropped. The commands red in the previous lap (red_carry) run first
 # whatever this lap selected, so a red lap is never followed by a NOT RUN.
+# A lap that ends without judging its commands (timed out, infra failure,
+# selection fault) keeps the previous carry, or the re-run after it could
+# select nothing and pass as NOT RUN.
 if [[ "$tier" == "round" ]]; then
   shared="$(dirname "$0")/../../.shared"
   started=$SECONDS
@@ -215,7 +218,9 @@ if [[ "$tier" == "round" ]]; then
   sections_file=$(mktemp)
   results_file=$(mktemp)
   red_file=$(mktemp)
-  trap 'rm -f "$out_file" "$sections_file" "$results_file" "$red_file"' EXIT
+  state_copy=$(mktemp)
+  trap 'rm -f "$out_file" "$sections_file" "$results_file" "$red_file" "$state_copy"' EXIT
+  printf '%s' "$state" >"$state_copy"
   if [[ -n "$ROUND_DROPPED" ]]; then
     printf '%s\n\n' "$ROUND_DROPPED" >"$sections_file"
   fi
@@ -391,8 +396,13 @@ if [[ "$tier" == "round" ]]; then
     --argjson fail_rc "$fail_rc" \
     --arg accepted_rc "$accepted_rc" \
     --slurpfile red "$red_file" \
+    --slurpfile st "$state_copy" \
     --argjson route "$timeout_route" \
     '(env.ROUND_ACCEPTED | split("\n") | map(select(. != ""))) as $accepted
+    | (if $outcome == "ok" or $outcome == "failed" then $red
+       else ($st[0].red_carry | if type == "array" then map(strings) else [] end) + $red
+         | reduce .[] as $c ([]; if any(.[]; . == $c) then . else . + [$c] end)
+       end) as $carry
     | {
         "tests_ok": ($outcome == "ok"),
         "tests_output": $sections,
@@ -408,7 +418,7 @@ if [[ "$tier" == "round" ]]; then
         "tests_tier": env.ROUND_TIER,
         "baseline_report": env.ROUND_REPORT,
         "baseline_mode": env.ROUND_MODE,
-        "red_carry": $red,
+        "red_carry": $carry,
         "_next": (if $outcome == "infra_failure" then "end_failure"
           elif $outcome == "select_fault" then "select_fault"
           elif $outcome == "failed" then "fix_loop_gate" else "self_review" end)
