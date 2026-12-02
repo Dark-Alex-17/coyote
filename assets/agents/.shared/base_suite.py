@@ -90,7 +90,9 @@ def bash_program():
     """The first bash on PATH outside System32.
 
     Windows resolves a bare `bash` in System32 before PATH, and that bash is
-    the WSL launcher, not the Git Bash the gate scripts run under."""
+    the WSL launcher, not the Git Bash the gate scripts run under. Keep in
+    step with the copies in src/testing.rs and tests/{agent_gate_scripts,
+    review_lane_grounding,verify_tiers,coder_gate_pins}.rs."""
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         found = shutil.which("bash", path=directory) if directory else None
         if found and "system32" not in found.replace("\\", "/").lower().split("/"):

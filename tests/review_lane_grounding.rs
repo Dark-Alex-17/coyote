@@ -63,7 +63,8 @@ fn bash_program() -> Option<PathBuf> {
         .find(|path| is_outside_system32(path))
 }
 
-/// Twin of `is_outside_system32` in src/testing.rs; change both together.
+/// Keep in step with the System32 rule in .shared/base_suite.py, src/testing.rs
+/// and tests/{agent_gate_scripts,verify_tiers,coder_gate_pins}.rs.
 /// Splits on both separators because `Path::components` leaves a Windows
 /// path whole on unix, where this is unit-tested.
 fn is_outside_system32(path: &Path) -> bool {

@@ -50,6 +50,8 @@ struct Gate {
 }
 
 /// The first bash on PATH outside System32, whose bash is the WSL launcher.
+/// Keep in step with the System32 rule in .shared/base_suite.py, src/testing.rs
+/// and tests/{agent_gate_scripts,review_lane_grounding,verify_tiers}.rs.
 fn bash_program() -> Option<PathBuf> {
     which::which_all("bash").ok()?.find(|path| {
         !path
