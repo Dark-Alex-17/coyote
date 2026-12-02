@@ -31960,9 +31960,8 @@ print(json.dumps({
             eprintln!("skipping: python3 not available");
             return;
         }
-        // A parse fault dies before facts, so changed_files is empty — the
-        // fault verdict must still render as a full report, not the
-        // "No changes to review." stub.
+        // A parse fault dies before facts, so changed_files is empty. The
+        // parse reason must survive render.py's empty-diff backstop.
         let fault = run_code_reviewer_script(
             "parse_fault.py",
             &json!({"parse_failure": "LLM node failed: x"}),
@@ -31997,12 +31996,23 @@ print(json.dumps({
             }
         });
         let out = run_code_reviewer_script("render.py", &state);
+        let report = out["final_report"].as_str().unwrap();
         assert!(
-            out["final_report"]
-                .as_str()
-                .unwrap()
-                .contains("No changes to review."),
-            "an empty non-fault diff must keep the stub report: {out}"
+            !report.contains("No changes to review."),
+            "an empty diff must not render the stub: {report}"
+        );
+        let verdict_line = report
+            .lines()
+            .find(|l| l.starts_with("**Verdict: "))
+            .unwrap_or_else(|| panic!("no Verdict line: {report}"));
+        assert!(
+            !verdict_line.contains("MERGE-READY"),
+            "zero reviewed files must never render MERGE-READY: {report}"
+        );
+        assert!(
+            verdict_line.starts_with("**Verdict: NEEDS-HUMAN**")
+                && verdict_line.contains("PIPELINE-FAULT:"),
+            "an empty diff must render a PIPELINE-FAULT NEEDS-HUMAN verdict: {report}"
         );
     }
 
@@ -32062,8 +32072,7 @@ print(json.dumps({
         }
         // The verifier fault check is deliberately not gated on a non-empty
         // diff, and verdict.py carries the marker in attention rather than
-        // the reason — render.py must not swallow that verdict into the
-        // "No changes to review." stub.
+        // the reason, so render.py's empty-diff backstop must leave it alone.
         let fault = run_code_reviewer_script(
             "verdict.py",
             &json!({
@@ -32205,10 +32214,9 @@ print(json.dumps({
             eprintln!("skipping: python3 not available");
             return;
         }
-        // A crashed verdict gate on an EMPTY diff: render.py's stub bypass is
-        // anchored on the "PIPELINE-FAULT:" prefix, so the crash-guard verdict
-        // must carry it — otherwise the fail-closed NEEDS-HUMAN collapses into
-        // the "No changes to review." stub and never reaches the final report.
+        // A crashed verdict gate on an EMPTY diff: render.py's empty-diff
+        // backstop keeps a reason only when it carries the "PIPELINE-FAULT:"
+        // prefix, so without it the crash reason never reaches the report.
         let fault = run_code_reviewer_script(
             "verdict.py",
             &json!({"changed_files": [], "attention_flags": 42}),

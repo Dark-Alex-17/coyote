@@ -2195,7 +2195,7 @@ fn generated_marks_cannot_launder_a_change() {
 }
 
 /// A diff of generated files only is NEEDS-HUMAN with the files listed, never
-/// the "No changes to review." stub.
+/// a clean verdict over nothing reviewed.
 #[test]
 fn a_generated_only_diff_is_never_a_silent_pass() {
     if !python_available() {
@@ -2360,12 +2360,20 @@ fn binary_files_are_covered_and_a_binary_only_diff_needs_a_human() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "base"]);
     let base = git(&repo, &["rev-parse", "HEAD"]);
-    fs::write(repo.join("logo.png"), [0x89u8, b'P', b'N', b'G', 0, 0, 1, 2]).unwrap();
+    fs::write(
+        repo.join("logo.png"),
+        [0x89u8, b'P', b'N', b'G', 0, 0, 1, 2],
+    )
+    .unwrap();
     write(&repo.join("src/lib.rs"), "// changed\n");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "mixed"]);
     let mid = git(&repo, &["rev-parse", "HEAD"]);
-    fs::write(repo.join("logo.png"), [0x89u8, b'P', b'N', b'G', 0, 0, 3, 4]).unwrap();
+    fs::write(
+        repo.join("logo.png"),
+        [0x89u8, b'P', b'N', b'G', 0, 0, 3, 4],
+    )
+    .unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "binary"]);
 

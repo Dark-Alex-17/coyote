@@ -37,13 +37,21 @@ def main():
     changed = state.get("changed_files") or []
     rigor = one_line(state.get("resolved_rigor") or "production")
     generated = [g for g in (state.get("generated_files") or []) if isinstance(g, str)]
+    binary = [b for b in (state.get("binary_files") or []) if isinstance(b, str)]
 
     verdict = v.get("verdict", "NEEDS-HUMAN")
+    reason = one_line(v.get("reason", ""))
+    # facts.py routes an empty diff to a fault before verdict runs; this keeps
+    # any other path from rendering a clean verdict over zero reviewed files.
+    already_fault = "PIPELINE-FAULT:" in reason or "pipeline fault(s) recorded" in reason
+    if not changed and not generated and not binary and not already_fault:
+        verdict = "NEEDS-HUMAN"
+        reason = "PIPELINE-FAULT: no changed files reached the report; the review did not run"
     lines = [
         "# Code Review Summary",
         "",
         # CONTRACT: review-gauntlet/verdict_gate.py anchors on this wording
-        f"**Verdict: {verdict}** — {one_line(v.get('reason', ''))}",
+        f"**Verdict: {verdict}** — {reason}",
         "",
         "## Walkthrough",
         state.get("walkthrough") or "(no walkthrough provided)",
