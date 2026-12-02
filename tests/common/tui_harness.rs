@@ -1386,9 +1386,17 @@ pub fn read_repaint(pty: &mut Pty, from: usize, settle: Duration) {
 pub fn ctrl_l_frame(pty: &mut Pty) -> String {
     const CLEAR: &[u8] = b"\x1b[2J";
     const SYNC_END: &[u8] = b"\x1b[?2026l";
-    // Drained first so a clear still in flight from an earlier repaint
-    // lands before `at` and is not taken for this one.
-    pty.read_for(Duration::from_millis(50));
+    // Drained until a slice brings nothing, so a clear still in flight from
+    // an earlier repaint lands before `at` and is not taken for this one.
+    // The deadline caps the drain for a UI that never goes quiet.
+    let deadline = Instant::now() + PTY_DEADLINE;
+    loop {
+        let before = pty.raw().len();
+        pty.read_for(Duration::from_millis(20));
+        if pty.raw().len() == before || Instant::now() >= deadline {
+            break;
+        }
+    }
     let at = pty.raw().len();
     pty.send(b"\x0c").unwrap();
     let deadline = Instant::now() + PTY_DEADLINE;

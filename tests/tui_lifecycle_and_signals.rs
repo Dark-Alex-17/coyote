@@ -1783,14 +1783,34 @@ mod suspend_and_signals {
         pty.read_for(HOTKEY_GAP);
         let esc_at = pty.raw().len();
         pty.send(b"\x1b").unwrap();
-        pty.read_for(Duration::from_millis(1500));
+        // Polled until the UI has exited or a repaint shows the modal gone;
+        // keys typed while the modal is still up would answer it.
+        let deadline = Instant::now() + PTY_DEADLINE;
+        let exited = loop {
+            pty.read_for(Duration::from_millis(100));
+            if since(&pty, esc_at).contains("exit=") {
+                break true;
+            }
+            let frame = repainted_in_place(&mut pty);
+            if since(&pty, esc_at).contains("exit=") {
+                break true;
+            }
+            if !squeezed(&frame).contains("Esc=cancel") {
+                break false;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "after Esc the save modal neither closed nor exited:\n{}",
+                since(&pty, esc_at)
+            );
+        };
 
         let after_esc = since(&pty, esc_at);
         assert!(
             !after_esc.contains("panicked"),
             "Esc on the save modal panicked:\n{after_esc}"
         );
-        if after_esc.contains("exit=") {
+        if exited {
             // The cancelled confirm ended the session: that exit must be clean.
             let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
             assert_eq!(exit_code(&transcript), 0, "{transcript}");
