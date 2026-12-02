@@ -4,7 +4,8 @@
 # worktree tree written with the same floor and test command is reused as it
 # stands, green or red; on a miss (a record that decides nothing reads as one)
 # .shared/finalize_gate.sh runs fmt,
-# check, lint and the full suite there, each killed after DEADLINE_SECS, with
+# check, lint and the full suite there, all inside one BUDGET_SECS budget
+# counted from this script's start (the node timeout sits above it), with
 # the baseline_floor variable as its floor and the test_command variable (empty
 # for TEST_CMD, then detection) as its suite, and writes one. Prints
 # full_suite_record {status: green|red|unavailable|missing, tree, detail},
@@ -17,7 +18,7 @@
 # paths, since the lanes would then review files the author did not submit.
 set -uo pipefail
 
-DEADLINE_SECS=3300
+BUDGET_SECS=3300
 shared=$(cd "$(dirname "$0")/../../.shared" && pwd)
 
 if [[ -n "${GRAPH_STATE_FILE:-}" ]]; then
@@ -75,7 +76,11 @@ fi
 err_file=$(mktemp)
 trap 'rm -f "$err_file"' EXIT
 rc=0
-gate=$(TEST_TIMEOUT=$DEADLINE_SECS bash "$shared/finalize_gate.sh" "$project_dir" review-gauntlet "$floor" 2>"$err_file") || rc=$?
+left=$((BUDGET_SECS - SECONDS))
+if (( left < 1 )); then
+  emit missing "" "the finalize check spent its ${BUDGET_SECS} s budget before the finalize gate started"
+fi
+gate=$(FINALIZE_BUDGET_SECS=$left TEST_TIMEOUT=$left bash "$shared/finalize_gate.sh" "$project_dir" review-gauntlet "$floor" 2>"$err_file") || rc=$?
 if (( rc != 0 )) || ! jq -e '.status | strings' >/dev/null 2>&1 <<<"$gate"; then
   emit missing "" "the finalize gate failed (exit $rc): $(tail -c 300 "$err_file" | tr '\n' ' ')"
 fi

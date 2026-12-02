@@ -269,7 +269,7 @@ nodes:
   finalize_check:
     id: finalize_check
     type: script
-    description: Final tier only (signals routes here). Looks up the finalize record for the worktree tree signals recorded and, on a miss, runs .shared/finalize_gate.sh there (fmt, check, lint, then the full suite, each killed after 3300s, a red suite judged against the base at baseline_floor when one is set) to write one; records full_suite_record {status, tree, detail} for the verdict gate. If the node is killed, full_suite_record stays unset and the verdict gate blocks on a missing record.
+    description: Final tier only (signals routes here). Looks up the finalize record for the worktree tree signals recorded and, on a miss, runs .shared/finalize_gate.sh there (fmt, check, lint, then the full suite, all inside one 3300s budget that the base suite wait and run share, a red suite judged against the base at baseline_floor when one is set) to write one; records full_suite_record {status, tree, detail} for the verdict gate. The node timeout leaves 300s above that budget for the record lookup and write. If the node is killed anyway, full_suite_record stays unset and the verdict gate blocks on a missing record.
     script: scripts/finalize_check.sh
     timeout: 3600
     fallback: debris_lint

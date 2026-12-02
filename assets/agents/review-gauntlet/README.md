@@ -316,7 +316,9 @@ in the run's verification, and is forwarded to the adversary lane through
   (node timeout 3600s), which looks up the finalize record for that tree
   (`.shared/verify_record.py`) and reuses it as it stands, green or red. On a
   miss it runs `.shared/finalize_gate.sh` there (fmt, check, lint, then the
-  full suite under the build_lock prefix, each killed after 3300s), which writes the
+  full suite under the build_lock prefix, all inside one 3300s budget that
+  the base suite wait and run share; a step with nothing left is not started
+  and counts as timed out), which writes the
   record. A record that decides nothing (a step timed out, or the suite could
   not be judged) is a miss, and so is one that accepted pre-existing failures
   against another base than `baseline_floor`, and one the finalize gate did

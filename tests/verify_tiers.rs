@@ -32,7 +32,7 @@ const CACHE: &str = r#"{"type":"unknown","build":"","test":"","check":"","lint":
 
 /// Every variable the coder scripts read, cleared so the host's own run
 /// cannot leak into a pin.
-const CLEARED: [&str; 20] = [
+const CLEARED: [&str; 21] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -41,6 +41,7 @@ const CLEARED: [&str; 20] = [
     "BUILD_CMD",
     "TEST_CMD",
     "TEST_TIMEOUT",
+    "FINALIZE_BUDGET_SECS",
     "BUILD_TIMEOUT",
     "COYOTE_GATE_OUTPUT_MAX_BYTES",
     "COYOTE_IMPACT_FACTS_SECS",
@@ -2863,6 +2864,51 @@ fn finalize_gate_writes_no_record_that_decides_nothing() {
     assert_eq!(lines(&runs).len(), 1, "the undecided record was trusted");
 }
 
+/// FINALIZE_BUDGET_SECS bounds the whole gate: a step gets only what is left
+/// of it, a step with nothing left is not started, and the gate writes no
+/// record, so a caller's node timeout above the budget never kills it first.
+#[test]
+fn finalize_gate_fits_every_step_inside_one_budget() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-budget");
+    let dir = committed(&root.0);
+    detect_commands(&dir, "sleep 2", "");
+    let runs = root.0.join("suite-runs.txt");
+    let suite = format!("echo ran >> '{}'", runs.display());
+    let started = Instant::now();
+    let out = finalize(
+        &dir,
+        &[
+            ("BUILD_CMD", "sleep 120"),
+            ("TEST_CMD", &suite),
+            ("TEST_TIMEOUT", "600"),
+            ("FINALIZE_BUDGET_SECS", "5"),
+        ],
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(90),
+        "the gate ran past its budget: {elapsed:?}"
+    );
+    let check = item(&out, "check");
+    assert_eq!(str_field(check, "verdict"), "timed_out", "{out}");
+    assert!(
+        str_field(check, "note").contains("of the gate's 5 s budget"),
+        "{out}"
+    );
+    let test = item(&out, "test");
+    assert_eq!(str_field(test, "verdict"), "timed_out", "{out}");
+    assert_eq!(
+        str_field(test, "note"),
+        "not started: the gate's 5 s budget was spent",
+        "{out}"
+    );
+    assert!(!runs.exists(), "a step with no budget left ran");
+    assert_eq!(stored_records(&dir), 0, "a gate out of budget wrote a record");
+}
+
 const INFRA_LINE: &str = "gatewrap: infra-failure no capacity within 600s";
 
 /// A command that appends to `counter` on every run and, for its first
@@ -3862,7 +3908,15 @@ fn final_tier_gauntlet_runs_the_finalize_gate_once_and_blocks_without_a_green_re
         Some("{{verification_tier}}")
     );
     let script = fs::read_to_string(asset(FINALIZE_CHECK)).unwrap();
-    assert!(script.contains("DEADLINE_SECS=3300\n"), "{script}");
+    let budget: u64 = script
+        .lines()
+        .find_map(|l| l.strip_prefix("BUDGET_SECS="))
+        .and_then(|v| v.parse().ok())
+        .expect("finalize_check.sh must set BUDGET_SECS");
+    assert!(
+        node["timeout"].as_u64().unwrap() >= budget + 300,
+        "the finalize_check node timeout must sit at least 300 s above the {budget} s budget"
+    );
 }
 
 /// A finalize gate whose fmt step rewrites a reviewed file reports fmt red

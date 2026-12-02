@@ -5,7 +5,10 @@
 # command, check (BUILD_CMD, else the detected check or build), lint, then the
 # full test suite, each through the coder gates' run_gate (so under the
 # build_lock prefix) and killed after TEST_TIMEOUT seconds (default 1800, 0
-# for none). A red suite is compared with a base suite record so failures the
+# for none). With FINALIZE_BUDGET_SECS set, the whole gate, the base suite
+# wait and run included, fits in that many seconds: each step gets at most
+# what is left, and one with nothing left is not started and counts as timed
+# out. A red suite is compared with a base suite record so failures the
 # base already had are accepted. With FLOOR (the commit the run started from)
 # that is only the record at FLOOR, run there on demand when there is none.
 # Without, it is the record for HEAD or the nearest commit on its
@@ -52,6 +55,12 @@ if [[ ! "$deadline" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 deadline=$((10#$deadline))
+budget=${FINALIZE_BUDGET_SECS:-0}
+if [[ ! "$budget" =~ ^[0-9]+$ ]]; then
+  echo "finalize_gate.sh: FINALIZE_BUDGET_SECS must be a whole number of seconds, got \"$budget\"" >&2
+  exit 2
+fi
+budget_until=$(( $(date +%s) + 10#$budget ))
 top=$(gate_tree_root "$dir") || {
   echo "finalize_gate.sh: $dir is not inside a git work tree" >&2
   exit 2
@@ -87,16 +96,37 @@ add_result() {
 }
 
 # run_step runs command $1 and sets STEP_RC, STEP_SECS, STEP_TIMED_OUT and
-# STEP_INFRA_LINE.
+# STEP_INFRA_LINE, and STEP_LIMIT_NOTE to why a timed-out step stopped.
 run_step() {
-  local t0=$SECONDS
+  local t0=$SECONDS secs=$deadline left
   : >"$out_file"
   STEP_RC=0
-  run_gate_until_retrying "$dir" "$1" "$deadline" "$out_file" || STEP_RC=$?
+  STEP_LIMIT_NOTE="killed after ${deadline} s (TEST_TIMEOUT)"
+  if (( budget > 0 )); then
+    left=$(budget_left)
+    if (( left < 1 )); then
+      STEP_RC=124
+      STEP_SECS=0
+      STEP_TIMED_OUT=1
+      STEP_INFRA_LINE=''
+      STEP_LIMIT_NOTE="not started: the gate's ${budget} s budget was spent"
+      return
+    fi
+    if (( secs == 0 || left < secs )); then
+      secs=$left
+      STEP_LIMIT_NOTE="killed after ${secs} s, what was left of the gate's ${budget} s budget"
+    fi
+  fi
+  run_gate_until_retrying "$dir" "$1" "$secs" "$out_file" || STEP_RC=$?
   STEP_SECS=$((SECONDS - t0))
   STEP_TIMED_OUT=$GATE_TIMED_OUT
   STEP_INFRA_LINE=$GATE_INFRA_LINE
   STEP_INFRA_NOTE="INFRA FAILURE: $GATE_INFRA_LINE; the gate wrapper could not run it"
+}
+
+# budget_left prints the seconds left of FINALIZE_BUDGET_SECS.
+budget_left() {
+  echo $(( budget_until - $(date +%s) ))
 }
 
 # dirty_paths prints the repository-relative paths git status lists, one per
@@ -194,7 +224,7 @@ else
   fi
   note=${note:0:1500}
   if (( STEP_TIMED_OUT == 1 )); then
-    add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s${note:+; $note}"
+    add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE${note:+; $note}"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
     add_result fmt "$fmt_cmd" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE${note:+; $note}"
   elif (( STEP_RC == 0 )) && [[ -z "$floor_sha" ]] && (( ${#REWRITTEN[@]} > 0 )); then
@@ -220,7 +250,7 @@ for role in check lint; do
   fi
   run_step "$c"
   if (( STEP_TIMED_OUT == 1 )); then
-    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s"
+    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
     add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE"
   elif (( STEP_RC == 0 )); then
@@ -236,7 +266,7 @@ done
 # against, BASE_SHA and BASE_MODE; it fails with BASE_WHY set when there is
 # none.
 base_record() {
-  local found key code=0 json until
+  local found key code=0 json until secs=$deadline left
   BASE_MODE=none
   BASE_RECORD=''
   BASE_SHA=''
@@ -258,6 +288,9 @@ base_record() {
   else
     until=$(jq -r '.deadline // empty' <<<"$found")
     [[ -n "$until" ]] || until=$(($(date +%s) + (deadline > 0 ? deadline : 3600)))
+    if (( budget > 0 && budget_until < until )); then
+      until=$budget_until
+    fi
     json=$(python3 "$shared/base_suite.py" await --root "$dir" --key "$key" --until "$until" 2>/dev/null) || code=$?
     if (( code == 0 )); then
       BASE_MODE=background
@@ -271,9 +304,19 @@ base_record() {
     fi
     BASE_MODE="lazy (background job $(jq -r '(.state // "unknown") + ": " + (.error // "")' <<<"$json" 2>/dev/null))"
   fi
+  if (( budget > 0 )); then
+    left=$(budget_left)
+    if (( left < 1 )); then
+      BASE_WHY="no time was left of the gate's ${budget} s budget for the base run at ${BASE_SHA:0:7}"
+      return 1
+    fi
+    if (( secs == 0 || left < secs )); then
+      secs=$left
+    fi
+  fi
   code=0
   json=$(python3 "$shared/base_suite.py" run --root "$dir" --base "$BASE_SHA" --cmd "$test_cmd" \
-    --timeout "$deadline" 2>/dev/null) || code=$?
+    --timeout "$secs" 2>/dev/null) || code=$?
   if (( code != 0 )); then
     BASE_WHY="the full base run at ${BASE_SHA:0:7} failed: $(jq -r '.error // "no record"' <<<"$json" 2>/dev/null)"
     return 1
@@ -290,7 +333,7 @@ if [[ -z "$test_cmd" ]]; then
 else
   run_step "$test_cmd"
   if (( STEP_TIMED_OUT == 1 )); then
-    add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" timed_out "killed after ${deadline} s (TEST_TIMEOUT)"
+    add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
     add_result test "$test_cmd" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE"
   elif (( STEP_RC == 0 )); then
