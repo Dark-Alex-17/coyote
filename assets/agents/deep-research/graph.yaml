@@ -99,6 +99,7 @@ nodes:
       without each other's context).
     prompt: 'Research topic: {{topic}}'
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -207,6 +208,7 @@ nodes:
       {{findings}}
     tools:
       - classify_source
+    can_spawn_agents: false
     max_iterations: 15
     max_attempts: 2
     state_updates:
@@ -258,6 +260,7 @@ nodes:
       Source credibility assessment:
       {{source_assessment}}
     tools: []
+    can_spawn_agents: false
     max_attempts: 2
     state_updates:
       critique: '{{output}}'

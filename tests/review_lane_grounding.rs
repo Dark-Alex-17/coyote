@@ -18,6 +18,10 @@
 //! - code-reviewer's anchor gate marks findings that do not point at a change
 //!   of this diff and keeps them whole, a severity with no icon keeps its
 //!   stated level, and facts.py keeps generated files out of review;
+//! - code-reviewer's facts.py faults a diff that resolves to no changed files
+//!   and a caller file list its own resolution does not cover, and the
+//!   gauntlet's code-review lane passes its resolved diff and file list on
+//!   fixed prompt lines;
 //! - the gauntlet reads every adversary complaint whole, whatever line
 //!   boundaries its model-written fields carry;
 //! - the synthesis wording keeps prior-art notes as context and anchors
@@ -2216,6 +2220,240 @@ fn a_generated_only_diff_is_never_a_silent_pass() {
     assert!(
         report.contains("## Generated, not reviewed") && report.contains("gen/go/v1/service.pb.go"),
         "{report}"
+    );
+}
+
+/// A diff that resolves to no changed files is a pipeline fault naming the
+/// diff: facts jumps straight to the verdict, the report is a full
+/// NEEDS-HUMAN report and the gauntlet blocks the lane as degraded.
+#[test]
+fn an_empty_diff_is_a_pipeline_fault_never_a_silent_pass() {
+    if !python_available() || !tools_available() {
+        return;
+    }
+    let dir = temp_dir("empty-diff");
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    write(&repo.join("src/lib.rs"), "// base\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let mut state = json!({
+        "project_dir_in": s(&repo),
+        "diff_spec": "worktree",
+        "changed_files": [],
+        "generated_files": [],
+        "domain_reports": [],
+        "findings": []
+    });
+    let f = run_script("code-reviewer/scripts/facts.py", &state);
+    let fault =
+        "PIPELINE-FAULT: the diff worktree resolved to no changed files; the review did not run";
+    assert_eq!(f["facts_fault"], fault, "{f}");
+    assert_eq!(f["_next"], "verdict", "{f}");
+    merge_into(&mut state, &f);
+    let (verdict, report, gauntlet) = review_round(state);
+    assert_eq!(verdict["verdict"], "NEEDS-HUMAN", "{verdict}");
+    assert!(
+        verdict["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("pipeline fault(s) recorded"),
+        "{verdict}"
+    );
+    assert_eq!(verdict["attention"][0], fault, "{verdict}");
+    assert!(report.contains(&format!("- {fault}")), "{report}");
+    assert!(!report.contains("No changes to review."), "{report}");
+    assert!(
+        code_review_row(&gauntlet)
+            .starts_with("| code-review | BLOCKED | PIPELINE-FAULT (degraded lane"),
+        "{gauntlet}"
+    );
+    assert_eq!(gauntlet["gauntlet_verdict"], "BLOCKED", "{gauntlet}");
+}
+
+fn lane_prompt(spec: &str, files: Value) -> String {
+    format!("Review the changes.\n\nResolved diff: {spec}\nChanged files: {files}\n")
+}
+
+/// The caller's resolved file list is checked against the review's own
+/// resolution. A caller file the review does not cover, as a reviewed or a
+/// generated file, is a pipeline fault naming both lists, also when the
+/// review resolved nothing, and the gauntlet blocks the lane as degraded.
+/// The caller's resolved diff wins over the spec the parse step extracted.
+#[test]
+fn a_caller_file_list_the_review_does_not_cover_is_a_pipeline_fault() {
+    if !python_available() || !tools_available() {
+        return;
+    }
+    let pr = pr_repo();
+    let facts_for = |prompt: String| {
+        run_script(
+            "code-reviewer/scripts/facts.py",
+            &json!({"project_dir_in": s(&pr.repo), "diff_spec": "worktree", "initial_prompt": prompt}),
+        )
+    };
+
+    let covered = facts_for(lane_prompt(
+        &pr.base,
+        json!(["internal/plan.go", "api/client.ts"]),
+    ));
+    assert_eq!(
+        covered["changed_files"],
+        json!(["internal/plan.go"]),
+        "{covered}"
+    );
+    assert!(
+        covered.get("facts_fault").is_none() && covered.get("_next").is_none(),
+        "{covered}"
+    );
+
+    let extra = facts_for(lane_prompt(
+        &pr.base,
+        json!(["internal/plan.go", "internal/gone.go"]),
+    ));
+    let fault = extra["facts_fault"].as_str().unwrap_or_default();
+    assert!(
+        fault.starts_with("PIPELINE-FAULT: the caller listed 2 changed file(s)")
+            && fault.contains("not covered here: internal/gone.go;")
+            && fault.contains("internal/plan.go")
+            && fault.ends_with("the review did not run"),
+        "{extra}"
+    );
+    assert_eq!(extra["_next"], "verdict", "{extra}");
+    assert_eq!(extra["changed_files"], json!([]), "{extra}");
+    let mut state = json!({"domain_reports": [], "findings": []});
+    merge_into(&mut state, &extra);
+    let (verdict, report, gauntlet) = review_round(state);
+    assert_eq!(verdict["verdict"], "NEEDS-HUMAN", "{verdict}");
+    assert!(report.contains(&format!("- {fault}")), "{report}");
+    assert!(
+        code_review_row(&gauntlet)
+            .starts_with("| code-review | BLOCKED | PIPELINE-FAULT (degraded lane"),
+        "{gauntlet}"
+    );
+    assert_eq!(gauntlet["gauntlet_verdict"], "BLOCKED", "{gauntlet}");
+
+    let nothing = facts_for(lane_prompt("worktree", json!(["internal/plan.go"])));
+    let fault = nothing["facts_fault"].as_str().unwrap_or_default();
+    assert!(
+        fault.starts_with("PIPELINE-FAULT: the caller listed 1 changed file(s) (internal/plan.go)")
+            && fault.contains("resolved to 0 here (none)"),
+        "{nothing}"
+    );
+    assert_eq!(nothing["_next"], "verdict", "{nothing}");
+}
+
+/// A binary file in the caller's list is covered: the review skips it but it
+/// is part of the diff. A diff of binary files only skips the review and is
+/// NEEDS-HUMAN, neither a pass nor an empty-diff fault.
+#[test]
+fn binary_files_are_covered_and_a_binary_only_diff_needs_a_human() {
+    if !python_available() || !tools_available() {
+        return;
+    }
+    let dir = temp_dir("binary-diff");
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    write(&repo.join("src/lib.rs"), "// base\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("logo.png"), [0x89u8, b'P', b'N', b'G', 0, 0, 1, 2]).unwrap();
+    write(&repo.join("src/lib.rs"), "// changed\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "mixed"]);
+    let mid = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("logo.png"), [0x89u8, b'P', b'N', b'G', 0, 0, 3, 4]).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "binary"]);
+
+    let mixed = run_script(
+        "code-reviewer/scripts/facts.py",
+        &json!({
+            "project_dir_in": s(&repo),
+            "initial_prompt": lane_prompt(&format!("{base}..{mid}"), json!(["logo.png", "src/lib.rs"]))
+        }),
+    );
+    assert!(
+        mixed.get("facts_fault").is_none() && mixed.get("_next").is_none(),
+        "{mixed}"
+    );
+    assert_eq!(mixed["changed_files"], json!(["src/lib.rs"]), "{mixed}");
+
+    let mut state = json!({
+        "project_dir_in": s(&repo),
+        "diff_spec": "worktree",
+        "initial_prompt": lane_prompt(&mid, json!(["logo.png"])),
+        "changed_files": [],
+        "generated_files": [],
+        "domain_reports": [],
+        "findings": []
+    });
+    let f = run_script("code-reviewer/scripts/facts.py", &state);
+    assert!(f.get("facts_fault").is_none(), "{f}");
+    assert_eq!(f["binary_files"], json!(["logo.png"]), "{f}");
+    assert_eq!(f["changed_files"], json!([]), "{f}");
+    assert_eq!(f["_next"], "verdict", "{f}");
+    merge_into(&mut state, &f);
+    let (verdict, report, _) = review_round(state);
+    assert_eq!(verdict["verdict"], "NEEDS-HUMAN", "{verdict}");
+    assert!(
+        verdict["reason"]
+            .as_str()
+            .unwrap()
+            .contains("1 binary file(s) changed, none reviewed"),
+        "{verdict}"
+    );
+    assert!(!report.contains("PIPELINE-FAULT"), "{report}");
+}
+
+/// The code-review lane prompt carries the gauntlet's resolved diff and file
+/// list on fixed lines, and code-reviewer's facts stage reads them back as a
+/// covered set, renamed paths and paths git quotes included.
+#[test]
+fn the_code_review_lane_hands_its_resolved_file_list_to_facts() {
+    if !python_available() || !tools_available() {
+        return;
+    }
+    let (_dir, repo, base) = awkward_repo();
+    let signals = run_script(
+        "review-gauntlet/scripts/signals.py",
+        &json!({"project_dir": s(&repo), "diff_spec": base}),
+    );
+    assert!(
+        signals["changed_files"].as_array().unwrap().len() >= 4,
+        "{signals}"
+    );
+    let doc = agent_doc("review-gauntlet/graph.yaml");
+    let template = doc["nodes"]["run_code_review"]["prompt"].as_str().unwrap();
+    for line in [
+        "Resolved diff: {{diff_spec_resolved}}",
+        "Changed files: {{changed_files}}",
+    ] {
+        assert!(
+            template.lines().any(|l| l.trim() == line),
+            "the lane prompt lacks `{line}`: {template}"
+        );
+    }
+    let prompt = template
+        .replace(
+            "{{diff_spec_resolved}}",
+            signals["diff_spec_resolved"].as_str().unwrap(),
+        )
+        .replace("{{changed_files}}", &signals["changed_files"].to_string());
+    let f = run_script(
+        "code-reviewer/scripts/facts.py",
+        &json!({"project_dir_in": s(&repo), "diff_spec": "worktree", "initial_prompt": prompt}),
+    );
+    assert!(f.get("facts_fault").is_none(), "{f}");
+    assert!(
+        f["changed_files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("src/new_name.go")),
+        "{f}"
     );
 }
 

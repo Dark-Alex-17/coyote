@@ -191,6 +191,7 @@ nodes:
 
       {{initial_prompt}}
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -435,6 +436,7 @@ nodes:
       - fs_cat
       - fs_grep
       - ast_grep
+    can_spawn_agents: false
     max_iterations: 30
     max_attempts: 2
     state_updates:
@@ -547,6 +549,7 @@ nodes:
       - fs_cat
       - fs_grep
       - ast_grep
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:

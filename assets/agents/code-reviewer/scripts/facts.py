@@ -6,7 +6,9 @@ plan frontmatter → detected default), the conventions pointer, review-miss
 ledger matches, the repo-history sweep (fix/revert clusters, bounded gh
 PR-comment pull), and the deterministic verdict-trigger signals. Pure
 git/gh/filesystem — no LLM. Failures degrade into `facts_note`; they never
-sink the review.
+sink the review. The exception is a diff that resolves to no changed files,
+or does not cover the file list the caller resolved: that is a `facts_fault`
+and the graph jumps straight to the verdict.
 """
 
 import glob
@@ -130,8 +132,23 @@ def scrubbed_env():
 
 
 # --- diff resolution (get_diff semantics) -----------------------------------
+# A caller that already resolved the diff (the review gauntlet) passes it on
+# fixed prompt lines. Its spec wins over the one the parse step extracted, and
+# its file list is checked against this resolution below.
+prompt = state.get("initial_prompt") if isinstance(state.get("initial_prompt"), str) else ""
+caller_files = []
+if m := re.search(r"^[ \t]*Resolved diff:[ \t]*(\S+)[ \t]*$", prompt, re.M):
+    spec = m.group(1)
+if m := re.search(r"^[ \t]*Changed files:[ \t]*(\[.*\])[ \t]*$", prompt, re.M):
+    try:
+        listed = json.loads(m.group(1))
+        # the gauntlet's git quotes paths; this resolution reads them verbatim
+        caller_files = [unquote_path(p.strip()) for p in listed if isinstance(p, str) and p.strip()]
+    except ValueError:
+        notes.append("the caller's Changed files line is not a JSON list; not cross-checked")
 resolved = spec
 files = []
+binary = []
 try:
     if spec.startswith("-"):
         raise ValueError(
@@ -162,6 +179,7 @@ try:
             added, deleted, path = parts
             if added == "-" and deleted == "-":
                 notes.append(f"binary file skipped: {path}")
+                binary.append(unquote_path(path.strip()))
                 continue
             files.append(unquote_path(path.strip()))
 except Exception as e:  # noqa: BLE001
@@ -294,9 +312,55 @@ if generated:
     files = [f for f in files if f not in set(generated)]
     notes.append(f"{len(generated)} generated file(s) excluded from review")
 
+
+def listing(paths, limit=10):
+    shown = ", ".join(paths[:limit])
+    if len(paths) > limit:
+        shown += f", and {len(paths) - limit} more"
+    return shown or "none"
+
+
+# A review of a different file set than the caller resolved, or of no files at
+# all, never runs: the fault jumps straight to the verdict, which counts it.
+# Binary files are skipped here but still part of the diff, so they count as
+# covered.
+named = spec if resolved == spec else f"{spec} ({resolved})"
+covered = files + generated + binary
+uncovered = [f for f in caller_files if f not in set(covered)]
+fault = ""
+if uncovered:
+    fault = (
+        f"PIPELINE-FAULT: the caller listed {len(caller_files)} changed file(s) "
+        f"({listing(caller_files)}) but the diff {named} resolved to {len(covered)} here "
+        f"({listing(covered)}); not covered here: {listing(uncovered)}; the review did not run"
+    )
+elif not covered:
+    fault = f"PIPELINE-FAULT: the diff {named} resolved to no changed files; the review did not run"
+if fault:
+    out["facts_fault"] = fault
+# A diff of only generated or binary files has nothing to group or review; the
+# verdict reports it as NEEDS-HUMAN without a fault.
+if fault or not files:
+    out.update(
+        {
+            "_next": "verdict",
+            "resolved_diff_spec": resolved,
+            "generated_files": generated,
+            "generated_notes": generated_notes,
+            "binary_files": binary,
+            "changed_files": [],
+            "file_count": 0,
+        }
+    )
+    if notes:
+        out["facts_note"] = "; ".join(notes)[:800]
+    print(json.dumps(out))
+    sys.exit(0)
+
 out["generated_notes"] = generated_notes
 out["resolved_diff_spec"] = resolved
 out["generated_files"] = generated
+out["binary_files"] = binary
 out["changed_files"] = files[:300]
 out["file_count"] = len(files)
 if len(files) > 300:

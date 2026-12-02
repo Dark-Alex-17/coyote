@@ -72,9 +72,11 @@ initial_state:
   resolved_diff_spec: ''
   changed_files: []
   generated_files: []
+  binary_files: []
   generated_notes: []
   file_count: 0
   facts_note: ''
+  facts_fault: ''
   conventions: ''
   ledger_matches: ''
   history_notes: ''
@@ -141,6 +143,7 @@ nodes:
 
       {{initial_prompt}}
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -178,6 +181,9 @@ nodes:
     description: Deterministic facts — diff resolution, changed files, quality-bar resolution (passed → plan frontmatter → detected), conventions pointer, review-miss ledger matches, repo-history sweep, verdict-trigger signals. Pure git/gh/filesystem; no LLM.
     script: scripts/facts.py
     timeout: 240
+    # facts.py jumps straight to verdict when the diff resolves to no files,
+    # only to generated or binary files, or does not cover the caller's
+    # Changed files list.
     next: linters
 
   linters:
@@ -220,6 +226,7 @@ nodes:
 
       Change intent: {{intent}}
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -545,6 +552,7 @@ nodes:
         placement_notes:
           type: string
       required: [walkthrough, changes_rows, findings, cross_file, operational_history, org_context_section, attention_flags, placement_notes]
+    can_spawn_agents: false
     max_iterations: 6
     max_attempts: 2
     state_updates:

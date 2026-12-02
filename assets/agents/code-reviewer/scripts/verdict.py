@@ -15,9 +15,11 @@ The model that wrote the findings never grades its own homework:
 Fail-closed: any PIPELINE-FAULT recorded upstream (dead domain lane, dead
 verifier, verifier verdicts carrying a PIPELINE-FAULT note or the
 `pipeline-fault` sentinel id, dead synthesis, missing domain reports)
-forces NEEDS-HUMAN. Only a verifier refutation (FALSE) removes a finding: a
-🔴/🟡 finding whose verification did not complete keeps its stated severity
-and its rigor section, is counted, and carries an unverified note. Two cases:
+forces NEEDS-HUMAN, and so does facts.py's fault for a diff that resolved to
+no changed files or not to the caller's. Only a verifier refutation (FALSE)
+removes a finding: a 🔴/🟡 finding whose verification did not complete keeps
+its stated severity and its rigor section, is counted, and carries an
+unverified note. Two cases:
   - verification failed as a whole (the verifier died, or verified nothing):
     the reason opens with `review incomplete:` and the review gauntlet names
     the lane as an incomplete review;
@@ -211,6 +213,9 @@ def main():
     faults = []
     changed = state.get("changed_files") or []
     reports = state.get("domain_reports") or []
+    facts_fault = state.get("facts_fault")
+    if isinstance(facts_fault, str) and facts_fault.startswith("PIPELINE-FAULT:"):
+        faults.append(facts_fault.strip().replace("\n", " "))
     faulted = sum(
         1 for r in reports if isinstance(r, str) and r.lstrip().startswith("> ⚠️ PIPELINE-FAULT:")
     )
@@ -348,9 +353,11 @@ def main():
         reasons.append(f"{len(soft_fv)} finding(s) unverified (verifier branch fault)")
     generated = [g for g in (state.get("generated_files") or []) if isinstance(g, str)]
     if generated and not changed:
-        # A diff of generated files only is a review of nothing: never the
-        # "No changes to review." stub, never MERGE-READY.
+        # A diff of generated files only is a review of nothing, never MERGE-READY.
         reasons.append(f"{len(generated)} generated file(s) changed, none reviewed")
+    binary = [b for b in (state.get("binary_files") or []) if isinstance(b, str)]
+    if binary and not changed:
+        reasons.append(f"{len(binary)} binary file(s) changed, none reviewed")
     if coverage_notes:
         reasons.append(f"{total_files - len(changed)} changed file(s) not reviewed (file cap)")
     if has_triggers:
@@ -386,10 +393,8 @@ except Exception as e:  # noqa: BLE001 — never crash into a silent verdict
             {
                 "verdict_out": {
                     "verdict": "NEEDS-HUMAN",
-                    # PIPELINE-FAULT prefix is load-bearing: render.py's
-                    # empty-diff stub bypass anchors on it — without it a
-                    # crashed gate on an empty diff collapses into the
-                    # "No changes to review." stub.
+                    # CONTRACT: review-gauntlet/verdict_gate.py reads this
+                    # prefix on the Verdict line as a degraded lane.
                     "reason": f"PIPELINE-FAULT: verdict computation error: {e} — human review required",
                     "counts": {}, "deferred_count": 0, "dropped_count": 0,
                     "dropped_titles": [], "attention": [f"PIPELINE-FAULT: verdict script error: {e}"],

@@ -16,7 +16,8 @@ re-reads, no judgment. The gate's hard rules:
   - a code-review lane whose OWN verdict line records a pipeline fault
     (code-reviewer's verdict.py / render.py degraded-run wording) blocks —
     the nested graph completed, but with a dead domain lane, verifier, or
-    synthesis behind it, so its critical count is not trustworthy;
+    synthesis behind it, so its critical count is not trustworthy; facts.py's
+    empty-diff and caller-list faults land here the same way;
   - an adversary lane whose OWN header line (the line directly under its
     sentinel) records a degraded run — a pipeline fault, died criterion
     checks, or its verdict script's crash stub — blocks as a PIPELINE-FAULT,

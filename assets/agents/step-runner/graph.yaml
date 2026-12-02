@@ -212,6 +212,7 @@ nodes:
       - fs_cat
       - fs_ls
       - execute_command
+    can_spawn_agents: false
     max_iterations: 20
     output_schema:
       type: object
@@ -481,6 +482,7 @@ nodes:
       - fs_ls
       - fs_patch
       - execute_command
+    can_spawn_agents: false
     max_iterations: 20
     output_schema:
       type: object
@@ -656,6 +658,7 @@ nodes:
       - fs_ls
       - fs_write
       - fs_patch
+    can_spawn_agents: false
     max_iterations: 15
     output_schema:
       type: object

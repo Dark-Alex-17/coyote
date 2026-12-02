@@ -56,6 +56,9 @@ those rules are *structure*:
   recipe exists. The `select_lanes` LLM can only **widen** the set — a false
   flag never removes a rule-selected lane. `forced_lanes` from the caller
   override everything exactly.
+- **The code-review lane reviews the diff `signals.py` resolved**: its prompt
+  carries `Resolved diff:` and `Changed files:` lines, and code-reviewer
+  faults (a degraded lane) when its own resolution does not cover that list.
 - **Conditional lanes without dynamic routing**: each lane is a `map` node
   over a 0-or-1-item list — an empty list means the map runs zero branches
   (map-over-nothing), which *is* the skip mechanism. All four maps join at

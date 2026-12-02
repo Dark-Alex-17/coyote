@@ -36,18 +36,7 @@ def main():
     counts = v.get("counts") or {}
     changed = state.get("changed_files") or []
     rigor = one_line(state.get("resolved_rigor") or "production")
-
-    # A fault can leave changed_files empty (a parse fault dies before the
-    # diff is resolved; a verifier fault fires even on an empty diff) — a
-    # fault-degraded verdict must still render as a full report. parse_fault
-    # puts the marker in the reason; verdict.py prepends it to attention.
-    faulted = str(v.get("reason") or "").startswith("PIPELINE-FAULT:") or any(
-        isinstance(a, str) and a.startswith("PIPELINE-FAULT:") for a in v.get("attention") or []
-    )
     generated = [g for g in (state.get("generated_files") or []) if isinstance(g, str)]
-    if not changed and not faulted and not generated:
-        print(json.dumps({"final_report": "# Code Review Summary\n\nNo changes to review."}))
-        return
 
     verdict = v.get("verdict", "NEEDS-HUMAN")
     lines = [

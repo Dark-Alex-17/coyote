@@ -220,6 +220,7 @@ nodes:
 
       {{initial_prompt}}
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -357,6 +358,7 @@ nodes:
       - probe recipe present: {{probe_context}}
       - extra: {{extra_context}}
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -454,6 +456,9 @@ nodes:
     prompt: |
       Review the code changes in {{project_dir}} (diff: {{diff_spec}}) as an
       independent post-implementation review.
+
+      Resolved diff: {{diff_spec_resolved}}
+      Changed files: {{changed_files}}
 
       Quality bar: rigor={{rigor}}.
 

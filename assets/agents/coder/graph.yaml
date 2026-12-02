@@ -219,6 +219,7 @@ nodes:
       ## New request from the orchestrator
       {{initial_prompt}}
     tools: [ast_grep, fs_cat, fs_ls, fs_grep, fs_glob]
+    can_spawn_agents: false
     max_iterations: 60
     timeout: 1200
     max_attempts: 2
@@ -526,6 +527,7 @@ nodes:
       - fs_patch
       - execute_command
       - user__select
+    can_spawn_agents: false
     max_iterations: 200
     timeout: 1800
     state_updates:
@@ -589,6 +591,7 @@ nodes:
       ## Facts about the change
       {{impact_facts}}
     tools: [fs_cat, fs_ls, fs_grep, fs_glob, ast_grep]
+    can_spawn_agents: false
     max_iterations: 30
     timeout: 600
     max_attempts: 2
@@ -728,6 +731,7 @@ nodes:
       - fs_cat
       - fs_ls
       - execute_command
+    can_spawn_agents: false
     max_iterations: 40
     timeout: 1200
     output_schema:
