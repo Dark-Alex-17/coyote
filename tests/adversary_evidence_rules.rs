@@ -376,7 +376,11 @@ fn the_baseline_comparison_skips_a_system32_bash_that_leads_path() {
     let repo = dir.0.join("repo");
     fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q"]);
-    fs::write(repo.join("old.sh"), "echo 'FAILED: known breakage'\nexit 1\n").unwrap();
+    fs::write(
+        repo.join("old.sh"),
+        "echo 'FAILED: known breakage'\nexit 1\n",
+    )
+    .unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "base"]);
     let base = git(&repo, &["rev-parse", "HEAD"]);
