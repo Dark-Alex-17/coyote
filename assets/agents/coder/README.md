@@ -56,6 +56,7 @@ flowchart TD
     verify_tests{"verify_tests<br/>script"}
     verify_tests -->|pass| self_review
     verify_tests -->|fail| fix_loop_gate
+    verify_tests -->|"selected command ran no test"| select_fault
     verify_tests -->|"timed out, 1st time"| verify_build
     verify_tests -->|"timed out again or infra failure"| end_failure
     verify_tests -. "script crashed" .-> fix_loop_gate
@@ -293,6 +294,12 @@ the untouched tree and the whole test command every lap.
   re-run at the base instead (`Baseline mode: lazy (background job killed:
   ...)`). A base still running at the deadline leaves the failures
   unclassified, which is red. An empty selection reports `Tests: NOT RUN`.
+  A selected command other than the full test command that exits non-zero
+  with no sign of a test having run (no test id or failure total the gate
+  can read, no target killed by a signal) is a selection fault, not a red
+  lap: the lap stops, no fix attempt is spent, and `select_fault` runs the
+  full test command instead. If that fails too, it is judged as an ordinary
+  red run.
 - Each lap writes a round verification record for the worktree tree under
   `$(git rev-parse --git-common-dir)/coyote-verification/` (see below), and
   the report always ends with `Baseline mode: <mode>`: `background`,

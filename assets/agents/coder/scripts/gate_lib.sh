@@ -202,7 +202,8 @@ gate_cargo_stopped_early() {
 # gate_scan_tests reads test output file `file` for the unittest, pytest,
 # cargo, go, jest and vitest formats. With mode `failing` it prints the ids
 # of the failing tests, with `passing` those shown passing, and with `reason`
-# why the failures cannot be identified (nothing when they can). The
+# why the failures cannot be identified (nothing when they can). Mode
+# `evidence` prints `ran` when any test id or failure total was read. The
 # failures are unidentified when no id was read, or when the runner's own
 # failure total exceeds the ids read: some failures were printed in a form
 # this does not parse, and `failing` then prints nothing. Cargo ids carry
@@ -333,6 +334,9 @@ gate_scan_tests() {
         else if (expected > nfail) print "the runner reported " expected " failures but only " nfail " ids were parsed"
       } else if (mode == "failing") {
         if (expected <= nfail) for (id in failed) print id
+      } else if (mode == "evidence") {
+        if (nfail > 0 || expected > 0) print "ran"
+        for (id in passed) { print "ran"; break }
       } else {
         for (id in passed) if (!(id in failed)) print id
       }
@@ -354,6 +358,17 @@ gate_failing_tests() {
 # file `file` shows passing, in the id forms gate_failing_tests uses.
 gate_passing_tests() {
   gate_scan_tests passing "$1"
+}
+
+# gate_ran_no_test succeeds when test output file `file` shows no sign that
+# any test ran: no test id or failure total gate_scan_tests can read, no
+# target killed by a signal and no cargo stop at a failing target. Output in
+# a format gate_scan_tests does not read also passes, so callers confirm
+# with another run before acting on it.
+gate_ran_no_test() {
+  gate_killed_by_signal "$1" && return 1
+  gate_cargo_stopped_early "$1" && return 1
+  [[ -z $(gate_scan_tests evidence "$1") ]]
 }
 
 # gate_unidentified_reason prints why the failures in test output file

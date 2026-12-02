@@ -56,6 +56,7 @@ if [[ "$tier" == "round" ]]; then
   budget=$deadline
   (( budget > 0 )) || budget=3300
   ROUND_FULL=$(gate_test_command "$project_dir")
+  round_full=${ROUND_FULL%"${ROUND_FULL##*[![:space:]]}"}
   export ROUND_FULL
   selection=$(printf '%s' "$state" | jq -c '
     (env.ROUND_FULL | sub("\\s+\\z"; "")) as $full
@@ -222,6 +223,7 @@ if [[ "$tier" == "round" ]]; then
   fail_rc=0
   accepted_rc=''
   timed_cmd=''
+  fault_cmd=''
   infra_cmd=''
   infra_line=''
   targeted_labels=()
@@ -276,6 +278,16 @@ if [[ "$tier" == "round" ]]; then
           note="INFRA FAILURE: $GATE_INFRA_LINE; the gate wrapper could not run it, so it produced no verdict"
         elif (( rc == 0 )); then
           verdict=green
+        elif [[ -n "$round_full" && "$raw" != "$round_full" ]] && gate_ran_no_test "$out_file"; then
+          # A selected command that fails before any test runs (a target the
+          # package does not have) says nothing about the code. The lap stops
+          # without counting red, and select_fault runs the full test
+          # command, whose own failure is an ordinary red lap.
+          outcome=select_fault
+          fault_cmd=$raw
+          fail_rc=$rc
+          verdict=select_fault
+          note="SELECTION FAULT: it exited without running any test, so this lap is not counted red; the full test command runs instead"
         else
           round_classify "$c" "$rc" "$out_file"
           verdict=$CLASS_VERDICT
@@ -370,7 +382,7 @@ if [[ "$tier" == "round" ]]; then
   ROUND_REPORT=$(printf '\n%s' "${report_lines[@]}")
   ROUND_ACCEPTED=$(printf '%s\n' ${accepted[@]+"${accepted[@]}"})
   export ROUND_TIER ROUND_REPORT ROUND_ACCEPTED ROUND_RECORD="$record_line" ROUND_TIMED_CMD="$timed_cmd" ROUND_MODE="$mode_now"
-  export ROUND_INFRA_CMD="$infra_cmd" ROUND_INFRA_LINE="$infra_line"
+  export ROUND_INFRA_CMD="$infra_cmd" ROUND_INFRA_LINE="$infra_line" ROUND_FAULT_CMD="$fault_cmd"
   timeout_route=$(gate_timeout_route "$state")
   printf '%s\n' "$record_line" >>"$sections_file"
   jq -nc \
@@ -387,6 +399,7 @@ if [[ "$tier" == "round" ]]; then
         "tests_verdict": (
           if $outcome == "timed_out" then "TIMED OUT after " + env.GATE_DEADLINE + " s"
           elif $outcome == "infra_failure" then "INFRA FAILURE: " + env.ROUND_INFRA_LINE
+          elif $outcome == "select_fault" then "SELECTION FAULT: `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without running any test"
           elif $outcome == "failed" then "failed (exit \($fail_rc))"
           elif ($accepted | length) > 0 then
             "red, matches the pre-run baseline (exit \($accepted_rc)); accepted pre-existing failures: " + ($accepted | join(", "))
@@ -397,6 +410,7 @@ if [[ "$tier" == "round" ]]; then
         "baseline_mode": env.ROUND_MODE,
         "red_carry": $red,
         "_next": (if $outcome == "infra_failure" then "end_failure"
+          elif $outcome == "select_fault" then "select_fault"
           elif $outcome == "failed" then "fix_loop_gate" else "self_review" end)
       }
     + (if $outcome == "timed_out" then
@@ -404,6 +418,8 @@ if [[ "$tier" == "round" ]]; then
         + $route
       elif $outcome == "infra_failure" then
         {"gate_error": ("verify_tests INFRA FAILURE on `" + env.ROUND_INFRA_CMD + "`: " + env.ROUND_INFRA_LINE + ". This is not a red run; the gate wrapper could not run it.")}
+      elif $outcome == "select_fault" then
+        {"last_script_error": ("script '"'"'verify_tests'"'"' found a selection fault: `" + env.ROUND_FAULT_CMD + "` exited \($fail_rc) without running any test")}
       else {} end)'
   exit 0
 fi

@@ -692,7 +692,7 @@ fn round_narrow_command_passes_only_on_identified_base_failures() {
         "{out}"
     );
 
-    let unidentified = "echo boom; exit 101";
+    let unidentified = "printf 'boom\\n=== 1 failed in 0.10s ===\\n'; exit 101";
     let out = run_script(
         VERIFY_TESTS,
         &dir,
@@ -757,6 +757,68 @@ fn select_fault_runs_the_full_suite_and_says_why() {
         "{out}"
     );
     assert_eq!(out["tests_ok"], Value::Bool(true), "{out}");
+}
+
+/// A selected command that fails before running any test (here a target
+/// the package does not have) is a selection fault, not a red lap: the lap
+/// stops, nothing is carried red, and select_fault quotes the finding and
+/// runs the full test command. The same output from the full command
+/// itself is judged against the base suite as usual.
+#[test]
+fn round_selected_command_that_runs_no_test_is_a_selection_fault() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("select-no-target");
+    let dir = committed(&root.0);
+    let full = "printf 'test known ... ok\\n'";
+    let envs = round(full);
+    let base = run_script(BASELINE, &dir, &project_state(&dir), &envs);
+    settle_base(&dir, &base, full);
+
+    let missing = "echo 'error: no test target named `missing` in this package' >&2; exit 1";
+    let state = lap_state(&dir, &base, &[missing], &["touch impacted.txt"]);
+    let out = run_script(VERIFY_TESTS, &dir, &state, &envs);
+    assert_eq!(out["tests_ok"], Value::Bool(false), "{out}");
+    assert_eq!(str_field(&out, "_next"), "select_fault", "{out}");
+    assert_eq!(
+        str_field(&out, "tests_verdict"),
+        format!("SELECTION FAULT: `{missing}` exited 1 without running any test"),
+        "{out}"
+    );
+    assert_eq!(out["red_carry"], json!([]), "{out}");
+    assert!(out.get("fix_attempts").is_none(), "{out}");
+    assert!(!dir.join("impacted.txt").exists(), "an impacted command ran");
+    let error = str_field(&out, "last_script_error");
+    assert!(error.starts_with("script 'verify_tests' "), "{out}");
+
+    let mut lap = state.clone();
+    lap["last_script_error"] = json!(error);
+    let picked = run_script(SELECT_FAULT, &dir, &lap, &envs);
+    assert_eq!(picked["targeted"], json!([full]), "{picked}");
+    assert!(
+        str_field(&picked, "reason").contains(&format!("({error})")),
+        "{picked}"
+    );
+    assert_eq!(str_field(&picked, "last_script_error"), "", "{picked}");
+    for key in ["targeted", "impacted", "reason"] {
+        lap[key] = picked[key].clone();
+    }
+    let out = run_script(VERIFY_TESTS, &dir, &lap, &envs);
+    assert_eq!(str_field(&out, "tests_verdict"), "passed", "{out}");
+
+    let envs = round(missing);
+    let out = run_script(
+        VERIFY_TESTS,
+        &dir,
+        &lap_state(&dir, &base, &[missing], &[]),
+        &envs,
+    );
+    assert_ne!(str_field(&out, "_next"), "select_fault", "{out}");
+    assert!(
+        !str_field(&out, "tests_verdict").starts_with("SELECTION FAULT"),
+        "{out}"
+    );
 }
 
 /// An empty selection runs nothing and reports NOT RUN, never passed.

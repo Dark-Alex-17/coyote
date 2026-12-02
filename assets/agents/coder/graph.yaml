@@ -609,7 +609,7 @@ nodes:
   select_fault:
     id: select_fault
     type: script
-    description: "Reached when impact_facts or select_checks dies. Selects the full test command as the only targeted command, with a reason quoting the error, and routes to verify_tests. A crash of this script fails the run closed."
+    description: "Reached when impact_facts or select_checks dies, or when verify_tests finds a selected command that ran no test. Selects the full test command as the only targeted command, with a reason quoting the error, and routes to verify_tests. A crash of this script fails the run closed."
     script: scripts/select_fault.sh
     timeout: 30
     fallback: end_failure
@@ -617,7 +617,7 @@ nodes:
   verify_tests:
     id: verify_tests
     type: script
-    description: Run test_command (or the detected test command) in project_dir, killed at test_timeout. Routes to self_review on pass, fix_loop_gate on failure, verify_build once on a timeout (gate_retries), end_failure on a second timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry). Against a red baseline a nonzero run passes when its exit code matches the baseline's and its failing tests are a subset of baseline_failures (or, when no test could be identified in either run, its failure output hashes alike); unidentified failures against an identified baseline fail. In the round tier it runs the selected targeted then impacted commands under one deadline, stops at the first red that is not pre-existing (judged against the base suite record, awaited or re-run at the base on demand), writes a round verification record for the worktree tree, and sets tests_tier and red_carry (this lap's red commands, which the next lap runs first whatever it selects); an empty selection is NOT RUN.
+    description: Run test_command (or the detected test command) in project_dir, killed at test_timeout. Routes to self_review on pass, fix_loop_gate on failure, verify_build once on a timeout (gate_retries), end_failure on a second timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry). Against a red baseline a nonzero run passes when its exit code matches the baseline's and its failing tests are a subset of baseline_failures (or, when no test could be identified in either run, its failure output hashes alike); unidentified failures against an identified baseline fail. In the round tier it runs the selected targeted then impacted commands under one deadline, stops at the first red that is not pre-existing (judged against the base suite record, awaited or re-run at the base on demand), writes a round verification record for the worktree tree, and sets tests_tier and red_carry (this lap's red commands, which the next lap runs first whatever it selects); an empty selection is NOT RUN. A selected command other than the full test command that fails with no sign of a test having run routes to select_fault with the finding in last_script_error, counting no red lap.
     script: scripts/verify_tests.sh
     timeout: 3600
     fallback: fix_loop_gate
