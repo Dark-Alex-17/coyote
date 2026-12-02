@@ -21,7 +21,7 @@ use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
     write_atomically,
 };
-use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, lock_held_message};
+use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, create_private_dir_all, lock_held_message};
 
 use log::warn;
 use parking_lot::Mutex;
@@ -1248,7 +1248,7 @@ impl EnvoySessions {
     /// to `EXCLUSIVE_LOCK_WAIT`, and a symlinked lock file is refused.
     fn file_lock(&self) -> Result<File, EnvoyMemoryError> {
         if self.create_dir {
-            create_dirs_owner_only(&self.dir).map_err(|source| EnvoyMemoryError::Io {
+            create_private_dir_all(&self.dir).map_err(|source| EnvoyMemoryError::Io {
                 path: self.dir.clone(),
                 source,
             })?;
@@ -1628,20 +1628,6 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
         path: path.to_path_buf(),
         source: io::Error::other(format!("{err:#}")),
     })
-}
-
-/// `create_dir_all` that creates every directory it has to create owner-only, in the
-/// mkdir itself rather than by a chmod afterwards; a directory that already existed is
-/// not touched.
-fn create_dirs_owner_only(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
 }
 
 /// One whole-file document of `store`, or `None` when the file is not there. The version
