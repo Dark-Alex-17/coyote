@@ -60,6 +60,7 @@ impl<K: Eq + Hash + Clone, V, const CAP: usize> BoundedFifo<K, V, CAP> {
     /// The value held for `key`; one not held is added as the newest with `value()`,
     /// dropping the oldest past the cap.
     pub(crate) fn get_or_insert_with(&mut self, key: K, value: impl FnOnce() -> V) -> &mut V {
+        const { assert!(CAP > 0, "a BoundedFifo with no room grows without bound") };
         if !self.map.contains_key(&key) {
             self.order.push_back(key.clone());
             while self.order.len() > CAP {

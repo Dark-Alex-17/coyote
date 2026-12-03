@@ -890,7 +890,7 @@ impl KnockGate {
         self.state.lock().identities.keys().cloned().collect()
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn surfaced_instances(&self, identity: &str) -> Vec<String> {
         self.state
             .lock()
@@ -3762,7 +3762,6 @@ mod tests {
             );
         }
 
-        #[cfg(unix)]
         fn hashes_of(instances: impl IntoIterator<Item = String>) -> Vec<String> {
             instances
                 .into_iter()
@@ -3770,7 +3769,6 @@ mod tests {
                 .collect()
         }
 
-        #[cfg(unix)]
         #[test]
         fn a_repeat_knock_keeps_its_place_and_one_past_the_cap_evicts_the_oldest() {
             let identity = hash_of("id-x");
@@ -3806,7 +3804,6 @@ mod tests {
             );
         }
 
-        #[cfg(unix)]
         #[test]
         fn a_line_not_shown_leaves_its_instance_unremembered_and_the_rest_in_order() {
             let identity = hash_of("id-x");
@@ -3847,7 +3844,6 @@ mod tests {
             );
         }
 
-        #[cfg(unix)]
         #[test]
         fn a_line_not_shown_at_the_cap_still_costs_the_oldest_its_place() {
             let identity = hash_of("id-x");
@@ -3856,7 +3852,11 @@ mod tests {
             let cap = KNOCK_SURFACED_DESTINATIONS_MAX as u32;
             let at = |n: u32| start + KNOCK_BUCKET_REFILL_INTERVAL * n;
             for n in 0..cap {
-                knock_at(&rig, &identity, &format!("inst-{n}"), at(n));
+                assert_eq!(
+                    knock_at(&rig, &identity, &format!("inst-{n}"), at(n)),
+                    Admission::Admitted { surfaced: true },
+                    "inst-{n}"
+                );
             }
             let rejecting = Arc::new(RejectingSurface::default());
             rig.gate
