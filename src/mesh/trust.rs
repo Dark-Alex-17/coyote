@@ -977,19 +977,6 @@ pub(crate) enum IdentityStanding {
     Trusted { all_destinations: bool },
 }
 
-impl IdentityStanding {
-    /// Why a request from this standing is dropped before anything else is judged, as the
-    /// bare word each site sets in its own line; `None` when the request goes on to be
-    /// judged.
-    pub(crate) fn drop_reason(self) -> Option<&'static str> {
-        match self {
-            Self::Trusted { .. } => None,
-            Self::Unknown => Some("unknown"),
-            Self::Blocked => Some("blocked"),
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 struct State {
     file: TrustFile,

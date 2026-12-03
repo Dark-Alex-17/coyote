@@ -487,10 +487,11 @@ impl RequestHandler for Dispatcher {
 /// The whole outcome `admit` and `handle` log for a request dropped on its identity's
 /// standing alone; `None` when the request goes on to be judged.
 fn dropped_for(standing: IdentityStanding) -> Option<&'static str> {
-    standing.drop_reason().map(|reason| match reason {
-        "unknown" => "dropped: unknown identity",
-        _ => "dropped: blocked identity",
-    })
+    match standing {
+        IdentityStanding::Trusted { .. } => None,
+        IdentityStanding::Unknown => Some("dropped: unknown identity"),
+        IdentityStanding::Blocked => Some("dropped: blocked identity"),
+    }
 }
 
 pub(crate) fn describe_path(path_hash: PathHash) -> String {
