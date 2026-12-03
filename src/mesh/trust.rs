@@ -540,24 +540,18 @@ impl TrustMutation {
                 identity,
                 was_granting,
                 removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Untrust,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Untrust,
-                    ));
-                }
             }
+            | Self::ForgetIdentity {
+                identity,
+                was_granting,
+                removed,
+            } => revoke_identity(
+                observer,
+                identity,
+                was_granting,
+                removed,
+                RevokeReason::Untrust,
+            ),
             Self::RotateSelf {
                 old,
                 new,
@@ -580,50 +574,17 @@ impl TrustMutation {
                     });
                 }
             }
-            Self::ForgetIdentity {
-                identity,
-                was_granting,
-                removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Untrust,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Untrust,
-                    ));
-                }
-            }
             Self::BlockIdentity {
                 identity,
                 was_granting,
                 removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Block,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Block,
-                    ));
-                }
-            }
+            } => revoke_identity(
+                observer,
+                identity,
+                was_granting,
+                removed,
+                RevokeReason::Block,
+            ),
             Self::Deny {
                 destination,
                 removed: Some(identity),
@@ -654,6 +615,33 @@ impl TrustMutation {
             | Self::KeyChanged { .. }
             | Self::Names { .. } => {}
         }
+    }
+}
+
+/// Tells `observer` the identity-tier grant went, when `was_granting`, then each
+/// destination record in `removed`.
+fn revoke_identity(
+    observer: &dyn TrustObserver,
+    identity: String,
+    was_granting: bool,
+    removed: Vec<String>,
+    reason: RevokeReason,
+) {
+    if was_granting {
+        observer.revoked(TrustRevoked {
+            tier: Tier::Identity,
+            identity_hash: Some(identity.clone()),
+            destination_hash: None,
+            reason,
+        });
+    }
+    for destination in removed {
+        observer.revoked(TrustRevoked {
+            tier: Tier::Destination,
+            identity_hash: Some(identity.clone()),
+            destination_hash: Some(destination),
+            reason,
+        });
     }
 }
 
@@ -1847,11 +1835,8 @@ impl TrustStore {
         state.file.identities.contains_key(&identity)
             || state.session_identities.contains_key(&identity)
             || state
-                .file
-                .destinations
-                .values()
-                .chain(state.session_destinations.values())
-                .any(|entry| entry.identity == identity)
+                .every_destination()
+                .any(|(_, entry)| entry.identity == identity)
     }
 
     pub(crate) fn is_blocked_identity(&self, identity_hash: &str) -> bool {
@@ -1989,10 +1974,7 @@ impl TrustStore {
         let destination = destination_hash.to_ascii_lowercase();
         let mut state = self.loaded();
         let Some(bound) = state
-            .file
-            .destinations
-            .get(&destination)
-            .or_else(|| state.session_destinations.get(&destination))
+            .destination(&destination)
             .map(|entry| entry.identity.clone())
         else {
             return;
@@ -2543,15 +2525,7 @@ impl TrustStore {
         let granted = if file.blocked_identities.contains_key(&identity) {
             false
         } else {
-            match file.identities.get_mut(&identity) {
-                Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
-                None => {
-                    let mut entry = identity_entry(now, now, true);
-                    entry.label = Some(SELF_TRUST_LABEL.to_string());
-                    file.identities.insert(identity.clone(), entry);
-                    true
-                }
-            }
+            grant_self(&mut file, &identity, now)
         };
         if file == state.file {
             return Ok(false);
@@ -2612,15 +2586,7 @@ impl TrustStore {
         let granted = if !planned.granted || blocked_new {
             false
         } else {
-            match file.identities.get_mut(&new) {
-                Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
-                None => {
-                    let mut entry = identity_entry(now, now, true);
-                    entry.label = Some(SELF_TRUST_LABEL.to_string());
-                    file.identities.insert(new.clone(), entry);
-                    true
-                }
-            }
+            grant_self(&mut file, &new, now)
         };
         let rotation = SelfTrustRotation {
             retired: planned.retired,
@@ -2993,10 +2959,7 @@ impl TrustStore {
                 ServedBy::IdentityBlocked(identity)
             }
             Some(identity)
-                if file
-                    .destinations
-                    .get(&destination)
-                    .or_else(|| state.session_destinations.get(&destination))
+                if destination_in(&file, &state.session_destinations, &destination)
                     .is_some_and(|entry| same_hash(&entry.identity, &identity)) =>
             {
                 ServedBy::OwnRecord
@@ -3436,6 +3399,20 @@ impl State {
         IdentityStanding::Unknown
     }
 
+    /// The record of `destination`, on disk else for the session.
+    fn destination(&self, destination: &str) -> Option<&DestinationEntry> {
+        destination_in(&self.file, &self.session_destinations, destination)
+    }
+
+    /// Every destination record, those on disk first, then those for the session. A hash
+    /// in both is yielded twice.
+    fn every_destination(&self) -> impl Iterator<Item = (&String, &DestinationEntry)> {
+        self.file
+            .destinations
+            .iter()
+            .chain(&self.session_destinations)
+    }
+
     /// `identity` and `destination` are canonical lower hex; see `TrustStore::authorize`.
     fn authorize(&self, identity: &str, destination: &str) -> Verdict {
         if self.file.denied_destinations.contains_key(destination) {
@@ -3451,10 +3428,7 @@ impl State {
             };
         }
         let bound_to_identity = self
-            .file
-            .destinations
-            .get(destination)
-            .or_else(|| self.session_destinations.get(destination))
+            .destination(destination)
             .is_some_and(|entry| same_hash(&entry.identity, identity));
         if bound_to_identity {
             return Verdict {
@@ -3503,12 +3477,7 @@ impl State {
         if self.file.denied_destinations.contains_key(destination) {
             return false;
         }
-        let bound = self
-            .file
-            .destinations
-            .get(destination)
-            .or_else(|| self.session_destinations.get(destination));
-        match bound {
+        match self.destination(destination) {
             Some(entry) => self.authorize(&entry.identity, destination).decision == Decision::Allow,
             None => self.any_other_identity_trusted_for_all(),
         }
@@ -3611,10 +3580,7 @@ impl State {
         if self.holds_instance(identity, name_hash) {
             return Vec::new();
         }
-        self.file
-            .destinations
-            .iter()
-            .chain(&self.session_destinations)
+        self.every_destination()
             .filter(|(_, entry)| !same_hash(&entry.identity, identity))
             .filter(|(hash, entry)| {
                 parse_hash(&entry.identity).is_some_and(|bound| {
@@ -3639,10 +3605,7 @@ impl State {
     fn holds_instance(&self, identity: &str, name_hash: &[u8; NAME_HASH_LEN]) -> bool {
         parse_hash(identity).is_some_and(|seen| {
             let own = destination_address(name_hash, &seen).to_hex_string();
-            self.file
-                .destinations
-                .get(&own)
-                .or_else(|| self.session_destinations.get(&own))
+            self.destination(&own)
                 .is_some_and(|entry| same_hash(&entry.identity, identity))
         })
     }
@@ -3869,6 +3832,18 @@ pub(crate) fn nothing_to_untrust_identity(
     )
 }
 
+/// The record of `destination` in `file`, else in `session`. Takes the file separately
+/// from the state, so a mutation can look it up in its working copy.
+fn destination_in<'a>(
+    file: &'a TrustFile,
+    session: &'a BTreeMap<String, DestinationEntry>,
+    destination: &str,
+) -> Option<&'a DestinationEntry> {
+    file.destinations
+        .get(destination)
+        .or_else(|| session.get(destination))
+}
+
 /// The identity `destination` is bound to: by its record, else its session twin, else a
 /// peer table row whose binding verifies. A row whose identity column does not derive the
 /// destination proves nothing and resolves to `None`.
@@ -3878,9 +3853,7 @@ fn resolve_identity(
     peers: &PeerTable,
     destination: &str,
 ) -> Option<String> {
-    file.destinations
-        .get(destination)
-        .or_else(|| state.session_destinations.get(destination))
+    destination_in(file, &state.session_destinations, destination)
         .map(|entry| entry.identity.clone())
         .or_else(|| {
             let peer = peers.get(destination)?;
@@ -3897,6 +3870,22 @@ fn identity_entry(now: SystemTime, last_seen: SystemTime, all_destinations: bool
         label: None,
         note: None,
         all_destinations,
+    }
+}
+
+/// Gives this node's own `identity` its grant for every destination: an existing record
+/// gains the flag and keeps its label, a new one is labelled `this node`. Returns whether
+/// the grant is new. It does not check for a block: the caller refuses a blocked identity
+/// first, since a blocked identity gets no grant.
+fn grant_self(file: &mut TrustFile, identity: &str, now: SystemTime) -> bool {
+    match file.identities.get_mut(identity) {
+        Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
+        None => {
+            let mut entry = identity_entry(now, now, true);
+            entry.label = Some(SELF_TRUST_LABEL.to_string());
+            file.identities.insert(identity.to_string(), entry);
+            true
+        }
     }
 }
 
@@ -4270,6 +4259,125 @@ mod key_change_prefix_tests {
             assert!(text.contains("run /mesh access trust "), "{text}");
             assert!(!text.contains("/info"), "{text}");
         }
+    }
+
+    #[test]
+    fn key_change_line_shows_the_hash_unless_the_session_is_it() {
+        let namer = Namer::default();
+        for (label, who) in [
+            (None, "cdcdcdcd / abababab"),
+            (Some("laptop"), "cdcdcdcd / laptop (abababab)"),
+            (Some("ABABABAB"), "cdcdcdcd / ABABABAB"),
+        ] {
+            assert_key_change_lines(&namer, label, who);
+        }
+    }
+
+    #[test]
+    fn a_slash_in_the_user_or_session_name_leaves_the_hash_rule_alone() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "cd".repeat(16),
+            PersonEntry {
+                advertised: Some("ops / team".to_string()),
+                ..PersonEntry::default()
+            },
+        );
+        let named = Namer::new(people::People::new(&entries, &[]), None, HashMap::new());
+        assert_key_change_lines(&named, None, "ops / team / abababab");
+        assert_key_change_lines(
+            &Namer::default(),
+            Some("work / home"),
+            "cdcdcdcd / work / home (abababab)",
+        );
+    }
+
+    /// Only a session that is its short hash drops it; `people::hash_after`, which looks
+    /// at the whole name's ending, would drop it here.
+    #[test]
+    fn a_session_name_ending_on_its_hash_still_shows_the_hash() {
+        let who = "cdcdcdcd / work / abababab";
+        assert_key_change_lines(
+            &Namer::default(),
+            Some("work / abababab"),
+            &format!("{who} (abababab)"),
+        );
+        assert_eq!(people::hash_after(who, &"ab".repeat(16)), "");
+    }
+
+    #[test]
+    fn presence_collision_line_omits_the_hash_the_session_already_is() {
+        let line = |outcome| {
+            presence_collision_text(
+                &Namer::default(),
+                &"ab".repeat(16),
+                &"cd".repeat(16),
+                &"ef".repeat(16),
+                &"12".repeat(16),
+                outcome,
+            )
+            .render(CommandPrefix::Slash)
+        };
+        assert_eq!(
+            line(KeyChangeOutcome::Served),
+            "warning: session cdcdcdcd / abababab was heard under the key of user \
+             cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd, whom you trust for every session, and is now \
+             presented under the key of user efefefefefefefefefefefefefefefef, also trusted for \
+             every session, and is served while it asks because collision_protection is off; no \
+             record carries the session, so nothing is marked. If they changed their key, \
+             confirm with its holder out of band; otherwise /mesh access block user \
+             efefefefefefefefefefefefefefefef"
+        );
+        assert_eq!(
+            line(KeyChangeOutcome::Refused),
+            "error: session cdcdcdcd / abababab was heard under the key of user \
+             cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd, whom you trust for every session, and is now \
+             presented under the key of user efefefefefefefefefefefefefefefef, which is refused \
+             when it asks; no record carries the session, so nothing is marked. Confirm with the \
+             key's holder out of band before granting anything: if they changed their key, run \
+             /mesh access trust session 12121212121212121212121212121212; otherwise /mesh access \
+             block user efefefefefefefefefefefefefefefef"
+        );
+    }
+
+    /// Asserts both whole key-change lines for the session `ab..ab` bound to `cd..cd`
+    /// and presented under `ef..ef`, labelled `label`, read as `who`.
+    fn assert_key_change_lines(namer: &Namer, label: Option<&str>, who: &str) {
+        let change = MarkedKeyChange {
+            destination_hash: "ab".repeat(16),
+            bound_identity: "cd".repeat(16),
+            seen_identity: "ef".repeat(16),
+            label: label.map(str::to_string),
+            denied: false,
+        };
+        let line = |outcome| {
+            key_change_text(namer, &change, &"12".repeat(16), outcome).render(CommandPrefix::Slash)
+        };
+        assert_eq!(
+            line(KeyChangeOutcome::Served),
+            format!(
+                "warning: session {who} is bound to the key of user \
+                 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd but was presented under the key of user \
+                 efefefefefefefefefefefefefefefef, whom you trust for every session, and is \
+                 served while it asks; the record is marked and its grant stays with the old \
+                 key. If they changed their key, confirm with its holder out of band and run \
+                 /mesh access trust session 12121212121212121212121212121212 to clear the mark; \
+                 otherwise /mesh access block user efefefefefefefefefefefefefefefef"
+            )
+        );
+        assert_eq!(
+            line(KeyChangeOutcome::Refused),
+            format!(
+                "error: session {who} is bound to the key of user \
+                 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd but was presented under the key of user \
+                 efefefefefefefefefefefefefefefef and is refused when it asks; its grant stays \
+                 with the old key and the new key is a stranger. Confirm with the key's holder \
+                 out of band before granting anything: if they changed their key, run /mesh \
+                 access trust session 12121212121212121212121212121212 to trust the new key and \
+                 clear the mark; otherwise /mesh access block user \
+                 efefefefefefefefefefefefefefefef blocks it"
+            )
+        );
     }
 }
 
@@ -5711,6 +5819,24 @@ mod tests {
         }
 
         #[test]
+        fn a_new_own_grant_is_added_and_last_seen_at_the_seed() {
+            let fx = Fixture::new("trust-self-seed-stamps");
+            let identity = fake_hash(0x5e);
+
+            assert!(
+                fx.store
+                    .seed_self_trust(&identity, true, t_epoch(2_000))
+                    .unwrap()
+            );
+
+            let record = own_record(&fx.store, &identity).unwrap();
+            assert_eq!(record.added_at, t_epoch(2_000));
+            assert_eq!(record.last_seen_at, t_epoch(2_000));
+            assert!(record.all_destinations);
+            assert_eq!(record.label.as_deref(), Some(SELF_TRUST_LABEL));
+        }
+
+        #[test]
         fn an_upgrade_seeds_once_and_an_untrust_is_not_undone() {
             let fx = Fixture::new("trust-self-seed-once");
             let identity = fake_hash(0x5e);
@@ -6083,6 +6209,82 @@ mod tests {
                     all_destinations: true
                 }
             );
+        }
+
+        #[test]
+        fn the_new_keys_grant_is_added_and_last_seen_at_the_rotation() {
+            let fx = Fixture::new("trust-rotate-self-stamps");
+            let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
+
+            assert_eq!(
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
+                MOVED
+            );
+
+            let granted = record(&fx.store, &new);
+            assert_eq!(granted.added_at, t_epoch(3_000));
+            assert_eq!(granted.last_seen_at, t_epoch(3_000));
+            assert!(granted.all_destinations);
+            assert_eq!(granted.label.as_deref(), Some(SELF_TRUST_LABEL));
+        }
+
+        #[test]
+        fn a_new_key_bound_only_gains_the_grant_and_no_label() {
+            let fx = Fixture::new("trust-rotate-self-binding-only");
+            let old = fake_hash(0x5e);
+            let new = announced("alpha");
+            fx.announce(&new, t_epoch(1_000));
+            fx.trust_destination(&new, t_epoch(1_500));
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
+            let before = record(&fx.store, &new.identity_hash);
+
+            assert_eq!(
+                fx.store
+                    .rotate_self_trust(&old, &new.identity_hash, t_epoch(3_000))
+                    .unwrap(),
+                MOVED
+            );
+
+            let granted = record(&fx.store, &new.identity_hash);
+            assert!(granted.all_destinations);
+            assert_eq!(granted.label, None);
+            assert_eq!(
+                (granted.added_at, granted.last_seen_at),
+                (before.added_at, before.last_seen_at)
+            );
+            assert_eq!(
+                (granted.added_at, granted.last_seen_at),
+                (t_epoch(1_500), t_epoch(1_000))
+            );
+        }
+
+        #[test]
+        fn a_new_key_already_trusted_for_every_session_is_granted_nothing_new() {
+            let fx = Fixture::new("trust-rotate-self-already-granted");
+            let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
+            fx.trust_identity(&new, t_epoch(1_500));
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
+
+            assert_eq!(
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
+                SelfTrustRotation {
+                    granted: false,
+                    ..MOVED
+                }
+            );
+
+            assert!(record(&fx.store, &new).all_destinations);
         }
     }
 
@@ -9140,6 +9342,102 @@ mod tests {
     }
 
     #[test]
+    fn identity_revokes_and_self_rotation_tell_their_events_in_order() {
+        let (identity, first, second) = (fake_hash(0x11), fake_hash(0x22), fake_hash(0x33));
+        let removed = vec![first.clone(), second.clone()];
+        let revoked = |tier, destination: Option<&String>, reason| {
+            Told::Revoked(TrustRevoked {
+                tier,
+                identity_hash: Some(identity.clone()),
+                destination_hash: destination.cloned(),
+                reason,
+            })
+        };
+        let untrust = |was_granting| TrustMutation::UntrustIdentity {
+            identity: identity.clone(),
+            was_granting,
+            removed: removed.clone(),
+        };
+        let forget = |was_granting| TrustMutation::ForgetIdentity {
+            identity: identity.clone(),
+            was_granting,
+            removed: removed.clone(),
+        };
+        let block = |was_granting| TrustMutation::BlockIdentity {
+            identity: identity.clone(),
+            was_granting,
+            removed: removed.clone(),
+        };
+        let revoking: [(&dyn Fn(bool) -> TrustMutation, RevokeReason); 3] = [
+            (&untrust, RevokeReason::Untrust),
+            (&forget, RevokeReason::Untrust),
+            (&block, RevokeReason::Block),
+        ];
+        for (mutation, reason) in revoking {
+            let destinations = || {
+                vec![
+                    revoked(Tier::Destination, Some(&first), reason),
+                    revoked(Tier::Destination, Some(&second), reason),
+                ]
+            };
+            let mut granting = vec![revoked(Tier::Identity, None, reason)];
+            granting.extend(destinations());
+            assert_eq!(told(mutation(true)), granting, "{}", mutation(true));
+            assert_eq!(told(mutation(false)), destinations(), "{}", mutation(false));
+        }
+
+        let (old, new) = (fake_hash(0x44), fake_hash(0x55));
+        let rotate = |retired, granted| {
+            told(TrustMutation::RotateSelf {
+                old: old.clone(),
+                new: new.clone(),
+                retired,
+                granted,
+            })
+        };
+        let retire = Told::Revoked(TrustRevoked {
+            tier: Tier::Identity,
+            identity_hash: Some(old.clone()),
+            destination_hash: None,
+            reason: RevokeReason::Untrust,
+        });
+        let grant = Told::Granted(TrustGranted {
+            tier: Tier::Identity,
+            identity_hash: new.clone(),
+            destination_hash: None,
+        });
+        assert_eq!(rotate(true, true), vec![retire.clone(), grant.clone()]);
+        assert_eq!(rotate(true, false), vec![retire]);
+        assert_eq!(rotate(false, true), vec![grant]);
+        assert_eq!(rotate(false, false), Vec::new());
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Told {
+        Granted(TrustGranted),
+        Revoked(TrustRevoked),
+    }
+
+    #[derive(Default)]
+    struct RecordingTrustObserver(Mutex<Vec<Told>>);
+
+    impl TrustObserver for RecordingTrustObserver {
+        fn granted(&self, event: TrustGranted) {
+            self.0.lock().push(Told::Granted(event));
+        }
+
+        fn revoked(&self, event: TrustRevoked) {
+            self.0.lock().push(Told::Revoked(event));
+        }
+    }
+
+    fn told(mutation: TrustMutation) -> Vec<Told> {
+        let observer = RecordingTrustObserver::default();
+        mutation.notify(&observer);
+        observer.0.into_inner()
+    }
+
+    #[test]
     fn untrust_identity_fires_revoked_for_the_identity_and_each_bound_record() {
         let fx = Fixture::new("trust-hook-untrust-identity");
         let identity = PrivateIdentity::new_from_rand(OsRng);
@@ -11668,6 +11966,48 @@ mod tests {
     }
 
     #[test]
+    fn binding_conflicts_list_the_record_on_disk_before_the_session_record() {
+        let name_hash = [0x42; NAME_HASH_LEN];
+        let instance = |identity: &str| {
+            let address = destination_address(&name_hash, &parse_hash(identity).unwrap());
+            (identity.to_string(), address.to_hex_string())
+        };
+        let (first, second) = (instance(&fake_hash(0x11)), instance(&fake_hash(0x22)));
+        // The session record's address sorts first, so only the disk-first chain lists
+        // the record on disk first; a sorted or merged walk would not.
+        let (on_disk, for_session) = if first.1 > second.1 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(for_session.1 < on_disk.1);
+        let bound_to = |identity: &str| DestinationEntry {
+            identity: identity.to_string(),
+            added_at: Stamp::new(t_epoch(1_000)),
+            last_seen_at: Stamp::new(t_epoch(1_000)),
+            label: None,
+            note: None,
+            key_changed: None,
+        };
+        let mut state = State::default();
+        state
+            .file
+            .destinations
+            .insert(on_disk.1.clone(), bound_to(&on_disk.0));
+        state
+            .session_destinations
+            .insert(for_session.1.clone(), bound_to(&for_session.0));
+
+        let listed: Vec<String> = state
+            .binding_conflicts(&fake_hash(0x33), &name_hash)
+            .into_iter()
+            .map(|conflict| conflict.destination_hash)
+            .collect();
+
+        assert_eq!(listed, vec![on_disk.1, for_session.1]);
+    }
+
+    #[test]
     fn trusting_the_new_destination_clears_the_old_record_even_when_its_identity_is_trusted_for_all()
      {
         let fx = Fixture::new("trust-key-change-superseded-all-destinations");
@@ -12720,6 +13060,43 @@ mod tests {
         assert!(
             state.remember_shared_line((instance(0), holder)),
             "the oldest pair was evicted and can be told again"
+        );
+    }
+
+    #[test]
+    fn a_record_on_disk_outranks_a_session_record_of_the_same_destination() {
+        let tmp = TempDir::new("trust-disk-outranks-session");
+        let peers = PeerTable::load(tmp.path.join("peers.json"), t_epoch(1_000)).unwrap();
+        let (destination, on_disk, for_session) =
+            (fake_hash(0x11), fake_hash(0x22), fake_hash(0x33));
+        let bound_to = |identity: &str| DestinationEntry {
+            identity: identity.to_string(),
+            added_at: Stamp::new(t_epoch(1_000)),
+            last_seen_at: Stamp::new(t_epoch(1_000)),
+            label: None,
+            note: None,
+            key_changed: None,
+        };
+        let mut state = State::default();
+        state
+            .file
+            .destinations
+            .insert(destination.clone(), bound_to(&on_disk));
+        state
+            .session_destinations
+            .insert(destination.clone(), bound_to(&for_session));
+
+        assert_eq!(
+            state.authorize(&on_disk, &destination),
+            verdict(Decision::Allow, Rule::DestinationTrusted)
+        );
+        assert_eq!(
+            state.authorize(&for_session, &destination),
+            verdict(Decision::Refuse, Rule::DefaultClosed)
+        );
+        assert_eq!(
+            resolve_identity(&state.file, &state, &peers, &destination),
+            Some(on_disk)
         );
     }
 
