@@ -23,8 +23,8 @@ use crate::mesh::request::{
     describe_path, redact_hashes, request_remedy, short,
 };
 use crate::mesh::trust::{
-    BindingConflict, Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore,
-    Verdict, decode_name_hash, parse_hash,
+    Decision, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore, Verdict, decode_name_hash,
+    parse_hash,
 };
 use crate::mesh::{capped_peer_text, destination_address, display_text, hex_lower, rfc3339_utc};
 
@@ -674,7 +674,7 @@ impl KnockGate {
         if self.trust.identity_standing(&knock.identity_hash) == IdentityStanding::Unknown {
             return Admission::Unknown;
         }
-        let (verdict, collisions) = self.verdict(&knock, received_at);
+        let (verdict, judgement) = self.verdict(&knock, received_at);
         match (verdict.decision, verdict.rule) {
             (Decision::Refuse, Rule::DefaultClosed) => {}
             (Decision::Allow, _) => {
@@ -682,13 +682,8 @@ impl KnockGate {
                     "Mesh knock from {id8} via {:?} is not a knock: already trusted from {dest8}",
                     knock.via
                 );
-                if !collisions.is_empty() {
-                    self.trust.note_key_change(
-                        &knock.identity_hash,
-                        &knock.name_hash,
-                        KeyChangeOutcome::Served,
-                        received_at,
-                    );
+                if let Some(judgement) = &judgement {
+                    judgement.mark(&knock.identity_hash, &knock.name_hash);
                 }
                 return Admission::AlreadyTrusted;
             }
@@ -697,23 +692,15 @@ impl KnockGate {
                 debug!(
                     "Mesh knock from {id8} for destination {dest8} is not a knock: the instance is bound to another identity"
                 );
-                self.trust.note_key_change(
-                    &knock.identity_hash,
-                    &knock.name_hash,
-                    KeyChangeOutcome::Refused,
-                    received_at,
-                );
+                if let Some(judgement) = &judgement {
+                    judgement.mark(&knock.identity_hash, &knock.name_hash);
+                }
                 return Admission::IdentityChanged;
             }
             (Decision::Refuse, _) => {
                 debug!("Mesh knock from {id8} for destination {dest8} dropped: destination denied");
-                if !collisions.is_empty() {
-                    self.trust.note_key_change(
-                        &knock.identity_hash,
-                        &knock.name_hash,
-                        KeyChangeOutcome::Refused,
-                        received_at,
-                    );
+                if let Some(judgement) = &judgement {
+                    judgement.mark(&knock.identity_hash, &knock.name_hash);
                 }
                 return Admission::Denied;
             }
@@ -792,31 +779,28 @@ impl KnockGate {
         Admission::Admitted { surfaced: shown }
     }
 
-    /// The verdict with the records the knock's origin collides with; none when the hashes
-    /// do not decode and `authorize` alone judges it.
+    /// The verdict with the judgement of the knock's origin at `received_at`, which marks
+    /// on a key change; none when the hashes do not decode and `authorize` alone judges
+    /// it, so such a knock never marks.
     fn verdict(
         &self,
         knock: &InboundKnock,
         received_at: SystemTime,
-    ) -> (Verdict, Vec<BindingConflict>) {
+    ) -> (Verdict, Option<OriginJudgement<'_>>) {
         match (
             parse_hash(&knock.identity_hash),
             decode_name_hash(&knock.name_hash),
         ) {
             (Some(identity), Some(name_hash)) => {
-                let OriginVerdict {
-                    verdict,
-                    collisions,
-                    ..
-                } = self
-                    .trust
-                    .authorize_origin_at(&identity, &name_hash, received_at);
-                (verdict, collisions)
+                let judgement =
+                    self.trust
+                        .judge_origin(&identity, &name_hash, received_at, Mark::OnKeyChange);
+                (judgement.origin.verdict, Some(judgement))
             }
             _ => (
                 self.trust
                     .authorize(&knock.identity_hash, &knock.destination_hash),
-                Vec::new(),
+                None,
             ),
         }
     }
