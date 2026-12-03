@@ -977,6 +977,35 @@ pub(crate) enum IdentityStanding {
     Trusted { all_destinations: bool },
 }
 
+/// Why a request is dropped at the identity tier, before anything else is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropReason {
+    Unknown,
+    Blocked,
+}
+
+impl DropReason {
+    /// The bare word message and access set in their "dropped: {standing} identity" lines.
+    #[cfg(test)]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+impl IdentityStanding {
+    /// `None` when a request from this standing goes on to be judged.
+    pub(crate) fn drop_reason(self) -> Option<DropReason> {
+        match self {
+            Self::Trusted { .. } => None,
+            Self::Unknown => Some(DropReason::Unknown),
+            Self::Blocked => Some(DropReason::Blocked),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     file: TrustFile,
@@ -5247,6 +5276,26 @@ mod tests {
             Some(fake_hash(0xab))
         );
         assert_eq!(fx.file_bytes(), None);
+    }
+
+    #[test]
+    fn drop_reason_names_unknown_and_blocked_and_lets_both_trusted_forms_through() {
+        assert_eq!(
+            IdentityStanding::Unknown.drop_reason(),
+            Some(DropReason::Unknown)
+        );
+        assert_eq!(
+            IdentityStanding::Blocked.drop_reason(),
+            Some(DropReason::Blocked)
+        );
+        for all_destinations in [true, false] {
+            assert_eq!(
+                IdentityStanding::Trusted { all_destinations }.drop_reason(),
+                None
+            );
+        }
+        assert_eq!(DropReason::Unknown.as_str(), "unknown");
+        assert_eq!(DropReason::Blocked.as_str(), "blocked");
     }
 
     #[test]

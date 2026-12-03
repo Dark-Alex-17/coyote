@@ -6,7 +6,9 @@ use crate::mesh::request::frame::RequestId;
 use crate::mesh::request::frame::{Envelope, EnvelopeError, PathHash};
 use crate::mesh::request::handler::{Admission, InboundRequest, Reply, RequestHandler};
 use crate::mesh::request::short;
-use crate::mesh::trust::{Decision, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore};
+use crate::mesh::trust::{
+    Decision, DropReason, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore,
+};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -487,11 +489,10 @@ impl RequestHandler for Dispatcher {
 /// The whole outcome `admit` and `handle` log for a request dropped on its identity's
 /// standing alone; `None` when the request goes on to be judged.
 fn dropped_for(standing: IdentityStanding) -> Option<&'static str> {
-    match standing {
-        IdentityStanding::Trusted { .. } => None,
-        IdentityStanding::Unknown => Some("dropped: unknown identity"),
-        IdentityStanding::Blocked => Some("dropped: blocked identity"),
-    }
+    standing.drop_reason().map(|reason| match reason {
+        DropReason::Unknown => "dropped: unknown identity",
+        DropReason::Blocked => "dropped: blocked identity",
+    })
 }
 
 pub(crate) fn describe_path(path_hash: PathHash) -> String {
