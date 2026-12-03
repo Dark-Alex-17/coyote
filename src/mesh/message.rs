@@ -6759,6 +6759,95 @@ mod tests {
         }
     }
 
+    /// The drops before the verdict each log their own line: a signer whose hash does not
+    /// parse is dropped as a malformed peer message, and a blocked identity's message is
+    /// dropped as blocked under its kind. Neither reaches the surface or the inner sink.
+    #[test]
+    fn a_stored_message_from_a_malformed_or_blocked_signer_is_dropped_with_its_own_line() {
+        crate::testing::install_log_collector();
+        let origin = OriginName([18u8; NAME_HASH_LEN]);
+        let malformed = "malformed-signer";
+        let blocked = hash_of("zq-blocked-sender");
+        let (trust, _tmp) = TrustList::default()
+            .block(&blocked)
+            .open("peer-routing-pre-verdict-drops");
+        let (surface, inner) = recorders();
+        let routing = PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: inner.as_ref(),
+        };
+        let stored = peer_lxmf_message(&outbound(PeerKind::Message, "dropped"), &origin);
+
+        for signer in [malformed, blocked.as_str()] {
+            let delivery = routing.deliver(inbound(
+                stored.fields.clone(),
+                None,
+                Some(stored.content.clone()),
+                signer,
+            ));
+            assert_eq!(delivery, Delivery::Dropped, "{signer}");
+        }
+
+        assert!(surface.delivered.lock().is_empty());
+        assert_eq!(surface.offered(), 0);
+        assert!(inner.messages.lock().is_empty());
+        let logs = crate::testing::debug_snapshot();
+        let expected = format!(
+            "Propagated peer message from {} dropped: the signer's hash is malformed",
+            &malformed[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+        let expected = format!(
+            "Propagated message from {} dropped: blocked identity",
+            &blocked[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+    }
+
+    /// The mark comes before the refusal returns: under collision protection a stored
+    /// message over a colliding record comes back dropped with the bound record already
+    /// marked, and the drop is logged as an untrusted instance.
+    #[test]
+    fn a_refused_stored_message_over_a_colliding_record_is_marked_and_then_dropped() {
+        crate::testing::install_log_collector();
+        let identity = hash_of("zq-marked-then-dropped");
+        let origin = OriginName([19u8; NAME_HASH_LEN]);
+        let (trust, _notes, bound, _tmp) =
+            colliding_routing("peer-routing-mark-then-drop", &identity, &origin);
+        trust.set_collision_protection(true);
+        let (surface, inner) = recorders();
+        let routing = PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: inner.as_ref(),
+        };
+        let stored = peer_lxmf_message(&outbound(PeerKind::Message, "refused"), &origin);
+
+        let delivery = routing.deliver(inbound(
+            stored.fields.clone(),
+            None,
+            Some(stored.content.clone()),
+            &identity,
+        ));
+
+        assert_eq!(delivery, Delivery::Dropped);
+        assert_eq!(mark_on(&trust, &bound), Some(identity.clone()));
+        assert!(surface.delivered.lock().is_empty());
+        assert_eq!(surface.offered(), 0);
+        let dest8 = &destination_address(
+            &origin.0,
+            &AddressHash::new_from_hex_string(&identity).unwrap(),
+        )
+        .to_hex_string()[..8];
+        let expected = format!(
+            "Propagated message from {} dropped: instance {dest8} is not trusted",
+            &identity[..8]
+        );
+        let logs = crate::testing::debug_snapshot();
+        assert!(logs.contains(&expected), "{logs:#?}");
+    }
+
     /// The store-and-forward twin of the link path's identity-changed refusal: an identity
     /// trusted for its own instance only, whose stored message names an instance bound to
     /// another identity, passes the standing gate, is refused by the verdict, marks the

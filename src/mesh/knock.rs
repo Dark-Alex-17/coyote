@@ -2586,6 +2586,237 @@ mod tests {
         assert!(texts[0].starts_with("error: "), "{}", texts[0]);
     }
 
+    /// Puts `holder`'s announce of the instance `name_hash` in the rig's peer table, with
+    /// the trust list's key-change lines going to the rig's surface: a knock that marks
+    /// without a record to mark then shows as a presence line there.
+    fn hear_holder(rig: &Rig, holder: &str, name_hash: &[u8; NAME_HASH_LEN]) {
+        rig.gate
+            .trust
+            .attach_surface(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+        rig.gate.trust.attach_presence(
+            Arc::downgrade(&rig.peers) as Weak<dyn crate::mesh::trust::InstancePresence>
+        );
+        rig.peers.observe(
+            PeerSighting {
+                destination_hash: destination_address(
+                    name_hash,
+                    &AddressHash::new_from_hex_string(holder).unwrap(),
+                )
+                .to_hex_string(),
+                identity_hash: holder.to_string(),
+                name_hash: hex_lower(name_hash),
+                public_key: None,
+                display_name: None,
+                protocol_version: 1,
+                hops: 1,
+            },
+            SystemTime::now(),
+        );
+    }
+
+    /// A knock from `identity` for its own instance `name_hash`.
+    fn own_knock(identity: &str, name_hash: &[u8; NAME_HASH_LEN]) -> InboundKnock {
+        InboundKnock {
+            identity_hash: identity.to_string(),
+            destination_hash: destination_address(
+                name_hash,
+                &AddressHash::new_from_hex_string(identity).unwrap(),
+            )
+            .to_hex_string(),
+            name_hash: hex_lower(name_hash),
+            via: KnockVia::StoreAndForward,
+            intro: Some("hello".to_string()),
+        }
+    }
+
+    /// An allowed knock over no colliding record marks nothing, though the peer table
+    /// holds the instance under another identity trusted for all destinations: with
+    /// protection off the knocker's grant admits it and the human hears nothing.
+    #[test]
+    fn an_allowed_knock_over_no_colliding_record_marks_nothing() {
+        let holder = hash_of("id-holds-allowed");
+        let knocker = hash_of("id-allowed-no-record");
+        let name_hash = [11u8; NAME_HASH_LEN];
+        let rig = Rig::new(
+            "knock-gate-allowed-no-collision",
+            TrustList::default()
+                .identity(&holder, true)
+                .identity(&knocker, true),
+        );
+        hear_holder(&rig, &holder, &name_hash);
+
+        let admission = rig
+            .gate
+            .admit(own_knock(&knocker, &name_hash), now(), SystemTime::now());
+
+        assert_eq!(admission, Admission::AlreadyTrusted);
+        assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
+        assert!(!rig.gate.cache().path().exists());
+    }
+
+    /// A denied knock over no colliding record marks nothing, though the peer table holds
+    /// the instance under an identity trusted for all destinations: the deny decides and
+    /// the human hears nothing.
+    #[test]
+    fn a_denied_knock_over_no_colliding_record_marks_nothing() {
+        let holder = hash_of("id-holds-denied");
+        let knocker = hash_of("id-denied-no-record");
+        let name_hash = [12u8; NAME_HASH_LEN];
+        let knock = own_knock(&knocker, &name_hash);
+        let rig = Rig::new(
+            "knock-gate-denied-no-collision",
+            TrustList::default()
+                .identity(&holder, true)
+                .identity(&knocker, false)
+                .deny(&knock.destination_hash),
+        );
+        hear_holder(&rig, &holder, &name_hash);
+
+        let admission = rig.gate.admit(knock, now(), SystemTime::now());
+
+        assert_eq!(admission, Admission::Denied);
+        assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
+        assert!(!rig.gate.cache().path().exists());
+    }
+
+    /// A default-closed knock is a knock and marks nothing, even under collision
+    /// protection with the instance held in the peer table by an identity trusted for
+    /// all destinations: the knock is cached and surfaced, and its line is the only one.
+    #[test]
+    fn a_default_closed_knock_is_a_knock_and_marks_nothing() {
+        let holder = hash_of("id-holds-closed");
+        let knocker = hash_of("id-closed-knocker");
+        let name_hash = [13u8; NAME_HASH_LEN];
+        let rig = Rig::new(
+            "knock-gate-default-closed-no-mark",
+            TrustList::default()
+                .identity(&holder, true)
+                .identity(&knocker, false),
+        );
+        rig.gate.trust.set_collision_protection(true);
+        hear_holder(&rig, &holder, &name_hash);
+        let before = std::fs::read(rig.gate.trust.path()).unwrap();
+
+        let admission = rig
+            .gate
+            .admit(own_knock(&knocker, &name_hash), now(), SystemTime::now());
+
+        assert_eq!(admission, Admission::Admitted { surfaced: true });
+        assert!(rig.gate.cache().path().exists());
+        let texts = rig.surface.texts();
+        assert_eq!(texts.len(), 1, "only the knock's own line: {texts:#?}");
+        assert!(!texts[0].starts_with("error: "), "{}", texts[0]);
+        assert!(!texts[0].starts_with("warning: "), "{}", texts[0]);
+        assert_eq!(std::fs::read(rig.gate.trust.path()).unwrap(), before);
+    }
+
+    /// A knock whose name hash does not decode is judged by `authorize` on the
+    /// destination it names and never marks: a known identity naming an instance the list
+    /// binds to another identity knocks, and one trusted for all destinations is already
+    /// trusted, with the bound record clean both times.
+    #[test]
+    fn a_knock_without_a_readable_name_hash_is_judged_by_authorize_and_never_marks() {
+        let bound = hash_of("id-bound-fallback");
+        let name_hash = [14u8; NAME_HASH_LEN];
+        let bound_destination = destination_address(
+            &name_hash,
+            &AddressHash::new_from_hex_string(&bound).unwrap(),
+        )
+        .to_hex_string();
+        for (knocker, all_destinations, expected) in [
+            (
+                hash_of("id-fallback-some"),
+                false,
+                Admission::Admitted { surfaced: true },
+            ),
+            (hash_of("id-fallback-all"), true, Admission::AlreadyTrusted),
+        ] {
+            let rig = Rig::new(
+                "knock-gate-fallback-no-mark",
+                TrustList::default()
+                    .identity(&knocker, all_destinations)
+                    .destination(&bound_destination, &bound),
+            );
+            rig.gate
+                .trust
+                .attach_surface(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+
+            let admission = rig.gate.admit(
+                knock_from(&knocker, &bound_destination, KnockVia::StoreAndForward),
+                now(),
+                SystemTime::now(),
+            );
+
+            assert_eq!(admission, expected, "all destinations {all_destinations}");
+            assert!(
+                rig.gate
+                    .trust
+                    .records()
+                    .iter()
+                    .all(|record| record.key_changed.is_none()),
+                "all destinations {all_destinations}: {:#?}",
+                rig.gate.trust.records()
+            );
+            assert!(
+                rig.surface
+                    .texts()
+                    .iter()
+                    .all(|text| !text.starts_with("error: ") && !text.starts_with("warning: ")),
+                "all destinations {all_destinations}: {:#?}",
+                rig.surface.texts()
+            );
+        }
+    }
+
+    /// The standing checks come before any judging: a blocked identity and an unknown
+    /// one, each knocking with a readable name hash for an instance the list binds to
+    /// another identity, are answered blocked and unknown with the record left clean and
+    /// the human told nothing.
+    #[test]
+    fn blocked_and_unknown_knockers_are_answered_before_the_origin_is_judged() {
+        let bound = hash_of("id-bound-standing");
+        let blocked = hash_of("id-blocked-standing");
+        let unknown = hash_of("id-unknown-standing");
+        let name_hash = [15u8; NAME_HASH_LEN];
+        let bound_destination = destination_address(
+            &name_hash,
+            &AddressHash::new_from_hex_string(&bound).unwrap(),
+        )
+        .to_hex_string();
+        let rig = Rig::new(
+            "knock-gate-standing-before-judging",
+            TrustList::default()
+                .block(&blocked)
+                .destination(&bound_destination, &bound),
+        );
+        rig.gate
+            .trust
+            .attach_surface(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+
+        for (knocker, expected) in [
+            (&blocked, Admission::Blocked),
+            (&unknown, Admission::Unknown),
+        ] {
+            let admission =
+                rig.gate
+                    .admit(own_knock(knocker, &name_hash), now(), SystemTime::now());
+            assert_eq!(admission, expected, "{knocker}");
+        }
+
+        assert!(
+            rig.gate
+                .trust
+                .records()
+                .iter()
+                .all(|record| record.key_changed.is_none()),
+            "{:#?}",
+            rig.gate.trust.records()
+        );
+        assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
+        assert!(!rig.gate.cache().path().exists());
+        assert!(rig.gate.tracked_identities().is_empty());
+    }
+
     #[test]
     fn without_a_surface_the_knock_is_cached_but_not_marked_surfaced() {
         let identity = hash_of("id-nosurface");

@@ -12110,7 +12110,8 @@ mod tests {
                 }
             }
         }
-        let mut changed = 0;
+        let mut changed_by_record = 0;
+        let mut changed_by_presence = 0;
         for (standing, presented, collision, protection, presence) in cases {
             let case = format!(
                 "{standing:?} {presented:?} collision={collision} protection={protection} \
@@ -12174,11 +12175,38 @@ mod tests {
             );
 
             if origin.verdict.rule == Rule::IdentityChanged {
-                changed += 1;
                 assert_eq!(origin.verdict.decision, Decision::Refuse, "{case}");
+                if origin.collisions.is_empty() {
+                    changed_by_presence += 1;
+                } else {
+                    changed_by_record += 1;
+                }
             }
         }
-        assert!(changed > 0, "no case reached identity changed");
+        assert_eq!(
+            changed_by_record, 10,
+            "identity changed over a colliding record"
+        );
+        assert_eq!(changed_by_presence, 1, "identity changed over a presence");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "an identity change is always a refusal")]
+    fn marking_an_allowed_identity_change_is_a_debug_assertion_failure() {
+        let fx = Fixture::new("trust-allowed-identity-change-mark");
+        let presenter = announced("alpha");
+        let judgement = OriginJudgement {
+            origin: OriginVerdict {
+                verdict: verdict(Decision::Allow, Rule::IdentityChanged),
+                destination: parse_hash(&presenter.destination_hash).unwrap(),
+                collisions: Vec::new(),
+            },
+            trust: &fx.store,
+            now: t_epoch(3_000),
+            mark: Mark::OnKeyChange,
+        };
+        judgement.mark(&presenter.identity_hash, &presenter.name_hash);
     }
 
     /// The presence rung of `authorize_origin`: under collision protection an identity

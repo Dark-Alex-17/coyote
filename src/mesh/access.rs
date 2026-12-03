@@ -5557,6 +5557,45 @@ mod tests {
         );
     }
 
+    /// The other drops before the verdict log their own lines: a signer whose hash does
+    /// not parse is dropped as malformed, and an identity with no record at all as
+    /// unknown. Neither is asked for admission or reaches the inner sink.
+    #[test]
+    fn a_stored_access_request_from_a_malformed_or_unknown_signer_is_dropped_with_its_own_line() {
+        crate::testing::install_log_collector();
+        let origin = OriginName([14u8; NAME_HASH_LEN]);
+        let malformed = "unparsed-signer";
+        let unknown = hex_lower(&[0x5e; 16]);
+        let (trust, _tmp) = TrustList::default().open("access-route-pre-verdict-drops");
+        let request = validate_access("a-1", strings(&["src/x.rs"]), "please").unwrap();
+        let surface = ScriptedSurface::answering(AccessOutcome::Pending);
+        let inner = CountingSink::default();
+        let routing = AccessRouting {
+            trust: &trust,
+            surface: Some(Arc::clone(&surface) as Arc<dyn AccessSurface>),
+            inner: &inner,
+        };
+
+        for signer in [malformed, unknown.as_str()] {
+            let delivery = routing.deliver(fetched(&access_message(&request, &origin), signer));
+            assert_eq!(delivery, Delivery::Dropped, "{signer}");
+        }
+
+        assert_eq!(surface.admissions(), 0);
+        assert_eq!(inner.count(), 0);
+        let logs = crate::testing::debug_snapshot();
+        let expected = format!(
+            "Propagated access request from {} dropped: the signer's hash is malformed",
+            &malformed[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+        let expected = format!(
+            "Propagated access request from {} dropped: unknown identity",
+            &unknown[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+    }
+
     /// A destination-tier sender passes the identity-standing gate: an identity trusted
     /// for its own instance only (no all-destinations grant) has its stored access request
     /// filed in either mode, with no mark, no line and no write.

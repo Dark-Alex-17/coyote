@@ -4198,6 +4198,30 @@ pub(crate) mod network {
         );
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "only a refused judgement takes the refusal path")]
+    fn an_allowed_judgement_on_the_refusal_path_is_a_debug_assertion_failure() {
+        let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .destination(
+                &destination_address(&origin.0, &identity.address_hash).to_hex_string(),
+                &identity.address_hash.to_hex_string(),
+            )
+            .open("request-dispatch-refusal-allowed");
+        let dispatcher = Dispatcher::new(trust.clone(), Arc::new(SpySink::default()));
+
+        refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DestinationTrusted,
+            &identity,
+            origin,
+            &Mutex::new(Vec::new()),
+        );
+    }
+
     /// An identity-changed refusal answers `NoAccess` and files no knock: the store's
     /// key-change line to the human stands in for it. The instance named is one the list
     /// binds to another identity.
