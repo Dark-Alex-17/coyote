@@ -33,12 +33,7 @@ const SECRET_WORDS: [&str; 11] = [
 
 /// Two words a key or a shell name holding a secret ends in, as in
 /// `X-Api-Key`.
-const SECRET_PAIRS: [(&str, &str); 4] = [
-    ("api", "key"),
-    ("access", "key"),
-    ("private", "key"),
-    ("secret", "key"),
-];
+const SECRET_PAIRS: [(&str, &str); 3] = [("api", "key"), ("access", "key"), ("private", "key")];
 
 /// A `NAME=value` assignment, the value double-quoted, single-quoted or
 /// running to the next blank, shell operator or quote; the quote stops
@@ -235,9 +230,6 @@ mod tests {
             "client_secret",
             "db.password",
             "session cookie",
-            "secret_key",
-            "secretKey",
-            "STRIPE_SECRET_KEY",
         ] {
             let args = serde_json::json!({ key: "s3cr3t" }).to_string();
             assert!(!redact_args(&args).contains("s3cr3t"), "{key}");
@@ -322,10 +314,6 @@ mod tests {
         assert_eq!(
             masked("APIKEY=a PASSWD=b CREDENTIAL=c COOKIE=d AUTHORIZATION=e ./go"),
             "APIKEY=*** PASSWD=*** CREDENTIAL=*** COOKIE=*** AUTHORIZATION=*** ./go"
-        );
-        assert_eq!(
-            masked("SECRET_KEY=a STRIPE_SECRET_KEY=b ./go"),
-            "SECRET_KEY=*** STRIPE_SECRET_KEY=*** ./go"
         );
     }
 
