@@ -1,0 +1,13 @@
+{
+  "replies": [
+    {
+      "match": "source file",
+      "tool_calls": [{"name": "count_lines", "arguments": {}}]
+    },
+    {
+      "match_tool": "total",
+      "pace_ms": 15,
+      "text": "The project is small: three files and about forty lines.\n\n| File | Lines | What it does |\n|------|------:|--------------|\n| `src/main.rs` | 8 | Reads `notes.md` and prints it |\n| `src/parse.rs` | 19 | Splits the text into blocks |\n| `src/render.rs` | 13 | Turns blocks back into text |\n\n`parse.rs` is the largest. A next step could be **tests for `parse`**, since nothing covers it yet."
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+# Every test runs in its own process under nextest, so `#[serial]` does not
+# serialise the pty suites; this group caps how many drive a pty at once.
+# Eight suits a many-core host (a full local run on 18 CPUs stays reliable at
+# it); on a smaller host pass `--test-threads N` or run `just test-pty <area>`.
+# A pty test that fails gets one retry, locally as on CI. The CI runners have
+# 3 or 4 CPUs, so the `ci-pty` profile below keeps them at 2.
+[test-groups]
+pty = { max-threads = 8 }
+
+# The one list of pty binaries. Every profile inherits this override, and CI
+# selects by `group(pty)`: the main step runs `-E 'not group(pty)'` under the
+# `ci` profile, the pty step `-E 'group(pty)'` under `ci-pty`. nextest does
+# not accept `group()` in a `default-filter`, so the split lives on the
+# command line.
+[[profile.default.overrides]]
+filter = """
+binary(editor_setting_usage) | binary(prompt_protocol) | binary(pty_hygiene)
+| binary(theme_setting_usage) | binary(tui_composer_and_queue)
+| binary(tui_lifecycle_and_signals) | binary(tui_modals) | binary(tui_pager_and_roster)
+| binary(tui_palette_and_rewind) | binary(tui_tools) | binary(tui_usage_probe)
+"""
+test-group = "pty"
+retries = 1
+
+[profile.ci]
+fail-fast = false
+
+# Runs only the pty group, so this cap is the pty cap on CI.
+[profile.ci-pty]
+fail-fast = false
+retries = 1
+test-threads = 2

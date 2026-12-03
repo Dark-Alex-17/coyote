@@ -1,0 +1,13 @@
+{
+  "replies": [
+    {
+      "match": "needs tests",
+      "tool_calls": [{"name": "count_lines", "arguments": {}}]
+    },
+    {
+      "match_tool": "total",
+      "pace_ms": 15,
+      "text": "Start with `src/parse.rs`. At 19 lines it is the largest file, and every other module depends on what `parse` returns.\n\nGood first cases:\n\n- an empty file\n- a heading followed by a list\n- a line that is only spaces"
+    }
+  ]
+}

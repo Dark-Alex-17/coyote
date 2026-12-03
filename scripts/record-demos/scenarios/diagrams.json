@@ -1,0 +1,19 @@
+{
+  "replies": [
+    {
+      "match": "release flow",
+      "pace_ms": 15,
+      "text": "Here is the flow from a change to a release:\n\n```mermaid\nflowchart LR\n    A[Write code] --> B[Run tests]\n    B --> C{Pass?}\n    C -->|yes| D[Ship]\n    C -->|no| A\n```\n\nA failing test sends the change back to the start."
+    },
+    {
+      "match": "build times",
+      "pace_ms": 15,
+      "text": "Build time per module, then the last forty test runs:\n\n```chart\ntype: bar\ntitle: Build time (s)\nheight: 8\nbars:\n  - {label: parse, value: 7}\n  - {label: render, value: 4}\n  - {label: cli, value: 5}\n  - {label: tests, value: 9}\n```\n\n```chart\n{\"type\": \"sparkline\", \"title\": \"Test run (ms)\", \"height\": 6, \"data\": [3, 5, 2, 8, 6, 9, 4, 7, 5, 6, 4, 6, 8, 7, 5, 3, 4, 6, 9, 8, 6, 5, 7, 4, 3, 5, 6, 8, 7, 9, 6, 5, 4, 6, 7, 5, 8, 6, 4, 5]}\n```"
+    },
+    {
+      "match": "sum of squares",
+      "pace_ms": 15,
+      "text": "The sum of the first $n$ squares has a closed form:\n\n$$\\sum_{i=1}^{n} i^2 = \\frac{n(n+1)(2n+1)}{6}$$\n\nFor $n=3$ that is $1 + 4 + 9 = 14$, and each term is $x^2$ for $x = i$."
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "replies": [
+    {
+      "match": "Tell me a joke",
+      "pace_ms": 30,
+      "text": "Why don't skeletons fight each other?\n\nThey don't have the guts!\n\nWant to hear another one?"
+    },
+    {
+      "match": "Tell me a joke",
+      "pace_ms": 30,
+      "text": "Why don't scientists trust atoms?\n\nBecause they make up everything!"
+    }
+  ]
+}
