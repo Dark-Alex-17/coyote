@@ -6243,6 +6243,7 @@ mod tests {
             fx.store
                 .seed_self_trust(&old, true, t_epoch(2_000))
                 .unwrap();
+            let before = record(&fx.store, &new.identity_hash);
 
             assert_eq!(
                 fx.store
@@ -6254,6 +6255,14 @@ mod tests {
             let granted = record(&fx.store, &new.identity_hash);
             assert!(granted.all_destinations);
             assert_eq!(granted.label, None);
+            assert_eq!(
+                (granted.added_at, granted.last_seen_at),
+                (before.added_at, before.last_seen_at)
+            );
+            assert_eq!(
+                (granted.added_at, granted.last_seen_at),
+                (t_epoch(1_500), t_epoch(1_000))
+            );
         }
 
         #[test]
@@ -11958,26 +11967,44 @@ mod tests {
 
     #[test]
     fn binding_conflicts_list_the_record_on_disk_before_the_session_record() {
-        let fx = Fixture::new("trust-binding-conflicts-disk-first");
-        let (on_disk, rotated) = trusted_then_rotated(&fx);
-        fx.announce(&rotated, t_epoch(3_500));
-        fx.store
-            .trust_destination_for_session(&fx.mesh, &rotated.destination_hash, t_epoch(4_000))
-            .unwrap();
-        let third = announced("alpha");
-        let name_hash = decode_name_hash(&third.name_hash).unwrap();
+        let name_hash = [0x42; NAME_HASH_LEN];
+        let instance = |identity: &str| {
+            let address = destination_address(&name_hash, &parse_hash(identity).unwrap());
+            (identity.to_string(), address.to_hex_string())
+        };
+        let (first, second) = (instance(&fake_hash(0x11)), instance(&fake_hash(0x22)));
+        // The session record's address sorts first, so only the disk-first chain lists
+        // the record on disk first; a sorted or merged walk would not.
+        let (on_disk, for_session) = if first.1 > second.1 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(for_session.1 < on_disk.1);
+        let bound_to = |identity: &str| DestinationEntry {
+            identity: identity.to_string(),
+            added_at: Stamp::new(t_epoch(1_000)),
+            last_seen_at: Stamp::new(t_epoch(1_000)),
+            label: None,
+            note: None,
+            key_changed: None,
+        };
+        let mut state = State::default();
+        state
+            .file
+            .destinations
+            .insert(on_disk.1.clone(), bound_to(&on_disk.0));
+        state
+            .session_destinations
+            .insert(for_session.1.clone(), bound_to(&for_session.0));
 
-        let listed: Vec<String> = fx
-            .store
-            .binding_conflicts(&third.identity_hash, &name_hash)
+        let listed: Vec<String> = state
+            .binding_conflicts(&fake_hash(0x33), &name_hash)
             .into_iter()
             .map(|conflict| conflict.destination_hash)
             .collect();
 
-        assert_eq!(
-            listed,
-            vec![on_disk.destination_hash, rotated.destination_hash]
-        );
+        assert_eq!(listed, vec![on_disk.1, for_session.1]);
     }
 
     #[test]
