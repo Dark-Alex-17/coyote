@@ -377,9 +377,42 @@ impl CardCadence {
     }
 
     /// Drops the stops of the sessions `known` says are gone, as from the peer table,
-    /// and writes the refusals when any went.
+    /// and writes the refusals when any went. Of those sessions it also forgets, without
+    /// a write, the asks and contact skips no decision reads any more (see
+    /// `ask_is_inert` and `skip_is_inert`). `known` is called with the state let go.
     pub(crate) fn prune_refusals(&self, known: impl Fn(&str) -> bool) {
-        let held = self.state.read(|state| state.refused.to_vec());
+        let now = self.now();
+        let (held, inert) = self.state.read(|state| {
+            let inert: HashSet<String> = state
+                .last_asked
+                .keys()
+                .filter(|destination| Self::ask_is_inert(state, destination, now))
+                .chain(
+                    state
+                        .contact_skipped
+                        .keys()
+                        .filter(|destination| Self::skip_is_inert(state, destination, now)),
+                )
+                .cloned()
+                .collect();
+            (state.refused.to_vec(), inert)
+        });
+        let inert_gone: Vec<String> = inert
+            .into_iter()
+            .filter(|destination| !known(destination))
+            .collect();
+        if !inert_gone.is_empty() {
+            self.state.update(|state| {
+                for destination in &inert_gone {
+                    if Self::ask_is_inert(state, destination, now) {
+                        state.last_asked.remove(destination);
+                    }
+                    if Self::skip_is_inert(state, destination, now) {
+                        state.contact_skipped.remove(destination);
+                    }
+                }
+            });
+        }
         let gone: HashSet<String> = held
             .into_iter()
             .filter(|destination| !known(destination))
@@ -403,6 +436,28 @@ impl CardCadence {
             },
             write_refusals,
         );
+    }
+
+    /// Whether `destination`'s last ask is one no decision reads: `admits` looks at it
+    /// only inside the interval, but `refused` compares any age of it with a later
+    /// contact.
+    fn ask_is_inert(state: &CadenceState, destination: &str, now: Instant) -> bool {
+        state.last_asked.get(destination).is_some_and(|asked| {
+            now.saturating_duration_since(*asked) >= CARD_FETCH_MIN_INTERVAL
+                && state
+                    .contacted
+                    .get(destination)
+                    .is_none_or(|contacted| contacted <= asked)
+        })
+    }
+
+    /// Whether `destination`'s contact skip is past the interval `skipped_lately` looks
+    /// inside.
+    fn skip_is_inert(state: &CadenceState, destination: &str, now: Instant) -> bool {
+        state
+            .contact_skipped
+            .get(destination)
+            .is_some_and(|at| now.saturating_duration_since(*at) >= CARD_FETCH_MIN_INTERVAL)
     }
 
     /// The session served this node a card or a message: it has been heard in this run,
@@ -1623,6 +1678,55 @@ mod tests {
         let state_free = state_free.into_inner();
         assert!(!state_free.is_empty());
         assert!(state_free.iter().all(|free| *free), "{state_free:?}");
+    }
+
+    /// A prune forgets a gone session's ask and contact skip once the interval has
+    /// passed, as no decision reads them then, but keeps an ask a later contact came
+    /// during, which `refused` still reads, and everything of a session still known.
+    /// Nothing of this is written.
+    #[test]
+    fn a_prune_forgets_the_asks_of_a_gone_session_that_no_decision_reads() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-prune-inert");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        let (known, contacted_during_ask) = ("e".repeat(32), "f".repeat(32));
+        for destination in [D, known.as_str()] {
+            assert!(cadence.admit(destination, CardTrigger::Heard, false));
+            cadence.advance(Duration::from_secs(1));
+            assert!(!cadence.admit(destination, CardTrigger::Contacted, false));
+            cadence.advance(Duration::from_secs(1));
+            assert!(cadence.refused(destination));
+            assert!(cadence.admit(destination, CardTrigger::Granted, true));
+            assert!(!cadence.admit(destination, CardTrigger::Reheard, false));
+        }
+        assert!(cadence.admit(&contacted_during_ask, CardTrigger::OwnerGranted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(!cadence.admit(&contacted_during_ask, CardTrigger::Contacted, false));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        let (gone_before, known_before, contacted_before) = (
+            held(&cadence, D),
+            held(&cadence, &known),
+            held(&cadence, &contacted_during_ask),
+        );
+        assert!(gone_before.last_asked.is_some() && gone_before.contact_skipped.is_some());
+        let arrivals = arrivals_on(&path);
+
+        cadence.prune_refusals(|destination| destination == known);
+
+        assert_eq!(
+            held(&cadence, D),
+            Held {
+                last_asked: None,
+                contact_skipped: None,
+                ..gone_before
+            }
+        );
+        assert_eq!(held(&cadence, &known), known_before);
+        assert_eq!(held(&cadence, &contacted_during_ask), contacted_before);
+        assert!(contacted_before.last_asked.is_some());
+        assert!(!path.exists());
+        assert!(state_free_at_writes(&path).is_empty());
+        assert_eq!(arrivals_on(&path), arrivals);
     }
 }
 
