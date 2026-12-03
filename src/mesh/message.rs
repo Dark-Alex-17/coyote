@@ -28,9 +28,7 @@ use crate::mesh::request::{
     OriginName, RefusalCode, RemoteRefusal, Reply, RequestError, RequestOptions, redact_hashes,
     refusal_remedy, request_remedy, short,
 };
-use crate::mesh::trust::{
-    Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore, same_hash,
-};
+use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     CappedText, age_text, canonical_hash, capped_peer_text, display_text, hex_lower,
@@ -3559,40 +3557,31 @@ impl InboundSink for PeerRouting<'_> {
             }
         };
         let kind = raw.kind;
-        let Ok(identity) = AddressHash::new_from_hex_string(&message.source_identity_hash) else {
-            debug!("Propagated peer message from {id8} dropped: the signer's hash is malformed");
-            return Delivery::Dropped;
+        let judgement = match self.trust.admit_stored_origin(
+            &message.source_identity_hash,
+            &name_hash,
+            SystemTime::now,
+        ) {
+            StoredOrigin::Malformed => {
+                debug!(
+                    "Propagated peer message from {id8} dropped: the signer's hash is malformed"
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Dropped(reason) => {
+                debug!(
+                    "Propagated {kind} from {id8} dropped: {} identity",
+                    reason.as_str()
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Judged(judgement) => judgement,
         };
-        let standing = match self.trust.identity_standing(&message.source_identity_hash) {
-            IdentityStanding::Trusted { .. } => None,
-            IdentityStanding::Unknown => Some("unknown"),
-            IdentityStanding::Blocked => Some("blocked"),
-        };
-        if let Some(standing) = standing {
-            debug!("Propagated {kind} from {id8} dropped: {standing} identity");
-            return Delivery::Dropped;
-        }
-        let now = SystemTime::now();
-        let OriginVerdict {
-            verdict,
-            destination,
-            collisions,
-        } = self.trust.authorize_origin_at(&identity, &name_hash, now);
-        raw.source_destination = destination.to_hex_string();
+        let now = judgement.now();
+        raw.source_destination = judgement.origin.destination.to_hex_string();
         let dest8 = short(&raw.source_destination).to_string();
-        if !collisions.is_empty() || verdict.rule == Rule::IdentityChanged {
-            let outcome = match verdict.decision {
-                Decision::Allow => KeyChangeOutcome::Served,
-                Decision::Refuse => KeyChangeOutcome::Refused,
-            };
-            self.trust.note_key_change(
-                &message.source_identity_hash,
-                &hex_lower(&name_hash),
-                outcome,
-                now,
-            );
-        }
-        if verdict.decision != Decision::Allow {
+        judgement.mark(&message.source_identity_hash, &hex_lower(&name_hash));
+        if judgement.origin.verdict.decision != Decision::Allow {
             debug!("Propagated {kind} from {id8} dropped: instance {dest8} is not trusted");
             return Delivery::Dropped;
         }

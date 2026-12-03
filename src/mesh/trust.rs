@@ -858,8 +858,10 @@ pub(crate) enum Mark {
     /// Only when there is a colliding record to mark, or an identity-changed refusal,
     /// which over no record is a presence collision. A request served over no record pays
     /// nothing more than its verdict. A refusal's own rule gate (identity changed or
-    /// destination denied) is redundant with this test, since every other refusal rule
-    /// carries no collisions and is not identity changed, so a caller may mark any refusal.
+    /// destination denied) is redundant with this test: `collision_refuses` rewrites a
+    /// default-closed verdict with collisions to identity changed, so a default-closed
+    /// refusal that survives carries none, and a block is never scanned for collisions.
+    /// A caller may mark any refusal.
     OnKeyChange,
 }
 
@@ -875,6 +877,12 @@ pub(crate) struct OriginJudgement<'a> {
 }
 
 impl OriginJudgement<'_> {
+    /// The instant the verdict was judged at, for a caller that stamps the request it
+    /// admits with the same clock reading.
+    pub(crate) fn now(&self) -> SystemTime {
+        self.now
+    }
+
     /// Asks `note_key_change` for the owner line when the judgement's `Mark` says it is
     /// due. The caller names the identity and instance as it always has; the instant is
     /// the one the verdict was judged at, so the line sees the peer table the verdict saw.
@@ -901,6 +909,15 @@ impl OriginJudgement<'_> {
             );
         }
     }
+}
+
+/// `admit_stored_origin`'s answer for a stored message or access request, in the order the
+/// checks run: a signer hash that does not parse, a drop at the identity tier, or the
+/// judgement of the origin.
+pub(crate) enum StoredOrigin<'a> {
+    Malformed,
+    Dropped(DropReason),
+    Judged(OriginJudgement<'a>),
 }
 
 /// The peer table as the trust list sees it: a presence cache that may hold an instance
@@ -990,7 +1007,6 @@ pub(crate) enum DropReason {
 
 impl DropReason {
     /// The bare word message and access set in their "dropped: {standing} identity" lines.
-    #[cfg(test)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -1700,6 +1716,25 @@ impl TrustStore {
             now,
             mark,
         }
+    }
+
+    /// The gate a stored message or access request passes before its origin is trusted:
+    /// the signer's hash must parse and its identity stand trusted, and only then is the
+    /// clock read and the origin judged, marking on a key change. Nothing is judged or
+    /// marked for a malformed or dropped signer.
+    pub(crate) fn admit_stored_origin(
+        &self,
+        signer_hex: &str,
+        name_hash: &[u8; NAME_HASH_LEN],
+        now: impl FnOnce() -> SystemTime,
+    ) -> StoredOrigin<'_> {
+        let Ok(identity) = AddressHash::new_from_hex_string(signer_hex) else {
+            return StoredOrigin::Malformed;
+        };
+        if let Some(reason) = self.identity_standing(signer_hex).drop_reason() {
+            return StoredOrigin::Dropped(reason);
+        }
+        StoredOrigin::Judged(self.judge_origin(&identity, name_hash, now(), Mark::OnKeyChange))
     }
 
     /// `authorize_origin_at` judged now.
