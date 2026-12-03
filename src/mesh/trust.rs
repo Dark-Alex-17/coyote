@@ -618,8 +618,8 @@ impl TrustMutation {
     }
 }
 
-/// Tells `observer` the identity grant went, if it was one, then each destination record
-/// `removed` with it.
+/// Tells `observer` the identity-tier grant went, when `was_granting`, then each
+/// destination record in `removed`.
 fn revoke_identity(
     observer: &dyn TrustObserver,
     identity: String,
@@ -3832,8 +3832,8 @@ pub(crate) fn nothing_to_untrust_identity(
     )
 }
 
-/// The record of `destination` in `file`, else in `session`. Takes the file apart from
-/// the state so a mutation can look up its working copy.
+/// The record of `destination` in `file`, else in `session`. Takes the file separately
+/// from the state, so a mutation can look it up in its working copy.
 fn destination_in<'a>(
     file: &'a TrustFile,
     session: &'a BTreeMap<String, DestinationEntry>,
@@ -3875,7 +3875,8 @@ fn identity_entry(now: SystemTime, last_seen: SystemTime, all_destinations: bool
 
 /// Gives this node's own `identity` its grant for every destination: an existing record
 /// gains the flag and keeps its label, a new one is labelled `this node`. Returns whether
-/// the grant is new.
+/// the grant is new. It does not check for a block: the caller refuses a blocked identity
+/// first, since a blocked identity gets no grant.
 fn grant_self(file: &mut TrustFile, identity: &str, now: SystemTime) -> bool {
     match file.identities.get_mut(identity) {
         Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
@@ -9332,7 +9333,7 @@ mod tests {
     }
 
     #[test]
-    fn each_revoking_mutation_tells_its_events_in_order() {
+    fn identity_revokes_and_self_rotation_tell_their_events_in_order() {
         let (identity, first, second) = (fake_hash(0x11), fake_hash(0x22), fake_hash(0x33));
         let removed = vec![first.clone(), second.clone()];
         let revoked = |tier, destination: Option<&String>, reason| {
