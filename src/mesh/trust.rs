@@ -13063,6 +13063,190 @@ mod tests {
         );
     }
 
+    /// The instances holding a presence memo, oldest first.
+    fn memo_order(state: &State) -> Vec<String> {
+        state.presence_memo_order.iter().cloned().collect()
+    }
+
+    /// The `(name hash, holder)` pairs whose shared line was told, oldest first.
+    fn shared_line_order(state: &State) -> Vec<(String, String)> {
+        state.presence_surfaced_order.iter().cloned().collect()
+    }
+
+    /// A standing memo refused again keeps its holder and its place, so it is still the
+    /// first to go; at exactly the cap nothing goes, and one more evicts the oldest alone.
+    #[test]
+    fn a_standing_presence_memo_keeps_its_place_and_one_past_the_cap_evicts_the_oldest() {
+        let holder = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let other = fake_hash(0x33);
+        let mut state = State::default();
+        let instance = |n: usize| format!("instance-{n}");
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            state.remember_refusal(&instance(n), &holder, &presenter);
+        }
+        state.remember_refusal(&instance(0), &other, &other);
+        assert_eq!(
+            state.presence_memos.get(&instance(0)),
+            Some(&PresenceMemo {
+                holder: holder.clone(),
+                refused: BTreeSet::from([presenter.clone(), other.clone()]),
+                told: BTreeSet::new(),
+            }),
+            "the memo refused again keeps its holder and adds the refused"
+        );
+        let order = memo_order(&state);
+        assert_eq!(
+            order.len(),
+            PRESENCE_SURFACED_CAP,
+            "nothing goes at the cap"
+        );
+        assert_eq!(
+            order[..2],
+            [instance(0), instance(1)],
+            "refusing again leaves the memo's place"
+        );
+
+        state.remember_refusal(&instance(PRESENCE_SURFACED_CAP), &holder, &presenter);
+        let order = memo_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(
+            order[0],
+            instance(1),
+            "one past the cap evicts the oldest and only it"
+        );
+        assert!(!state.presence_memos.contains_key(&instance(0)));
+        assert!(state.presence_memos.contains_key(&instance(1)));
+    }
+
+    /// A pair told again is refused without moving, so it is still the first to go; at
+    /// exactly the cap nothing goes, and one more evicts the oldest alone.
+    #[test]
+    fn a_shared_line_told_again_keeps_its_place_and_one_past_the_cap_evicts_the_oldest() {
+        let holder = fake_hash(0x11);
+        let mut state = State::default();
+        let pair = |n: usize| (format!("instance-{n}"), holder.clone());
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            assert!(state.remember_shared_line(pair(n)));
+        }
+        assert!(
+            !state.remember_shared_line(pair(0)),
+            "the oldest pair is still held at the cap"
+        );
+        let order = shared_line_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(
+            order[..2],
+            [pair(0), pair(1)],
+            "telling a pair again leaves its place"
+        );
+
+        assert!(state.remember_shared_line(pair(PRESENCE_SURFACED_CAP)));
+        let order = shared_line_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(
+            order[0],
+            pair(1),
+            "one past the cap evicts the oldest and only it"
+        );
+        assert!(!state.remember_shared_line(pair(1)));
+        assert!(state.remember_shared_line(pair(0)));
+    }
+
+    /// Blocking an identity leaves the other memos in their order, so the next to go past
+    /// the cap is the oldest survivor.
+    #[test]
+    fn forgetting_the_memos_naming_an_identity_keeps_the_survivors_in_order() {
+        let kept = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let blocked = fake_hash(0x44);
+        let mut state = State::default();
+        let instance = |n: usize| format!("instance-{n}");
+
+        state.remember_refusal(&instance(0), &blocked, &presenter);
+        state.remember_refusal(&instance(1), &kept, &presenter);
+        state.remember_refusal(&instance(2), &kept, &blocked);
+        state.remember_refusal(&instance(3), &kept, &presenter);
+        state.remember_refusal(&instance(4), &blocked, &presenter);
+        state.forget_presence_memos_naming(&blocked);
+        assert_eq!(memo_order(&state), [instance(1), instance(3)]);
+
+        let filled = PRESENCE_SURFACED_CAP + 3;
+        for n in 5..filled {
+            state.remember_refusal(&instance(n), &kept, &presenter);
+        }
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP);
+        assert!(state.presence_memos.contains_key(&instance(1)));
+
+        state.remember_refusal(&instance(filled), &kept, &presenter);
+        let order = memo_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(order[0], instance(3), "the oldest survivor went first");
+        assert!(!state.presence_memos.contains_key(&instance(1)));
+        assert!(state.presence_memos.contains_key(&instance(3)));
+    }
+
+    /// A forgotten memo leaves no place behind: refilled to the cap nothing goes, and one
+    /// more evicts the oldest memo still held.
+    #[test]
+    fn a_forgotten_presence_memo_leaves_no_place_in_the_order() {
+        let holder = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let mut state = State::default();
+        let instance = |n: usize| format!("instance-{n}");
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            state.remember_refusal(&instance(n), &holder, &presenter);
+        }
+        state.forget_presence_memo(&instance(1));
+        assert!(!state.presence_memos.contains_key(&instance(1)));
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP - 1);
+
+        state.remember_refusal(&instance(PRESENCE_SURFACED_CAP), &holder, &presenter);
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP);
+        assert!(state.presence_memos.contains_key(&instance(0)));
+
+        state.remember_refusal(&instance(PRESENCE_SURFACED_CAP + 1), &holder, &presenter);
+        let order = memo_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(order[0], instance(2));
+        assert!(!state.presence_memos.contains_key(&instance(0)));
+    }
+
+    /// A shared line rolled back leaves no place behind: refilled to the cap nothing goes,
+    /// and one more evicts the oldest pair still held.
+    #[test]
+    fn a_rolled_back_shared_line_leaves_no_place_in_the_order() {
+        let holder = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let mut state = State::default();
+        let pair = |n: usize| (format!("instance-{n}"), holder.clone());
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            assert!(state.remember_shared_line(pair(n)));
+        }
+        let line = PresenceLine {
+            old_destination: fake_hash(0x33),
+            old_identity: holder.clone(),
+            remembered: true,
+            told: false,
+        };
+        state.forget_presence(&pair(1).0, &presenter, &line);
+        assert_eq!(shared_line_order(&state).len(), PRESENCE_SURFACED_CAP - 1);
+
+        assert!(state.remember_shared_line(pair(PRESENCE_SURFACED_CAP)));
+        assert_eq!(shared_line_order(&state).len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(shared_line_order(&state)[0], pair(0));
+
+        assert!(state.remember_shared_line(pair(PRESENCE_SURFACED_CAP + 1)));
+        let order = shared_line_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(order[0], pair(2));
+        assert!(state.remember_shared_line(pair(1)));
+    }
+
     #[test]
     fn a_record_on_disk_outranks_a_session_record_of_the_same_destination() {
         let tmp = TempDir::new("trust-disk-outranks-session");
