@@ -415,6 +415,11 @@ impl PeerTable {
         self.presence.lock().keys().cloned().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn route_alive_keys(&self) -> Vec<String> {
+        self.route_alive.lock().keys().cloned().collect()
+    }
+
     /// Makes `instance_id` the node `mark_served` marks for, and takes its marks off the
     /// rows as "served the previous run". A node started for a fork claims the fork's id;
     /// what it already held as the previous run stays. Other nodes' marks are left alone.
@@ -472,6 +477,7 @@ impl PeerTable {
             self.link_failed.lock().remove(&oldest);
             self.presence.lock().remove(&oldest);
             self.announce_clocks.lock().remove(&oldest);
+            self.route_alive.lock().remove(&oldest);
         }
         self.dirty.store(true, Ordering::Release);
         change
@@ -547,7 +553,9 @@ impl PeerTable {
     /// Notes that a route to `destination_hash` was heard at `at` from a path response
     /// that may be a stored copy: the row does not age out for `PEER_TTL` after it.
     pub(crate) fn note_route_alive(&self, destination_hash: &str, at: SystemTime) {
-        if self.inner.lock().contains_key(destination_hash) {
+        // Nested as `sweep` nests them, so a row swept or evicted meanwhile is never left noted.
+        let peers = self.inner.lock();
+        if peers.contains_key(destination_hash) {
             self.route_alive
                 .lock()
                 .insert(destination_hash.to_string(), at);
@@ -1877,6 +1885,32 @@ mod tests {
         assert!(!table.link_failed("0000"));
         assert!(!table.presence_keys().contains(&"0000".to_string()));
         assert!(!table.is_replay("0000", &heard));
+    }
+
+    #[test]
+    fn route_alive_keeps_only_rows_still_in_the_table_under_churn() {
+        let (table, _tmp) = table("peers-cap-route-alive");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        for i in 0..3 * PEER_TABLE_MAX_ENTRIES {
+            let hash = format!("{i:04}");
+            let at = t0 + Duration::from_secs(i as u64);
+            table.observe(sighting(&hash, None), at);
+            table.note_route_alive(&hash, at);
+        }
+
+        let rows = hashes(&table);
+        let noted = table.route_alive_keys();
+        assert!(
+            noted.len() <= PEER_TABLE_MAX_ENTRIES,
+            "{} route_alive entries for a table capped at {PEER_TABLE_MAX_ENTRIES}",
+            noted.len()
+        );
+        let orphans: Vec<&String> = noted.iter().filter(|key| !rows.contains(key)).collect();
+        assert!(
+            orphans.is_empty(),
+            "{} entries without a row",
+            orphans.len()
+        );
     }
 
     #[test]
