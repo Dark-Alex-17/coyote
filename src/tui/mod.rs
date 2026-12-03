@@ -29,7 +29,6 @@ mod lend;
 mod modal;
 mod pager;
 mod queued;
-mod redact;
 mod redirect;
 mod render;
 mod rewind;
