@@ -410,6 +410,31 @@ impl PeerTable {
         *self.persist_hook.lock() = Some(Box::new(hook));
     }
 
+    #[cfg(test)]
+    pub(crate) fn presence_keys(&self) -> Vec<String> {
+        self.presence.lock().keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route_alive_keys(&self) -> Vec<String> {
+        self.route_alive.lock().keys().cloned().collect()
+    }
+
+    /// Holds `route_alive` so a test can see what waits on it. The holder may probe the
+    /// row lock only with `try_lock` (`row_lock_is_held`), since production takes `inner`
+    /// before `route_alive`.
+    #[cfg(test)]
+    pub(crate) fn hold_route_alive(
+        &self,
+    ) -> parking_lot::MutexGuard<'_, BTreeMap<String, SystemTime>> {
+        self.route_alive.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_lock_is_held(&self) -> bool {
+        self.inner.try_lock().is_none()
+    }
+
     /// Makes `instance_id` the node `mark_served` marks for, and takes its marks off the
     /// rows as "served the previous run". A node started for a fork claims the fork's id;
     /// what it already held as the previous run stays. Other nodes' marks are left alone.
@@ -467,6 +492,7 @@ impl PeerTable {
             self.link_failed.lock().remove(&oldest);
             self.presence.lock().remove(&oldest);
             self.announce_clocks.lock().remove(&oldest);
+            self.route_alive.lock().remove(&oldest);
         }
         self.dirty.store(true, Ordering::Release);
         change
@@ -542,7 +568,9 @@ impl PeerTable {
     /// Notes that a route to `destination_hash` was heard at `at` from a path response
     /// that may be a stored copy: the row does not age out for `PEER_TTL` after it.
     pub(crate) fn note_route_alive(&self, destination_hash: &str, at: SystemTime) {
-        if self.inner.lock().contains_key(destination_hash) {
+        // Nested as `sweep` nests them, so a row swept or evicted meanwhile is never left noted.
+        let peers = self.inner.lock();
+        if peers.contains_key(destination_hash) {
             self.route_alive
                 .lock()
                 .insert(destination_hash.to_string(), at);
@@ -1830,6 +1858,96 @@ mod tests {
     }
 
     #[test]
+    fn cap_evicts_the_first_key_among_rows_seen_at_the_same_time() {
+        let (table, _tmp) = table("peers-cap-tie");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        // Filed in descending key order, so the victim follows key order, not insertion.
+        for i in (0..PEER_TABLE_MAX_ENTRIES).rev() {
+            table.observe(sighting(&format!("{i:04}"), None), t0);
+        }
+
+        table.observe(sighting("newcomer", None), t0 + Duration::from_secs(1));
+
+        let hashes = hashes(&table);
+        assert_eq!(hashes.len(), PEER_TABLE_MAX_ENTRIES);
+        assert!(!hashes.contains(&"0000".to_string()));
+        assert!(hashes.contains(&"0001".to_string()));
+        assert!(hashes.contains(&format!("{:04}", PEER_TABLE_MAX_ENTRIES - 1)));
+        assert!(hashes.contains(&"newcomer".to_string()));
+    }
+
+    #[test]
+    fn cap_eviction_drops_the_victims_link_mark_presence_announce_times_and_route() {
+        let (table, _tmp) = table("peers-cap-runtime");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        for i in 0..PEER_TABLE_MAX_ENTRIES {
+            table.observe(
+                sighting(&format!("{i:04}"), None),
+                t0 + Duration::from_secs(i as u64),
+            );
+        }
+        let heard = stamp(t0, 1);
+        table.mark_link_failed("0000");
+        table.note_presence("0000", t0 + Duration::from_secs(5));
+        table.note_stamp("0000", heard, true, t0);
+        table.note_route_alive("0000", t0 + Duration::from_secs(5));
+        assert!(table.link_failed("0000"));
+        assert!(table.presence_keys().contains(&"0000".to_string()));
+        assert!(table.is_replay("0000", &heard));
+        assert!(table.route_alive_keys().contains(&"0000".to_string()));
+
+        table.observe(sighting("newcomer", None), t0 + Duration::from_secs(10_000));
+
+        assert!(table.get("0000").is_none(), "the oldest row is evicted");
+        assert!(!table.link_failed("0000"));
+        assert!(!table.presence_keys().contains(&"0000".to_string()));
+        assert!(!table.is_replay("0000", &heard));
+        assert!(!table.route_alive_keys().contains(&"0000".to_string()));
+    }
+
+    #[test]
+    fn route_alive_keeps_only_rows_still_in_the_table_under_churn() {
+        let (table, _tmp) = table("peers-cap-route-alive");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        for i in 0..3 * PEER_TABLE_MAX_ENTRIES {
+            let hash = format!("{i:04}");
+            let at = t0 + Duration::from_secs(i as u64);
+            table.observe(sighting(&hash, None), at);
+            table.note_route_alive(&hash, at);
+        }
+
+        assert_eq!(
+            table.route_alive_keys(),
+            hashes(&table),
+            "route_alive holds exactly the rows of a table capped at {PEER_TABLE_MAX_ENTRIES}"
+        );
+    }
+
+    #[test]
+    fn note_route_alive_waits_on_its_entry_holding_the_row_lock() {
+        let (table, _tmp) = table("peers-route-alive-nested");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        table.observe(sighting("aa", None), t0);
+
+        std::thread::scope(|scope| {
+            let held = table.hold_route_alive();
+            let noting = scope.spawn(|| table.note_route_alive("aa", t0));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !table.row_lock_is_held() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                table.row_lock_is_held(),
+                "the row lock is held while the entry waits"
+            );
+            drop(held);
+            noting.join().unwrap();
+        });
+
+        assert_eq!(table.route_alive_keys(), ["aa"]);
+    }
+
+    #[test]
     fn persist_and_reload_drops_expired_entries() {
         let tmp = TempDir::new("peers-reload");
         let path = tmp.path.join("mesh").join("peers.json");
@@ -1855,6 +1973,112 @@ mod tests {
         assert_eq!(peers[0].destination_hash, "fresh");
         assert_eq!(peers[0].display_name.as_deref(), Some("New"));
         assert_eq!(peers[0].last_seen, t0 + Duration::from_secs(1_000));
+    }
+
+    /// The exact bytes `peers.json` is written as: a keyed, named row this instance
+    /// served, a row that said farewell, and an incompatible one.
+    #[test]
+    fn persist_writes_the_table_file_byte_for_byte() {
+        let tmp = TempDir::new("peers-golden");
+        let path = tmp.path.join("mesh").join("peers.json");
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let table = PeerTable::load(path.clone(), at(1_000)).unwrap();
+        table.observe(
+            PeerSighting {
+                public_key: Some("key-aa".to_string()),
+                ..sighting("aa", Some("Ada"))
+            },
+            at(1_000),
+        );
+        table.observe(sighting("bb", None), at(1_010));
+        table.observe(
+            PeerSighting {
+                protocol_version: MESH_PROTOCOL_VERSION + 1,
+                ..sighting("cc", None)
+            },
+            at(1_020),
+        );
+        table.observe(sighting("aa", Some("Ada")), at(1_030));
+        table.claim_served("instance-1");
+        table.mark_served("aa");
+        assert_eq!(
+            table.mark_left("bb", FarewellTime::Stamped(at(1_040))),
+            LeftMark::Marked
+        );
+
+        table.persist().unwrap();
+
+        let expected = r#"{
+  "version": 2,
+  "peers": [
+    {
+      "destination_hash": "aa",
+      "identity_hash": "id-aa",
+      "name_hash": "name-aa",
+      "public_key": "key-aa",
+      "display_name": "Ada",
+      "protocol_version": 1,
+      "compatibility": "compatible",
+      "hops": 2,
+      "first_seen": {
+        "secs_since_epoch": 1000,
+        "nanos_since_epoch": 0
+      },
+      "last_seen": {
+        "secs_since_epoch": 1030,
+        "nanos_since_epoch": 0
+      },
+      "served_instances": [
+        "instance-1"
+      ]
+    },
+    {
+      "destination_hash": "bb",
+      "identity_hash": "id-bb",
+      "name_hash": "name-bb",
+      "public_key": null,
+      "display_name": null,
+      "protocol_version": 1,
+      "compatibility": "compatible",
+      "hops": 2,
+      "first_seen": {
+        "secs_since_epoch": 1010,
+        "nanos_since_epoch": 0
+      },
+      "last_seen": {
+        "secs_since_epoch": 1010,
+        "nanos_since_epoch": 0
+      },
+      "left_at": {
+        "secs_since_epoch": 1040,
+        "nanos_since_epoch": 0
+      }
+    },
+    {
+      "destination_hash": "cc",
+      "identity_hash": "id-cc",
+      "name_hash": "name-cc",
+      "public_key": null,
+      "display_name": null,
+      "protocol_version": 2,
+      "compatibility": {
+        "incompatible": {
+          "found": 2
+        }
+      },
+      "hops": 2,
+      "first_seen": {
+        "secs_since_epoch": 1020,
+        "nanos_since_epoch": 0
+      },
+      "last_seen": {
+        "secs_since_epoch": 1020,
+        "nanos_since_epoch": 0
+      }
+    }
+  ]
+}"#;
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     }
 
     #[test]
