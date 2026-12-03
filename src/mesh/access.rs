@@ -44,9 +44,7 @@ use crate::mesh::request::{
 };
 use crate::mesh::shares::PeerRef;
 use crate::mesh::shares::{Mutation, ShareSet, WriteScope, quoted_share_write, refused_at_load};
-use crate::mesh::trust::{
-    Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore, same_hash,
-};
+use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
@@ -59,7 +57,6 @@ use async_trait::async_trait;
 use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
-use rns_transport::hash::AddressHash;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -1124,40 +1121,30 @@ impl InboundSink for AccessRouting<'_> {
             }
             AccessMessage::Access { name_hash, request } => (name_hash, request),
         };
-        let Ok(identity) = AddressHash::new_from_hex_string(&message.source_identity_hash) else {
-            debug!("Propagated access request from {id8} dropped: the signer's hash is malformed");
-            return Delivery::Dropped;
+        let judgement = match self.trust.admit_stored_origin(
+            &message.source_identity_hash,
+            &name_hash,
+            SystemTime::now,
+        ) {
+            StoredOrigin::Malformed => {
+                debug!(
+                    "Propagated access request from {id8} dropped: the signer's hash is malformed"
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Dropped(reason) => {
+                debug!(
+                    "Propagated access request from {id8} dropped: {} identity",
+                    reason.as_str()
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Judged(judgement) => judgement,
         };
-        let standing = match self.trust.identity_standing(&message.source_identity_hash) {
-            IdentityStanding::Trusted { .. } => None,
-            IdentityStanding::Unknown => Some("unknown"),
-            IdentityStanding::Blocked => Some("blocked"),
-        };
-        if let Some(standing) = standing {
-            debug!("Propagated access request from {id8} dropped: {standing} identity");
-            return Delivery::Dropped;
-        }
-        let now = SystemTime::now();
-        let OriginVerdict {
-            verdict,
-            destination,
-            collisions,
-        } = self.trust.authorize_origin_at(&identity, &name_hash, now);
-        let source_destination = destination.to_hex_string();
+        let source_destination = judgement.origin.destination.to_hex_string();
         let dest8 = short(&source_destination).to_string();
-        if !collisions.is_empty() || verdict.rule == Rule::IdentityChanged {
-            let outcome = match verdict.decision {
-                Decision::Allow => KeyChangeOutcome::Served,
-                Decision::Refuse => KeyChangeOutcome::Refused,
-            };
-            self.trust.note_key_change(
-                &message.source_identity_hash,
-                &hex_lower(&name_hash),
-                outcome,
-                now,
-            );
-        }
-        if verdict.decision != Decision::Allow {
+        judgement.mark(&message.source_identity_hash, &hex_lower(&name_hash));
+        if judgement.origin.verdict.decision != Decision::Allow {
             debug!("Propagated access request from {id8} dropped: instance {dest8} is not trusted");
             return Delivery::Dropped;
         }
@@ -5555,6 +5542,45 @@ mod tests {
             )),
             "{logs:#?}"
         );
+    }
+
+    /// The other drops before the verdict log their own lines: a signer whose hash does
+    /// not parse is dropped as malformed, and an identity with no record at all as
+    /// unknown. Neither is asked for admission or reaches the inner sink.
+    #[test]
+    fn a_stored_access_request_from_a_malformed_or_unknown_signer_is_dropped_with_its_own_line() {
+        crate::testing::install_log_collector();
+        let origin = OriginName([14u8; NAME_HASH_LEN]);
+        let malformed = "unparsed-signer";
+        let unknown = hex_lower(&[0x5e; 16]);
+        let (trust, _tmp) = TrustList::default().open("access-route-pre-verdict-drops");
+        let request = validate_access("a-1", strings(&["src/x.rs"]), "please").unwrap();
+        let surface = ScriptedSurface::answering(AccessOutcome::Pending);
+        let inner = CountingSink::default();
+        let routing = AccessRouting {
+            trust: &trust,
+            surface: Some(Arc::clone(&surface) as Arc<dyn AccessSurface>),
+            inner: &inner,
+        };
+
+        for signer in [malformed, unknown.as_str()] {
+            let delivery = routing.deliver(fetched(&access_message(&request, &origin), signer));
+            assert_eq!(delivery, Delivery::Dropped, "{signer}");
+        }
+
+        assert_eq!(surface.admissions(), 0);
+        assert_eq!(inner.count(), 0);
+        let logs = crate::testing::debug_snapshot();
+        let expected = format!(
+            "Propagated access request from {} dropped: the signer's hash is malformed",
+            &malformed[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+        let expected = format!(
+            "Propagated access request from {} dropped: unknown identity",
+            &unknown[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
     }
 
     /// A destination-tier sender passes the identity-standing gate: an identity trusted

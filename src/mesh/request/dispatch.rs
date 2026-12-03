@@ -326,7 +326,7 @@ impl Dispatcher {
                 judgement.mark(&knock.identity_hash, &knock.name_hash);
                 self.refuse()
             }
-            _ => {
+            Rule::DestinationTrusted | Rule::IdentityTrusted => {
                 log(&id8, &format!("refused: {rule:?}"));
                 self.refuse()
             }
@@ -405,9 +405,10 @@ impl Dispatcher {
             Decision::Allow => {
                 // Only an identity trusted for all destinations can be admitted over a
                 // colliding record; the human hears of it as a warning, the record is
-                // marked, and the request is served all the same. With no colliding record
-                // the judgement has already paid the memo lookup and, on a miss, the
-                // peer-table scan; a served request pays nothing more here.
+                // marked, and the request is served all the same. With no colliding record,
+                // an identity allow under collision protection has already paid the memo
+                // lookup and, on a miss, the peer-table scan; no other allow reads the
+                // table. A served request pays nothing more here.
                 judgement.mark(&identity_hex, &hex_lower(&envelope.origin.0));
                 if let Some(observer) = self.observer.get() {
                     observer.allowed(&destination_hash, request.path_hash, &envelope.body);

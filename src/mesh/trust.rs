@@ -858,15 +858,17 @@ pub(crate) enum Mark {
     /// Only when there is a colliding record to mark, or an identity-changed refusal,
     /// which over no record is a presence collision. A request served over no record pays
     /// nothing more than its verdict. A refusal's own rule gate (identity changed or
-    /// destination denied) is redundant with this test, since every other refusal rule
-    /// carries no collisions and is not identity changed, so a caller may mark any refusal.
+    /// destination denied) is redundant with this test: `collision_refuses` rewrites a
+    /// default-closed verdict with collisions to identity changed, so a default-closed
+    /// refusal that survives carries none, and a block is never scanned for collisions.
+    /// A caller may mark any refusal.
     OnKeyChange,
 }
 
 /// `judge_origin`'s answer: the verdict, and the owner line it may owe, held until the
 /// caller reaches the point that line belongs at. A request logs its refusal before the
 /// line is told; a judgement dropped without `mark` tells nothing.
-#[must_use = "the owner line is told only when `mark` is called"]
+#[must_use = "a judgement marks nothing until `mark` is called"]
 pub(crate) struct OriginJudgement<'a> {
     pub origin: OriginVerdict,
     trust: &'a TrustStore,
@@ -875,6 +877,12 @@ pub(crate) struct OriginJudgement<'a> {
 }
 
 impl OriginJudgement<'_> {
+    /// The instant the verdict was judged at, for a caller that stamps the request it
+    /// admits with the same clock reading.
+    pub(crate) fn now(&self) -> SystemTime {
+        self.now
+    }
+
     /// Asks `note_key_change` for the owner line when the judgement's `Mark` says it is
     /// due. The caller names the identity and instance as it always has; the instant is
     /// the one the verdict was judged at, so the line sees the peer table the verdict saw.
@@ -901,6 +909,16 @@ impl OriginJudgement<'_> {
             );
         }
     }
+}
+
+/// `admit_stored_origin`'s answer for a stored message or access request, in the order the
+/// checks run: a signer hash that does not parse, a drop at the identity tier, or the
+/// judgement of the origin.
+#[must_use = "a judged origin marks nothing unless this answer is matched and its judgement marked"]
+pub(crate) enum StoredOrigin<'a> {
+    Malformed,
+    Dropped(DropReason),
+    Judged(OriginJudgement<'a>),
 }
 
 /// The peer table as the trust list sees it: a presence cache that may hold an instance
@@ -990,7 +1008,8 @@ pub(crate) enum DropReason {
 
 impl DropReason {
     /// The bare word message and access set in their "dropped: {standing} identity" lines.
-    #[cfg(test)]
+    /// Dispatch's `dropped_for` keeps its own whole literals on purpose: it answers with a
+    /// whole outcome, not a bare word.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -1700,6 +1719,25 @@ impl TrustStore {
             now,
             mark,
         }
+    }
+
+    /// The gate a stored message or access request passes before its origin is trusted:
+    /// the signer's hash must parse and its identity stand trusted, and only then is the
+    /// clock read and the origin judged, marking on a key change. Nothing is judged or
+    /// marked for a malformed or dropped signer.
+    pub(crate) fn admit_stored_origin(
+        &self,
+        signer_hex: &str,
+        name_hash: &[u8; NAME_HASH_LEN],
+        now: impl FnOnce() -> SystemTime,
+    ) -> StoredOrigin<'_> {
+        let Ok(identity) = AddressHash::new_from_hex_string(signer_hex) else {
+            return StoredOrigin::Malformed;
+        };
+        if let Some(reason) = self.identity_standing(signer_hex).drop_reason() {
+            return StoredOrigin::Dropped(reason);
+        }
+        StoredOrigin::Judged(self.judge_origin(&identity, name_hash, now(), Mark::OnKeyChange))
     }
 
     /// `authorize_origin_at` judged now.
@@ -12110,7 +12148,8 @@ mod tests {
                 }
             }
         }
-        let mut changed = 0;
+        let mut changed_by_record = 0;
+        let mut changed_by_presence = 0;
         for (standing, presented, collision, protection, presence) in cases {
             let case = format!(
                 "{standing:?} {presented:?} collision={collision} protection={protection} \
@@ -12174,11 +12213,40 @@ mod tests {
             );
 
             if origin.verdict.rule == Rule::IdentityChanged {
-                changed += 1;
                 assert_eq!(origin.verdict.decision, Decision::Refuse, "{case}");
+                if origin.collisions.is_empty() {
+                    changed_by_presence += 1;
+                } else {
+                    changed_by_record += 1;
+                }
             }
         }
-        assert!(changed > 0, "no case reached identity changed");
+        assert_eq!(
+            changed_by_record, 10,
+            "identity changed over a colliding record"
+        );
+        assert_eq!(changed_by_presence, 1, "identity changed over a presence");
+    }
+
+    /// The owner line and the refusal taxonomy both read the decision and rule together,
+    /// so an allow paired with an identity change would mis-answer both.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "an identity change is always a refusal")]
+    fn marking_an_allowed_identity_change_is_a_debug_assertion_failure() {
+        let fx = Fixture::new("trust-allowed-identity-change-mark");
+        let presenter = announced("alpha");
+        let judgement = OriginJudgement {
+            origin: OriginVerdict {
+                verdict: verdict(Decision::Allow, Rule::IdentityChanged),
+                destination: parse_hash(&presenter.destination_hash).unwrap(),
+                collisions: Vec::new(),
+            },
+            trust: &fx.store,
+            now: t_epoch(3_000),
+            mark: Mark::OnKeyChange,
+        };
+        judgement.mark(&presenter.identity_hash, &presenter.name_hash);
     }
 
     /// The presence rung of `authorize_origin`: under collision protection an identity

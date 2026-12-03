@@ -28,9 +28,7 @@ use crate::mesh::request::{
     OriginName, RefusalCode, RemoteRefusal, Reply, RequestError, RequestOptions, redact_hashes,
     refusal_remedy, request_remedy, short,
 };
-use crate::mesh::trust::{
-    Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore, same_hash,
-};
+use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     CappedText, age_text, canonical_hash, capped_peer_text, display_text, hex_lower,
@@ -3506,8 +3504,9 @@ impl Handler for PeerMessageHandler {
 /// as a peer message is never a plain message, so a malformed or untrusted one is dropped
 /// rather than forwarded. As on the link and knock paths, an unknown or blocked signer is
 /// dropped before any record is consulted; past that gate the verdict is
-/// `authorize_origin`'s, so a message naming an instance bound to another identity marks
-/// the record and tells the human as a link request would, whichever way it is judged.
+/// `admit_stored_origin`'s, so a message naming an instance bound to another identity
+/// marks the record and tells the human as a link request would, whichever way it is
+/// judged.
 ///
 /// A sender over its hourly limit still has its message filed in the inbox, without an
 /// envoy run. Store-and-forward has no link to carry a refusal code back on, so the
@@ -3559,40 +3558,31 @@ impl InboundSink for PeerRouting<'_> {
             }
         };
         let kind = raw.kind;
-        let Ok(identity) = AddressHash::new_from_hex_string(&message.source_identity_hash) else {
-            debug!("Propagated peer message from {id8} dropped: the signer's hash is malformed");
-            return Delivery::Dropped;
+        let judgement = match self.trust.admit_stored_origin(
+            &message.source_identity_hash,
+            &name_hash,
+            SystemTime::now,
+        ) {
+            StoredOrigin::Malformed => {
+                debug!(
+                    "Propagated peer message from {id8} dropped: the signer's hash is malformed"
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Dropped(reason) => {
+                debug!(
+                    "Propagated {kind} from {id8} dropped: {} identity",
+                    reason.as_str()
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Judged(judgement) => judgement,
         };
-        let standing = match self.trust.identity_standing(&message.source_identity_hash) {
-            IdentityStanding::Trusted { .. } => None,
-            IdentityStanding::Unknown => Some("unknown"),
-            IdentityStanding::Blocked => Some("blocked"),
-        };
-        if let Some(standing) = standing {
-            debug!("Propagated {kind} from {id8} dropped: {standing} identity");
-            return Delivery::Dropped;
-        }
-        let now = SystemTime::now();
-        let OriginVerdict {
-            verdict,
-            destination,
-            collisions,
-        } = self.trust.authorize_origin_at(&identity, &name_hash, now);
-        raw.source_destination = destination.to_hex_string();
+        let now = judgement.now();
+        raw.source_destination = judgement.origin.destination.to_hex_string();
         let dest8 = short(&raw.source_destination).to_string();
-        if !collisions.is_empty() || verdict.rule == Rule::IdentityChanged {
-            let outcome = match verdict.decision {
-                Decision::Allow => KeyChangeOutcome::Served,
-                Decision::Refuse => KeyChangeOutcome::Refused,
-            };
-            self.trust.note_key_change(
-                &message.source_identity_hash,
-                &hex_lower(&name_hash),
-                outcome,
-                now,
-            );
-        }
-        if verdict.decision != Decision::Allow {
+        judgement.mark(&message.source_identity_hash, &hex_lower(&name_hash));
+        if judgement.origin.verdict.decision != Decision::Allow {
             debug!("Propagated {kind} from {id8} dropped: instance {dest8} is not trusted");
             return Delivery::Dropped;
         }
@@ -6757,6 +6747,95 @@ mod tests {
                 "protection {protection}: {logs:#?}"
             );
         }
+    }
+
+    /// The drops before the verdict each log their own line: a signer whose hash does not
+    /// parse is dropped as a malformed peer message, and a blocked identity's message is
+    /// dropped as blocked under its kind. Neither reaches the surface or the inner sink.
+    #[test]
+    fn a_stored_message_from_a_malformed_or_blocked_signer_is_dropped_with_its_own_line() {
+        crate::testing::install_log_collector();
+        let origin = OriginName([18u8; NAME_HASH_LEN]);
+        let malformed = "malformed-signer";
+        let blocked = hash_of("zq-blocked-sender");
+        let (trust, _tmp) = TrustList::default()
+            .block(&blocked)
+            .open("peer-routing-pre-verdict-drops");
+        let (surface, inner) = recorders();
+        let routing = PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: inner.as_ref(),
+        };
+        let stored = peer_lxmf_message(&outbound(PeerKind::Message, "dropped"), &origin);
+
+        for signer in [malformed, blocked.as_str()] {
+            let delivery = routing.deliver(inbound(
+                stored.fields.clone(),
+                None,
+                Some(stored.content.clone()),
+                signer,
+            ));
+            assert_eq!(delivery, Delivery::Dropped, "{signer}");
+        }
+
+        assert!(surface.delivered.lock().is_empty());
+        assert_eq!(surface.offered(), 0);
+        assert!(inner.messages.lock().is_empty());
+        let logs = crate::testing::debug_snapshot();
+        let expected = format!(
+            "Propagated peer message from {} dropped: the signer's hash is malformed",
+            &malformed[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+        let expected = format!(
+            "Propagated message from {} dropped: blocked identity",
+            &blocked[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+    }
+
+    /// The mark comes before the refusal returns: under collision protection a stored
+    /// message over a colliding record comes back dropped with the bound record already
+    /// marked, and the drop is logged as an untrusted instance.
+    #[test]
+    fn a_refused_stored_message_over_a_colliding_record_is_marked_and_then_dropped() {
+        crate::testing::install_log_collector();
+        let identity = hash_of("zq-marked-then-dropped");
+        let origin = OriginName([19u8; NAME_HASH_LEN]);
+        let (trust, _notes, bound, _tmp) =
+            colliding_routing("peer-routing-mark-then-drop", &identity, &origin);
+        trust.set_collision_protection(true);
+        let (surface, inner) = recorders();
+        let routing = PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: inner.as_ref(),
+        };
+        let stored = peer_lxmf_message(&outbound(PeerKind::Message, "refused"), &origin);
+
+        let delivery = routing.deliver(inbound(
+            stored.fields.clone(),
+            None,
+            Some(stored.content.clone()),
+            &identity,
+        ));
+
+        assert_eq!(delivery, Delivery::Dropped);
+        assert_eq!(mark_on(&trust, &bound), Some(identity.clone()));
+        assert!(surface.delivered.lock().is_empty());
+        assert_eq!(surface.offered(), 0);
+        let dest8 = &destination_address(
+            &origin.0,
+            &AddressHash::new_from_hex_string(&identity).unwrap(),
+        )
+        .to_hex_string()[..8];
+        let expected = format!(
+            "Propagated message from {} dropped: instance {dest8} is not trusted",
+            &identity[..8]
+        );
+        let logs = crate::testing::debug_snapshot();
+        assert!(logs.contains(&expected), "{logs:#?}");
     }
 
     /// The store-and-forward twin of the link path's identity-changed refusal: an identity
