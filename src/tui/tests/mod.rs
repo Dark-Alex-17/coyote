@@ -6919,10 +6919,10 @@ fn tasks_box(rows: &[&str]) -> (usize, usize, u16) {
 }
 
 /// The tasks pop-up sits in the transcript's rows like the key help:
-/// the title on its top border, the keys ending in `q/Esc = close` on its
+/// the title on its top border, the keys naming `q/Esc` close on its
 /// bottom one, as tall as its rows and centred, as wide as the threads
 /// pop-up, with the rows below the status row as they were. A narrow
-/// frame puts `q/Esc = close` first so the border's cut keeps it.
+/// frame puts `q/Esc close` first.
 #[test]
 #[serial]
 fn the_tasks_popup_is_framed_over_the_transcript_wide_and_narrow() {
@@ -6938,10 +6938,10 @@ fn the_tasks_popup_is_framed_over_the_transcript_wide_and_narrow() {
             let open: Vec<&str> = frame.lines().collect();
             let (top, bottom, left) = tasks_box(&open);
             assert_eq!(bottom - top, 4, "three rows inside the border:\n{frame}");
-            assert!(open[bottom].contains("q/Esc = close"), "{frame}");
+            assert!(open[bottom].contains("q/Esc"), "{frame}");
             assert_eq!(left, (width - popup_width) / 2, "{frame}");
             if width == 40 {
-                assert!(open[bottom].contains("\u{2514}q/Esc = close"), "{frame}");
+                assert!(open[bottom].contains("\u{2514}q/Esc close"), "{frame}");
                 for row in &open[top + 1..top + 3] {
                     assert!(row.contains("running"), "the ids give way first:\n{frame}");
                 }

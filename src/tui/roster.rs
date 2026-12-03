@@ -31,6 +31,9 @@ const HINT: &str = "j/k = move  h/l = fold  x = cancel  o = open  Enter = answer
 /// it from the right, so the way out comes first. It fits the pop-up on
 /// an 80-column frame; the vi keys go because the arrows do the same.
 const NARROW_HINT: &str = "q/Esc = close  o = open  x = cancel  h/l = fold";
+/// The hint on a pop-up too narrow for `NARROW_HINT`, as on a 40-column
+/// frame.
+const SHORT_HINT: &str = "q/Esc close  o open  x cancel";
 const EMPTY: &str = "(no tasks and no questions)";
 /// Where a question row's text starts, so it lines up with the names of
 /// the tasks at the top of the tree.
@@ -434,6 +437,15 @@ pub(super) struct RosterPopup<'a> {
     pub(super) offset: FixedOffset,
 }
 
+/// The longest hint whose text fits between the corners of a pop-up
+/// `width` columns wide.
+fn hint(width: u16) -> &'static str {
+    [HINT, NARROW_HINT]
+        .into_iter()
+        .find(|hint| hint.width() + 2 <= usize::from(width))
+        .unwrap_or(SHORT_HINT)
+}
+
 impl Widget for RosterPopup<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let area = area.intersection(*buf.area());
@@ -441,11 +453,7 @@ impl Widget for RosterPopup<'_> {
         if popup.height < 3 || popup.width < 3 {
             return;
         }
-        let hint = if HINT.width() + 2 <= usize::from(popup.width) {
-            HINT
-        } else {
-            NARROW_HINT
-        };
+        let hint = hint(popup.width);
         let block = Block::bordered()
             .title(Span::styled(TITLE, self.theme.heading))
             .title_bottom(Line::styled(hint, DIM));
@@ -737,6 +745,20 @@ pub(super) mod tests {
             .unwrap();
         assert!(bottom.contains(HINT), "{bottom}");
         assert!(bottom.contains("Enter = answer  q/Esc = close"), "{bottom}");
+    }
+
+    /// A 40-column frame, too narrow for the narrow hint, shows the
+    /// whole short hint rather than a clipped one.
+    #[test]
+    fn a_40_column_frame_shows_the_whole_short_hint() {
+        let state = RosterState::new(tree_rows());
+        let shown = text(&draw(&state, 40, 20, false));
+        let bottom = shown
+            .lines()
+            .rev()
+            .find(|line| line.contains('\u{2518}'))
+            .unwrap();
+        assert!(bottom.contains(SHORT_HINT), "{bottom}");
     }
 
     /// Folds hide a subtree and keep the highlight on the folded task;
