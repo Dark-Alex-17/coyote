@@ -14872,6 +14872,101 @@ mod tests {
         );
     }
 
+    /// An announce asks for the owner line whatever its verdict: one served and over no
+    /// record still hears of a peer table row holding the instance under another key.
+    /// With `collision_protection` off, A and B both trusted for all destinations, B's
+    /// announce of A's instance is served by B's own grant with nothing colliding, and A's
+    /// row is the only sign of the rotation. Filed one second before that row expires, the
+    /// announce earns the one served `warning:` line, judged at the instant it was filed.
+    #[test]
+    fn a_served_announce_over_no_record_still_tells_the_owner_of_a_live_presence_row() {
+        let a_seen = t_epoch(2_000);
+        let filed_at = a_seen + PEER_TTL - Duration::from_secs(1);
+        let origin = OriginName([0x6d_u8; NAME_HASH_LEN]);
+        let name_hex = hex_lower(&origin.0);
+        let a = TransportIdentity::new_from_rand(OsRng);
+        let a_hex = a.address_hash().to_hex_string();
+        let a_destination = destination_address(&origin.0, a.address_hash()).to_hex_string();
+        let b = TransportIdentity::new_from_rand(OsRng);
+        let b_hex = b.address_hash().to_hex_string();
+        let b_destination = destination_address(&origin.0, b.address_hash()).to_hex_string();
+        let app_data = AnnounceAppData {
+            version: MESH_PROTOCOL_VERSION,
+            display_name: None,
+        }
+        .encode()
+        .unwrap();
+        let tmp = TempDir::new("node-announce-served-presence");
+        let peers = Arc::new(PeerTable::load(tmp.path.join("peers.json"), a_seen).unwrap());
+        let (trust, _trust_dir) = TrustList::default()
+            .identity(&a_hex, true)
+            .identity(&b_hex, true)
+            .open("node-announce-served-presence-trust");
+        let surface = Arc::new(crate::mesh::knock::RecordingSurface::default());
+        trust.attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
+        trust.attach_presence(Arc::downgrade(&peers) as Weak<dyn InstancePresence>);
+        let hooks = MeshHooks::default();
+        let mut filer = AnnounceFiler {
+            peers: &peers,
+            trust: &trust,
+            hooks: &hooks,
+            throttle: DiscoveredThrottle::default(),
+        };
+        let mut file = |destination: &str, identity: &str, when: SystemTime| {
+            filer.file(
+                AnnouncedDestination::without_key(destination, identity, name_hex.clone()),
+                &app_data,
+                1,
+                when,
+            )
+        };
+
+        assert_eq!(
+            file(&a_destination, &a_hex, a_seen),
+            Some(PeerChange::Added)
+        );
+        assert!(surface.texts().is_empty(), "{:#?}", surface.texts());
+        let before = std::fs::read(trust.path()).unwrap();
+        let b_identity = parse_hash(&b_hex).unwrap();
+        let judged = trust.authorize_origin_at(&b_identity, &origin.0, filed_at);
+        assert_eq!(
+            judged.verdict,
+            crate::mesh::trust::Verdict {
+                decision: Decision::Allow,
+                rule: crate::mesh::trust::Rule::IdentityTrusted
+            }
+        );
+        assert!(judged.collisions.is_empty(), "{:#?}", judged.collisions);
+
+        assert_eq!(
+            file(&b_destination, &b_hex, filed_at),
+            Some(PeerChange::Added)
+        );
+
+        let texts = surface.texts();
+        assert_eq!(texts.len(), 1, "{texts:#?}");
+        assert!(texts[0].starts_with("warning: "), "{}", texts[0]);
+        assert!(texts[0].contains(&a_hex), "{}", texts[0]);
+        assert!(texts[0].contains(&b_hex), "{}", texts[0]);
+        assert!(
+            texts[0].contains(crate::mesh::trust::PRESENCE_SERVED),
+            "{}",
+            texts[0]
+        );
+        assert!(
+            !texts[0].contains(crate::mesh::trust::PRESENCE_REFUSED),
+            "{}",
+            texts[0]
+        );
+        assert!(
+            trust
+                .records()
+                .iter()
+                .all(|record| record.key_changed.is_none())
+        );
+        assert_eq!(std::fs::read(trust.path()).unwrap(), before);
+    }
+
     #[test]
     fn peer_discovered_fires_are_capped_across_peers_and_refill_with_time() {
         let tmp = TempDir::new("node-announce-hook-bucket");
