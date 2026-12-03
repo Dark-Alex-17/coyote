@@ -1929,29 +1929,30 @@ fn undone_user_line(
 /// Whether `prompt`, as a graph run records it, is what `content` sent. A
 /// run records an image prompt with `[Image #k]` in place of the k-th slot,
 /// numbered over all its images, while a stored image message trims each
-/// text piece, so the two are compared word by word. Images sent without a
-/// slot trail the stored text and have no marker in the record.
+/// text piece, so the two are compared with all whitespace removed; that also
+/// matches punctuation typed against a marker, as in `[Image #1]?`. Images
+/// sent without a slot trail the stored text and have no marker in the record.
 fn sent_prompt_matches(prompt: &str, content: &MessageContent) -> bool {
     match content {
         MessageContent::Text(text) => prompt == text,
         MessageContent::Array(parts) => {
-            let mut sent = Vec::new();
+            let mut sent = String::new();
             let mut images = 0;
             let mut before_trailing_images = 0;
             for part in parts {
                 match part {
                     MessageContentPart::Text { text } => {
-                        sent.extend(text.split_whitespace().map(str::to_string));
+                        sent.extend(text.split_whitespace());
                         before_trailing_images = sent.len();
                     }
                     MessageContentPart::ImageUrl { .. } => {
                         images += 1;
-                        sent.extend(image_marker(images).split_whitespace().map(str::to_string));
+                        sent.extend(image_marker(images).split_whitespace());
                     }
                 }
             }
-            let prompt: Vec<&str> = prompt.split_whitespace().collect();
-            prompt[..] == sent[..] || prompt[..] == sent[..before_trailing_images]
+            let prompt: String = prompt.split_whitespace().collect();
+            prompt == sent || prompt == sent[..before_trailing_images]
         }
         MessageContent::ToolCalls(_) => false,
     }
@@ -2921,6 +2922,22 @@ last_run:
         session.set_last_run(Some(sample_last_run("see [Image #1] ")));
 
         assert_eq!(undo_text(&mut session).as_deref(), Some("see [Image #1]"));
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_a_graph_run_with_punctuation_touching_its_image_clears_the_last_run() {
+        let mut session = image_exchange(
+            vec![
+                text_part("what's in"),
+                image_part("data:image/png;base64,AA"),
+                text_part("?"),
+            ],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("what's in [Image #1]?")));
+
+        undo_text(&mut session);
         assert_eq!(session.last_run(), None);
     }
 
