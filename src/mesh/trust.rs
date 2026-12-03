@@ -72,6 +72,7 @@
 //! different identity.
 
 use crate::mesh::announce::is_control_or_invisible;
+use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyMemorySink, RememberedOf};
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::instances;
@@ -94,7 +95,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -1038,14 +1039,11 @@ struct State {
     /// destination nothing has announced.
     own_identity: Option<String>,
     seen: BTreeMap<String, SystemTime>,
-    /// Per instance the presence rung has refused someone for, its memo, with insertion
-    /// order for eviction; and `(name hash, holder)` for every presence collision whose
-    /// shared line was told, with its own insertion order. `remember_refusal` and
-    /// `remember_shared_line` keep each pair in step.
-    presence_memos: HashMap<String, PresenceMemo>,
-    presence_memo_order: VecDeque<String>,
-    presence_surfaced: HashSet<(String, String)>,
-    presence_surfaced_order: VecDeque<(String, String)>,
+    /// Per instance the presence rung has refused someone for, its memo; and
+    /// `(name hash, holder)` for every presence collision whose shared line was told. Each
+    /// is bounded on its own, the oldest evicted first.
+    presence_memos: BoundedFifo<String, PresenceMemo, PRESENCE_SURFACED_CAP>,
+    presence_surfaced: BoundedFifo<(String, String), (), PRESENCE_SURFACED_CAP>,
 }
 
 /// `trust.yaml`'s size and mtime as of `taken_at`, which decides whether the stamp can be
@@ -3488,17 +3486,8 @@ impl State {
     /// `PRESENCE_SURFACED_CAP`, and adds the presenter to the refused. A standing memo keeps
     /// its holder.
     fn remember_refusal(&mut self, name_hash: &str, holder: &str, presenter: &str) {
-        if !self.presence_memos.contains_key(name_hash) {
-            self.presence_memo_order.push_back(name_hash.to_string());
-            if self.presence_memo_order.len() > PRESENCE_SURFACED_CAP
-                && let Some(oldest) = self.presence_memo_order.pop_front()
-            {
-                self.presence_memos.remove(&oldest);
-            }
-        }
         self.presence_memos
-            .entry(name_hash.to_string())
-            .or_insert_with(|| PresenceMemo {
+            .get_or_insert_with(name_hash.to_string(), || PresenceMemo {
                 holder: holder.to_string(),
                 ..PresenceMemo::default()
             })
@@ -3509,16 +3498,7 @@ impl State {
     /// Records `(name hash, holder)` as having had its shared line told, evicting the oldest
     /// pair past `PRESENCE_SURFACED_CAP`; false when the pair was told already.
     fn remember_shared_line(&mut self, key: (String, String)) -> bool {
-        if !self.presence_surfaced.insert(key.clone()) {
-            return false;
-        }
-        self.presence_surfaced_order.push_back(key);
-        if self.presence_surfaced_order.len() > PRESENCE_SURFACED_CAP
-            && let Some(oldest) = self.presence_surfaced_order.pop_front()
-        {
-            self.presence_surfaced.remove(&oldest);
-        }
-        true
+        self.presence_surfaced.insert(key, ())
     }
 
     /// Records that `presenter` was told the instance's memo refuses it; false when it had
@@ -3535,9 +3515,8 @@ impl State {
     /// stands: the refusal was never the line's.
     fn forget_presence(&mut self, name_hash: &str, presenter: &str, line: &PresenceLine) {
         if line.remembered {
-            let key = (name_hash.to_string(), line.old_identity.clone());
-            self.presence_surfaced.remove(&key);
-            self.presence_surfaced_order.retain(|pair| pair != &key);
+            self.presence_surfaced
+                .remove(&(name_hash.to_string(), line.old_identity.clone()));
         }
         if line.told
             && let Some(memo) = self.presence_memos.get_mut(name_hash)
@@ -3549,10 +3528,7 @@ impl State {
     /// Clears the instance's memo: the human trusted a destination of it, which answers
     /// what the memo was waiting on.
     fn forget_presence_memo(&mut self, name_hash: &str) {
-        if self.presence_memos.remove(name_hash).is_some() {
-            self.presence_memo_order
-                .retain(|instance| instance != name_hash);
-        }
+        self.presence_memos.remove(name_hash);
     }
 
     /// Clears every memo `identity` is the holder of or was refused by: the human blocked
@@ -3561,9 +3537,6 @@ impl State {
         self.presence_memos.retain(|_, memo| {
             !same_hash(&memo.holder, identity) && !memo.refused.contains(identity)
         });
-        let memos = &self.presence_memos;
-        self.presence_memo_order
-            .retain(|instance| memos.contains_key(instance));
     }
 
     /// `identity` is canonical lower hex. An entry whose bound identity does not parse is
@@ -12993,7 +12966,7 @@ mod tests {
             }),
             "a standing memo keeps its holder, whoever is refused later"
         );
-        assert_eq!(state.presence_memo_order.len(), 1);
+        assert_eq!(memo_order(&state).len(), 1);
         assert!(state.tell_presence_line(&instance(0), &presenter));
         assert!(
             !state.tell_presence_line(&instance(0), &presenter),
@@ -13008,9 +12981,9 @@ mod tests {
             state.remember_refusal(&instance(n), &holder, &presenter);
         }
         assert_eq!(state.presence_memos.len(), PRESENCE_SURFACED_CAP);
-        assert_eq!(state.presence_memo_order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP);
         assert!(
-            !state.presence_memos.contains_key(&instance(0)),
+            !state.presence_memos.contains(&instance(0)),
             "the oldest memo was evicted"
         );
         assert!(
@@ -13034,18 +13007,17 @@ mod tests {
             "and so does the newest"
         );
         assert!(
-            state
-                .presence_memo_order
+            memo_order(&state)
                 .iter()
-                .all(|instance| state.presence_memos.contains_key(instance))
+                .all(|instance| state.presence_memos.contains(instance))
         );
         state.remember_refusal(&instance(0), &holder, &presenter);
         assert!(
             state.tell_presence_line(&instance(0), &presenter),
             "an evicted instance armed again tells its line again"
         );
-        assert!(!state.presence_memos.contains_key(&instance(1)));
-        assert_eq!(state.presence_memo_order.len(), PRESENCE_SURFACED_CAP);
+        assert!(!state.presence_memos.contains(&instance(1)));
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP);
 
         assert!(state.remember_shared_line((instance(0), holder.clone())));
         assert!(
@@ -13056,11 +13028,195 @@ mod tests {
             assert!(state.remember_shared_line((instance(n), holder.clone())));
         }
         assert_eq!(state.presence_surfaced.len(), PRESENCE_SURFACED_CAP);
-        assert_eq!(state.presence_surfaced_order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(shared_line_order(&state).len(), PRESENCE_SURFACED_CAP);
         assert!(
             state.remember_shared_line((instance(0), holder)),
             "the oldest pair was evicted and can be told again"
         );
+    }
+
+    /// The instances holding a presence memo, oldest first.
+    fn memo_order(state: &State) -> Vec<String> {
+        state.presence_memos.keys().cloned().collect()
+    }
+
+    /// The `(name hash, holder)` pairs whose shared line was told, oldest first.
+    fn shared_line_order(state: &State) -> Vec<(String, String)> {
+        state.presence_surfaced.keys().cloned().collect()
+    }
+
+    /// A standing memo refused again keeps its holder and its place, so it is still the
+    /// first to go; at exactly the cap nothing goes, and one more evicts the oldest alone.
+    #[test]
+    fn a_standing_presence_memo_keeps_its_place_and_one_past_the_cap_evicts_the_oldest() {
+        let holder = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let other = fake_hash(0x33);
+        let mut state = State::default();
+        let instance = |n: usize| format!("instance-{n}");
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            state.remember_refusal(&instance(n), &holder, &presenter);
+        }
+        state.remember_refusal(&instance(0), &other, &other);
+        assert_eq!(
+            state.presence_memos.get(&instance(0)),
+            Some(&PresenceMemo {
+                holder: holder.clone(),
+                refused: BTreeSet::from([presenter.clone(), other.clone()]),
+                told: BTreeSet::new(),
+            }),
+            "the memo refused again keeps its holder and adds the refused"
+        );
+        let order = memo_order(&state);
+        assert_eq!(
+            order.len(),
+            PRESENCE_SURFACED_CAP,
+            "nothing goes at the cap"
+        );
+        assert_eq!(
+            order[..2],
+            [instance(0), instance(1)],
+            "refusing again leaves the memo's place"
+        );
+
+        state.remember_refusal(&instance(PRESENCE_SURFACED_CAP), &holder, &presenter);
+        let order = memo_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(
+            order[0],
+            instance(1),
+            "one past the cap evicts the oldest and only it"
+        );
+        assert!(!state.presence_memos.contains(&instance(0)));
+        assert!(state.presence_memos.contains(&instance(1)));
+    }
+
+    /// A pair told again is refused without moving, so it is still the first to go; at
+    /// exactly the cap nothing goes, and one more evicts the oldest alone.
+    #[test]
+    fn a_shared_line_told_again_keeps_its_place_and_one_past_the_cap_evicts_the_oldest() {
+        let holder = fake_hash(0x11);
+        let mut state = State::default();
+        let pair = |n: usize| (format!("instance-{n}"), holder.clone());
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            assert!(state.remember_shared_line(pair(n)));
+        }
+        assert!(
+            !state.remember_shared_line(pair(0)),
+            "the oldest pair is still held at the cap"
+        );
+        let order = shared_line_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(
+            order[..2],
+            [pair(0), pair(1)],
+            "telling a pair again leaves its place"
+        );
+
+        assert!(state.remember_shared_line(pair(PRESENCE_SURFACED_CAP)));
+        let order = shared_line_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(
+            order[0],
+            pair(1),
+            "one past the cap evicts the oldest and only it"
+        );
+        assert!(!state.remember_shared_line(pair(1)));
+        assert!(state.remember_shared_line(pair(0)));
+    }
+
+    /// Blocking an identity leaves the other memos in their order, so the next to go past
+    /// the cap is the oldest survivor.
+    #[test]
+    fn forgetting_the_memos_naming_an_identity_keeps_the_survivors_in_order() {
+        let kept = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let blocked = fake_hash(0x44);
+        let mut state = State::default();
+        let instance = |n: usize| format!("instance-{n}");
+
+        state.remember_refusal(&instance(0), &blocked, &presenter);
+        state.remember_refusal(&instance(1), &kept, &presenter);
+        state.remember_refusal(&instance(2), &kept, &blocked);
+        state.remember_refusal(&instance(3), &kept, &presenter);
+        state.remember_refusal(&instance(4), &blocked, &presenter);
+        state.forget_presence_memos_naming(&blocked);
+        assert_eq!(memo_order(&state), [instance(1), instance(3)]);
+
+        let filled = PRESENCE_SURFACED_CAP + 3;
+        for n in 5..filled {
+            state.remember_refusal(&instance(n), &kept, &presenter);
+        }
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP);
+        assert!(state.presence_memos.contains(&instance(1)));
+
+        state.remember_refusal(&instance(filled), &kept, &presenter);
+        let order = memo_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(order[0], instance(3), "the oldest survivor went first");
+        assert!(!state.presence_memos.contains(&instance(1)));
+        assert!(state.presence_memos.contains(&instance(3)));
+    }
+
+    /// A forgotten memo leaves no place behind: refilled to the cap nothing goes, and one
+    /// more evicts the oldest memo still held.
+    #[test]
+    fn a_forgotten_presence_memo_leaves_no_place_in_the_order() {
+        let holder = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let mut state = State::default();
+        let instance = |n: usize| format!("instance-{n}");
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            state.remember_refusal(&instance(n), &holder, &presenter);
+        }
+        state.forget_presence_memo(&instance(1));
+        assert!(!state.presence_memos.contains(&instance(1)));
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP - 1);
+
+        state.remember_refusal(&instance(PRESENCE_SURFACED_CAP), &holder, &presenter);
+        assert_eq!(memo_order(&state).len(), PRESENCE_SURFACED_CAP);
+        assert!(state.presence_memos.contains(&instance(0)));
+
+        state.remember_refusal(&instance(PRESENCE_SURFACED_CAP + 1), &holder, &presenter);
+        let order = memo_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(order[0], instance(2));
+        assert!(!state.presence_memos.contains(&instance(0)));
+    }
+
+    /// A shared line rolled back leaves no place behind: refilled to the cap nothing goes,
+    /// and one more evicts the oldest pair still held.
+    #[test]
+    fn a_rolled_back_shared_line_leaves_no_place_in_the_order() {
+        let holder = fake_hash(0x11);
+        let presenter = fake_hash(0x22);
+        let mut state = State::default();
+        let pair = |n: usize| (format!("instance-{n}"), holder.clone());
+
+        for n in 0..PRESENCE_SURFACED_CAP {
+            assert!(state.remember_shared_line(pair(n)));
+        }
+        let line = PresenceLine {
+            old_destination: fake_hash(0x33),
+            old_identity: holder.clone(),
+            remembered: true,
+            told: false,
+        };
+        state.forget_presence(&pair(1).0, &presenter, &line);
+        assert_eq!(shared_line_order(&state).len(), PRESENCE_SURFACED_CAP - 1);
+
+        assert!(state.remember_shared_line(pair(PRESENCE_SURFACED_CAP)));
+        assert_eq!(shared_line_order(&state).len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(shared_line_order(&state)[0], pair(0));
+
+        assert!(state.remember_shared_line(pair(PRESENCE_SURFACED_CAP + 1)));
+        let order = shared_line_order(&state);
+        assert_eq!(order.len(), PRESENCE_SURFACED_CAP);
+        assert_eq!(order[0], pair(2));
+        assert!(state.remember_shared_line(pair(1)));
     }
 
     #[test]
@@ -13410,7 +13566,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         assert!(surface.texts().is_empty(), "{:#?}", surface.texts());
 
@@ -13471,7 +13627,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         assert_eq!(
             present(&fx, &new, instance, old_row_gone),
@@ -13553,7 +13709,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         assert_eq!(
             present(&fx, &third, instance, holder_row_gone),
@@ -13625,7 +13781,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         fx.store
             .unblock_identity(&fx.mesh, &holder.identity_hash, false)
@@ -13974,7 +14130,7 @@ mod tests {
                 "the memo stands, its line untold"
             );
             assert!(state.presence_surfaced.is_empty());
-            assert!(state.presence_surfaced_order.is_empty());
+            assert!(shared_line_order(&state).is_empty());
         }
 
         let surface = Arc::new(RecordingSurface::default());
@@ -14349,7 +14505,7 @@ mod tests {
         {
             let state = fx.store.inner.lock();
             assert!(state.presence_surfaced.is_empty());
-            assert!(state.presence_surfaced_order.is_empty());
+            assert!(shared_line_order(&state).is_empty());
             assert_eq!(
                 state.presence_memos.get(instance),
                 Some(&PresenceMemo {
@@ -14527,8 +14683,8 @@ mod tests {
                 }),
                 "the memo stands and the dropped own line is not told"
             );
-            assert_eq!(state.presence_memo_order.len(), 1);
-            assert_eq!(state.presence_surfaced_order.len(), 1);
+            assert_eq!(memo_order(&state).len(), 1);
+            assert_eq!(shared_line_order(&state).len(), 1);
         }
         assert!(
             warn_snapshot().iter().any(|line| line.contains(
@@ -14585,8 +14741,8 @@ mod tests {
                 }),
                 "nothing is re-seeded"
             );
-            assert_eq!(state.presence_memo_order.len(), 1);
-            assert_eq!(state.presence_surfaced_order.len(), 1);
+            assert_eq!(memo_order(&state).len(), 1);
+            assert_eq!(shared_line_order(&state).len(), 1);
         }
         assert_eq!(
             present(&fx, &newcomer, instance, holder_row_gone + 3 * PEER_TTL),
@@ -14651,7 +14807,7 @@ mod tests {
         {
             let state = fx.store.inner.lock();
             assert!(state.presence_surfaced.is_empty());
-            assert!(state.presence_surfaced_order.is_empty());
+            assert!(shared_line_order(&state).is_empty());
             assert_eq!(
                 state.presence_memos.get(instance),
                 Some(&PresenceMemo {
@@ -14745,7 +14901,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
             assert!(
                 state
                     .presence_surfaced

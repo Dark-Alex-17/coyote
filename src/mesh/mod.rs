@@ -2,6 +2,7 @@
 
 pub(crate) mod access;
 mod announce;
+mod bounded_fifo;
 pub(crate) mod brief;
 pub(crate) mod card;
 pub(crate) mod card_cadence;

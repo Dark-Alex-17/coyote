@@ -7,6 +7,7 @@
 //! stored knock back into the same gate.
 
 use crate::mesh::announce::MAX_DISPLAY_NAME_BYTES;
+use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::events::{MeshEvent, MeshHooks};
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockCache, KnockRecord};
@@ -504,7 +505,7 @@ pub(crate) struct DroppedKnocks {
 struct IdentityState {
     last_seen: Instant,
     /// The instances whose knock earned its line this session, oldest first.
-    surfaced: VecDeque<String>,
+    surfaced: BoundedFifo<String, (), KNOCK_SURFACED_DESTINATIONS_MAX>,
     tokens: u32,
     last_refill: Instant,
     drops: VecDeque<Instant>,
@@ -514,7 +515,7 @@ impl IdentityState {
     fn new(now: Instant) -> Self {
         Self {
             last_seen: now,
-            surfaced: VecDeque::new(),
+            surfaced: BoundedFifo::default(),
             tokens: KNOCK_BUCKET_BURST,
             last_refill: now,
             drops: VecDeque::new(),
@@ -540,14 +541,11 @@ impl IdentityState {
     }
 
     fn was_surfaced(&self, destination: &str) -> bool {
-        self.surfaced.iter().any(|surfaced| surfaced == destination)
+        self.surfaced.contains(destination)
     }
 
     fn mark_surfaced(&mut self, destination: &str) {
-        if self.surfaced.len() >= KNOCK_SURFACED_DESTINATIONS_MAX {
-            self.surfaced.pop_front();
-        }
-        self.surfaced.push_back(destination.to_string());
+        self.surfaced.insert(destination.to_string(), ());
     }
 
     /// Spends one token if the bucket has one, crediting whole refill intervals first; a
@@ -774,7 +772,7 @@ impl KnockGate {
                 .lock()
                 .entry(&knock.identity_hash, now)
                 .surfaced
-                .retain(|surfaced| *surfaced != knock.destination_hash);
+                .remove(&knock.destination_hash);
         }
         Admission::Admitted { surfaced: shown }
     }
@@ -892,13 +890,13 @@ impl KnockGate {
         self.state.lock().identities.keys().cloned().collect()
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn surfaced_instances(&self, identity: &str) -> Vec<String> {
         self.state
             .lock()
             .identities
             .get(&identity.to_ascii_lowercase())
-            .map(|state| state.surfaced.iter().cloned().collect())
+            .map(|state| state.surfaced.keys().cloned().collect())
             .unwrap_or_default()
     }
 }
@@ -3761,6 +3759,117 @@ mod tests {
                 knock_at(&rig, &identity, "inst-0", later),
                 Admission::Admitted { surfaced: true },
                 "the oldest instance made room past the cap"
+            );
+        }
+
+        fn hashes_of(instances: impl IntoIterator<Item = String>) -> Vec<String> {
+            instances
+                .into_iter()
+                .map(|instance| hash_of(&instance))
+                .collect()
+        }
+
+        #[test]
+        fn a_repeat_knock_keeps_its_place_and_one_past_the_cap_evicts_the_oldest() {
+            let identity = hash_of("id-x");
+            let rig = rig_for("knock-gate-surfaced-repeat-place", &identity);
+            let start = now();
+            let cap = KNOCK_SURFACED_DESTINATIONS_MAX as u32;
+            let at = |n: u32| start + KNOCK_BUCKET_REFILL_INTERVAL * n;
+            for n in 0..cap {
+                assert_eq!(
+                    knock_at(&rig, &identity, &format!("inst-{n}"), at(n)),
+                    Admission::Admitted { surfaced: true },
+                    "inst-{n}"
+                );
+            }
+            assert_eq!(
+                knock_at(&rig, &identity, "inst-0", at(cap)),
+                Admission::Admitted { surfaced: false }
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                hashes_of((0..cap).map(|n| format!("inst-{n}"))),
+                "at the cap nothing went, and the repeat kept its place"
+            );
+
+            assert_eq!(
+                knock_at(&rig, &identity, &format!("inst-{cap}"), at(cap + 1)),
+                Admission::Admitted { surfaced: true }
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                hashes_of((1..=cap).map(|n| format!("inst-{n}"))),
+                "one past the cap evicts the oldest and only it"
+            );
+        }
+
+        #[test]
+        fn a_line_not_shown_leaves_its_instance_unremembered_and_the_rest_in_order() {
+            let identity = hash_of("id-x");
+            let rig = rig_for("knock-gate-surfaced-rollback", &identity);
+            let start = now();
+            let at = |n: u32| start + KNOCK_BUCKET_REFILL_INTERVAL * n;
+            for (n, instance) in (0..).zip(["inst-a", "inst-b"]) {
+                assert_eq!(
+                    knock_at(&rig, &identity, instance, at(n)),
+                    Admission::Admitted { surfaced: true }
+                );
+            }
+            let rejecting = Arc::new(RejectingSurface::default());
+            rig.gate
+                .attach(Arc::downgrade(&rejecting) as Weak<dyn KnockSurface>);
+
+            assert_eq!(
+                knock_at(&rig, &identity, "inst-c", at(2)),
+                Admission::Admitted { surfaced: false }
+            );
+            assert_eq!(*rejecting.offered.lock(), 1);
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                [hash_of("inst-a"), hash_of("inst-b")],
+                "the instance whose line was not shown is not remembered"
+            );
+
+            rig.gate
+                .attach(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+            assert_eq!(
+                knock_at(&rig, &identity, "inst-c", at(3)),
+                Admission::Admitted { surfaced: true },
+                "its next knock earns the line"
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                [hash_of("inst-a"), hash_of("inst-b"), hash_of("inst-c")]
+            );
+        }
+
+        #[test]
+        fn a_line_not_shown_at_the_cap_still_costs_the_oldest_its_place() {
+            let identity = hash_of("id-x");
+            let rig = rig_for("knock-gate-surfaced-rollback-cap", &identity);
+            let start = now();
+            let cap = KNOCK_SURFACED_DESTINATIONS_MAX as u32;
+            let at = |n: u32| start + KNOCK_BUCKET_REFILL_INTERVAL * n;
+            for n in 0..cap {
+                assert_eq!(
+                    knock_at(&rig, &identity, &format!("inst-{n}"), at(n)),
+                    Admission::Admitted { surfaced: true },
+                    "inst-{n}"
+                );
+            }
+            let rejecting = Arc::new(RejectingSurface::default());
+            rig.gate
+                .attach(Arc::downgrade(&rejecting) as Weak<dyn KnockSurface>);
+
+            assert_eq!(
+                knock_at(&rig, &identity, &format!("inst-{cap}"), at(cap)),
+                Admission::Admitted { surfaced: false }
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                hashes_of((1..cap).map(|n| format!("inst-{n}"))),
+                "the oldest made room for the mark and is not restored"
             );
         }
     }
