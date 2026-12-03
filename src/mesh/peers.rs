@@ -420,6 +420,9 @@ impl PeerTable {
         self.route_alive.lock().keys().cloned().collect()
     }
 
+    /// Holds `route_alive` so a test can see what waits on it. The holder may probe the
+    /// row lock only with `try_lock` (`row_lock_is_held`), since production takes `inner`
+    /// before `route_alive`.
     #[cfg(test)]
     pub(crate) fn hold_route_alive(
         &self,
@@ -1874,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_eviction_drops_the_victims_link_mark_presence_and_announce_times() {
+    fn cap_eviction_drops_the_victims_link_mark_presence_announce_times_and_route() {
         let (table, _tmp) = table("peers-cap-runtime");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         for i in 0..PEER_TABLE_MAX_ENTRIES {
@@ -1887,9 +1890,11 @@ mod tests {
         table.mark_link_failed("0000");
         table.note_presence("0000", t0 + Duration::from_secs(5));
         table.note_stamp("0000", heard, true, t0);
+        table.note_route_alive("0000", t0 + Duration::from_secs(5));
         assert!(table.link_failed("0000"));
         assert!(table.presence_keys().contains(&"0000".to_string()));
         assert!(table.is_replay("0000", &heard));
+        assert!(table.route_alive_keys().contains(&"0000".to_string()));
 
         table.observe(sighting("newcomer", None), t0 + Duration::from_secs(10_000));
 
@@ -1897,6 +1902,7 @@ mod tests {
         assert!(!table.link_failed("0000"));
         assert!(!table.presence_keys().contains(&"0000".to_string()));
         assert!(!table.is_replay("0000", &heard));
+        assert!(!table.route_alive_keys().contains(&"0000".to_string()));
     }
 
     #[test]
@@ -1910,18 +1916,10 @@ mod tests {
             table.note_route_alive(&hash, at);
         }
 
-        let rows = hashes(&table);
-        let noted = table.route_alive_keys();
-        assert!(
-            noted.len() <= PEER_TABLE_MAX_ENTRIES,
-            "{} route_alive entries for a table capped at {PEER_TABLE_MAX_ENTRIES}",
-            noted.len()
-        );
-        let orphans: Vec<&String> = noted.iter().filter(|key| !rows.contains(key)).collect();
-        assert!(
-            orphans.is_empty(),
-            "{} entries without a row",
-            orphans.len()
+        assert_eq!(
+            table.route_alive_keys(),
+            hashes(&table),
+            "route_alive holds exactly the rows of a table capped at {PEER_TABLE_MAX_ENTRIES}"
         );
     }
 
@@ -2080,7 +2078,7 @@ mod tests {
     }
   ]
 }"#;
-        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     }
 
     #[test]
