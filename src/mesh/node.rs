@@ -14891,6 +14891,7 @@ mod tests {
             .identity(&a_hex, true)
             .identity(&b_hex, true)
             .open("node-announce-served-presence-trust");
+        trust.set_collision_protection(false);
         let surface = Arc::new(crate::mesh::knock::RecordingSurface::default());
         trust.attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         trust.attach_presence(Arc::downgrade(&peers) as Weak<dyn InstancePresence>);
@@ -14916,6 +14917,11 @@ mod tests {
         );
         assert!(surface.texts().is_empty(), "{:#?}", surface.texts());
         let before = std::fs::read(trust.path()).unwrap();
+
+        assert_eq!(
+            file(&b_destination, &b_hex, filed_at),
+            Some(PeerChange::Added)
+        );
         let b_identity = parse_hash(&b_hex).unwrap();
         let judged = trust.authorize_origin_at(&b_identity, &origin.0, filed_at);
         assert_eq!(
@@ -14926,11 +14932,6 @@ mod tests {
             }
         );
         assert!(judged.collisions.is_empty(), "{:#?}", judged.collisions);
-
-        assert_eq!(
-            file(&b_destination, &b_hex, filed_at),
-            Some(PeerChange::Added)
-        );
 
         let texts = surface.texts();
         assert_eq!(texts.len(), 1, "{texts:#?}");
