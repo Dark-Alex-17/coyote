@@ -602,13 +602,7 @@ impl Repl {
                             if exit {
                                 break;
                             }
-                            let prefill = {
-                                let mut ctx = self.ctx.write();
-                                let images = std::mem::take(&mut ctx.pending_prefill_images);
-                                ctx.pending_prefill
-                                    .take()
-                                    .map(|text| strip_recorded_placeholders(&text, images.len()))
-                            };
+                            let prefill = take_undo_prefill(&mut self.ctx.write());
                             if let Some(text) = prefill {
                                 self.editor
                                     .run_edit_commands(&[EditCommand::InsertString(text)]);
@@ -1995,6 +1989,16 @@ async fn ask_with_branch_with_runner(
     )
     .await;
     bracket.finish(ctx, &abort_signal, result)
+}
+
+/// The REPL cannot hand undone images back, because `.file` places images
+/// after the text rather than at the placeholders, so it drops them and
+/// their placeholders from the prefilled line.
+fn take_undo_prefill(ctx: &mut RequestContext) -> Option<String> {
+    let images = std::mem::take(&mut ctx.pending_prefill_images);
+    ctx.pending_prefill
+        .take()
+        .map(|text| strip_recorded_placeholders(&text, images.len()))
 }
 
 /// Puts the graph agent back in the agent slot when a chat agent is somehow
@@ -3492,6 +3496,18 @@ mod tests {
 
     fn repl_ctx() -> RequestContext {
         RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl)
+    }
+
+    #[test]
+    fn undo_prefill_drops_the_images_and_their_placeholders() {
+        let mut ctx = repl_ctx();
+        ctx.pending_prefill = Some("look at [Image #1] now".into());
+        ctx.pending_prefill_images = vec!["/tmp/a.png".into()];
+
+        assert_eq!(take_undo_prefill(&mut ctx).as_deref(), Some("look at now"));
+        assert!(ctx.pending_prefill_images.is_empty());
+        assert!(ctx.pending_prefill.is_none());
+        assert_eq!(take_undo_prefill(&mut ctx), None);
     }
 
     fn with_app_config(ctx: &mut RequestContext, update: impl FnOnce(&mut AppConfig)) {
