@@ -11968,6 +11968,30 @@ mod tests {
     }
 
     #[test]
+    fn binding_conflicts_list_the_record_on_disk_before_the_session_record() {
+        let fx = Fixture::new("trust-binding-conflicts-disk-first");
+        let (on_disk, rotated) = trusted_then_rotated(&fx);
+        fx.announce(&rotated, t_epoch(3_500));
+        fx.store
+            .trust_destination_for_session(&fx.mesh, &rotated.destination_hash, t_epoch(4_000))
+            .unwrap();
+        let third = announced("alpha");
+        let name_hash = decode_name_hash(&third.name_hash).unwrap();
+
+        let listed: Vec<String> = fx
+            .store
+            .binding_conflicts(&third.identity_hash, &name_hash)
+            .into_iter()
+            .map(|conflict| conflict.destination_hash)
+            .collect();
+
+        assert_eq!(
+            listed,
+            vec![on_disk.destination_hash, rotated.destination_hash]
+        );
+    }
+
+    #[test]
     fn trusting_the_new_destination_clears_the_old_record_even_when_its_identity_is_trusted_for_all()
      {
         let fx = Fixture::new("trust-key-change-superseded-all-destinations");
