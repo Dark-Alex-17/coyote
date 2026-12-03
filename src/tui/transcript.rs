@@ -1164,7 +1164,6 @@ impl Transcript {
                         call_id,
                         name,
                         args: None,
-                        shown_args: String::new(),
                         tail,
                         status: None,
                         expanded: false,
