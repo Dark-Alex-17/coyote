@@ -542,11 +542,12 @@ impl Renderer {
 
     /// Markdown laid out at `width` by the renderer itself: it wraps prose
     /// and lists on word boundaries and sizes tables to fit, where wrapping
-    /// its painted output afterwards would break border rows mid-cell. Code
-    /// lines follow the `wrap_code` option and are otherwise clipped by the
-    /// view. A numeric `wrap` setting caps the width below the pane's, as
-    /// it caps the REPL's below the terminal's. Each row a wrap continued
-    /// is led by a [`wrap_mark`].
+    /// its painted output afterwards would break border rows mid-cell. A
+    /// code line is word-wrapped under the `wrap_code` option and is
+    /// otherwise broken at the column boundary, as a terminal soft-wraps
+    /// it, so none of it is clipped. A numeric `wrap` setting caps the
+    /// width below the pane's, as it caps the REPL's below the terminal's.
+    /// Each row a wrap continued is led by a [`wrap_mark`].
     fn markdown_run(&mut self, source: &str, width: u16) -> Vec<Line<'static>> {
         if source.is_empty() {
             return Vec::new();
@@ -1040,11 +1041,12 @@ mod tests {
         assert!(body.contains("longer"), "{body}");
     }
 
-    /// A fenced code line longer than the view stays one line with its
-    /// highlighting whole; the view clips it. Wrapping the painted output
-    /// by column would cut through an escape sequence.
+    /// A fenced code line longer than the view is broken at the column
+    /// boundary with its highlighting kept on every piece, and each piece
+    /// after the first joins the one above with nothing, so a copy gives
+    /// back the line as written.
     #[test]
-    fn a_long_code_line_is_left_whole_for_the_view_to_clip() {
+    fn a_long_code_line_breaks_at_the_column_and_copies_whole() {
         let theme: Theme = decode_bin(DARK_THEME).unwrap();
         let mut renderer = Renderer::new(RenderOptions {
             theme: Some(theme),
@@ -1052,20 +1054,57 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let value = "v".repeat(40);
-        let source = format!("```rust\nlet name = \"{value}\";\n```");
+        let code_line = format!("let name = \"{}\";", "v".repeat(40));
+        let source = format!("```rust\n{code_line}\n```");
         let lines = renderer.markdown_source(&source, 20);
         let code: Vec<&Line<'static>> = lines
             .iter()
             .filter(|line| !line.to_string().starts_with("```"))
             .collect();
-        assert_eq!(code.len(), 1, "{lines:?}");
-        assert!(code[0].width() > 20, "{lines:?}");
-        assert!(code[0].to_string().contains(&value), "{lines:?}");
+        assert!(code.len() >= 3, "{lines:?}");
+        for line in &code {
+            assert!(line.width() <= 20, "{line:?}");
+        }
+        assert_eq!(wrap_join(code[0]), None, "{lines:?}");
+        assert!(
+            code[1..].iter().all(|line| wrap_join(line) == Some("")),
+            "{lines:?}"
+        );
+        let joined: String = code.iter().map(|line| line.to_string()).collect();
+        assert_eq!(joined, code_line);
+        let mut colours = Vec::new();
+        for line in &code {
+            let painted: Vec<Color> = line.spans.iter().filter_map(|span| span.style.fg).collect();
+            assert!(
+                painted.iter().any(|fg| matches!(fg, Color::Rgb(..))),
+                "{line:?}"
+            );
+            colours.extend(painted);
+        }
+        colours.dedup();
+        assert!(colours.len() > 1, "{code:?}");
         assert!(
             every_span(&lines).all(|span| !span.content.contains(ESC)),
             "{lines:?}"
         );
+    }
+
+    /// With `wrap_code` on, a long code line is word-wrapped as prose is,
+    /// each row after the first joining the one above with a space.
+    #[test]
+    fn with_wrap_code_a_long_code_line_wraps_on_words() {
+        let mut renderer = Renderer::new(RenderOptions {
+            wrap_code: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let lines = renderer.markdown_source("```\nalpha beta gamma delta epsilon\n```", 12);
+        let code: Vec<Line<'static>> = lines
+            .into_iter()
+            .filter(|line| !line.to_string().starts_with("```"))
+            .collect();
+        assert_eq!(texts(&code), ["alpha beta", "gamma delta", "epsilon"]);
+        assert_eq!(joins(&code), [None, Some(" "), Some(" ")]);
     }
 
     /// A styled line wider than the view is broken at the column
