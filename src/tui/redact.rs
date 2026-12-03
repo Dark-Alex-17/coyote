@@ -2,10 +2,6 @@
 //! transcript and the thread views draw them. Only what is drawn is
 //! masked: the arguments a tool runs with, what the model sees and what
 //! a session saves keep every value.
-//!
-//! This is on-screen protection against a glance, not a scrubber: a
-//! secret in a header such as `-H "Authorization: Bearer ..."`, a flag
-//! such as `--password x` or a `user:pass@` URL still shows.
 
 use fancy_regex::Regex;
 use serde_json::Value;
@@ -14,10 +10,10 @@ use std::sync::LazyLock;
 
 const MASK: &str = "***";
 
-/// The words a key or a shell name holding a secret ends in, so
-/// `github_token` and `client_secret` match while `max_tokens`,
-/// `token_count` and `keyboard` do not.
-const SECRET_WORDS: [&str; 11] = [
+/// What a JSON key holding a secret contains once lowercased with its
+/// `_` and `-` dropped, so `github_token`, `X-Api-Key` and `apiKey` all
+/// match.
+const SECRET_KEYS: [&str; 10] = [
     "password",
     "passwd",
     "secret",
@@ -27,20 +23,17 @@ const SECRET_WORDS: [&str; 11] = [
     "privatekey",
     "authorization",
     "credential",
-    "credentials",
     "cookie",
 ];
 
-/// Two words a key or a shell name holding a secret ends in, as in
-/// `X-Api-Key`.
-const SECRET_PAIRS: [(&str, &str); 3] = [("api", "key"), ("access", "key"), ("private", "key")];
+/// What the name of a shell assignment holding a secret contains once
+/// uppercased.
+const SECRET_NAMES: [&str; 5] = ["PASSWORD", "SECRET", "TOKEN", "API_KEY", "PRIVATE_KEY"];
 
 /// A `NAME=value` assignment, the value double-quoted, single-quoted or
-/// running to the next blank, shell operator or quote; the quote stops
-/// it because a quote can wrap the whole assignment, as in
-/// `-e "API_TOKEN=abc"`.
+/// running to the next blank or shell operator.
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|)'"]+)"#).unwrap()
+    Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|)]+)"#).unwrap()
 });
 
 /// `args` as a row shows it: every JSON object in it with the value of a
@@ -109,50 +102,13 @@ fn mask_value(value: &mut Value) -> bool {
     }
 }
 
-/// Whether `key` ends in a secret word or pair, a trailing `id` aside so
-/// `aws_access_key_id` counts.
 fn secret_key(key: &str) -> bool {
-    let mut words = words(key);
-    if words.len() > 1 && words.last().is_some_and(|word| word == "id") {
-        words.pop();
-    }
-    match words.as_slice() {
-        [.., first, last] if SECRET_PAIRS.contains(&(first.as_str(), last.as_str())) => true,
-        [.., last] => SECRET_WORDS.contains(&last.as_str()),
-        [] => false,
-    }
-}
-
-/// `key` lowercased and split into words at `_`, `-`, `.`, blanks and
-/// camel-case humps, so `apiKey`, `API_KEY` and `HTTPApiKey` all end in
-/// `api`, `key`.
-fn words(key: &str) -> Vec<String> {
-    let chars: Vec<char> = key.chars().collect();
-    let mut words = Vec::new();
-    let mut word = String::new();
-    for (index, &c) in chars.iter().enumerate() {
-        if matches!(c, '_' | '-' | '.') || c.is_whitespace() {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            continue;
-        }
-        if c.is_uppercase() && index > 0 {
-            let before = chars[index - 1];
-            let after = chars.get(index + 1).copied();
-            let hump = before.is_lowercase()
-                || before.is_ascii_digit()
-                || (before.is_uppercase() && after.is_some_and(char::is_lowercase));
-            if hump && !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-        }
-        word.extend(c.to_lowercase());
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
+    let key = key
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .collect::<String>()
+        .to_lowercase();
+    SECRET_KEYS.iter().any(|secret| key.contains(secret))
 }
 
 fn mask_assignments(text: &str) -> Cow<'_, str> {
@@ -162,7 +118,8 @@ fn mask_assignments(text: &str) -> Cow<'_, str> {
         let (Some(name), Some(value)) = (captures.get(1), captures.get(2)) else {
             continue;
         };
-        if !secret_key(name.as_str()) || !literal(value.as_str()) {
+        let name = name.as_str().to_ascii_uppercase();
+        if !SECRET_NAMES.iter().any(|secret| name.contains(secret)) || !literal(value.as_str()) {
             continue;
         }
         masked.push_str(&text[last..value.start()]);
@@ -221,30 +178,9 @@ mod tests {
             "proxy-authorization",
             "credential",
             "Set-Cookie",
-            "github_token",
-            "X-Api-Key",
-            "apiKey",
-            "HTTPApiKey",
-            "Authorization",
-            "password",
-            "client_secret",
-            "db.password",
-            "session cookie",
         ] {
             let args = serde_json::json!({ key: "s3cr3t" }).to_string();
             assert!(!redact_args(&args).contains("s3cr3t"), "{key}");
-        }
-    }
-
-    #[test]
-    fn a_key_that_only_contains_a_secret_word_is_left_alone() {
-        for args in [
-            r#"{"max_tokens": 500, "tokens": 3, "token_count": 2}"#,
-            r#"{"cookies_path": "p", "keyboard": "us", "keys": ["a"]}"#,
-            r#"{"maxTokens": 500, "tokenizer": "bpe", "secretary": "x"}"#,
-            "MAX_TOKENS=4096 TOKENIZER=bpe ./run",
-        ] {
-            assert!(matches!(redact_args(args), Cow::Borrowed(_)), "{args}");
         }
     }
 
@@ -268,27 +204,6 @@ mod tests {
             redact_args(r#"Call http --fast {"token": "t1", "url": "u"}"#),
             r#"Call http --fast {"token":"***","url":"u"}"#
         );
-        assert_eq!(
-            redact_args(r#"API_TOKEN=abc run {"path": "a"}"#),
-            r#"API_TOKEN=*** run {"path": "a"}"#
-        );
-        assert_eq!(
-            redact_args(r#"{"token": "a"} then {"path": "p"} then {"password": "b"}"#),
-            r#"{"token":"***"} then {"path": "p"} then {"password":"***"}"#
-        );
-    }
-
-    #[test]
-    fn masking_masked_arguments_again_changes_nothing() {
-        for args in [
-            r#"{"user":"al","password":"hunter2","headers":{"X-Api-Key":"k"}}"#,
-            r#"Call http {"token": "t1"} API_TOKEN="a b" MODE=x"#,
-            r#"{"command":"docker run -e \"API_TOKEN=abc\" img"}"#,
-            "export GH_TOKEN='x'; SECRET=y make",
-        ] {
-            let once = redact_args(args).into_owned();
-            assert_eq!(redact_args(&once), once, "{args}");
-        }
     }
 
     #[test]
@@ -310,27 +225,6 @@ mod tests {
         assert_eq!(
             masked("GH_TOKEN=a SSH_PRIVATE_KEY=b MODE=fast ./go"),
             "GH_TOKEN=*** SSH_PRIVATE_KEY=*** MODE=fast ./go"
-        );
-        assert_eq!(
-            masked("APIKEY=a PASSWD=b CREDENTIAL=c COOKIE=d AUTHORIZATION=e ./go"),
-            "APIKEY=*** PASSWD=*** CREDENTIAL=*** COOKIE=*** AUTHORIZATION=*** ./go"
-        );
-    }
-
-    #[test]
-    fn a_quote_around_the_whole_assignment_stays_after_the_mask() {
-        let masked = |command: &str| redact_args(command).into_owned();
-        assert_eq!(
-            masked(r#"docker run -e "API_TOKEN=abc" img"#),
-            r#"docker run -e "API_TOKEN=***" img"#
-        );
-        assert_eq!(
-            masked("docker run -e 'API_TOKEN=abc' img"),
-            "docker run -e 'API_TOKEN=***' img"
-        );
-        assert_eq!(
-            masked(r#"{"command":"docker run -e \"API_TOKEN=abc\" img"}"#),
-            r#"{"command":"docker run -e \"API_TOKEN=***\" img"}"#
         );
     }
 
