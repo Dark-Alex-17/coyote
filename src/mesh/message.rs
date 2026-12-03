@@ -3504,8 +3504,9 @@ impl Handler for PeerMessageHandler {
 /// as a peer message is never a plain message, so a malformed or untrusted one is dropped
 /// rather than forwarded. As on the link and knock paths, an unknown or blocked signer is
 /// dropped before any record is consulted; past that gate the verdict is
-/// `authorize_origin`'s, so a message naming an instance bound to another identity marks
-/// the record and tells the human as a link request would, whichever way it is judged.
+/// `admit_stored_origin`'s, so a message naming an instance bound to another identity
+/// marks the record and tells the human as a link request would, whichever way it is
+/// judged.
 ///
 /// A sender over its hourly limit still has its message filed in the inbox, without an
 /// envoy run. Store-and-forward has no link to carry a refusal code back on, so the

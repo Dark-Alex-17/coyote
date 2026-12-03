@@ -4198,6 +4198,8 @@ pub(crate) mod network {
         );
     }
 
+    /// The owner line and the refusal taxonomy both read the decision and rule together,
+    /// so an allowed judgement on the refusal path would mis-answer both.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "only a refused judgement takes the refusal path")]

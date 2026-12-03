@@ -2615,7 +2615,9 @@ mod tests {
 
     /// An allowed knock over no colliding record marks nothing, though the peer table
     /// holds the instance under another identity trusted for all destinations: with
-    /// protection off the knocker's grant admits it and the human hears nothing.
+    /// protection off the knocker's grant admits it and the human hears nothing. Protection
+    /// on is unreachable here, since an identity allow over a heard holder is rewritten to
+    /// identity changed.
     #[test]
     fn an_allowed_knock_over_no_colliding_record_marks_nothing() {
         let holder = hash_of("id-holds-allowed");
@@ -2628,6 +2630,7 @@ mod tests {
                 .identity(&knocker, true),
         );
         hear_holder(&rig, &holder, &name_hash);
+        let before = std::fs::read(rig.gate.trust.path()).unwrap();
 
         let admission = rig
             .gate
@@ -2636,31 +2639,37 @@ mod tests {
         assert_eq!(admission, Admission::AlreadyTrusted);
         assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
         assert!(!rig.gate.cache().path().exists());
+        assert_eq!(std::fs::read(rig.gate.trust.path()).unwrap(), before);
     }
 
     /// A denied knock over no colliding record marks nothing, though the peer table holds
     /// the instance under an identity trusted for all destinations: the deny decides and
-    /// the human hears nothing.
+    /// the human hears nothing, with collision protection off or on.
     #[test]
     fn a_denied_knock_over_no_colliding_record_marks_nothing() {
-        let holder = hash_of("id-holds-denied");
-        let knocker = hash_of("id-denied-no-record");
-        let name_hash = [12u8; NAME_HASH_LEN];
-        let knock = own_knock(&knocker, &name_hash);
-        let rig = Rig::new(
-            "knock-gate-denied-no-collision",
-            TrustList::default()
-                .identity(&holder, true)
-                .identity(&knocker, false)
-                .deny(&knock.destination_hash),
-        );
-        hear_holder(&rig, &holder, &name_hash);
+        for protection in [false, true] {
+            let holder = hash_of("id-holds-denied");
+            let knocker = hash_of("id-denied-no-record");
+            let name_hash = [12u8; NAME_HASH_LEN];
+            let knock = own_knock(&knocker, &name_hash);
+            let rig = Rig::new(
+                "knock-gate-denied-no-collision",
+                TrustList::default()
+                    .identity(&holder, true)
+                    .identity(&knocker, false)
+                    .deny(&knock.destination_hash),
+            );
+            rig.gate.trust.set_collision_protection(protection);
+            hear_holder(&rig, &holder, &name_hash);
+            let before = std::fs::read(rig.gate.trust.path()).unwrap();
 
-        let admission = rig.gate.admit(knock, now(), SystemTime::now());
+            let admission = rig.gate.admit(knock, now(), SystemTime::now());
 
-        assert_eq!(admission, Admission::Denied);
-        assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
-        assert!(!rig.gate.cache().path().exists());
+            assert_eq!(admission, Admission::Denied, "protection {protection}");
+            assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
+            assert!(!rig.gate.cache().path().exists());
+            assert_eq!(std::fs::read(rig.gate.trust.path()).unwrap(), before);
+        }
     }
 
     /// A default-closed knock is a knock and marks nothing, even under collision

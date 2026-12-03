@@ -914,6 +914,7 @@ impl OriginJudgement<'_> {
 /// `admit_stored_origin`'s answer for a stored message or access request, in the order the
 /// checks run: a signer hash that does not parse, a drop at the identity tier, or the
 /// judgement of the origin.
+#[must_use = "the owner line is told only when the judgement's `mark` is called"]
 pub(crate) enum StoredOrigin<'a> {
     Malformed,
     Dropped(DropReason),
@@ -12225,6 +12226,8 @@ mod tests {
         assert_eq!(changed_by_presence, 1, "identity changed over a presence");
     }
 
+    /// The owner line and the refusal taxonomy both read the decision and rule together,
+    /// so an allow paired with an identity change would mis-answer both.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "an identity change is always a refusal")]
