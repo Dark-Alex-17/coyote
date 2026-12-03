@@ -2629,6 +2629,7 @@ mod tests {
                 .identity(&holder, true)
                 .identity(&knocker, true),
         );
+        rig.gate.trust.set_collision_protection(false);
         hear_holder(&rig, &holder, &name_hash);
         let before = std::fs::read(rig.gate.trust.path()).unwrap();
 

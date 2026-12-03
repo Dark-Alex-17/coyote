@@ -868,7 +868,7 @@ pub(crate) enum Mark {
 /// `judge_origin`'s answer: the verdict, and the owner line it may owe, held until the
 /// caller reaches the point that line belongs at. A request logs its refusal before the
 /// line is told; a judgement dropped without `mark` tells nothing.
-#[must_use = "the owner line is told only when `mark` is called"]
+#[must_use = "a judgement marks nothing until `mark` is called"]
 pub(crate) struct OriginJudgement<'a> {
     pub origin: OriginVerdict,
     trust: &'a TrustStore,
@@ -914,7 +914,7 @@ impl OriginJudgement<'_> {
 /// `admit_stored_origin`'s answer for a stored message or access request, in the order the
 /// checks run: a signer hash that does not parse, a drop at the identity tier, or the
 /// judgement of the origin.
-#[must_use = "the owner line is told only when the judgement's `mark` is called"]
+#[must_use = "a judged origin marks nothing unless this answer is matched and its judgement marked"]
 pub(crate) enum StoredOrigin<'a> {
     Malformed,
     Dropped(DropReason),
@@ -1008,6 +1008,8 @@ pub(crate) enum DropReason {
 
 impl DropReason {
     /// The bare word message and access set in their "dropped: {standing} identity" lines.
+    /// Dispatch's `dropped_for` keeps its own whole literals on purpose: it answers with a
+    /// whole outcome, not a bare word.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
