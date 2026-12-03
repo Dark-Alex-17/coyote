@@ -827,6 +827,17 @@ pub(crate) enum KeyChangeOutcome {
     Refused,
 }
 
+/// The line the owner gets says how the identity fares when it asks, so a collision is
+/// told as the identity's request would be answered.
+impl From<Decision> for KeyChangeOutcome {
+    fn from(decision: Decision) -> Self {
+        match decision {
+            Decision::Allow => Self::Served,
+            Decision::Refuse => Self::Refused,
+        }
+    }
+}
+
 /// `authorize_origin`'s answer: the verdict, the destination it judged, and the records
 /// the origin's name hash collides with, so the caller marks only when there is something
 /// to mark. `collisions` is empty whenever the verdict is a destination allow or a block:
@@ -836,6 +847,56 @@ pub(crate) struct OriginVerdict {
     pub verdict: Verdict,
     pub destination: AddressHash,
     pub collisions: Vec<BindingConflict>,
+}
+
+/// When `OriginJudgement::mark` hands the verdict to `note_key_change`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// Whatever the verdict: an announce is where a rotation with no record shows, so a
+    /// served presenter over no record still has its peer table rows looked at.
+    Always,
+    /// Only when there is a colliding record to mark, or an identity-changed refusal,
+    /// which over no record is a presence collision. A request served over no record pays
+    /// nothing more than its verdict.
+    OnKeyChange,
+}
+
+/// `judge_origin`'s answer: the verdict, and the owner line it may owe, held until the
+/// caller reaches the point that line belongs at. A request logs its refusal before the
+/// line is told; a judgement dropped without `mark` tells nothing.
+#[must_use = "the owner line is told only when `mark` is called"]
+pub(crate) struct OriginJudgement<'a> {
+    pub origin: OriginVerdict,
+    trust: &'a TrustStore,
+    identity: AddressHash,
+    name_hash: [u8; NAME_HASH_LEN],
+    now: SystemTime,
+    mark: Mark,
+}
+
+impl OriginJudgement<'_> {
+    /// Asks `note_key_change` for the owner line when the judgement's `Mark` says it is
+    /// due, at the instant the verdict was judged at, so the peer table rows the line sees
+    /// expired are the rows the verdict saw expired.
+    pub(crate) fn mark(&self) {
+        let OriginVerdict {
+            verdict,
+            collisions,
+            ..
+        } = &self.origin;
+        let due = match self.mark {
+            Mark::Always => true,
+            Mark::OnKeyChange => !collisions.is_empty() || verdict.rule == Rule::IdentityChanged,
+        };
+        if due {
+            self.trust.note_key_change(
+                &self.identity.to_hex_string(),
+                &hex_lower(&self.name_hash),
+                KeyChangeOutcome::from(verdict.decision),
+                self.now,
+            );
+        }
+    }
 }
 
 /// The peer table as the trust list sees it: a presence cache that may hold an instance
@@ -914,6 +975,19 @@ pub(crate) enum IdentityStanding {
     Unknown,
     Blocked,
     Trusted { all_destinations: bool },
+}
+
+impl IdentityStanding {
+    /// Why a request from this standing is dropped before anything else is judged, as the
+    /// bare word each site sets in its own line; `None` when the request goes on to be
+    /// judged.
+    pub(crate) fn drop_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Trusted { .. } => None,
+            Self::Unknown => Some("unknown"),
+            Self::Blocked => Some("blocked"),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1587,6 +1661,26 @@ impl TrustStore {
             verdict,
             destination,
             collisions,
+        }
+    }
+
+    /// `authorize_origin_at` judged once at `now`, with the owner line it may owe left to
+    /// `OriginJudgement::mark` under `mark`, so each caller tells it at its own point
+    /// in the request and at the same instant.
+    pub(crate) fn judge_origin(
+        &self,
+        identity: &AddressHash,
+        name_hash: &[u8; NAME_HASH_LEN],
+        now: SystemTime,
+        mark: Mark,
+    ) -> OriginJudgement<'_> {
+        OriginJudgement {
+            origin: self.authorize_origin_at(identity, name_hash, now),
+            trust: self,
+            identity: *identity,
+            name_hash: *name_hash,
+            now,
+            mark,
         }
     }
 

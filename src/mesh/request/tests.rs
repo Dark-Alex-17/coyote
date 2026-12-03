@@ -473,7 +473,7 @@ pub(crate) mod network {
         private_config, snapshot_fixture, started_runtime, t_epoch, wait_until,
     };
     use crate::mesh::trust::{
-        IdentityStanding, InstancePresence, KeyChange, Rule, ServedBy, TRUST_FILE_VERSION,
+        IdentityStanding, InstancePresence, KeyChange, Mark, Rule, ServedBy, TRUST_FILE_VERSION,
         TrustChange, TrustOptions, TrustRecord, TrustStore,
     };
     use crate::mesh::{destination_address, hex_lower, mesh_config_dir, rfc3339_utc, short};
@@ -4085,15 +4085,24 @@ pub(crate) mod network {
         ));
     }
 
-    /// Hands `rule` to the dispatcher's refusal seam as `handle` would after the store
-    /// refused, recording every `(id8, outcome)` it logs into `logged`.
+    /// Hands the store's verdict on `identity` naming `origin`, which must refuse under
+    /// `rule`, to the dispatcher's refusal seam as `handle` would, recording every
+    /// `(id8, outcome)` it logs into `logged`.
     fn refusal_under(
         dispatcher: &Dispatcher,
+        trust: &TrustStore,
         rule: Rule,
         identity: &Identity,
+        origin: OriginName,
         logged: &Mutex<Vec<(String, String)>>,
     ) -> Reply {
-        let origin = OriginName::of(&fresh_destination_name());
+        let judgement = trust.judge_origin(
+            &identity.address_hash,
+            &origin.0,
+            SystemTime::now(),
+            Mark::OnKeyChange,
+        );
+        assert_eq!(judgement.origin.verdict.rule, rule, "the store's verdict");
         let knock = KnockEvent {
             identity_hash: identity.address_hash.to_hex_string(),
             destination_hash: destination_address(&origin.0, &identity.address_hash)
@@ -4103,7 +4112,7 @@ pub(crate) mod network {
             path_hash: PathHash::of(KNOCK_PATH),
             data: Some(Value::Nil),
         };
-        dispatcher.refusal(rule, &[], knock, SystemTime::now(), &|id8, outcome| {
+        dispatcher.refusal(judgement, knock, &|id8, outcome| {
             logged.lock().push((id8.to_string(), outcome.to_string()))
         })
     }
@@ -4116,12 +4125,21 @@ pub(crate) mod network {
     fn a_verdict_blocked_after_the_standing_check_is_answered_silently() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-blocked-verdict");
+        let (trust, _tmp) = TrustList::default()
+            .block(&identity_hex)
+            .open("request-dispatch-blocked-verdict");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let reply = refusal_under(&dispatcher, Rule::IdentityBlocked, &identity, &logged);
+        let reply = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::IdentityBlocked,
+            &identity,
+            OriginName::of(&fresh_destination_name()),
+            &logged,
+        );
 
         assert!(matches!(reply, Reply::Silent));
         assert_eq!(sink.count(), 0, "a blocked identity never knocks");
@@ -4140,16 +4158,33 @@ pub(crate) mod network {
     fn refusals_other_than_a_blocked_identity_still_answer_no_access() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-refusal-bytes");
+        let denied_origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .deny(&destination_address(&denied_origin.0, &identity.address_hash).to_hex_string())
+            .open("request-dispatch-refusal-bytes");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let closed = refusal_under(&dispatcher, Rule::DefaultClosed, &identity, &logged);
+        let closed = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DefaultClosed,
+            &identity,
+            OriginName::of(&fresh_destination_name()),
+            &logged,
+        );
         assert!(matches!(closed, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 1, "default-closed knocks");
 
-        let denied = refusal_under(&dispatcher, Rule::DestinationDenied, &identity, &logged);
+        let denied = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DestinationDenied,
+            &identity,
+            denied_origin,
+            &logged,
+        );
         assert!(matches!(denied, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 1, "a denied destination does not knock");
 
@@ -4164,17 +4199,32 @@ pub(crate) mod network {
     }
 
     /// An identity-changed refusal answers `NoAccess` and files no knock: the store's
-    /// key-change line to the human stands in for it.
+    /// key-change line to the human stands in for it. The instance named is one the list
+    /// binds to another identity.
     #[test]
     fn an_identity_changed_refusal_answers_no_access_without_a_knock() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-identity-changed-refusal");
+        let bound_to = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .destination(
+                &destination_address(&origin.0, &bound_to.address_hash).to_hex_string(),
+                &bound_to.address_hash.to_hex_string(),
+            )
+            .open("request-dispatch-identity-changed-refusal");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let reply = refusal_under(&dispatcher, Rule::IdentityChanged, &identity, &logged);
+        let reply = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::IdentityChanged,
+            &identity,
+            origin,
+            &logged,
+        );
 
         assert!(matches!(reply, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 0, "identity changed does not knock");

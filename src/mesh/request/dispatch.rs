@@ -6,9 +6,7 @@ use crate::mesh::request::frame::RequestId;
 use crate::mesh::request::frame::{Envelope, EnvelopeError, PathHash};
 use crate::mesh::request::handler::{Admission, InboundRequest, Reply, RequestHandler};
 use crate::mesh::request::short;
-use crate::mesh::trust::{
-    BindingConflict, Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore,
-};
+use crate::mesh::trust::{Decision, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -288,26 +286,24 @@ impl Dispatcher {
         Ok(displaced)
     }
 
-    /// Answers a verdict the store refused under `rule`, `collisions` being the records the
-    /// origin re-derives under another identity. A default-closed refusal knocks first,
-    /// since nobody has trusted the instance yet. A blocked identity hears nothing, as it
-    /// would have from `admit`: the block may have landed after `handle` read its standing,
-    /// and the refusal taxonomy promises blocked peers silence either way. An identity
-    /// naming an instance bound to another identity does not knock: the store's key-change
-    /// error to the human replaces the knock. A denied requester over a colliding record is
-    /// refused for the deny and still marks the record: the human is told in every case.
-    /// An identity-changed refusal over no record is a presence collision, told the same
-    /// way with nothing marked; `now` is the instant the verdict was judged at, so the
-    /// peer table rows the line sees expired are the rows the verdict saw expired.
+    /// Answers a verdict the store refused, its rule and the records the origin re-derives
+    /// under another identity both read off `judgement`. A default-closed refusal knocks
+    /// first, since nobody has trusted the instance yet. A blocked identity hears nothing,
+    /// as it would have from `admit`: the block may have landed after `handle` read its
+    /// standing, and the refusal taxonomy promises blocked peers silence either way. An
+    /// identity naming an instance bound to another identity does not knock: the store's
+    /// key-change error to the human replaces the knock, told once the refusal is logged. A
+    /// denied requester over a colliding record is refused for the deny and still marks the
+    /// record: the human is told in every case. An identity-changed refusal over no record
+    /// is a presence collision, told the same way with nothing marked.
     pub(super) fn refusal(
         &self,
-        rule: Rule,
-        collisions: &[BindingConflict],
+        judgement: OriginJudgement<'_>,
         knock: KnockEvent,
-        now: SystemTime,
         log: &dyn Fn(&str, &str),
     ) -> Reply {
         let id8 = short(&knock.identity_hash).to_string();
+        let rule = judgement.origin.verdict.rule;
         match rule {
             Rule::IdentityBlocked => {
                 log(&id8, "dropped: blocked identity");
@@ -320,14 +316,7 @@ impl Dispatcher {
             }
             Rule::IdentityChanged | Rule::DestinationDenied => {
                 log(&id8, &format!("refused: {rule:?}"));
-                if !collisions.is_empty() || rule == Rule::IdentityChanged {
-                    self.trust.note_key_change(
-                        &knock.identity_hash,
-                        &knock.name_hash,
-                        KeyChangeOutcome::Refused,
-                        now,
-                    );
-                }
+                judgement.mark();
                 self.refuse()
             }
             _ => {
@@ -361,12 +350,7 @@ impl Dispatcher {
             return Reply::Silent;
         };
         let identity_hex = identity.address_hash.to_hex_string();
-        let dropped = match self.trust.identity_standing(&identity_hex) {
-            IdentityStanding::Trusted { .. } => None,
-            IdentityStanding::Unknown => Some("dropped: unknown identity"),
-            IdentityStanding::Blocked => Some("dropped: blocked identity"),
-        };
-        if let Some(outcome) = dropped {
+        if let Some(outcome) = dropped_for(self.trust.identity_standing(&identity_hex)) {
             log(short(&identity_hex), outcome);
             return Reply::Silent;
         }
@@ -387,20 +371,19 @@ impl Dispatcher {
                 return self.refuse();
             }
         };
-        let OriginVerdict {
-            verdict,
-            destination: destination_hash,
-            collisions,
-        } = self
-            .trust
-            .authorize_origin_at(&identity.address_hash, &envelope.origin.0, now);
-        let rule = verdict.rule;
-        match verdict.decision {
+        let judgement = self.trust.judge_origin(
+            &identity.address_hash,
+            &envelope.origin.0,
+            now,
+            Mark::OnKeyChange,
+        );
+        let destination_hash = judgement.origin.destination;
+        let rule = judgement.origin.verdict.rule;
+        match judgement.origin.verdict.decision {
             Decision::Refuse => {
                 let data = (request.path_hash == PathHash::of(KNOCK_PATH)).then_some(envelope.body);
                 self.refusal(
-                    rule,
-                    &collisions,
+                    judgement,
                     KnockEvent {
                         identity_hash: identity_hex,
                         destination_hash: destination_hash.to_hex_string(),
@@ -409,7 +392,6 @@ impl Dispatcher {
                         path_hash: request.path_hash,
                         data,
                     },
-                    now,
                     &log,
                 )
             }
@@ -419,14 +401,7 @@ impl Dispatcher {
                 // marked, and the request is served all the same. With no colliding record
                 // `authorize_origin_at` has already paid the memo lookup and, on a miss,
                 // the peer-table scan; a served request pays nothing more here.
-                if !collisions.is_empty() {
-                    self.trust.note_key_change(
-                        &identity_hex,
-                        &hex_lower(&envelope.origin.0),
-                        KeyChangeOutcome::Served,
-                        now,
-                    );
-                }
+                judgement.mark();
                 if let Some(observer) = self.observer.get() {
                     observer.allowed(&destination_hash, request.path_hash, &envelope.body);
                 }
@@ -459,7 +434,7 @@ impl Dispatcher {
                         )
                     }
                     Some(Route::Provided(handler)) => {
-                        let over = if collisions.is_empty() {
+                        let over = if judgement.origin.collisions.is_empty() {
                             ""
                         } else {
                             " (over a colliding record)"
@@ -491,10 +466,8 @@ impl RequestHandler for Dispatcher {
             None => ("anonymous".to_string(), "dropped: unauthenticated"),
             Some(identity) => {
                 let identity_hex = identity.address_hash.to_hex_string();
-                let outcome = match self.trust.identity_standing(&identity_hex) {
-                    IdentityStanding::Trusted { .. } => return Admission::Admit,
-                    IdentityStanding::Unknown => "dropped: unknown identity",
-                    IdentityStanding::Blocked => "dropped: blocked identity",
+                let Some(outcome) = dropped_for(self.trust.identity_standing(&identity_hex)) else {
+                    return Admission::Admit;
                 };
                 (short(&identity_hex).to_string(), outcome)
             }
@@ -509,6 +482,15 @@ impl RequestHandler for Dispatcher {
     async fn handle(&self, request: InboundRequest) -> Reply {
         self.handle_at(request, SystemTime::now()).await
     }
+}
+
+/// The whole outcome `admit` and `handle` log for a request dropped on its identity's
+/// standing alone; `None` when the request goes on to be judged.
+fn dropped_for(standing: IdentityStanding) -> Option<&'static str> {
+    standing.drop_reason().map(|reason| match reason {
+        "unknown" => "dropped: unknown identity",
+        _ => "dropped: blocked identity",
+    })
 }
 
 pub(crate) fn describe_path(path_hash: PathHash) -> String {

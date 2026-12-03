@@ -82,8 +82,7 @@ use crate::mesh::sent_threads::SentThreads;
 use crate::mesh::shares::ShareLocations;
 use crate::mesh::snapshot::MeshSnapshot;
 use crate::mesh::trust::{
-    Decision, InstancePresence, KeyChangeOutcome, Tier, TrustStore, decode_name_hash, parse_hash,
-    row_derives,
+    Decision, InstancePresence, Mark, Tier, TrustStore, decode_name_hash, parse_hash, row_derives,
 };
 use crate::mesh::upstream::{
     GREETING_DEBOUNCE, InterfaceTransitions, LanPresence, MoveGreeting, SETTLE_CAP,
@@ -4191,19 +4190,9 @@ impl AnnounceFiler<'_> {
         else {
             return;
         };
-        // The line the owner gets says how the identity fares when it asks, so it is
-        // judged as its request would be.
-        let outcome = match self
-            .trust
-            .authorize_origin_at(&identity, &name_hash_bytes, now)
-            .verdict
-            .decision
-        {
-            Decision::Allow => KeyChangeOutcome::Served,
-            Decision::Refuse => KeyChangeOutcome::Refused,
-        };
         self.trust
-            .note_key_change(identity_hash, name_hash, outcome, now);
+            .judge_origin(&identity, &name_hash_bytes, now, Mark::Always)
+            .mark();
     }
 }
 
