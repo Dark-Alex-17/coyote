@@ -7,6 +7,7 @@
 //! stored knock back into the same gate.
 
 use crate::mesh::announce::MAX_DISPLAY_NAME_BYTES;
+use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::events::{MeshEvent, MeshHooks};
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockCache, KnockRecord};
@@ -504,7 +505,7 @@ pub(crate) struct DroppedKnocks {
 struct IdentityState {
     last_seen: Instant,
     /// The instances whose knock earned its line this session, oldest first.
-    surfaced: VecDeque<String>,
+    surfaced: BoundedFifo<String, (), KNOCK_SURFACED_DESTINATIONS_MAX>,
     tokens: u32,
     last_refill: Instant,
     drops: VecDeque<Instant>,
@@ -514,7 +515,7 @@ impl IdentityState {
     fn new(now: Instant) -> Self {
         Self {
             last_seen: now,
-            surfaced: VecDeque::new(),
+            surfaced: BoundedFifo::default(),
             tokens: KNOCK_BUCKET_BURST,
             last_refill: now,
             drops: VecDeque::new(),
@@ -540,14 +541,11 @@ impl IdentityState {
     }
 
     fn was_surfaced(&self, destination: &str) -> bool {
-        self.surfaced.iter().any(|surfaced| surfaced == destination)
+        self.surfaced.contains(destination)
     }
 
     fn mark_surfaced(&mut self, destination: &str) {
-        if self.surfaced.len() >= KNOCK_SURFACED_DESTINATIONS_MAX {
-            self.surfaced.pop_front();
-        }
-        self.surfaced.push_back(destination.to_string());
+        self.surfaced.insert(destination.to_string(), ());
     }
 
     /// Spends one token if the bucket has one, crediting whole refill intervals first; a
@@ -774,7 +772,7 @@ impl KnockGate {
                 .lock()
                 .entry(&knock.identity_hash, now)
                 .surfaced
-                .retain(|surfaced| *surfaced != knock.destination_hash);
+                .remove(&knock.destination_hash);
         }
         Admission::Admitted { surfaced: shown }
     }
@@ -898,7 +896,7 @@ impl KnockGate {
             .lock()
             .identities
             .get(&identity.to_ascii_lowercase())
-            .map(|state| state.surfaced.iter().cloned().collect())
+            .map(|state| state.surfaced.keys().cloned().collect())
             .unwrap_or_default()
     }
 }
