@@ -420,6 +420,18 @@ impl PeerTable {
         self.route_alive.lock().keys().cloned().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_route_alive(
+        &self,
+    ) -> parking_lot::MutexGuard<'_, BTreeMap<String, SystemTime>> {
+        self.route_alive.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_lock_is_held(&self) -> bool {
+        self.inner.try_lock().is_none()
+    }
+
     /// Makes `instance_id` the node `mark_served` marks for, and takes its marks off the
     /// rows as "served the previous run". A node started for a fork claims the fork's id;
     /// what it already held as the previous run stays. Other nodes' marks are left alone.
@@ -1911,6 +1923,30 @@ mod tests {
             "{} entries without a row",
             orphans.len()
         );
+    }
+
+    #[test]
+    fn note_route_alive_waits_on_its_entry_holding_the_row_lock() {
+        let (table, _tmp) = table("peers-route-alive-nested");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        table.observe(sighting("aa", None), t0);
+
+        std::thread::scope(|scope| {
+            let held = table.hold_route_alive();
+            let noting = scope.spawn(|| table.note_route_alive("aa", t0));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !table.row_lock_is_held() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                table.row_lock_is_held(),
+                "the row lock is held while the entry waits"
+            );
+            drop(held);
+            noting.join().unwrap();
+        });
+
+        assert_eq!(table.route_alive_keys(), ["aa"]);
     }
 
     #[test]
