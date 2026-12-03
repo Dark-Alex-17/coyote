@@ -540,24 +540,18 @@ impl TrustMutation {
                 identity,
                 was_granting,
                 removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Untrust,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Untrust,
-                    ));
-                }
             }
+            | Self::ForgetIdentity {
+                identity,
+                was_granting,
+                removed,
+            } => revoke_identity(
+                observer,
+                identity,
+                was_granting,
+                removed,
+                RevokeReason::Untrust,
+            ),
             Self::RotateSelf {
                 old,
                 new,
@@ -580,50 +574,17 @@ impl TrustMutation {
                     });
                 }
             }
-            Self::ForgetIdentity {
-                identity,
-                was_granting,
-                removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Untrust,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Untrust,
-                    ));
-                }
-            }
             Self::BlockIdentity {
                 identity,
                 was_granting,
                 removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Block,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Block,
-                    ));
-                }
-            }
+            } => revoke_identity(
+                observer,
+                identity,
+                was_granting,
+                removed,
+                RevokeReason::Block,
+            ),
             Self::Deny {
                 destination,
                 removed: Some(identity),
@@ -654,6 +615,33 @@ impl TrustMutation {
             | Self::KeyChanged { .. }
             | Self::Names { .. } => {}
         }
+    }
+}
+
+/// Tells `observer` the identity grant went, if it was one, then each destination record
+/// `removed` with it.
+fn revoke_identity(
+    observer: &dyn TrustObserver,
+    identity: String,
+    was_granting: bool,
+    removed: Vec<String>,
+    reason: RevokeReason,
+) {
+    if was_granting {
+        observer.revoked(TrustRevoked {
+            tier: Tier::Identity,
+            identity_hash: Some(identity.clone()),
+            destination_hash: None,
+            reason,
+        });
+    }
+    for destination in removed {
+        observer.revoked(TrustRevoked {
+            tier: Tier::Destination,
+            identity_hash: Some(identity.clone()),
+            destination_hash: Some(destination),
+            reason,
+        });
     }
 }
 
@@ -1847,11 +1835,8 @@ impl TrustStore {
         state.file.identities.contains_key(&identity)
             || state.session_identities.contains_key(&identity)
             || state
-                .file
-                .destinations
-                .values()
-                .chain(state.session_destinations.values())
-                .any(|entry| entry.identity == identity)
+                .every_destination()
+                .any(|(_, entry)| entry.identity == identity)
     }
 
     pub(crate) fn is_blocked_identity(&self, identity_hash: &str) -> bool {
@@ -1989,10 +1974,7 @@ impl TrustStore {
         let destination = destination_hash.to_ascii_lowercase();
         let mut state = self.loaded();
         let Some(bound) = state
-            .file
-            .destinations
-            .get(&destination)
-            .or_else(|| state.session_destinations.get(&destination))
+            .destination(&destination)
             .map(|entry| entry.identity.clone())
         else {
             return;
@@ -2543,15 +2525,7 @@ impl TrustStore {
         let granted = if file.blocked_identities.contains_key(&identity) {
             false
         } else {
-            match file.identities.get_mut(&identity) {
-                Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
-                None => {
-                    let mut entry = identity_entry(now, now, true);
-                    entry.label = Some(SELF_TRUST_LABEL.to_string());
-                    file.identities.insert(identity.clone(), entry);
-                    true
-                }
-            }
+            grant_self(&mut file, &identity, now)
         };
         if file == state.file {
             return Ok(false);
@@ -2612,15 +2586,7 @@ impl TrustStore {
         let granted = if !planned.granted || blocked_new {
             false
         } else {
-            match file.identities.get_mut(&new) {
-                Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
-                None => {
-                    let mut entry = identity_entry(now, now, true);
-                    entry.label = Some(SELF_TRUST_LABEL.to_string());
-                    file.identities.insert(new.clone(), entry);
-                    true
-                }
-            }
+            grant_self(&mut file, &new, now)
         };
         let rotation = SelfTrustRotation {
             retired: planned.retired,
@@ -2993,10 +2959,7 @@ impl TrustStore {
                 ServedBy::IdentityBlocked(identity)
             }
             Some(identity)
-                if file
-                    .destinations
-                    .get(&destination)
-                    .or_else(|| state.session_destinations.get(&destination))
+                if destination_in(&file, &state.session_destinations, &destination)
                     .is_some_and(|entry| same_hash(&entry.identity, &identity)) =>
             {
                 ServedBy::OwnRecord
@@ -3436,6 +3399,20 @@ impl State {
         IdentityStanding::Unknown
     }
 
+    /// The record of `destination`, on disk else for the session.
+    fn destination(&self, destination: &str) -> Option<&DestinationEntry> {
+        destination_in(&self.file, &self.session_destinations, destination)
+    }
+
+    /// Every destination record, those on disk first, then those for the session. A hash
+    /// in both is yielded twice.
+    fn every_destination(&self) -> impl Iterator<Item = (&String, &DestinationEntry)> {
+        self.file
+            .destinations
+            .iter()
+            .chain(&self.session_destinations)
+    }
+
     /// `identity` and `destination` are canonical lower hex; see `TrustStore::authorize`.
     fn authorize(&self, identity: &str, destination: &str) -> Verdict {
         if self.file.denied_destinations.contains_key(destination) {
@@ -3451,10 +3428,7 @@ impl State {
             };
         }
         let bound_to_identity = self
-            .file
-            .destinations
-            .get(destination)
-            .or_else(|| self.session_destinations.get(destination))
+            .destination(destination)
             .is_some_and(|entry| same_hash(&entry.identity, identity));
         if bound_to_identity {
             return Verdict {
@@ -3503,12 +3477,7 @@ impl State {
         if self.file.denied_destinations.contains_key(destination) {
             return false;
         }
-        let bound = self
-            .file
-            .destinations
-            .get(destination)
-            .or_else(|| self.session_destinations.get(destination));
-        match bound {
+        match self.destination(destination) {
             Some(entry) => self.authorize(&entry.identity, destination).decision == Decision::Allow,
             None => self.any_other_identity_trusted_for_all(),
         }
@@ -3611,10 +3580,7 @@ impl State {
         if self.holds_instance(identity, name_hash) {
             return Vec::new();
         }
-        self.file
-            .destinations
-            .iter()
-            .chain(&self.session_destinations)
+        self.every_destination()
             .filter(|(_, entry)| !same_hash(&entry.identity, identity))
             .filter(|(hash, entry)| {
                 parse_hash(&entry.identity).is_some_and(|bound| {
@@ -3639,10 +3605,7 @@ impl State {
     fn holds_instance(&self, identity: &str, name_hash: &[u8; NAME_HASH_LEN]) -> bool {
         parse_hash(identity).is_some_and(|seen| {
             let own = destination_address(name_hash, &seen).to_hex_string();
-            self.file
-                .destinations
-                .get(&own)
-                .or_else(|| self.session_destinations.get(&own))
+            self.destination(&own)
                 .is_some_and(|entry| same_hash(&entry.identity, identity))
         })
     }
@@ -3869,6 +3832,18 @@ pub(crate) fn nothing_to_untrust_identity(
     )
 }
 
+/// The record of `destination` in `file`, else in `session`. Takes the file apart from
+/// the state so a mutation can look up its working copy.
+fn destination_in<'a>(
+    file: &'a TrustFile,
+    session: &'a BTreeMap<String, DestinationEntry>,
+    destination: &str,
+) -> Option<&'a DestinationEntry> {
+    file.destinations
+        .get(destination)
+        .or_else(|| session.get(destination))
+}
+
 /// The identity `destination` is bound to: by its record, else its session twin, else a
 /// peer table row whose binding verifies. A row whose identity column does not derive the
 /// destination proves nothing and resolves to `None`.
@@ -3878,9 +3853,7 @@ fn resolve_identity(
     peers: &PeerTable,
     destination: &str,
 ) -> Option<String> {
-    file.destinations
-        .get(destination)
-        .or_else(|| state.session_destinations.get(destination))
+    destination_in(file, &state.session_destinations, destination)
         .map(|entry| entry.identity.clone())
         .or_else(|| {
             let peer = peers.get(destination)?;
@@ -3897,6 +3870,21 @@ fn identity_entry(now: SystemTime, last_seen: SystemTime, all_destinations: bool
         label: None,
         note: None,
         all_destinations,
+    }
+}
+
+/// Gives this node's own `identity` its grant for every destination: an existing record
+/// gains the flag and keeps its label, a new one is labelled `this node`. Returns whether
+/// the grant is new.
+fn grant_self(file: &mut TrustFile, identity: &str, now: SystemTime) -> bool {
+    match file.identities.get_mut(identity) {
+        Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
+        None => {
+            let mut entry = identity_entry(now, now, true);
+            entry.label = Some(SELF_TRUST_LABEL.to_string());
+            file.identities.insert(identity.to_string(), entry);
+            true
+        }
     }
 }
 
