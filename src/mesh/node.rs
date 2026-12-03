@@ -4192,7 +4192,7 @@ impl AnnounceFiler<'_> {
         };
         self.trust
             .judge_origin(&identity, &name_hash_bytes, now, Mark::Always)
-            .mark();
+            .mark(identity_hash, name_hash);
     }
 }
 

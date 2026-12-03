@@ -868,17 +868,15 @@ pub(crate) enum Mark {
 pub(crate) struct OriginJudgement<'a> {
     pub origin: OriginVerdict,
     trust: &'a TrustStore,
-    identity: AddressHash,
-    name_hash: [u8; NAME_HASH_LEN],
     now: SystemTime,
     mark: Mark,
 }
 
 impl OriginJudgement<'_> {
     /// Asks `note_key_change` for the owner line when the judgement's `Mark` says it is
-    /// due, at the instant the verdict was judged at, so the peer table rows the line sees
-    /// expired are the rows the verdict saw expired.
-    pub(crate) fn mark(&self) {
+    /// due. The caller names the identity and instance as it always has; the instant is
+    /// the one the verdict was judged at, so the line sees the peer table the verdict saw.
+    pub(crate) fn mark(&self, identity_hash: &str, name_hash: &str) {
         let OriginVerdict {
             verdict,
             collisions,
@@ -890,8 +888,8 @@ impl OriginJudgement<'_> {
         };
         if due {
             self.trust.note_key_change(
-                &self.identity.to_hex_string(),
-                &hex_lower(&self.name_hash),
+                identity_hash,
+                name_hash,
                 KeyChangeOutcome::from(verdict.decision),
                 self.now,
             );
@@ -1693,8 +1691,6 @@ impl TrustStore {
         OriginJudgement {
             origin: self.authorize_origin_at(identity, name_hash, now),
             trust: self,
-            identity: *identity,
-            name_hash: *name_hash,
             now,
             mark,
         }

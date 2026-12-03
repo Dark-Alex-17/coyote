@@ -318,7 +318,7 @@ impl Dispatcher {
             }
             Rule::IdentityChanged | Rule::DestinationDenied => {
                 log(&id8, &format!("refused: {rule:?}"));
-                judgement.mark();
+                judgement.mark(&knock.identity_hash, &knock.name_hash);
                 self.refuse()
             }
             _ => {
@@ -403,7 +403,7 @@ impl Dispatcher {
                 // marked, and the request is served all the same. With no colliding record
                 // `authorize_origin_at` has already paid the memo lookup and, on a miss,
                 // the peer-table scan; a served request pays nothing more here.
-                judgement.mark();
+                judgement.mark(&identity_hex, &hex_lower(&envelope.origin.0));
                 if let Some(observer) = self.observer.get() {
                     observer.allowed(&destination_hash, request.path_hash, &envelope.body);
                 }
