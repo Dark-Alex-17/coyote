@@ -711,7 +711,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Roster, "Enter", "Answer the highlighted question"),
         row(Roster, "Ctrl+T", "Open the transcript view"),
         row(Roster, "Mouse wheel", "Move between the rows"),
-        row(Roster, "q / Esc / Ctrl+C / Alt+T", "Close the tasks pop-up"),
+        row(
+            Roster,
+            "q / Alt+Q / Esc / Ctrl+C / Alt+T",
+            "Close the tasks pop-up",
+        ),
         row(ViNormal, "h / j / k / l", "Move the cursor"),
         row(ViNormal, "w / b", "Next or previous word"),
         row(ViNormal, "0 / $", "Start or end of the line"),
@@ -751,7 +755,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Pager, "Mouse wheel", "Scroll"),
         row(
             Pager,
-            "q / Esc / Ctrl+C / Ctrl+T",
+            "q / Alt+Q / Esc / Ctrl+C / Ctrl+T",
             "Close the transcript view",
         ),
         row(PagerFind, "Enter", "Search and keep the text for n and N"),
@@ -781,7 +785,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(ThreadPicker, "Enter / o", "Open the thread, at any depth"),
         row(
             ThreadPicker,
-            "q / Esc / Tab / Ctrl+C",
+            "q / Alt+Q / Esc / Tab / Ctrl+C",
             "Close the pop-up and go back",
         ),
         row(TodoPopup, "j / k / Up / Down", "Scroll a line"),
@@ -795,14 +799,14 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(TodoPopup, "Mouse wheel", "Scroll"),
         row(
             TodoPopup,
-            "q / Esc / Ctrl+C / Alt+X",
+            "q / Alt+Q / Esc / Ctrl+C / Alt+X",
             "Close the pop-up and go back",
         ),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
         row(KeyHelp, "PgUp / PgDn", "Scroll a page"),
         row(KeyHelp, "Ctrl+D / Ctrl+U", "Scroll half a page down or up"),
         row(KeyHelp, "Mouse wheel", "Scroll"),
-        row(KeyHelp, "? / q / Esc / Ctrl+C", "Close the help"),
+        row(KeyHelp, "? / q / Alt+Q / Esc / Ctrl+C", "Close the help"),
     ]
 };
 
@@ -3633,9 +3637,10 @@ mod tests {
             (H::Roster, "Mouse wheel", vec![]),
             (
                 H::Roster,
-                "q / Esc / Ctrl+C / Alt+T",
+                "q / Alt+Q / Esc / Ctrl+C / Alt+T",
                 vec![
                     (letter('q'), ROSTER, Action::ToggleRoster),
+                    (alt(KeyCode::Char('q')), ROSTER, Action::ToggleRoster),
                     (plain(KeyCode::Esc), ROSTER, Action::ToggleRoster),
                     (ctrl('c'), RUNNING_ROSTER, Action::ToggleRoster),
                     (
@@ -3794,9 +3799,10 @@ mod tests {
             (H::Pager, "Mouse wheel", vec![]),
             (
                 H::Pager,
-                "q / Esc / Ctrl+C / Ctrl+T",
+                "q / Alt+Q / Esc / Ctrl+C / Ctrl+T",
                 vec![
                     (letter('q'), BROWSE, Action::ClosePager),
+                    (alt(KeyCode::Char('q')), BROWSE, Action::ClosePager),
                     (plain(KeyCode::Esc), BROWSE, Action::ClosePager),
                     (ctrl('c'), BROWSE, Action::ClosePager),
                     (ctrl('t'), BROWSE, Action::ClosePager),
@@ -3873,9 +3879,10 @@ mod tests {
             ),
             (
                 H::ThreadPicker,
-                "q / Esc / Tab / Ctrl+C",
+                "q / Alt+Q / Esc / Tab / Ctrl+C",
                 vec![
                     (letter('q'), PICKER, Action::CloseThreadPicker),
+                    (alt(KeyCode::Char('q')), PICKER, Action::CloseThreadPicker),
                     (plain(KeyCode::Esc), PICKER, Action::CloseThreadPicker),
                     (plain(KeyCode::Tab), PICKER, Action::CloseThreadPicker),
                     (ctrl('c'), PICKER, Action::CloseThreadPicker),
@@ -3918,9 +3925,10 @@ mod tests {
             (H::TodoPopup, "Mouse wheel", vec![]),
             (
                 H::TodoPopup,
-                "q / Esc / Ctrl+C / Alt+X",
+                "q / Alt+Q / Esc / Ctrl+C / Alt+X",
                 vec![
                     (letter('q'), TODO, Action::ToggleTodoPopup),
+                    (alt(KeyCode::Char('q')), TODO, Action::ToggleTodoPopup),
                     (plain(KeyCode::Esc), TODO, Action::ToggleTodoPopup),
                     (ctrl('c'), TODO, Action::ToggleTodoPopup),
                     (alt(KeyCode::Char('x')), TODO, Action::ToggleTodoPopup),
@@ -3955,10 +3963,11 @@ mod tests {
             (H::KeyHelp, "Mouse wheel", vec![]),
             (
                 H::KeyHelp,
-                "? / q / Esc / Ctrl+C",
+                "? / q / Alt+Q / Esc / Ctrl+C",
                 vec![
                     (letter('?'), RUNNING_HELP, Action::ToggleHelp),
                     (letter('q'), HELP, Action::ToggleHelp),
+                    (alt(KeyCode::Char('q')), HELP, Action::ToggleHelp),
                     (plain(KeyCode::Esc), RUNNING_HELP, Action::ToggleHelp),
                     (ctrl('c'), HELP, Action::ToggleHelp),
                 ],
