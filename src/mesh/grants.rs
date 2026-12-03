@@ -360,7 +360,9 @@ fn evict(records: &mut Vec<GrantRecord>, now: SystemTime) -> usize {
 mod tests {
     use super::*;
     use crate::mesh::jsonl::lock_waits;
-    use crate::mesh::test_support::{TempDir, fake_hash, siblings_of, t_epoch};
+    #[cfg(unix)]
+    use crate::mesh::test_support::siblings_of;
+    use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
     use std::fs;
 
     fn paths(texts: &[&str]) -> Vec<String> {
