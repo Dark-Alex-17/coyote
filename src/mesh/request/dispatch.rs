@@ -304,6 +304,11 @@ impl Dispatcher {
         knock: KnockEvent,
         log: &dyn Fn(&str, &str),
     ) -> Reply {
+        debug_assert_eq!(
+            judgement.origin.verdict.decision,
+            Decision::Refuse,
+            "only a refused judgement takes the refusal path"
+        );
         let id8 = short(&knock.identity_hash).to_string();
         let rule = judgement.origin.verdict.rule;
         match rule {
@@ -401,8 +406,8 @@ impl Dispatcher {
                 // Only an identity trusted for all destinations can be admitted over a
                 // colliding record; the human hears of it as a warning, the record is
                 // marked, and the request is served all the same. With no colliding record
-                // `authorize_origin_at` has already paid the memo lookup and, on a miss,
-                // the peer-table scan; a served request pays nothing more here.
+                // the judgement has already paid the memo lookup and, on a miss, the
+                // peer-table scan; a served request pays nothing more here.
                 judgement.mark(&identity_hex, &hex_lower(&envelope.origin.0));
                 if let Some(observer) = self.observer.get() {
                     observer.allowed(&destination_hash, request.path_hash, &envelope.body);

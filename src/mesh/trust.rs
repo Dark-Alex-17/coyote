@@ -857,7 +857,9 @@ pub(crate) enum Mark {
     Always,
     /// Only when there is a colliding record to mark, or an identity-changed refusal,
     /// which over no record is a presence collision. A request served over no record pays
-    /// nothing more than its verdict.
+    /// nothing more than its verdict. A refusal's own rule gate (identity changed or
+    /// destination denied) is redundant with this test, since every other refusal rule
+    /// carries no collisions and is not identity changed, so a caller may mark any refusal.
     OnKeyChange,
 }
 
@@ -882,6 +884,10 @@ impl OriginJudgement<'_> {
             collisions,
             ..
         } = &self.origin;
+        debug_assert!(
+            !(verdict.decision == Decision::Allow && verdict.rule == Rule::IdentityChanged),
+            "an identity change is always a refusal"
+        );
         let due = match self.mark {
             Mark::Always => true,
             Mark::OnKeyChange => !collisions.is_empty() || verdict.rule == Rule::IdentityChanged,
@@ -12067,6 +12073,112 @@ mod tests {
             1,
             "an identity holding its own record for the instance is not a presence collision"
         );
+    }
+
+    /// Whatever the list holds of the presenter, its instance and the peer table,
+    /// `authorize_origin_at` pairs identity changed only with a refusal: the owner line
+    /// and the dispatcher's refusal path both rely on it.
+    #[test]
+    fn an_identity_change_is_never_allowed() {
+        #[derive(Debug, Clone, Copy)]
+        enum Standing {
+            Unknown,
+            Blocked,
+            TrustedForAll,
+            TrustedForSome,
+        }
+        #[derive(Debug, Clone, Copy)]
+        enum Presented {
+            Trusted,
+            Denied,
+            Absent,
+        }
+        let mut cases = Vec::new();
+        for standing in [
+            Standing::Unknown,
+            Standing::Blocked,
+            Standing::TrustedForAll,
+            Standing::TrustedForSome,
+        ] {
+            for presented in [Presented::Trusted, Presented::Denied, Presented::Absent] {
+                for collision in [false, true] {
+                    for protection in [false, true] {
+                        for presence in [false, true] {
+                            cases.push((standing, presented, collision, protection, presence));
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed = 0;
+        for (standing, presented, collision, protection, presence) in cases {
+            let case = format!(
+                "{standing:?} {presented:?} collision={collision} protection={protection} \
+                 presence={presence}"
+            );
+            let fx = Fixture::new("trust-identity-change-refuses");
+            fx.store
+                .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
+            fx.store.set_collision_protection(protection);
+            if presence {
+                let holder = announced("alpha");
+                fx.announce(&holder, t_epoch(2_000));
+                fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
+            }
+            if collision {
+                let bound = announced("alpha");
+                fx.announce(&bound, t_epoch(2_000));
+                fx.trust_destination(&bound, t_epoch(3_000));
+            }
+            let identity = PrivateIdentity::new_from_rand(OsRng);
+            let presenter = announced_as(identity.clone(), "alpha");
+            let sibling = announced_as(identity, "beta");
+            fx.announce(&presenter, t_epoch(2_500));
+            fx.announce(&sibling, t_epoch(2_500));
+            match presented {
+                Presented::Trusted => {
+                    fx.trust_destination(&presenter, t_epoch(3_000));
+                }
+                Presented::Denied => {
+                    fx.store
+                        .deny_destination(
+                            &fx.mesh,
+                            &presenter.destination_hash,
+                            None,
+                            t_epoch(3_000),
+                            false,
+                        )
+                        .unwrap();
+                }
+                Presented::Absent => {}
+            }
+            match standing {
+                Standing::Unknown => {}
+                Standing::Blocked => {
+                    fx.store
+                        .block_identity(&fx.mesh, &presenter.identity_hash, None, t_epoch(3_000))
+                        .unwrap();
+                }
+                Standing::TrustedForAll => {
+                    fx.trust_identity(&presenter.identity_hash, t_epoch(3_000));
+                }
+                Standing::TrustedForSome => {
+                    fx.trust_destination(&sibling, t_epoch(3_000));
+                }
+            }
+
+            let origin = fx.store.authorize_origin_at(
+                &parse_hash(&presenter.identity_hash).unwrap(),
+                &decode_name_hash(&presenter.name_hash).unwrap(),
+                t_epoch(3_500),
+            );
+
+            if origin.verdict.rule == Rule::IdentityChanged {
+                changed += 1;
+                assert_eq!(origin.verdict.decision, Decision::Refuse, "{case}");
+            }
+        }
+        assert!(changed > 0, "no case reached identity changed");
     }
 
     /// The presence rung of `authorize_origin`: under collision protection an identity
