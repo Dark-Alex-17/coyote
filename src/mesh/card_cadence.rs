@@ -65,6 +65,48 @@ pub(crate) enum CardTrigger {
     Contacted,
 }
 
+impl CardTrigger {
+    /// Whether it asks a session that never served this node.
+    pub(crate) fn asks_unserved(self) -> bool {
+        match self {
+            Self::OwnerGranted | Self::Contacted | Self::Heard | Self::Reheard => true,
+            Self::Granted | Self::Answered => false,
+        }
+    }
+
+    /// Whether it lifts a refusal stop before it is admitted.
+    pub(crate) fn lifts_stop(self) -> bool {
+        match self {
+            Self::Granted | Self::OwnerGranted | Self::Contacted => true,
+            Self::Heard | Self::Answered | Self::Reheard => false,
+        }
+    }
+
+    /// Whether only its first time in a run counts.
+    pub(crate) fn is_first_hearing(self) -> bool {
+        match self {
+            Self::Heard | Self::Answered => true,
+            Self::Granted | Self::OwnerGranted | Self::Reheard | Self::Contacted => false,
+        }
+    }
+
+    /// Whether the interval defers it rather than dropping it.
+    pub(crate) fn defers_when_held(self) -> bool {
+        match self {
+            Self::Reheard | Self::OwnerGranted => true,
+            Self::Granted | Self::Heard | Self::Answered | Self::Contacted => false,
+        }
+    }
+
+    /// Whether admitting it may change the refusals, so it takes the write path.
+    pub(crate) fn writes_refusals(self) -> bool {
+        match self {
+            Self::Granted | Self::OwnerGranted | Self::Contacted => true,
+            Self::Heard | Self::Answered | Self::Reheard => false,
+        }
+    }
+}
+
 /// The bookkeeping behind the background card fetch: in memory for one run, but for the
 /// refusals, which are kept on disk when the cadence was loaded from a file.
 pub(crate) struct CardCadence {
@@ -186,10 +228,7 @@ impl CardCadence {
         let now = self.now();
         let decide =
             |state: &mut CadenceState| Self::admit_in(state, destination, trigger, served, now);
-        let outcome = if matches!(
-            trigger,
-            CardTrigger::Heard | CardTrigger::Answered | CardTrigger::Reheard
-        ) {
+        let outcome = if !trigger.writes_refusals() {
             let outcome = self.state.update(decide);
             if let Some(Admission { lifted, .. }) = outcome {
                 debug_assert!(
@@ -232,19 +271,13 @@ impl CardCadence {
         served: bool,
         now: Instant,
     ) -> Option<Admission> {
-        let lifted = match trigger {
-            CardTrigger::Heard | CardTrigger::Answered => {
-                if !state.heard.insert(destination.to_string()) {
-                    return None;
-                }
-                false
+        let lifted = if trigger.is_first_hearing() {
+            if !state.heard.insert(destination.to_string()) {
+                return None;
             }
-            CardTrigger::Reheard => {
-                state.heard.insert(destination.to_string());
-                false
-            }
-            CardTrigger::Granted | CardTrigger::OwnerGranted => state.refused.remove(destination),
-            CardTrigger::Contacted => {
+            false
+        } else if trigger.lifts_stop() {
+            if trigger == CardTrigger::Contacted {
                 state.contacted.insert(destination.to_string(), now);
                 let skipped_lately = Self::skipped_lately(state, destination, now);
                 let lifted = state.refused.remove(destination);
@@ -253,7 +286,12 @@ impl CardCadence {
                     state.contact_skipped.insert(destination.to_string(), now);
                 }
                 lifted
+            } else {
+                state.refused.remove(destination)
             }
+        } else {
+            state.heard.insert(destination.to_string());
+            false
         };
         let admitted = Self::admits(state, destination, trigger, served, now);
         // A path response held back only by the served gate leaves the first hearing to
@@ -280,20 +318,13 @@ impl CardCadence {
         served: bool,
         now: Instant,
     ) -> bool {
-        let asks_unserved = matches!(
-            trigger,
-            CardTrigger::OwnerGranted
-                | CardTrigger::Contacted
-                | CardTrigger::Heard
-                | CardTrigger::Reheard
-        );
-        if (!served && !asks_unserved) || state.refused.contains(destination) {
+        if (!served && !trigger.asks_unserved()) || state.refused.contains(destination) {
             return false;
         }
         if let Some(last) = state.last_asked.get(destination).copied()
             && now.saturating_duration_since(last) < CARD_FETCH_MIN_INTERVAL
         {
-            if matches!(trigger, CardTrigger::Reheard | CardTrigger::OwnerGranted) {
+            if trigger.defers_when_held() {
                 state.deferred.insert(
                     destination.to_string(),
                     (last + CARD_FETCH_MIN_INTERVAL, trigger),
@@ -484,7 +515,7 @@ impl CardCadence {
     /// counting as a second hearing that asks nothing.
     pub(crate) fn sent_nothing(&self, destination: &str, trigger: CardTrigger) {
         self.unasked(destination);
-        if matches!(trigger, CardTrigger::Heard | CardTrigger::Answered) {
+        if trigger.is_first_hearing() {
             self.forget_heard(destination);
         }
     }
@@ -1727,6 +1758,35 @@ mod tests {
         assert!(!path.exists());
         assert!(state_free_at_writes(&path).is_empty());
         assert_eq!(arrivals_on(&path), arrivals);
+    }
+
+    #[test]
+    fn each_trigger_predicate_holds_for_its_triggers_only() {
+        use CardTrigger::{Answered, Contacted, Granted, Heard, OwnerGranted, Reheard};
+
+        let all = [Granted, OwnerGranted, Heard, Answered, Reheard, Contacted];
+        let holds_for = |predicate: fn(CardTrigger) -> bool| -> Vec<CardTrigger> {
+            all.into_iter()
+                .filter(|trigger| predicate(*trigger))
+                .collect()
+        };
+        assert_eq!(
+            holds_for(CardTrigger::asks_unserved),
+            [OwnerGranted, Heard, Reheard, Contacted]
+        );
+        assert_eq!(
+            holds_for(CardTrigger::lifts_stop),
+            [Granted, OwnerGranted, Contacted]
+        );
+        assert_eq!(holds_for(CardTrigger::is_first_hearing), [Heard, Answered]);
+        assert_eq!(
+            holds_for(CardTrigger::defers_when_held),
+            [OwnerGranted, Reheard]
+        );
+        assert_eq!(
+            holds_for(CardTrigger::writes_refusals),
+            [Granted, OwnerGranted, Contacted]
+        );
     }
 }
 
