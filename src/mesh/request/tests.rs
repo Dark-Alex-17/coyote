@@ -473,8 +473,8 @@ pub(crate) mod network {
         private_config, snapshot_fixture, started_runtime, t_epoch, wait_until,
     };
     use crate::mesh::trust::{
-        IdentityStanding, InstancePresence, Rule, ServedBy, TRUST_FILE_VERSION, TrustChange,
-        TrustOptions, TrustRecord,
+        IdentityStanding, InstancePresence, KeyChange, Mark, Rule, ServedBy, TRUST_FILE_VERSION,
+        TrustChange, TrustOptions, TrustRecord, TrustStore,
     };
     use crate::mesh::{destination_address, hex_lower, mesh_config_dir, rfc3339_utc, short};
     use crate::supervisor::mailbox::EnvelopePayload;
@@ -4085,15 +4085,24 @@ pub(crate) mod network {
         ));
     }
 
-    /// Hands `rule` to the dispatcher's refusal seam as `handle` would after the store
-    /// refused, recording every `(id8, outcome)` it logs into `logged`.
+    /// Hands the store's verdict on `identity` naming `origin`, which must refuse under
+    /// `rule`, to the dispatcher's refusal seam as `handle` would, recording every
+    /// `(id8, outcome)` it logs into `logged`.
     fn refusal_under(
         dispatcher: &Dispatcher,
+        trust: &TrustStore,
         rule: Rule,
         identity: &Identity,
+        origin: OriginName,
         logged: &Mutex<Vec<(String, String)>>,
     ) -> Reply {
-        let origin = OriginName::of(&fresh_destination_name());
+        let judgement = trust.judge_origin(
+            &identity.address_hash,
+            &origin.0,
+            SystemTime::now(),
+            Mark::OnKeyChange,
+        );
+        assert_eq!(judgement.origin.verdict.rule, rule, "the store's verdict");
         let knock = KnockEvent {
             identity_hash: identity.address_hash.to_hex_string(),
             destination_hash: destination_address(&origin.0, &identity.address_hash)
@@ -4103,7 +4112,7 @@ pub(crate) mod network {
             path_hash: PathHash::of(KNOCK_PATH),
             data: Some(Value::Nil),
         };
-        dispatcher.refusal(rule, &[], knock, SystemTime::now(), &|id8, outcome| {
+        dispatcher.refusal(judgement, knock, &|id8, outcome| {
             logged.lock().push((id8.to_string(), outcome.to_string()))
         })
     }
@@ -4116,12 +4125,21 @@ pub(crate) mod network {
     fn a_verdict_blocked_after_the_standing_check_is_answered_silently() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-blocked-verdict");
+        let (trust, _tmp) = TrustList::default()
+            .block(&identity_hex)
+            .open("request-dispatch-blocked-verdict");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let reply = refusal_under(&dispatcher, Rule::IdentityBlocked, &identity, &logged);
+        let reply = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::IdentityBlocked,
+            &identity,
+            OriginName::of(&fresh_destination_name()),
+            &logged,
+        );
 
         assert!(matches!(reply, Reply::Silent));
         assert_eq!(sink.count(), 0, "a blocked identity never knocks");
@@ -4140,16 +4158,33 @@ pub(crate) mod network {
     fn refusals_other_than_a_blocked_identity_still_answer_no_access() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-refusal-bytes");
+        let denied_origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .deny(&destination_address(&denied_origin.0, &identity.address_hash).to_hex_string())
+            .open("request-dispatch-refusal-bytes");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let closed = refusal_under(&dispatcher, Rule::DefaultClosed, &identity, &logged);
+        let closed = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DefaultClosed,
+            &identity,
+            OriginName::of(&fresh_destination_name()),
+            &logged,
+        );
         assert!(matches!(closed, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 1, "default-closed knocks");
 
-        let denied = refusal_under(&dispatcher, Rule::DestinationDenied, &identity, &logged);
+        let denied = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DestinationDenied,
+            &identity,
+            denied_origin,
+            &logged,
+        );
         assert!(matches!(denied, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 1, "a denied destination does not knock");
 
@@ -4164,17 +4199,32 @@ pub(crate) mod network {
     }
 
     /// An identity-changed refusal answers `NoAccess` and files no knock: the store's
-    /// key-change line to the human stands in for it.
+    /// key-change line to the human stands in for it. The instance named is one the list
+    /// binds to another identity.
     #[test]
     fn an_identity_changed_refusal_answers_no_access_without_a_knock() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-identity-changed-refusal");
+        let bound_to = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .destination(
+                &destination_address(&origin.0, &bound_to.address_hash).to_hex_string(),
+                &bound_to.address_hash.to_hex_string(),
+            )
+            .open("request-dispatch-identity-changed-refusal");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let reply = refusal_under(&dispatcher, Rule::IdentityChanged, &identity, &logged);
+        let reply = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::IdentityChanged,
+            &identity,
+            origin,
+            &logged,
+        );
 
         assert!(matches!(reply, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 0, "identity changed does not knock");
@@ -4241,6 +4291,199 @@ pub(crate) mod network {
                 .filter(|record| record.hash != bound)
                 .all(|record| record.key_changed.is_none()),
             "only the conflicting record is marked"
+        );
+    }
+
+    /// The drops `handle` makes on the identity's standing alone, each as its whole line.
+    /// The standing is read before the envelope, so an unknown or blocked identity hears
+    /// nothing whether its envelope is well formed, on another protocol version or
+    /// unreadable.
+    #[tokio::test]
+    async fn handle_drops_on_standing_before_reading_the_envelope_and_logs_the_whole_line() {
+        install_log_collector();
+        let stranger = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let blocked = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let (trust, _tmp) = TrustList::default()
+            .block(&blocked.address_hash.to_hex_string())
+            .open("request-dispatch-standing-drop-lines");
+        let sink = Arc::new(SpySink::default());
+        let dispatcher = Dispatcher::new(trust, sink.clone());
+
+        for (identity, outcome) in [
+            (stranger, "dropped: unknown identity"),
+            (blocked, "dropped: blocked identity"),
+        ] {
+            let origin = OriginName::of(&fresh_destination_name());
+            for data in [
+                Envelope::new(origin, Value::Nil).into_value(),
+                envelope_at(origin, Some(MESH_PROTOCOL_VERSION + 1)),
+                Value::Nil,
+            ] {
+                let mut request = admitted_knock(identity, origin);
+                request.data = data.clone();
+                let line = format!(
+                    "Mesh request {} for {KNOCK_PATH} from {} on link {}: {outcome}",
+                    request.request_id,
+                    short(&identity.address_hash.to_hex_string()),
+                    request.link_id.to_hex_string()
+                );
+
+                let reply = dispatcher.handle_at(request, SystemTime::now()).await;
+
+                assert!(matches!(reply, Reply::Silent), "{outcome}: {data:?}");
+                assert_debug_logged_exactly(&line);
+            }
+        }
+        assert_eq!(sink.count(), 0, "a standing drop never knocks");
+    }
+
+    /// Records each owner line the trust store offers with whether `line` was already in
+    /// the debug log when it was offered, so the dispatcher's log and the store's surface
+    /// read as one ordered record.
+    struct LoggedBeforeSurface {
+        line: String,
+        offered: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl KnockSurface for LoggedBeforeSurface {
+        fn surface(&self, note: IdleNotify) -> bool {
+            let logged = debug_snapshot().iter().any(|message| message == &self.line);
+            self.offered.lock().push((note.text.plain(), logged));
+            true
+        }
+    }
+
+    /// `request` dispatched over `trust` at `now`, with every owner line it earned and,
+    /// for each, whether `line` had been logged before the line was offered.
+    async fn dispatched_with_owner_lines(
+        trust: Arc<TrustStore>,
+        request: InboundRequest,
+        now: SystemTime,
+        line: &str,
+    ) -> (Reply, Vec<(String, bool)>) {
+        let surface = Arc::new(LoggedBeforeSurface {
+            line: line.to_string(),
+            offered: Mutex::default(),
+        });
+        trust.attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
+        let dispatcher = Dispatcher::new(trust, Arc::new(SpySink::default()));
+        let reply = dispatcher.handle_at(request, now).await;
+        let offered = surface.offered.lock().clone();
+        (reply, offered)
+    }
+
+    /// Both refusals that mark a record, identity changed and a denied destination whose
+    /// name hash re-derives a record bound to another identity, log the refusal before the
+    /// record's owner line is offered, and the mark carries the instant `handle_at` judged
+    /// the verdict at rather than a later read of the clock.
+    #[tokio::test]
+    async fn a_marking_refusal_is_logged_before_its_owner_line_and_marks_at_the_verdicts_instant() {
+        install_log_collector();
+        let judged_at = t_epoch(1_790_000_500);
+        for (rule, deny) in [
+            (Rule::IdentityChanged, false),
+            (Rule::DestinationDenied, true),
+        ] {
+            let old_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+            let new_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+            let new_key_hex = new_key.address_hash.to_hex_string();
+            let origin = OriginName::of(&fresh_destination_name());
+            let bound = destination_address(&origin.0, &old_key.address_hash).to_hex_string();
+            let mut list = TrustList::default()
+                .destination(&bound, &old_key.address_hash.to_hex_string())
+                .identity(&new_key_hex, false);
+            if deny {
+                list = list
+                    .deny(&destination_address(&origin.0, &new_key.address_hash).to_hex_string());
+            }
+            let (trust, _tmp) = list.open(&format!("request-dispatch-mark-order-{rule:?}"));
+            let request = admitted_knock(new_key, origin);
+            let line = format!(
+                "Mesh request {} for {KNOCK_PATH} from {} on link {}: refused: {rule:?}",
+                request.request_id,
+                short(&new_key_hex),
+                request.link_id.to_hex_string()
+            );
+
+            let (reply, offered) =
+                dispatched_with_owner_lines(trust.clone(), request, judged_at, &line).await;
+
+            assert!(
+                matches!(reply, Reply::Code(RefusalCode::NoAccess)),
+                "{rule:?}"
+            );
+            assert_debug_logged_exactly(&line);
+            assert_eq!(offered.len(), 1, "{rule:?}: {offered:#?}");
+            let (text, logged_first) = &offered[0];
+            assert!(text.starts_with("error: "), "{rule:?}: {text}");
+            assert!(
+                *logged_first,
+                "{rule:?}: the refusal is logged before its owner line is offered"
+            );
+            let marked = trust
+                .records()
+                .into_iter()
+                .find(|record| record.hash == bound)
+                .unwrap();
+            assert_eq!(
+                marked.key_changed,
+                Some(KeyChange {
+                    seen_identity: new_key_hex,
+                    at: judged_at,
+                }),
+                "{rule:?}"
+            );
+        }
+    }
+
+    /// An identity trusted for all destinations over a colliding record is served, and
+    /// its warning is offered and the record marked, at the instant `handle_at` judged the
+    /// verdict at, before the request is logged as served.
+    #[tokio::test]
+    async fn a_request_served_over_a_colliding_record_marks_at_the_verdicts_instant_before_it_is_served()
+     {
+        install_log_collector();
+        let judged_at = t_epoch(1_790_000_500);
+        let old_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let new_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let new_key_hex = new_key.address_hash.to_hex_string();
+        let origin = OriginName::of(&fresh_destination_name());
+        let bound = destination_address(&origin.0, &old_key.address_hash).to_hex_string();
+        let (trust, _tmp) = TrustList::default()
+            .destination(&bound, &old_key.address_hash.to_hex_string())
+            .identity(&new_key_hex, true)
+            .open("request-dispatch-served-mark-order");
+        let request = admitted_knock(new_key, origin);
+        let line = format!(
+            "Mesh request {} for {KNOCK_PATH} from {} on link {}: served: IdentityTrusted (over a colliding record)",
+            request.request_id,
+            short(&new_key_hex),
+            request.link_id.to_hex_string()
+        );
+
+        let (reply, offered) =
+            dispatched_with_owner_lines(trust.clone(), request, judged_at, &line).await;
+
+        assert!(matches!(reply, Reply::Value(Value::Nil)));
+        assert_debug_logged_exactly(&line);
+        assert_eq!(offered.len(), 1, "{offered:#?}");
+        let (text, logged_first) = &offered[0];
+        assert!(text.starts_with("warning: "), "{text}");
+        assert!(
+            !*logged_first,
+            "the warning is offered before the request is served"
+        );
+        let marked = trust
+            .records()
+            .into_iter()
+            .find(|record| record.hash == bound)
+            .unwrap();
+        assert_eq!(
+            marked.key_changed,
+            Some(KeyChange {
+                seen_identity: new_key_hex,
+                at: judged_at,
+            })
         );
     }
 
