@@ -1,5 +1,5 @@
 use super::{FunctionDeclaration, JsonSchema};
-use crate::config::{AgentToolGate, RequestContext, Skill, SkillPolicy, paths};
+use crate::config::{RequestContext, Skill, SkillPolicy, paths};
 use crate::utils::muted_warning_text;
 
 use anyhow::{Result, bail};
@@ -189,9 +189,8 @@ async fn handle_load(
     }
 
     let warnings = ctx
-        .agent
-        .as_ref()
-        .map(|agent| AgentToolGate::new(agent, &ctx.app.config).warnings(&skill))
+        .agent_tool_gate(&ctx.app.config)
+        .map(|gate| gate.warnings(&skill))
         .unwrap_or_default();
     if let Err(e) = ctx.skill_registry.insert(skill) {
         return Ok(json!({"error": e.to_string()}));

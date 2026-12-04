@@ -9,8 +9,7 @@ use crate::client::structured_output::{SchemaDialect, StructuredOutputSpec, sani
 use crate::client::{Client, Model, ModelType, call_chat_completions_streaming_quiet};
 use crate::config::prompts::DEFAULT_SKILL_INSTRUCTIONS;
 use crate::config::{
-    AgentToolGate, Input, RequestContext, Role, RoleLike, SkillPolicy,
-    should_inject_skill_instructions,
+    Input, RequestContext, Role, RoleLike, SkillPolicy, should_inject_skill_instructions,
 };
 use crate::events::Origin;
 use crate::function::ToolResult;
@@ -247,10 +246,7 @@ async fn run(
     }
 
     let composed_role = {
-        let agent_gate = parent_ctx
-            .agent
-            .as_ref()
-            .map(|agent| AgentToolGate::new(agent, &parent_ctx.app.config));
+        let agent_gate = parent_ctx.agent_tool_gate(&parent_ctx.app.config);
         parent_ctx
             .skill_registry
             .effective_role(&role, &policy, agent_gate.as_ref())
