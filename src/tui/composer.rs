@@ -109,6 +109,7 @@ impl Composer {
         );
         self.textarea.move_cursor(CursorMove::Bottom);
         self.textarea.move_cursor(CursorMove::End);
+        self.mouse_selecting = false;
     }
 
     pub(super) fn clear(&mut self) {
@@ -118,6 +119,7 @@ impl Composer {
             self.placeholder_style,
             self.selection_style,
         );
+        self.mouse_selecting = false;
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -218,7 +220,8 @@ impl Composer {
     }
 
     /// Where `a` and `A` start inserting: after the current character or
-    /// after the last one, never on the next line.
+    /// after the last one, never on the next line. A mouse selection is
+    /// dropped first: the textarea would grow it as if Shift were held.
     pub(super) fn move_cursor_to_append(&mut self, motion: ViMotion) {
         self.textarea.cancel_selection();
         match motion {
@@ -261,7 +264,9 @@ impl Composer {
 
     /// Deletes the cursor's line and the line break after it, so the
     /// lines below move up; the last line takes the break before it
-    /// instead, leaving the cursor at the head of the new last line.
+    /// instead, leaving the cursor at the head of the new last line. A
+    /// mouse selection is dropped first, or the textarea would delete all
+    /// of it.
     pub(super) fn delete_line(&mut self) {
         self.textarea.cancel_selection();
         let row = self.textarea.cursor().0;
@@ -326,6 +331,7 @@ impl Composer {
 
     pub(super) fn cancel_selection(&mut self) {
         self.textarea.cancel_selection();
+        self.mouse_selecting = false;
     }
 
     /// Whether any text is selected.
@@ -1050,6 +1056,25 @@ mod tests {
         composer.delete_next_char();
         assert_eq!(composer.text(), "one tw");
         assert_eq!(composer.textarea.cursor(), (0, 5));
+    }
+
+    /// Dropping the draft or its selection also ends a drag in progress,
+    /// so the latch never outlives the selection it tracks.
+    #[test]
+    fn the_mouse_latch_ends_with_the_selection_or_the_draft() {
+        let resets: [fn(&mut Composer); 3] = [
+            Composer::cancel_selection,
+            Composer::clear,
+            |composer| composer.set_text("other"),
+        ];
+        for reset in resets {
+            let mut composer = Composer::new(CommandPrefix::Dot);
+            composer.set_text("draft");
+            composer.press_at(AREA, 0, 0);
+            assert!(composer.mouse_selecting());
+            reset(&mut composer);
+            assert!(!composer.mouse_selecting());
+        }
     }
 
     #[test]

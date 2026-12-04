@@ -1689,7 +1689,6 @@ impl App {
                             if self.composer.has_selection() {
                                 self.schedule_frame();
                             }
-                            self.composer.release_mouse();
                             self.composer.cancel_selection();
                         }
                         _ => {}
@@ -2018,6 +2017,9 @@ impl App {
                 None
             }
             Action::ViInsert { append } => {
+                // The next typed character would replace a standing
+                // mouse selection, whichever key entered insert mode.
+                self.composer.cancel_selection();
                 if let Some(motion) = append {
                     self.composer.move_cursor_to_append(motion);
                 }

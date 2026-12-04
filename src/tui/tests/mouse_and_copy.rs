@@ -621,6 +621,31 @@ fn a_vi_x_after_a_composer_drag_deletes_one_character() {
     assert!(!harness.app.composer.has_selection());
 }
 
+/// `i` after a drag inserts at the cursor and keeps the dragged text.
+#[test]
+fn a_vi_i_after_a_composer_drag_inserts_without_replacing() {
+    let mut harness = vi_dragged();
+    harness.type_text("iX");
+    assert_eq!(harness.app.composer_text(), "hello worXld");
+}
+
+/// `a` after a drag inserts after the cursor and keeps the dragged text.
+#[test]
+fn a_vi_a_after_a_composer_drag_appends_without_replacing() {
+    let mut harness = vi_dragged();
+    harness.type_text("aX");
+    assert_eq!(harness.app.composer_text(), "hello worlXd");
+}
+
+/// `dd` after a drag deletes the cursor's line, as with no selection.
+#[test]
+fn a_vi_dd_after_a_composer_drag_deletes_the_line() {
+    let mut harness = vi_dragged();
+    harness.type_text("dd");
+    assert_eq!(harness.app.composer_text(), "");
+    assert!(!harness.app.composer.has_selection());
+}
+
 /// An Esc over a selection in the composer clears it and leaves the
 /// draft alone.
 #[test]
