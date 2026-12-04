@@ -20,6 +20,7 @@ use crate::mesh::fetch::{
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
     Departure, Disposition, FirstContactMiss, NO_LINK_TRIED_TO_A_LEFT_PEER, OutboundPeer,
@@ -54,7 +55,6 @@ use crate::render::{QuotingError, error_notice};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
 use serde_json::json;
@@ -1009,21 +1009,16 @@ pub(crate) const ACCESS_TYPE: &str = "scope.access/1";
 /// signer's identity, as the dispatcher does for a link request, so a stored request
 /// can only ever name one of the requester's own instances.
 pub(crate) fn access_message(request: &ValidAccess, origin: &OriginName) -> OutboundMessage {
-    OutboundMessage {
-        title: None,
-        content: request.reason.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (Value::from(FIELD_CUSTOM_TYPE), Value::from(ACCESS_TYPE)),
-            (
-                Value::from(FIELD_CUSTOM_DATA),
-                Value::Map(vec![
-                    (Value::from("name_hash"), Value::Binary(origin.0.to_vec())),
-                    (Value::from("id"), Value::from(request.id.as_str())),
-                    (Value::from("paths"), wire_paths(&request.paths)),
-                ]),
-            ),
-        ])),
-    }
+    typed_message(
+        None,
+        request.reason.as_bytes().to_vec(),
+        ACCESS_TYPE,
+        vec![
+            (Value::from("name_hash"), Value::Binary(origin.0.to_vec())),
+            (Value::from("id"), Value::from(request.id.as_str())),
+            (Value::from("paths"), wire_paths(&request.paths)),
+        ],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1039,37 +1034,12 @@ pub(crate) enum AccessMessage {
 }
 
 /// Reads a fetched message as an access request, held to the same rules as one off a
-/// link. The custom type is accepted as a string or as its UTF-8 bytes, since msgpack
-/// encoders differ on which they emit.
+/// link.
 pub(crate) fn decode_access_message(message: &InboundMessage) -> AccessMessage {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return AccessMessage::NotAnAccess;
-    };
-    let custom = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = custom(FIELD_CUSTOM_TYPE) else {
-        return AccessMessage::NotAnAccess;
-    };
-    let is_access = match kind {
-        Value::String(text) => text.as_str() == Some(ACCESS_TYPE),
-        Value::Binary(bytes) => bytes == ACCESS_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_access {
-        return AccessMessage::NotAnAccess;
-    }
-    let Some(Value::Map(data)) = custom(FIELD_CUSTOM_DATA) else {
-        return AccessMessage::Malformed("custom data is missing or not a map");
-    };
-    let Some(Value::Binary(bytes)) = field(data, "name_hash") else {
-        return AccessMessage::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return AccessMessage::Malformed("name_hash is not 10 bytes");
+    let (name_hash, data) = match decode_typed(message, ACCESS_TYPE) {
+        Typed::NotThisType => return AccessMessage::NotAnAccess,
+        Typed::Malformed(why) => return AccessMessage::Malformed(why),
+        Typed::Payload { name_hash, data } => (name_hash, data),
     };
     let Some(id) = field(data, "id").and_then(Value::as_str) else {
         return AccessMessage::Malformed("id is missing or not text");
@@ -1896,6 +1866,7 @@ mod tests {
     };
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
     use crate::source_scan;
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use rns_transport::destination::link::LinkId;
     use rns_transport::hash::AddressHash;
     use rns_transport::identity::PrivateIdentity as TransportIdentity;
@@ -4994,6 +4965,190 @@ mod tests {
             decode_access_message(&fetched(&without_data, &identity())),
             AccessMessage::Malformed("custom data is missing or not a map")
         );
+    }
+
+    /// The type gate runs before the data gate and the data gate before the name hash;
+    /// at every level a repeated key is read as its first occurrence.
+    #[test]
+    fn lxmf_access_gates_run_in_order_and_the_first_repeated_key_wins() {
+        use crate::mesh::knock::KNOCK_TYPE;
+        use crate::mesh::message::PEER_MESSAGE_TYPE;
+        use crate::mesh::test_support::non_utf8_str;
+
+        let fields = |entries: Vec<(Value, Value)>| Some(Value::Map(entries));
+        let kind = |value: Value| (Value::from(FIELD_CUSTOM_TYPE), value);
+        let data = |value: Value| (Value::from(FIELD_CUSTOM_DATA), value);
+        let name_hash = |value: Value| (Value::from("name_hash"), value);
+        let hash = |byte: u8, len: usize| Value::Binary(vec![byte; len]);
+        let body = |mut entries: Vec<(Value, Value)>| {
+            entries.push((Value::from("id"), Value::from("a-1")));
+            entries.push((Value::from("paths"), list(&["src/x.rs"])));
+            Value::Map(entries)
+        };
+        let access = || kind(Value::from(ACCESS_TYPE));
+        let good = || data(body(vec![name_hash(hash(5, NAME_HASH_LEN))]));
+        let hashes = |entries: Vec<(Value, Value)>| fields(vec![access(), data(body(entries))]);
+        let accepted = |byte: u8| AccessMessage::Access {
+            name_hash: [byte; NAME_HASH_LEN],
+            request: validate_access("a-1", strings(&["src/x.rs"]), "").unwrap(),
+        };
+        let no_data = "custom data is missing or not a map";
+        let not_binary = "name_hash is missing or not binary";
+        let not_ten = "name_hash is not 10 bytes";
+        let access_then_invalid = [ACCESS_TYPE.as_bytes(), &[0xff]].concat();
+        let invalid_then_access = [&[0xff][..], ACCESS_TYPE.as_bytes()].concat();
+
+        let cases = [
+            (Some(Value::Nil), AccessMessage::NotAnAccess),
+            (Some(Value::from("fields")), AccessMessage::NotAnAccess),
+            (Some(Value::Array(vec![])), AccessMessage::NotAnAccess),
+            (fields(vec![]), AccessMessage::NotAnAccess),
+            (fields(vec![good()]), AccessMessage::NotAnAccess),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(PEER_MESSAGE_TYPE)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![
+                    kind(Value::Binary(KNOCK_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::Nil), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(3)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&access_then_invalid)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&invalid_then_access)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&[0xc3, 0x28])), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE))]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE)), access(), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![access(), kind(Value::from(KNOCK_TYPE)), good()]),
+                accepted(5),
+            ),
+            (fields(vec![access(), good()]), accepted(5)),
+            (
+                fields(vec![
+                    kind(Value::Binary(ACCESS_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                accepted(5),
+            ),
+            (fields(vec![access()]), AccessMessage::Malformed(no_data)),
+            (
+                fields(vec![access(), data(Value::Nil)]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), data(Value::from(7))]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), data(Value::Nil), good()]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), data(Value::from("x")), good()]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), good(), data(Value::Nil)]),
+                accepted(5),
+            ),
+            (hashes(vec![]), AccessMessage::Malformed(not_binary)),
+            (
+                hashes(vec![name_hash(Value::Nil)]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from("text"))]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from(7))]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![(
+                    Value::Binary(b"name_hash".to_vec()),
+                    hash(5, NAME_HASH_LEN),
+                )]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![
+                    name_hash(Value::Nil),
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                ]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN - 1))]),
+                AccessMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN + 1))]),
+                AccessMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN - 1)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                AccessMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(Value::from("x")),
+                ]),
+                accepted(5),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                accepted(5),
+            ),
+        ];
+        for (fields, expected) in cases {
+            let message = OutboundMessage {
+                title: None,
+                content: Vec::new(),
+                fields: fields.clone(),
+            };
+            assert_eq!(
+                decode_access_message(&fetched(&message, &identity())),
+                expected,
+                "{fields:?}"
+            );
+        }
     }
 
     #[test]

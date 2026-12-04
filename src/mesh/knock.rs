@@ -11,6 +11,7 @@ use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::events::{MeshEvent, MeshHooks};
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockCache, KnockRecord};
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::{
     KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS, propagation_remedy,
 };
@@ -29,7 +30,6 @@ use crate::mesh::trust::{
 };
 use crate::mesh::{capped_peer_text, destination_address, display_text, hex_lower, rfc3339_utc};
 
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::hash::AddressHash;
@@ -121,20 +121,12 @@ pub(crate) fn intro_from_request_body(body: Option<&Value>) -> Option<String> {
 /// destination from that name and the signer's identity, exactly as the dispatcher does
 /// for a link request, so a knock can only ever name one of the knocker's own instances.
 pub(crate) fn knock_message(intro: &KnockIntro, origin: &OriginName) -> OutboundMessage {
-    OutboundMessage {
-        title: None,
-        content: intro.0.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (Value::from(FIELD_CUSTOM_TYPE), Value::from(KNOCK_TYPE)),
-            (
-                Value::from(FIELD_CUSTOM_DATA),
-                Value::Map(vec![(
-                    Value::from("name_hash"),
-                    Value::Binary(origin.0.to_vec()),
-                )]),
-            ),
-        ])),
-    }
+    typed_message(
+        None,
+        intro.0.as_bytes().to_vec(),
+        KNOCK_TYPE,
+        vec![(Value::from("name_hash"), Value::Binary(origin.0.to_vec()))],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,41 +140,12 @@ pub(crate) enum KnockMessage {
     },
 }
 
-/// Reads a fetched message as a knock. The custom type is accepted as a string or as its
-/// UTF-8 bytes, since msgpack encoders differ on which they emit.
+/// Reads a fetched message as a knock.
 pub(crate) fn decode_knock_message(message: &InboundMessage) -> KnockMessage {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return KnockMessage::NotAKnock;
-    };
-    let field = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = field(FIELD_CUSTOM_TYPE) else {
-        return KnockMessage::NotAKnock;
-    };
-    let is_knock = match kind {
-        Value::String(text) => text.as_str() == Some(KNOCK_TYPE),
-        Value::Binary(bytes) => bytes == KNOCK_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_knock {
-        return KnockMessage::NotAKnock;
-    }
-    let Some(Value::Map(data)) = field(FIELD_CUSTOM_DATA) else {
-        return KnockMessage::Malformed("custom data is missing or not a map");
-    };
-    let name_hash = data
-        .iter()
-        .find(|(key, _)| key.as_str() == Some("name_hash"))
-        .map(|(_, value)| value);
-    let Some(Value::Binary(bytes)) = name_hash else {
-        return KnockMessage::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return KnockMessage::Malformed("name_hash is not 10 bytes");
+    let name_hash = match decode_typed(message, KNOCK_TYPE) {
+        Typed::NotThisType => return KnockMessage::NotAKnock,
+        Typed::Malformed(why) => return KnockMessage::Malformed(why),
+        Typed::Payload { name_hash, .. } => name_hash,
     };
     let intro = message
         .content
@@ -1123,6 +1086,7 @@ mod tests {
     use crate::mesh::request::{PathHash, STATUS_PATH};
     use crate::mesh::test_support::{TempDir, TrustList, t_epoch};
     use crate::testing::{debug_snapshot, install_log_collector};
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 
     use rns_transport::destination::link::LinkId;
     use rns_transport::rand_core::OsRng;
@@ -1441,6 +1405,173 @@ mod tests {
             },
             "invalid UTF-8 is read lossily, never refused"
         );
+    }
+
+    /// The type gate runs before the data gate and the data gate before the name hash;
+    /// at every level a repeated key is read as its first occurrence.
+    #[test]
+    fn lxmf_knock_gates_run_in_order_and_the_first_repeated_key_wins() {
+        use crate::mesh::access::ACCESS_TYPE;
+        use crate::mesh::message::PEER_MESSAGE_TYPE;
+        use crate::mesh::test_support::non_utf8_str;
+
+        let fields = |entries: Vec<(Value, Value)>| Some(Value::Map(entries));
+        let kind = |value: Value| (Value::from(FIELD_CUSTOM_TYPE), value);
+        let data = |value: Value| (Value::from(FIELD_CUSTOM_DATA), value);
+        let name_hash = |value: Value| (Value::from("name_hash"), value);
+        let hash = |byte: u8, len: usize| Value::Binary(vec![byte; len]);
+        let knock = || kind(Value::from(KNOCK_TYPE));
+        let good = || data(Value::Map(vec![name_hash(hash(5, NAME_HASH_LEN))]));
+        let hashes =
+            |entries: Vec<(Value, Value)>| fields(vec![knock(), data(Value::Map(entries))]);
+        let accepted = |byte: u8| KnockMessage::Knock {
+            name_hash: [byte; NAME_HASH_LEN],
+            intro: None,
+        };
+        let no_data = "custom data is missing or not a map";
+        let not_binary = "name_hash is missing or not binary";
+        let not_ten = "name_hash is not 10 bytes";
+        let knock_then_invalid = [KNOCK_TYPE.as_bytes(), &[0xff]].concat();
+        let invalid_then_knock = [&[0xff][..], KNOCK_TYPE.as_bytes()].concat();
+
+        let cases = [
+            (Some(Value::Nil), KnockMessage::NotAKnock),
+            (Some(Value::Array(vec![])), KnockMessage::NotAKnock),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(PEER_MESSAGE_TYPE)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![
+                    kind(Value::Binary(PEER_MESSAGE_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::Nil), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(3)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&knock_then_invalid)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&invalid_then_knock)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&[0xc3, 0x28])), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE))]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), knock(), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![knock(), kind(Value::from(ACCESS_TYPE)), good()]),
+                accepted(5),
+            ),
+            (fields(vec![knock(), good()]), accepted(5)),
+            (
+                fields(vec![
+                    kind(Value::Binary(KNOCK_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                accepted(5),
+            ),
+            (
+                fields(vec![kind(Value::Binary(KNOCK_TYPE.as_bytes().to_vec()))]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::from(7))]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::Array(vec![]))]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::Nil), good()]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::from("x")), good()]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (fields(vec![knock(), good(), data(Value::Nil)]), accepted(5)),
+            (
+                hashes(vec![name_hash(Value::Nil)]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from(7))]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![(
+                    Value::Binary(b"name_hash".to_vec()),
+                    hash(5, NAME_HASH_LEN),
+                )]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![
+                    name_hash(Value::Nil),
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                ]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN + 1))]),
+                KnockMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, 0))]),
+                KnockMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN - 1)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                KnockMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(Value::from("x")),
+                ]),
+                accepted(5),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                accepted(5),
+            ),
+        ];
+        for (fields, expected) in cases {
+            assert_eq!(
+                decode_knock_message(&inbound(fields.clone(), None, &hash_of("s"))),
+                expected,
+                "{fields:?}"
+            );
+        }
     }
 
     #[test]

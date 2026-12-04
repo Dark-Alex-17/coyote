@@ -12,6 +12,7 @@ use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::events::MeshEvent;
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::notify::NoticeText;
 use crate::mesh::peers::PeerRecord;
@@ -40,7 +41,6 @@ use crate::supervisor::notification::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
@@ -1321,20 +1321,15 @@ pub(crate) fn peer_lxmf_message(message: &OutboundPeer, origin: &OriginName) -> 
     if !message.parts.is_empty() {
         data.push((Value::from("parts"), encode_parts(&message.parts)));
     }
-    OutboundMessage {
-        title: message
+    typed_message(
+        message
             .title
             .as_ref()
             .map(|title| title.as_bytes().to_vec()),
-        content: message.content.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (
-                Value::from(FIELD_CUSTOM_TYPE),
-                Value::from(PEER_MESSAGE_TYPE),
-            ),
-            (Value::from(FIELD_CUSTOM_DATA), Value::Map(data)),
-        ])),
-    }
+        message.content.as_bytes().to_vec(),
+        PEER_MESSAGE_TYPE,
+        data,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1366,34 +1361,10 @@ pub(crate) struct LxmfPeer {
 /// cannot refuse a stored message back to its sender, so `PeerMessage::new` caps it
 /// rather than dropping the words.
 pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return PeerLxmf::NotAPeer;
-    };
-    let field = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = field(FIELD_CUSTOM_TYPE) else {
-        return PeerLxmf::NotAPeer;
-    };
-    let is_peer = match kind {
-        Value::String(text) => text.as_str() == Some(PEER_MESSAGE_TYPE),
-        Value::Binary(bytes) => bytes == PEER_MESSAGE_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_peer {
-        return PeerLxmf::NotAPeer;
-    }
-    let Some(Value::Map(data)) = field(FIELD_CUSTOM_DATA) else {
-        return PeerLxmf::Malformed("custom data is missing or not a map");
-    };
-    let Some(Value::Binary(bytes)) = entry(data, "name_hash") else {
-        return PeerLxmf::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return PeerLxmf::Malformed("name_hash is not 10 bytes");
+    let (name_hash, data) = match decode_typed(message, PEER_MESSAGE_TYPE) {
+        Typed::NotThisType => return PeerLxmf::NotAPeer,
+        Typed::Malformed(why) => return PeerLxmf::Malformed(why),
+        Typed::Payload { name_hash, data } => (name_hash, data),
     };
     let Some(kind) = entry(data, "kind").and_then(kind_of) else {
         return PeerLxmf::Malformed("kind is missing or unknown");
@@ -4065,6 +4036,7 @@ mod tests {
     use crate::mesh::test_support::{TempDir, TrustList};
     use crate::supervisor::notification::MESH_EVENTS_DROPPED_EVENT;
 
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use rns_transport::destination::link::LinkId;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
@@ -5184,6 +5156,196 @@ mod tests {
                 );
             }
             other => panic!("bulletin with in_reply_to: {other:?}"),
+        }
+    }
+
+    /// The type gate runs before the data gate and the data gate before the name hash;
+    /// at every level a repeated key is read as its first occurrence.
+    #[test]
+    fn lxmf_peer_gates_run_in_order_and_the_first_repeated_key_wins() {
+        use crate::mesh::access::ACCESS_TYPE;
+        use crate::mesh::test_support::non_utf8_str;
+
+        let fields = |entries: Vec<(Value, Value)>| Some(Value::Map(entries));
+        let kind = |value: Value| (Value::from(FIELD_CUSTOM_TYPE), value);
+        let data = |value: Value| (Value::from(FIELD_CUSTOM_DATA), value);
+        let name_hash = |value: Value| (Value::from("name_hash"), value);
+        let hash = |byte: u8, len: usize| Value::Binary(vec![byte; len]);
+        let body = |mut entries: Vec<(Value, Value)>| {
+            entries.push((Value::from("kind"), Value::from("bulletin")));
+            entries.push((Value::from("id"), Value::from("b-1")));
+            Value::Map(entries)
+        };
+        let typed = || kind(Value::from(PEER_MESSAGE_TYPE));
+        let good = || data(body(vec![name_hash(hash(5, NAME_HASH_LEN))]));
+        let hashes = |entries: Vec<(Value, Value)>| fields(vec![typed(), data(body(entries))]);
+        let accepted = |byte: u8| {
+            PeerLxmf::Peer(Box::new(LxmfPeer {
+                name_hash: [byte; NAME_HASH_LEN],
+                kind: PeerKind::Bulletin,
+                id: "b-1".into(),
+                in_reply_to: None,
+                title: None,
+                content: String::new(),
+                fields: None,
+                thread: None,
+                disposition: None,
+                retry_after: None,
+                parts: Vec::new(),
+                dropped_parts: 0,
+            }))
+        };
+        let no_data = "custom data is missing or not a map";
+        let not_binary = "name_hash is missing or not binary";
+        let not_ten = "name_hash is not 10 bytes";
+        let peer_then_invalid = [PEER_MESSAGE_TYPE.as_bytes(), &[0xff]].concat();
+        let invalid_then_peer = [&[0xff][..], PEER_MESSAGE_TYPE.as_bytes()].concat();
+
+        let cases = [
+            (Some(Value::Nil), PeerLxmf::NotAPeer),
+            (Some(Value::Array(vec![])), PeerLxmf::NotAPeer),
+            (fields(vec![good()]), PeerLxmf::NotAPeer),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![
+                    kind(Value::Binary(ACCESS_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from("coyote.other/1")), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (fields(vec![kind(Value::Nil), good()]), PeerLxmf::NotAPeer),
+            (
+                fields(vec![kind(Value::from(3)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&peer_then_invalid)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&invalid_then_peer)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&[0xc3, 0x28])), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE))]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), typed(), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![typed(), kind(Value::from(ACCESS_TYPE)), good()]),
+                accepted(5),
+            ),
+            (fields(vec![typed(), good()]), accepted(5)),
+            (
+                fields(vec![
+                    kind(Value::Binary(PEER_MESSAGE_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                accepted(5),
+            ),
+            (
+                fields(vec![kind(Value::Binary(
+                    PEER_MESSAGE_TYPE.as_bytes().to_vec(),
+                ))]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::from(7))]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::Array(vec![]))]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::Nil), good()]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::from("x")), good()]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (fields(vec![typed(), good(), data(Value::Nil)]), accepted(5)),
+            (
+                hashes(vec![name_hash(Value::Nil)]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from("text"))]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from(7))]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![(
+                    Value::Binary(b"name_hash".to_vec()),
+                    hash(5, NAME_HASH_LEN),
+                )]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![
+                    name_hash(Value::Nil),
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                ]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN + 1))]),
+                PeerLxmf::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, 0))]),
+                PeerLxmf::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN - 1)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                PeerLxmf::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(Value::from("x")),
+                ]),
+                accepted(5),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                accepted(5),
+            ),
+        ];
+        for (fields, expected) in cases {
+            assert_eq!(
+                decode_peer_lxmf(&inbound(fields.clone(), None, None, &hash_of("s"))),
+                expected,
+                "{fields:?}"
+            );
         }
     }
 
