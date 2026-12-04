@@ -12370,7 +12370,7 @@ mod mesh_docs {
 
     /// Every string literal the trust verbs `untrust`, `forget`, `block` and `unblock` print
     /// or bail with, placeholders blanked: the REPL emitters in src/repl/mesh.rs, the refusals
-    /// in src/mesh/trust.rs, the words `UserWords` names a user with and `plural`. A REPL
+    /// in src/mesh/trust, the words `UserWords` names a user with and `plural`. A REPL
     /// literal that splices a const of src/repl/mesh.rs reads as the sentence it prints, the
     /// const's text in place of its name. The consts an emitter prints or passes on as they
     /// stand are listed beside it, so a const it only compares against is not a fragment.
@@ -12379,7 +12379,7 @@ mod mesh_docs {
     /// stay off the pool unnoticed.
     fn trust_verb_fragments() -> Vec<String> {
         let repl = "src/repl/mesh.rs";
-        let trust = "src/mesh/trust.rs";
+        let trust = "src/mesh/trust";
         let mut repl_source = production_source(repl);
         repl_source.push('\n');
         let emitters: [(&str, &[&str]); 13] = [
