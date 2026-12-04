@@ -3363,30 +3363,12 @@ impl RequestContext {
                 "MCP support is disabled, so MCP server '{name}' is not running; nothing to do."
             )]);
         }
-        if let Some(notice) = self.agent_mcp_toggle_outcome(agent, enable, name)? {
-            return Ok(vec![notice]);
-        }
+        let (updated, mut messages) = match self.plan_agent_mcp_toggle(agent, enable, name)? {
+            McpTogglePlan::NoOp(notice) => return Ok(vec![notice]),
+            McpTogglePlan::Apply { updated, notes } => (updated, notes),
+        };
         let agent_name = agent.name().to_string();
         let previous = self.stored_mcp_additions();
-        let mut updated = previous.clone();
-        if enable {
-            updated.push(name.to_string());
-        } else {
-            updated.retain(|s| s != name);
-            // Another addition that is an alias covering the server keeps
-            // it running, so removing this entry alone would change nothing.
-            if self.mcp_list_covers(&updated, name) {
-                bail!(
-                    "MCP server '{name}' is enabled via an alias in 'mapping_mcp_servers'. Disable the alias instead."
-                );
-            }
-        }
-        let mut messages = Vec::new();
-        if !enable && self.skill_mcp_servers().contains(name) {
-            messages.push(format!(
-                "Note: '{name}' is granted by a loaded skill, which will no longer be offered the server."
-            ));
-        }
         let layer = self.store_mcp_additions(updated);
 
         let app = Arc::clone(&self.app.config);
@@ -3426,43 +3408,66 @@ impl RequestContext {
         }
     }
 
-    /// The message for a toggle under an agent that changes nothing, or the
-    /// refusal of one that may not happen; `None` when the additions change.
-    fn agent_mcp_toggle_outcome(
+    /// Decides a toggle under an agent without changing anything: the notice
+    /// for one that changes nothing, the refusal of one that may not happen,
+    /// or the additions to store with the notes to show first. The caller has
+    /// already checked that `agent` accepts additions.
+    fn plan_agent_mcp_toggle(
         &self,
         agent: &Agent,
         enable: bool,
         name: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<McpTogglePlan> {
+        debug_assert!(self.agent_accepting_mcp_additions().is_some());
         let agent_name = agent.name();
         let declared = AgentToolGate::new(agent, &self.app.config).allows_mcp_entry(name);
-        let additions = self.user_mcp_additions();
+        let additions = self.stored_mcp_additions();
         if enable {
             if declared {
-                return Ok(Some(format!(
+                return Ok(McpTogglePlan::NoOp(format!(
                     "MCP server '{name}' is already enabled (declared by agent '{agent_name}')."
                 )));
             }
             if self.mcp_list_covers(&additions, name) {
-                return Ok(Some(format!("MCP server '{name}' is already enabled.")));
+                return Ok(McpTogglePlan::NoOp(format!(
+                    "MCP server '{name}' is already enabled."
+                )));
             }
-        } else if declared {
+            let mut updated = additions;
+            updated.push(name.to_string());
+            return Ok(McpTogglePlan::Apply {
+                updated,
+                notes: Vec::new(),
+            });
+        }
+        if declared {
             bail!(
                 "MCP server '{name}' comes from the config of agent '{agent_name}' ('mcp_servers'); \
                  edit it there with `{}` instead.",
                 self.render_hints(".edit agent-config")
             );
-        } else if !additions.iter().any(|s| s == name) {
-            if self.mcp_list_covers(&additions, name) {
-                bail!(
-                    "MCP server '{name}' is enabled via an alias in 'mapping_mcp_servers'. Disable the alias instead."
-                );
-            }
-            return Ok(Some(format!(
+        }
+        if !additions.iter().any(|s| s == name) && !self.mcp_list_covers(&additions, name) {
+            return Ok(McpTogglePlan::NoOp(format!(
                 "MCP server '{name}' is not enabled; nothing to do."
             )));
         }
-        Ok(None)
+        let mut updated = additions;
+        updated.retain(|s| s != name);
+        // An alias among the remaining additions keeps the server running,
+        // so removing this entry alone would change nothing.
+        if self.mcp_list_covers(&updated, name) {
+            bail!(
+                "MCP server '{name}' is enabled via an alias in 'mapping_mcp_servers'. Disable the alias instead."
+            );
+        }
+        let mut notes = Vec::new();
+        if self.skill_mcp_servers().contains(name) {
+            notes.push(format!(
+                "Note: '{name}' is granted by a loaded skill, which will no longer be offered the server."
+            ));
+        }
+        Ok(McpTogglePlan::Apply { updated, notes })
     }
 
     /// The additions `session` holds once seated under a top-level agent,
@@ -6310,8 +6315,6 @@ impl RequestContext {
         {
             let candidates: Vec<String> = match self.agent_accepting_mcp_additions() {
                 Some(agent) if args.first() == Some(&"enable") => {
-                    let gate = AgentToolGate::new(agent, &self.app.config);
-                    let additions = self.user_mcp_additions();
                     let mut candidates: Vec<String> = vec![];
                     if let Some(mcp_config) = &self.app.mcp_config {
                         candidates.extend(mcp_config.mcp_servers.keys().cloned());
@@ -6320,7 +6323,10 @@ impl RequestContext {
                     candidates.sort_unstable();
                     candidates.dedup();
                     candidates.retain(|v| {
-                        !gate.allows_mcp_entry(v) && !self.mcp_list_covers(&additions, v)
+                        matches!(
+                            self.plan_agent_mcp_toggle(agent, true, v),
+                            Ok(McpTogglePlan::Apply { .. })
+                        )
                     });
 
                     candidates
@@ -8514,6 +8520,18 @@ fn file_is_under(file: &Path, dir: &Path) -> bool {
 struct AgentDataDeleteCandidates {
     offered: Vec<String>,
     in_use: Vec<String>,
+}
+
+/// What `.mcp enable|disable` under a top-level agent would do.
+#[derive(Debug, PartialEq, Eq)]
+enum McpTogglePlan {
+    /// Nothing changes; the notice to show.
+    NoOp(String),
+    /// The additions to store, with the notes shown before the result.
+    Apply {
+        updated: Vec<String>,
+        notes: Vec<String>,
+    },
 }
 
 fn shadow_warning(scope: SessionScope, resolved_scope: SessionScope, name: &str) -> String {
@@ -11844,8 +11862,8 @@ mod tests {
             );
             let agent = ctx.agent.as_ref().unwrap();
             assert_eq!(
-                ctx.agent_mcp_toggle_outcome(agent, true, name).unwrap(),
-                Some(format!(
+                ctx.plan_agent_mcp_toggle(agent, true, name).unwrap(),
+                McpTogglePlan::NoOp(format!(
                     "MCP server '{name}' is already enabled (declared by agent '{TOGGLE_AGENT}')."
                 ))
             );
@@ -11873,9 +11891,8 @@ mod tests {
 
         let agent = ctx.agent.as_ref().unwrap();
         assert_eq!(
-            ctx.agent_mcp_toggle_outcome(agent, true, "declsrv")
-                .unwrap(),
-            Some(format!(
+            ctx.plan_agent_mcp_toggle(agent, true, "declsrv").unwrap(),
+            McpTogglePlan::NoOp(format!(
                 "MCP server 'declsrv' is already enabled (declared by agent '{TOGGLE_AGENT}')."
             ))
         );
@@ -12396,9 +12413,8 @@ mod tests {
 
         let agent = ctx.agent.as_ref().unwrap();
         assert_eq!(
-            ctx.agent_mcp_toggle_outcome(agent, false, "othersrv")
-                .unwrap(),
-            Some("MCP server 'othersrv' is not enabled; nothing to do.".to_string())
+            ctx.plan_agent_mcp_toggle(agent, false, "othersrv").unwrap(),
+            McpTogglePlan::NoOp("MCP server 'othersrv' is not enabled; nothing to do.".to_string())
         );
         toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
         assert!(ctx.agent_mcp_additions.is_empty());
@@ -13078,11 +13094,132 @@ mod tests {
 
         let agent = ctx.agent.as_ref().unwrap();
         assert_eq!(
-            ctx.agent_mcp_toggle_outcome(agent, false, "all").unwrap(),
-            Some("MCP server 'all' is not enabled; nothing to do.".to_string())
+            ctx.plan_agent_mcp_toggle(agent, false, "all").unwrap(),
+            McpTogglePlan::NoOp("MCP server 'all' is not enabled; nothing to do.".to_string())
         );
         toggle_mcp(&mut ctx, &mut servers, "disable", "all").unwrap();
         assert!(ctx.agent_mcp_additions.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn plan_agent_mcp_toggle_decides_every_case_without_side_effects() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv", "skillsrv"]);
+        ctx.update_app_config(|app| {
+            app.mapping_mcp_servers =
+                IndexMap::from([("other".to_string(), "othersrv".to_string())]);
+        });
+
+        let declared_refusal = format!(
+            "MCP server 'declsrv' comes from the config of agent '{TOGGLE_AGENT}' ('mcp_servers'); \
+             edit it there with `{}` instead.",
+            ctx.render_hints(".edit agent-config")
+        );
+        let alias_refusal = "MCP server 'othersrv' is enabled via an alias in 'mapping_mcp_servers'. Disable the alias instead.".to_string();
+        let not_enabled = |name: &str| {
+            McpTogglePlan::NoOp(format!(
+                "MCP server '{name}' is not enabled; nothing to do."
+            ))
+        };
+        type PlanCase = (
+            &'static str,
+            &'static [&'static str],
+            bool,
+            &'static str,
+            Result<McpTogglePlan, String>,
+        );
+        let cases: Vec<PlanCase> = vec![
+            (
+                "declared enable",
+                &[],
+                true,
+                "declsrv",
+                Ok(McpTogglePlan::NoOp(format!(
+                    "MCP server 'declsrv' is already enabled (declared by agent '{TOGGLE_AGENT}')."
+                ))),
+            ),
+            (
+                "already added enable",
+                &["othersrv"],
+                true,
+                "othersrv",
+                Ok(McpTogglePlan::NoOp(
+                    "MCP server 'othersrv' is already enabled.".to_string(),
+                )),
+            ),
+            (
+                "undeclared enable",
+                &["skillsrv"],
+                true,
+                "othersrv",
+                Ok(McpTogglePlan::Apply {
+                    updated: strings(&["skillsrv", "othersrv"]),
+                    notes: vec![],
+                }),
+            ),
+            (
+                "declared disable",
+                &[],
+                false,
+                "declsrv",
+                Err(declared_refusal),
+            ),
+            (
+                "not added disable",
+                &[],
+                false,
+                "othersrv",
+                Ok(not_enabled("othersrv")),
+            ),
+            (
+                "member disable while its alias is added",
+                &["other"],
+                false,
+                "othersrv",
+                Err(alias_refusal.clone()),
+            ),
+            (
+                "member disable with both member and alias added",
+                &["othersrv", "other"],
+                false,
+                "othersrv",
+                Err(alias_refusal),
+            ),
+            ("all disable", &[], false, "all", Ok(not_enabled("all"))),
+        ];
+
+        for (label, additions, enable, name, expected) in cases {
+            ctx.agent_mcp_additions = strings(additions);
+            let agent = ctx.agent.as_ref().unwrap();
+            let plan = ctx
+                .plan_agent_mcp_toggle(agent, enable, name)
+                .map_err(|err| err.to_string());
+            assert_eq!(plan, expected, "{label}");
+            assert_eq!(ctx.agent_mcp_additions, strings(additions), "{label}");
+        }
+
+        // Disabling a server a loaded skill grants notes that the skill loses it.
+        write_grants_mcp_skill();
+        let mut granted = agent_mcp_toggle_ctx(&[], &["skillsrv", "othersrv"]);
+        granted.model = fc_model("agent-model");
+        load_grants_mcp(&mut granted);
+        granted.agent_mcp_additions = strings(&["skillsrv", "othersrv"]);
+        let agent = granted.agent.as_ref().unwrap();
+        assert_eq!(
+            granted.plan_agent_mcp_toggle(agent, false, "skillsrv").unwrap(),
+            McpTogglePlan::Apply {
+                updated: strings(&["othersrv"]),
+                notes: vec![
+                    "Note: 'skillsrv' is granted by a loaded skill, which will no longer be offered the server."
+                        .to_string(),
+                ],
+            }
+        );
+        assert_eq!(
+            granted.agent_mcp_additions,
+            strings(&["skillsrv", "othersrv"])
+        );
     }
 
     #[test]
