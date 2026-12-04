@@ -26,6 +26,16 @@ pub(crate) const STATE_UNKNOWN: u64 = 0;
 pub(crate) const STATE_IDLE: u64 = 1;
 pub(crate) const STATE_WORKING: u64 = 2;
 
+/// The word a known state code is shown as. `STATE_UNKNOWN` has none, like any code this
+/// reader does not know; each rendering decides what such a code shows.
+pub(crate) fn state_label(code: u64) -> Option<&'static str> {
+    match code {
+        STATE_IDLE => Some("idle"),
+        STATE_WORKING => Some("working"),
+        _ => None,
+    }
+}
+
 /// Caps on the text the card carries, in characters, applied on the serving side.
 /// `DISPLAY_NAME_MAX_CHARS` is the peer-facing cap; announces enforce a separate 64-byte
 /// limit (`MAX_DISPLAY_NAME_BYTES`) at startup.
@@ -356,11 +366,10 @@ pub(crate) fn render_for_human(card: &StatusCard, now: SystemTime) -> String {
     if !card.caps.is_empty() {
         lines.push(format!("caps: {}", card.caps.join(", ")));
     }
-    let state = match card.state.code {
-        STATE_IDLE => "idle".to_string(),
-        STATE_WORKING => "working".to_string(),
-        STATE_UNKNOWN => "unknown".to_string(),
-        code => format!("unknown ({code})"),
+    let state = match (state_label(card.state.code), card.state.code) {
+        (Some(label), _) => label.to_string(),
+        (None, STATE_UNKNOWN) => "unknown".to_string(),
+        (None, code) => format!("unknown ({code})"),
     };
     lines.push(format!("state: {state}"));
     if let Some(since) = card.state.since_secs {

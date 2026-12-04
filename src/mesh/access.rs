@@ -105,11 +105,40 @@ pub(crate) enum AccessOutcome {
 
 impl AccessOutcome {
     pub(crate) fn status(&self) -> &'static str {
+        let status = match self {
+            Self::Pending => AccessStatus::Pending,
+            Self::Granted { .. } => AccessStatus::Granted,
+            Self::Refused(_) => AccessStatus::Refused,
+        };
+        status.as_str()
+    }
+}
+
+/// The `status` an access reply carries, one per `AccessOutcome` variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessStatus {
+    Pending,
+    Granted,
+    Refused,
+}
+
+impl AccessStatus {
+    const ALL: [AccessStatus; 3] = [
+        AccessStatus::Pending,
+        AccessStatus::Granted,
+        AccessStatus::Refused,
+    ];
+
+    fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
-            Self::Granted { .. } => "granted",
-            Self::Refused(_) => "refused",
+            Self::Granted => "granted",
+            Self::Refused => "refused",
         }
+    }
+
+    fn from_wire(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.as_str() == name)
     }
 }
 
@@ -120,11 +149,19 @@ pub(crate) enum AccessRefusal {
 }
 
 impl AccessRefusal {
+    const ALL: [AccessRefusal; 2] = [AccessRefusal::Duplicate, AccessRefusal::TooManyPending];
+
     pub(crate) fn wire_name(self) -> &'static str {
         match self {
             Self::Duplicate => "duplicate",
             Self::TooManyPending => "too_many_pending",
         }
+    }
+
+    fn from_wire_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|refusal| refusal.wire_name() == name)
     }
 }
 
@@ -254,6 +291,62 @@ pub(crate) fn decode_access(body: &Value) -> Result<ValidAccess, &'static str> {
     validate_access(id, paths, reason)
 }
 
+/// The rules `validate_access` holds a request to, each stated by its own text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessRule {
+    IdNotWire,
+    TooManyPaths,
+    PathNotWire,
+    NoPaths,
+    ReasonTooLong,
+}
+
+impl AccessRule {
+    const ALL: [AccessRule; 5] = [
+        AccessRule::IdNotWire,
+        AccessRule::TooManyPaths,
+        AccessRule::PathNotWire,
+        AccessRule::NoPaths,
+        AccessRule::ReasonTooLong,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IdNotWire => "id is not a wire id",
+            Self::TooManyPaths => "paths names more than the cap allows",
+            Self::PathNotWire => "a path is not a wire path",
+            Self::NoPaths => "paths is empty",
+            Self::ReasonTooLong => "reason is longer than the cap allows",
+        }
+    }
+
+    /// The caps and the empty list each have a remedy of their own, and anything about
+    /// the paths themselves is a spelling the lists show. The id is minted here, never
+    /// typed, so a bad one is this build's fault.
+    fn remedy(self) -> String {
+        match self {
+            Self::ReasonTooLong => {
+                format!("Shorten the reason to at most {ACCESS_REASON_MAX_CHARS} characters.")
+            }
+            Self::TooManyPaths => format!("Ask for at most {ACCESS_MAX_PATHS} paths per request."),
+            Self::NoPaths => "Name at least one path.".to_string(),
+            Self::PathNotWire => {
+                "Pass paths exactly as `.mesh files list --peer <dest>` or mesh__list shows them."
+                    .to_string()
+            }
+            Self::IdNotWire => {
+                "This Coyote minted a request id it would refuse itself; report it.".to_string()
+            }
+        }
+    }
+}
+
+impl fmt::Display for AccessRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The rules a request is held to on every route it can arrive by. The path cap is
 /// judged on what the peer sent and the floor on what is left once exact repeats are
 /// dropped, so a padded request is refused and a repeated path is not asked for twice.
@@ -263,27 +356,27 @@ pub(crate) fn validate_access(
     reason: &str,
 ) -> Result<ValidAccess, &'static str> {
     if !is_wire_id(id) {
-        return Err("id is not a wire id");
+        return Err(AccessRule::IdNotWire.as_str());
     }
     if paths.len() > ACCESS_MAX_PATHS {
-        return Err("paths names more than the cap allows");
+        return Err(AccessRule::TooManyPaths.as_str());
     }
     let mut kept: Vec<String> = Vec::with_capacity(paths.len());
     for path in paths {
         if WirePath::parse(&path).is_err() {
-            return Err("a path is not a wire path");
+            return Err(AccessRule::PathNotWire.as_str());
         }
         if !kept.contains(&path) {
             kept.push(path);
         }
     }
     if kept.is_empty() {
-        return Err("paths is empty");
+        return Err(AccessRule::NoPaths.as_str());
     }
     let reason = match display_text(reason, usize::MAX) {
         None => String::new(),
         Some(cleaned) if cleaned.chars().count() > ACCESS_REASON_MAX_CHARS => {
-            return Err("reason is longer than the cap allows");
+            return Err(AccessRule::ReasonTooLong.as_str());
         }
         Some(cleaned) => cleaned,
     };
@@ -475,28 +568,16 @@ impl AccessError {
     }
 }
 
-/// The next step for a `validate_access` rule, keyed on the rule's own text: the caps
-/// and the empty list each have a remedy of their own, and anything about the paths
-/// themselves is a spelling the lists show. The id is minted here, never typed, so a
-/// bad one is this build's fault; a rule this table does not know gets a plain retry.
+/// The next step for a `validate_access` rule, keyed on the rule's own text; a rule
+/// `AccessRule` does not state gets a plain retry.
 fn remedy(rule: &str) -> String {
-    match rule {
-        "reason is longer than the cap allows" => {
-            format!("Shorten the reason to at most {ACCESS_REASON_MAX_CHARS} characters.")
-        }
-        "paths names more than the cap allows" => {
-            format!("Ask for at most {ACCESS_MAX_PATHS} paths per request.")
-        }
-        "paths is empty" => "Name at least one path.".to_string(),
-        "a path is not a wire path" => {
-            "Pass paths exactly as `.mesh files list --peer <dest>` or mesh__list shows them."
-                .to_string()
-        }
-        "id is not a wire id" => {
-            "This Coyote minted a request id it would refuse itself; report it.".to_string()
-        }
-        _ => "Fix the request and send it again.".to_string(),
-    }
+    AccessRule::ALL
+        .into_iter()
+        .find(|known| known.as_str() == rule)
+        .map_or_else(
+            || "Fix the request and send it again.".to_string(),
+            AccessRule::remedy,
+        )
 }
 
 impl std::error::Error for AccessError {}
@@ -792,20 +873,20 @@ pub(crate) fn decode_access_response(
     let status = field(entries, "status")
         .and_then(Value::as_str)
         .ok_or(AccessError::Malformed("status is missing or not text"))?;
-    match status {
-        "pending" => Ok(AccessOutcome::Pending),
-        "granted" => {
+    match AccessStatus::from_wire(status) {
+        Some(AccessStatus::Pending) => Ok(AccessOutcome::Pending),
+        Some(AccessStatus::Granted) => {
             let expires = field(entries, "expires")
                 .and_then(Value::as_f64)
                 .ok_or(AccessError::Malformed("expires is missing or not a number"))?;
             Ok(AccessOutcome::Granted { expires })
         }
-        "refused" => match field(entries, "reason").and_then(Value::as_str) {
-            Some("duplicate") => Ok(AccessOutcome::Refused(AccessRefusal::Duplicate)),
-            Some("too_many_pending") => Ok(AccessOutcome::Refused(AccessRefusal::TooManyPending)),
-            _ => Err(AccessError::UnknownStatus),
-        },
-        _ => Err(AccessError::UnknownStatus),
+        Some(AccessStatus::Refused) => field(entries, "reason")
+            .and_then(Value::as_str)
+            .and_then(AccessRefusal::from_wire_name)
+            .map(AccessOutcome::Refused)
+            .ok_or(AccessError::UnknownStatus),
+        None => Err(AccessError::UnknownStatus),
     }
 }
 
@@ -6312,6 +6393,27 @@ mod tests {
         assert_eq!(
             AccessError::Propagation(PropagationError::TransferFailed).to_string(),
             "That session is unreachable and the access request could not be stored: The transfer to the propagation node did not complete. Try again in a minute; `.mesh people list` shows when that session was last heard"
+        );
+    }
+
+    #[test]
+    fn every_access_rule_displays_as_its_own_text_in_declaration_order() {
+        for rule in AccessRule::ALL {
+            assert_eq!(rule.to_string(), rule.as_str());
+        }
+        let texts: Vec<&str> = AccessRule::ALL
+            .into_iter()
+            .map(AccessRule::as_str)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "id is not a wire id",
+                "paths names more than the cap allows",
+                "a path is not a wire path",
+                "paths is empty",
+                "reason is longer than the cap allows",
+            ]
         );
     }
 

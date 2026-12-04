@@ -132,6 +132,13 @@ pub(crate) enum PeerKind {
 }
 
 impl PeerKind {
+    const ALL: [PeerKind; 4] = [
+        PeerKind::Message,
+        PeerKind::Ask,
+        PeerKind::Reply,
+        PeerKind::Bulletin,
+    ];
+
     fn wire_name(self) -> &'static str {
         match self {
             Self::Message => "message",
@@ -142,9 +149,7 @@ impl PeerKind {
     }
 
     fn from_wire_name(name: &str) -> Option<Self> {
-        [Self::Message, Self::Ask, Self::Reply, Self::Bulletin]
-            .into_iter()
-            .find(|kind| kind.wire_name() == name)
+        Self::ALL.into_iter().find(|kind| kind.wire_name() == name)
     }
 
     pub(crate) fn verb(self) -> &'static str {
@@ -184,6 +189,13 @@ pub(crate) enum Disposition {
 }
 
 impl Disposition {
+    const ALL: [Disposition; 4] = [
+        Disposition::Answered,
+        Disposition::Escalated,
+        Disposition::Refused,
+        Disposition::BudgetExhausted,
+    ];
+
     pub(crate) fn wire_name(self) -> &'static str {
         match self {
             Self::Answered => "answered",
@@ -194,14 +206,9 @@ impl Disposition {
     }
 
     fn from_wire_name(name: &str) -> Option<Self> {
-        [
-            Self::Answered,
-            Self::Escalated,
-            Self::Refused,
-            Self::BudgetExhausted,
-        ]
-        .into_iter()
-        .find(|disposition| disposition.wire_name() == name)
+        Self::ALL
+            .into_iter()
+            .find(|disposition| disposition.wire_name() == name)
     }
 }
 
