@@ -607,12 +607,9 @@ pub struct RequestContext {
     pub rag: Option<Arc<Rag>>,
     pub rag_key: Option<RagKey>,
     pub agent: Option<Agent>,
-    /// MCP servers the user enabled with `.mcp enable` on top of the
-    /// top-level agent's own while no session is active; a session keeps
-    /// them in its `mcp_server_additions` instead. This field is never
-    /// serialised, but starting a session moves its values into the
-    /// session's `mcp_server_additions`, which is saved. Never handed to a
-    /// spawned child.
+    /// MCP servers the user added with `.mcp enable` to the top-level agent
+    /// while no session is active. Starting a session moves them into the
+    /// session's saved `mcp_server_additions`. Never handed to a spawned child.
     pub(crate) agent_mcp_additions: Vec<String>,
 
     pub last_message: Option<LastMessage>,
@@ -3042,8 +3039,8 @@ impl RequestContext {
         agent_mcp_servers_with(agent, &self.user_mcp_additions())
     }
 
-    /// The additions come from the session or memory, never from `app`, so
-    /// the gate reads only the one config it is given.
+    /// The skill gate for the active agent, which also lets through the
+    /// servers the user added when the agent accepts additions.
     pub(crate) fn agent_tool_gate<'a>(&'a self, app: &'a AppConfig) -> Option<AgentToolGate<'a>> {
         let agent = self.agent.as_ref()?;
         let gate = AgentToolGate::new(agent, app);
@@ -7274,10 +7271,9 @@ impl RequestContext {
         // the reset; both are true in production, where only a top-level
         // context reaches `use_agent` (spawned children call `Agent::init`).
         let interactive = self.self_agent_id.is_none();
-        // Defensive: `exit_agent` already clears the additions, but this does
-        // not rely on it having run. Taken before any rebuild so leftover
-        // additions cannot let a loaded skill pull their servers into the
-        // incoming agent's scope, and restored if engaging fails.
+        // Taken before any rebuild so leftover additions cannot reach the
+        // incoming agent's scope through a loaded skill, and restored if
+        // engaging fails. `exit_agent` normally clears them already.
         let previous_mcp_additions = std::mem::take(&mut self.agent_mcp_additions);
         if let Some(block) = agent.graph_session()
             && let Some(delegate_name) = block.chat.agent.as_deref()

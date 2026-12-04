@@ -19,8 +19,8 @@ pub struct AgentToolGate<'a> {
     /// when the agent declares `all`.
     declared_mcp_servers: Option<BTreeSet<String>>,
     mapping_mcp_servers: &'a IndexMap<String, String>,
-    /// The command prefix to write `.mcp enable` with, set for an agent that
-    /// command can add servers to, so the warnings can offer it.
+    /// Set for an agent `.mcp enable` can add servers to, so denied-server
+    /// warnings can suggest that command in the user's command prefix.
     mcp_enable_prefix: Option<CommandPrefix>,
 }
 
@@ -54,11 +54,9 @@ impl<'a> AgentToolGate<'a> {
         }
     }
 
-    /// Also lets through `servers`, the ones the user enabled on top of the
-    /// agent's declaration. An `all` among them is ignored, so only the
-    /// agent's own declaration can open the gate to every server. It also
-    /// marks the gate as one `.mcp enable` can add to, even when `servers`
-    /// is empty, so the warnings offer that command written with `prefix`.
+    /// Also lets through `servers`, the ones the user added on top of the
+    /// agent's declaration; an `all` among them is ignored. Marks the gate as
+    /// one `.mcp enable` can add to, even for an empty `servers`.
     pub fn with_extra_mcp_servers(mut self, servers: &[String], prefix: CommandPrefix) -> Self {
         self.mcp_enable_prefix = Some(prefix);
         if let Some(declared) = self.declared_mcp_servers.as_mut() {
