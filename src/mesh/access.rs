@@ -20,6 +20,7 @@ use crate::mesh::fetch::{
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
     Departure, Disposition, FirstContactMiss, NO_LINK_TRIED_TO_A_LEFT_PEER, OutboundPeer,
@@ -54,7 +55,6 @@ use crate::render::{QuotingError, error_notice};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
 use serde_json::json;
@@ -1009,21 +1009,16 @@ pub(crate) const ACCESS_TYPE: &str = "scope.access/1";
 /// signer's identity, as the dispatcher does for a link request, so a stored request
 /// can only ever name one of the requester's own instances.
 pub(crate) fn access_message(request: &ValidAccess, origin: &OriginName) -> OutboundMessage {
-    OutboundMessage {
-        title: None,
-        content: request.reason.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (Value::from(FIELD_CUSTOM_TYPE), Value::from(ACCESS_TYPE)),
-            (
-                Value::from(FIELD_CUSTOM_DATA),
-                Value::Map(vec![
-                    (Value::from("name_hash"), Value::Binary(origin.0.to_vec())),
-                    (Value::from("id"), Value::from(request.id.as_str())),
-                    (Value::from("paths"), wire_paths(&request.paths)),
-                ]),
-            ),
-        ])),
-    }
+    typed_message(
+        None,
+        request.reason.as_bytes().to_vec(),
+        ACCESS_TYPE,
+        vec![
+            (Value::from("name_hash"), Value::Binary(origin.0.to_vec())),
+            (Value::from("id"), Value::from(request.id.as_str())),
+            (Value::from("paths"), wire_paths(&request.paths)),
+        ],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1039,37 +1034,12 @@ pub(crate) enum AccessMessage {
 }
 
 /// Reads a fetched message as an access request, held to the same rules as one off a
-/// link. The custom type is accepted as a string or as its UTF-8 bytes, since msgpack
-/// encoders differ on which they emit.
+/// link.
 pub(crate) fn decode_access_message(message: &InboundMessage) -> AccessMessage {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return AccessMessage::NotAnAccess;
-    };
-    let custom = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = custom(FIELD_CUSTOM_TYPE) else {
-        return AccessMessage::NotAnAccess;
-    };
-    let is_access = match kind {
-        Value::String(text) => text.as_str() == Some(ACCESS_TYPE),
-        Value::Binary(bytes) => bytes == ACCESS_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_access {
-        return AccessMessage::NotAnAccess;
-    }
-    let Some(Value::Map(data)) = custom(FIELD_CUSTOM_DATA) else {
-        return AccessMessage::Malformed("custom data is missing or not a map");
-    };
-    let Some(Value::Binary(bytes)) = field(data, "name_hash") else {
-        return AccessMessage::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return AccessMessage::Malformed("name_hash is not 10 bytes");
+    let (name_hash, data) = match decode_typed(message, ACCESS_TYPE) {
+        Typed::NotThisType => return AccessMessage::NotAnAccess,
+        Typed::Malformed(why) => return AccessMessage::Malformed(why),
+        Typed::Payload { name_hash, data } => (name_hash, data),
     };
     let Some(id) = field(data, "id").and_then(Value::as_str) else {
         return AccessMessage::Malformed("id is missing or not text");
@@ -1896,6 +1866,7 @@ mod tests {
     };
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
     use crate::source_scan;
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use rns_transport::destination::link::LinkId;
     use rns_transport::hash::AddressHash;
     use rns_transport::identity::PrivateIdentity as TransportIdentity;

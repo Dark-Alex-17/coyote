@@ -26,6 +26,7 @@ pub(crate) mod knocks;
 mod lan_count;
 pub(crate) mod limits;
 mod lock;
+mod lxmf_typed;
 pub(crate) mod message;
 mod node;
 pub(crate) mod notify;

@@ -12,6 +12,7 @@ use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::events::MeshEvent;
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::notify::NoticeText;
 use crate::mesh::peers::PeerRecord;
@@ -40,7 +41,6 @@ use crate::supervisor::notification::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
@@ -1321,20 +1321,15 @@ pub(crate) fn peer_lxmf_message(message: &OutboundPeer, origin: &OriginName) -> 
     if !message.parts.is_empty() {
         data.push((Value::from("parts"), encode_parts(&message.parts)));
     }
-    OutboundMessage {
-        title: message
+    typed_message(
+        message
             .title
             .as_ref()
             .map(|title| title.as_bytes().to_vec()),
-        content: message.content.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (
-                Value::from(FIELD_CUSTOM_TYPE),
-                Value::from(PEER_MESSAGE_TYPE),
-            ),
-            (Value::from(FIELD_CUSTOM_DATA), Value::Map(data)),
-        ])),
-    }
+        message.content.as_bytes().to_vec(),
+        PEER_MESSAGE_TYPE,
+        data,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1366,34 +1361,10 @@ pub(crate) struct LxmfPeer {
 /// cannot refuse a stored message back to its sender, so `PeerMessage::new` caps it
 /// rather than dropping the words.
 pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return PeerLxmf::NotAPeer;
-    };
-    let field = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = field(FIELD_CUSTOM_TYPE) else {
-        return PeerLxmf::NotAPeer;
-    };
-    let is_peer = match kind {
-        Value::String(text) => text.as_str() == Some(PEER_MESSAGE_TYPE),
-        Value::Binary(bytes) => bytes == PEER_MESSAGE_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_peer {
-        return PeerLxmf::NotAPeer;
-    }
-    let Some(Value::Map(data)) = field(FIELD_CUSTOM_DATA) else {
-        return PeerLxmf::Malformed("custom data is missing or not a map");
-    };
-    let Some(Value::Binary(bytes)) = entry(data, "name_hash") else {
-        return PeerLxmf::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return PeerLxmf::Malformed("name_hash is not 10 bytes");
+    let (name_hash, data) = match decode_typed(message, PEER_MESSAGE_TYPE) {
+        Typed::NotThisType => return PeerLxmf::NotAPeer,
+        Typed::Malformed(why) => return PeerLxmf::Malformed(why),
+        Typed::Payload { name_hash, data } => (name_hash, data),
     };
     let Some(kind) = entry(data, "kind").and_then(kind_of) else {
         return PeerLxmf::Malformed("kind is missing or unknown");
@@ -4065,6 +4036,7 @@ mod tests {
     use crate::mesh::test_support::{TempDir, TrustList};
     use crate::supervisor::notification::MESH_EVENTS_DROPPED_EVENT;
 
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use rns_transport::destination::link::LinkId;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;

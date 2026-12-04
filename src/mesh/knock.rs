@@ -11,6 +11,7 @@ use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::events::{MeshEvent, MeshHooks};
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockCache, KnockRecord};
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::{
     KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS, propagation_remedy,
 };
@@ -29,7 +30,6 @@ use crate::mesh::trust::{
 };
 use crate::mesh::{capped_peer_text, destination_address, display_text, hex_lower, rfc3339_utc};
 
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::hash::AddressHash;
@@ -121,20 +121,12 @@ pub(crate) fn intro_from_request_body(body: Option<&Value>) -> Option<String> {
 /// destination from that name and the signer's identity, exactly as the dispatcher does
 /// for a link request, so a knock can only ever name one of the knocker's own instances.
 pub(crate) fn knock_message(intro: &KnockIntro, origin: &OriginName) -> OutboundMessage {
-    OutboundMessage {
-        title: None,
-        content: intro.0.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (Value::from(FIELD_CUSTOM_TYPE), Value::from(KNOCK_TYPE)),
-            (
-                Value::from(FIELD_CUSTOM_DATA),
-                Value::Map(vec![(
-                    Value::from("name_hash"),
-                    Value::Binary(origin.0.to_vec()),
-                )]),
-            ),
-        ])),
-    }
+    typed_message(
+        None,
+        intro.0.as_bytes().to_vec(),
+        KNOCK_TYPE,
+        vec![(Value::from("name_hash"), Value::Binary(origin.0.to_vec()))],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,41 +140,12 @@ pub(crate) enum KnockMessage {
     },
 }
 
-/// Reads a fetched message as a knock. The custom type is accepted as a string or as its
-/// UTF-8 bytes, since msgpack encoders differ on which they emit.
+/// Reads a fetched message as a knock.
 pub(crate) fn decode_knock_message(message: &InboundMessage) -> KnockMessage {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return KnockMessage::NotAKnock;
-    };
-    let field = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = field(FIELD_CUSTOM_TYPE) else {
-        return KnockMessage::NotAKnock;
-    };
-    let is_knock = match kind {
-        Value::String(text) => text.as_str() == Some(KNOCK_TYPE),
-        Value::Binary(bytes) => bytes == KNOCK_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_knock {
-        return KnockMessage::NotAKnock;
-    }
-    let Some(Value::Map(data)) = field(FIELD_CUSTOM_DATA) else {
-        return KnockMessage::Malformed("custom data is missing or not a map");
-    };
-    let name_hash = data
-        .iter()
-        .find(|(key, _)| key.as_str() == Some("name_hash"))
-        .map(|(_, value)| value);
-    let Some(Value::Binary(bytes)) = name_hash else {
-        return KnockMessage::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return KnockMessage::Malformed("name_hash is not 10 bytes");
+    let name_hash = match decode_typed(message, KNOCK_TYPE) {
+        Typed::NotThisType => return KnockMessage::NotAKnock,
+        Typed::Malformed(why) => return KnockMessage::Malformed(why),
+        Typed::Payload { name_hash, .. } => name_hash,
     };
     let intro = message
         .content
@@ -1123,6 +1086,7 @@ mod tests {
     use crate::mesh::request::{PathHash, STATUS_PATH};
     use crate::mesh::test_support::{TempDir, TrustList, t_epoch};
     use crate::testing::{debug_snapshot, install_log_collector};
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 
     use rns_transport::destination::link::LinkId;
     use rns_transport::rand_core::OsRng;
