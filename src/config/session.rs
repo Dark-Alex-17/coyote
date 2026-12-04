@@ -393,6 +393,14 @@ pub struct Session {
         deserialize_with = "super::deserialize_csv_or_vec"
     )]
     enabled_mcp_servers: Option<Vec<String>>,
+    /// MCP servers the user enabled with `.mcp enable` on top of the
+    /// session's top-level agent's own `mcp_servers`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::deserialize_csv_or_vec"
+    )]
+    mcp_server_additions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp_tools: Option<IndexMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -513,6 +521,25 @@ impl Session {
         self.enabled_macros.as_deref()
     }
 
+    pub fn mcp_server_additions(&self) -> &[String] {
+        self.mcp_server_additions.as_deref().unwrap_or_default()
+    }
+
+    pub fn set_mcp_server_additions(&mut self, value: Vec<String>) {
+        let value = (!value.is_empty()).then_some(value);
+        if self.mcp_server_additions != value {
+            self.mcp_server_additions = value;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets the additions re-derived while seating the session, which is not
+    /// a change the user made, so the session stays clean. A later save
+    /// still writes them.
+    pub(super) fn seat_mcp_server_additions(&mut self, value: Vec<String>) {
+        self.mcp_server_additions = (!value.is_empty()).then_some(value);
+    }
+
     pub fn set_skills_enabled(&mut self, value: Option<bool>) {
         if self.skills_enabled != value {
             self.skills_enabled = value;
@@ -521,7 +548,9 @@ impl Session {
     }
 
     pub fn new_from_ctx(ctx: &RequestContext, app: &AppConfig, name: &str) -> Result<Self> {
-        let role = ctx.base_role(app);
+        // The user's MCP additions are kept apart in `mcp_server_additions`,
+        // so the `enabled_mcp_servers` snapshot holds only the agent's own.
+        let role = ctx.base_role_before_mcp_additions(app);
         let mut session = Self {
             name: name.to_string(),
             save_session: app.save_session,
@@ -798,6 +827,9 @@ impl Session {
         if let Some(enabled_mcp_servers) = self.enabled_mcp_servers() {
             data["enabled_mcp_servers"] = json!(enabled_mcp_servers);
         }
+        if let Some(additions) = &self.mcp_server_additions {
+            data["mcp_server_additions"] = json!(additions);
+        }
         if let Some(mcp_tools) = self.mcp_tools() {
             data["mcp_tools"] = json!(mcp_tools);
         }
@@ -899,6 +931,10 @@ impl Session {
 
         if let Some(enabled_mcp_servers) = self.enabled_mcp_servers() {
             items.push(("enabled_mcp_servers", enabled_mcp_servers.join(",")));
+        }
+
+        if let Some(additions) = &self.mcp_server_additions {
+            items.push(("mcp_server_additions", additions.join(",")));
         }
 
         if let Some(mcp_tools) = self.mcp_tools() {
@@ -2352,6 +2388,7 @@ mod tests {
             reasoning_effort: Some("high".to_string()),
             enabled_tools: Some(vec!["fs_read".to_string()]),
             enabled_mcp_servers: Some(vec!["srv".to_string()]),
+            mcp_server_additions: Some(vec!["addedsrv".to_string()]),
             agent_variables: AgentVariables::from_iter([("lang".to_string(), "rust".to_string())]),
             agent_instructions: "graph agent instructions".to_string(),
             role_name: Some("role".to_string()),
@@ -2399,6 +2436,7 @@ mod tests {
         assert_eq!(session.reasoning_effort, before.reasoning_effort);
         assert_eq!(session.enabled_tools, before.enabled_tools);
         assert_eq!(session.enabled_mcp_servers, before.enabled_mcp_servers);
+        assert_eq!(session.mcp_server_additions, before.mcp_server_additions);
         assert_eq!(session.agent_variables, before.agent_variables);
         assert_eq!(session.agent_instructions, before.agent_instructions);
         assert_eq!(
@@ -2682,6 +2720,37 @@ mod tests {
         assert!(
             session.role_hooks().is_none(),
             "injected role_hooks in session YAML must be ignored"
+        );
+    }
+
+    #[test]
+    fn set_mcp_server_additions_stores_none_for_empty_and_dirties_only_on_change() {
+        let mut session = Session::default();
+
+        session.set_mcp_server_additions(Vec::new());
+        assert_eq!(session.mcp_server_additions, None);
+        assert!(!session.dirty());
+
+        session.set_mcp_server_additions(vec!["a".to_string()]);
+        assert_eq!(session.mcp_server_additions(), ["a".to_string()]);
+        assert!(session.dirty());
+
+        session.dirty = false;
+        session.set_mcp_server_additions(vec!["a".to_string()]);
+        assert!(!session.dirty());
+
+        session.set_mcp_server_additions(Vec::new());
+        assert_eq!(session.mcp_server_additions, None);
+        assert!(session.dirty());
+    }
+
+    #[test]
+    fn mcp_server_additions_deserialize_from_the_csv_form() {
+        let session: Session =
+            serde_yaml::from_str("model: ''\nmessages: []\nmcp_server_additions: a,b\n").unwrap();
+        assert_eq!(
+            session.mcp_server_additions(),
+            ["a".to_string(), "b".to_string()]
         );
     }
 

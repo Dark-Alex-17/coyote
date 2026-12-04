@@ -124,6 +124,43 @@ pub(crate) fn expand_enabled_mcp_server_ids(
     ids
 }
 
+/// The agent's declared servers followed by `additions`, each once; just
+/// `all` when the agent declares it.
+fn agent_mcp_servers_with(agent: &Agent, additions: &[String]) -> Option<Vec<String>> {
+    if agent
+        .mcp_server_names()
+        .iter()
+        .any(|entry| entry.trim() == "all")
+    {
+        return Some(vec!["all".to_string()]);
+    }
+    let mut servers: Vec<String> = Vec::new();
+    for entry in agent
+        .mcp_server_names()
+        .iter()
+        .chain(additions)
+        .map(|entry| entry.trim())
+    {
+        if !entry.is_empty() && !servers.iter().any(|s| s == entry) {
+            servers.push(entry.to_string());
+        }
+    }
+    (!servers.is_empty()).then_some(servers)
+}
+
+/// `additions` trimmed, without blanks or `all` and each once, as a
+/// hand-edited session file may hold them otherwise; the user can only add
+/// concrete servers.
+fn normalized_mcp_additions(additions: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for entry in additions.iter().map(|entry| entry.trim()) {
+        if !entry.is_empty() && entry != "all" && !normalized.iter().any(|s| s == entry) {
+            normalized.push(entry.to_string());
+        }
+    }
+    normalized
+}
+
 pub struct AutoContinueConfig {
     pub enabled: bool,
     pub max_continues: usize,
@@ -570,6 +607,10 @@ pub struct RequestContext {
     pub rag: Option<Arc<Rag>>,
     pub rag_key: Option<RagKey>,
     pub agent: Option<Agent>,
+    /// MCP servers the user added with `.mcp enable` to the top-level agent
+    /// while no session is active. Starting a session moves them into the
+    /// session's saved `mcp_server_additions`. Never handed to a spawned child.
+    pub(crate) agent_mcp_additions: Vec<String>,
 
     pub last_message: Option<LastMessage>,
 
@@ -732,6 +773,7 @@ impl RequestContext {
             rag: None,
             rag_key: None,
             agent: None,
+            agent_mcp_additions: Vec::new(),
             last_message: None,
             last_token_usage: None,
             last_cost: None,
@@ -827,6 +869,7 @@ impl RequestContext {
             rag: None,
             rag_key: None,
             agent: None,
+            agent_mcp_additions: Vec::new(),
             last_message: None,
             last_token_usage: None,
             last_cost: None,
@@ -963,6 +1006,7 @@ impl RequestContext {
             rag,
             rag_key,
             agent,
+            agent_mcp_additions: self.agent_mcp_additions.clone(),
             last_message: self.last_message.clone(),
             last_token_usage: self.last_token_usage.clone(),
             last_cost: self.last_cost,
@@ -1039,6 +1083,7 @@ impl RequestContext {
             rag: None,
             rag_key: None,
             agent: None,
+            agent_mcp_additions: Vec::new(),
             last_message: None,
             last_token_usage: None,
             last_cost: None,
@@ -2101,6 +2146,19 @@ impl RequestContext {
     pub fn exit_agent_session(&mut self) -> Result<()> {
         // Between turns the graph agent owns the slot; the leave makes sure.
         self.leave_delegate_turn();
+        // The agent stays engaged, so the servers the user added keep
+        // running until it exits; the session file keeps its own copy. Any
+        // left in memory because MCP support was off when the session was
+        // seated are kept too.
+        if self.agent_accepting_mcp_additions().is_some() && self.session.is_some() {
+            let mut additions = self.stored_mcp_additions();
+            for server in normalized_mcp_additions(&self.agent_mcp_additions) {
+                if !additions.contains(&server) {
+                    additions.push(server);
+                }
+            }
+            self.agent_mcp_additions = additions;
+        }
         self.exit_session()?;
         if let Some(agent) = self.agent.as_mut() {
             agent.exit_session();
@@ -2511,11 +2569,26 @@ impl RequestContext {
         Ok(role)
     }
 
+    /// `base_role_before_mcp_additions` with the user's MCP additions folded
+    /// into `enabled_mcp_servers`.
+    pub(crate) fn base_role(&self, app: &AppConfig) -> Role {
+        let mut role = self.base_role_before_mcp_additions(app);
+        // The session's snapshot and the agent's own list both miss the
+        // servers the user added, and the request offers MCP functions only
+        // for the servers the role enables.
+        if self.agent_accepting_mcp_additions().is_some() {
+            role.set_enabled_mcp_servers(Some(
+                self.agent_effective_mcp_servers().unwrap_or_default(),
+            ));
+        }
+        role
+    }
+
     /// The role a request starts from: the session's, else the agent's, else
     /// the active role, else a default one, with the model and knob overlays
     /// but none of the prompt additions `extract_role` layers on per request.
     /// A new session stores this, so the additions are not sent twice.
-    pub(crate) fn base_role(&self, app: &AppConfig) -> Role {
+    pub(crate) fn base_role_before_mcp_additions(&self, app: &AppConfig) -> Role {
         if let Some(session) = self.session.as_ref() {
             let mut role = session.to_role();
             // A swapped-in delegate answers with its own knobs; they overlay
@@ -2655,10 +2728,7 @@ impl RequestContext {
             prompt_split = Some(split);
         }
 
-        let agent_gate = self
-            .agent
-            .as_ref()
-            .map(|agent| AgentToolGate::new(agent, app));
+        let agent_gate = self.agent_tool_gate(app);
         Ok((
             self.skill_registry
                 .effective_role(&role, &policy, agent_gate.as_ref()),
@@ -2946,6 +3016,42 @@ impl RequestContext {
         false
     }
 
+    /// The agent `.mcp enable` may add servers to: a top-level config agent
+    /// with no chat delegate engaged, in the root context. Graph agents,
+    /// delegates and spawned children keep only the servers they declare.
+    fn agent_accepting_mcp_additions(&self) -> Option<&Agent> {
+        self.agent.as_ref().filter(|agent| {
+            !agent.is_graph() && self.delegate.is_none() && self.self_agent_id.is_none()
+        })
+    }
+
+    /// The servers the user enabled on top of the agent's declaration, from
+    /// the session while one is active, otherwise from memory.
+    fn user_mcp_additions(&self) -> Vec<String> {
+        if self.agent_accepting_mcp_additions().is_none() {
+            return Vec::new();
+        }
+        self.stored_mcp_additions()
+    }
+
+    fn agent_effective_mcp_servers(&self) -> Option<Vec<String>> {
+        let agent = self.agent.as_ref()?;
+        agent_mcp_servers_with(agent, &self.user_mcp_additions())
+    }
+
+    /// The skill gate for the active agent, which also lets through the
+    /// servers the user added when the agent accepts additions.
+    pub(crate) fn agent_tool_gate<'a>(&'a self, app: &'a AppConfig) -> Option<AgentToolGate<'a>> {
+        let agent = self.agent.as_ref()?;
+        let gate = AgentToolGate::new(agent, app);
+        Some(match self.agent_accepting_mcp_additions() {
+            Some(_) => {
+                gate.with_extra_mcp_servers(&self.user_mcp_additions(), self.command_prefix())
+            }
+            None => gate,
+        })
+    }
+
     fn write_layer_label(&self) -> &'static str {
         if self.session.is_some() {
             "session"
@@ -3106,11 +3212,20 @@ impl RequestContext {
             ),
         };
 
-        if self.agent.is_some() {
+        if self.agent.is_some() && self.agent_accepting_mcp_additions().is_none() {
             bail!(
-                "Agent MCP servers are defined by the agent's config ('mcp_servers'); \
-                 edit the agent config with `{}` instead.",
+                "User-enabled MCP servers are only available to a top-level agent; this agent's MCP servers come from its config. \
+                 Edit it with `{}` instead.",
                 self.render_hints(".edit agent-config")
+            );
+        }
+        if enable
+            && name == "all"
+            && let Some(agent) = self.agent_accepting_mcp_additions()
+        {
+            bail!(
+                "MCP servers can only be added to agent '{}' one at a time; 'all' is not accepted.",
+                agent.name()
             );
         }
 
@@ -3121,11 +3236,24 @@ impl RequestContext {
             _ => bail!("No MCP servers are configured. Please configure MCP servers first."),
         };
         let is_alias = self.app.config.mapping_mcp_servers.contains_key(name);
-        if !configured_keys.iter().any(|v| v == name) && !is_alias {
+        // 'all' is never an addition, so disabling it under an agent goes on
+        // to the usual nothing-to-do answer.
+        let agent_all = name == "all" && self.agent_accepting_mcp_additions().is_some();
+        if !configured_keys.iter().any(|v| v == name) && !is_alias && !agent_all {
             bail!(
                 "MCP server '{name}' is not configured. Run `{}` to see what's available",
                 self.render_hints(".list mcp-servers")
             );
+        }
+
+        if self.agent_accepting_mcp_additions().is_some() {
+            for message in self
+                .toggle_agent_mcp_server(enable, name, abort_signal)
+                .await?
+            {
+                println!("{message}");
+            }
+            return Ok(());
         }
 
         let current: Option<Vec<String>> = if let Some(session) = &self.session {
@@ -3207,6 +3335,217 @@ impl RequestContext {
         println!("✓ {verb} MCP server '{name}' ({layer}).");
 
         Ok(())
+    }
+
+    /// `.mcp enable|disable` under a top-level agent: the agent's declared
+    /// servers are fixed, so only the user's additions change. Returns the
+    /// messages to show the user.
+    async fn toggle_agent_mcp_server(
+        &mut self,
+        enable: bool,
+        name: &str,
+        abort_signal: AbortSignal,
+    ) -> Result<Vec<String>> {
+        let Some(agent) = self.agent_accepting_mcp_additions() else {
+            bail!("No top-level agent is active to add MCP servers to.");
+        };
+        if !self.app.config.mcp_server_support {
+            if enable {
+                bail!(
+                    "MCP support is disabled, so MCP server '{name}' cannot be enabled.\n\
+                     To enable it, set 'mcp_server_support: true', then try again."
+                );
+            }
+            return Ok(vec![format!(
+                "MCP support is disabled, so MCP server '{name}' is not running; nothing to do."
+            )]);
+        }
+        let (updated, mut messages) = match self.plan_agent_mcp_toggle(agent, enable, name)? {
+            McpTogglePlan::NoOp(notice) => return Ok(vec![notice]),
+            McpTogglePlan::Apply { updated, notes } => (updated, notes),
+        };
+        let agent_name = agent.name().to_string();
+        let previous = self.stored_mcp_additions();
+        let layer = self.store_mcp_additions(updated);
+
+        let app = Arc::clone(&self.app.config);
+        // `bootstrap_tools` reads the stored additions, so the change is
+        // stored first and undone when the servers fail to start.
+        if let Err(err) = self.bootstrap_tools(app.as_ref(), true, abort_signal).await {
+            self.store_mcp_additions(previous);
+            return Err(err);
+        }
+
+        let verb = if enable { "Enabled" } else { "Disabled" };
+        messages.push(format!(
+            "✓ {verb} MCP server '{name}' for agent '{agent_name}' ({layer})."
+        ));
+        Ok(messages)
+    }
+
+    fn stored_mcp_additions(&self) -> Vec<String> {
+        let stored = match &self.session {
+            Some(session) => session.mcp_server_additions(),
+            None => &self.agent_mcp_additions,
+        };
+        normalized_mcp_additions(stored)
+    }
+
+    /// Returns the label of the layer the additions were written to.
+    fn store_mcp_additions(&mut self, additions: Vec<String>) -> &'static str {
+        match self.session.as_mut() {
+            Some(session) => {
+                session.set_mcp_server_additions(additions);
+                "session"
+            }
+            None => {
+                self.agent_mcp_additions = additions;
+                "agent, in-memory"
+            }
+        }
+    }
+
+    /// Decides a toggle under an agent without changing anything: the notice
+    /// for one that changes nothing, the refusal of one that may not happen,
+    /// or the additions to store with the notes to show first. The caller has
+    /// already checked that `agent` accepts additions.
+    fn plan_agent_mcp_toggle(
+        &self,
+        agent: &Agent,
+        enable: bool,
+        name: &str,
+    ) -> Result<McpTogglePlan> {
+        debug_assert!(self.agent_accepting_mcp_additions().is_some());
+        let agent_name = agent.name();
+        let declared = AgentToolGate::new(agent, &self.app.config).allows_mcp_entry(name);
+        let additions = self.stored_mcp_additions();
+        if enable {
+            if declared {
+                return Ok(McpTogglePlan::NoOp(format!(
+                    "MCP server '{name}' is already enabled (declared by agent '{agent_name}')."
+                )));
+            }
+            if self.mcp_list_covers(&additions, name) {
+                return Ok(McpTogglePlan::NoOp(format!(
+                    "MCP server '{name}' is already enabled."
+                )));
+            }
+            let mut updated = additions;
+            updated.push(name.to_string());
+            return Ok(McpTogglePlan::Apply {
+                updated,
+                notes: Vec::new(),
+            });
+        }
+        if declared {
+            bail!(
+                "MCP server '{name}' comes from the config of agent '{agent_name}' ('mcp_servers'); \
+                 edit it there with `{}` instead.",
+                self.render_hints(".edit agent-config")
+            );
+        }
+        if !additions.iter().any(|s| s == name) && !self.mcp_list_covers(&additions, name) {
+            return Ok(McpTogglePlan::NoOp(format!(
+                "MCP server '{name}' is not enabled; nothing to do."
+            )));
+        }
+        let mut updated = additions;
+        updated.retain(|s| s != name);
+        // An alias among the remaining additions keeps the server running,
+        // so removing this entry alone would change nothing.
+        if self.mcp_list_covers(&updated, name) {
+            bail!(
+                "MCP server '{name}' is enabled via an alias in 'mapping_mcp_servers'. Disable the alias instead."
+            );
+        }
+        let mut notes = Vec::new();
+        if self.skill_mcp_servers().contains(name) {
+            notes.push(format!(
+                "Note: '{name}' is granted by a loaded skill, which will no longer be offered the server."
+            ));
+        }
+        Ok(McpTogglePlan::Apply { updated, notes })
+    }
+
+    /// The additions `session` holds once seated under a top-level agent,
+    /// with the notices to show: the additions the session itself brought,
+    /// and the servers its `enabled_mcp_servers` snapshot names that no
+    /// longer run because the agent's list and the additions decide instead.
+    /// `None` when no top-level agent is active.
+    fn seated_session_mcp_additions(
+        &self,
+        app: &AppConfig,
+        session: &Session,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let agent = self.agent_accepting_mcp_additions()?;
+        // An addition the agent has since declared would otherwise be stuck:
+        // `.mcp disable` refuses declared servers.
+        let gate = AgentToolGate::new(agent, app);
+        let mut brought = normalized_mcp_additions(session.mcp_server_additions());
+        brought.retain(|entry| !gate.allows_mcp_entry(entry));
+        let mut additions = brought.clone();
+        // With MCP support off the in-memory additions cannot start, so they
+        // stay in memory, unmerged.
+        if !app.mcp_server_support {
+            return Some((additions, Vec::new()));
+        }
+        for server in normalized_mcp_additions(&self.agent_mcp_additions) {
+            if !self.mcp_list_covers(&additions, &server) && !gate.allows_mcp_entry(&server) {
+                additions.push(server);
+            }
+        }
+
+        let mut notices = Vec::new();
+        if !brought.is_empty() {
+            notices.push(format!(
+                "MCP servers enabled for this session in addition to agent '{}': {}. Run `{}` to remove one.",
+                gate.agent_name(),
+                brought.join(", "),
+                self.render_hints(".mcp disable <server>")
+            ));
+        }
+        let snapshot = session.enabled_mcp_servers().unwrap_or_default();
+        let dropped = normalized_mcp_additions(&snapshot)
+            .into_iter()
+            .filter(|entry| {
+                !gate.allows_mcp_entry(entry) && !self.mcp_list_covers(&additions, entry)
+            })
+            .collect::<Vec<_>>();
+        if !dropped.is_empty() {
+            notices.push(format!(
+                "This session's 'enabled_mcp_servers' names MCP servers agent '{}' does not use: {}. Run `{}` to add one for this session.",
+                gate.agent_name(),
+                dropped.join(", "),
+                self.render_hints(".mcp enable <server>")
+            ));
+        }
+        Some((additions, notices))
+    }
+
+    /// The warning for seating `session` while MCP support is off, naming the
+    /// servers added for the agent that stay in memory; `None` when neither
+    /// the session nor memory names an MCP server.
+    fn mcp_support_off_session_warning(&self, session: &Session) -> Option<String> {
+        let in_memory = normalized_mcp_additions(&self.agent_mcp_additions);
+        if session.enabled_mcp_servers().is_none()
+            && session.mcp_server_additions().is_empty()
+            && in_memory.is_empty()
+        {
+            return None;
+        }
+        let mut warning = "This session uses MCP servers, but MCP support is disabled.\n\
+                           To enable it, exit the session and set 'mcp_server_support: true', then try again."
+            .to_string();
+        if let Some(agent) = self.agent_accepting_mcp_additions()
+            && !in_memory.is_empty()
+        {
+            warning.push_str(&format!(
+                "\nThe MCP servers added for agent '{}' ({}) stay in memory and are not added to this session.",
+                agent.name(),
+                in_memory.join(", ")
+            ));
+        }
+        Some(warning)
     }
 
     pub fn set_save_session_on_session(&mut self, value: Option<bool>) -> bool {
@@ -4838,7 +5177,9 @@ impl RequestContext {
             return None;
         }
 
-        let enabled: Option<Vec<String>> = if let Some(session) = &self.session {
+        let enabled: Option<Vec<String>> = if self.agent_accepting_mcp_additions().is_some() {
+            self.agent_effective_mcp_servers()
+        } else if let Some(session) = &self.session {
             session.enabled_mcp_servers()
         } else if let Some(role) = &self.role {
             role.enabled_mcp_servers()
@@ -5372,6 +5713,24 @@ impl RequestContext {
                 self.refresh_tool_scope(abort_signal.clone()).await?;
             }
             "enabled_mcp_servers" => {
+                if self.agent_accepting_mcp_additions().is_some() {
+                    bail!(
+                        "Under an agent, add or remove MCP servers for now with `{}` or `{}`; \
+                         the agent's own servers come from its config, edit it with `{}`.",
+                        self.render_hints(".mcp enable"),
+                        self.render_hints(".mcp disable"),
+                        self.render_hints(".edit agent-config")
+                    );
+                }
+                if self.session.is_none()
+                    && let Some(agent) = &self.agent
+                {
+                    bail!(
+                        "The MCP servers of agent '{}' come from its config; edit them with `{}` instead.",
+                        agent.name(),
+                        self.render_hints(".edit agent-config")
+                    );
+                }
                 let raw: Option<String> = super::parse_value(value)?;
                 let parsed: Option<Vec<String>> = raw.map(|s| super::csv_to_vec(&s));
                 if let Some(servers) = parsed.as_ref() {
@@ -5426,7 +5785,20 @@ impl RequestContext {
                         self.render_hints(".list mcp-servers")
                     );
                 }
-                let enabled: Option<Vec<String>> = if let Some(session) = &self.session {
+                if let Some(agent) = self.agent_accepting_mcp_additions()
+                    && AgentToolGate::new(agent, &self.app.config).allows_mcp_entry(server)
+                {
+                    bail!(
+                        "MCP server '{server}' and its tool filters come from the config of agent '{}'; \
+                         edit them there with `{}` instead.",
+                        agent.name(),
+                        self.render_hints(".edit agent-config")
+                    );
+                }
+                let enabled: Option<Vec<String>> = if self.agent_accepting_mcp_additions().is_some()
+                {
+                    Some(self.user_mcp_additions())
+                } else if let Some(session) = &self.session {
                     session.enabled_mcp_servers()
                 } else if let Some(role) = &self.role {
                     role.enabled_mcp_servers()
@@ -5507,6 +5879,15 @@ impl RequestContext {
                 if self.agent.as_ref().is_some_and(|a| a.is_graph()) {
                     bail!(
                         "Graph agents define MCP tool filters per-node via 'mcp_tools:' in graph.yaml"
+                    );
+                }
+                if let Some(agent) = self.agent_accepting_mcp_additions() {
+                    bail!(
+                        "The MCP servers of agent '{}' and their tool filters come from its config; \
+                         edit them with `{}` instead. For a server you added, use `{}`.",
+                        agent.name(),
+                        self.render_hints(".edit agent-config"),
+                        self.render_hints(".set mcp_tools.<server>")
                     );
                 }
                 if !self.set_mcp_tools_on_role_like(None) {
@@ -5927,6 +6308,37 @@ impl RequestContext {
         } else if cmd == ".mcp"
             && (args.first() == Some(&"enable") || args.first() == Some(&"disable"))
             && args.len() == 2
+            && self.agent.is_some()
+        {
+            let candidates: Vec<String> = match self.agent_accepting_mcp_additions() {
+                Some(agent) if args.first() == Some(&"enable") => {
+                    let mut candidates: Vec<String> = vec![];
+                    if let Some(mcp_config) = &self.app.mcp_config {
+                        candidates.extend(mcp_config.mcp_servers.keys().cloned());
+                    }
+                    candidates.extend(self.app.config.mapping_mcp_servers.keys().cloned());
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    candidates.retain(|v| {
+                        matches!(
+                            self.plan_agent_mcp_toggle(agent, true, v),
+                            Ok(McpTogglePlan::Apply { .. })
+                        )
+                    });
+
+                    candidates
+                }
+                Some(_) => {
+                    let mut candidates = self.user_mcp_additions();
+                    candidates.sort_unstable();
+                    candidates
+                }
+                None => vec![],
+            };
+            values = super::map_completion_values(candidates);
+        } else if cmd == ".mcp"
+            && (args.first() == Some(&"enable") || args.first() == Some(&"disable"))
+            && args.len() == 2
         {
             let current = if let Some(session) = &self.session {
                 session.enabled_mcp_servers()
@@ -6233,29 +6645,29 @@ impl RequestContext {
     }
 
     pub(crate) fn skill_mcp_servers(&self) -> BTreeSet<String> {
-        let agent_gate = self
-            .agent
-            .as_ref()
-            .map(|agent| AgentToolGate::new(agent, &self.app.config));
+        let agent_gate = self.agent_tool_gate(&self.app.config);
         self.skill_registry.loaded_mcp_servers(agent_gate.as_ref())
     }
 
-    /// A server the user enabled on the session stays usable even when the
-    /// agent does not declare it; anything else (in practice a skill grant) is refused.
+    /// A server the user added to a top-level agent, on the session or in
+    /// memory, stays usable even when the agent does not declare it, as does
+    /// one the session enables under any other agent; anything else (in
+    /// practice a skill grant) is refused.
     pub(crate) fn mcp_server_refusal(&self, server: &str) -> Option<String> {
-        let agent = self.agent.as_ref()?;
-        if AgentToolGate::new(agent, &self.app.config).allows_mcp_server(server) {
+        let gate = self.agent_tool_gate(&self.app.config)?;
+        if gate.allows_mcp_server(server) {
             return None;
         }
-        if let Some(list) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.enabled_mcp_servers())
+        if self.agent_accepting_mcp_additions().is_none()
+            && let Some(list) = self
+                .session
+                .as_ref()
+                .and_then(|session| session.enabled_mcp_servers())
             && (list.iter().any(|item| item.trim() == "all") || self.mcp_list_covers(&list, server))
         {
             return None;
         }
-        Some(undeclared_mcp_server_error(server, agent.name()))
+        Some(undeclared_mcp_server_error(server, gate.agent_name()))
     }
 
     pub fn mcp_prompt_completion(&self, args: &[&str]) -> McpPromptCompletion {
@@ -6494,6 +6906,8 @@ impl RequestContext {
             // the graph agent's.
             if delegate_swapped_in && let Some(agent) = &self.agent {
                 agent_mcps(agent)
+            } else if self.agent_accepting_mcp_additions().is_some() {
+                self.agent_effective_mcp_servers()
             } else if let Some(session) = &self.session {
                 session.enabled_mcp_servers()
             } else if let Some(agent) = &self.agent {
@@ -6629,20 +7043,20 @@ impl RequestContext {
             }
         }
         let mut new_session = false;
+        let mut mcp_notices = Vec::new();
         if let Some(session) = session.as_mut() {
+            if let Some((additions, notices)) = self.seated_session_mcp_additions(app, session) {
+                session.seat_mcp_server_additions(additions);
+                mcp_notices = notices;
+            }
             let mcp_servers = if app.mcp_server_support {
-                session.enabled_mcp_servers()
+                match self.agent_accepting_mcp_additions() {
+                    Some(agent) => agent_mcp_servers_with(agent, session.mcp_server_additions()),
+                    None => session.enabled_mcp_servers(),
+                }
             } else {
-                if session.enabled_mcp_servers().is_some() {
-                    eprintln!(
-                        "{}",
-                        formatdoc!(
-                            "
-                            This session uses MCP servers, but MCP support is disabled.
-                            To enable it, exit the session and set 'mcp_server_support: true', then try again
-                            "
-                        )
-                    );
+                if let Some(warning) = self.mcp_support_off_session_warning(session) {
+                    eprintln!("{warning}");
                 }
                 None
             };
@@ -6693,6 +7107,14 @@ impl RequestContext {
             }
         }
         self.session = session;
+        // The session holds the user's additions from here on; with MCP
+        // support off they were not merged into it and stay in memory.
+        if app.mcp_server_support {
+            self.agent_mcp_additions.clear();
+        }
+        for notice in mcp_notices {
+            eprintln!("{notice}");
+        }
         // A process root resolved while sessionless would keep filing this
         // session's children under `_proc/`; the session resolves its own
         // uid root on the next spawn.
@@ -6849,6 +7271,10 @@ impl RequestContext {
         // the reset; both are true in production, where only a top-level
         // context reaches `use_agent` (spawned children call `Agent::init`).
         let interactive = self.self_agent_id.is_none();
+        // Taken before any rebuild so leftover additions cannot reach the
+        // incoming agent's scope through a loaded skill, and restored if
+        // engaging fails. `exit_agent` normally clears them already.
+        let previous_mcp_additions = std::mem::take(&mut self.agent_mcp_additions);
         if let Some(block) = agent.graph_session()
             && let Some(delegate_name) = block.chat.agent.as_deref()
             && let Err(e) = self
@@ -6865,6 +7291,7 @@ impl RequestContext {
         {
             self.delegate = None;
             self.tool_scope = pre_engage;
+            self.agent_mcp_additions = previous_mcp_additions;
             return Err(e);
         }
 
@@ -6874,6 +7301,7 @@ impl RequestContext {
         {
             self.delegate = None;
             self.tool_scope = pre_engage;
+            self.agent_mcp_additions = previous_mcp_additions;
             return Err(e);
         }
 
@@ -7119,6 +7547,7 @@ impl RequestContext {
         // agent's children down just below.
         self.top_level_agent_finished(None, None);
         if self.agent.take().is_some() {
+            self.agent_mcp_additions.clear();
             if let Some(supervisor) = self.supervisor.clone() {
                 supervisor.read().cancel_recursive();
             }
@@ -7303,9 +7732,8 @@ impl RequestContext {
         }
 
         let warnings = self
-            .agent
-            .as_ref()
-            .map(|agent| AgentToolGate::new(agent, &self.app.config).warnings(&skill))
+            .agent_tool_gate(&self.app.config)
+            .map(|gate| gate.warnings(&skill))
             .unwrap_or_default();
         self.skill_registry.insert(skill)?;
         if let Err(e) = self.refresh_tool_scope(abort_signal).await {
@@ -7420,9 +7848,8 @@ impl RequestContext {
         if !start_mcp_servers || !app.mcp_server_support {
             return None;
         }
-        if let Some(agent) = self.agent.as_ref() {
-            return (!agent.mcp_server_names().is_empty())
-                .then(|| agent.mcp_server_names().to_vec());
+        if self.agent.is_some() {
+            return self.agent_effective_mcp_servers();
         }
         if let Some(session) = self.session.as_ref() {
             return session.enabled_mcp_servers();
@@ -8089,6 +8516,18 @@ fn file_is_under(file: &Path, dir: &Path) -> bool {
 struct AgentDataDeleteCandidates {
     offered: Vec<String>,
     in_use: Vec<String>,
+}
+
+/// What `.mcp enable|disable` under a top-level agent would do.
+#[derive(Debug, PartialEq, Eq)]
+enum McpTogglePlan {
+    /// Nothing changes; the notice to show.
+    NoOp(String),
+    /// The additions to store, with the notes shown before the result.
+    Apply {
+        updated: Vec<String>,
+        notes: Vec<String>,
+    },
 }
 
 fn shadow_warning(scope: SessionScope, resolved_scope: SessionScope, name: &str) -> String {
@@ -11106,13 +11545,7 @@ mod tests {
 
     /// `None` runs without an agent.
     fn skill_mcp_ctx(agent_servers: Option<&[&str]>) -> (RequestContext, Option<String>) {
-        let skill_file = paths::skill_file("grants-mcp");
-        create_dir_all(skill_file.parent().unwrap()).unwrap();
-        write(
-            &skill_file,
-            "---\ndescription: D\nenabled_mcp_servers: skillsrv\n---\nUse the server.\n",
-        )
-        .unwrap();
+        write_grants_mcp_skill();
 
         let mut ctx = create_test_ctx();
         ctx.model = fc_model("agent-model");
@@ -11142,6 +11575,16 @@ mod tests {
         (ctx, agent_name)
     }
 
+    fn write_grants_mcp_skill() {
+        let skill_file = paths::skill_file("grants-mcp");
+        create_dir_all(skill_file.parent().unwrap()).unwrap();
+        write(
+            &skill_file,
+            "---\ndescription: D\nenabled_mcp_servers: skillsrv\n---\nUse the server.\n",
+        )
+        .unwrap();
+    }
+
     fn load_grants_mcp(ctx: &mut RequestContext) -> serde_json::Value {
         let result = run_async(skill::handle_skill_tool(
             ctx,
@@ -11168,7 +11611,7 @@ mod tests {
         let result = load_grants_mcp(&mut ctx);
 
         let warning = format!(
-            "Skill 'grants-mcp' grants MCP server 'skillsrv', but it is not enabled for agent '{agent_name}' and will not be offered. To use it with this skill, add skillsrv to {agent_name}'s mcp_servers in the agent definition."
+            "Skill 'grants-mcp' grants MCP server 'skillsrv', but it is not enabled for agent '{agent_name}' and will not be offered. To use it with this skill, add skillsrv to {agent_name}'s mcp_servers in the agent definition, or the user can run `.mcp enable skillsrv` to add it for now."
         );
         assert_eq!(result["warnings"], json!([warning]), "{result}");
         let logged = crate::testing::warn_snapshot();
@@ -11240,7 +11683,7 @@ mod tests {
         run_async(ctx.load_skill_repl("grants-mcp", utils::create_abort_signal())).unwrap();
 
         let warning = format!(
-            "Skill 'grants-mcp' grants MCP server 'skillsrv', but it is not enabled for agent '{agent_name}' and will not be offered. To use it with this skill, add skillsrv to {agent_name}'s mcp_servers in the agent definition."
+            "Skill 'grants-mcp' grants MCP server 'skillsrv', but it is not enabled for agent '{agent_name}' and will not be offered. To use it with this skill, add skillsrv to {agent_name}'s mcp_servers in the agent definition, or the user can run `.mcp enable skillsrv` to add it for now."
         );
         let logged = crate::testing::warn_snapshot();
         assert!(logged.contains(&warning), "{logged:?}");
@@ -11249,12 +11692,13 @@ mod tests {
 
     #[test]
     #[serial]
-    fn mcp_server_refusal_honours_only_the_servers_the_session_enables() {
+    fn mcp_server_refusal_honours_only_the_servers_the_session_adds() {
         let _guard = HelperConfigDirGuard::new();
         let (mut ctx, agent_name) = skill_mcp_ctx(Some(&[]));
         let agent_name = agent_name.unwrap();
         let mut session = Session::default();
-        session.set_enabled_mcp_servers(Some(vec!["skillsrv".to_string()]));
+        session.set_enabled_mcp_servers(Some(vec!["othersrv".to_string()]));
+        session.set_mcp_server_additions(vec!["skillsrv".to_string()]);
         ctx.session = Some(session);
 
         assert_eq!(ctx.mcp_server_refusal("skillsrv"), None);
@@ -11264,6 +11708,1615 @@ mod tests {
                 "MCP server 'othersrv' is not enabled for agent '{agent_name}'. To use it, add othersrv to {agent_name}'s mcp_servers in the agent definition."
             ))
         );
+    }
+
+    const TOGGLE_AGENT: &str = "mcp_toggle_agent";
+
+    /// The server halves of stubbed connections; each must outlive the
+    /// connection the context holds to it.
+    type StubServers = Vec<RunningService<RoleServer, FixtureServer>>;
+
+    fn toggle_agent(declared: &[&str]) -> Agent {
+        let mut agent = Agent::test_new(AgentConfig {
+            name: TOGGLE_AGENT.into(),
+            mcp_servers: declared.iter().map(|server| server.to_string()).collect(),
+            ..Default::default()
+        });
+        // Resuming a session resolves the saved model id, which the bare test agent lacks.
+        agent.set_model(Model::from_config("test-seeded", &[ModelData::new("plain")]).remove(0));
+        agent
+    }
+
+    /// A sessionless context under a hand-built agent declaring `declared`,
+    /// with `configured` in the MCP config.
+    fn agent_mcp_toggle_ctx(declared: &[&str], configured: &[&str]) -> RequestContext {
+        let mut ctx = RequestContext::new(mcp_app_state(configured), WorkingMode::Cmd);
+        ctx.agent = Some(toggle_agent(declared));
+        ctx
+    }
+
+    /// One stubbed connection per configured MCP server covers every server
+    /// a rebuild could start.
+    fn stub_budget(ctx: &RequestContext) -> usize {
+        let budget = ctx
+            .app
+            .mcp_config
+            .as_ref()
+            .map_or(0, |config| config.mcp_servers.len());
+        assert!(
+            budget > 0,
+            "the toggle fixture configures no MCP servers to stub"
+        );
+        budget
+    }
+
+    /// Runs `f` with `budget` stubbed connections queued, so nothing is
+    /// spawned for real.
+    fn with_stub_spawns<T>(
+        servers: &mut StubServers,
+        budget: usize,
+        f: impl Future<Output = T>,
+    ) -> T {
+        run_async(async {
+            let mut stubs = vec![];
+            for _ in 0..budget {
+                let (handle, server) = stub_mcp_connection().await;
+                servers.push(server);
+                stubs.push(StubSpawnsGuard::push(Ok(handle)));
+            }
+            f.await
+        })
+    }
+
+    fn toggle_mcp(
+        ctx: &mut RequestContext,
+        servers: &mut StubServers,
+        action: &str,
+        name: &str,
+    ) -> Result<()> {
+        let budget = stub_budget(ctx);
+        with_stub_spawns(
+            servers,
+            budget,
+            ctx.toggle_mcp_server(action, name, utils::create_abort_signal()),
+        )
+    }
+
+    fn use_session_with_stubs(ctx: &mut RequestContext, servers: &mut StubServers, name: &str) {
+        let app = ctx.app.config.clone();
+        let budget = stub_budget(ctx);
+        with_stub_spawns(
+            servers,
+            budget,
+            ctx.use_session(&app, Some(name), utils::create_abort_signal()),
+        )
+        .unwrap();
+    }
+
+    fn bootstrap_mcp_servers(ctx: &RequestContext) -> Option<Vec<String>> {
+        ctx.enabled_mcp_servers_for_current_scope(&ctx.app.config, true)
+    }
+
+    fn running_mcp_servers(ctx: &RequestContext) -> BTreeSet<String> {
+        server_keys(&ctx.tool_scope.mcp_runtime)
+    }
+
+    fn string_set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_enable_and_disable_under_a_sessionless_agent_stay_in_memory() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+        assert_eq!(
+            ctx.agent.as_ref().unwrap().mcp_server_names(),
+            strings(&["declsrv"])
+        );
+        assert_eq!(
+            bootstrap_mcp_servers(&ctx),
+            Some(strings(&["declsrv", "othersrv"]))
+        );
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "othersrv"])
+        );
+        assert!(ctx.session.is_none());
+        assert!(!paths::agent_data_dir(TOGGLE_AGENT).exists());
+        assert!(!ctx.sessions_dir_for(SessionScope::Global).exists());
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
+
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert_eq!(bootstrap_mcp_servers(&ctx), Some(strings(&["declsrv"])));
+        assert_eq!(running_mcp_servers(&ctx), string_set(&["declsrv"]));
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_refuses_a_server_the_agent_declares_and_enable_is_a_no_op() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        ctx.update_app_config(|app| {
+            app.mapping_mcp_servers = IndexMap::from([("decl".to_string(), "declsrv".to_string())]);
+        });
+
+        for name in ["declsrv", "decl"] {
+            let err = toggle_mcp(&mut ctx, &mut servers, "disable", name).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!(
+                    "MCP server '{name}' comes from the config of agent '{TOGGLE_AGENT}'"
+                )),
+                "{err}"
+            );
+            let agent = ctx.agent.as_ref().unwrap();
+            assert_eq!(
+                ctx.plan_agent_mcp_toggle(agent, true, name).unwrap(),
+                McpTogglePlan::NoOp(format!(
+                    "MCP server '{name}' is already enabled (declared by agent '{TOGGLE_AGENT}')."
+                ))
+            );
+            toggle_mcp(&mut ctx, &mut servers, "enable", name).unwrap();
+        }
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(running_mcp_servers(&ctx).is_empty());
+
+        let mut open = agent_mcp_toggle_ctx(&["all"], &["declsrv", "othersrv"]);
+        let err = toggle_mcp(&mut open, &mut servers, "disable", "othersrv").unwrap_err();
+        assert!(err.to_string().contains("comes from the config"), "{err}");
+        toggle_mcp(&mut open, &mut servers, "enable", "othersrv").unwrap();
+        assert!(open.agent_mcp_additions.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn enabling_a_declared_server_leaves_the_session_additions_unchanged() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        let mut session = Session::default();
+        session.set_mcp_server_additions(strings(&["othersrv"]));
+        ctx.session = Some(session);
+
+        let agent = ctx.agent.as_ref().unwrap();
+        assert_eq!(
+            ctx.plan_agent_mcp_toggle(agent, true, "declsrv").unwrap(),
+            McpTogglePlan::NoOp(format!(
+                "MCP server 'declsrv' is already enabled (declared by agent '{TOGGLE_AGENT}')."
+            ))
+        );
+        toggle_mcp(&mut ctx, &mut servers, "enable", "declsrv").unwrap();
+
+        assert_eq!(
+            ctx.session.as_ref().unwrap().mcp_server_additions(),
+            strings(&["othersrv"])
+        );
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(running_mcp_servers(&ctx).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn an_all_addition_never_opens_the_agent_gate() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+
+        let err = toggle_mcp(&mut ctx, &mut servers, "enable", "all").unwrap_err();
+        assert!(err.to_string().contains("'all' is not accepted"), "{err}");
+        assert!(ctx.agent_mcp_additions.is_empty());
+
+        let assert_gate_denies_othersrv = |ctx: &RequestContext| {
+            let gate = ctx.agent_tool_gate(&ctx.app.config).unwrap();
+            assert!(gate.allows_mcp_server("declsrv"));
+            assert!(!gate.allows_mcp_server("othersrv"));
+            assert!(ctx.mcp_server_refusal("othersrv").is_some());
+            assert_eq!(bootstrap_mcp_servers(ctx), Some(strings(&["declsrv"])));
+        };
+        ctx.agent_mcp_additions = strings(&["all"]);
+        assert_gate_denies_othersrv(&ctx);
+
+        ctx.agent_mcp_additions.clear();
+        let mut session = Session::default();
+        session.set_mcp_server_additions(strings(&["all"]));
+        ctx.session = Some(session);
+        assert_gate_denies_othersrv(&ctx);
+    }
+
+    /// Unknown names and `all` are rejected first; for a configured name the
+    /// support check comes before the declared or already-added outcome.
+    #[test]
+    #[serial]
+    fn mcp_enable_under_an_agent_is_refused_while_mcp_support_is_off() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv", "thirdsrv"]);
+        ctx.agent_mcp_additions = strings(&["thirdsrv"]);
+        ctx.update_app_config(|app| app.mcp_server_support = false);
+
+        for name in ["othersrv", "declsrv", "thirdsrv"] {
+            let err = toggle_mcp(&mut ctx, &mut servers, "enable", name).unwrap_err();
+            assert!(
+                err.to_string().contains("MCP support is disabled"),
+                "{name}: {err}"
+            );
+        }
+        assert_eq!(ctx.agent_mcp_additions, strings(&["thirdsrv"]));
+
+        let err = toggle_mcp(&mut ctx, &mut servers, "enable", "nosuchsrv").unwrap_err();
+        assert!(err.to_string().contains("is not configured"), "{err}");
+        let err = toggle_mcp(&mut ctx, &mut servers, "enable", "all").unwrap_err();
+        assert!(err.to_string().contains("'all' is not accepted"), "{err}");
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_enable_is_refused_under_a_graph_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_mcp_toggle_graph");
+        write_graph_agent(&agent_name, "");
+        let mut ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+
+        for action in ["enable", "disable"] {
+            let err =
+                run_async(ctx.toggle_mcp_server(action, "othersrv", utils::create_abort_signal()))
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                err.starts_with("User-enabled MCP servers are only available to a top-level agent"),
+                "{err}"
+            );
+            assert!(
+                err.ends_with(&format!(
+                    "Edit it with `{}` instead.",
+                    ctx.render_hints(".edit agent-config")
+                )),
+                "{err}"
+            );
+        }
+        assert!(ctx.agent_mcp_additions.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_additions_under_an_agent_session_survive_save_and_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-adds");
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert_eq!(
+            ctx.session.as_ref().unwrap().mcp_server_additions(),
+            strings(&["othersrv"])
+        );
+        ctx.save_session(None, None).unwrap();
+        ctx.session = None;
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-adds");
+
+        assert_eq!(ctx.user_mcp_additions(), strings(&["othersrv"]));
+        assert_eq!(
+            bootstrap_mcp_servers(&ctx),
+            Some(strings(&["declsrv", "othersrv"]))
+        );
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "othersrv"])
+        );
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
+
+        assert!(
+            ctx.session
+                .as_ref()
+                .unwrap()
+                .mcp_server_additions()
+                .is_empty()
+        );
+        assert_eq!(running_mcp_servers(&ctx), string_set(&["declsrv"]));
+    }
+
+    #[test]
+    #[serial]
+    fn a_resumed_session_starts_the_agents_current_servers_plus_its_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx =
+            agent_mcp_toggle_ctx(&["declsrv", "dropsrv"], &["declsrv", "dropsrv", "othersrv"]);
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-shrink");
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "dropsrv", "othersrv"])
+        );
+        ctx.save_session(None, None).unwrap();
+        ctx.session = None;
+
+        ctx.agent = Some(toggle_agent(&["declsrv"]));
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-shrink");
+
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "othersrv"])
+        );
+        assert_eq!(
+            bootstrap_mcp_servers(&ctx),
+            Some(strings(&["declsrv", "othersrv"]))
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_session_saved_without_mcp_server_additions_loads_with_none() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        write_session_file(
+            &ctx,
+            "old-format",
+            SessionScope::Global,
+            "enabled_mcp_servers:\n- declsrv\n- othersrv\nmessages: []\n",
+        );
+
+        use_session_with_stubs(&mut ctx, &mut servers, "old-format");
+
+        assert!(
+            ctx.session
+                .as_ref()
+                .unwrap()
+                .mcp_server_additions()
+                .is_empty()
+        );
+        assert_eq!(bootstrap_mcp_servers(&ctx), Some(strings(&["declsrv"])));
+        assert_eq!(running_mcp_servers(&ctx), string_set(&["declsrv"]));
+    }
+
+    #[test]
+    #[serial]
+    fn exit_session_keeps_the_mcp_additions_in_memory_until_disabled() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-exit");
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+
+        ctx.exit_agent_session().unwrap();
+        let app = ctx.app.config.clone();
+        with_stub_spawns(
+            &mut servers,
+            stub_budget(&ctx),
+            ctx.bootstrap_tools(&app, true, utils::create_abort_signal()),
+        )
+        .unwrap();
+
+        assert!(ctx.session.is_none());
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+        assert_eq!(ctx.mcp_server_refusal("othersrv"), None);
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "othersrv"])
+        );
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
+
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(ctx.mcp_server_refusal("othersrv").is_some());
+        assert_eq!(running_mcp_servers(&ctx), string_set(&["declsrv"]));
+    }
+
+    #[test]
+    #[serial]
+    fn in_memory_mcp_additions_carry_into_a_session_started_afterwards() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-carry");
+
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert_eq!(
+            ctx.session.as_ref().unwrap().enabled_mcp_servers(),
+            Some(strings(&["declsrv"]))
+        );
+        assert_eq!(
+            ctx.session.as_ref().unwrap().mcp_server_additions(),
+            strings(&["othersrv"])
+        );
+        assert_eq!(ctx.user_mcp_additions(), strings(&["othersrv"]));
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "othersrv"])
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn exit_agent_drops_the_in_memory_mcp_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&[], &["othersrv"]);
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        let app = ctx.app.config.clone();
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+
+        ctx.exit_agent(&app).unwrap();
+
+        assert!(ctx.agent_mcp_additions.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn bootstrap_and_refresh_start_the_agent_servers_plus_the_session_additions_once() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx =
+            agent_mcp_toggle_ctx(&["declsrv", "newsrv"], &["declsrv", "newsrv", "othersrv"]);
+        let mut session = Session::default();
+        session.set_enabled_mcp_servers(Some(strings(&["declsrv", "stalesrv"])));
+        session.set_mcp_server_additions(strings(&["declsrv", "othersrv"]));
+        ctx.session = Some(session);
+
+        let union = strings(&["declsrv", "newsrv", "othersrv"]);
+        assert_eq!(bootstrap_mcp_servers(&ctx), Some(union.clone()));
+
+        let mut servers = StubServers::new();
+        with_stub_spawns(
+            &mut servers,
+            stub_budget(&ctx),
+            ctx.refresh_tool_scope(utils::create_abort_signal()),
+        )
+        .unwrap();
+        let expected: BTreeSet<String> = union.into_iter().collect();
+        assert_eq!(running_mcp_servers(&ctx), expected);
+
+        let app = ctx.app.config.clone();
+        run_async(ctx.bootstrap_tools(&app, true, utils::create_abort_signal())).unwrap();
+        assert_eq!(running_mcp_servers(&ctx), expected);
+    }
+
+    #[test]
+    #[serial]
+    fn a_skill_loaded_after_mcp_enable_gets_the_server_until_mcp_disable() {
+        let _guard = HelperConfigDirGuard::new();
+        write_grants_mcp_skill();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&[], &["skillsrv"]);
+        ctx.model = fc_model("agent-model");
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "skillsrv").unwrap();
+        assert!(ctx.tool_scope.mcp_runtime.servers.contains_key("skillsrv"));
+
+        let result = load_grants_mcp(&mut ctx);
+
+        assert!(result.get("warnings").is_none(), "{result}");
+        assert!(ctx.skill_mcp_servers().contains("skillsrv"));
+        assert_eq!(ctx.mcp_server_refusal("skillsrv"), None);
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "skillsrv").unwrap();
+
+        assert!(ctx.tool_scope.mcp_runtime.servers.is_empty());
+        assert!(ctx.skill_mcp_servers().is_empty());
+        ctx.skill_registry.unload("grants-mcp").unwrap();
+        let result = load_grants_mcp(&mut ctx);
+        assert_eq!(
+            result["warnings"],
+            json!([crate::config::mcp_not_enabled_warning(
+                "grants-mcp",
+                "skillsrv",
+                TOGGLE_AGENT,
+                Some(ctx.command_prefix())
+            )]),
+            "{result}"
+        );
+        assert!(ctx.mcp_server_refusal("skillsrv").is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn switching_agents_drops_the_previous_agents_mcp_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        write_grants_mcp_skill();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&[], &["skillsrv"]);
+        ctx.model = fc_model("agent-model");
+        toggle_mcp(&mut ctx, &mut servers, "enable", "skillsrv").unwrap();
+        let result = load_grants_mcp(&mut ctx);
+        assert!(result.get("warnings").is_none(), "{result}");
+        assert!(running_mcp_servers(&ctx).contains("skillsrv"));
+
+        let next = unique_name("test_mcp_next_agent");
+        let agent_dir = paths::agent_data_dir(&next);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {next}\ninstructions: hi\n"),
+        )
+        .unwrap();
+        let app = ctx.app.config.clone();
+        ctx.exit_agent(&app).unwrap();
+        with_stub_spawns(
+            &mut servers,
+            stub_budget(&ctx),
+            ctx.use_agent(&app, &next, None, utils::create_abort_signal()),
+        )
+        .unwrap();
+        // `use_agent` builds its scope before the incoming agent is seated, so
+        // its gate first applies on the next refresh.
+        with_stub_spawns(
+            &mut servers,
+            stub_budget(&ctx),
+            ctx.refresh_tool_scope(utils::create_abort_signal()),
+        )
+        .unwrap();
+
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert_eq!(bootstrap_mcp_servers(&ctx), None);
+        assert!(!running_mcp_servers(&ctx).contains("skillsrv"));
+        assert!(!ctx.skill_mcp_servers().contains("skillsrv"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_spawned_child_ignores_the_parents_and_its_sessions_mcp_additions() {
+        let mut parent = agent_mcp_toggle_ctx(&[], &["othersrv"]);
+        parent.agent_mcp_additions = strings(&["othersrv"]);
+
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&parent.app),
+            &parent,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+
+        assert!(child.agent_mcp_additions.is_empty());
+
+        child.agent = Some(toggle_agent(&[]));
+        let mut session = Session::default();
+        session.set_mcp_server_additions(strings(&["othersrv"]));
+        child.session = Some(session);
+
+        assert!(child.user_mcp_additions().is_empty());
+        assert_eq!(child.agent_effective_mcp_servers(), None);
+        assert!(
+            !child
+                .agent_tool_gate(&child.app.config)
+                .unwrap()
+                .allows_mcp_server("othersrv")
+        );
+        assert!(child.mcp_server_refusal("othersrv").is_some());
+
+        let mut servers = StubServers::new();
+        for action in ["enable", "disable"] {
+            let err = toggle_mcp(&mut child, &mut servers, action, "othersrv").unwrap_err();
+            assert!(
+                err.to_string().starts_with(
+                    "User-enabled MCP servers are only available to a top-level agent"
+                ),
+                "{err}"
+            );
+        }
+        assert!(child.agent_mcp_additions.is_empty());
+        assert_eq!(
+            child.session.as_ref().unwrap().mcp_server_additions(),
+            strings(&["othersrv"])
+        );
+        assert!(running_mcp_servers(&child).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_completion_under_an_agent_offers_undeclared_servers_and_the_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = agent_mcp_toggle_ctx(
+            &["declsrv"],
+            &["declsrv", "othersrv", "thirdsrv", "fourthsrv"],
+        );
+        ctx.agent_mcp_additions = strings(&["thirdsrv", "othersrv", "thirdsrv"]);
+        let offered = |ctx: &RequestContext, action: &str| -> Vec<String> {
+            ctx.repl_complete(".mcp", &[action, ""], "")
+                .into_iter()
+                .map(|(value, _, _)| value)
+                .collect()
+        };
+
+        assert_eq!(offered(&ctx, "enable"), strings(&["fourthsrv"]));
+        assert_eq!(offered(&ctx, "disable"), strings(&["othersrv", "thirdsrv"]));
+    }
+
+    /// A repeated `.mcp enable` adds the server once, and the
+    /// session file carries it in its own `mcp_server_additions` field.
+    #[test]
+    #[serial]
+    fn repeated_agent_mcp_enable_adds_once_and_persists_the_new_field() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+
+        use_session_with_stubs(&mut ctx, &mut servers, "repeat-adds");
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        assert_eq!(
+            ctx.session.as_ref().unwrap().mcp_server_additions(),
+            strings(&["othersrv"])
+        );
+        ctx.save_session(None, None).unwrap();
+        let path = ctx.session.as_ref().unwrap().path().unwrap().to_path_buf();
+        let saved: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["mcp_server_additions"],
+            serde_yaml::to_value(strings(&["othersrv"])).unwrap(),
+            "{saved:?}"
+        );
+    }
+
+    /// An alias added with `.mcp enable` lets its members
+    /// through; a member is already enabled and cannot be disabled alone.
+    #[test]
+    #[serial]
+    fn an_alias_addition_covers_its_members_until_the_alias_is_disabled() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "ghsrv", "glsrv"]);
+        ctx.update_app_config(|app| {
+            app.mapping_mcp_servers =
+                IndexMap::from([("gh".to_string(), "ghsrv,glsrv".to_string())]);
+        });
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "gh").unwrap();
+        assert_eq!(ctx.agent_mcp_additions, strings(&["gh"]));
+        assert_eq!(ctx.mcp_server_refusal("ghsrv"), None);
+        assert_eq!(ctx.mcp_server_refusal("glsrv"), None);
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "ghsrv", "glsrv"])
+        );
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "ghsrv").unwrap();
+        assert_eq!(ctx.agent_mcp_additions, strings(&["gh"]));
+        let err = toggle_mcp(&mut ctx, &mut servers, "disable", "ghsrv").unwrap_err();
+        assert!(err.to_string().contains("alias"), "{err}");
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "gh").unwrap();
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(ctx.mcp_server_refusal("ghsrv").is_some());
+        assert_eq!(running_mcp_servers(&ctx), string_set(&["declsrv"]));
+    }
+
+    /// Disabling something never added, or enabling an
+    /// unconfigured server, leaves the agent's additions untouched.
+    #[test]
+    #[serial]
+    fn agent_mcp_toggles_that_change_nothing_leave_the_additions_alone() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+
+        let agent = ctx.agent.as_ref().unwrap();
+        assert_eq!(
+            ctx.plan_agent_mcp_toggle(agent, false, "othersrv").unwrap(),
+            McpTogglePlan::NoOp("MCP server 'othersrv' is not enabled; nothing to do.".to_string())
+        );
+        toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(toggle_mcp(&mut ctx, &mut servers, "enable", "nosuchsrv").is_err());
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert_eq!(bootstrap_mcp_servers(&ctx), Some(strings(&["declsrv"])));
+    }
+
+    /// `.exit session` then `.exit agent` leaves nothing behind,
+    /// so the next agent's skill cannot be offered the old addition.
+    #[test]
+    #[serial]
+    fn exit_session_then_exit_agent_clears_the_moved_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        use_session_with_stubs(&mut ctx, &mut servers, "exit-then-exit");
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        ctx.exit_agent_session().unwrap();
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+
+        let app = ctx.app.config.clone();
+        ctx.exit_agent(&app).unwrap();
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(ctx.user_mcp_additions().is_empty());
+    }
+
+    fn toggle_agent_mcp(
+        ctx: &mut RequestContext,
+        servers: &mut StubServers,
+        enable: bool,
+        name: &str,
+    ) -> Result<Vec<String>> {
+        let budget = stub_budget(ctx);
+        with_stub_spawns(
+            servers,
+            budget,
+            ctx.toggle_agent_mcp_server(enable, name, utils::create_abort_signal()),
+        )
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_toggles_are_refused_under_a_graph_agent_with_a_chat_delegate() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_delegating_graph_agent");
+        let chat_agent = unique_name("test_chat_agent");
+        write_chat_agent(
+            &chat_agent,
+            "instructions: hi\nmcp_servers:\n  - fixture-b\n",
+        );
+        write_graph_agent(
+            &agent_name,
+            &delegating_graph("mcp_servers:\n  - fixture-a\n", &chat_agent, ""),
+        );
+        let mut ctx = RequestContext::new(
+            mcp_app_state(&["fixture-a", "fixture-b", "othersrv"]),
+            WorkingMode::Cmd,
+        );
+        ctx.model = fc_model("agent-model");
+        let app = ctx.app.config.clone();
+        let mut servers = StubServers::new();
+        let budget = stub_budget(&ctx);
+        with_stub_spawns(
+            &mut servers,
+            budget,
+            ctx.use_agent(&app, &agent_name, Some("s"), utils::create_abort_signal()),
+        )
+        .unwrap();
+
+        let assert_refused = |ctx: &mut RequestContext, servers: &mut StubServers| {
+            for action in ["enable", "disable"] {
+                let err = toggle_mcp(ctx, servers, action, "othersrv").unwrap_err();
+                assert!(
+                    err.to_string().starts_with(
+                        "User-enabled MCP servers are only available to a top-level agent"
+                    ),
+                    "{err}"
+                );
+            }
+            assert!(ctx.agent_mcp_additions.is_empty());
+            assert!(
+                ctx.session
+                    .as_ref()
+                    .unwrap()
+                    .mcp_server_additions()
+                    .is_empty()
+            );
+            assert!(!running_mcp_servers(ctx).contains("othersrv"));
+        };
+
+        assert_refused(&mut ctx, &mut servers);
+        assert!(ctx.enter_delegate_turn());
+        assert_refused(&mut ctx, &mut servers);
+        ctx.leave_delegate_turn();
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_under_an_agent_notes_only_a_server_a_loaded_skill_grants() {
+        let _guard = HelperConfigDirGuard::new();
+        write_grants_mcp_skill();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&[], &["skillsrv", "othersrv"]);
+        ctx.model = fc_model("agent-model");
+        toggle_agent_mcp(&mut ctx, &mut servers, true, "skillsrv").unwrap();
+        toggle_agent_mcp(&mut ctx, &mut servers, true, "othersrv").unwrap();
+        let result = load_grants_mcp(&mut ctx);
+        assert!(result.get("warnings").is_none(), "{result}");
+
+        let messages = toggle_agent_mcp(&mut ctx, &mut servers, false, "skillsrv").unwrap();
+        assert_eq!(
+            messages,
+            vec![
+                "Note: 'skillsrv' is granted by a loaded skill, which will no longer be offered the server."
+                    .to_string(),
+                format!(
+                    "✓ Disabled MCP server 'skillsrv' for agent '{TOGGLE_AGENT}' (agent, in-memory)."
+                ),
+            ]
+        );
+
+        let messages = toggle_agent_mcp(&mut ctx, &mut servers, false, "othersrv").unwrap();
+        assert_eq!(
+            messages,
+            vec![format!(
+                "✓ Disabled MCP server 'othersrv' for agent '{TOGGLE_AGENT}' (agent, in-memory)."
+            )]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_failed_mcp_enable_under_an_agent_records_no_addition() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+
+        let enable_failing = |ctx: &mut RequestContext| {
+            run_async(async {
+                let _stub = StubSpawnsGuard::push(Err(anyhow!("boom")));
+                ctx.toggle_mcp_server("enable", "othersrv", utils::create_abort_signal())
+                    .await
+                    .unwrap_err()
+            })
+        };
+
+        let err = enable_failing(&mut ctx);
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        assert!(ctx.agent_mcp_additions.is_empty());
+
+        ctx.session = Some(Session::default());
+        let err = enable_failing(&mut ctx);
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        assert!(
+            ctx.session
+                .as_ref()
+                .unwrap()
+                .mcp_server_additions()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_server_listing_under_an_agent_marks_its_servers_and_the_additions_enabled() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv", "thirdsrv"]);
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+
+        let listing = ctx.mcp_servers_listing().unwrap();
+        let line = |name: &str| {
+            listing
+                .lines()
+                .find(|line| line.ends_with(&format!(" {name}")))
+                .unwrap_or_else(|| panic!("{name} missing from {listing}"))
+                .to_string()
+        };
+
+        assert!(line("declsrv").contains('✓'), "{listing}");
+        assert!(line("othersrv").contains('✓'), "{listing}");
+        assert!(line("thirdsrv").contains('✗'), "{listing}");
+    }
+
+    #[test]
+    #[serial]
+    fn set_enabled_mcp_servers_is_refused_under_a_top_level_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        let set_othersrv = |ctx: &mut RequestContext| {
+            run_async(ctx.update("enabled_mcp_servers othersrv", utils::create_abort_signal()))
+                .unwrap_err()
+                .to_string()
+        };
+        let expected = format!(
+            "Under an agent, add or remove MCP servers for now with `{}` or `{}`; \
+             the agent's own servers come from its config, edit it with `{}`.",
+            ctx.render_hints(".mcp enable"),
+            ctx.render_hints(".mcp disable"),
+            ctx.render_hints(".edit agent-config")
+        );
+
+        assert_eq!(set_othersrv(&mut ctx), expected);
+        assert_eq!(
+            ctx.agent.as_ref().unwrap().mcp_server_names(),
+            strings(&["declsrv"])
+        );
+
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-set");
+        let snapshot = ctx.session.as_ref().unwrap().enabled_mcp_servers();
+        assert_eq!(set_othersrv(&mut ctx), expected);
+        assert_eq!(
+            ctx.session.as_ref().unwrap().enabled_mcp_servers(),
+            snapshot
+        );
+        assert!(
+            ctx.session
+                .as_ref()
+                .unwrap()
+                .mcp_server_additions()
+                .is_empty()
+        );
+        assert_eq!(
+            ctx.agent.as_ref().unwrap().mcp_server_names(),
+            strings(&["declsrv"])
+        );
+    }
+
+    fn offered_mcp_functions(ctx: &RequestContext) -> BTreeSet<String> {
+        offered_tool_names(ctx)
+            .into_iter()
+            .filter(|name| is_mcp_meta_function(name))
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn an_mcp_server_enabled_under_an_agent_is_offered_to_the_model() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        ctx.model = fc_model("agent-model");
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        let offered = offered_mcp_functions(&ctx);
+        assert!(offered.contains("mcp_invoke_othersrv"), "{offered:?}");
+        assert!(offered.contains("mcp_invoke_declsrv"), "{offered:?}");
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
+        let offered = offered_mcp_functions(&ctx);
+        assert!(!offered.contains("mcp_invoke_othersrv"), "{offered:?}");
+        assert!(offered.contains("mcp_invoke_declsrv"), "{offered:?}");
+
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-offered");
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .set_enabled_mcp_servers(Some(strings(&["declsrv"])));
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        let offered = offered_mcp_functions(&ctx);
+        assert!(offered.contains("mcp_invoke_othersrv"), "{offered:?}");
+        assert!(offered.contains("mcp_invoke_declsrv"), "{offered:?}");
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
+        let offered = offered_mcp_functions(&ctx);
+        assert!(!offered.contains("mcp_invoke_othersrv"), "{offered:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn an_agent_declaring_no_mcp_servers_is_offered_only_the_one_it_enables() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&[], &["othersrv", "thirdsrv"]);
+        ctx.model = fc_model("agent-model");
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+
+        let offered = offered_mcp_functions(&ctx);
+        assert!(offered.contains("mcp_invoke_othersrv"), "{offered:?}");
+        assert!(
+            offered.iter().all(|name| name.ends_with("_othersrv")),
+            "{offered:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_padded_session_addition_can_be_disabled_by_its_name() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        let mut session = Session::default();
+        session.set_mcp_server_additions(strings(&[" othersrv", "othersrv "]));
+        ctx.session = Some(session);
+        assert_eq!(ctx.user_mcp_additions(), strings(&["othersrv"]));
+
+        toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap();
+
+        assert!(
+            ctx.session
+                .as_ref()
+                .unwrap()
+                .mcp_server_additions()
+                .is_empty()
+        );
+        assert_eq!(bootstrap_mcp_servers(&ctx), Some(strings(&["declsrv"])));
+    }
+
+    #[test]
+    #[serial]
+    fn set_mcp_tools_under_an_agent_is_allowed_only_for_a_user_addition() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+
+        let err = run_async(ctx.update("mcp_tools.declsrv read_*", utils::create_abort_signal()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "MCP server 'declsrv' and its tool filters come from the config of agent '{TOGGLE_AGENT}'; \
+                 edit them there with `{}` instead.",
+                ctx.render_hints(".edit agent-config")
+            )
+        );
+        assert_eq!(ctx.agent.as_ref().unwrap().mcp_tools(), None);
+
+        let err = run_async(ctx.update("mcp_tools.othersrv read_*", utils::create_abort_signal()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not enabled in this context"), "{err}");
+
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        run_async(ctx.update("mcp_tools.othersrv read_*", utils::create_abort_signal())).unwrap();
+        assert_eq!(
+            ctx.agent.as_ref().unwrap().mcp_tools(),
+            Some(IndexMap::from([(
+                "othersrv".to_string(),
+                strings(&["read_*"])
+            )]))
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn bare_set_mcp_tools_is_refused_under_a_top_level_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        run_async(ctx.update("mcp_tools.othersrv read_*", utils::create_abort_signal())).unwrap();
+        let before = ctx.agent.as_ref().unwrap().mcp_tools();
+
+        let err = run_async(ctx.update("mcp_tools null", utils::create_abort_signal()))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            err,
+            format!(
+                "The MCP servers of agent '{TOGGLE_AGENT}' and their tool filters come from its config; \
+                 edit them with `{}` instead. For a server you added, use `{}`.",
+                ctx.render_hints(".edit agent-config"),
+                ctx.render_hints(".set mcp_tools.<server>")
+            )
+        );
+        assert!(before.is_some());
+        assert_eq!(ctx.agent.as_ref().unwrap().mcp_tools(), before);
+    }
+
+    #[test]
+    #[serial]
+    fn set_enabled_mcp_servers_is_refused_under_a_sessionless_graph_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_mcp_set_graph");
+        write_graph_agent(&agent_name, "mcp_servers:\n  - fixture-a\n");
+        let mut ctx =
+            RequestContext::new(mcp_app_state(&["fixture-a", "othersrv"]), WorkingMode::Cmd);
+        let app = ctx.app.config.clone();
+        let mut servers = StubServers::new();
+        let budget = stub_budget(&ctx);
+        with_stub_spawns(
+            &mut servers,
+            budget,
+            ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal()),
+        )
+        .unwrap();
+        assert!(ctx.session.is_none());
+
+        let err =
+            run_async(ctx.update("enabled_mcp_servers othersrv", utils::create_abort_signal()))
+                .unwrap_err()
+                .to_string();
+
+        assert_eq!(
+            err,
+            format!(
+                "The MCP servers of agent '{agent_name}' come from its config; edit them with `{}` instead.",
+                ctx.render_hints(".edit agent-config")
+            )
+        );
+        assert_eq!(
+            ctx.agent.as_ref().unwrap().mcp_server_names(),
+            strings(&["fixture-a"])
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_of_a_server_an_added_alias_still_covers_changes_nothing() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "ghsrv", "othersrv"]);
+        ctx.update_app_config(|app| {
+            app.mapping_mcp_servers
+                .insert("gh".to_string(), "ghsrv, othersrv".to_string());
+        });
+        toggle_mcp(&mut ctx, &mut servers, "enable", "ghsrv").unwrap();
+        toggle_mcp(&mut ctx, &mut servers, "enable", "gh").unwrap();
+        let running = running_mcp_servers(&ctx);
+
+        let err = toggle_mcp(&mut ctx, &mut servers, "disable", "ghsrv").unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "MCP server 'ghsrv' is enabled via an alias in 'mapping_mcp_servers'. Disable the alias instead."
+        );
+        assert_eq!(ctx.user_mcp_additions(), strings(&["ghsrv", "gh"]));
+        assert!(running.contains("ghsrv"), "{running:?}");
+        assert_eq!(running_mcp_servers(&ctx), running);
+    }
+
+    #[test]
+    #[serial]
+    fn graph_agents_and_their_delegates_ignore_stored_mcp_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_additions_graph_agent");
+        let chat_agent = unique_name("test_additions_chat_agent");
+        write_chat_agent(
+            &chat_agent,
+            "instructions: hi\nmcp_servers:\n  - fixture-b\n",
+        );
+        write_graph_agent(
+            &agent_name,
+            &delegating_graph("mcp_servers:\n  - fixture-a\n", &chat_agent, ""),
+        );
+        let mut ctx = RequestContext::new(
+            mcp_app_state(&["fixture-a", "fixture-b", "othersrv"]),
+            WorkingMode::Cmd,
+        );
+        ctx.model = fc_model("agent-model");
+        let app = ctx.app.config.clone();
+        let mut servers = StubServers::new();
+        let budget = stub_budget(&ctx);
+        with_stub_spawns(
+            &mut servers,
+            budget,
+            ctx.use_agent(&app, &agent_name, Some("s"), utils::create_abort_signal()),
+        )
+        .unwrap();
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .set_mcp_server_additions(strings(&["othersrv"]));
+        ctx.agent_mcp_additions = strings(&["othersrv"]);
+        ctx.skill_registry
+            .insert(Skill::new(
+                "grants-othersrv",
+                "---\ndescription: D\nenabled_mcp_servers: othersrv\n---\nUse the server.\n",
+            ))
+            .unwrap();
+
+        let assert_ignored = |ctx: &RequestContext| {
+            let gate = ctx.agent_tool_gate(&ctx.app.config).unwrap();
+            let plain = AgentToolGate::new(ctx.agent.as_ref().unwrap(), &ctx.app.config);
+            assert!(!gate.allows_mcp_server("othersrv"));
+            assert!(!plain.allows_mcp_server("othersrv"));
+            assert!(ctx.mcp_server_refusal("othersrv").is_some());
+            assert!(!ctx.skill_mcp_servers().contains("othersrv"));
+            let offered = offered_mcp_functions(ctx);
+            assert!(!offered.contains("mcp_invoke_othersrv"), "{offered:?}");
+        };
+
+        assert_ignored(&ctx);
+        assert!(ctx.enter_delegate_turn());
+        assert_ignored(&ctx);
+        ctx.leave_delegate_turn();
+    }
+
+    /// `exit_agent` clears the additions too, but `use_agent` must not
+    /// depend on it having run.
+    #[test]
+    #[serial]
+    fn use_agent_drops_leftover_mcp_additions_even_without_exit_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        write_grants_mcp_skill();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&[], &["skillsrv"]);
+        ctx.model = fc_model("agent-model");
+        toggle_mcp(&mut ctx, &mut servers, "enable", "skillsrv").unwrap();
+        let result = load_grants_mcp(&mut ctx);
+        assert!(result.get("warnings").is_none(), "{result}");
+        assert!(running_mcp_servers(&ctx).contains("skillsrv"));
+
+        ctx.agent = None;
+        let next = unique_name("test_mcp_next_agent");
+        let agent_dir = paths::agent_data_dir(&next);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {next}\ninstructions: hi\n"),
+        )
+        .unwrap();
+        let app = ctx.app.config.clone();
+        with_stub_spawns(
+            &mut servers,
+            stub_budget(&ctx),
+            ctx.use_agent(&app, &next, None, utils::create_abort_signal()),
+        )
+        .unwrap();
+        // `use_agent` builds its scope before the incoming agent is seated, so
+        // its gate first applies on the next refresh.
+        with_stub_spawns(
+            &mut servers,
+            stub_budget(&ctx),
+            ctx.refresh_tool_scope(utils::create_abort_signal()),
+        )
+        .unwrap();
+
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(!running_mcp_servers(&ctx).contains("skillsrv"));
+        assert!(!ctx.skill_mcp_servers().contains("skillsrv"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_failing_use_agent_restores_the_mcp_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_delegating_graph_agent");
+        let chat_agent = unique_name("test_chat_agent");
+        let chat_agent_dir = paths::agent_data_dir(&chat_agent);
+        create_dir_all(&chat_agent_dir).unwrap();
+        write(
+            chat_agent_dir.join("config.yaml"),
+            format!("name: {chat_agent}\nmodel: nope:x\ninstructions: hi\n"),
+        )
+        .unwrap();
+        write_graph_agent(&agent_name, &delegating_graph("", &chat_agent, ""));
+        let mut ctx = agent_mcp_toggle_ctx(&[], &["othersrv"]);
+        ctx.agent = None;
+        ctx.agent_mcp_additions = strings(&["othersrv"]);
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal()))
+            .unwrap_err();
+
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+    }
+
+    #[test]
+    #[serial]
+    fn an_addition_the_agent_declares_by_resume_time_is_pruned() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-prune");
+        toggle_mcp(&mut ctx, &mut servers, "enable", "othersrv").unwrap();
+        ctx.save_session(None, None).unwrap();
+        ctx.session = None;
+
+        ctx.agent = Some(toggle_agent(&["declsrv", "othersrv"]));
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-prune");
+
+        assert!(
+            ctx.session
+                .as_ref()
+                .unwrap()
+                .mcp_server_additions()
+                .is_empty()
+        );
+        assert_eq!(
+            running_mcp_servers(&ctx),
+            string_set(&["declsrv", "othersrv"])
+        );
+        let err = toggle_mcp(&mut ctx, &mut servers, "disable", "othersrv").unwrap_err();
+        assert!(err.to_string().contains("comes from the config"), "{err}");
+    }
+
+    fn seat_session_file(ctx: &RequestContext, name: &str) -> (Vec<String>, Vec<String>) {
+        let (path, scope) = ctx.resolve_session_file(name);
+        let session = Session::load_from_ctx(ctx, &ctx.app.config, name, &path, scope).unwrap();
+        ctx.seated_session_mcp_additions(&ctx.app.config, &session)
+            .unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn a_resumed_session_with_additions_names_only_the_ones_it_brought() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv", "memsrv"]);
+        write_session_file(
+            &ctx,
+            "mcp-notice",
+            SessionScope::Global,
+            "enabled_mcp_servers:\n- declsrv\nmcp_server_additions:\n- othersrv\nmessages: []\n",
+        );
+        ctx.agent_mcp_additions = strings(&["memsrv"]);
+
+        let (additions, notices) = seat_session_file(&ctx, "mcp-notice");
+
+        assert_eq!(additions, strings(&["othersrv", "memsrv"]));
+        assert_eq!(
+            notices,
+            vec![format!(
+                "MCP servers enabled for this session in addition to agent '{TOGGLE_AGENT}': othersrv. Run `{}` to remove one.",
+                ctx.render_hints(".mcp disable <server>")
+            )]
+        );
+
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-notice");
+        assert_eq!(ctx.user_mcp_additions(), strings(&["othersrv", "memsrv"]));
+    }
+
+    #[test]
+    #[serial]
+    fn a_resumed_session_without_additions_gives_no_notice() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "memsrv"]);
+        write_session_file(
+            &ctx,
+            "mcp-quiet",
+            SessionScope::Global,
+            "enabled_mcp_servers:\n- declsrv\nmessages: []\n",
+        );
+        ctx.agent_mcp_additions = strings(&["memsrv"]);
+
+        let (additions, notices) = seat_session_file(&ctx, "mcp-quiet");
+
+        assert_eq!(additions, strings(&["memsrv"]));
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn a_resumed_snapshot_naming_servers_the_agent_does_not_run_says_how_to_add_them() {
+        let _guard = HelperConfigDirGuard::new();
+        let ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv", "legacysrv"]);
+        write_session_file(
+            &ctx,
+            "mcp-legacy",
+            SessionScope::Global,
+            "enabled_mcp_servers:\n- declsrv\n- othersrv\n- legacysrv\n- all\nmcp_server_additions:\n- othersrv\nmessages: []\n",
+        );
+
+        let (_, notices) = seat_session_file(&ctx, "mcp-legacy");
+
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(
+            notices[1],
+            format!(
+                "This session's 'enabled_mcp_servers' names MCP servers agent '{TOGGLE_AGENT}' does not use: legacysrv. Run `{}` to add one for this session.",
+                ctx.render_hints(".mcp enable <server>")
+            )
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_all_under_an_agent_has_nothing_to_do() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+
+        let agent = ctx.agent.as_ref().unwrap();
+        assert_eq!(
+            ctx.plan_agent_mcp_toggle(agent, false, "all").unwrap(),
+            McpTogglePlan::NoOp("MCP server 'all' is not enabled; nothing to do.".to_string())
+        );
+        toggle_mcp(&mut ctx, &mut servers, "disable", "all").unwrap();
+        assert!(ctx.agent_mcp_additions.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn plan_agent_mcp_toggle_decides_every_case_without_side_effects() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv", "skillsrv"]);
+        ctx.update_app_config(|app| {
+            app.mapping_mcp_servers =
+                IndexMap::from([("other".to_string(), "othersrv".to_string())]);
+        });
+
+        let declared_refusal = format!(
+            "MCP server 'declsrv' comes from the config of agent '{TOGGLE_AGENT}' ('mcp_servers'); \
+             edit it there with `{}` instead.",
+            ctx.render_hints(".edit agent-config")
+        );
+        let alias_refusal = "MCP server 'othersrv' is enabled via an alias in 'mapping_mcp_servers'. Disable the alias instead.".to_string();
+        let not_enabled = |name: &str| {
+            McpTogglePlan::NoOp(format!(
+                "MCP server '{name}' is not enabled; nothing to do."
+            ))
+        };
+        type PlanCase = (
+            &'static str,
+            &'static [&'static str],
+            bool,
+            &'static str,
+            Result<McpTogglePlan, String>,
+        );
+        let cases: Vec<PlanCase> = vec![
+            (
+                "declared enable",
+                &[],
+                true,
+                "declsrv",
+                Ok(McpTogglePlan::NoOp(format!(
+                    "MCP server 'declsrv' is already enabled (declared by agent '{TOGGLE_AGENT}')."
+                ))),
+            ),
+            (
+                "already added enable",
+                &["othersrv"],
+                true,
+                "othersrv",
+                Ok(McpTogglePlan::NoOp(
+                    "MCP server 'othersrv' is already enabled.".to_string(),
+                )),
+            ),
+            (
+                "undeclared enable",
+                &["skillsrv"],
+                true,
+                "othersrv",
+                Ok(McpTogglePlan::Apply {
+                    updated: strings(&["skillsrv", "othersrv"]),
+                    notes: vec![],
+                }),
+            ),
+            (
+                "declared disable",
+                &[],
+                false,
+                "declsrv",
+                Err(declared_refusal),
+            ),
+            (
+                "not added disable",
+                &[],
+                false,
+                "othersrv",
+                Ok(not_enabled("othersrv")),
+            ),
+            (
+                "member disable while its alias is added",
+                &["other"],
+                false,
+                "othersrv",
+                Err(alias_refusal.clone()),
+            ),
+            (
+                "member disable with both member and alias added",
+                &["othersrv", "other"],
+                false,
+                "othersrv",
+                Err(alias_refusal),
+            ),
+            ("all disable", &[], false, "all", Ok(not_enabled("all"))),
+        ];
+
+        for (label, additions, enable, name, expected) in cases {
+            ctx.agent_mcp_additions = strings(additions);
+            let agent = ctx.agent.as_ref().unwrap();
+            let plan = ctx
+                .plan_agent_mcp_toggle(agent, enable, name)
+                .map_err(|err| err.to_string());
+            assert_eq!(plan, expected, "{label}");
+            assert_eq!(ctx.agent_mcp_additions, strings(additions), "{label}");
+        }
+
+        // Disabling a server a loaded skill grants notes that the skill loses it.
+        write_grants_mcp_skill();
+        let mut granted = agent_mcp_toggle_ctx(&[], &["skillsrv", "othersrv"]);
+        granted.model = fc_model("agent-model");
+        load_grants_mcp(&mut granted);
+        granted.agent_mcp_additions = strings(&["skillsrv", "othersrv"]);
+        let agent = granted.agent.as_ref().unwrap();
+        assert_eq!(
+            granted.plan_agent_mcp_toggle(agent, false, "skillsrv").unwrap(),
+            McpTogglePlan::Apply {
+                updated: strings(&["othersrv"]),
+                notes: vec![
+                    "Note: 'skillsrv' is granted by a loaded skill, which will no longer be offered the server."
+                        .to_string(),
+                ],
+            }
+        );
+        assert_eq!(
+            granted.agent_mcp_additions,
+            strings(&["skillsrv", "othersrv"])
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_new_session_carrying_in_memory_additions_stays_clean_and_saves_them() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut servers = StubServers::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        ctx.agent_mcp_additions = strings(&["othersrv"]);
+
+        use_session_with_stubs(&mut ctx, &mut servers, "mcp-clean");
+
+        let session = ctx.session.as_ref().unwrap();
+        assert!(!session.dirty());
+        assert_eq!(session.mcp_server_additions(), strings(&["othersrv"]));
+        ctx.save_session(None, None).unwrap();
+        let path = ctx.session.as_ref().unwrap().path().unwrap().to_path_buf();
+        let saved: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["mcp_server_additions"],
+            serde_yaml::to_value(strings(&["othersrv"])).unwrap(),
+            "{saved:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn seating_a_session_with_mcp_support_off_keeps_the_in_memory_additions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        ctx.agent_mcp_additions = strings(&["othersrv"]);
+        ctx.update_app_config(|app| app.mcp_server_support = false);
+
+        assert_eq!(
+            ctx.mcp_support_off_session_warning(&Session::default()),
+            Some(format!(
+                "This session uses MCP servers, but MCP support is disabled.\n\
+                 To enable it, exit the session and set 'mcp_server_support: true', then try again.\n\
+                 The MCP servers added for agent '{TOGGLE_AGENT}' (othersrv) stay in memory and are not added to this session."
+            ))
+        );
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("mcp-off"), utils::create_abort_signal())).unwrap();
+
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+        assert!(
+            ctx.session
+                .as_ref()
+                .unwrap()
+                .mcp_server_additions()
+                .is_empty()
+        );
+        ctx.exit_agent_session().unwrap();
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
+    }
+
+    #[test]
+    #[serial]
+    fn a_stored_all_addition_is_not_announced_on_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        write_session_file(
+            &ctx,
+            "mcp-all",
+            SessionScope::Global,
+            "mcp_server_additions:\n- all\n- othersrv\nmessages: []\n",
+        );
+
+        let (additions, notices) = seat_session_file(&ctx, "mcp-all");
+
+        assert_eq!(additions, strings(&["othersrv"]));
+        assert_eq!(
+            notices,
+            vec![format!(
+                "MCP servers enabled for this session in addition to agent '{TOGGLE_AGENT}': othersrv. Run `{}` to remove one.",
+                ctx.render_hints(".mcp disable <server>")
+            )]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_under_an_agent_with_mcp_support_off_changes_nothing() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = agent_mcp_toggle_ctx(&["declsrv"], &["declsrv", "othersrv"]);
+        ctx.agent_mcp_additions = strings(&["othersrv"]);
+        ctx.update_app_config(|app| app.mcp_server_support = false);
+
+        let messages =
+            run_async(ctx.toggle_agent_mcp_server(false, "othersrv", utils::create_abort_signal()))
+                .unwrap();
+
+        assert_eq!(
+            messages,
+            vec![
+                "MCP support is disabled, so MCP server 'othersrv' is not running; nothing to do."
+                    .to_string()
+            ]
+        );
+        assert_eq!(ctx.agent_mcp_additions, strings(&["othersrv"]));
     }
 
     #[test]
