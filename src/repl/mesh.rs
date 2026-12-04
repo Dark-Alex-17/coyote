@@ -12260,6 +12260,7 @@ const OTHER_LABEL: &str = "this node";
             "trust/reload.rs",
             "trust/events.rs",
             "trust/key_change.rs",
+            "trust/names.rs",
         ] {
             assert!(
                 mesh_sources.iter().any(|(path, _)| path.ends_with(kept)),

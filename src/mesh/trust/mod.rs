@@ -2859,6 +2859,7 @@ mod tests {
             "trust/reload.rs",
             "trust/events.rs",
             "trust/key_change.rs",
+            "trust/names.rs",
         ] {
             assert!(
                 files.iter().any(|path| path.ends_with(split)),
