@@ -7,6 +7,7 @@ use crate::mesh::request::{
 };
 use crate::mesh::snapshot::{MeshSnapshot, TurnState};
 use crate::mesh::trust::{Decision, TrustStore};
+use crate::mesh::wire::{Dupes, MapBuilder, MapReader};
 use crate::mesh::{destination_address, display_text, redact_hashes};
 
 use async_trait::async_trait;
@@ -124,37 +125,37 @@ pub(crate) struct CardTodo {
 
 impl StatusCard {
     pub(crate) fn to_value(&self) -> Value {
-        let mut entries = vec![(Value::from("v"), Value::from(STATUS_CARD_VERSION))];
-        push_text(&mut entries, "display_name", self.display_name.as_deref());
-        push_text(&mut entries, "session", self.session.as_deref());
-        push_text(&mut entries, "person_name", self.person_name.as_deref());
-        push_text(&mut entries, "objective", self.objective.as_deref());
-        let mut state = vec![(Value::from("code"), Value::from(self.state.code))];
-        push_u64(&mut state, "since_secs", self.state.since_secs);
-        entries.push((Value::from("state"), Value::Map(state)));
+        let mut card = MapBuilder::default();
+        card.push("v", STATUS_CARD_VERSION);
+        card.push_opt("display_name", self.display_name.as_deref());
+        card.push_opt("session", self.session.as_deref());
+        card.push_opt("person_name", self.person_name.as_deref());
+        card.push_opt("objective", self.objective.as_deref());
+        let mut state = MapBuilder::default();
+        state.push("code", self.state.code);
+        state.push_opt("since_secs", self.state.since_secs);
+        card.push("state", state.finish());
         if let Some(repo) = &self.repo {
-            let mut map = vec![(Value::from("name"), Value::from(repo.name.as_str()))];
-            push_text(&mut map, "branch", repo.branch.as_deref());
-            entries.push((Value::from("repo"), Value::Map(map)));
+            let mut map = MapBuilder::default();
+            map.push("name", repo.name.as_str());
+            map.push_opt("branch", repo.branch.as_deref());
+            card.push("repo", map.finish());
         }
         if let Some(todo) = &self.todo {
-            let mut map = Vec::new();
-            push_text(&mut map, "goal", todo.goal.as_deref());
-            map.push((Value::from("done"), Value::from(todo.done)));
-            map.push((Value::from("total"), Value::from(todo.total)));
-            entries.push((Value::from("todo"), Value::Map(map)));
+            let mut map = MapBuilder::default();
+            map.push_opt("goal", todo.goal.as_deref());
+            map.push("done", todo.done);
+            map.push("total", todo.total);
+            card.push("todo", map.finish());
         }
-        push_text(&mut entries, "about", self.about.as_deref());
+        card.push_opt("about", self.about.as_deref());
         if !self.caps.is_empty() {
             let caps = self.caps.iter().map(|cap| Value::from(cap.as_str()));
-            entries.push((Value::from("caps"), Value::Array(caps.collect())));
+            card.push("caps", Value::Array(caps.collect()));
         }
-        push_u64(&mut entries, "snapshot_age_secs", self.snapshot_age_secs);
-        entries.push((
-            Value::from("served_at_secs"),
-            Value::from(self.served_at_secs),
-        ));
-        Value::Map(entries)
+        card.push_opt("snapshot_age_secs", self.snapshot_age_secs);
+        card.push("served_at_secs", self.served_at_secs);
+        card.finish()
     }
 
     /// Validates the version first, so a card from a newer Coyote is named as such rather
@@ -217,18 +218,6 @@ impl StatusCard {
     }
 }
 
-fn push_text(entries: &mut Vec<(Value, Value)>, key: &str, text: Option<&str>) {
-    if let Some(text) = text {
-        entries.push((Value::from(key), Value::from(text)));
-    }
-}
-
-fn push_u64(entries: &mut Vec<(Value, Value)>, key: &str, number: Option<u64>) {
-    if let Some(number) = number {
-        entries.push((Value::from(key), Value::from(number)));
-    }
-}
-
 fn malformed(reason: &str) -> StatusError {
     StatusError::Malformed(reason.to_string())
 }
@@ -236,39 +225,30 @@ fn malformed(reason: &str) -> StatusError {
 /// One msgpack map being read as a card or one of its sub-maps. A missing key and a nil
 /// value both read as absent; a present value of the wrong type is malformed, except
 /// under the `_or_absent` and `_or_empty` readers, which keep the rest of the card.
-struct Fields<'a>(&'a [(Value, Value)]);
+/// Of a key sent more than once, the first occurrence is the value.
+struct Fields<'a>(MapReader<'a>);
 
 impl<'a> Fields<'a> {
     fn of(value: &'a Value) -> Option<Self> {
-        value.as_map().map(Vec::as_slice).map(Self)
-    }
-
-    fn get(&self, key: &str) -> Option<&'a Value> {
-        self.0
-            .iter()
-            .find(|(name, _)| name.as_str() == Some(key))
-            .map(|(_, value)| value)
-            .filter(|value| !value.is_nil())
+        MapReader::of(value, Dupes::FirstWins).map(Self)
     }
 
     /// The string at `key` as `display_text` leaves it; `None` when absent or blank.
     fn text(&self, key: &str, max_chars: usize) -> Result<Option<String>, StatusError> {
-        match self.get(key) {
+        match self.0.str(key) {
             None => Ok(None),
-            Some(value) => value
-                .as_str()
+            Some(text) => text
                 .map(|text| display_text(text, max_chars))
-                .ok_or_else(|| malformed(&format!("`{key}` is not a string"))),
+                .map_err(|_| malformed(&format!("`{key}` is not a string"))),
         }
     }
 
     /// `text` for a key added after `v: 1` shipped: a value that is not a string reads as
     /// absent, since a reader from before the key would have accepted the card.
     fn text_or_absent(&self, key: &str, max_chars: usize) -> Option<String> {
-        let value = self.get(key)?;
-        match value.as_str() {
-            Some(text) => display_text(text, max_chars),
-            None => {
+        match self.0.str(key)? {
+            Ok(text) => display_text(text, max_chars),
+            Err(_) => {
                 debug!("Mesh status card `{key}` is not a string; read as absent");
                 None
             }
@@ -280,10 +260,10 @@ impl<'a> Fields<'a> {
     /// is not a string or comes out blank is skipped, and entries past `max_entries` are
     /// dropped; nothing here refuses the card.
     fn text_list_or_empty(&self, key: &str, max_entries: usize, max_chars: usize) -> Vec<String> {
-        let Some(value) = self.get(key) else {
+        let Some(entries) = self.0.array(key) else {
             return Vec::new();
         };
-        let Some(entries) = value.as_array() else {
+        let Ok(entries) = entries else {
             debug!("Mesh status card `{key}` is not a list; read as empty");
             return Vec::new();
         };
@@ -301,11 +281,10 @@ impl<'a> Fields<'a> {
     }
 
     fn u64(&self, key: &str) -> Result<Option<u64>, StatusError> {
-        self.get(key)
-            .map(|value| {
-                value
-                    .as_u64()
-                    .ok_or_else(|| malformed(&format!("`{key}` is not a non-negative integer")))
+        self.0
+            .u64(key)
+            .map(|number| {
+                number.map_err(|_| malformed(&format!("`{key}` is not a non-negative integer")))
             })
             .transpose()
     }
@@ -319,9 +298,11 @@ impl<'a> Fields<'a> {
     }
 
     fn map(&self, key: &str) -> Result<Option<Fields<'a>>, StatusError> {
-        self.get(key)
-            .map(|value| {
-                Fields::of(value).ok_or_else(|| malformed(&format!("`{key}` is not a map")))
+        self.0
+            .map(key)
+            .map(|map| {
+                map.map(Fields)
+                    .map_err(|_| malformed(&format!("`{key}` is not a map")))
             })
             .transpose()
     }

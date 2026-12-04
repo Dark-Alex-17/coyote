@@ -29,6 +29,7 @@ use crate::mesh::shares::{
     self, DEFAULT_LIST_WALK_BOUND, LIST_PAGE_SIZE, Listed, PeerRef, Served, ServedFile,
     ShareLocations, ShareSet, Via,
 };
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath, is_rule_id};
 use crate::mesh::{hex_lower, redact_hashes, rfc3339_utc, short};
 
@@ -621,19 +622,15 @@ fn status_reply(status: &str, extra: Vec<(&str, Value)>) -> Value {
 }
 
 fn decode_list(body: &Value) -> Result<ListRequest, &'static str> {
-    let entries = versioned_map(body)?;
-    let prefix = match field(entries, "prefix") {
+    let body = versioned_reader(body)?;
+    let prefix = match body.str("prefix") {
         None => None,
-        Some(value) => Some(
-            text_of(value)
-                .map(str::to_string)
-                .ok_or("prefix is not text")?,
-        ),
+        Some(text) => Some(text.ok().map(str::to_string).ok_or("prefix is not text")?),
     };
-    let cursor = match field(entries, "cursor") {
+    let cursor = match body.str("cursor") {
         None => None,
-        Some(value) => Some(
-            text_of(value)
+        Some(text) => Some(
+            text.ok()
                 .filter(|cursor| cursor.len() <= CURSOR_MAX_BYTES)
                 .map(str::to_string)
                 .ok_or("cursor is not text or is too long")?,
@@ -643,33 +640,36 @@ fn decode_list(body: &Value) -> Result<ListRequest, &'static str> {
 }
 
 fn decode_fetch(body: &Value) -> Result<FetchRequest, &'static str> {
-    let entries = versioned_map(body)?;
-    let path = field(entries, "path")
-        .and_then(text_of)
+    let body = versioned_reader(body)?;
+    let path = body
+        .str("path")
+        .and_then(Result::ok)
         .map(str::to_string)
         .ok_or("path is missing or not text")?;
-    let if_sha256 = match field(entries, "if_sha256") {
+    let if_sha256 = match body.bin_exact::<32>("if_sha256") {
         None => None,
-        Some(value) => Some(bin32_of(value).ok_or("if_sha256 is not a 32-byte hash")?),
+        Some(hash) => Some(hash.ok().ok_or("if_sha256 is not a 32-byte hash")?),
     };
     Ok(FetchRequest { path, if_sha256 })
 }
 
 pub(crate) fn versioned_map(body: &Value) -> Result<&[(Value, Value)], &'static str> {
-    let entries = body.as_map().ok_or("the body is not a map")?;
-    if field(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
-        return Err("v is missing or not the supported version");
-    }
-    Ok(entries)
+    versioned_reader(body).map(|body| body.entries())
 }
 
-/// The value under `key`, a nil counting as absent.
+/// A request body read first-occurrence-wins once its `v` is the supported version.
+fn versioned_reader(body: &Value) -> Result<MapReader<'_>, &'static str> {
+    let body = MapReader::of(body, Dupes::FirstWins).ok_or("the body is not a map")?;
+    if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
+        return Err("v is missing or not the supported version");
+    }
+    Ok(body)
+}
+
+/// The value under `key`, a nil counting as absent and the first occurrence of a repeated
+/// key winning.
 pub(crate) fn field<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
-    entries
-        .iter()
-        .find(|(name, _)| name.as_str() == Some(key))
-        .map(|(_, value)| value)
-        .filter(|value| !value.is_nil())
+    MapReader::new(entries, Dupes::FirstWins).get(key)
 }
 
 fn text_of(value: &Value) -> Option<&str> {
@@ -685,18 +685,6 @@ pub(crate) fn rule_of(value: &Value) -> Option<String> {
     } else {
         UNKNOWN_RULE.to_string()
     })
-}
-
-fn bin32_of(value: &Value) -> Option<[u8; 32]> {
-    bin_of(value).and_then(|bytes| bytes.try_into().ok())
-}
-
-/// Only a msgpack `bin`; `Value::as_slice` would take a string as well.
-fn bin_of(value: &Value) -> Option<&[u8]> {
-    match value {
-        Value::Binary(bytes) => Some(bytes),
-        _ => None,
-    }
 }
 
 /// The page's entries as wire values, cut where the next one would take the encoded
@@ -777,17 +765,19 @@ pub(crate) struct SharesPage {
 impl SharesPage {
     /// The page as the peer sent it, capped and with malformed entries skipped.
     pub(crate) fn from_value(value: &Value, dest8: &str) -> Result<Self, FetchError> {
-        let entries = value.as_map().ok_or(FetchError::Malformed("map"))?;
-        if field(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
+        let page = MapReader::of(value, Dupes::FirstWins).ok_or(FetchError::Malformed("map"))?;
+        if page.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
             return Err(FetchError::Malformed("v"));
         }
-        let listed = field(entries, "entries")
-            .and_then(Value::as_array)
+        let listed = page
+            .array("entries")
+            .and_then(Result::ok)
             .ok_or(FetchError::Malformed("entries"))?;
-        let next = match field(entries, "next") {
+        let next = match page.str("next") {
             None => None,
             Some(cursor) => Some(
-                text_of(cursor)
+                cursor
+                    .ok()
                     .filter(|cursor| cursor.len() <= CURSOR_MAX_BYTES)
                     .map(str::to_string)
                     .ok_or(FetchError::Malformed("next"))?,
@@ -811,14 +801,16 @@ impl SharesPage {
     }
 
     pub(crate) fn entry(value: &Value) -> Option<SharedEntry> {
-        let entries = value.as_map()?;
-        let path = field(entries, "path")
-            .and_then(text_of)
+        let entry = MapReader::of(value, Dupes::FirstWins)?;
+        let path = entry
+            .str("path")
+            .and_then(Result::ok)
             .filter(|path| path.len() <= WIRE_PATH_MAX_BYTES && WirePath::parse(path).is_ok())?;
-        let size = field(entries, "size").and_then(Value::as_u64)?;
-        let sha256 = field(entries, "sha256").and_then(bin32_of)?;
-        let mtime = field(entries, "mtime")
-            .and_then(Value::as_f64)
+        let size = entry.u64("size").and_then(Result::ok)?;
+        let sha256 = entry.bin_exact::<32>("sha256").and_then(Result::ok)?;
+        let mtime = entry
+            .f64("mtime")
+            .and_then(Result::ok)
             .filter(|mtime| mtime.is_finite())?;
         Some(SharedEntry {
             path: path.to_string(),
@@ -877,29 +869,33 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
     if DispatchError::from_value(value).is_some() {
         return Err(FetchError::NotServed);
     }
-    let entries = value.as_map().ok_or(FetchError::Malformed("map"))?;
-    if field(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
+    let reply = MapReader::of(value, Dupes::FirstWins).ok_or(FetchError::Malformed("map"))?;
+    if reply.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err(FetchError::Malformed("v"));
     }
-    let status = field(entries, "status")
-        .and_then(text_of)
+    let status = reply
+        .str("status")
+        .and_then(Result::ok)
         .ok_or(FetchError::Malformed("status"))?;
     match status {
         "ok" => {
-            let bytes = field(entries, "bytes")
-                .and_then(bin_of)
+            let bytes = reply
+                .bin("bytes")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("bytes"))?;
             if bytes.len() as u64 > MAX_FETCH_FILE_BYTES {
                 return Err(FetchError::Oversize { len: bytes.len() });
             }
-            let size = field(entries, "size")
-                .and_then(Value::as_u64)
+            let size = reply
+                .u64("size")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("size"))?;
             if size != bytes.len() as u64 {
                 return Err(FetchError::Malformed("size"));
             }
-            let sha256 = field(entries, "sha256")
-                .and_then(bin32_of)
+            let sha256 = reply
+                .bin_exact::<32>("sha256")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("sha256"))?;
             let digest: [u8; 32] = Sha256::digest(bytes).into();
             if digest != sha256 {
@@ -912,21 +908,24 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
             })
         }
         "not_modified" => {
-            let sha256 = field(entries, "sha256")
-                .and_then(bin32_of)
+            let sha256 = reply
+                .bin_exact::<32>("sha256")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("sha256"))?;
             Ok(FetchReply::NotModified { sha256 })
         }
         "not_shared" => Ok(FetchReply::NotShared),
         "invalid_path" => {
-            let rule = field(entries, "rule")
+            let rule = reply
+                .get("rule")
                 .and_then(rule_of)
                 .ok_or(FetchError::Malformed("rule"))?;
             Ok(FetchReply::InvalidPath { rule })
         }
         "too_large" => {
-            let limit = field(entries, "limit")
-                .and_then(Value::as_u64)
+            let limit = reply
+                .u64("limit")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("limit"))?;
             Ok(FetchReply::TooLarge { limit })
         }
