@@ -206,7 +206,7 @@ impl Store {
 #[cfg(test)]
 pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     (
-        "trust/mod.rs",
+        "trust/file.rs",
         &[
             "TrustFile",
             "IdentityEntry",
@@ -584,7 +584,7 @@ mod tests {
             "PROPAGATION_NODE_TABLE_VERSION",
         ),
         ("shares.rs", "SHARES_STORE", "SHARES_FILE_VERSION"),
-        ("trust/mod.rs", "TRUST_STORE", "TRUST_FILE_VERSION"),
+        ("trust/file.rs", "TRUST_STORE", "TRUST_FILE_VERSION"),
     ];
 
     /// Each `: Store =` constant the production code under `src/mesh` declares, as its

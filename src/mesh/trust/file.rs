@@ -1,0 +1,329 @@
+use super::SELF_TRUST_LABEL;
+use crate::mesh::people::{self, PersonEntry, Slot};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
+use crate::mesh::{canonical_hash, parse_rfc3339, rfc3339_utc};
+
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub(crate) const TRUST_FILE_VERSION: u64 = 2;
+/// Written ahead of the YAML so the file explains itself to whoever opens it. The parser
+/// never sees it: YAML comments are skipped, so a file without it reads the same.
+pub(super) const TRUST_FILE_HEADER: &str = "\
+# Coyote's mesh trust list. .mesh access trust, revoke, block, unblock and forget edit\n\
+# it; a hand edit is read on the next look.\n\
+# version: the file format.\n\
+# identities: the identities this session knows. all_destinations: true trusts every instance\n\
+#   of that identity; all_destinations: false only means its other instances may knock.\n\
+# destinations: the instances (one per destination) this session trusts and serves.\n\
+# denied_destinations: instances refused by .mesh access block session <session>.\n\
+# blocked_identities: identities refused outright by\n\
+#   .mesh access block user <user>.\n\
+# self_trust_seeded: true once your own identity got its own grant (or was\n\
+#   blocked), so it is never granted again; .mesh access revoke user takes the\n\
+#   grant back.\n\
+# people: display names by identity, never read for trust: alias is the name you gave,\n\
+#   advertised the one their status card gave, and sessions holds both per destination.\n\
+# Every entry has added_at and note; identities and destinations also have last_seen_at,\n\
+#   a destination names its identity, key_changed on a destination records the other\n\
+#   identity its name was heard under, and label marks the grant your own identity holds.\n";
+/// The trust list is the human's own decisions, so a refusal says what starting fresh costs.
+const TRUST_STORE: Store = Store {
+    store: "trust list",
+    record: "trust list",
+    version: TRUST_FILE_VERSION,
+    remedy: Remedy::UserFile("is the trust list, and a fresh one trusts nobody"),
+};
+
+/// A timestamp that is RFC 3339 UTC seconds on disk, floored to the second at construction
+/// so a record compares equal to its reloaded self. Parsing happens at load, so a
+/// hand-edited value that is not a timestamp fails the whole load instead of one query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Stamp(pub(super) SystemTime);
+
+impl Stamp {
+    pub(super) fn new(at: SystemTime) -> Self {
+        let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        Self(UNIX_EPOCH + Duration::from_secs(secs))
+    }
+}
+
+impl Serialize for Stamp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&rfc3339_utc(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Stamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        parse_rfc3339(&text).map(Stamp).ok_or_else(|| {
+            serde::de::Error::custom(format!("'{text}' is not an RFC 3339 timestamp"))
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TrustFile {
+    version: u64,
+    #[serde(default)]
+    pub(super) identities: BTreeMap<String, IdentityEntry>,
+    #[serde(default)]
+    pub(super) destinations: BTreeMap<String, DestinationEntry>,
+    #[serde(default)]
+    pub(super) denied_destinations: BTreeMap<String, OverlayEntry>,
+    #[serde(default)]
+    pub(super) blocked_identities: BTreeMap<String, OverlayEntry>,
+    /// Display names only: no access decision, knock or dispatch reads this section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) people: BTreeMap<String, PersonEntry>,
+    /// Set once this node's own identity was given its `this node` grant, or passed over
+    /// because it is blocked, so an untrust or unblock of it is never undone at a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) self_trust_seeded: bool,
+}
+
+impl Default for TrustFile {
+    fn default() -> Self {
+        Self {
+            version: TRUST_FILE_VERSION,
+            identities: BTreeMap::new(),
+            destinations: BTreeMap::new(),
+            denied_destinations: BTreeMap::new(),
+            blocked_identities: BTreeMap::new(),
+            people: BTreeMap::new(),
+            self_trust_seeded: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IdentityEntry {
+    pub(super) added_at: Stamp,
+    pub(super) last_seen_at: Stamp,
+    /// Read from older files and moved into `people` on load; written only as the
+    /// `this node` mark of this node's own grant, which is not a name.
+    #[serde(default, skip_serializing_if = "is_not_self_label")]
+    pub(super) label: Option<String>,
+    pub(super) note: Option<String>,
+    /// The `--identity` flag: every destination this identity announces is accepted.
+    pub(super) all_destinations: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DestinationEntry {
+    pub(super) identity: String,
+    pub(super) added_at: Stamp,
+    pub(super) last_seen_at: Stamp,
+    /// Read from older files and moved into `people` on load; never written.
+    #[serde(default, skip_serializing)]
+    pub(super) label: Option<String>,
+    pub(super) note: Option<String>,
+    /// Set once this destination's name hash was seen under an identity other than
+    /// `identity`. A current-version file written without it loads with it absent. A
+    /// field added with a default stays inside the version, since a file without it reads
+    /// as before; a change an older reader would misread bumps `TRUST_FILE_VERSION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) key_changed: Option<KeyChanged>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct KeyChanged {
+    pub(super) seen_identity: String,
+    pub(super) at: Stamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OverlayEntry {
+    pub(super) added_at: Stamp,
+    pub(super) note: Option<String>,
+}
+
+/// Refuses in place, setting nothing aside, a list it cannot read at this version or with an entry to fix.
+pub(super) fn parse_trust_file(path: &Path, text: &str) -> Result<TrustFile> {
+    let mut file: TrustFile = TRUST_STORE
+        .decode_versioned(text.as_bytes(), Format::Yaml)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                anyhow!(err).context(TRUST_STORE.unversioned_refusal(path, None))
+            }
+            Undecoded::Version(found) => anyhow!(TRUST_STORE.version_refusal(path, None, found)),
+            Undecoded::Malformed(err) => anyhow!(err).context(format!(
+                "Mesh trust list '{}' could not be parsed as version {TRUST_FILE_VERSION}. {}",
+                path.display(),
+                TRUST_STORE.remedy.sentence()
+            )),
+        })?;
+    // An entry to fix is a key that is not canonical or a destination bound to an identity
+    // the list does not hold.
+    refuse_non_canonical_keys(path, &file)?;
+    refuse_dangling_identities(path, &file)?;
+    migrate_labels(&mut file);
+    Ok(file)
+}
+
+/// Queries lower-case their inputs and look keys up verbatim, so a hand-edited key that is
+/// not lower hex would never match and a deny or block written that way would be inert.
+fn refuse_non_canonical_keys(path: &Path, file: &TrustFile) -> Result<()> {
+    let hashes = file
+        .identities
+        .keys()
+        .map(|hash| ("identities", hash))
+        .chain(file.destinations.keys().map(|hash| ("destinations", hash)))
+        .chain(
+            file.destinations
+                .values()
+                .map(|entry| ("destinations (identity field)", &entry.identity)),
+        )
+        .chain(
+            file.destinations
+                .values()
+                .filter_map(|entry| entry.key_changed.as_ref())
+                .map(|mark| {
+                    (
+                        "destinations (key_changed.seen_identity field)",
+                        &mark.seen_identity,
+                    )
+                }),
+        )
+        .chain(
+            file.denied_destinations
+                .keys()
+                .map(|hash| ("denied_destinations", hash)),
+        )
+        .chain(
+            file.blocked_identities
+                .keys()
+                .map(|hash| ("blocked_identities", hash)),
+        )
+        .chain(file.people.keys().map(|hash| ("people", hash)))
+        .chain(file.people.values().flat_map(|person| {
+            person
+                .sessions
+                .keys()
+                .map(|hash| ("people (sessions field)", hash))
+        }));
+    for (section, hash) in hashes {
+        if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
+            bail!(
+                "Mesh trust list '{}' has a non-canonical hash '{hash}' under `{section}`: expected 32 lowercase hex characters. Fix the key, or move the file aside to start a fresh trust list.",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every destination the store writes has its identity's record beside it, so a
+/// destination bound to an identity the file does not list is a hand edit gone wrong.
+fn refuse_dangling_identities(path: &Path, file: &TrustFile) -> Result<()> {
+    for (destination, entry) in &file.destinations {
+        if !file.identities.contains_key(&entry.identity) {
+            bail!(
+                "Mesh trust list '{}' binds destination {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
+                path.display(),
+                entry.identity
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_not_self_label(label: &Option<String>) -> bool {
+    label.as_deref() != Some(SELF_TRUST_LABEL)
+}
+
+/// Moves the labels an older file kept on its records into the people section, in memory
+/// and idempotently: an identity's label becomes the owner's alias of the person, a
+/// destination's the owner's alias of that session. The `this node` mark on this node's own
+/// grant is not a name and stays where it is. An alias already in the people section wins
+/// over a label. The next write persists the move.
+pub(super) fn migrate_labels(file: &mut TrustFile) {
+    let mut moves = Vec::new();
+    for (identity, entry) in &mut file.identities {
+        if entry.label.as_deref() == Some(SELF_TRUST_LABEL) {
+            continue;
+        }
+        if let Some(label) = entry.label.take() {
+            moves.push((identity.clone(), None, label));
+        }
+    }
+    for (destination, entry) in &mut file.destinations {
+        if let Some(label) = entry.label.take() {
+            moves.push((entry.identity.clone(), Some(destination.clone()), label));
+        }
+    }
+    for (identity, destination, label) in moves {
+        if label.trim().is_empty() {
+            continue;
+        }
+        let existing = file
+            .people
+            .get(&identity)
+            .and_then(|person| match &destination {
+                None => person.alias.as_ref(),
+                Some(destination) => person
+                    .sessions
+                    .get(destination)
+                    .and_then(|session| session.alias.as_ref()),
+            });
+        if existing.is_none() {
+            people::set_name(
+                &mut file.people,
+                &identity,
+                destination.as_deref(),
+                Slot::Alias,
+                Some(label),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_trust_file_header_is_ascii_comment_lines() {
+        assert!(TRUST_FILE_HEADER.is_ascii());
+        assert!(TRUST_FILE_HEADER.ends_with('\n'));
+        for line in TRUST_FILE_HEADER.lines() {
+            assert!(line.starts_with("# "), "{line:?}");
+            assert!(line.len() <= 100, "{line:?}");
+        }
+        for section in [
+            "version:",
+            "identities:",
+            "destinations:",
+            "denied_destinations:",
+            "blocked_identities:",
+            "people:",
+        ] {
+            assert!(
+                TRUST_FILE_HEADER.contains(&format!("# {section}")),
+                "the header explains {section}"
+            );
+        }
+        for key in [
+            "added_at",
+            "last_seen_at",
+            "label",
+            "note",
+            "identity",
+            "key_changed",
+            "alias",
+            "advertised",
+            "sessions",
+        ] {
+            assert!(TRUST_FILE_HEADER.contains(key), "the header names {key}");
+        }
+    }
+}
