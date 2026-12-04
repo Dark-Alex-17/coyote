@@ -7,6 +7,7 @@ use crate::mesh::request::{
 };
 use crate::mesh::snapshot::{MeshSnapshot, TurnState};
 use crate::mesh::trust::{Decision, TrustStore};
+use crate::mesh::wire::{Dupes, MapBuilder, MapReader};
 use crate::mesh::{destination_address, display_text, redact_hashes};
 
 use async_trait::async_trait;
@@ -26,6 +27,17 @@ pub(crate) const STATE_UNKNOWN: u64 = 0;
 pub(crate) const STATE_IDLE: u64 = 1;
 pub(crate) const STATE_WORKING: u64 = 2;
 
+/// The word a known state code is shown as. `STATE_UNKNOWN` has none, like any code this
+/// reader does not know; each rendering decides what such a code shows. A new `STATE_*`
+/// code needs a word here.
+pub(crate) fn state_label(code: u64) -> Option<&'static str> {
+    match code {
+        STATE_IDLE => Some("idle"),
+        STATE_WORKING => Some("working"),
+        _ => None,
+    }
+}
+
 /// Caps on the text the card carries, in characters, applied on the serving side.
 /// `DISPLAY_NAME_MAX_CHARS` is the peer-facing cap; announces enforce a separate 64-byte
 /// limit (`MAX_DISPLAY_NAME_BYTES`) at startup.
@@ -40,6 +52,11 @@ pub(crate) const CAP_MAX_CHARS: usize = 32;
 /// Cap on a person's or a session's name, in characters after `display_text` cleaning:
 /// the owner's alias and the `session` and `person_name` names a card advertises.
 pub(crate) const NAME_MAX_CHARS: usize = 64;
+/// Heads the line naming the session a card advertises, as against the bare `session`
+/// key, which always holds your own name for it.
+pub(crate) const ADVERTISED_SESSION_LABEL: &str = "advertised session: ";
+/// Heads the line naming the user a card advertises, as against the bare `user` key.
+pub(crate) const ADVERTISED_USER_LABEL: &str = "advertised user: ";
 /// Most `/status` requests in flight at once from one caller: a `mesh__peers` listing
 /// with its cards, or the background card fetches.
 pub(crate) const STATUS_MAX_CONCURRENCY: usize = 4;
@@ -108,37 +125,37 @@ pub(crate) struct CardTodo {
 
 impl StatusCard {
     pub(crate) fn to_value(&self) -> Value {
-        let mut entries = vec![(Value::from("v"), Value::from(STATUS_CARD_VERSION))];
-        push_text(&mut entries, "display_name", self.display_name.as_deref());
-        push_text(&mut entries, "session", self.session.as_deref());
-        push_text(&mut entries, "person_name", self.person_name.as_deref());
-        push_text(&mut entries, "objective", self.objective.as_deref());
-        let mut state = vec![(Value::from("code"), Value::from(self.state.code))];
-        push_u64(&mut state, "since_secs", self.state.since_secs);
-        entries.push((Value::from("state"), Value::Map(state)));
+        let mut card = MapBuilder::default();
+        card.push("v", STATUS_CARD_VERSION);
+        card.push_opt("display_name", self.display_name.as_deref());
+        card.push_opt("session", self.session.as_deref());
+        card.push_opt("person_name", self.person_name.as_deref());
+        card.push_opt("objective", self.objective.as_deref());
+        let mut state = MapBuilder::default();
+        state.push("code", self.state.code);
+        state.push_opt("since_secs", self.state.since_secs);
+        card.push("state", state.finish());
         if let Some(repo) = &self.repo {
-            let mut map = vec![(Value::from("name"), Value::from(repo.name.as_str()))];
-            push_text(&mut map, "branch", repo.branch.as_deref());
-            entries.push((Value::from("repo"), Value::Map(map)));
+            let mut map = MapBuilder::default();
+            map.push("name", repo.name.as_str());
+            map.push_opt("branch", repo.branch.as_deref());
+            card.push("repo", map.finish());
         }
         if let Some(todo) = &self.todo {
-            let mut map = Vec::new();
-            push_text(&mut map, "goal", todo.goal.as_deref());
-            map.push((Value::from("done"), Value::from(todo.done)));
-            map.push((Value::from("total"), Value::from(todo.total)));
-            entries.push((Value::from("todo"), Value::Map(map)));
+            let mut map = MapBuilder::default();
+            map.push_opt("goal", todo.goal.as_deref());
+            map.push("done", todo.done);
+            map.push("total", todo.total);
+            card.push("todo", map.finish());
         }
-        push_text(&mut entries, "about", self.about.as_deref());
+        card.push_opt("about", self.about.as_deref());
         if !self.caps.is_empty() {
             let caps = self.caps.iter().map(|cap| Value::from(cap.as_str()));
-            entries.push((Value::from("caps"), Value::Array(caps.collect())));
+            card.push("caps", Value::Array(caps.collect()));
         }
-        push_u64(&mut entries, "snapshot_age_secs", self.snapshot_age_secs);
-        entries.push((
-            Value::from("served_at_secs"),
-            Value::from(self.served_at_secs),
-        ));
-        Value::Map(entries)
+        card.push_opt("snapshot_age_secs", self.snapshot_age_secs);
+        card.push("served_at_secs", self.served_at_secs);
+        card.finish()
     }
 
     /// Validates the version first, so a card from a newer Coyote is named as such rather
@@ -201,18 +218,6 @@ impl StatusCard {
     }
 }
 
-fn push_text(entries: &mut Vec<(Value, Value)>, key: &str, text: Option<&str>) {
-    if let Some(text) = text {
-        entries.push((Value::from(key), Value::from(text)));
-    }
-}
-
-fn push_u64(entries: &mut Vec<(Value, Value)>, key: &str, number: Option<u64>) {
-    if let Some(number) = number {
-        entries.push((Value::from(key), Value::from(number)));
-    }
-}
-
 fn malformed(reason: &str) -> StatusError {
     StatusError::Malformed(reason.to_string())
 }
@@ -220,39 +225,30 @@ fn malformed(reason: &str) -> StatusError {
 /// One msgpack map being read as a card or one of its sub-maps. A missing key and a nil
 /// value both read as absent; a present value of the wrong type is malformed, except
 /// under the `_or_absent` and `_or_empty` readers, which keep the rest of the card.
-struct Fields<'a>(&'a [(Value, Value)]);
+/// Of a key sent more than once, the first occurrence is the value.
+struct Fields<'a>(MapReader<'a>);
 
 impl<'a> Fields<'a> {
     fn of(value: &'a Value) -> Option<Self> {
-        value.as_map().map(Vec::as_slice).map(Self)
-    }
-
-    fn get(&self, key: &str) -> Option<&'a Value> {
-        self.0
-            .iter()
-            .find(|(name, _)| name.as_str() == Some(key))
-            .map(|(_, value)| value)
-            .filter(|value| !value.is_nil())
+        MapReader::of(value, Dupes::FirstWins).map(Self)
     }
 
     /// The string at `key` as `display_text` leaves it; `None` when absent or blank.
     fn text(&self, key: &str, max_chars: usize) -> Result<Option<String>, StatusError> {
-        match self.get(key) {
+        match self.0.str(key) {
             None => Ok(None),
-            Some(value) => value
-                .as_str()
+            Some(text) => text
                 .map(|text| display_text(text, max_chars))
-                .ok_or_else(|| malformed(&format!("`{key}` is not a string"))),
+                .map_err(|_| malformed(&format!("`{key}` is not a string"))),
         }
     }
 
     /// `text` for a key added after `v: 1` shipped: a value that is not a string reads as
     /// absent, since a reader from before the key would have accepted the card.
     fn text_or_absent(&self, key: &str, max_chars: usize) -> Option<String> {
-        let value = self.get(key)?;
-        match value.as_str() {
-            Some(text) => display_text(text, max_chars),
-            None => {
+        match self.0.str(key)? {
+            Ok(text) => display_text(text, max_chars),
+            Err(_) => {
                 debug!("Mesh status card `{key}` is not a string; read as absent");
                 None
             }
@@ -264,10 +260,10 @@ impl<'a> Fields<'a> {
     /// is not a string or comes out blank is skipped, and entries past `max_entries` are
     /// dropped; nothing here refuses the card.
     fn text_list_or_empty(&self, key: &str, max_entries: usize, max_chars: usize) -> Vec<String> {
-        let Some(value) = self.get(key) else {
+        let Some(entries) = self.0.array(key) else {
             return Vec::new();
         };
-        let Some(entries) = value.as_array() else {
+        let Ok(entries) = entries else {
             debug!("Mesh status card `{key}` is not a list; read as empty");
             return Vec::new();
         };
@@ -285,11 +281,10 @@ impl<'a> Fields<'a> {
     }
 
     fn u64(&self, key: &str) -> Result<Option<u64>, StatusError> {
-        self.get(key)
-            .map(|value| {
-                value
-                    .as_u64()
-                    .ok_or_else(|| malformed(&format!("`{key}` is not a non-negative integer")))
+        self.0
+            .u64(key)
+            .map(|number| {
+                number.map_err(|_| malformed(&format!("`{key}` is not a non-negative integer")))
             })
             .transpose()
     }
@@ -303,9 +298,11 @@ impl<'a> Fields<'a> {
     }
 
     fn map(&self, key: &str) -> Result<Option<Fields<'a>>, StatusError> {
-        self.get(key)
-            .map(|value| {
-                Fields::of(value).ok_or_else(|| malformed(&format!("`{key}` is not a map")))
+        self.0
+            .map(key)
+            .map(|map| {
+                map.map(Fields)
+                    .map_err(|_| malformed(&format!("`{key}` is not a map")))
             })
             .transpose()
     }
@@ -336,10 +333,10 @@ pub(crate) fn render_for_human(card: &StatusCard, now: SystemTime) -> String {
         card.display_name.as_deref().unwrap_or("(none)")
     )];
     if let Some(session) = &card.session {
-        lines.push(format!("advertised session: {session}"));
+        lines.push(format!("{ADVERTISED_SESSION_LABEL}{session}"));
     }
     if let Some(person_name) = &card.person_name {
-        lines.push(format!("advertised user: {person_name}"));
+        lines.push(format!("{ADVERTISED_USER_LABEL}{person_name}"));
     }
     lines.push(format!(
         "objective: {}",
@@ -351,11 +348,11 @@ pub(crate) fn render_for_human(card: &StatusCard, now: SystemTime) -> String {
     if !card.caps.is_empty() {
         lines.push(format!("caps: {}", card.caps.join(", ")));
     }
-    let state = match card.state.code {
-        STATE_IDLE => "idle".to_string(),
-        STATE_WORKING => "working".to_string(),
-        STATE_UNKNOWN => "unknown".to_string(),
-        code => format!("unknown ({code})"),
+    let code = card.state.code;
+    let state = match state_label(code) {
+        Some(label) => label.to_string(),
+        None if code == STATE_UNKNOWN => "unknown".to_string(),
+        None => format!("unknown ({code})"),
     };
     lines.push(format!("state: {state}"));
     if let Some(since) = card.state.since_secs {
@@ -1849,6 +1846,144 @@ mod tests {
         }
     }
 
+    /// A key sent twice reads as its first occurrence, in the card and in its sub-maps,
+    /// and a nil first occurrence hides a later value rather than falling through to it.
+    #[test]
+    fn a_repeated_card_key_reads_as_its_first_occurrence_even_when_that_is_nil() {
+        let value = Value::Map(vec![
+            (Value::from("v"), Value::from(STATUS_CARD_VERSION)),
+            (Value::from("v"), Value::from(STATUS_CARD_VERSION + 1)),
+            (Value::from("objective"), Value::from("first")),
+            (Value::from("objective"), Value::from("second")),
+            (Value::from("display_name"), Value::Nil),
+            (Value::from("display_name"), Value::from("hidden")),
+            (Value::from("about"), Value::Nil),
+            (Value::from("about"), Value::from("hidden")),
+            (
+                Value::from("state"),
+                Value::Map(vec![
+                    (Value::from("code"), Value::from(STATE_IDLE)),
+                    (Value::from("code"), Value::from(STATE_WORKING)),
+                    (Value::from("since_secs"), Value::Nil),
+                    (Value::from("since_secs"), Value::from(9u64)),
+                ]),
+            ),
+            (Value::from("state"), Value::from("not a map")),
+            (
+                Value::from("todo"),
+                Value::Map(vec![
+                    (Value::from("done"), Value::from(1u64)),
+                    (Value::from("done"), Value::from(2u64)),
+                    (Value::from("total"), Value::from(3u64)),
+                ]),
+            ),
+            (Value::from("caps"), Value::Nil),
+            (
+                Value::from("caps"),
+                Value::Array(vec![Value::from("fetch")]),
+            ),
+            (Value::from("served_at_secs"), Value::from(5u64)),
+            (Value::from("served_at_secs"), Value::from("late")),
+        ]);
+        let card = StatusCard::from_value(&value).unwrap();
+        assert_eq!(card.objective.as_deref(), Some("first"));
+        assert_eq!(card.display_name, None);
+        assert_eq!(card.about, None);
+        assert_eq!(card.state.code, STATE_IDLE);
+        assert_eq!(card.state.since_secs, None);
+        assert_eq!(card.todo.map(|todo| todo.done), Some(1));
+        assert!(card.caps.is_empty(), "{:?}", card.caps);
+        assert_eq!(card.served_at_secs, 5);
+
+        let hidden_required = Value::Map(vec![
+            (Value::from("v"), Value::Nil),
+            (Value::from("v"), Value::from(STATUS_CARD_VERSION)),
+        ]);
+        assert_eq!(
+            StatusCard::from_value(&hidden_required),
+            Err(malformed("`v` is missing"))
+        );
+    }
+
+    /// A card string is a msgpack `str` holding UTF-8 and nothing else: `bin`, or a `str`
+    /// whose bytes are not UTF-8, is not a string to a required-type key.
+    #[test]
+    fn card_text_is_a_utf8_str_only() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        for wrong in [
+            Value::Binary(b"objective".to_vec()),
+            non_utf8_str(&[0xff, b'o', b'k']),
+        ] {
+            assert_eq!(
+                StatusCard::from_value(&card_with("objective", wrong.clone())),
+                Err(malformed("`objective` is not a string")),
+                "{wrong:?}"
+            );
+            let repo = Value::Map(vec![(Value::from("name"), wrong.clone())]);
+            assert_eq!(
+                StatusCard::from_value(&card_with("repo", repo)),
+                Err(malformed("`name` is not a string")),
+                "{wrong:?}"
+            );
+            let card = StatusCard::from_value(&card_with("session", wrong.clone())).unwrap();
+            assert_eq!(card.session, None, "{wrong:?}");
+        }
+    }
+
+    /// Only string keys name a field; an integer key is skipped whatever it holds.
+    #[test]
+    fn integer_card_keys_name_nothing() {
+        let value = Value::Map(vec![
+            (Value::from(0u64), Value::from("objective")),
+            (Value::from("v"), Value::from(1u64)),
+            (
+                Value::from("state"),
+                Value::Map(vec![
+                    (Value::from(1u64), Value::from(STATE_WORKING)),
+                    (Value::from("code"), Value::from(STATE_IDLE)),
+                ]),
+            ),
+            (Value::from(2u64), Value::from(5u64)),
+        ]);
+        assert_eq!(
+            StatusCard::from_value(&value),
+            Err(malformed("`served_at_secs` is missing"))
+        );
+        let Value::Map(mut entries) = value else {
+            unreachable!("the fixture is a map");
+        };
+        entries.push((Value::from("served_at_secs"), Value::from(5u64)));
+        let card = StatusCard::from_value(&Value::Map(entries)).unwrap();
+        assert_eq!(card.objective, None);
+        assert_eq!(card.state.code, STATE_IDLE);
+    }
+
+    /// A count is an unsigned integer: a negative one or a float is malformed, and one
+    /// past `u32::MAX` saturates. `v` is read the same way.
+    #[test]
+    fn card_numbers_are_unsigned_integers_and_todo_counts_saturate() {
+        for wrong in [Value::from(-1i64), Value::F64(1.0), Value::from("1")] {
+            assert_eq!(
+                StatusCard::from_value(&with_version(
+                    &build_card(None, None, None, None, None, &[], now()),
+                    wrong.clone()
+                )),
+                Err(malformed("`v` is not a non-negative integer")),
+                "{wrong:?}"
+            );
+        }
+        let card = StatusCard::from_value(&card_with(
+            "todo",
+            todo_map(Value::from(u64::from(u32::MAX) + 1), Value::from(0u64)),
+        ))
+        .unwrap();
+        assert_eq!(
+            card.todo.map(|todo| (todo.done, todo.total)),
+            Some((u32::MAX, 0))
+        );
+    }
+
     /// A `v: 1` reader that did not know `about` and `caps` would have ignored them, so a
     /// malformed one may not refuse the card now; the rest reads as if they were absent.
     #[test]
@@ -2239,6 +2374,21 @@ mod tests {
         assert!(!text.contains("since:"), "{text}");
         assert!(!text.contains("repo:"), "{text}");
         assert!(text.contains("served: 0s ago"), "{text}");
+    }
+
+    #[test]
+    fn human_rendering_labels_each_state_code_on_its_own_line() {
+        for (code, line) in [
+            (STATE_UNKNOWN, "state: unknown"),
+            (STATE_IDLE, "state: idle"),
+            (STATE_WORKING, "state: working"),
+            (7, "state: unknown (7)"),
+        ] {
+            let mut card = build_card(None, None, None, None, None, &[], now());
+            card.state.code = code;
+            let text = render_for_human(&card, now());
+            assert!(text.lines().any(|shown| shown == line), "{code}: {text}");
+        }
     }
 
     /// The session and user a card advertises read as advertised, never as the bare

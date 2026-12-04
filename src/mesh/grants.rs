@@ -9,19 +9,18 @@
 //! to land. Every read parses the whole file and refuses it on the first bad line, as the
 //! pending store does, and the file is cache, so the remedy is to move it aside.
 
+use crate::mesh::jsonl::{JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{PEER_ID_MAX_CHARS, is_wire_id};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::shares::PeerRef;
 use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, rfc3339_utc};
-use crate::mesh::{mesh_cache_dir, parse_rfc3339, write_atomically};
+use crate::mesh::{mesh_cache_dir, parse_rfc3339};
 
 use anyhow::{Context, Result, bail};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 pub(crate) const GRANT_RECORD_VERSION: u64 = 1;
@@ -56,6 +55,51 @@ pub(crate) struct GrantedPath {
     /// How many uses the grant lent, the ceiling a `refund` may raise `uses_left` to.
     pub uses: u32,
     pub uses_left: u32,
+}
+
+const GRANT_STORE: Store = Store {
+    store: "grant store",
+    record: "grant",
+    version: GRANT_RECORD_VERSION,
+    remedy: Remedy::Cache,
+};
+
+/// Like every mesh store, the data file and its lock are owner-only. A write waits on
+/// another process's lock for as long as it is held.
+const STORE_OPTIONS: StoreOptions = StoreOptions {
+    lock_wait: LockWait::Blocking,
+};
+
+/// A grant is keyed by its id and its peer together, so the store looks records up itself
+/// rather than through `KeyedRecord`.
+impl StoreRecord for GrantRecord {
+    // Spelled with its path because the schema scan takes every `: Store =` for a
+    // literal; this one names the literal above, which the scan does read.
+    const NAMES: crate::mesh::schema::Store = GRANT_STORE;
+    const STAMP_ARTICLE: &'static str = "an";
+
+    fn stamp(&self) -> (&'static str, &str) {
+        ("expires", &self.expires)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version != GRANT_RECORD_VERSION {
+            bail!(
+                "A grant record is version {} but this Coyote writes version {GRANT_RECORD_VERSION}; refusing to store it.",
+                self.version
+            );
+        }
+        Ok(())
+    }
+
+    /// A path holding more uses than it was lent would read as one a refund may keep
+    /// growing.
+    fn refuse_loaded(&self) -> Option<&'static str> {
+        self.paths
+            .iter()
+            .any(|granted| granted.uses_left > granted.uses)
+            .then_some("has a path with more uses left than were granted")
+    }
 }
 
 impl GrantRecord {
@@ -107,17 +151,16 @@ impl GrantRecord {
 /// The grants one instance has given, keyed by instance because a fork answers its own
 /// access requests and must not hand out the original's.
 pub(crate) struct GrantStore {
-    path: PathBuf,
-    /// Orders the read-modify-write of every mutation within this process; `file_lock`
-    /// does the same across processes.
-    write_lock: Mutex<()>,
+    file: JsonlStore<GrantRecord>,
 }
 
 impl GrantStore {
     pub(crate) fn new(cache_dir: &Path, instance_id: &str) -> Self {
         Self {
-            path: mesh_cache_dir(cache_dir).join(format!("grants-{instance_id}.jsonl")),
-            write_lock: Mutex::new(()),
+            file: JsonlStore::new(
+                mesh_cache_dir(cache_dir).join(format!("grants-{instance_id}.jsonl")),
+                STORE_OPTIONS,
+            ),
         }
     }
 
@@ -131,7 +174,7 @@ impl GrantStore {
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.file.path()
     }
 
     /// Records `paths` as fetchable by the instance at `peer_destination`, each
@@ -189,15 +232,14 @@ impl GrantStore {
             paths: granted,
             expires: rfc3339_utc(expires),
         };
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        records.retain(|existing| {
-            !(existing.is_expired(now)
-                || (existing.id == record.id && same_hash(&existing.peer, &record.peer)))
-        });
-        records.push(record.clone());
-        self.write_all(&records)?;
+        self.file.with_locked(|mut records| {
+            records.retain(|existing| {
+                !(existing.is_expired(now)
+                    || (existing.id == record.id && same_hash(&existing.peer, &record.peer)))
+            });
+            records.push(record.clone());
+            self.write_all(&records)
+        })?;
         Ok(record)
     }
 
@@ -207,19 +249,16 @@ impl GrantStore {
         let Some(peer) = canonical_hash(peer_destination) else {
             return Ok(false);
         };
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let before = records.len();
-        records.retain(|existing| !(existing.id == id && same_hash(&existing.peer, &peer)));
-        let revoked = records.len() < before;
-        if revoked {
-            self.write_all(&records)?;
-        }
-        Ok(revoked)
+        let revoked = self.file.with_locked_if_exists(|mut records| {
+            let before = records.len();
+            records.retain(|existing| !(existing.id == id && same_hash(&existing.peer, &peer)));
+            let revoked = records.len() < before;
+            if revoked {
+                self.write_all(&records)?;
+            }
+            Ok(revoked)
+        })?;
+        Ok(revoked.unwrap_or(false))
     }
 
     /// A preview of whether `peer` could fetch `path` right now: an unexpired grant for
@@ -232,18 +271,15 @@ impl GrantStore {
         path: &str,
         now: SystemTime,
     ) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        if evict(&mut records, now) > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(records
-            .iter()
-            .any(|record| record.is_for(peer) && record.has_use_for(path)))
+        let granted = self.file.with_locked_if_exists(|mut records| {
+            if evict(&mut records, now) > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(records
+                .iter()
+                .any(|record| record.is_for(peer) && record.has_use_for(path)))
+        })?;
+        Ok(granted.unwrap_or(false))
     }
 
     /// Reserves one use of `path` for `peer`, on the first unexpired grant that still has
@@ -251,21 +287,18 @@ impl GrantStore {
     /// is already spent; a caller serving on a grant must refuse the fetch on it. A grant
     /// whose every use is spent stays on file until it expires, so `refund` has a record.
     pub(crate) fn consume(&self, peer: &PeerRef<'_>, path: &str, now: SystemTime) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let swept = evict(&mut records, now);
-        let spent = records
-            .iter_mut()
-            .filter(|record| record.is_for(peer))
-            .any(|record| record.spend(path));
-        if spent || swept > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(spent)
+        let spent = self.file.with_locked_if_exists(|mut records| {
+            let swept = evict(&mut records, now);
+            let spent = records
+                .iter_mut()
+                .filter(|record| record.is_for(peer))
+                .any(|record| record.spend(path));
+            if spent || swept > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(spent)
+        })?;
+        Ok(spent.unwrap_or(false))
     }
 
     /// Hands back a use `consume` reserved, when the fetch it was reserved for could not
@@ -275,162 +308,43 @@ impl GrantStore {
     /// says nothing was restored, either because every grant already holds its full
     /// count or because the grant expired in between and the use went with it.
     pub(crate) fn refund(&self, peer: &PeerRef<'_>, path: &str, now: SystemTime) -> Result<bool> {
-        if !self.path.exists() {
-            return Ok(false);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let swept = evict(&mut records, now);
-        let restored = records
-            .iter_mut()
-            .filter(|record| record.is_for(peer))
-            .any(|record| record.restore(path));
-        if restored || swept > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(restored)
+        let restored = self.file.with_locked_if_exists(|mut records| {
+            let swept = evict(&mut records, now);
+            let restored = records
+                .iter_mut()
+                .filter(|record| record.is_for(peer))
+                .any(|record| record.restore(path));
+            if restored || swept > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(restored)
+        })?;
+        Ok(restored.unwrap_or(false))
     }
 
     pub(crate) fn prune(&self, now: SystemTime) -> Result<usize> {
-        // Nothing to prune means nothing to lock: taking the file lock would create the
-        // cache directory for a store that does not exist yet.
-        if !self.path.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut records = self.read_all()?;
-        let removed = evict(&mut records, now);
-        if removed > 0 {
-            self.write_all(&records)?;
-        }
-        Ok(removed)
+        let removed = self.file.with_locked_if_exists(|mut records| {
+            let removed = evict(&mut records, now);
+            if removed > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(removed)
+        })?;
+        Ok(removed.unwrap_or(0))
     }
 
     #[cfg(test)]
     pub(crate) fn list(&self) -> Result<Vec<GrantRecord>> {
-        self.read_all()
+        self.file.list()
     }
 
-    /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
-    /// Coyote process of one identity shares the cache directory, and `write_atomically`
-    /// renames over the file itself, so the lock lives on a sibling that is never replaced.
-    fn file_lock(&self) -> Result<File> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
-        }
-        let lock_path = self.path.with_added_extension("lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| {
-                format!(
-                    "Failed to open mesh grant store lock '{}'",
-                    lock_path.display()
-                )
-            })?;
-        file.lock().with_context(|| {
-            format!(
-                "Failed to lock mesh grant store lock '{}'",
-                lock_path.display()
-            )
-        })?;
-        Ok(file)
-    }
-
-    /// Every record in the file, refusing the whole file on the first line that is not a
-    /// grant of this version with a readable expiry and no path holding more uses than
-    /// it was lent: a grant whose expiry does not parse would otherwise read as one that
-    /// never expires, and one with surplus uses as one a refund may keep growing.
-    fn read_all(&self) -> Result<Vec<GrantRecord>> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("Failed to read mesh grant store '{}'", self.path.display())
-                });
-            }
-        };
-        let mut records = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            // The version is read on its own first so a record from a newer Coyote is
-            // named as such rather than failing on whatever field the newer layout added.
-            let probe: VersionProbe = serde_json::from_str(line).with_context(|| {
-                unversioned_refusal(
-                    "grant store",
-                    &self.path,
-                    Some(index + 1),
-                    GRANT_RECORD_VERSION,
-                    Remedy::Cache,
-                )
-            })?;
-            if probe.version != GRANT_RECORD_VERSION {
-                bail!(version_refusal(
-                    "grant store",
-                    &self.path,
-                    Some(index + 1),
-                    probe.version,
-                    GRANT_RECORD_VERSION,
-                    Remedy::Cache
-                ));
-            }
-            let record: GrantRecord = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "Mesh grant store '{}' line {} is not a grant. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                )
-            })?;
-            if parse_rfc3339(&record.expires).is_none() {
-                bail!(
-                    "Mesh grant store '{}' line {} has an `expires` that is not an RFC 3339 timestamp. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                );
-            }
-            if record
-                .paths
-                .iter()
-                .any(|granted| granted.uses_left > granted.uses)
-            {
-                bail!(
-                    "Mesh grant store '{}' line {} has a path with more uses left than were granted. {}",
-                    self.path.display(),
-                    index + 1,
-                    Remedy::Cache.sentence()
-                );
-            }
-            records.push(record);
-        }
-        Ok(records)
-    }
-
+    /// Refuses the whole write, before anything reaches the file, on a record the reader
+    /// would refuse by its version. The caller holds the store's locks, or is a test.
     fn write_all(&self, records: &[GrantRecord]) -> Result<()> {
-        let mut text = String::new();
         for record in records {
-            if record.version != GRANT_RECORD_VERSION {
-                bail!(
-                    "A grant record is version {} but this Coyote writes version {GRANT_RECORD_VERSION}; refusing to store it.",
-                    record.version
-                );
-            }
-            text.push_str(
-                &serde_json::to_string(record).context("Failed to serialize a mesh grant")?,
-            );
-            text.push('\n');
+            record.validate()?;
         }
-        write_atomically(&self.path, text.as_bytes())
+        self.file.write_all(records)
     }
 }
 
@@ -445,16 +359,11 @@ fn evict(records: &mut Vec<GrantRecord>, now: SystemTime) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::hex_lower;
-    use crate::mesh::test_support::TempDir;
-
-    fn t(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
-
-    fn fake_hash(fill: u8) -> String {
-        hex_lower(&[fill; 16])
-    }
+    use crate::mesh::jsonl::lock_waits;
+    #[cfg(unix)]
+    use crate::mesh::test_support::siblings_of;
+    use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
+    use std::fs;
 
     fn paths(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| (*text).to_string()).collect()
@@ -481,13 +390,18 @@ mod tests {
             destination: &destination,
         };
 
-        let store = GrantStore::open(&tmp.path, "inst", t(1_000)).unwrap();
+        let store = GrantStore::open(&tmp.path, "inst", t_epoch(1_000)).unwrap();
 
         assert!(store.list().unwrap().is_empty());
-        assert!(!store.is_granted(&peer, "docs/a.md", t(1_000)).unwrap());
-        assert!(!store.consume(&peer, "docs/a.md", t(1_000)).unwrap());
+        assert!(
+            !store
+                .is_granted(&peer, "docs/a.md", t_epoch(1_000))
+                .unwrap()
+        );
+        assert!(!store.consume(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
+        assert!(!store.refund(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
         assert!(!store.revoke("req", &destination).unwrap());
-        assert_eq!(store.prune(t(1_000)).unwrap(), 0);
+        assert_eq!(store.prune(t_epoch(1_000)).unwrap(), 0);
         assert!(!mesh_cache_dir(&tmp.path).exists());
     }
 
@@ -503,11 +417,11 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
 
-        assert_eq!(record.expires, rfc3339_utc(t(1_900)));
+        assert_eq!(record.expires, rfc3339_utc(t_epoch(1_900)));
         assert_eq!(
             record.paths,
             [GrantedPath {
@@ -530,11 +444,17 @@ mod tests {
                 &destination.to_ascii_uppercase(),
                 &paths(&["docs/a.md", "docs/b.md", "docs/a.md"]),
                 Some(Duration::from_secs(60)),
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         store
-            .grant("req-2", &destination, &paths(&["src/x.rs"]), None, t(1_000))
+            .grant(
+                "req-2",
+                &destination,
+                &paths(&["src/x.rs"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
         let replaced = store
             .grant(
@@ -542,7 +462,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/c.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
 
@@ -556,8 +476,16 @@ mod tests {
             identity: &fake_hash(0x1a),
             destination: &destination,
         };
-        assert!(!store.is_granted(&peer, "docs/a.md", t(1_000)).unwrap());
-        assert!(store.is_granted(&peer, "docs/c.md", t(1_000)).unwrap());
+        assert!(
+            !store
+                .is_granted(&peer, "docs/a.md", t_epoch(1_000))
+                .unwrap()
+        );
+        assert!(
+            store
+                .is_granted(&peer, "docs/c.md", t_epoch(1_000))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -565,18 +493,18 @@ mod tests {
         let (store, _tmp) = store("grants-refused");
 
         let err = store
-            .grant("req", "bob", &paths(&["docs/a.md"]), None, t(0))
+            .grant("req", "bob", &paths(&["docs/a.md"]), None, t_epoch(0))
             .unwrap_err()
             .to_string();
         assert!(err.contains("32-hex destination hash"), "{err}");
         let err = store
-            .grant("req", &fake_hash(0x2b), &[], None, t(0))
+            .grant("req", &fake_hash(0x2b), &[], None, t_epoch(0))
             .unwrap_err()
             .to_string();
         assert!(err.contains("between 1 and 16"), "{err}");
         let many: Vec<String> = (0..17).map(|n| format!("docs/{n}.md")).collect();
         let err = store
-            .grant("req", &fake_hash(0x2b), &many, None, t(0))
+            .grant("req", &fake_hash(0x2b), &many, None, t_epoch(0))
             .unwrap_err()
             .to_string();
         assert!(err.contains("not 17"), "{err}");
@@ -584,7 +512,7 @@ mod tests {
             let err = format!(
                 "{:#}",
                 store
-                    .grant("req", &fake_hash(0x2b), &paths(&[bad]), None, t(0))
+                    .grant("req", &fake_hash(0x2b), &paths(&[bad]), None, t_epoch(0))
                     .unwrap_err()
             );
             assert!(err.contains("not a wire path"), "{bad:?}: {err}");
@@ -606,14 +534,26 @@ mod tests {
             &"x".repeat(PEER_ID_MAX_CHARS + 1),
         ] {
             let err = store
-                .grant(bad, &fake_hash(0x2b), &paths(&["docs/a.md"]), None, t(0))
+                .grant(
+                    bad,
+                    &fake_hash(0x2b),
+                    &paths(&["docs/a.md"]),
+                    None,
+                    t_epoch(0),
+                )
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("[0-9A-Za-z_.:-]"), "{bad:?}: {err}");
         }
         for good in ["req-1", "a.b:c_d", &"x".repeat(PEER_ID_MAX_CHARS)] {
             store
-                .grant(good, &fake_hash(0x2b), &paths(&["docs/a.md"]), None, t(0))
+                .grant(
+                    good,
+                    &fake_hash(0x2b),
+                    &paths(&["docs/a.md"]),
+                    None,
+                    t_epoch(0),
+                )
                 .unwrap();
         }
         assert_eq!(store.list().unwrap().len(), 3);
@@ -624,10 +564,10 @@ mod tests {
         let (store, _tmp) = store("grants-two-peers");
         let (first, second) = (fake_hash(0x2b), fake_hash(0x3c));
         store
-            .grant("req", &first, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant("req", &first, &paths(&["docs/a.md"]), None, t_epoch(1_000))
             .unwrap();
         store
-            .grant("req", &second, &paths(&["docs/b.md"]), None, t(1_000))
+            .grant("req", &second, &paths(&["docs/b.md"]), None, t_epoch(1_000))
             .unwrap();
 
         let records = store.list().unwrap();
@@ -644,25 +584,25 @@ mod tests {
         };
         assert!(
             store
-                .is_granted(&first_peer, "docs/a.md", t(1_000))
+                .is_granted(&first_peer, "docs/a.md", t_epoch(1_000))
                 .unwrap()
         );
         assert!(
             store
-                .is_granted(&second_peer, "docs/b.md", t(1_000))
+                .is_granted(&second_peer, "docs/b.md", t_epoch(1_000))
                 .unwrap()
         );
         store
-            .grant("req", &second, &paths(&["docs/c.md"]), None, t(1_000))
+            .grant("req", &second, &paths(&["docs/c.md"]), None, t_epoch(1_000))
             .unwrap();
         assert!(
             store
-                .is_granted(&first_peer, "docs/a.md", t(1_000))
+                .is_granted(&first_peer, "docs/a.md", t_epoch(1_000))
                 .unwrap()
         );
         assert!(
             !store
-                .is_granted(&second_peer, "docs/b.md", t(1_000))
+                .is_granted(&second_peer, "docs/b.md", t_epoch(1_000))
                 .unwrap()
         );
     }
@@ -672,13 +612,19 @@ mod tests {
         let (store, _tmp) = store("grants-revoke");
         let (identity, first, second) = (fake_hash(0x1a), fake_hash(0x2b), fake_hash(0x3c));
         store
-            .grant("req", &first, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant("req", &first, &paths(&["docs/a.md"]), None, t_epoch(1_000))
             .unwrap();
         store
-            .grant("req", &second, &paths(&["docs/b.md"]), None, t(1_000))
+            .grant("req", &second, &paths(&["docs/b.md"]), None, t_epoch(1_000))
             .unwrap();
         store
-            .grant("other", &first, &paths(&["docs/c.md"]), None, t(1_000))
+            .grant(
+                "other",
+                &first,
+                &paths(&["docs/c.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
         let first_peer = PeerRef {
             identity: &identity,
@@ -693,17 +639,17 @@ mod tests {
 
         assert!(
             !store
-                .is_granted(&first_peer, "docs/a.md", t(1_000))
+                .is_granted(&first_peer, "docs/a.md", t_epoch(1_000))
                 .unwrap()
         );
         assert!(
             store
-                .is_granted(&first_peer, "docs/c.md", t(1_000))
+                .is_granted(&first_peer, "docs/c.md", t_epoch(1_000))
                 .unwrap()
         );
         assert!(
             store
-                .is_granted(&second_peer, "docs/b.md", t(1_000))
+                .is_granted(&second_peer, "docs/b.md", t_epoch(1_000))
                 .unwrap()
         );
         assert_eq!(store.list().unwrap().len(), 2);
@@ -716,23 +662,41 @@ mod tests {
         let (store, _tmp) = store("grants-match");
         let (identity, destination, other) = (fake_hash(0x1a), fake_hash(0x2b), fake_hash(0x3c));
         store
-            .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant(
+                "req",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
 
         let peer = PeerRef {
             identity: &identity,
             destination: &destination,
         };
-        assert!(store.is_granted(&peer, "docs/a.md", t(1_000)).unwrap());
-        assert!(!store.is_granted(&peer, "docs/A.md", t(1_000)).unwrap());
-        assert!(!store.is_granted(&peer, "docs/a.md/", t(1_000)).unwrap());
+        assert!(
+            store
+                .is_granted(&peer, "docs/a.md", t_epoch(1_000))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_granted(&peer, "docs/A.md", t_epoch(1_000))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_granted(&peer, "docs/a.md/", t_epoch(1_000))
+                .unwrap()
+        );
         let by_identity_only = PeerRef {
             identity: &destination,
             destination: &other,
         };
         assert!(
             !store
-                .is_granted(&by_identity_only, "docs/a.md", t(1_000))
+                .is_granted(&by_identity_only, "docs/a.md", t_epoch(1_000))
                 .unwrap(),
             "a grant is for one instance, not every instance of the identity"
         );
@@ -748,17 +712,29 @@ mod tests {
         };
         let granted = ["docs/a.md", "src/b.rs", "notes/c.txt"];
         store
-            .grant("req", &destination, &paths(&granted), None, t(1_000))
+            .grant("req", &destination, &paths(&granted), None, t_epoch(1_000))
             .unwrap();
 
         for path in granted {
-            assert!(store.is_granted(&peer, path, t(1_001)).unwrap(), "{path}");
-            assert!(store.consume(&peer, path, t(1_001)).unwrap(), "{path}");
+            assert!(
+                store.is_granted(&peer, path, t_epoch(1_001)).unwrap(),
+                "{path}"
+            );
+            assert!(
+                store.consume(&peer, path, t_epoch(1_001)).unwrap(),
+                "{path}"
+            );
         }
 
         for path in granted {
-            assert!(!store.is_granted(&peer, path, t(1_002)).unwrap(), "{path}");
-            assert!(!store.consume(&peer, path, t(1_002)).unwrap(), "{path}");
+            assert!(
+                !store.is_granted(&peer, path, t_epoch(1_002)).unwrap(),
+                "{path}"
+            );
+            assert!(
+                !store.consume(&peer, path, t_epoch(1_002)).unwrap(),
+                "{path}"
+            );
         }
         let records = store.list().unwrap();
         assert_eq!(records.len(), 1, "{records:#?}");
@@ -784,11 +760,11 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md", "docs/b.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
 
-        assert!(store.consume(&peer, "docs/a.md", t(1_000)).unwrap());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
 
         let records = store.list().unwrap();
         assert_eq!(
@@ -806,8 +782,16 @@ mod tests {
                 },
             ]
         );
-        assert!(!store.is_granted(&peer, "docs/a.md", t(1_000)).unwrap());
-        assert!(store.is_granted(&peer, "docs/b.md", t(1_000)).unwrap());
+        assert!(
+            !store
+                .is_granted(&peer, "docs/a.md", t_epoch(1_000))
+                .unwrap()
+        );
+        assert!(
+            store
+                .is_granted(&peer, "docs/b.md", t_epoch(1_000))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -824,23 +808,23 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 Some(Duration::from_secs(10)),
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
-        assert!(store.consume(&peer, "docs/a.md", t(1_001)).unwrap());
-        assert!(!store.consume(&peer, "docs/a.md", t(1_001)).unwrap());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_001)).unwrap());
+        assert!(!store.consume(&peer, "docs/a.md", t_epoch(1_001)).unwrap());
 
-        assert!(store.refund(&peer, "docs/a.md", t(1_002)).unwrap());
+        assert!(store.refund(&peer, "docs/a.md", t_epoch(1_002)).unwrap());
 
         assert_eq!(store.list().unwrap()[0].paths[0].uses_left, 1);
         assert!(
-            !store.refund(&peer, "docs/b.md", t(1_002)).unwrap(),
+            !store.refund(&peer, "docs/b.md", t_epoch(1_002)).unwrap(),
             "a path the grant never named takes no refund"
         );
-        assert!(store.consume(&peer, "docs/a.md", t(1_003)).unwrap());
-        assert!(!store.refund(&peer, "docs/a.md", t(1_010)).unwrap());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_003)).unwrap());
+        assert!(!store.refund(&peer, "docs/a.md", t_epoch(1_010)).unwrap());
         assert!(store.list().unwrap().is_empty());
-        assert!(!store.consume(&peer, "docs/a.md", t(1_010)).unwrap());
+        assert!(!store.consume(&peer, "docs/a.md", t_epoch(1_010)).unwrap());
     }
 
     #[test]
@@ -852,21 +836,27 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant(
+                "req",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
-        assert!(store.consume(&peer, "docs/a.md", t(1_001)).unwrap());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_001)).unwrap());
 
-        assert!(store.refund(&peer, "docs/a.md", t(1_002)).unwrap());
+        assert!(store.refund(&peer, "docs/a.md", t_epoch(1_002)).unwrap());
         assert!(
-            !store.refund(&peer, "docs/a.md", t(1_002)).unwrap(),
+            !store.refund(&peer, "docs/a.md", t_epoch(1_002)).unwrap(),
             "a second refund has no consume to pair with"
         );
 
         let granted = &store.list().unwrap()[0].paths[0];
         assert_eq!(granted.uses, 1);
         assert_eq!(granted.uses_left, 1);
-        assert!(store.consume(&peer, "docs/a.md", t(1_003)).unwrap());
-        assert!(!store.consume(&peer, "docs/a.md", t(1_003)).unwrap());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_003)).unwrap());
+        assert!(!store.consume(&peer, "docs/a.md", t_epoch(1_003)).unwrap());
     }
 
     #[test]
@@ -878,16 +868,22 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant(
+                "req",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
-        assert!(store.consume(&peer, "docs/a.md", t(1_000)).unwrap());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
 
         let records = store.list().unwrap();
         assert_eq!(records.len(), 1, "{records:#?}");
         assert_eq!(records[0].paths[0].uses_left, 0);
-        assert_eq!(store.prune(t(1_000)).unwrap(), 0);
+        assert_eq!(store.prune(t_epoch(1_000)).unwrap(), 0);
         assert_eq!(store.list().unwrap().len(), 1);
-        assert_eq!(store.prune(t(1_000 + 15 * 60)).unwrap(), 1);
+        assert_eq!(store.prune(t_epoch(1_000 + 15 * 60)).unwrap(), 1);
         assert!(store.list().unwrap().is_empty());
     }
 
@@ -906,16 +902,28 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 Some(Duration::from_secs(10)),
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         store
-            .grant("long", &destination, &paths(&["docs/b.md"]), None, t(1_000))
+            .grant(
+                "long",
+                &destination,
+                &paths(&["docs/b.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
 
-        assert!(store.is_granted(&peer, "docs/a.md", t(1_009)).unwrap());
         assert!(
-            !store.is_granted(&peer, "docs/a.md", t(1_010)).unwrap(),
+            store
+                .is_granted(&peer, "docs/a.md", t_epoch(1_009))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_granted(&peer, "docs/a.md", t_epoch(1_010))
+                .unwrap(),
             "a grant expires exactly at its stamp"
         );
         let ids: Vec<String> = store.list().unwrap().into_iter().map(|r| r.id).collect();
@@ -925,16 +933,16 @@ mod tests {
             "the check rewrote the file without the expired grant"
         );
 
-        let reopened = GrantStore::open(&tmp.path, "inst", t(1_000 + 15 * 60)).unwrap();
+        let reopened = GrantStore::open(&tmp.path, "inst", t_epoch(1_000 + 15 * 60)).unwrap();
         assert!(reopened.list().unwrap().is_empty());
         assert!(
             !reopened
-                .is_granted(&peer, "docs/b.md", t(1_000 + 15 * 60))
+                .is_granted(&peer, "docs/b.md", t_epoch(1_000 + 15 * 60))
                 .unwrap()
         );
         assert!(
             !reopened
-                .consume(&peer, "docs/b.md", t(1_000 + 15 * 60))
+                .consume(&peer, "docs/b.md", t_epoch(1_000 + 15 * 60))
                 .unwrap()
         );
     }
@@ -953,7 +961,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         store
@@ -962,16 +970,22 @@ mod tests {
                 &destination,
                 &paths(&["docs/b.md"]),
                 Some(Duration::from_secs(1)),
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         store
-            .grant("live", &destination, &paths(&["docs/c.md"]), None, t(1_000))
+            .grant(
+                "live",
+                &destination,
+                &paths(&["docs/c.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
-        assert!(store.consume(&peer, "docs/a.md", t(1_000)).unwrap());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
 
-        assert_eq!(store.prune(t(1_001)).unwrap(), 1);
-        assert_eq!(store.prune(t(1_001)).unwrap(), 0);
+        assert_eq!(store.prune(t_epoch(1_001)).unwrap(), 1);
+        assert_eq!(store.prune(t_epoch(1_001)).unwrap(), 0);
 
         let ids: Vec<String> = store.list().unwrap().into_iter().map(|r| r.id).collect();
         assert_eq!(ids, ["spent", "live"]);
@@ -982,7 +996,13 @@ mod tests {
         let (store, _tmp) = store("grants-newer");
         let destination = fake_hash(0x2b);
         let record = store
-            .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant(
+                "req",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
         let mut newer = serde_json::to_value(&record).unwrap();
         newer["version"] = serde_json::json!(GRANT_RECORD_VERSION + 1);
@@ -994,7 +1014,7 @@ mod tests {
         };
 
         let err = store
-            .is_granted(&peer, "docs/a.md", t(1_000))
+            .is_granted(&peer, "docs/a.md", t_epoch(1_000))
             .unwrap_err()
             .to_string();
 
@@ -1006,11 +1026,17 @@ mod tests {
         );
         assert!(err.contains("upgrade Coyote"), "{err}");
         assert!(err.contains("move the file aside"), "{err}");
-        assert!(store.consume(&peer, "docs/a.md", t(1_000)).is_err());
-        assert!(store.prune(t(1_000)).is_err());
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_000)).is_err());
+        assert!(store.prune(t_epoch(1_000)).is_err());
         assert!(
             store
-                .grant("more", &destination, &paths(&["docs/b.md"]), None, t(1_000))
+                .grant(
+                    "more",
+                    &destination,
+                    &paths(&["docs/b.md"]),
+                    None,
+                    t_epoch(1_000)
+                )
                 .is_err()
         );
     }
@@ -1024,7 +1050,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         let mut older = serde_json::to_value(&record).unwrap();
@@ -1048,7 +1074,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         let mut unversioned = serde_json::to_value(&record).unwrap();
@@ -1072,7 +1098,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         let mut extra = serde_json::to_value(&record).unwrap();
@@ -1099,7 +1125,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         let mut bad = serde_json::to_value(&record).unwrap();
@@ -1118,7 +1144,13 @@ mod tests {
         let (store, _tmp) = store("grants-surplus-uses");
         let destination = fake_hash(0x2b);
         let record = store
-            .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant(
+                "req",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
             .unwrap();
         let mut surplus = serde_json::to_value(&record).unwrap();
         surplus["paths"][0]["uses_left"] = serde_json::json!(2);
@@ -1133,8 +1165,12 @@ mod tests {
         assert!(err.contains("line 1"), "{err}");
         assert!(err.contains("more uses left than were granted"), "{err}");
         assert!(err.contains("move the file aside"), "{err}");
-        assert!(store.is_granted(&peer, "docs/a.md", t(1_000)).is_err());
-        assert!(store.consume(&peer, "docs/a.md", t(1_000)).is_err());
+        assert!(
+            store
+                .is_granted(&peer, "docs/a.md", t_epoch(1_000))
+                .is_err()
+        );
+        assert!(store.consume(&peer, "docs/a.md", t_epoch(1_000)).is_err());
     }
 
     #[test]
@@ -1149,7 +1185,7 @@ mod tests {
                 uses: 1,
                 uses_left: 1,
             }],
-            expires: rfc3339_utc(t(2_000)),
+            expires: rfc3339_utc(t_epoch(2_000)),
         };
 
         let err = store.write_all(&[record]).unwrap_err().to_string();
@@ -1167,7 +1203,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
         let line = serde_json::to_string(&record).unwrap();
@@ -1178,5 +1214,344 @@ mod tests {
         let err = format!("{:#}", store.list().unwrap_err());
         assert!(err.contains("line 2"), "{err}");
         assert!(err.contains("no readable `version` field"), "{err}");
+    }
+
+    const GOLDEN_GRANTS: &str = concat!(
+        r#"{"version":1,"id":"req-2","peer":"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b","paths":[{"path":"src/x.rs","uses":1,"uses_left":1}],"expires":"1970-01-01T00:17:40Z"}"#,
+        "\n",
+        r#"{"version":1,"id":"req-1","peer":"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b","paths":[{"path":"docs/c.md","uses":1,"uses_left":1},{"path":"docs/d.md","uses":1,"uses_left":1}],"expires":"1970-01-01T00:31:40Z"}"#,
+        "\n",
+    );
+
+    /// The bytes on disk, field order and trailing newline included. A new grant goes
+    /// last, and one replacing its own id and peer leaves its old place and goes last too.
+    #[test]
+    fn the_grant_store_writes_these_exact_bytes_and_a_new_grant_goes_last() {
+        let (store, _tmp) = store("grants-golden");
+        let destination = fake_hash(0x2b);
+        store
+            .grant(
+                "req-1",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap();
+        store
+            .grant(
+                "req-2",
+                &destination,
+                &paths(&["src/x.rs"]),
+                Some(Duration::from_secs(60)),
+                t_epoch(1_000),
+            )
+            .unwrap();
+        let ids: Vec<String> = store.list().unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["req-1", "req-2"]);
+
+        store
+            .grant(
+                "req-1",
+                &destination,
+                &paths(&["docs/c.md", "docs/d.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), GOLDEN_GRANTS);
+    }
+
+    /// Each line the reader refuses, by the whole text of its refusal.
+    #[test]
+    fn every_load_refusal_is_pinned_word_for_word() {
+        let (store, _tmp) = store("grants-refusal-text");
+        let record = store
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap();
+        let path = store.path().display().to_string();
+        let remedy = "It is cache: move the file aside to start fresh.";
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [(Edit, String); 6] = [
+            (
+                |line| {
+                    line.as_object_mut().unwrap().remove("version");
+                },
+                format!(
+                    "Mesh grant store '{path}' line 1 has no readable `version` field, so its shape is unknown; this Coyote writes version 1. {remedy}"
+                ),
+            ),
+            (
+                |line| line["version"] = serde_json::json!(2),
+                format!(
+                    "Mesh grant store '{path}' line 1 is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. {remedy}"
+                ),
+            ),
+            (
+                |line| line["version"] = serde_json::json!(0),
+                format!(
+                    "Mesh grant store '{path}' line 1 is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. {remedy}"
+                ),
+            ),
+            (
+                |line| line["note"] = serde_json::json!("hand edited"),
+                format!("Mesh grant store '{path}' line 1 is not a grant. {remedy}"),
+            ),
+            (
+                |line| line["expires"] = serde_json::json!("tomorrow"),
+                format!(
+                    "Mesh grant store '{path}' line 1 has an `expires` that is not an RFC 3339 timestamp. {remedy}"
+                ),
+            ),
+            (
+                |line| line["paths"][0]["uses_left"] = serde_json::json!(2),
+                format!(
+                    "Mesh grant store '{path}' line 1 has a path with more uses left than were granted. {remedy}"
+                ),
+            ),
+        ];
+        for (edit, expected) in edits {
+            let mut line = serde_json::to_value(&record).unwrap();
+            edit(&mut line);
+            write_line(&store, &line);
+            assert_eq!(store.list().unwrap_err().to_string(), expected);
+        }
+
+        fs::remove_file(store.path()).unwrap();
+        fs::create_dir(store.path()).unwrap();
+        assert_eq!(
+            store.list().unwrap_err().to_string(),
+            format!("Failed to read mesh grant store '{path}'")
+        );
+    }
+
+    #[test]
+    fn the_writer_refusal_is_pinned_word_for_word() {
+        let (store, _tmp) = store("grants-writer-text");
+        let record = GrantRecord {
+            version: GRANT_RECORD_VERSION + 1,
+            id: "req".into(),
+            peer: fake_hash(0x2b),
+            paths: vec![GrantedPath {
+                path: "docs/a.md".into(),
+                uses: 1,
+                uses_left: 1,
+            }],
+            expires: rfc3339_utc(t_epoch(2_000)),
+        };
+
+        let err = store.write_all(&[record]).unwrap_err().to_string();
+
+        assert_eq!(
+            err,
+            "A grant record is version 2 but this Coyote writes version 1; refusing to store it."
+        );
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_opened_is_named() {
+        let (store, _tmp) = store("grants-lock-open");
+        let lock_path = store.path().with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+
+        let err = store
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &paths(&["docs/a.md"]),
+                None,
+                t_epoch(1_000),
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            err,
+            format!(
+                "Failed to open mesh grant store lock '{}'",
+                lock_path.display()
+            )
+        );
+    }
+
+    /// Every argument `grant` refuses, by the whole text, each one refused while every
+    /// argument checked after it is bad too, so the order of the checks is pinned.
+    fn grant_refusals(store: &GrantStore) -> Vec<String> {
+        let good = fake_hash(0x2b);
+        let cases: [(&str, &str, Vec<String>, Option<Duration>); 5] = [
+            ("req 1", "bob", Vec::new(), Some(Duration::MAX)),
+            ("req", "bob", Vec::new(), Some(Duration::MAX)),
+            ("req", &good, Vec::new(), Some(Duration::MAX)),
+            (
+                "req",
+                &good,
+                paths(&["docs/a.md", "../x"]),
+                Some(Duration::MAX),
+            ),
+            ("req", &good, paths(&["docs/a.md"]), Some(Duration::MAX)),
+        ];
+        cases
+            .into_iter()
+            .map(|(id, peer, paths, ttl)| {
+                store
+                    .grant(id, peer, &paths, ttl, t_epoch(1_000))
+                    .unwrap_err()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    const GRANT_REFUSALS: [&str; 5] = [
+        "A grant answers an access request by its id, 1 to 64 characters from `[0-9A-Za-z_.:-]`; refusing to store one under any other id.",
+        "A grant names its session by a 32-hex destination hash; refusing to store it.",
+        "A grant covers between 1 and 16 paths, not 0; refusing to store it.",
+        "Granted path 2 of 2 is not a wire path",
+        "A grant's expiry lies beyond what a timestamp can hold; refusing to store it.",
+    ];
+
+    /// A refused grant is refused before the lock: it creates no directory, and it does
+    /// not wait on a lock another process holds.
+    #[test]
+    fn grant_refuses_its_arguments_word_for_word_before_taking_the_lock() {
+        let (store, tmp) = store("grants-refused-before-lock");
+
+        assert_eq!(grant_refusals(&store), GRANT_REFUSALS);
+        assert!(!mesh_cache_dir(&tmp.path).exists());
+
+        let store = std::sync::Arc::new(store);
+        let held = lock_waits::hold_file_lock(store.path());
+        let (sent, refusals) = std::sync::mpsc::channel();
+        let refuser = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || sent.send(grant_refusals(&store)).unwrap()
+        });
+        let refused = refusals.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        refuser.join().unwrap();
+
+        assert_eq!(
+            refused.expect("a refused grant waited on the lock"),
+            GRANT_REFUSALS
+        );
+        assert!(!store.path().exists());
+    }
+
+    /// A bad line is found by a reader that already holds the lock, so a check on a
+    /// corrupt store waits for the holder before it refuses.
+    #[test]
+    fn a_check_on_a_corrupt_store_waits_for_the_lock_before_refusing() {
+        let (store, _tmp) = store("grants-corrupt-under-lock");
+        let destination = fake_hash(0x2b);
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), "not json\n").unwrap();
+        let store = std::sync::Arc::new(store);
+        let lock_path = store.path().with_added_extension("lock");
+        let held = lock_waits::hold_file_lock(store.path());
+        let since = lock_waits::arrivals_on(&lock_path);
+        let (sent, checked) = std::sync::mpsc::channel();
+        let checker = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || {
+                let peer = PeerRef {
+                    identity: &destination,
+                    destination: &destination,
+                };
+                sent.send(store.consume(&peer, "docs/a.md", t_epoch(1_000)))
+                    .unwrap();
+            }
+        });
+
+        lock_waits::wait_for_a_writer_on(&lock_path, since, Duration::from_secs(10));
+        let early = checked.recv_timeout(Duration::from_millis(300));
+        let waiting = early.is_err();
+        drop(held);
+        let err = early
+            .or_else(|_| checked.recv_timeout(Duration::from_secs(10)))
+            .expect("the check returns once the holder lets go")
+            .unwrap_err()
+            .to_string();
+        checker.join().unwrap();
+
+        assert!(waiting, "{err}");
+        assert!(err.contains("no readable `version` field"), "{err}");
+    }
+
+    /// A grant waits on the file lock for as long as another process holds it, well
+    /// past the bounded wait other stores give up after, and lands once it is let go.
+    #[test]
+    fn a_grant_waits_on_the_file_lock_without_a_bound() {
+        let (store, _tmp) = store("grants-unbounded-lock-wait");
+        let store = std::sync::Arc::new(store);
+        let held = lock_waits::hold_file_lock(store.path());
+        let writer = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || {
+                store.grant(
+                    "req",
+                    &fake_hash(0x2b),
+                    &paths(&["docs/a.md"]),
+                    None,
+                    t_epoch(1_000),
+                )
+            }
+        });
+
+        std::thread::sleep(lock_waits::WELL_PAST_ANY_BOUNDED_WAIT);
+        let waiting = !writer.is_finished();
+        drop(held);
+        let granted = writer.join().unwrap().unwrap();
+
+        assert!(waiting);
+        assert_eq!(store.list().unwrap(), [granted]);
+    }
+
+    /// The data file is the temp file renamed into place, so its `0o600` under umask 0
+    /// is the temp's create mode; a file left `0o644` by hand is replaced the same way.
+    /// The directory and the lock file are created owner-only too.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_data_file_directory_and_lock_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+        let _umask = crate::testing::UmaskGuard::zero();
+        let (store, _tmp) = store("grants-modes");
+        let dir = store.path().parent().unwrap().to_path_buf();
+        let lock_path = store.path().with_added_extension("lock");
+        let grant = |id: &str| {
+            store
+                .grant(
+                    id,
+                    &fake_hash(0x2b),
+                    &paths(&["docs/a.md"]),
+                    None,
+                    t_epoch(1_000),
+                )
+                .unwrap();
+        };
+        assert!(!dir.exists());
+
+        grant("req-1");
+
+        assert_eq!(mode(store.path()), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&lock_path), 0o600);
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        grant("req-2");
+        assert_eq!(mode(store.path()), 0o600, "after a rewrite");
+        assert_eq!(
+            siblings_of(store.path()),
+            ["grants-inst.jsonl", "grants-inst.jsonl.lock"],
+            "the atomic write leaves no temp file behind"
+        );
     }
 }

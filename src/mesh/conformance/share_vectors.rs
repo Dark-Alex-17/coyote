@@ -46,6 +46,7 @@ use crate::mesh::wire_path::{
     RULES, WIRE_PATH_MAX_BYTES, WIRE_PATH_MAX_SEGMENTS, WirePath, is_rule_id,
 };
 use crate::mesh::{hex_lower, mesh_config_dir, rfc3339_utc};
+use crate::source_scan;
 use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
 use rmpv::Value;
@@ -311,6 +312,40 @@ pub(super) fn listed() -> Vec<Listed> {
             name: vector.name,
             kind: vector.kind,
             family: vector.case.family(),
+        })
+        .collect()
+}
+
+/// The packed `Value` each data row hands a handler or reader, keyed by row name. Rows
+/// whose input is a path, a file's text, a pattern or a check function have none.
+pub(super) fn golden_inputs() -> Vec<(&'static str, Vec<u8>)> {
+    vectors()
+        .into_iter()
+        .filter_map(|vector| {
+            let value = match vector.case {
+                Case::WirePath(WireProbe::RuleOf { value, .. })
+                | Case::ListServe(ListProbe::Request { body: value, .. })
+                | Case::FetchServe(FetchProbe::Request { body: value, .. })
+                | Case::FetchClient(
+                    ClientProbe::Page { value, .. }
+                    | ClientProbe::Entry { value, .. }
+                    | ClientProbe::Reply { value, .. },
+                ) => value,
+                Case::WirePath(
+                    WireProbe::Parse { .. }
+                    | WireProbe::RuleId { .. }
+                    | WireProbe::AccessPaths { .. }
+                    | WireProbe::ListEntry { .. }
+                    | WireProbe::FilePart { .. },
+                )
+                | Case::ShareSet(_)
+                | Case::GrantStore(_)
+                | Case::StoreSchema(_)
+                | Case::ListServe(ListProbe::Check(_))
+                | Case::FetchServe(FetchProbe::Check(_))
+                | Case::FetchClient(ClientProbe::Check(_)) => return None,
+            };
+            Some((vector.name, packed(&value)))
         })
         .collect()
 }
@@ -1103,21 +1138,17 @@ fn the_case_probe_answers_and_leaves_no_file_behind() -> Result<(), String> {
 }
 
 fn the_module_never_reads_the_current_directory() -> Result<(), String> {
-    let source = include_str!("../shares.rs").replace("\r\n", "\n");
-    let tests_start = source
-        .find("\n#[cfg(test)]\nmod tests")
-        .ok_or("shares.rs has no test module to anchor the production slice on")?;
-    let production = &source[..tests_start];
+    let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("mesh");
+    let production = source_scan::module_text(&mesh, "shares");
     ensure(
         production.contains("impl ShareSet"),
-        "the production slice stops before the ShareSet implementation",
+        "the scan does not reach the ShareSet implementation",
     )?;
-    for needle in [
-        ["current", "_dir"].concat(),
-        ["workspace_config", "_dir()"].concat(),
-    ] {
+    for needle in ["current_dir", "workspace_config_dir()"] {
         ensure(
-            !production.contains(&needle),
+            !production.contains(needle),
             format!("production code uses {needle}"),
         )?;
     }
@@ -1745,15 +1776,27 @@ fn the_share_list_and_grant_store_refuse_in_the_common_wording() -> Result<(), S
 }
 
 fn the_version_pin_names_the_share_and_grant_constants() -> Result<(), String> {
-    let source = include_str!("../schema.rs");
-    let pin = source
-        .find("fn every_on_disk_store_version_is_pinned")
+    let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("mesh");
+    let header = "fn every_on_disk_store_version_is_pinned";
+    let files: Vec<String> = source_scan::module_files(&mesh, "schema")
+        .iter()
+        .map(|path| source_scan::code(path).join("\n"))
+        .collect();
+    let count: usize = files.iter().map(|code| code.matches(header).count()).sum();
+    ensure(
+        count == 1,
+        format!("the schema module defines the pin test {count} times"),
+    )?;
+    let (file, pin) = files
+        .iter()
+        .find_map(|code| code.find(header).map(|pin| (code, pin)))
         .ok_or("the pin test is gone")?;
+    let open = pin + file[pin..].find('{').ok_or("the pin test has no body")?;
+    let body = source_scan::braced_body(file, open).ok_or("the pin test's body never closes")?;
     for name in ["SHARES_FILE_VERSION", "GRANT_RECORD_VERSION"] {
-        ensure(
-            source[pin..].contains(name),
-            format!("the pin does not name {name}"),
-        )?;
+        ensure(body.contains(name), format!("the pin does not name {name}"))?;
     }
     Ok(())
 }
@@ -2096,10 +2139,14 @@ fn framed(value: Value) -> Vec<u8> {
     ResponseFrame::new(RequestId::from([1u8; 16]), value).encode()
 }
 
-fn encoded_len(value: &Value) -> usize {
+fn packed(value: &Value) -> Vec<u8> {
     let mut bytes = Vec::new();
     rmpv::encode::write_value(&mut bytes, value).unwrap();
-    bytes.len()
+    bytes
+}
+
+fn encoded_len(value: &Value) -> usize {
+    packed(value).len()
 }
 
 fn list_check(name: &'static str, kind: Kind, check: Check) -> Vector {

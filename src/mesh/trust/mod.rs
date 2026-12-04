@@ -71,21 +71,51 @@
 //! standing (for another instance, say) names an instance whose destination is bound to a
 //! different identity.
 
+mod events;
+mod file;
+mod key_change;
+mod names;
+mod reload;
+
+use events::TrustMutation;
+pub(crate) use events::{RevokeReason, Tier, TrustGranted, TrustObserver, TrustRevoked};
+#[cfg(test)]
+pub(crate) use file::TRUST_FILE_VERSION;
+use file::{
+    DestinationEntry, IdentityEntry, OverlayEntry, Stamp, TRUST_FILE_HEADER, TrustFile,
+    parse_trust_file,
+};
+pub(crate) use key_change::PRESENCE_SURFACED_CAP;
+use key_change::PresenceMemo;
+#[cfg(test)]
+pub(crate) use key_change::{
+    PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
+    PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT,
+};
+use names::{apply_label, namer_of};
+use reload::{DiskStamp, Reloaded};
+pub(crate) use reload::{SiblingTrustSink, TrustChanges};
+
 use crate::mesh::announce::is_control_or_invisible;
+use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyMemorySink, RememberedOf};
-use crate::mesh::idle::{IdleNotify, Origin};
+#[cfg(test)]
+use crate::mesh::idle::IdleNotify;
+#[cfg(test)]
 use crate::mesh::instances;
 use crate::mesh::knock::KnockSurface;
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::node::MeshSlot;
-use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::peers::{PeerRecord, PeerTable};
-use crate::mesh::people::{self, Namer, People, PersonEntry, Slot};
+#[cfg(test)]
+use crate::mesh::people;
+use crate::mesh::people::Namer;
 use crate::mesh::request::NAME_HASH_LEN;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+#[cfg(test)]
+use crate::mesh::short;
 use crate::mesh::{
     canonical_hash, decode_hex, destination_address, hex_lower, mesh_config_dir, parse_rfc3339,
-    redact_hashes, rfc3339_utc, short, write_atomically,
+    redact_hashes, write_atomically,
 };
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock};
 
@@ -93,8 +123,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use rns_transport::hash::AddressHash;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -104,45 +135,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
-
-pub(crate) const TRUST_FILE_VERSION: u64 = 2;
-/// Written ahead of the YAML so the file explains itself to whoever opens it. The parser
-/// never sees it: YAML comments are skipped, so a file without it reads the same.
-const TRUST_FILE_HEADER: &str = "\
-# Coyote's mesh trust list. .mesh access trust, revoke, block, unblock and forget edit\n\
-# it; a hand edit is read on the next look.\n\
-# version: the file format.\n\
-# identities: the identities this session knows. all_destinations: true trusts every instance\n\
-#   of that identity; all_destinations: false only means its other instances may knock.\n\
-# destinations: the instances (one per destination) this session trusts and serves.\n\
-# denied_destinations: instances refused by .mesh access block session <session>.\n\
-# blocked_identities: identities refused outright by\n\
-#   .mesh access block user <user>.\n\
-# self_trust_seeded: true once your own identity got its own grant (or was\n\
-#   blocked), so it is never granted again; .mesh access revoke user takes the\n\
-#   grant back.\n\
-# people: display names by identity, never read for trust: alias is the name you gave,\n\
-#   advertised the one their status card gave, and sessions holds both per destination.\n\
-# Every entry has added_at and note; identities and destinations also have last_seen_at,\n\
-#   a destination names its identity, key_changed on a destination records the other\n\
-#   identity its name was heard under, and label marks the grant your own identity holds.\n";
-/// The trust list is the human's own decisions, so a refusal says what starting fresh costs.
-const TRUST_FILE_REMEDY: Remedy =
-    Remedy::UserFile("is the trust list, and a fresh one trusts nobody");
 
 pub(crate) const MESH_OFF: &str =
     "Mesh is off, so the trust list cannot be changed. Run `.mesh on` first.";
 
 /// The label `seed_self_trust` gives the node's own identity.
 pub(crate) const SELF_TRUST_LABEL: &str = "this node";
-
-/// A stamp taken within this long of the file's mtime is not trusted to detect the next
-/// write: filesystems round mtime to a second (ext3, FAT, HFS+) or two (FAT), so a write
-/// landing in the same tick with the same length leaves the stamp unchanged. Until the
-/// stamp is retaken past the window, every look re-reads the bytes.
-const MTIME_SETTLE: Duration = Duration::from_secs(2);
 
 /// What a trust mutation needs from a running mesh: proof it is on, and the peer table
 /// that turns a destination into its announced identity, with the knock cache as the
@@ -193,463 +193,6 @@ impl LiveMesh for MeshSlot {
                 name_hash: knock.name_hash,
                 last_seen: parse_rfc3339(&knock.received_at).unwrap_or(now),
             })
-    }
-}
-
-/// A timestamp that is RFC 3339 UTC seconds on disk, floored to the second at construction
-/// so a record compares equal to its reloaded self. Parsing happens at load, so a
-/// hand-edited value that is not a timestamp fails the whole load instead of one query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Stamp(SystemTime);
-
-impl Stamp {
-    fn new(at: SystemTime) -> Self {
-        let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        Self(UNIX_EPOCH + Duration::from_secs(secs))
-    }
-}
-
-impl Serialize for Stamp {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&rfc3339_utc(self.0))
-    }
-}
-
-impl<'de> Deserialize<'de> for Stamp {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        parse_rfc3339(&text).map(Stamp).ok_or_else(|| {
-            serde::de::Error::custom(format!("'{text}' is not an RFC 3339 timestamp"))
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustFile {
-    version: u64,
-    #[serde(default)]
-    identities: BTreeMap<String, IdentityEntry>,
-    #[serde(default)]
-    destinations: BTreeMap<String, DestinationEntry>,
-    #[serde(default)]
-    denied_destinations: BTreeMap<String, OverlayEntry>,
-    #[serde(default)]
-    blocked_identities: BTreeMap<String, OverlayEntry>,
-    /// Display names only: no access decision, knock or dispatch reads this section.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    people: BTreeMap<String, PersonEntry>,
-    /// Set once this node's own identity was given its `this node` grant, or passed over
-    /// because it is blocked, so an untrust or unblock of it is never undone at a restart.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    self_trust_seeded: bool,
-}
-
-impl Default for TrustFile {
-    fn default() -> Self {
-        Self {
-            version: TRUST_FILE_VERSION,
-            identities: BTreeMap::new(),
-            destinations: BTreeMap::new(),
-            denied_destinations: BTreeMap::new(),
-            blocked_identities: BTreeMap::new(),
-            people: BTreeMap::new(),
-            self_trust_seeded: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IdentityEntry {
-    added_at: Stamp,
-    last_seen_at: Stamp,
-    /// Read from older files and moved into `people` on load; written only as the
-    /// `this node` mark of this node's own grant, which is not a name.
-    #[serde(default, skip_serializing_if = "is_not_self_label")]
-    label: Option<String>,
-    note: Option<String>,
-    /// The `--identity` flag: every destination this identity announces is accepted.
-    all_destinations: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DestinationEntry {
-    identity: String,
-    added_at: Stamp,
-    last_seen_at: Stamp,
-    /// Read from older files and moved into `people` on load; never written.
-    #[serde(default, skip_serializing)]
-    label: Option<String>,
-    note: Option<String>,
-    /// Set once this destination's name hash was seen under an identity other than
-    /// `identity`. A current-version file written without it loads with it absent. A
-    /// field added with a default stays inside the version, since a file without it reads
-    /// as before; a change an older reader would misread bumps `TRUST_FILE_VERSION`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    key_changed: Option<KeyChanged>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyChanged {
-    seen_identity: String,
-    at: Stamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OverlayEntry {
-    added_at: Stamp,
-    note: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tier {
-    Identity,
-    Destination,
-}
-
-impl Tier {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Identity => "identity",
-            Self::Destination => "destination",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RevokeReason {
-    Untrust,
-    Block,
-    Prune,
-}
-
-impl RevokeReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Untrust => "untrust",
-            Self::Block => "block",
-            Self::Prune => "prune",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrustGranted {
-    pub tier: Tier,
-    pub identity_hash: String,
-    /// Set on the destination tier only.
-    pub destination_hash: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrustRevoked {
-    pub tier: Tier,
-    /// A pruned destination carries the identity its record was bound to.
-    pub identity_hash: Option<String>,
-    pub destination_hash: Option<String>,
-    pub reason: RevokeReason,
-}
-
-/// Told about every record the store's mutation API adds or removes, once the write
-/// has landed. Called with the store's state mutex held: an implementation must not
-/// block or call back into the store. A record another Coyote process added or removed
-/// is loaded here by the reload and told to nobody: that process told its observer, and
-/// two processes on one config dir share one hooks config, so telling it again would
-/// double every event.
-pub(crate) trait TrustObserver: Send + Sync {
-    fn granted(&self, event: TrustGranted);
-    fn revoked(&self, event: TrustRevoked);
-}
-
-/// What one mutation did to the file, for the debug line and the observer.
-enum TrustMutation {
-    TrustDestination {
-        destination: String,
-        identity: String,
-        change: TrustChange,
-    },
-    /// `granted` is whether identity-tier trust was conferred: the record was created
-    /// with `all_destinations`, or an existing binding-only record had the flag set.
-    /// A repeat `trust_identity` reports `Updated` to the caller and fires nothing.
-    TrustIdentity {
-        identity: String,
-        granted: bool,
-    },
-    UntrustDestination {
-        destination: String,
-        identity: String,
-    },
-    /// `was_granting` is whether the identity record carried `all_destinations`; a
-    /// binding-only record held no identity-tier trust to revoke. `removed` is the
-    /// on-disk destination records bound to it, each of them revoked; the identity record
-    /// stays, granting nothing.
-    UntrustIdentity {
-        identity: String,
-        was_granting: bool,
-        removed: Vec<String>,
-    },
-    /// This node's identity moved from `old` to `new`: `retired` is whether `old`'s grant
-    /// for all destinations was withdrawn, `granted` whether `new` was given one.
-    RotateSelf {
-        old: String,
-        new: String,
-        retired: bool,
-        granted: bool,
-    },
-    /// Everything the list held of the identity: its record, the records bound to it
-    /// (`removed`, the on-disk ones), their denies and its block.
-    ForgetIdentity {
-        identity: String,
-        was_granting: bool,
-        removed: Vec<String>,
-    },
-    BlockIdentity {
-        identity: String,
-        was_granting: bool,
-        removed: Vec<String>,
-    },
-    UnblockIdentity {
-        identity: String,
-    },
-    /// `removed` is the identity of the destination record the deny took with it, if any;
-    /// a deny on its own removes nothing and is not a revocation.
-    Deny {
-        destination: String,
-        removed: Option<String>,
-    },
-    Undeny {
-        destination: String,
-    },
-    /// Each stale destination with the identity its record named.
-    Prune {
-        stale: Vec<(String, String)>,
-    },
-    /// The destinations whose name hash was presented under `seen_identity`, an identity
-    /// other than the one each is bound to.
-    KeyChanged {
-        destinations: Vec<String>,
-        seen_identity: String,
-    },
-    /// A name of the identity or of one of its sessions in the people section changed.
-    /// Names decide nothing, so nobody is notified.
-    Names {
-        identity: String,
-    },
-}
-
-/// Every hash is truncated with `short`, as a log line requires.
-impl fmt::Display for TrustMutation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TrustDestination { destination, .. } => {
-                write!(f, "trust destination {}", short(destination))
-            }
-            Self::TrustIdentity { identity, .. } => {
-                write!(f, "trust identity {}", short(identity))
-            }
-            Self::UntrustDestination { destination, .. } => {
-                write!(f, "untrust destination {}", short(destination))
-            }
-            Self::UntrustIdentity { identity, .. } => {
-                write!(f, "untrust identity {}", short(identity))
-            }
-            Self::RotateSelf { old, new, .. } => {
-                write!(f, "rotate own identity {} to {}", short(old), short(new))
-            }
-            Self::ForgetIdentity {
-                identity, removed, ..
-            } => write!(
-                f,
-                "forget identity {} (+{} destinations)",
-                short(identity),
-                removed.len()
-            ),
-            Self::BlockIdentity {
-                identity, removed, ..
-            } => write!(
-                f,
-                "block identity {} (+{} destinations)",
-                short(identity),
-                removed.len()
-            ),
-            Self::UnblockIdentity { identity } => {
-                write!(f, "unblock identity {}", short(identity))
-            }
-            Self::Deny { destination, .. } => write!(f, "deny {}", short(destination)),
-            Self::Undeny { destination } => write!(f, "undeny {}", short(destination)),
-            Self::Prune { stale } => write!(f, "prune {} destinations", stale.len()),
-            Self::KeyChanged {
-                destinations,
-                seen_identity,
-            } => write!(
-                f,
-                "key change marked on {} destinations presented under identity {}",
-                destinations.len(),
-                short(seen_identity)
-            ),
-            Self::Names { identity } => write!(f, "names of identity {}", short(identity)),
-        }
-    }
-}
-
-impl TrustMutation {
-    fn notify(self, observer: &dyn TrustObserver) {
-        let revoked = |tier, identity_hash, destination_hash, reason| TrustRevoked {
-            tier,
-            identity_hash,
-            destination_hash,
-            reason,
-        };
-        match self {
-            Self::TrustDestination {
-                destination,
-                identity,
-                change: TrustChange::Added,
-            } => observer.granted(TrustGranted {
-                tier: Tier::Destination,
-                identity_hash: identity,
-                destination_hash: Some(destination),
-            }),
-            Self::TrustIdentity {
-                identity,
-                granted: true,
-                ..
-            } => observer.granted(TrustGranted {
-                tier: Tier::Identity,
-                identity_hash: identity,
-                destination_hash: None,
-            }),
-            Self::UntrustDestination {
-                destination,
-                identity,
-            } => observer.revoked(revoked(
-                Tier::Destination,
-                Some(identity),
-                Some(destination),
-                RevokeReason::Untrust,
-            )),
-            Self::UntrustIdentity {
-                identity,
-                was_granting,
-                removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Untrust,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Untrust,
-                    ));
-                }
-            }
-            Self::RotateSelf {
-                old,
-                new,
-                retired,
-                granted,
-            } => {
-                if retired {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(old),
-                        None,
-                        RevokeReason::Untrust,
-                    ));
-                }
-                if granted {
-                    observer.granted(TrustGranted {
-                        tier: Tier::Identity,
-                        identity_hash: new,
-                        destination_hash: None,
-                    });
-                }
-            }
-            Self::ForgetIdentity {
-                identity,
-                was_granting,
-                removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Untrust,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Untrust,
-                    ));
-                }
-            }
-            Self::BlockIdentity {
-                identity,
-                was_granting,
-                removed,
-            } => {
-                if was_granting {
-                    observer.revoked(revoked(
-                        Tier::Identity,
-                        Some(identity.clone()),
-                        None,
-                        RevokeReason::Block,
-                    ));
-                }
-                for destination in removed {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity.clone()),
-                        Some(destination),
-                        RevokeReason::Block,
-                    ));
-                }
-            }
-            Self::Deny {
-                destination,
-                removed: Some(identity),
-            } => observer.revoked(revoked(
-                Tier::Destination,
-                Some(identity),
-                Some(destination),
-                RevokeReason::Block,
-            )),
-            Self::Prune { stale } => {
-                for (destination, identity) in stale {
-                    observer.revoked(revoked(
-                        Tier::Destination,
-                        Some(identity),
-                        Some(destination),
-                        RevokeReason::Prune,
-                    ));
-                }
-            }
-            Self::TrustDestination {
-                change: TrustChange::Updated,
-                ..
-            }
-            | Self::TrustIdentity { granted: false, .. }
-            | Self::Deny { removed: None, .. }
-            | Self::Undeny { .. }
-            | Self::UnblockIdentity { .. }
-            | Self::KeyChanged { .. }
-            | Self::Names { .. } => {}
-        }
     }
 }
 
@@ -823,6 +366,17 @@ pub(crate) enum KeyChangeOutcome {
     Refused,
 }
 
+/// The line the owner gets says how the identity fares when it asks, so a collision is
+/// told as the identity's request would be answered.
+impl From<Decision> for KeyChangeOutcome {
+    fn from(decision: Decision) -> Self {
+        match decision {
+            Decision::Allow => Self::Served,
+            Decision::Refuse => Self::Refused,
+        }
+    }
+}
+
 /// `authorize_origin`'s answer: the verdict, the destination it judged, and the records
 /// the origin's name hash collides with, so the caller marks only when there is something
 /// to mark. `collisions` is empty whenever the verdict is a destination allow or a block:
@@ -832,6 +386,78 @@ pub(crate) struct OriginVerdict {
     pub verdict: Verdict,
     pub destination: AddressHash,
     pub collisions: Vec<BindingConflict>,
+}
+
+/// When `OriginJudgement::mark` hands the verdict to `note_key_change`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// Whatever the verdict: an announce is where a rotation with no record shows, so a
+    /// served presenter over no record still has its peer table rows looked at.
+    Always,
+    /// Only when there is a colliding record to mark, or an identity-changed refusal,
+    /// which over no record is a presence collision. A request served over no record pays
+    /// nothing more than its verdict. A refusal's own rule gate (identity changed or
+    /// destination denied) is redundant with this test: `collision_refuses` rewrites a
+    /// default-closed verdict with collisions to identity changed, so a default-closed
+    /// refusal that survives carries none, and a block is never scanned for collisions.
+    /// A caller may mark any refusal.
+    OnKeyChange,
+}
+
+/// `judge_origin`'s answer: the verdict, and the owner line it may owe, held until the
+/// caller reaches the point that line belongs at. A request logs its refusal before the
+/// line is told; a judgement dropped without `mark` tells nothing.
+#[must_use = "a judgement marks nothing until `mark` is called"]
+pub(crate) struct OriginJudgement<'a> {
+    pub origin: OriginVerdict,
+    trust: &'a TrustStore,
+    now: SystemTime,
+    mark: Mark,
+}
+
+impl OriginJudgement<'_> {
+    /// The instant the verdict was judged at, for a caller that stamps the request it
+    /// admits with the same clock reading.
+    pub(crate) fn now(&self) -> SystemTime {
+        self.now
+    }
+
+    /// Asks `note_key_change` for the owner line when the judgement's `Mark` says it is
+    /// due. The caller names the identity and instance as it always has; the instant is
+    /// the one the verdict was judged at, so the line sees the peer table the verdict saw.
+    pub(crate) fn mark(&self, identity_hash: &str, name_hash: &str) {
+        let OriginVerdict {
+            verdict,
+            collisions,
+            ..
+        } = &self.origin;
+        debug_assert!(
+            !(verdict.decision == Decision::Allow && verdict.rule == Rule::IdentityChanged),
+            "an identity change is always a refusal"
+        );
+        let due = match self.mark {
+            Mark::Always => true,
+            Mark::OnKeyChange => !collisions.is_empty() || verdict.rule == Rule::IdentityChanged,
+        };
+        if due {
+            self.trust.note_key_change(
+                identity_hash,
+                name_hash,
+                KeyChangeOutcome::from(verdict.decision),
+                self.now,
+            );
+        }
+    }
+}
+
+/// `admit_stored_origin`'s answer for a stored message or access request, in the order the
+/// checks run: a signer hash that does not parse, a drop at the identity tier, or the
+/// judgement of the origin.
+#[must_use = "a judged origin marks nothing unless this answer is matched and its judgement marked"]
+pub(crate) enum StoredOrigin<'a> {
+    Malformed,
+    Dropped(DropReason),
+    Judged(OriginJudgement<'a>),
 }
 
 /// The peer table as the trust list sees it: a presence cache that may hold an instance
@@ -851,29 +477,6 @@ pub(crate) struct PresenceRow {
     pub destination_hash: String,
     pub identity_hash: String,
     pub first_seen: SystemTime,
-}
-
-/// Bound on the presence rung's memos and, separately, on the (name hash, holder) pairs
-/// whose shared line has been told; the oldest goes when either outgrows this. Every memo
-/// stands for a refusal, so there is nothing cheaper to evict first: a memo forgotten lifts
-/// the refusal it remembers until the rung refuses again.
-pub(crate) const PRESENCE_SURFACED_CAP: usize = 4096;
-
-/// A presence collision whose owner line is due: the holder's destination and identity,
-/// and which dedupe entries this detection recorded, so a dropped line rolls back exactly
-/// the dedupe it spent and nothing of the refusal.
-struct PresenceLine {
-    old_destination: String,
-    old_identity: String,
-    remembered: bool,
-    told: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Offered {
-    Shown,
-    Dropped,
-    NoSurface,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -912,6 +515,36 @@ pub(crate) enum IdentityStanding {
     Trusted { all_destinations: bool },
 }
 
+/// Why a request is dropped at the identity tier, before anything else is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropReason {
+    Unknown,
+    Blocked,
+}
+
+impl DropReason {
+    /// The bare word message and access set in their "dropped: {standing} identity" lines.
+    /// Dispatch's `dropped_for` keeps its own whole literals on purpose: it answers with a
+    /// whole outcome, not a bare word.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+impl IdentityStanding {
+    /// `None` when a request from this standing goes on to be judged.
+    pub(crate) fn drop_reason(self) -> Option<DropReason> {
+        match self {
+            Self::Trusted { .. } => None,
+            Self::Unknown => Some(DropReason::Unknown),
+            Self::Blocked => Some(DropReason::Blocked),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     file: TrustFile,
@@ -933,138 +566,11 @@ struct State {
     /// destination nothing has announced.
     own_identity: Option<String>,
     seen: BTreeMap<String, SystemTime>,
-    /// Per instance the presence rung has refused someone for, its memo, with insertion
-    /// order for eviction; and `(name hash, holder)` for every presence collision whose
-    /// shared line was told, with its own insertion order. `remember_refusal` and
-    /// `remember_shared_line` keep each pair in step.
-    presence_memos: HashMap<String, PresenceMemo>,
-    presence_memo_order: VecDeque<String>,
-    presence_surfaced: HashSet<(String, String)>,
-    presence_surfaced_order: VecDeque<(String, String)>,
-}
-
-/// `trust.yaml`'s size and mtime as of `taken_at`, which decides whether the stamp can be
-/// trusted (`settled`) or the bytes must be compared.
-#[derive(Debug, Clone, Copy)]
-struct DiskStamp {
-    modified: SystemTime,
-    len: u64,
-    taken_at: SystemTime,
-}
-
-impl DiskStamp {
-    fn of(metadata: &fs::Metadata, taken_at: SystemTime) -> Option<Self> {
-        Some(Self {
-            modified: metadata.modified().ok()?,
-            len: metadata.len(),
-            taken_at,
-        })
-    }
-
-    fn same_file(&self, other: &Self) -> bool {
-        self.modified == other.modified && self.len == other.len
-    }
-
-    /// Measured against the local clock, so on a network filesystem whose server clock
-    /// runs behind, a fresh stamp can look settled at once and a second write of the same
-    /// length within one mtime tick would go unnoticed until the next write that moves the
-    /// mtime or the length.
-    fn settled(&self) -> bool {
-        self.taken_at
-            .duration_since(self.modified)
-            .is_ok_and(|age| age >= MTIME_SETTLE)
-    }
-}
-
-/// What one reload found for the caller to settle once the state lock is released.
-#[derive(Debug, Default)]
-struct Reloaded {
-    /// Identities the other process forgot or blocked, whose envoy memory this process
-    /// sweeps too.
-    revoked: Vec<String>,
-    /// Every grant, revoke, forget, block or unblock the other process made.
-    changed: TrustChanges,
-}
-
-/// The users and sessions whose standing in the trust list a reload found changed: a
-/// grant, a revoke, a forget, a block or an unblock another process made. A session's
-/// record names its user too, so a change to it lists both.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct TrustChanges {
-    pub identities: Vec<String>,
-    pub destinations: Vec<String>,
-}
-
-impl TrustChanges {
-    fn is_empty(&self) -> bool {
-        self.identities.is_empty() && self.destinations.is_empty()
-    }
-
-    /// What changed between `before` and `after`, judged on what decides access alone:
-    /// which users and sessions hold a grant (and whether a user's covers every
-    /// session), which session a record is bound to, and which are blocked. A record's
-    /// seen time or note moving is no change.
-    fn between(before: &TrustFile, after: &TrustFile) -> Self {
-        fn moved<'a, V, K: PartialEq>(
-            before: &'a BTreeMap<String, V>,
-            after: &'a BTreeMap<String, V>,
-            key: impl Fn(&V) -> K,
-        ) -> impl Iterator<Item = &'a String> {
-            let gone_or_changed = before.iter().filter(move |(hash, entry)| {
-                after
-                    .get(*hash)
-                    .is_none_or(|other| key(other) != key(entry))
-            });
-            let added = after.keys().filter(move |hash| !before.contains_key(*hash));
-            gone_or_changed.map(|(hash, _)| hash).chain(added)
-        }
-        let mut identities: BTreeSet<String> = BTreeSet::new();
-        let mut destinations: BTreeSet<String> = BTreeSet::new();
-        identities.extend(
-            moved(&before.identities, &after.identities, |entry| {
-                entry.all_destinations
-            })
-            .cloned(),
-        );
-        identities.extend(
-            moved(
-                &before.blocked_identities,
-                &after.blocked_identities,
-                |_| (),
-            )
-            .cloned(),
-        );
-        for hash in moved(&before.destinations, &after.destinations, |entry| {
-            entry.identity.to_ascii_lowercase()
-        }) {
-            destinations.insert(hash.clone());
-            for file in [before, after] {
-                if let Some(entry) = file.destinations.get(hash) {
-                    identities.insert(entry.identity.to_ascii_lowercase());
-                }
-            }
-        }
-        destinations.extend(
-            moved(
-                &before.denied_destinations,
-                &after.denied_destinations,
-                |_| (),
-            )
-            .cloned(),
-        );
-        Self {
-            identities: identities.into_iter().collect(),
-            destinations: destinations.into_iter().collect(),
-        }
-    }
-}
-
-/// Told, with the trust store's state lock released, which users and sessions another
-/// process on this config dir changed the standing of, as a reload of the shared trust
-/// list found them. Any read of the store can reload it, so the sink must not wait on
-/// a lock a caller of the store may hold.
-pub(crate) trait SiblingTrustSink: Send + Sync {
-    fn trust_changed_elsewhere(&self, changes: &TrustChanges);
+    /// Per instance the presence rung has refused someone for, its memo; and
+    /// `(name hash, holder)` for every presence collision whose shared line was told. Each
+    /// is bounded on its own, the oldest evicted first.
+    presence_memos: BoundedFifo<String, PresenceMemo, PRESENCE_SURFACED_CAP>,
+    presence_surfaced: BoundedFifo<(String, String), (), PRESENCE_SURFACED_CAP>,
 }
 
 /// The state mutex taken for one read, after `reload_if_changed`. Dropping it releases
@@ -1136,22 +642,6 @@ impl Drop for Writing<'_> {
     }
 }
 
-/// What the presence rung remembers of one instance for the node's lifetime, from the
-/// first time it refused a presenter: the first-heard holder, the one identity trusted
-/// for all destinations the rung never refuses the instance to; every other such identity
-/// it has refused, which `.mesh block` of any of them clears along with the holder; and,
-/// of those, the ones told their own line, so a dropped line can be offered again without
-/// touching the refusal. Never written to disk, and process-local: a memo another process
-/// answered by trusting the instance's new destination goes stale here, harmlessly, since
-/// once that destination's record is loaded its holder is judged by the record and the
-/// rung is not consulted for it.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct PresenceMemo {
-    holder: String,
-    refused: BTreeSet<String>,
-    told: BTreeSet<String>,
-}
-
 /// Equality of two hashes that takes the same time whether they differ in the first byte
 /// or the last. The length check folds into the same `Choice` rather than short-circuiting;
 /// both sides are canonical 32-hex in practice, so it only ever guards a malformed input.
@@ -1185,6 +675,16 @@ pub(crate) struct TrustStore {
     lock_path: PathBuf,
     inner: Mutex<State>,
     observer: ArcSwapOption<Arc<dyn TrustObserver>>,
+    attachments: Attachments,
+    collision_protection: AtomicBool,
+    #[cfg(test)]
+    stats: AtomicUsize,
+    #[cfg(test)]
+    reads: AtomicUsize,
+}
+
+/// What a running node attaches to the store after it opens, each slot behind its own lock.
+struct Attachments {
     /// Where a key-change line goes; held weakly because the slot owns the runtime that
     /// owns this store.
     surface: Mutex<Option<Weak<dyn KnockSurface>>>,
@@ -1199,11 +699,6 @@ pub(crate) struct TrustStore {
     /// The cache dir whose instance registry names your own sessions in the lines this
     /// store writes, once a node attached it.
     instance_registry: Mutex<Option<PathBuf>>,
-    collision_protection: AtomicBool,
-    #[cfg(test)]
-    stats: AtomicUsize,
-    #[cfg(test)]
-    reads: AtomicUsize,
 }
 
 impl fmt::Debug for TrustStore {
@@ -1246,11 +741,13 @@ impl TrustStore {
                 ..State::default()
             }),
             observer: ArcSwapOption::empty(),
-            surface: Mutex::new(None),
-            presence: Mutex::new(None),
-            envoy_memory: Mutex::new(None),
-            sibling_trust: Mutex::new(None),
-            instance_registry: Mutex::new(None),
+            attachments: Attachments {
+                surface: Mutex::new(None),
+                presence: Mutex::new(None),
+                envoy_memory: Mutex::new(None),
+                sibling_trust: Mutex::new(None),
+                instance_registry: Mutex::new(None),
+            },
             collision_protection: AtomicBool::new(false),
             #[cfg(test)]
             stats: AtomicUsize::new(0),
@@ -1287,180 +784,40 @@ impl TrustStore {
         })
     }
 
-    /// Brings `state.file` up to date with `trust.yaml` when another process wrote it.
-    /// One `fs::metadata` call when the file is unchanged: its mtime and length match the
-    /// stamp and the stamp was taken past `MTIME_SETTLE`. Otherwise the bytes are read
-    /// and compared with the last ones, so a stamp retaken inside the window costs a read
-    /// and no parse. New bytes are parsed; a file that does not parse leaves the loaded
-    /// list standing and is warned about once per distinct failure, never panicked on and
-    /// never read as an empty list. A file that is gone is read as `TrustStore::open`
-    /// reads it, an empty list (see `vanished`). A reload that parses runs
-    /// `State::take_over`, which does to the process-local state what the local mutation
-    /// would have done; the trust observer hears nothing, since the process that made the
-    /// change fired its events and both processes share one hooks config.
-    fn reload_if_changed(&self, state: &mut State) -> Reloaded {
-        #[cfg(test)]
-        self.stats.fetch_add(1, Ordering::Relaxed);
-        let now = SystemTime::now();
-        let stamp = match fs::metadata(&self.path) {
-            Ok(metadata) => DiskStamp::of(&metadata, now),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return self.vanished(state);
-            }
-            Err(err) => {
-                self.note_reload_failure(
-                    state,
-                    format!(
-                        "Failed to read metadata of mesh trust list '{}': {err}.",
-                        self.path.display()
-                    ),
-                );
-                return Reloaded::default();
-            }
-        };
-        if let (Some(stamp), Some(known)) = (stamp, state.on_disk)
-            && known.settled()
-            && stamp.same_file(&known)
-        {
-            return Reloaded::default();
-        }
-        #[cfg(test)]
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return self.vanished(state);
-            }
-            Err(err) => {
-                self.note_reload_failure(
-                    state,
-                    format!(
-                        "Failed to read mesh trust list '{}': {err}.",
-                        self.path.display()
-                    ),
-                );
-                return Reloaded::default();
-            }
-        };
-        if state.last_text.as_deref() == Some(text.as_str()) {
-            state.on_disk = stamp;
-            return Reloaded::default();
-        }
-        state.on_disk = stamp;
-        match parse_trust_file(&self.path, &text) {
-            Ok(file) => {
-                state.last_text = Some(text);
-                state.last_reload_failure = None;
-                let (revoked, changed) = state.take_over(file);
-                debug!(
-                    "Mesh trust list reloaded: another process wrote '{}'",
-                    self.path.display()
-                );
-                Reloaded { revoked, changed }
-            }
-            Err(err) => {
-                state.last_text = Some(text);
-                self.note_reload_failure(state, format!("{err:#}"));
-                Reloaded::default()
-            }
-        }
-    }
-
-    /// A missing file is an empty list, exactly as `TrustStore::open` reads it, so a
-    /// running process and one started afresh on the same directory agree: the loaded
-    /// records are revoked through `State::take_over` (session records stand, the envoy
-    /// memory of every revoked identity is swept by the caller, no trust event fires) and
-    /// nothing is written back; the next grant writes the new list from that empty base.
-    /// Warned about once: afterwards the state carries no stamp and no bytes, and a
-    /// missing file that was never loaded is simply an empty list. Whatever reappears at
-    /// the path is parsed afresh.
-    fn vanished(&self, state: &mut State) -> Reloaded {
-        if state.on_disk.is_none() && state.last_text.is_none() {
-            return Reloaded::default();
-        }
-        state.on_disk = None;
-        state.last_text = None;
-        state.last_reload_failure = None;
-        let (revoked, changed) = state.take_over(TrustFile::default());
-        warn!(
-            "Mesh trust list '{}' disappeared; nobody is trusted until the next grant writes it afresh",
-            self.path.display()
-        );
-        Reloaded { revoked, changed }
-    }
-
-    /// Warns once per distinct refusal; the same one again is a debug line. The refusal
-    /// keeps its hashes for the message a mutation shows the user; the log gets them
-    /// shortened.
-    fn note_reload_failure(&self, state: &mut State, why: String) {
-        let message = redact_hashes(&format!(
-            "Mesh trust list on disk is not loaded; keeping the list loaded last: {why}"
-        ));
-        if state.last_reload_failure.as_deref() == Some(why.as_str()) {
-            debug!("{message}");
-        } else {
-            warn!("{message}");
-            state.last_reload_failure = Some(why);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stat_count(&self) -> usize {
-        self.stats.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_count(&self) -> usize {
-        self.reads.load(Ordering::Relaxed)
-    }
-
-    /// Installs who hears about grants and revocations; the one before it is dropped.
-    pub(crate) fn set_observer(&self, observer: Arc<dyn TrustObserver>) {
-        self.observer.store(Some(Arc::new(observer)));
-    }
-
     /// Installs where `note_key_change` puts its one line per newly marked record. A mark
     /// made before this is called is on the record but was never surfaced.
     pub(crate) fn attach_surface(&self, surface: Weak<dyn KnockSurface>) {
-        *self.surface.lock() = Some(surface);
+        *self.attachments.surface.lock() = Some(surface);
     }
 
     /// Installs the presence cache `note_key_change` consults when no record collides, so
     /// the rotation of an identity trusted for all destinations is surfaced best effort.
     pub(crate) fn attach_presence(&self, presence: Weak<dyn InstancePresence>) {
-        *self.presence.lock() = Some(presence);
+        *self.attachments.presence.lock() = Some(presence);
     }
 
     /// Installs the envoy memory that `forget_identity` and `block_identity` tell to
     /// forget the identity's conversations.
     pub(crate) fn attach_envoy_memory(&self, sink: Weak<dyn EnvoyMemorySink>) {
-        *self.envoy_memory.lock() = Some(sink);
+        *self.attachments.envoy_memory.lock() = Some(sink);
     }
 
     /// Installs who hears the grants, revokes, forgets, blocks and unblocks another
     /// process on this config dir made, as a reload finds them.
     pub(crate) fn attach_sibling_trust(&self, sink: Arc<dyn SiblingTrustSink>) {
-        *self.sibling_trust.lock() = Some(sink);
-    }
-
-    /// Called with the state lock released, as `forget_envoy_memory` is.
-    fn tell_sibling_trust(&self, changes: &TrustChanges) {
-        let Some(sink) = self.sibling_trust.lock().clone() else {
-            return;
-        };
-        sink.trust_changed_elsewhere(changes);
-    }
-
-    /// Installs the cache dir whose instance registry names your own sessions in the
-    /// key-change lines, as every other line names them.
-    pub(crate) fn attach_instance_registry(&self, cache_dir: &Path) {
-        *self.instance_registry.lock() = Some(cache_dir.to_path_buf());
+        *self.attachments.sibling_trust.lock() = Some(sink);
     }
 
     /// Called with the state lock released: the memory store takes its own locks and
     /// touches the disk.
     fn forget_envoy_memory(&self, identity: &str) {
-        let Some(sink) = self.envoy_memory.lock().as_ref().and_then(Weak::upgrade) else {
+        let Some(sink) = self
+            .attachments
+            .envoy_memory
+            .lock()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
             return;
         };
         sink.forget_identity(identity);
@@ -1473,7 +830,12 @@ impl TrustStore {
         &self,
         identity: &str,
     ) -> Option<Result<RememberedOf, EnvoyMemoryError>> {
-        let sink = self.envoy_memory.lock().as_ref().and_then(Weak::upgrade)?;
+        let sink = self
+            .attachments
+            .envoy_memory
+            .lock()
+            .as_ref()
+            .and_then(Weak::upgrade)?;
         Some(sink.remembered_of(identity))
     }
 
@@ -1586,6 +948,43 @@ impl TrustStore {
         }
     }
 
+    /// `authorize_origin_at` judged once at `now`, with the owner line it may owe left to
+    /// `OriginJudgement::mark` under `mark`, so each caller tells it at its own point
+    /// in the request and at the same instant.
+    pub(crate) fn judge_origin(
+        &self,
+        identity: &AddressHash,
+        name_hash: &[u8; NAME_HASH_LEN],
+        now: SystemTime,
+        mark: Mark,
+    ) -> OriginJudgement<'_> {
+        OriginJudgement {
+            origin: self.authorize_origin_at(identity, name_hash, now),
+            trust: self,
+            now,
+            mark,
+        }
+    }
+
+    /// The gate a stored message or access request passes before its origin is trusted:
+    /// the signer's hash must parse and its identity stand trusted, and only then is the
+    /// clock read and the origin judged, marking on a key change. Nothing is judged or
+    /// marked for a malformed or dropped signer.
+    pub(crate) fn admit_stored_origin(
+        &self,
+        signer_hex: &str,
+        name_hash: &[u8; NAME_HASH_LEN],
+        now: impl FnOnce() -> SystemTime,
+    ) -> StoredOrigin<'_> {
+        let Ok(identity) = AddressHash::new_from_hex_string(signer_hex) else {
+            return StoredOrigin::Malformed;
+        };
+        if let Some(reason) = self.identity_standing(signer_hex).drop_reason() {
+            return StoredOrigin::Dropped(reason);
+        }
+        StoredOrigin::Judged(self.judge_origin(&identity, name_hash, now(), Mark::OnKeyChange))
+    }
+
     /// `authorize_origin_at` judged now.
     #[cfg(test)]
     pub(crate) fn authorize_origin(
@@ -1693,11 +1092,8 @@ impl TrustStore {
         state.file.identities.contains_key(&identity)
             || state.session_identities.contains_key(&identity)
             || state
-                .file
-                .destinations
-                .values()
-                .chain(state.session_destinations.values())
-                .any(|entry| entry.identity == identity)
+                .every_destination()
+                .any(|(_, entry)| entry.identity == identity)
     }
 
     pub(crate) fn is_blocked_identity(&self, identity_hash: &str) -> bool {
@@ -1835,10 +1231,7 @@ impl TrustStore {
         let destination = destination_hash.to_ascii_lowercase();
         let mut state = self.loaded();
         let Some(bound) = state
-            .file
-            .destinations
-            .get(&destination)
-            .or_else(|| state.session_destinations.get(&destination))
+            .destination(&destination)
             .map(|entry| entry.identity.clone())
         else {
             return;
@@ -1853,301 +1246,6 @@ impl TrustStore {
             .entry(destination)
             .and_modify(|seen| *seen = (*seen).max(at))
             .or_insert(at);
-    }
-
-    /// Marks every destination record of the instance `name_hash` that is bound to an
-    /// identity other than `identity_hash`, denied records and those whose seen identity is
-    /// trusted for all destinations included, and surfaces one line per record newly
-    /// marked, a warning or an error by `outcome`. A record already marked keeps its first
-    /// sighting and is neither written nor reported again, so a repeated or forged announce
-    /// costs nothing; session records are marked in memory only. The grant is untouched:
-    /// the bound identity still proves its own key. An unreadable hash marks nothing, and
-    /// neither does a blocked `identity_hash` (the human has already answered it) or one
-    /// that already holds the instance.
-    ///
-    /// When no record collides the peer table is asked instead: an identity trusted for all
-    /// destinations has no record to mark, so a row holding the instance under such an
-    /// identity is surfaced once per (instance, identity the row holds it under) while the
-    /// node runs, whatever identity presents it, and once more to each identity trusted for
-    /// all destinations that presents it and is refused; nothing is written. A line no
-    /// surface shows is offered again at the next presentation; the refusal stands either
-    /// way, armed by the verdict and the detection here, not by the line.
-    ///
-    /// Called for every announce, so the detection runs without the file lock, like a
-    /// query; only when a record is to be marked is the lock taken and the detection run
-    /// again on the list as it is under it. A mark another process wrote is loaded as
-    /// data and not surfaced again here: that process surfaced it.
-    pub(crate) fn note_key_change(
-        &self,
-        identity_hash: &str,
-        name_hash: &str,
-        outcome: KeyChangeOutcome,
-        now: SystemTime,
-    ) -> Vec<MarkedKeyChange> {
-        let (Some(seen), Some(name_hash_bytes)) =
-            (parse_hash(identity_hash), decode_name_hash(name_hash))
-        else {
-            return Vec::new();
-        };
-        let name_hash = hex_lower(&name_hash_bytes);
-        let seen_identity = seen.to_hex_string();
-        let new_destination = destination_address(&name_hash_bytes, &seen).to_hex_string();
-        let detect = |state: &State| -> Option<Vec<BindingConflict>> {
-            if state.file.blocked_identities.contains_key(&seen_identity) {
-                return None;
-            }
-            Some(state.binding_conflicts(&seen_identity, &name_hash_bytes))
-        };
-        let marked = {
-            let mut state = self.loaded();
-            let Some(conflicts) = detect(&state) else {
-                return Vec::new();
-            };
-            if conflicts.is_empty() {
-                let heard = self.presence_collision(
-                    &mut state,
-                    &name_hash,
-                    &name_hash_bytes,
-                    &seen_identity,
-                    now,
-                );
-                drop(state);
-                if let Some(line) = heard {
-                    let namer = self.owner_namer();
-                    let offered = self.offer_line(
-                        &seen_identity,
-                        &line.old_destination,
-                        presence_collision_text(
-                            &namer,
-                            &line.old_destination,
-                            &line.old_identity,
-                            &seen_identity,
-                            &new_destination,
-                            outcome,
-                        ),
-                    );
-                    if offered != Offered::Shown {
-                        self.inner
-                            .lock()
-                            .forget_presence(&name_hash, &seen_identity, &line);
-                    }
-                    if offered == Offered::Dropped {
-                        warn!(
-                            "Mesh key-change notice for {} was dropped; nothing is marked, the refusal stands and the notice is offered again when the instance is next presented",
-                            short(&line.old_destination)
-                        );
-                    }
-                }
-                return Vec::new();
-            }
-            if conflicts.iter().all(|conflict| conflict.already_marked) {
-                return Vec::new();
-            }
-            drop(state);
-            let mut state = match self.writing() {
-                Ok(writing) => writing,
-                Err(err) => {
-                    warn!(
-                        "Mesh trust list could not record a key change: {}",
-                        redact_hashes(&format!("{err:#}"))
-                    );
-                    return Vec::new();
-                }
-            };
-            let fresh: Vec<BindingConflict> = detect(&state)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|conflict| !conflict.already_marked)
-                .collect();
-            if fresh.is_empty() {
-                return Vec::new();
-            }
-            let mark = KeyChanged {
-                seen_identity: seen_identity.clone(),
-                at: Stamp::new(now),
-            };
-            let mut file = state.file.clone();
-            let on_disk: Vec<String> = fresh
-                .iter()
-                .filter_map(|conflict| {
-                    let entry = file.destinations.get_mut(&conflict.destination_hash)?;
-                    entry.key_changed = Some(mark.clone());
-                    Some(conflict.destination_hash.clone())
-                })
-                .collect();
-            if !on_disk.is_empty() {
-                let mutation = TrustMutation::KeyChanged {
-                    destinations: on_disk,
-                    seen_identity: seen_identity.clone(),
-                };
-                let summary = mutation.to_string();
-                if let Err(err) = self.commit(&mut state, file, mutation) {
-                    warn!(
-                        "Mesh trust list could not record a key change: {}",
-                        redact_hashes(&format!("{err:#}"))
-                    );
-                    return Vec::new();
-                }
-                info!("Mesh {summary}");
-            }
-            for conflict in &fresh {
-                if let Some(entry) = state
-                    .session_destinations
-                    .get_mut(&conflict.destination_hash)
-                {
-                    entry.key_changed = Some(mark.clone());
-                }
-            }
-            fresh
-                .into_iter()
-                .map(|conflict| MarkedKeyChange {
-                    destination_hash: conflict.destination_hash,
-                    bound_identity: conflict.bound_identity,
-                    seen_identity: seen_identity.clone(),
-                    label: conflict.label,
-                    denied: conflict.denied,
-                })
-                .collect::<Vec<_>>()
-        };
-        self.surface_key_changes(&marked, &new_destination, outcome);
-        marked
-    }
-
-    /// The `(destination, identity)` holding the instance `name_hash` that the presence
-    /// rung refuses `seen_identity` for. The holder is the memo's when the instance has
-    /// one; otherwise it is the identity under the earliest-heard live peer table row for
-    /// the instance, `seen_identity`'s own row counted, among rows under identities trusted
-    /// for all destinations: the rung guards the rotation of an identity-tier grant and no
-    /// other. None when that holder is `seen_identity` itself or is no longer trusted for
-    /// all destinations, or when `seen_identity` holds the instance by a record of its own.
-    /// The memo's holder has its destination derived again, since its row may be gone. The
-    /// table is not read while no identity is trusted for all destinations or a memo
-    /// stands; a memo is only ever armed over a live foreign row, so there is no first
-    /// refusal with no row to name a holder from.
-    fn heard_under_trusted_for_all(
-        &self,
-        state: &State,
-        name_hash: &str,
-        name_hash_bytes: &[u8; NAME_HASH_LEN],
-        seen_identity: &str,
-        now: SystemTime,
-    ) -> Option<(String, String)> {
-        if !state.any_trusted_for_all() {
-            return None;
-        }
-        if state.holds_instance(seen_identity, name_hash_bytes) {
-            return None;
-        }
-        let (destination, holder) = match state.presence_memos.get(name_hash) {
-            Some(memo) => {
-                let destination = destination_address(name_hash_bytes, &parse_hash(&memo.holder)?);
-                (destination.to_hex_string(), memo.holder.clone())
-            }
-            None => {
-                let presence = self.presence.lock().as_ref().and_then(Weak::upgrade)?;
-                presence
-                    .heard_rows(name_hash, now)
-                    .into_iter()
-                    .find(|row| state.trusted_for_all(&row.identity_hash))
-                    .map(|row| (row.destination_hash, row.identity_hash))?
-            }
-        };
-        (!same_hash(&holder, seen_identity) && state.trusted_for_all(&holder))
-            .then_some((destination, holder))
-    }
-
-    /// `heard_under_trusted_for_all` as the line it earns, deduped while the node runs. A
-    /// presenter trusted for all destinations under collision protection is the one the
-    /// rung refuses: the memo is armed for it here, as the verdict armed it, and it earns
-    /// its own line once per instance, since the line names its remedies. Every other
-    /// presenter shares one line per (instance, identity the row holds it under), since
-    /// only the holder's own signed announces make such rows and any number of strangers
-    /// may present the instance; a served presentation is no refusal and arms no memo. A
-    /// refused presenter's line spends the shared line too. Nothing on disk changes.
-    fn presence_collision(
-        &self,
-        state: &mut State,
-        name_hash: &str,
-        name_hash_bytes: &[u8; NAME_HASH_LEN],
-        seen_identity: &str,
-        now: SystemTime,
-    ) -> Option<PresenceLine> {
-        let (old_destination, old_identity) = self.heard_under_trusted_for_all(
-            state,
-            name_hash,
-            name_hash_bytes,
-            seen_identity,
-            now,
-        )?;
-        let refused = self.collision_protection() && state.trusted_for_all(seen_identity);
-        if refused {
-            state.remember_refusal(name_hash, &old_identity, seen_identity);
-        }
-        let remembered = state.remember_shared_line((name_hash.to_string(), old_identity.clone()));
-        let told = refused && state.tell_presence_line(name_hash, seen_identity);
-        let due = if refused { told } else { remembered };
-        if !due {
-            return None;
-        }
-        debug!(
-            "Mesh instance {} heard under identity {} is presented by identity {}; no record carries it",
-            short(&old_destination),
-            short(&old_identity),
-            short(seen_identity)
-        );
-        Some(PresenceLine {
-            old_destination,
-            old_identity,
-            remembered,
-            told,
-        })
-    }
-
-    /// One line per newly marked record, offered after the store lock is released. Nothing
-    /// in the line comes from the peer: the label is the human's own, admitted by
-    /// `check_text`, and the rest is hashes. A dropped line is not offered again; the mark
-    /// stands and `.mesh peers` shows it.
-    fn surface_key_changes(
-        &self,
-        marked: &[MarkedKeyChange],
-        new_destination: &str,
-        outcome: KeyChangeOutcome,
-    ) {
-        let namer = self.owner_namer();
-        for change in marked {
-            let offered = self.offer_line(
-                &change.seen_identity,
-                &change.destination_hash,
-                key_change_text(&namer, change, new_destination, outcome),
-            );
-            if offered == Offered::Dropped {
-                warn!(
-                    "Mesh key-change notice for {} was dropped; the mark stands and .mesh people list shows it",
-                    short(&change.destination_hash)
-                );
-            }
-        }
-    }
-
-    fn offer_line(&self, seen_identity: &str, destination_hash: &str, text: NoticeText) -> Offered {
-        let Some(surface) = self.surface.lock().as_ref().and_then(Weak::upgrade) else {
-            debug!(
-                "Mesh key change on destination {} was not surfaced: nothing is attached",
-                short(destination_hash)
-            );
-            return Offered::NoSurface;
-        };
-        let shown = surface.surface(IdleNotify {
-            source: Source::Mesh,
-            origin: Origin::Peer(short(seen_identity).to_string()),
-            text,
-            model_note: None,
-        });
-        if shown {
-            Offered::Shown
-        } else {
-            Offered::Dropped
-        }
     }
 
     /// Trusts one destination by proving which identity announced it, and makes sure that
@@ -2389,15 +1487,7 @@ impl TrustStore {
         let granted = if file.blocked_identities.contains_key(&identity) {
             false
         } else {
-            match file.identities.get_mut(&identity) {
-                Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
-                None => {
-                    let mut entry = identity_entry(now, now, true);
-                    entry.label = Some(SELF_TRUST_LABEL.to_string());
-                    file.identities.insert(identity.clone(), entry);
-                    true
-                }
-            }
+            grant_self(&mut file, &identity, now)
         };
         if file == state.file {
             return Ok(false);
@@ -2458,15 +1548,7 @@ impl TrustStore {
         let granted = if !planned.granted || blocked_new {
             false
         } else {
-            match file.identities.get_mut(&new) {
-                Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
-                None => {
-                    let mut entry = identity_entry(now, now, true);
-                    entry.label = Some(SELF_TRUST_LABEL.to_string());
-                    file.identities.insert(new.clone(), entry);
-                    true
-                }
-            }
+            grant_self(&mut file, &new, now)
         };
         let rotation = SelfTrustRotation {
             retired: planned.retired,
@@ -2839,10 +1921,7 @@ impl TrustStore {
                 ServedBy::IdentityBlocked(identity)
             }
             Some(identity)
-                if file
-                    .destinations
-                    .get(&destination)
-                    .or_else(|| state.session_destinations.get(&destination))
+                if destination_in(&file, &state.session_destinations, &destination)
                     .is_some_and(|entry| same_hash(&entry.identity, &identity)) =>
             {
                 ServedBy::OwnRecord
@@ -3023,217 +2102,7 @@ impl TrustStore {
     }
 }
 
-/// The people section: display names that no access decision, knock or dispatch reads.
-/// Writing a name needs no running mesh and fires no trust event.
-impl TrustStore {
-    /// Every person's and session's winning name, judged against `own_sessions`, the
-    /// local session names this node's owner runs under.
-    pub(crate) fn people(&self, own_sessions: &[&str]) -> People {
-        People::new(&self.loaded().file.people, own_sessions)
-    }
-
-    /// `people` with every advertised name left out, so a peer is named by its owner's
-    /// aliases or its hashes alone: for text a model may be shown unfenced, where a name
-    /// a peer advertised is peer-supplied free text and must not appear.
-    pub(crate) fn owner_people(&self, own_sessions: &[&str]) -> People {
-        let mut entries = self.loaded().file.people.clone();
-        for entry in entries.values_mut() {
-            entry.advertised = None;
-            for session in entry.sessions.values_mut() {
-                session.advertised = None;
-            }
-        }
-        People::new(&entries, own_sessions)
-    }
-
-    /// Sets the owner's alias of the person `identity_hash`, or clears it with `None`.
-    /// Refused when it breaks a naming rule or reads the same as another owner's alias
-    /// or one of `own_sessions`. The identity needs no trust record: naming a stranger
-    /// leaves it a stranger.
-    pub(crate) fn set_person_alias(
-        &self,
-        identity_hash: &str,
-        alias: Option<&str>,
-        own_sessions: &[&str],
-    ) -> Result<()> {
-        self.set_owner_alias(identity_hash, None, alias, own_sessions)
-    }
-
-    /// The same for the session at `destination_hash` of the person `identity_hash`.
-    pub(crate) fn set_session_alias(
-        &self,
-        identity_hash: &str,
-        destination_hash: &str,
-        alias: Option<&str>,
-        own_sessions: &[&str],
-    ) -> Result<()> {
-        self.set_owner_alias(identity_hash, Some(destination_hash), alias, own_sessions)
-    }
-
-    fn set_owner_alias(
-        &self,
-        identity_hash: &str,
-        destination_hash: Option<&str>,
-        alias: Option<&str>,
-        own_sessions: &[&str],
-    ) -> Result<()> {
-        let identity = valid_hash("identity", identity_hash)?;
-        let destination = destination_hash
-            .map(|hash| valid_hash("destination", hash))
-            .transpose()?;
-        let alias = alias.map(people::owner_alias).transpose()?;
-        let mut state = self.writing()?;
-        if let Some(alias) = &alias
-            && people::owner_alias_taken(
-                &state.file.people,
-                &identity,
-                destination.as_deref(),
-                alias,
-                own_sessions,
-            )
-        {
-            bail!(people::NAME_TAKEN);
-        }
-        let mut file = state.file.clone();
-        people::set_name(
-            &mut file.people,
-            &identity,
-            destination.as_deref(),
-            Slot::Alias,
-            alias,
-        );
-        if file == state.file {
-            return Ok(());
-        }
-        self.commit(&mut state, file, TrustMutation::Names { identity })
-    }
-}
-
-/// What a peer's status card says it and its user are called.
-impl TrustStore {
-    /// Keeps what a status card from the session at `destination_hash` of `identity_hash`
-    /// says it and its person are called, each cleaned first. Each replaces the one an
-    /// earlier card gave, and a field the card left out clears it. An owner's alias is
-    /// never touched. Writes only when something changed; returns whether it did.
-    /// Nothing here checks the pair, so this unchecked form only seeds names in tests;
-    /// the card path keeps names through `record_advertised_if_trusted`.
-    #[cfg(test)]
-    pub(crate) fn record_advertised(
-        &self,
-        identity_hash: &str,
-        destination_hash: &str,
-        person_name: Option<&str>,
-        session: Option<&str>,
-    ) -> Result<bool> {
-        self.record_advertised_when(identity_hash, destination_hash, person_name, session, false)
-    }
-
-    /// `record_advertised` only while the trust list allows `identity_hash` at
-    /// `destination_hash`, judged under the same write lock as the write, so a revoke or
-    /// forget that lands first is never undone by a card read before it. `Ok(false)`, and
-    /// nothing written, when the pair is not allowed.
-    pub(crate) fn record_advertised_if_trusted(
-        &self,
-        identity_hash: &str,
-        destination_hash: &str,
-        person_name: Option<&str>,
-        session: Option<&str>,
-    ) -> Result<bool> {
-        self.record_advertised_when(identity_hash, destination_hash, person_name, session, true)
-    }
-
-    fn record_advertised_when(
-        &self,
-        identity_hash: &str,
-        destination_hash: &str,
-        person_name: Option<&str>,
-        session: Option<&str>,
-        only_if_trusted: bool,
-    ) -> Result<bool> {
-        let identity = valid_hash("identity", identity_hash)?;
-        let destination = valid_hash("destination", destination_hash)?;
-        let mut state = self.writing()?;
-        if only_if_trusted && state.authorize(&identity, &destination).decision != Decision::Allow {
-            return Ok(false);
-        }
-        let mut file = state.file.clone();
-        people::set_name(
-            &mut file.people,
-            &identity,
-            None,
-            Slot::Advertised,
-            person_name.and_then(people::clean_advertised),
-        );
-        people::set_name(
-            &mut file.people,
-            &identity,
-            Some(&destination),
-            Slot::Advertised,
-            session.and_then(people::clean_advertised),
-        );
-        if file == state.file {
-            return Ok(false);
-        }
-        self.commit(&mut state, file, TrustMutation::Names { identity })?;
-        Ok(true)
-    }
-}
-
 impl State {
-    /// Makes `file`, as another process wrote it, the current list, and does to the
-    /// process-local state what the local mutations do: a hash now on disk loses its
-    /// session twin, a destination record that is gone loses its sighting, and an
-    /// identity the file no longer lists, or that is newly blocked, is forgotten along
-    /// with its session destinations and, for a block, the presence memos naming it. The
-    /// identity entries alone decide: `refuse_dangling_identities` keeps every bound
-    /// destination's identity entry on disk, so an entry that stays while its grant is
-    /// withdrawn reads as the untrust it is. Returns the forgotten identities for the
-    /// envoy sweep the caller runs with the lock released. `seen` is kept for every
-    /// record still standing.
-    fn take_over(&mut self, file: TrustFile) -> (Vec<String>, TrustChanges) {
-        let before = std::mem::replace(&mut self.file, file);
-        let changed = TrustChanges::between(&before, &self.file);
-        for hash in self.file.destinations.keys() {
-            self.session_destinations.remove(hash);
-        }
-        for hash in self.file.identities.keys() {
-            self.session_identities.remove(hash);
-        }
-        let gone: Vec<(String, String)> = before
-            .destinations
-            .iter()
-            .filter(|(hash, _)| !self.file.destinations.contains_key(*hash))
-            .map(|(hash, entry)| (hash.clone(), entry.identity.clone()))
-            .collect();
-        for (hash, _) in &gone {
-            self.forget_destination(hash);
-        }
-        let revoked: BTreeSet<String> = before
-            .identities
-            .keys()
-            .filter(|identity| !self.file.identities.contains_key(*identity))
-            .chain(
-                self.file
-                    .blocked_identities
-                    .keys()
-                    .filter(|identity| !before.blocked_identities.contains_key(*identity)),
-            )
-            .cloned()
-            .collect();
-        for identity in &revoked {
-            let removed: Vec<String> = gone
-                .iter()
-                .filter(|(_, bound)| same_hash(bound, identity))
-                .map(|(hash, _)| hash.clone())
-                .collect();
-            self.forget_identity(identity, &removed);
-            if self.file.blocked_identities.contains_key(identity) {
-                self.forget_presence_memos_naming(identity);
-            }
-        }
-        (revoked.into_iter().collect(), changed)
-    }
-
     fn effective_last_seen(&self, destination_hash: &str, entry: &DestinationEntry) -> SystemTime {
         self.seen
             .get(destination_hash)
@@ -3282,6 +2151,20 @@ impl State {
         IdentityStanding::Unknown
     }
 
+    /// The record of `destination`, on disk else for the session.
+    fn destination(&self, destination: &str) -> Option<&DestinationEntry> {
+        destination_in(&self.file, &self.session_destinations, destination)
+    }
+
+    /// Every destination record, those on disk first, then those for the session. A hash
+    /// in both is yielded twice.
+    fn every_destination(&self) -> impl Iterator<Item = (&String, &DestinationEntry)> {
+        self.file
+            .destinations
+            .iter()
+            .chain(&self.session_destinations)
+    }
+
     /// `identity` and `destination` are canonical lower hex; see `TrustStore::authorize`.
     fn authorize(&self, identity: &str, destination: &str) -> Verdict {
         if self.file.denied_destinations.contains_key(destination) {
@@ -3297,10 +2180,7 @@ impl State {
             };
         }
         let bound_to_identity = self
-            .file
-            .destinations
-            .get(destination)
-            .or_else(|| self.session_destinations.get(destination))
+            .destination(destination)
             .is_some_and(|entry| same_hash(&entry.identity, identity));
         if bound_to_identity {
             return Verdict {
@@ -3349,98 +2229,10 @@ impl State {
         if self.file.denied_destinations.contains_key(destination) {
             return false;
         }
-        let bound = self
-            .file
-            .destinations
-            .get(destination)
-            .or_else(|| self.session_destinations.get(destination));
-        match bound {
+        match self.destination(destination) {
             Some(entry) => self.authorize(&entry.identity, destination).decision == Decision::Allow,
             None => self.any_other_identity_trusted_for_all(),
         }
-    }
-
-    /// Records that the presence rung refused `presenter` the instance `name_hash` held by
-    /// `holder`: arms the instance's memo if none stands, evicting the oldest memo past
-    /// `PRESENCE_SURFACED_CAP`, and adds the presenter to the refused. A standing memo keeps
-    /// its holder.
-    fn remember_refusal(&mut self, name_hash: &str, holder: &str, presenter: &str) {
-        if !self.presence_memos.contains_key(name_hash) {
-            self.presence_memo_order.push_back(name_hash.to_string());
-            if self.presence_memo_order.len() > PRESENCE_SURFACED_CAP
-                && let Some(oldest) = self.presence_memo_order.pop_front()
-            {
-                self.presence_memos.remove(&oldest);
-            }
-        }
-        self.presence_memos
-            .entry(name_hash.to_string())
-            .or_insert_with(|| PresenceMemo {
-                holder: holder.to_string(),
-                ..PresenceMemo::default()
-            })
-            .refused
-            .insert(presenter.to_string());
-    }
-
-    /// Records `(name hash, holder)` as having had its shared line told, evicting the oldest
-    /// pair past `PRESENCE_SURFACED_CAP`; false when the pair was told already.
-    fn remember_shared_line(&mut self, key: (String, String)) -> bool {
-        if !self.presence_surfaced.insert(key.clone()) {
-            return false;
-        }
-        self.presence_surfaced_order.push_back(key);
-        if self.presence_surfaced_order.len() > PRESENCE_SURFACED_CAP
-            && let Some(oldest) = self.presence_surfaced_order.pop_front()
-        {
-            self.presence_surfaced.remove(&oldest);
-        }
-        true
-    }
-
-    /// Records that `presenter` was told the instance's memo refuses it; false when it had
-    /// been told already, or when no memo stands to refuse it.
-    fn tell_presence_line(&mut self, name_hash: &str, presenter: &str) -> bool {
-        self.presence_memos
-            .get_mut(name_hash)
-            .is_some_and(|memo| memo.told.insert(presenter.to_string()))
-    }
-
-    /// Rolls back the dedupe one detection spent when its line was dropped: the shared
-    /// line, if this detection told it, and the presenter's own, if this detection told
-    /// it, so the next presentation offers the line again. The memo the detection armed
-    /// stands: the refusal was never the line's.
-    fn forget_presence(&mut self, name_hash: &str, presenter: &str, line: &PresenceLine) {
-        if line.remembered {
-            let key = (name_hash.to_string(), line.old_identity.clone());
-            self.presence_surfaced.remove(&key);
-            self.presence_surfaced_order.retain(|pair| pair != &key);
-        }
-        if line.told
-            && let Some(memo) = self.presence_memos.get_mut(name_hash)
-        {
-            memo.told.remove(presenter);
-        }
-    }
-
-    /// Clears the instance's memo: the human trusted a destination of it, which answers
-    /// what the memo was waiting on.
-    fn forget_presence_memo(&mut self, name_hash: &str) {
-        if self.presence_memos.remove(name_hash).is_some() {
-            self.presence_memo_order
-                .retain(|instance| instance != name_hash);
-        }
-    }
-
-    /// Clears every memo `identity` is the holder of or was refused by: the human blocked
-    /// it, which answers every one of them.
-    fn forget_presence_memos_naming(&mut self, identity: &str) {
-        self.presence_memos.retain(|_, memo| {
-            !same_hash(&memo.holder, identity) && !memo.refused.contains(identity)
-        });
-        let memos = &self.presence_memos;
-        self.presence_memo_order
-            .retain(|instance| memos.contains_key(instance));
     }
 
     /// `identity` is canonical lower hex. An entry whose bound identity does not parse is
@@ -3457,10 +2249,7 @@ impl State {
         if self.holds_instance(identity, name_hash) {
             return Vec::new();
         }
-        self.file
-            .destinations
-            .iter()
-            .chain(&self.session_destinations)
+        self.every_destination()
             .filter(|(_, entry)| !same_hash(&entry.identity, identity))
             .filter(|(hash, entry)| {
                 parse_hash(&entry.identity).is_some_and(|bound| {
@@ -3485,115 +2274,10 @@ impl State {
     fn holds_instance(&self, identity: &str, name_hash: &[u8; NAME_HASH_LEN]) -> bool {
         parse_hash(identity).is_some_and(|seen| {
             let own = destination_address(name_hash, &seen).to_hex_string();
-            self.file
-                .destinations
-                .get(&own)
-                .or_else(|| self.session_destinations.get(&own))
+            self.destination(&own)
                 .is_some_and(|entry| same_hash(&entry.identity, identity))
         })
     }
-}
-
-/// Reads the version alone first so a file from a newer Coyote gets a precise message
-/// rather than an unknown-field error from whatever the newer layout added.
-fn parse_trust_file(path: &Path, text: &str) -> Result<TrustFile> {
-    let probe: VersionProbe = serde_yaml::from_str(text).with_context(|| {
-        unversioned_refusal(
-            "trust list",
-            path,
-            None,
-            TRUST_FILE_VERSION,
-            TRUST_FILE_REMEDY,
-        )
-    })?;
-    if probe.version != TRUST_FILE_VERSION {
-        bail!(version_refusal(
-            "trust list",
-            path,
-            None,
-            probe.version,
-            TRUST_FILE_VERSION,
-            TRUST_FILE_REMEDY
-        ));
-    }
-    let mut file: TrustFile = serde_yaml::from_str(text).with_context(|| {
-        format!(
-            "Mesh trust list '{}' could not be parsed as version {TRUST_FILE_VERSION}. {}",
-            path.display(),
-            TRUST_FILE_REMEDY.sentence()
-        )
-    })?;
-    refuse_non_canonical_keys(path, &file)?;
-    refuse_dangling_identities(path, &file)?;
-    migrate_labels(&mut file);
-    Ok(file)
-}
-
-/// Queries lower-case their inputs and look keys up verbatim, so a hand-edited key that is
-/// not lower hex would never match and a deny or block written that way would be inert.
-fn refuse_non_canonical_keys(path: &Path, file: &TrustFile) -> Result<()> {
-    let hashes = file
-        .identities
-        .keys()
-        .map(|hash| ("identities", hash))
-        .chain(file.destinations.keys().map(|hash| ("destinations", hash)))
-        .chain(
-            file.destinations
-                .values()
-                .map(|entry| ("destinations (identity field)", &entry.identity)),
-        )
-        .chain(
-            file.destinations
-                .values()
-                .filter_map(|entry| entry.key_changed.as_ref())
-                .map(|mark| {
-                    (
-                        "destinations (key_changed.seen_identity field)",
-                        &mark.seen_identity,
-                    )
-                }),
-        )
-        .chain(
-            file.denied_destinations
-                .keys()
-                .map(|hash| ("denied_destinations", hash)),
-        )
-        .chain(
-            file.blocked_identities
-                .keys()
-                .map(|hash| ("blocked_identities", hash)),
-        )
-        .chain(file.people.keys().map(|hash| ("people", hash)))
-        .chain(file.people.values().flat_map(|person| {
-            person
-                .sessions
-                .keys()
-                .map(|hash| ("people (sessions field)", hash))
-        }));
-    for (section, hash) in hashes {
-        if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
-            bail!(
-                "Mesh trust list '{}' has a non-canonical hash '{hash}' under `{section}`: expected 32 lowercase hex characters. Fix the key, or move the file aside to start a fresh trust list.",
-                path.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Every destination the store writes has its identity's record beside it, so a
-/// destination bound to an identity the file does not list is a hand edit gone wrong.
-fn refuse_dangling_identities(path: &Path, file: &TrustFile) -> Result<()> {
-    for (destination, entry) in &file.destinations {
-        if !file.identities.contains_key(&entry.identity) {
-            bail!(
-                "Mesh trust list '{}' binds destination {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
-                path.display(),
-                entry.identity
-            );
-        }
-    }
-    Ok(())
 }
 
 fn live(mesh: &dyn LiveMesh) -> Result<Arc<PeerTable>> {
@@ -3657,31 +2341,6 @@ fn refuse_if_blocked(file: &TrustFile, identity: &str) -> Result<()> {
     Ok(())
 }
 
-/// The namer the store's refusals name peers with: the people section alone, with `you`
-/// for this node's own identity when it is known.
-fn namer_of(file: &TrustFile, own_identity: Option<&str>) -> Namer {
-    Namer::new(People::new(&file.people, &[]), own_identity, HashMap::new())
-}
-
-impl TrustStore {
-    /// The namer the key-change lines name users and sessions with: your own aliases
-    /// and hashes only, since nothing in those lines may come from the peer, with `you`
-    /// for this node's own identity when it is known and the names your own sessions on
-    /// this config dir run under, once a node attached the instance registry.
-    fn owner_namer(&self) -> Namer {
-        let own_identity = self.inner.lock().own_identity.clone();
-        let registry = self.instance_registry.lock().clone();
-        let own_sessions = registry
-            .map(|cache_dir| instances::session_names(&cache_dir))
-            .unwrap_or_default();
-        Namer::new(
-            self.owner_people(&[]),
-            own_identity.as_deref(),
-            own_sessions,
-        )
-    }
-}
-
 fn nothing_to_untrust(
     file: &TrustFile,
     namer: &Namer,
@@ -3727,6 +2386,18 @@ pub(crate) fn nothing_to_untrust_identity(
     )
 }
 
+/// The record of `destination` in `file`, else in `session`. Takes the file separately
+/// from the state, so a mutation can look it up in its working copy.
+fn destination_in<'a>(
+    file: &'a TrustFile,
+    session: &'a BTreeMap<String, DestinationEntry>,
+    destination: &str,
+) -> Option<&'a DestinationEntry> {
+    file.destinations
+        .get(destination)
+        .or_else(|| session.get(destination))
+}
+
 /// The identity `destination` is bound to: by its record, else its session twin, else a
 /// peer table row whose binding verifies. A row whose identity column does not derive the
 /// destination proves nothing and resolves to `None`.
@@ -3736,9 +2407,7 @@ fn resolve_identity(
     peers: &PeerTable,
     destination: &str,
 ) -> Option<String> {
-    file.destinations
-        .get(destination)
-        .or_else(|| state.session_destinations.get(destination))
+    destination_in(file, &state.session_destinations, destination)
         .map(|entry| entry.identity.clone())
         .or_else(|| {
             let peer = peers.get(destination)?;
@@ -3755,6 +2424,22 @@ fn identity_entry(now: SystemTime, last_seen: SystemTime, all_destinations: bool
         label: None,
         note: None,
         all_destinations,
+    }
+}
+
+/// Gives this node's own `identity` its grant for every destination: an existing record
+/// gains the flag and keeps its label, a new one is labelled `this node`. Returns whether
+/// the grant is new. It does not check for a block: the caller refuses a blocked identity
+/// first, since a blocked identity gets no grant.
+fn grant_self(file: &mut TrustFile, identity: &str, now: SystemTime) -> bool {
+    match file.identities.get_mut(identity) {
+        Some(entry) => !std::mem::replace(&mut entry.all_destinations, true),
+        None => {
+            let mut entry = identity_entry(now, now, true);
+            entry.label = Some(SELF_TRUST_LABEL.to_string());
+            file.identities.insert(identity.to_string(), entry);
+            true
+        }
     }
 }
 
@@ -3779,107 +2464,6 @@ fn apply_note(note: &mut Option<String>, new: Option<String>) {
     if new.is_some() {
         *note = new;
     }
-}
-
-/// A trust verb's label is the owner's alias of the person, or of the session when a
-/// destination is given, kept in the people section; a blank one clears it. It passed
-/// `check_text` only, as a label always has: like a migrated label, an alias that breaks
-/// a naming rule or collides is kept and simply not used for addressing.
-fn apply_label(
-    file: &mut TrustFile,
-    identity: &str,
-    destination: Option<&str>,
-    label: Option<String>,
-) {
-    if let Some(label) = label {
-        let alias = (!label.trim().is_empty()).then_some(label);
-        people::set_name(&mut file.people, identity, destination, Slot::Alias, alias);
-    }
-}
-
-fn is_not_self_label(label: &Option<String>) -> bool {
-    label.as_deref() != Some(SELF_TRUST_LABEL)
-}
-
-/// Moves the labels an older file kept on its records into the people section, in memory
-/// and idempotently: an identity's label becomes the owner's alias of the person, a
-/// destination's the owner's alias of that session. The `this node` mark on this node's own
-/// grant is not a name and stays where it is. An alias already in the people section wins
-/// over a label. The next write persists the move.
-fn migrate_labels(file: &mut TrustFile) {
-    let mut moves = Vec::new();
-    for (identity, entry) in &mut file.identities {
-        if entry.label.as_deref() == Some(SELF_TRUST_LABEL) {
-            continue;
-        }
-        if let Some(label) = entry.label.take() {
-            moves.push((identity.clone(), None, label));
-        }
-    }
-    for (destination, entry) in &mut file.destinations {
-        if let Some(label) = entry.label.take() {
-            moves.push((entry.identity.clone(), Some(destination.clone()), label));
-        }
-    }
-    for (identity, destination, label) in moves {
-        if label.trim().is_empty() {
-            continue;
-        }
-        let existing = file
-            .people
-            .get(&identity)
-            .and_then(|person| match &destination {
-                None => person.alias.as_ref(),
-                Some(destination) => person
-                    .sessions
-                    .get(destination)
-                    .and_then(|session| session.alias.as_ref()),
-            });
-        if existing.is_none() {
-            people::set_name(
-                &mut file.people,
-                &identity,
-                destination.as_deref(),
-                Slot::Alias,
-                Some(label),
-            );
-        }
-    }
-}
-
-impl TrustFile {
-    /// The name the person goes by in the people section, as the trust listings label an
-    /// identity record, as it was stored; a name hidden because it collides labels nothing.
-    fn person_label(&self, identity: &str) -> Option<String> {
-        let entry = self.people.get(identity)?;
-        let alias = People::new(&self.people, &[]).person(identity)?.clone();
-        stored_label(&alias, entry.alias.as_deref(), entry.advertised.as_deref())
-    }
-
-    /// The same for a session, as the trust listings label a destination record.
-    fn session_label(&self, identity: &str, destination: &str) -> Option<String> {
-        let names = self.people.get(identity)?.sessions.get(destination)?;
-        let alias = People::new(&self.people, &[])
-            .session(identity, destination)?
-            .clone();
-        stored_label(&alias, names.alias.as_deref(), names.advertised.as_deref())
-    }
-}
-
-/// The stored text of the name that won, when it is shown at all.
-fn stored_label(
-    alias: &people::Alias,
-    owner: Option<&str>,
-    advertised: Option<&str>,
-) -> Option<String> {
-    if !alias.displayable() {
-        return None;
-    }
-    match alias.source {
-        people::AliasSource::Owner => owner,
-        people::AliasSource::Advertised => advertised,
-    }
-    .map(str::to_string)
 }
 
 fn upsert_overlay(
@@ -4035,149 +2619,13 @@ pub(crate) fn decode_name_hash(hex: &str) -> Option<[u8; NAME_HASH_LEN]> {
     decode_hex(hex)?.try_into().ok()
 }
 
-/// The one line a key change earns, opening with a literal `warning: ` or `error: ` so
-/// the severity reads without colour. It says "presented under", not "changed": anyone
-/// who has heard the session can present it under their own key, so the human confirms
-/// with them out of band before trusting the new session, which clears the mark, or
-/// blocks the new key's user, which silences it. The same line serves a mark raised by an
-/// announce and one raised by a link, a request to be trusted or a stored request, so it
-/// names no path and speaks of what the new key gets when it asks, not of what it got.
-/// The session is named `<user> / <session>` by `namer`, the human's own label in place
-/// of the session when one was set, quoted as they wrote it; the users' keys and the
-/// commands carry full hashes, because the human checks and pastes them.
-fn key_change_text(
-    namer: &Namer,
-    change: &MarkedKeyChange,
-    new_destination: &str,
-    outcome: KeyChangeOutcome,
-) -> NoticeText {
-    let mut who = namer.who(Some(&change.bound_identity), &change.destination_hash);
-    if let Some(label) = &change.label {
-        who.session = label.clone();
-    }
-    let bound = &change.bound_identity;
-    let seen = &change.seen_identity;
-    let standing = if change.denied {
-        "the old key stays refused"
-    } else {
-        "its grant stays with the old key"
-    };
-    let rest = match outcome {
-        KeyChangeOutcome::Served => format!(
-            "{} is bound to the key of user {bound} but was presented under the key of user \
-             {seen}, whom you trust for every session, and is served while it asks; the record \
-             is marked and {standing}. If they changed their key, confirm with its holder out \
-             of band and run .mesh access trust session {new_destination} to clear the mark; \
-             otherwise .mesh access block user {seen}",
-            dest8_after(&who, &change.destination_hash)
-        ),
-        KeyChangeOutcome::Refused => format!(
-            "{} is bound to the key of user {bound} but was presented under the key of user \
-             {seen} and is refused when it asks; {standing} and the new key is a stranger. \
-             Confirm with the key's holder out of band before granting anything: if they \
-             changed their key, run .mesh access trust session {new_destination} to trust the \
-             new key and clear the mark; otherwise .mesh access block user {seen} blocks it",
-            dest8_after(&who, &change.destination_hash)
-        ),
-    };
-    let lead = match outcome {
-        KeyChangeOutcome::Served => "warning: session ",
-        KeyChangeOutcome::Refused => "error: session ",
-    };
-    NoticeText::default()
-        .frame(lead)
-        .peer(who.to_string())
-        .frame(rest)
-}
-
-/// What follows a session's `<user> / <session>` name in a key-change line: its short
-/// hash in parentheses, unless the name already ends on it.
-fn dest8_after(who: &people::Who, destination: &str) -> String {
-    let dest8 = short(destination);
-    if who.session.eq_ignore_ascii_case(dest8) {
-        String::new()
-    } else {
-        format!(" ({dest8})")
-    }
-}
-
-#[cfg(test)]
-mod key_change_prefix_tests {
-    use super::*;
-    use crate::config::CommandPrefix;
-
-    #[test]
-    fn the_humans_label_keeps_its_dot_while_the_hints_slash() {
-        let change = MarkedKeyChange {
-            destination_hash: "ab".repeat(16),
-            bound_identity: "cd".repeat(16),
-            seen_identity: "ef".repeat(16),
-            label: Some(".info".to_string()),
-            denied: false,
-        };
-        for outcome in [KeyChangeOutcome::Served, KeyChangeOutcome::Refused] {
-            let text = key_change_text(&Namer::default(), &change, &"12".repeat(16), outcome)
-                .render(CommandPrefix::Slash);
-            assert!(
-                text.contains(&format!(
-                    "session cdcdcdcd / .info (abababab) is bound to the key of user {} but was presented",
-                    "cd".repeat(16)
-                )),
-                "{text}"
-            );
-            assert!(text.contains("run /mesh access trust "), "{text}");
-            assert!(!text.contains("/info"), "{text}");
-        }
-    }
-}
-
-/// The line a collision found only in the peer table earns. No record carries the
-/// session, so nothing is marked and the line says so; the warning names
-/// `mesh.collision_protection`, since the presenter is served only while it is off. The
-/// session and both users are named by `namer`, quoted as they stand.
-fn presence_collision_text(
-    namer: &Namer,
-    old_destination: &str,
-    old_identity: &str,
-    seen_identity: &str,
-    new_destination: &str,
-    outcome: KeyChangeOutcome,
-) -> NoticeText {
-    let who = namer.who(Some(old_identity), old_destination);
-    let dest8 = dest8_after(&who, old_destination);
-    let (lead, rest) = match outcome {
-        KeyChangeOutcome::Served => (
-            "warning: session ",
-            format!(
-                "{dest8} was heard under the key of user {old_identity}, whom you trust for every \
-                 session, and is now presented under the key of user {seen_identity}, also \
-                 trusted for every session, and is served while it asks because \
-                 collision_protection is off; no record carries the session, so nothing is \
-                 marked. If they changed their key, confirm with its holder out of band; \
-                 otherwise .mesh access block user {seen_identity}"
-            ),
-        ),
-        KeyChangeOutcome::Refused => (
-            "error: session ",
-            format!(
-                "{dest8} was heard under the key of user {old_identity}, whom you trust for every \
-                 session, and is now presented under the key of user {seen_identity}, which is \
-                 refused when it asks; no record carries the session, so nothing is marked. \
-                 Confirm with the key's holder out of band before granting anything: if they \
-                 changed their key, run .mesh access trust session {new_destination}; otherwise \
-                 .mesh access block user {seen_identity}"
-            ),
-        ),
-    };
-    NoticeText::default()
-        .frame(lead)
-        .peer(who.to_string())
-        .frame(rest)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{TempDir, siblings_of};
+    use super::super::test_support::{
+        Announced, MeshOff, MeshOn, TempDir, announced, announced_as, fake_hash, siblings_of,
+        t_epoch,
+    };
+    use super::file::migrate_labels;
     use super::*;
     use crate::hooks::HookEvent;
     use crate::mesh::events::{
@@ -4185,61 +2633,14 @@ mod tests {
     };
     use crate::mesh::knock::RecordingSurface;
     use crate::mesh::peers::{PEER_TTL, PeerSighting};
-    use crate::mesh::session_destination_name;
+    use crate::mesh::{rfc3339_utc, session_destination_name};
+    use crate::source_scan;
     use crate::testing::{install_log_collector, warn_snapshot};
     use crate::utils::fs::EXCLUSIVE_LOCK_RETRY;
 
-    use rns_transport::destination::SingleInputDestination;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
     use std::sync::atomic::AtomicUsize;
-
-    struct MeshOff;
-
-    impl LiveMesh for MeshOff {
-        fn peers(&self) -> Option<Arc<PeerTable>> {
-            None
-        }
-    }
-
-    /// A running mesh: the peer table, and the knocks its cache would hold.
-    struct MeshOn(Arc<PeerTable>, Mutex<Vec<(String, KnockProof)>>);
-
-    impl LiveMesh for MeshOn {
-        fn peers(&self) -> Option<Arc<PeerTable>> {
-            Some(self.0.clone())
-        }
-
-        fn knock(&self, destination_hash: &str, _now: SystemTime) -> Option<KnockProof> {
-            self.1
-                .lock()
-                .iter()
-                .find(|(destination, _)| destination == destination_hash)
-                .map(|(_, proof)| proof.clone())
-        }
-    }
-
-    /// A real announce's worth of hashes: the destination is derived from the name and
-    /// identity exactly as the transport does it.
-    struct Announced {
-        destination_hash: String,
-        identity_hash: String,
-        name_hash: String,
-    }
-
-    fn announced(aspect: &str) -> Announced {
-        announced_as(PrivateIdentity::new_from_rand(OsRng), aspect)
-    }
-
-    fn announced_as(identity: PrivateIdentity, aspect: &str) -> Announced {
-        let name = session_destination_name(aspect);
-        let destination = SingleInputDestination::new(identity, name);
-        Announced {
-            destination_hash: destination.desc.address_hash.to_hex_string(),
-            identity_hash: destination.desc.identity.address_hash.to_hex_string(),
-            name_hash: hex_lower(name.as_name_hash_slice()),
-        }
-    }
 
     fn sighting(peer: &Announced) -> PeerSighting {
         PeerSighting {
@@ -4253,10 +2654,6 @@ mod tests {
         }
     }
 
-    fn t(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
-
     struct Fixture {
         store: TrustStore,
         mesh: MeshOn,
@@ -4267,7 +2664,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             let tmp = TempDir::new(tag);
             let store = TrustStore::open(&tmp.path).unwrap();
-            let peers = PeerTable::load(tmp.path.join("peers.json"), t(1_000)).unwrap();
+            let peers = PeerTable::load(tmp.path.join("peers.json"), t_epoch(1_000)).unwrap();
             Self {
                 store,
                 mesh: MeshOn(Arc::new(peers), Mutex::new(Vec::new())),
@@ -4332,10 +2729,6 @@ mod tests {
                 .unwrap()
                 .change
         }
-    }
-
-    fn fake_hash(fill: u8) -> String {
-        hex_lower(&[fill; 16])
     }
 
     fn sorted(mut hashes: Vec<String>) -> Vec<String> {
@@ -4404,8 +2797,8 @@ mod tests {
     /// A trusted instance and the same instance announced under a fresh identity.
     fn trusted_then_rotated(fx: &Fixture) -> (Announced, Announced) {
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_destination(&old, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_destination(&old, t_epoch(3_000));
         let new = announced("alpha");
         assert_eq!(new.name_hash, old.name_hash);
         (old, new)
@@ -4425,46 +2818,59 @@ mod tests {
 
     /// Every production compare of a typed address hash, of a destination against the one
     /// an identity derives, or of a presence holder or a `*_identity` hex string against
-    /// another identity, here and in message.rs (which today holds none), goes through
-    /// `same_hash` or `ct_eq`, never through `==` or `!=`. The holder of an instance is an
+    /// another identity, in the `trust` and `message` modules (the latter holds none
+    /// today), goes through `same_hash` or `ct_eq`, never through `==` or `!=`. Each
+    /// module is read whole, its child files included. The holder of an instance is an
     /// identity hash wherever it is compared, on the verdict rung that refuses a presenter
     /// and in the sweep a block runs over the memos, so `holder` is a subject on its own.
     /// Keyed lookups of a hash the peer already knows (the knock cache, the peer table)
     /// and the membership scans over the user's own records bound to an identity
     /// (`knows_identity`, the sweeps an untrust or a block runs) are not a timing boundary
     /// and stay ordinary compares, which is why the bare `identity` operand of
-    /// `entry.identity == identity` is not a subject.
+    /// `entry.identity == identity` is not a subject. The scan reads production code only,
+    /// so this test module's own probe literals are not matched.
     #[test]
     fn production_code_never_compares_hashes_with_the_equality_operators() {
-        let sources = [
-            ("trust.rs", include_str!("trust.rs")),
-            ("message.rs", include_str!("message.rs")),
-        ];
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        // Assembled at runtime so this test's own text does not match the probes.
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         let subjects = [
-            ["parse_", "hash("].concat(),
-            ["destination_", "address("].concat(),
-            ["address", "_hash"].concat(),
-            ["hol", "der"].concat(),
-            ["_ide", "ntity"].concat(),
+            "parse_hash(",
+            "destination_address(",
+            "address_hash",
+            "holder",
+            "_identity",
         ];
-        let operators = [[" =", "= "].concat(), [" !", "= "].concat()];
+        let operators = [" == ", " != "];
         let shapes = [
-            ["expected !", "= claimed"].concat(),
-            ["expected =", "= claimed"].concat(),
-            ["claimed !", "= expected"].concat(),
-            ["claimed =", "= expected"].concat(),
-            ["== Some(destination_", "address("].concat(),
+            "expected != claimed",
+            "expected == claimed",
+            "claimed != expected",
+            "claimed == expected",
+            "== Some(destination_address(",
         ];
+        let files: Vec<PathBuf> = ["trust", "message"]
+            .into_iter()
+            .flat_map(|module| source_scan::module_files(&mesh, module))
+            .collect();
+        for split in [
+            "trust/mod.rs",
+            "trust/file.rs",
+            "trust/reload.rs",
+            "trust/events.rs",
+            "trust/key_change.rs",
+            "trust/names.rs",
+        ] {
+            assert!(
+                files.iter().any(|path| path.ends_with(split)),
+                "the scan skipped src/mesh/{split}"
+            );
+        }
         let mut hits = Vec::new();
-        for (file, source) in sources {
-            let production = &source[..source.find(&test_module).expect("the test module opens")];
-            let lines: Vec<&str> = production.lines().map(str::trim).collect();
+        for path in files {
+            let production = source_scan::production_code(&path);
+            let lines: Vec<&str> = production.iter().map(|line| line.trim()).collect();
             for (index, line) in lines.iter().enumerate() {
-                if line.starts_with("//") {
-                    continue;
-                }
                 // A compare rustfmt split leaves its operator at one line's edge; probe it
                 // joined with its other half.
                 let neighbour = |offset: usize| lines.get(offset).copied().unwrap_or("");
@@ -4475,10 +2881,14 @@ mod tests {
                 } else {
                     line.to_string()
                 };
-                let compares = subjects.iter().any(|s| joined.contains(s.as_str()))
-                    && operators.iter().any(|op| joined.contains(op.as_str()));
-                if compares || shapes.iter().any(|shape| joined.contains(shape.as_str())) {
-                    hits.push(format!("{file}:{}: {line}", index + 1));
+                let compares = subjects.iter().any(|s| joined.contains(s))
+                    && operators.iter().any(|op| joined.contains(op));
+                if compares || shapes.iter().any(|shape| joined.contains(shape)) {
+                    hits.push(format!(
+                        "{}:{}: {line}",
+                        path.strip_prefix(&mesh).unwrap_or(&path).display(),
+                        index + 1
+                    ));
                 }
             }
         }
@@ -4507,7 +2917,7 @@ mod tests {
     fn trust_destination_records_the_identity_the_formula_proves() {
         let fx = Fixture::new("trust-formula-ok");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000) + Duration::from_millis(250));
+        fx.announce(&peer, t_epoch(2_000) + Duration::from_millis(250));
 
         let outcome = fx
             .store
@@ -4518,7 +2928,7 @@ mod tests {
                     label: Some("Bob".to_string()),
                     note: None,
                 },
-                t(3_000) + Duration::from_millis(250),
+                t_epoch(3_000) + Duration::from_millis(250),
             )
             .unwrap();
 
@@ -4537,8 +2947,12 @@ mod tests {
             Some(peer.identity_hash.as_str())
         );
         assert_eq!(records[1].label.as_deref(), Some("Bob"));
-        assert_eq!(records[1].added_at, t(3_000), "stamps floor to the second");
-        assert_eq!(records[1].last_seen_at, t(2_000));
+        assert_eq!(
+            records[1].added_at,
+            t_epoch(3_000),
+            "stamps floor to the second"
+        );
+        assert_eq!(records[1].last_seen_at, t_epoch(2_000));
         assert_eq!(
             fx.store
                 .authorize(&peer.identity_hash, &peer.destination_hash),
@@ -4563,7 +2977,7 @@ mod tests {
                 identity_hash: impostor.identity_hash.clone(),
                 ..sighting(&peer)
             },
-            t(2_000),
+            t_epoch(2_000),
         );
 
         let err = fx
@@ -4572,7 +2986,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap_err()
             .to_string();
@@ -4594,7 +3008,7 @@ mod tests {
                 name_hash: hex_lower(&[7; 10]),
                 ..sighting(&peer)
             },
-            t(2_000),
+            t_epoch(2_000),
         );
 
         let err = fx
@@ -4603,78 +3017,13 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap_err()
             .to_string();
 
         assert!(err.contains("does not belong to user"), "{err}");
         assert_eq!(fx.file_bytes(), None);
-    }
-
-    #[test]
-    fn trust_mutation_renders_every_hash_truncated() {
-        let identity = fake_hash(0xab);
-        let destination = fake_hash(0xcd);
-        let mutations = [
-            TrustMutation::TrustDestination {
-                destination: destination.clone(),
-                identity: identity.clone(),
-                change: TrustChange::Added,
-            },
-            TrustMutation::TrustIdentity {
-                identity: identity.clone(),
-                granted: true,
-            },
-            TrustMutation::UntrustDestination {
-                destination: destination.clone(),
-                identity: identity.clone(),
-            },
-            TrustMutation::UntrustIdentity {
-                identity: identity.clone(),
-                was_granting: true,
-                removed: vec![destination.clone()],
-            },
-            TrustMutation::ForgetIdentity {
-                identity: identity.clone(),
-                was_granting: true,
-                removed: vec![destination.clone()],
-            },
-            TrustMutation::BlockIdentity {
-                identity: identity.clone(),
-                was_granting: false,
-                removed: vec![destination.clone()],
-            },
-            TrustMutation::UnblockIdentity {
-                identity: identity.clone(),
-            },
-            TrustMutation::Deny {
-                destination: destination.clone(),
-                removed: Some(identity.clone()),
-            },
-            TrustMutation::Undeny {
-                destination: destination.clone(),
-            },
-            TrustMutation::Prune {
-                stale: vec![(destination.clone(), identity.clone())],
-            },
-            TrustMutation::KeyChanged {
-                destinations: vec![destination.clone()],
-                seen_identity: identity.clone(),
-            },
-        ];
-        for mutation in &mutations {
-            let rendered = mutation.to_string();
-            assert!(!rendered.contains(&identity), "{rendered}");
-            assert!(!rendered.contains(&destination), "{rendered}");
-            let names_a_short_hash =
-                rendered.contains(short(&identity)) || rendered.contains(short(&destination));
-            assert_eq!(
-                names_a_short_hash,
-                !matches!(mutation, TrustMutation::Prune { .. }),
-                "{rendered}"
-            );
-        }
     }
 
     #[test]
@@ -4687,7 +3036,7 @@ mod tests {
                 &fx.mesh,
                 &fake_hash(0x9f),
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap_err()
             .to_string();
@@ -4703,7 +3052,7 @@ mod tests {
     fn trust_destination_accepts_a_knock_only_instance_the_formula_proves() {
         let fx = Fixture::new("trust-knock-only");
         let peer = announced("alpha");
-        fx.knocked(&peer, &peer.name_hash, t(2_000));
+        fx.knocked(&peer, &peer.name_hash, t_epoch(2_000));
 
         let outcome = fx
             .store
@@ -4711,7 +3060,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -4728,7 +3077,11 @@ mod tests {
             .into_iter()
             .find(|record| record.hash == peer.destination_hash)
             .unwrap();
-        assert_eq!(record.last_seen_at, t(2_000), "the knock is the sighting");
+        assert_eq!(
+            record.last_seen_at,
+            t_epoch(2_000),
+            "the knock is the sighting"
+        );
     }
 
     #[test]
@@ -4736,7 +3089,7 @@ mod tests {
         let fx = Fixture::new("trust-knock-forged");
         let peer = announced("alpha");
         let other = announced("beta");
-        fx.knocked(&peer, &other.name_hash, t(2_000));
+        fx.knocked(&peer, &other.name_hash, t_epoch(2_000));
 
         let err = fx
             .store
@@ -4744,7 +3097,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap_err()
             .to_string();
@@ -4759,7 +3112,7 @@ mod tests {
     fn trust_destination_waits_for_a_knock_cached_without_its_name_hash() {
         let fx = Fixture::new("trust-knock-no-name-hash");
         let peer = announced("alpha");
-        fx.knocked(&peer, "", t(2_000));
+        fx.knocked(&peer, "", t_epoch(2_000));
 
         let err = fx
             .store
@@ -4767,7 +3120,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap_err()
             .to_string();
@@ -4785,8 +3138,8 @@ mod tests {
         let fx = Fixture::new("trust-announce-over-knock");
         let peer = announced("alpha");
         let other = announced("beta");
-        fx.announce(&peer, t(2_000));
-        fx.knocked(&peer, &other.name_hash, t(2_500));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.knocked(&peer, &other.name_hash, t_epoch(2_500));
 
         let outcome = fx
             .store
@@ -4794,7 +3147,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -4807,7 +3160,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             record.last_seen_at,
-            t(2_000),
+            t_epoch(2_000),
             "the announce is the sighting"
         );
     }
@@ -4821,7 +3174,7 @@ mod tests {
                 name_hash: String::new(),
                 ..sighting(&peer)
             },
-            t(2_000),
+            t_epoch(2_000),
         );
 
         let err = fx
@@ -4830,7 +3183,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap_err()
             .to_string();
@@ -4843,7 +3196,7 @@ mod tests {
     fn trust_destination_twice_updates_in_place_and_keeps_the_identity_record() {
         let fx = Fixture::new("trust-twice");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
             .trust_identity(
                 &fx.mesh,
@@ -4852,7 +3205,7 @@ mod tests {
                     label: Some("Bob".to_string()),
                     note: None,
                 },
-                t(2_500),
+                t_epoch(2_500),
             )
             .unwrap();
         fx.store
@@ -4860,10 +3213,10 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
-        fx.announce(&peer, t(4_000));
+        fx.announce(&peer, t_epoch(4_000));
 
         let outcome = fx
             .store
@@ -4874,7 +3227,7 @@ mod tests {
                     label: None,
                     note: Some("laptop".to_string()),
                 },
-                t(5_000),
+                t_epoch(5_000),
             )
             .unwrap();
 
@@ -4886,8 +3239,8 @@ mod tests {
             "trust_destination must not clear --identity"
         );
         assert_eq!(records[0].label.as_deref(), Some("Bob"));
-        assert_eq!(records[1].added_at, t(3_000));
-        assert_eq!(records[1].last_seen_at, t(4_000));
+        assert_eq!(records[1].added_at, t_epoch(3_000));
+        assert_eq!(records[1].last_seen_at, t_epoch(4_000));
         assert_eq!(records[1].note.as_deref(), Some("laptop"));
     }
 
@@ -4902,7 +3255,7 @@ mod tests {
                 &fx.mesh,
                 &identity.to_ascii_uppercase(),
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -4928,7 +3281,7 @@ mod tests {
 
         let err = fx
             .store
-            .trust_identity(&fx.mesh, "bob", TrustOptions::default(), t(3_000))
+            .trust_identity(&fx.mesh, "bob", TrustOptions::default(), t_epoch(3_000))
             .unwrap_err()
             .to_string();
 
@@ -4946,7 +3299,7 @@ mod tests {
                 identity_hash: peer.identity_hash.clone(),
                 ..sighting(&impostor)
             },
-            t(9_000),
+            t_epoch(9_000),
         );
 
         fx.store
@@ -4954,42 +3307,42 @@ mod tests {
                 &fx.mesh,
                 &peer.identity_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
         assert_eq!(
             fx.store.records()[0].last_seen_at,
-            t(3_000),
+            t_epoch(3_000),
             "a row that merely claims the identity must not move last_seen_at"
         );
 
-        fx.announce(&peer, t(4_000));
+        fx.announce(&peer, t_epoch(4_000));
         fx.store
             .trust_identity(
                 &fx.mesh,
                 &peer.identity_hash,
                 TrustOptions::default(),
-                t(5_000),
+                t_epoch(5_000),
             )
             .unwrap();
 
-        assert_eq!(fx.store.records()[0].last_seen_at, t(4_000));
+        assert_eq!(fx.store.records()[0].last_seen_at, t_epoch(4_000));
 
-        assert!(!fx.mesh.0.sweep(t(9_000) + PEER_TTL).is_empty());
+        assert!(!fx.mesh.0.sweep(t_epoch(9_000) + PEER_TTL).is_empty());
         assert!(fx.mesh.0.snapshot().is_empty());
         fx.store
             .trust_identity(
                 &fx.mesh,
                 &peer.identity_hash,
                 TrustOptions::default(),
-                t(20_000),
+                t_epoch(20_000),
             )
             .unwrap();
 
         assert_eq!(
             fx.store.records()[0].last_seen_at,
-            t(4_000),
+            t_epoch(4_000),
             "with no row to prove a sighting, a re-run must not fabricate one"
         );
     }
@@ -4998,7 +3351,7 @@ mod tests {
     fn labels_and_notes_refuse_control_characters() {
         let fx = Fixture::new("trust-text-hygiene");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         let identity = fake_hash(0xaa);
         let bidi = "Bob\u{202e}".to_string();
         let newline = "two\nlines".to_string();
@@ -5014,7 +3367,7 @@ mod tests {
                             label: Some(bidi.clone()),
                             note: None,
                         },
-                        t(3_000),
+                        t_epoch(3_000),
                     )
                     .map(drop),
             ),
@@ -5028,7 +3381,7 @@ mod tests {
                             label: None,
                             note: Some(newline.clone()),
                         },
-                        t(3_000),
+                        t_epoch(3_000),
                     )
                     .map(drop),
             ),
@@ -5042,7 +3395,7 @@ mod tests {
                             label: Some(newline.clone()),
                             note: None,
                         },
-                        t(3_000),
+                        t_epoch(3_000),
                     )
                     .map(drop),
             ),
@@ -5056,7 +3409,7 @@ mod tests {
                             label: None,
                             note: Some(bidi.clone()),
                         },
-                        t(3_000),
+                        t_epoch(3_000),
                     )
                     .map(drop),
             ),
@@ -5067,7 +3420,7 @@ mod tests {
                         &fx.mesh,
                         &peer.destination_hash,
                         Some(bidi),
-                        t(3_000),
+                        t_epoch(3_000),
                         false,
                     )
                     .map(drop),
@@ -5075,7 +3428,7 @@ mod tests {
             (
                 "note",
                 fx.store
-                    .block_identity(&fx.mesh, &identity, Some(newline), t(3_000))
+                    .block_identity(&fx.mesh, &identity, Some(newline), t_epoch(3_000))
                     .map(drop),
             ),
         ];
@@ -5097,7 +3450,7 @@ mod tests {
                     label: Some("x".repeat(257)),
                     note: None,
                 },
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap_err()
             .to_string();
@@ -5123,7 +3476,7 @@ mod tests {
                     label: Some(heart.to_string()),
                     note: Some("styled \u{9053}\u{E0100}".to_string()),
                 },
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -5146,7 +3499,7 @@ mod tests {
                     label: Some("so\u{00AD}ft".to_string()),
                     note: None,
                 },
-                t(3_100),
+                t_epoch(3_100),
             )
             .unwrap_err()
             .to_string();
@@ -5176,19 +3529,19 @@ mod tests {
             assert_eq!(canonical_hash(input), None, "{input:?}");
             let err = fx
                 .store
-                .trust_identity(&fx.mesh, input, TrustOptions::default(), t(3_000))
+                .trust_identity(&fx.mesh, input, TrustOptions::default(), t_epoch(3_000))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("32 hex"), "{input:?}: {err}");
             let err = fx
                 .store
-                .deny_destination(&fx.mesh, input, None, t(3_000), false)
+                .deny_destination(&fx.mesh, input, None, t_epoch(3_000), false)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("32 hex"), "{input:?}: {err}");
             assert!(
                 fx.store
-                    .trust_destination(&fx.mesh, input, TrustOptions::default(), t(3_000))
+                    .trust_destination(&fx.mesh, input, TrustOptions::default(), t_epoch(3_000))
                     .is_err()
             );
         }
@@ -5200,10 +3553,30 @@ mod tests {
     }
 
     #[test]
+    fn drop_reason_names_unknown_and_blocked_and_lets_both_trusted_forms_through() {
+        assert_eq!(
+            IdentityStanding::Unknown.drop_reason(),
+            Some(DropReason::Unknown)
+        );
+        assert_eq!(
+            IdentityStanding::Blocked.drop_reason(),
+            Some(DropReason::Blocked)
+        );
+        for all_destinations in [true, false] {
+            assert_eq!(
+                IdentityStanding::Trusted { all_destinations }.drop_reason(),
+                None
+            );
+        }
+        assert_eq!(DropReason::Unknown.as_str(), "unknown");
+        assert_eq!(DropReason::Blocked.as_str(), "blocked");
+    }
+
+    #[test]
     fn identity_standing_distinguishes_unknown_blocked_and_the_two_trusted_forms() {
         let fx = Fixture::new("trust-standing");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         let other_dest = fake_hash(0xcd);
 
         assert_eq!(
@@ -5217,7 +3590,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -5241,7 +3614,7 @@ mod tests {
                 &fx.mesh,
                 &peer.identity_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -5257,7 +3630,7 @@ mod tests {
         );
 
         fx.store
-            .block_identity(&fx.mesh, &peer.identity_hash, None, t(4_000))
+            .block_identity(&fx.mesh, &peer.identity_hash, None, t_epoch(4_000))
             .unwrap();
 
         assert_eq!(
@@ -5276,9 +3649,9 @@ mod tests {
         );
 
         let session = announced("beta");
-        fx.announce(&session, t(4_000));
+        fx.announce(&session, t_epoch(4_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &session.destination_hash, t(4_000))
+            .trust_destination_for_session(&fx.mesh, &session.destination_hash, t_epoch(4_000))
             .unwrap();
         assert_eq!(
             fx.store.identity_standing(&session.identity_hash),
@@ -5298,14 +3671,14 @@ mod tests {
         let blocked = announced("gamma");
         let stranger = announced("delta");
         for peer in [&trusted, &covered, &blocked, &stranger] {
-            fx.announce(peer, t(2_000));
+            fx.announce(peer, t_epoch(2_000));
         }
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &trusted.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         fx.store
@@ -5313,14 +3686,20 @@ mod tests {
                 &fx.mesh,
                 &covered.identity_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         fx.store
-            .block_identity(&fx.mesh, &blocked.identity_hash, None, t(3_000))
+            .block_identity(&fx.mesh, &blocked.identity_hash, None, t_epoch(3_000))
             .unwrap();
         fx.store
-            .deny_destination(&fx.mesh, &stranger.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &stranger.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
 
         let peers = [&trusted, &covered, &blocked, &stranger];
@@ -5374,7 +3753,7 @@ mod tests {
     fn file_is_versioned_yaml_with_stable_key_order() {
         let fx = Fixture::new("trust-yaml");
         let peer = announced("alpha");
-        fx.announce(&peer, t(1_790_000_000));
+        fx.announce(&peer, t_epoch(1_790_000_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
@@ -5383,7 +3762,7 @@ mod tests {
                     label: Some("Bob".to_string()),
                     note: None,
                 },
-                t(1_790_000_000),
+                t_epoch(1_790_000_000),
             )
             .unwrap();
         fx.store
@@ -5391,12 +3770,12 @@ mod tests {
                 &fx.mesh,
                 &fake_hash(0xdd),
                 Some("noisy".to_string()),
-                t(1_790_000_000),
+                t_epoch(1_790_000_000),
                 false,
             )
             .unwrap();
         fx.store
-            .block_identity(&fx.mesh, &fake_hash(0xbb), None, t(1_790_000_000))
+            .block_identity(&fx.mesh, &fake_hash(0xbb), None, t_epoch(1_790_000_000))
             .unwrap();
 
         let text = String::from_utf8(fx.file_bytes().unwrap()).unwrap();
@@ -5412,7 +3791,7 @@ mod tests {
             dest = peer.destination_hash,
             denied = fake_hash(0xdd),
             blocked = fake_hash(0xbb),
-            ts = rfc3339_utc(t(1_790_000_000)),
+            ts = rfc3339_utc(t_epoch(1_790_000_000)),
         );
         assert_eq!(text, expected);
         assert_eq!(
@@ -5423,47 +3802,11 @@ mod tests {
     }
 
     #[test]
-    fn the_trust_file_header_is_ascii_comment_lines() {
-        assert!(TRUST_FILE_HEADER.is_ascii());
-        assert!(TRUST_FILE_HEADER.ends_with('\n'));
-        for line in TRUST_FILE_HEADER.lines() {
-            assert!(line.starts_with("# "), "{line:?}");
-            assert!(line.len() <= 100, "{line:?}");
-        }
-        for section in [
-            "version:",
-            "identities:",
-            "destinations:",
-            "denied_destinations:",
-            "blocked_identities:",
-            "people:",
-        ] {
-            assert!(
-                TRUST_FILE_HEADER.contains(&format!("# {section}")),
-                "the header explains {section}"
-            );
-        }
-        for key in [
-            "added_at",
-            "last_seen_at",
-            "label",
-            "note",
-            "identity",
-            "key_changed",
-            "alias",
-            "advertised",
-            "sessions",
-        ] {
-            assert!(TRUST_FILE_HEADER.contains(key), "the header names {key}");
-        }
-    }
-
-    #[test]
     fn a_written_trust_file_reloads_with_its_header() {
         let fx = Fixture::new("trust-header-reopen");
         let peer = announced("alpha");
-        fx.announce(&peer, t(3_000));
-        fx.trust_destination(&peer, t(3_000));
+        fx.announce(&peer, t_epoch(3_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
         let text = String::from_utf8(fx.file_bytes().unwrap()).unwrap();
         assert!(text.starts_with(TRUST_FILE_HEADER), "{text}");
 
@@ -5514,7 +3857,7 @@ mod tests {
             let identity = fake_hash(0x5e);
             assert!(
                 fx.store
-                    .seed_self_trust(&identity, false, t(2_000))
+                    .seed_self_trust(&identity, false, t_epoch(2_000))
                     .unwrap()
             );
 
@@ -5525,7 +3868,7 @@ mod tests {
             let reopened = fx.reopen();
             assert!(
                 !reopened
-                    .seed_self_trust(&identity, false, t(3_000))
+                    .seed_self_trust(&identity, false, t_epoch(3_000))
                     .unwrap()
             );
             assert_eq!(fx.file_bytes().unwrap(), text.into_bytes());
@@ -5534,7 +3877,7 @@ mod tests {
         #[test]
         fn an_unseeded_list_is_written_without_the_marker() {
             let fx = Fixture::new("trust-self-seed-absent");
-            fx.trust_identity(&fake_hash(0x11), t(2_000));
+            fx.trust_identity(&fake_hash(0x11), t_epoch(2_000));
 
             let text = String::from_utf8(fx.file_bytes().unwrap()).unwrap();
             assert!(!text.contains("\nself_trust_seeded:"), "{text}");
@@ -5546,7 +3889,11 @@ mod tests {
             let sink = fx.observed();
             let identity = fake_hash(0x5e);
 
-            assert!(fx.store.seed_self_trust(&identity, true, t(2_000)).unwrap());
+            assert!(
+                fx.store
+                    .seed_self_trust(&identity, true, t_epoch(2_000))
+                    .unwrap()
+            );
 
             assert_eq!(
                 fx.store.identity_standing(&identity),
@@ -5562,18 +3909,36 @@ mod tests {
         }
 
         #[test]
+        fn a_new_own_grant_is_added_and_last_seen_at_the_seed() {
+            let fx = Fixture::new("trust-self-seed-stamps");
+            let identity = fake_hash(0x5e);
+
+            assert!(
+                fx.store
+                    .seed_self_trust(&identity, true, t_epoch(2_000))
+                    .unwrap()
+            );
+
+            let record = own_record(&fx.store, &identity).unwrap();
+            assert_eq!(record.added_at, t_epoch(2_000));
+            assert_eq!(record.last_seen_at, t_epoch(2_000));
+            assert!(record.all_destinations);
+            assert_eq!(record.label.as_deref(), Some(SELF_TRUST_LABEL));
+        }
+
+        #[test]
         fn an_upgrade_seeds_once_and_an_untrust_is_not_undone() {
             let fx = Fixture::new("trust-self-seed-once");
             let identity = fake_hash(0x5e);
 
             assert!(
                 fx.store
-                    .seed_self_trust(&identity, false, t(2_000))
+                    .seed_self_trust(&identity, false, t_epoch(2_000))
                     .unwrap()
             );
             assert!(
                 !fx.store
-                    .seed_self_trust(&identity, false, t(3_000))
+                    .seed_self_trust(&identity, false, t_epoch(3_000))
                     .unwrap()
             );
             fx.store
@@ -5583,7 +3948,7 @@ mod tests {
             let reopened = fx.reopen();
             assert!(
                 !reopened
-                    .seed_self_trust(&identity, false, t(4_000))
+                    .seed_self_trust(&identity, false, t_epoch(4_000))
                     .unwrap()
             );
             assert_eq!(
@@ -5600,7 +3965,9 @@ mod tests {
             let fx = Fixture::new("trust-self-seed-new-key");
             let old = fake_hash(0x5e);
             let new = fake_hash(0x6f);
-            fx.store.seed_self_trust(&old, false, t(2_000)).unwrap();
+            fx.store
+                .seed_self_trust(&old, false, t_epoch(2_000))
+                .unwrap();
             fx.store.untrust_identity(&fx.mesh, &old, false).unwrap();
             let expected = SelfTrustRotation {
                 retired: false,
@@ -5612,7 +3979,9 @@ mod tests {
             let before = fx.file_bytes().unwrap();
 
             assert_eq!(
-                fx.store.rotate_self_trust(&old, &new, t(3_000)).unwrap(),
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
                 expected
             );
 
@@ -5625,12 +3994,12 @@ mod tests {
             let fx = Fixture::new("trust-self-seed-blocked");
             let identity = fake_hash(0x5e);
             fx.store
-                .block_identity(&fx.mesh, &identity, None, t(1_500))
+                .block_identity(&fx.mesh, &identity, None, t_epoch(1_500))
                 .unwrap();
 
             assert!(
                 !fx.store
-                    .seed_self_trust(&identity, false, t(2_000))
+                    .seed_self_trust(&identity, false, t_epoch(2_000))
                     .unwrap()
             );
 
@@ -5641,7 +4010,7 @@ mod tests {
                 .unwrap();
             assert!(
                 !fx.store
-                    .seed_self_trust(&identity, false, t(3_000))
+                    .seed_self_trust(&identity, false, t_epoch(3_000))
                     .unwrap()
             );
             assert_eq!(
@@ -5655,10 +4024,14 @@ mod tests {
             let fx = Fixture::new("trust-self-seed-minted-blocked");
             let identity = fake_hash(0x5e);
             fx.store
-                .block_identity(&fx.mesh, &identity, None, t(1_500))
+                .block_identity(&fx.mesh, &identity, None, t_epoch(1_500))
                 .unwrap();
 
-            assert!(!fx.store.seed_self_trust(&identity, true, t(2_000)).unwrap());
+            assert!(
+                !fx.store
+                    .seed_self_trust(&identity, true, t_epoch(2_000))
+                    .unwrap()
+            );
 
             assert!(own_record(&fx.store, &identity).is_none());
         }
@@ -5675,14 +4048,14 @@ mod tests {
                         label: Some("laptop".to_string()),
                         note: None,
                     },
-                    t(1_500),
+                    t_epoch(1_500),
                 )
                 .unwrap();
             let sink = fx.observed();
 
             assert!(
                 !fx.store
-                    .seed_self_trust(&identity, false, t(2_000))
+                    .seed_self_trust(&identity, false, t_epoch(2_000))
                     .unwrap()
             );
 
@@ -5698,12 +4071,12 @@ mod tests {
         fn a_binding_only_record_gains_the_grant_and_keeps_its_label() {
             let fx = Fixture::new("trust-self-seed-binding-only");
             let peer = announced("alpha");
-            fx.announce(&peer, t(1_000));
-            fx.trust_destination(&peer, t(1_500));
+            fx.announce(&peer, t_epoch(1_000));
+            fx.trust_destination(&peer, t_epoch(1_500));
 
             assert!(
                 fx.store
-                    .seed_self_trust(&peer.identity_hash, false, t(2_000))
+                    .seed_self_trust(&peer.identity_hash, false, t_epoch(2_000))
                     .unwrap()
             );
 
@@ -5734,12 +4107,16 @@ mod tests {
         fn the_old_identity_is_unknown_and_the_new_one_is_this_node_with_both_hooks_fired() {
             let fx = Fixture::new("trust-rotate-self-moves");
             let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
-            fx.store.seed_self_trust(&old, true, t(2_000)).unwrap();
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
             let sink = fx.observed();
             assert_eq!(fx.store.self_trust_rotation(&old), MOVED);
 
             assert_eq!(
-                fx.store.rotate_self_trust(&old, &new, t(3_000)).unwrap(),
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
                 MOVED
             );
 
@@ -5775,9 +4152,13 @@ mod tests {
         fn the_first_contact_gate_still_refuses_an_unheard_destination_after_a_rotation() {
             let fx = Fixture::new("trust-rotate-self-gate");
             let (old, new, unheard) = (fake_hash(0x5e), fake_hash(0x6f), fake_hash(0x70));
-            fx.store.seed_self_trust(&old, true, t(2_000)).unwrap();
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
 
-            fx.store.rotate_self_trust(&old, &new, t(3_000)).unwrap();
+            fx.store
+                .rotate_self_trust(&old, &new, t_epoch(3_000))
+                .unwrap();
 
             assert!(!fx.store.may_be_asked_for(&unheard));
         }
@@ -5791,22 +4172,22 @@ mod tests {
                 .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
             fx.store.set_collision_protection(true);
             let old = announced("alpha");
-            fx.announce(&old, t(2_000));
+            fx.announce(&old, t_epoch(2_000));
             fx.store
-                .seed_self_trust(&old.identity_hash, true, t(2_000))
+                .seed_self_trust(&old.identity_hash, true, t_epoch(2_000))
                 .unwrap();
             let new = announced("alpha");
             assert_eq!(new.name_hash, old.name_hash);
-            fx.announce(&new, t(4_000));
+            fx.announce(&new, t_epoch(4_000));
 
             fx.store
-                .rotate_self_trust(&old.identity_hash, &new.identity_hash, t(4_000))
+                .rotate_self_trust(&old.identity_hash, &new.identity_hash, t_epoch(4_000))
                 .unwrap();
 
             let origin = fx.store.authorize_origin_at(
                 &parse_hash(&new.identity_hash).unwrap(),
                 &decode_name_hash(&new.name_hash).unwrap(),
-                t(4_500),
+                t_epoch(4_500),
             );
             assert_eq!(
                 origin.verdict,
@@ -5818,15 +4199,15 @@ mod tests {
         fn an_old_identity_with_bound_destinations_keeps_only_its_binding() {
             let fx = Fixture::new("trust-rotate-self-bound");
             let old = announced("alpha");
-            fx.announce(&old, t(1_000));
-            fx.trust_destination(&old, t(1_500));
+            fx.announce(&old, t_epoch(1_000));
+            fx.trust_destination(&old, t_epoch(1_500));
             fx.store
-                .seed_self_trust(&old.identity_hash, false, t(2_000))
+                .seed_self_trust(&old.identity_hash, false, t_epoch(2_000))
                 .unwrap();
 
             assert_eq!(
                 fx.store
-                    .rotate_self_trust(&old.identity_hash, &fake_hash(0x6f), t(3_000))
+                    .rotate_self_trust(&old.identity_hash, &fake_hash(0x6f), t_epoch(3_000))
                     .unwrap(),
                 MOVED
             );
@@ -5845,9 +4226,11 @@ mod tests {
             let fx = Fixture::new("trust-rotate-self-blocked-old");
             let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
             fx.store
-                .block_identity(&fx.mesh, &old, None, t(1_500))
+                .block_identity(&fx.mesh, &old, None, t_epoch(1_500))
                 .unwrap();
-            fx.store.seed_self_trust(&old, true, t(2_000)).unwrap();
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
             let expected = SelfTrustRotation {
                 retired: false,
                 granted: false,
@@ -5857,7 +4240,9 @@ mod tests {
             assert_eq!(fx.store.self_trust_rotation(&old), expected);
 
             assert_eq!(
-                fx.store.rotate_self_trust(&old, &new, t(3_000)).unwrap(),
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
                 expected
             );
 
@@ -5868,13 +4253,17 @@ mod tests {
         fn a_blocked_new_identity_is_retired_from_but_not_granted() {
             let fx = Fixture::new("trust-rotate-self-blocked-new");
             let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
-            fx.store.seed_self_trust(&old, true, t(2_000)).unwrap();
             fx.store
-                .block_identity(&fx.mesh, &new, None, t(2_500))
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
+            fx.store
+                .block_identity(&fx.mesh, &new, None, t_epoch(2_500))
                 .unwrap();
 
             assert_eq!(
-                fx.store.rotate_self_trust(&old, &new, t(3_000)).unwrap(),
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
                 SelfTrustRotation {
                     retired: true,
                     granted: false,
@@ -5893,7 +4282,9 @@ mod tests {
             let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
 
             assert_eq!(
-                fx.store.rotate_self_trust(&old, &new, t(3_000)).unwrap(),
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
                 SelfTrustRotation {
                     retired: false,
                     granted: true,
@@ -5908,6 +4299,82 @@ mod tests {
                     all_destinations: true
                 }
             );
+        }
+
+        #[test]
+        fn the_new_keys_grant_is_added_and_last_seen_at_the_rotation() {
+            let fx = Fixture::new("trust-rotate-self-stamps");
+            let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
+
+            assert_eq!(
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
+                MOVED
+            );
+
+            let granted = record(&fx.store, &new);
+            assert_eq!(granted.added_at, t_epoch(3_000));
+            assert_eq!(granted.last_seen_at, t_epoch(3_000));
+            assert!(granted.all_destinations);
+            assert_eq!(granted.label.as_deref(), Some(SELF_TRUST_LABEL));
+        }
+
+        #[test]
+        fn a_new_key_bound_only_gains_the_grant_and_no_label() {
+            let fx = Fixture::new("trust-rotate-self-binding-only");
+            let old = fake_hash(0x5e);
+            let new = announced("alpha");
+            fx.announce(&new, t_epoch(1_000));
+            fx.trust_destination(&new, t_epoch(1_500));
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
+            let before = record(&fx.store, &new.identity_hash);
+
+            assert_eq!(
+                fx.store
+                    .rotate_self_trust(&old, &new.identity_hash, t_epoch(3_000))
+                    .unwrap(),
+                MOVED
+            );
+
+            let granted = record(&fx.store, &new.identity_hash);
+            assert!(granted.all_destinations);
+            assert_eq!(granted.label, None);
+            assert_eq!(
+                (granted.added_at, granted.last_seen_at),
+                (before.added_at, before.last_seen_at)
+            );
+            assert_eq!(
+                (granted.added_at, granted.last_seen_at),
+                (t_epoch(1_500), t_epoch(1_000))
+            );
+        }
+
+        #[test]
+        fn a_new_key_already_trusted_for_every_session_is_granted_nothing_new() {
+            let fx = Fixture::new("trust-rotate-self-already-granted");
+            let (old, new) = (fake_hash(0x5e), fake_hash(0x6f));
+            fx.trust_identity(&new, t_epoch(1_500));
+            fx.store
+                .seed_self_trust(&old, true, t_epoch(2_000))
+                .unwrap();
+
+            assert_eq!(
+                fx.store
+                    .rotate_self_trust(&old, &new, t_epoch(3_000))
+                    .unwrap(),
+                SelfTrustRotation {
+                    granted: false,
+                    ..MOVED
+                }
+            );
+
+            assert!(record(&fx.store, &new).all_destinations);
         }
     }
 
@@ -6103,26 +4570,223 @@ mod tests {
         assert!(err.contains("Fix the file, or move it aside"), "{err}");
     }
 
+    /// The whole error `TrustStore::open` gives for a trust list holding `bytes`, in the
+    /// alternate form that follows a refusal with the parser's error, `{path}` standing
+    /// for the file's path. The file is left as it was and nothing is set beside it.
+    fn open_refusal(tag: &str, bytes: &[u8]) -> String {
+        let tmp = TempDir::new(tag);
+        let path = mesh_config_dir(&tmp.path).join("trust.yaml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let err = TrustStore::open(&tmp.path).unwrap_err();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        format!("{err:#}").replace(&path.display().to_string(), "{path}")
+    }
+
+    #[test]
+    fn each_trust_list_refusal_reads_in_full() {
+        const REMEDY: &str = "Fix the file or move the file aside to start fresh; it is the trust list, and a fresh one trusts nobody.";
+        let unversioned = |err: &str| {
+            format!(
+                "Mesh trust list '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2. {REMEDY}: {err}"
+            )
+        };
+        let not_parsed = |err: &str| {
+            format!("Mesh trust list '{{path}}' could not be parsed as version 2. {REMEDY}: {err}")
+        };
+        let older = |found: u64| {
+            format!(
+                "Mesh trust list '{{path}}' is version {found} but this Coyote writes version 2. It predates this layout and no migration exists for versions before 2. {REMEDY}"
+            )
+        };
+        let (identity, destination) = (fake_hash(0x1a), fake_hash(0x2b));
+        let ts = "2026-01-01T00:00:00Z";
+        let entry = format!(
+            "identities:\n  {identity}:\n    added_at: {ts}\n    last_seen_at: {ts}\n    label: null\n    note: null\n    all_destinations: true\n"
+        );
+        for (tag, bytes, expected) in [
+            (
+                "trust-full-empty",
+                String::new(),
+                unversioned("missing field `version`"),
+            ),
+            (
+                "trust-full-unversioned",
+                "identities: {}\n".to_string(),
+                unversioned("missing field `version`"),
+            ),
+            (
+                "trust-full-garbage",
+                "version: [\n".to_string(),
+                unversioned("version: invalid type: sequence, expected u64 at line 1 column 10"),
+            ),
+            (
+                "trust-full-older",
+                "version: 0\nidentities: {}\n".to_string(),
+                older(0),
+            ),
+            (
+                "trust-full-pre-scope",
+                format!("version: 1\n{entry}"),
+                older(1),
+            ),
+            (
+                "trust-full-newer",
+                "version: 3\nidentities: {}\nfuture_section: {}\n".to_string(),
+                format!(
+                    "Mesh trust list '{{path}}' is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. {REMEDY}"
+                ),
+            ),
+            (
+                "trust-full-wrong-type",
+                "version: 2\nidentities: 7\n".to_string(),
+                not_parsed(
+                    "identities: invalid type: integer `7`, expected a map at line 2 column 13",
+                ),
+            ),
+            (
+                "trust-full-unknown-field",
+                format!("version: 2\n{entry}later: true\n"),
+                not_parsed(
+                    "unknown field `later`, expected one of `version`, `identities`, `destinations`, `denied_destinations`, `blocked_identities`, `people`, `self_trust_seeded` at line 9 column 1",
+                ),
+            ),
+            (
+                "trust-full-bad-timestamp",
+                format!("version: 2\n{}", entry.replace(ts, "yesterday")),
+                not_parsed(&format!(
+                    "identities.{identity}: 'yesterday' is not an RFC 3339 timestamp at line 4 column 5"
+                )),
+            ),
+            (
+                "trust-full-non-canonical",
+                format!(
+                    "version: 2\ndenied_destinations:\n  {}:\n    added_at: {ts}\n    note: null\n",
+                    destination.to_ascii_uppercase()
+                ),
+                format!(
+                    "Mesh trust list '{{path}}' has a non-canonical hash '{}' under `denied_destinations`: expected 32 lowercase hex characters. Fix the key, or move the file aside to start a fresh trust list.",
+                    destination.to_ascii_uppercase()
+                ),
+            ),
+            (
+                "trust-full-dangling",
+                format!(
+                    "version: 2\ndestinations:\n  {destination}:\n    identity: {}\n    added_at: {ts}\n    last_seen_at: {ts}\n    label: null\n    note: null\n",
+                    fake_hash(0x3c)
+                ),
+                format!(
+                    "Mesh trust list '{{path}}' binds destination {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
+                    fake_hash(0x3c)
+                ),
+            ),
+        ] {
+            assert_eq!(open_refusal(tag, bytes.as_bytes()), expected, "{tag}");
+        }
+        assert_eq!(
+            open_refusal(
+                "trust-full-not-utf8",
+                b"version: 2\nidentities: {}\n# \xff\n"
+            ),
+            "Failed to read mesh trust list '{path}': stream did not contain valid UTF-8"
+        );
+    }
+
+    /// The plain form, as a caller that shows only the outer error has it, is the refusal
+    /// alone without the parser's error.
+    #[test]
+    fn a_trust_list_refusal_without_the_chain_is_the_refusal_alone() {
+        for (tag, bytes, expected) in [
+            (
+                "trust-plain-unversioned",
+                "identities: {}\n",
+                "Mesh trust list '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2. Fix the file or move the file aside to start fresh; it is the trust list, and a fresh one trusts nobody.",
+            ),
+            (
+                "trust-plain-wrong-type",
+                "version: 2\nidentities: 7\n",
+                "Mesh trust list '{path}' could not be parsed as version 2. Fix the file or move the file aside to start fresh; it is the trust list, and a fresh one trusts nobody.",
+            ),
+        ] {
+            let tmp = TempDir::new(tag);
+            let path = mesh_config_dir(&tmp.path).join("trust.yaml");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            let err = TrustStore::open(&tmp.path).unwrap_err().to_string();
+            assert_eq!(
+                err.replace(&path.display().to_string(), "{path}"),
+                expected,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trust_list_that_cannot_be_read_names_the_error() {
+        let tmp = TempDir::new("trust-full-unreadable");
+        let path = mesh_config_dir(&tmp.path).join("trust.yaml");
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        assert_eq!(
+            format!("{:#}", TrustStore::open(&tmp.path).unwrap_err()),
+            format!(
+                "Failed to read mesh trust list '{}': {cause}",
+                path.display()
+            )
+        );
+        assert!(path.is_dir(), "the path is left as it was");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_trust_file_is_written_owner_only_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let fx = Fixture::new("trust-mode");
+
+        fx.trust_identity(&fake_hash(0x11), t_epoch(2_000));
+
+        let mode = fs::metadata(fx.store.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_missing_trust_list_opens_empty_and_creates_nothing() {
+        let tmp = TempDir::new("trust-full-missing");
+
+        let store = TrustStore::open(&tmp.path).unwrap();
+
+        assert!(store.records().is_empty());
+        assert!(!mesh_config_dir(&tmp.path).exists());
+    }
+
     #[test]
     fn session_trust_never_reaches_the_file() {
         let fx = Fixture::new("trust-session");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         let other = announced("beta");
-        fx.announce(&other, t(2_000));
+        fx.announce(&other, t_epoch(2_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &other.destination_hash,
                 TrustOptions::default(),
-                t(2_500),
+                t_epoch(2_500),
             )
             .unwrap();
         let before = fx.file_bytes().unwrap();
 
         let outcome = fx
             .store
-            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t(3_000))
+            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t_epoch(3_000))
             .unwrap();
 
         assert_eq!(outcome.identity_hash, peer.identity_hash);
@@ -6164,12 +4828,12 @@ mod tests {
                 identity_hash: fake_hash(0xee),
                 ..sighting(&peer)
             },
-            t(2_000),
+            t_epoch(2_000),
         );
 
         assert!(
             fx.store
-                .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t(3_000))
+                .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t_epoch(3_000))
                 .is_err()
         );
         assert!(fx.store.records().is_empty());
@@ -6180,8 +4844,8 @@ mod tests {
         let fx = Fixture::new("trust-session-disk-overlap");
         let disk_first = announced("alpha");
         let session_first = announced("beta");
-        fx.announce(&disk_first, t(2_000));
-        fx.announce(&session_first, t(2_000));
+        fx.announce(&disk_first, t_epoch(2_000));
+        fx.announce(&session_first, t_epoch(2_000));
         let unique_hashes = |records: &[TrustRecord]| {
             let mut hashes: Vec<&str> = records.iter().map(|r| r.hash.as_str()).collect();
             hashes.sort_unstable();
@@ -6194,22 +4858,30 @@ mod tests {
                 &fx.mesh,
                 &disk_first.destination_hash,
                 TrustOptions::default(),
-                t(2_500),
+                t_epoch(2_500),
             )
             .unwrap();
         let outcome = fx
             .store
-            .trust_destination_for_session(&fx.mesh, &disk_first.destination_hash, t(3_000))
+            .trust_destination_for_session(&fx.mesh, &disk_first.destination_hash, t_epoch(3_000))
             .unwrap();
         assert_eq!(outcome.change, TrustChange::Updated);
 
         fx.store
-            .trust_destination_for_session(&fx.mesh, &session_first.destination_hash, t(3_000))
+            .trust_destination_for_session(
+                &fx.mesh,
+                &session_first.destination_hash,
+                t_epoch(3_000),
+            )
             .unwrap();
-        fx.announce(&session_first, t(4_000));
+        fx.announce(&session_first, t_epoch(4_000));
         let outcome = fx
             .store
-            .trust_destination_for_session(&fx.mesh, &session_first.destination_hash, t(4_500))
+            .trust_destination_for_session(
+                &fx.mesh,
+                &session_first.destination_hash,
+                t_epoch(4_500),
+            )
             .unwrap();
         assert_eq!(outcome.change, TrustChange::Updated);
 
@@ -6232,17 +4904,17 @@ mod tests {
         assert!(session.session);
         assert_eq!(
             session.added_at,
-            t(3_000),
+            t_epoch(3_000),
             "a second session trust keeps added_at"
         );
-        assert_eq!(session.last_seen_at, t(4_000));
+        assert_eq!(session.last_seen_at, t_epoch(4_000));
 
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &session_first.destination_hash,
                 TrustOptions::default(),
-                t(5_000),
+                t_epoch(5_000),
             )
             .unwrap();
 
@@ -6255,16 +4927,20 @@ mod tests {
         );
 
         let identity_later = announced("gamma");
-        fx.announce(&identity_later, t(6_000));
+        fx.announce(&identity_later, t_epoch(6_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &identity_later.destination_hash, t(6_500))
+            .trust_destination_for_session(
+                &fx.mesh,
+                &identity_later.destination_hash,
+                t_epoch(6_500),
+            )
             .unwrap();
         fx.store
             .trust_identity(
                 &fx.mesh,
                 &identity_later.identity_hash,
                 TrustOptions::default(),
-                t(7_000),
+                t_epoch(7_000),
             )
             .unwrap();
 
@@ -6296,13 +4972,13 @@ mod tests {
     fn authorize_is_default_closed_and_binds_destinations_to_their_identity() {
         let fx = Fixture::new("trust-authorize");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -6390,11 +5066,11 @@ mod tests {
     fn deny_overlay_refuses_one_destination_of_a_trusted_identity_and_keeps_it_listed() {
         let fx = Fixture::new("trust-deny");
         let bystander = announced("alpha");
-        fx.announce(&bystander, t(2_000));
+        fx.announce(&bystander, t_epoch(2_000));
         let identity = fake_hash(0xaa);
         let (a, b, c) = (fake_hash(0x0a), fake_hash(0x0b), fake_hash(0x0c));
         fx.store
-            .trust_identity(&fx.mesh, &identity, TrustOptions::default(), t(3_000))
+            .trust_identity(&fx.mesh, &identity, TrustOptions::default(), t_epoch(3_000))
             .unwrap();
         for dest in [&a, &b, &c] {
             assert_eq!(
@@ -6406,7 +5082,13 @@ mod tests {
         assert_eq!(peers_before.len(), 1);
 
         fx.store
-            .deny_destination(&fx.mesh, &b, Some("noisy".to_string()), t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &b,
+                Some("noisy".to_string()),
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(fx.mesh.0.snapshot(), peers_before);
@@ -6437,7 +5119,7 @@ mod tests {
         assert!(listed.denied);
         assert_eq!(listed.identity, None);
         assert_eq!(listed.note.as_deref(), Some("noisy"));
-        assert_eq!(listed.added_at, t(4_000));
+        assert_eq!(listed.added_at, t_epoch(4_000));
         assert!(!listed.session);
         assert_eq!(fx.reopen().records(), fx.store.records());
 
@@ -6460,11 +5142,11 @@ mod tests {
         fn a_denied_destination_is_never_asked_for_even_under_an_identity_trusted_for_all() {
             let fx = Fixture::new("trust-ask-denied");
             let destination = fake_hash(0x51);
-            fx.trust_identity(&fake_hash(0x52), t(2_000));
+            fx.trust_identity(&fake_hash(0x52), t_epoch(2_000));
             assert!(fx.store.may_be_asked_for(&destination));
 
             fx.store
-                .deny_destination(&fx.mesh, &destination, None, t(3_000), false)
+                .deny_destination(&fx.mesh, &destination, None, t_epoch(3_000), false)
                 .unwrap();
 
             assert!(!fx.store.may_be_asked_for(&destination));
@@ -6505,8 +5187,8 @@ mod tests {
         fn a_destination_bound_to_an_allowed_identity_is_asked_for() {
             let fx = Fixture::new("trust-ask-bound-allowed");
             let peer = announced("alpha");
-            fx.announce(&peer, t(2_000));
-            fx.trust_destination(&peer, t(3_000));
+            fx.announce(&peer, t_epoch(2_000));
+            fx.trust_destination(&peer, t_epoch(3_000));
 
             assert!(fx.store.may_be_asked_for(&peer.destination_hash));
             assert!(
@@ -6522,8 +5204,8 @@ mod tests {
             assert!(!fx.store.may_be_asked_for(&unrecorded));
 
             let peer = announced("alpha");
-            fx.announce(&peer, t(2_000));
-            fx.trust_destination(&peer, t(3_000));
+            fx.announce(&peer, t_epoch(2_000));
+            fx.trust_destination(&peer, t_epoch(3_000));
 
             assert!(
                 !fx.store.may_be_asked_for(&unrecorded),
@@ -6535,7 +5217,7 @@ mod tests {
         fn an_unrecorded_destination_is_asked_for_once_some_identity_is_trusted_for_all() {
             let fx = Fixture::new("trust-ask-identity-tier");
             let unrecorded = fake_hash(0x81);
-            fx.trust_identity(&fake_hash(0x82), t(2_000));
+            fx.trust_identity(&fake_hash(0x82), t_epoch(2_000));
 
             assert!(fx.store.may_be_asked_for(&unrecorded));
         }
@@ -6544,11 +5226,15 @@ mod tests {
         fn the_own_identitys_grant_alone_is_no_reason_to_ask_for_an_unrecorded_destination() {
             let fx = Fixture::new("trust-ask-own-identity");
             let (own, unrecorded) = (fake_hash(0x83), fake_hash(0x84));
-            assert!(fx.store.seed_self_trust(&own, true, t(2_000)).unwrap());
+            assert!(
+                fx.store
+                    .seed_self_trust(&own, true, t_epoch(2_000))
+                    .unwrap()
+            );
 
             assert!(!fx.store.may_be_asked_for(&unrecorded));
 
-            fx.trust_identity(&fake_hash(0x85), t(3_000));
+            fx.trust_identity(&fake_hash(0x85), t_epoch(3_000));
 
             assert!(
                 fx.store.may_be_asked_for(&unrecorded),
@@ -6585,19 +5271,25 @@ mod tests {
     fn deny_destination_takes_the_record_with_it_and_lists_the_deny_once() {
         let fx = Fixture::new("trust-deny-listed");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(
@@ -6635,12 +5327,18 @@ mod tests {
     fn trust_destination_lifts_a_deny_in_the_same_write() {
         let fx = Fixture::new("trust-deny-lifted");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(2_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(2_000),
+                false,
+            )
             .unwrap();
         let plain = announced("beta");
-        fx.announce(&plain, t(2_000));
+        fx.announce(&plain, t_epoch(2_000));
 
         let outcome = fx
             .store
@@ -6648,7 +5346,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -6668,7 +5366,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(4_000),
+                t_epoch(4_000),
             )
             .unwrap();
         assert_eq!(again.change, TrustChange::Updated);
@@ -6680,7 +5378,7 @@ mod tests {
                 &fx.mesh,
                 &plain.destination_hash,
                 TrustOptions::default(),
-                t(4_000),
+                t_epoch(4_000),
             )
             .unwrap();
         assert_eq!(never_denied.change, TrustChange::Added);
@@ -6691,15 +5389,15 @@ mod tests {
     fn block_identity_removes_its_records_and_suppresses_it() {
         let fx = Fixture::new("trust-block");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         let stranger = announced("beta");
-        fx.announce(&stranger, t(2_000));
+        fx.announce(&stranger, t_epoch(2_000));
         fx.store
             .trust_identity(
                 &fx.mesh,
                 &peer.identity_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         fx.store
@@ -6707,7 +5405,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         fx.store
@@ -6715,7 +5413,7 @@ mod tests {
                 &fx.mesh,
                 &stranger.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -6725,7 +5423,7 @@ mod tests {
                 &fx.mesh,
                 &peer.identity_hash,
                 Some("spam".to_string()),
-                t(4_000),
+                t_epoch(4_000),
             )
             .unwrap();
 
@@ -6756,7 +5454,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(5_000),
+                t_epoch(5_000),
             )
             .unwrap_err()
             .to_string();
@@ -6797,13 +5495,13 @@ mod tests {
     fn block_identity_clears_its_session_trust_too() {
         let fx = Fixture::new("trust-block-session");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t(3_000))
+            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t_epoch(3_000))
             .unwrap();
 
         fx.store
-            .block_identity(&fx.mesh, &peer.identity_hash, None, t(4_000))
+            .block_identity(&fx.mesh, &peer.identity_hash, None, t_epoch(4_000))
             .unwrap();
 
         assert!(fx.store.records().is_empty());
@@ -6823,29 +5521,29 @@ mod tests {
     fn untrust_destination_keeps_the_identity_and_untrust_identity_keeps_it_known() {
         let fx = Fixture::new("trust-untrust");
         let first = announced("alpha");
-        fx.announce(&first, t(2_000));
+        fx.announce(&first, t_epoch(2_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &first.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         let identity = fake_hash(0xaa);
         fx.store
-            .trust_identity(&fx.mesh, &identity, TrustOptions::default(), t(3_000))
+            .trust_identity(&fx.mesh, &identity, TrustOptions::default(), t_epoch(3_000))
             .unwrap();
         let session = announced("beta");
-        fx.announce(&session, t(2_000));
+        fx.announce(&session, t_epoch(2_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &session.destination_hash, t(3_000))
+            .trust_destination_for_session(&fx.mesh, &session.destination_hash, t_epoch(3_000))
             .unwrap();
         fx.store.mark_seen(
             &first.destination_hash,
             &first.identity_hash,
             &first.name_hash,
-            t(9_000),
+            t_epoch(9_000),
         );
 
         fx.store
@@ -6875,13 +5573,13 @@ mod tests {
                 .is_err()
         );
 
-        fx.announce(&first, t(4_000));
+        fx.announce(&first, t_epoch(4_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &first.destination_hash,
                 TrustOptions::default(),
-                t(4_000),
+                t_epoch(4_000),
             )
             .unwrap();
         let retrusted = fx
@@ -6892,14 +5590,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             retrusted.last_seen_at,
-            t(4_000),
+            t_epoch(4_000),
             "a re-trust must not inherit the sighting of the removed record"
         );
         fx.store.mark_seen(
             &first.destination_hash,
             &first.identity_hash,
             &first.name_hash,
-            t(9_000),
+            t_epoch(9_000),
         );
         let before = fx.file_bytes();
         assert_eq!(
@@ -6913,7 +5611,7 @@ mod tests {
             "a record that grants nothing still has its bound session taken back"
         );
         assert_eq!(fx.file_bytes(), before, "a dry run writes nothing");
-        fx.trust_identity(&first.identity_hash, t(4_500));
+        fx.trust_identity(&first.identity_hash, t_epoch(4_500));
         let revoked = fx
             .store
             .untrust_identity(&fx.mesh, &first.identity_hash.to_ascii_uppercase(), false)
@@ -6980,7 +5678,7 @@ mod tests {
                 &fx.mesh,
                 &first.destination_hash,
                 TrustOptions::default(),
-                t(5_000),
+                t_epoch(5_000),
             )
             .unwrap();
         let retrusted = fx
@@ -6989,7 +5687,7 @@ mod tests {
             .into_iter()
             .find(|record| record.hash == first.destination_hash)
             .unwrap();
-        assert_eq!(retrusted.last_seen_at, t(4_000));
+        assert_eq!(retrusted.last_seen_at, t_epoch(4_000));
     }
 
     /// Revoking an identity with a record bound leaves the envoy memory alone: the
@@ -7000,9 +5698,9 @@ mod tests {
         let fx = Fixture::new("trust-untrust-memory");
         let memory = fx.remembering();
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_destination(&peer, t(3_000));
-        fx.trust_identity(&peer.identity_hash, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
 
         let revoked = fx
             .store
@@ -7022,7 +5720,7 @@ mod tests {
         let fx = Fixture::new("trust-untrust-memory-swept");
         let memory = fx.remembering();
         let identity = fake_hash(0x11);
-        fx.trust_identity(&identity, t(3_000));
+        fx.trust_identity(&identity, t_epoch(3_000));
 
         assert_eq!(
             fx.store
@@ -7059,11 +5757,11 @@ mod tests {
         let fx = Fixture::new("trust-untrust-session-twin");
         let memory = fx.remembering();
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t(2_500))
+            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t_epoch(2_500))
             .unwrap();
-        fx.trust_identity(&peer.identity_hash, t(3_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
         assert_eq!(
             fx.store.identity_standing(&peer.identity_hash),
             IdentityStanding::Trusted {
@@ -7121,25 +5819,37 @@ mod tests {
         let session = announced_as(identity, "gamma");
         let other = announced("delta");
         for peer in [&bound, &heard, &session, &other] {
-            fx.announce(peer, t(2_000));
+            fx.announce(peer, t_epoch(2_000));
         }
-        fx.trust_identity(&bound.identity_hash, t(2_000));
-        fx.trust_destination(&bound, t(2_000));
-        fx.trust_destination(&other, t(2_000));
+        fx.trust_identity(&bound.identity_hash, t_epoch(2_000));
+        fx.trust_destination(&bound, t_epoch(2_000));
+        fx.trust_destination(&other, t_epoch(2_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &session.destination_hash, t(2_000))
+            .trust_destination_for_session(&fx.mesh, &session.destination_hash, t_epoch(2_000))
             .unwrap();
         fx.store
-            .deny_destination(&fx.mesh, &heard.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &heard.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         fx.store
-            .seed_deny(&fx.mesh, &bound.destination_hash, t(3_000))
+            .seed_deny(&fx.mesh, &bound.destination_hash, t_epoch(3_000))
             .unwrap();
         fx.store
-            .deny_destination(&fx.mesh, &other.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &other.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         fx.store
-            .block_identity(&fx.mesh, &fake_hash(0xbb), None, t(3_000))
+            .block_identity(&fx.mesh, &fake_hash(0xbb), None, t_epoch(3_000))
             .unwrap();
         let sink = fx.observed();
         let memory = fx.remembering();
@@ -7243,7 +5953,7 @@ mod tests {
         let memory = fx.remembering();
         let identity = fake_hash(0xbb);
         fx.store
-            .block_identity(&fx.mesh, &identity, None, t(3_000))
+            .block_identity(&fx.mesh, &identity, None, t_epoch(3_000))
             .unwrap();
         let sink = fx.observed();
 
@@ -7283,7 +5993,7 @@ mod tests {
         let identity = fake_hash(0xbb);
 
         fx.store
-            .block_identity(&fx.mesh, &identity, None, t(3_000))
+            .block_identity(&fx.mesh, &identity, None, t_epoch(3_000))
             .unwrap();
 
         assert_eq!(memory.forgotten(), [identity]);
@@ -7296,18 +6006,18 @@ mod tests {
         let fx = Fixture::new("trust-destination-memory");
         let memory = fx.remembering();
         let untrusted = announced("alpha");
-        fx.announce(&untrusted, t(2_000));
-        fx.trust_destination(&untrusted, t(3_000));
+        fx.announce(&untrusted, t_epoch(2_000));
+        fx.trust_destination(&untrusted, t_epoch(3_000));
         let stale = announced("beta");
-        fx.announce(&stale, t(2_000));
-        fx.trust_destination(&stale, t(3_000));
+        fx.announce(&stale, t_epoch(2_000));
+        fx.trust_destination(&stale, t_epoch(3_000));
 
         fx.store
             .untrust_destination(&fx.mesh, &untrusted.destination_hash, false)
             .unwrap();
         let pruned = fx
             .store
-            .prune_destinations(&fx.mesh, Duration::from_secs(3_600), t(10_200), false)
+            .prune_destinations(&fx.mesh, Duration::from_secs(3_600), t_epoch(10_200), false)
             .unwrap();
 
         assert_eq!(pruned, std::slice::from_ref(&stale.destination_hash));
@@ -7319,7 +6029,7 @@ mod tests {
     fn forget_identity_survives_a_dropped_envoy_memory() {
         let fx = Fixture::new("trust-dropped-memory");
         let identity = fake_hash(0xcc);
-        fx.trust_identity(&identity, t(3_000));
+        fx.trust_identity(&identity, t_epoch(3_000));
         drop(fx.remembering());
 
         fx.store
@@ -7336,18 +6046,18 @@ mod tests {
     fn knows_identity_follows_every_record_and_never_a_block() {
         let fx = Fixture::new("trust-knows-identity");
         let by_destination = announced("alpha");
-        fx.announce(&by_destination, t(2_000));
+        fx.announce(&by_destination, t_epoch(2_000));
         let for_session = announced("beta");
-        fx.announce(&for_session, t(2_000));
+        fx.announce(&for_session, t_epoch(2_000));
         let by_identity = fake_hash(0xcc);
         let stranger = fake_hash(0xdd);
         assert!(!fx.store.knows_identity(&by_destination.identity_hash));
 
-        fx.trust_destination(&by_destination, t(3_000));
+        fx.trust_destination(&by_destination, t_epoch(3_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &for_session.destination_hash, t(3_000))
+            .trust_destination_for_session(&fx.mesh, &for_session.destination_hash, t_epoch(3_000))
             .unwrap();
-        fx.trust_identity(&by_identity, t(3_000));
+        fx.trust_identity(&by_identity, t_epoch(3_000));
 
         assert!(
             fx.store
@@ -7383,7 +6093,7 @@ mod tests {
             "forgotten, it is a stranger again"
         );
         fx.store
-            .block_identity(&fx.mesh, &by_identity, None, t(4_000))
+            .block_identity(&fx.mesh, &by_identity, None, t_epoch(4_000))
             .unwrap();
         assert!(!fx.store.knows_identity(&by_identity));
         assert_eq!(
@@ -7402,35 +6112,35 @@ mod tests {
             &stale.destination_hash,
             &stale.identity_hash,
             &stale.name_hash,
-            t(9_000),
+            t_epoch(9_000),
         );
         for peer in [&stale, &fresh, &revived] {
-            fx.announce(peer, t(1_000));
+            fx.announce(peer, t_epoch(1_000));
             fx.store
                 .trust_destination(
                     &fx.mesh,
                     &peer.destination_hash,
                     TrustOptions::default(),
-                    t(1_000),
+                    t_epoch(1_000),
                 )
                 .unwrap();
         }
-        fx.announce(&fresh, t(5_000));
+        fx.announce(&fresh, t_epoch(5_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &fresh.destination_hash,
                 TrustOptions::default(),
-                t(5_000),
+                t_epoch(5_000),
             )
             .unwrap();
         fx.store.mark_seen(
             &revived.destination_hash,
             &revived.identity_hash,
             &revived.name_hash,
-            t(5_000),
+            t_epoch(5_000),
         );
-        let now = t(1_000 + 3_600);
+        let now = t_epoch(1_000 + 3_600);
         let horizon = Duration::from_secs(3_600);
 
         let dry = fx
@@ -7473,7 +6183,7 @@ mod tests {
         );
         assert!(
             fx.store
-                .prune_destinations(&fx.mesh, horizon, t(0), false)
+                .prune_destinations(&fx.mesh, horizon, t_epoch(0), false)
                 .unwrap()
                 .is_empty(),
             "a last_seen_at in the future reads as just seen"
@@ -7485,13 +6195,13 @@ mod tests {
         let fx = Fixture::new("trust-mark-seen-proof");
         let peer = announced("alpha");
         let other = announced("beta");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         let before = fx.file_bytes().unwrap();
@@ -7508,27 +6218,31 @@ mod tests {
             &peer.destination_hash,
             &peer.identity_hash,
             &peer.name_hash,
-            t(5_000),
+            t_epoch(5_000),
         );
-        assert_eq!(last_seen(), t(5_000));
+        assert_eq!(last_seen(), t_epoch(5_000));
 
         fx.store.mark_seen(
             &peer.destination_hash,
             &other.identity_hash,
             &other.name_hash,
-            t(6_000),
+            t_epoch(6_000),
         );
         assert_eq!(
             last_seen(),
-            t(5_000),
+            t_epoch(5_000),
             "a stranger announcing under the trusted hash is not a sighting"
         );
 
-        fx.store
-            .mark_seen(&peer.destination_hash, &peer.identity_hash, "", t(7_000));
+        fx.store.mark_seen(
+            &peer.destination_hash,
+            &peer.identity_hash,
+            "",
+            t_epoch(7_000),
+        );
         assert_eq!(
             last_seen(),
-            t(5_000),
+            t_epoch(5_000),
             "an announce without a name hash cannot be proved"
         );
 
@@ -7536,11 +6250,11 @@ mod tests {
             &peer.destination_hash,
             &peer.identity_hash,
             &other.name_hash,
-            t(8_000),
+            t_epoch(8_000),
         );
         assert_eq!(
             last_seen(),
-            t(5_000),
+            t_epoch(5_000),
             "a name hash that does not derive the destination proves nothing"
         );
         assert_eq!(fx.file_bytes().unwrap(), before);
@@ -7553,17 +6267,17 @@ mod tests {
         let usurped = announced("beta");
         let stranger = announced("delta");
         for peer in [&reannounced, &usurped] {
-            fx.announce(peer, t(1_000));
+            fx.announce(peer, t_epoch(1_000));
             fx.store
                 .trust_destination(
                     &fx.mesh,
                     &peer.destination_hash,
                     TrustOptions::default(),
-                    t(1_000),
+                    t_epoch(1_000),
                 )
                 .unwrap();
         }
-        fx.announce(&reannounced, t(4_000));
+        fx.announce(&reannounced, t_epoch(4_000));
         fx.mesh.0.observe(
             PeerSighting {
                 destination_hash: usurped.destination_hash.clone(),
@@ -7574,9 +6288,9 @@ mod tests {
                 protocol_version: 1,
                 hops: 1,
             },
-            t(4_000),
+            t_epoch(4_000),
         );
-        let now = t(1_000 + 3_600);
+        let now = t_epoch(1_000 + 3_600);
         let horizon = Duration::from_secs(3_600);
 
         let dry = fx
@@ -7615,20 +6329,20 @@ mod tests {
     fn queries_and_mark_seen_never_write_or_remove() {
         let fx = Fixture::new("trust-readonly");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         fx.store
-            .deny_destination(&fx.mesh, &fake_hash(0xdd), None, t(3_000), false)
+            .deny_destination(&fx.mesh, &fake_hash(0xdd), None, t_epoch(3_000), false)
             .unwrap();
         fx.store
-            .block_identity(&fx.mesh, &fake_hash(0xbb), None, t(3_000))
+            .block_identity(&fx.mesh, &fake_hash(0xbb), None, t_epoch(3_000))
             .unwrap();
         let before = fx.file_bytes().unwrap();
         let store = fx.reopen();
@@ -7645,13 +6359,13 @@ mod tests {
             &peer.destination_hash,
             &peer.identity_hash,
             &peer.name_hash,
-            t(9_000),
+            t_epoch(9_000),
         );
         store.mark_seen(
             &peer.destination_hash,
             &peer.identity_hash,
             &peer.name_hash,
-            t(8_000),
+            t_epoch(8_000),
         );
 
         assert_eq!(fx.file_bytes().unwrap(), before);
@@ -7663,7 +6377,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             seen.last_seen_at,
-            t(9_000),
+            t_epoch(9_000),
             "records must report the fresher sighting"
         );
         assert_eq!(
@@ -7673,7 +6387,7 @@ mod tests {
                 .find(|record| record.hash == peer.destination_hash)
                 .unwrap()
                 .last_seen_at,
-            t(2_000),
+            t_epoch(2_000),
             "mark_seen must not reach the file"
         );
     }
@@ -7744,7 +6458,7 @@ mod tests {
         let sink = Arc::new(RecordingSiblingTrust::default());
         other.attach_sibling_trust(sink.clone());
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         let user = fake_hash(0xaa);
         let id = peer.identity_hash.as_str();
         let dest = peer.destination_hash.as_str();
@@ -7754,13 +6468,13 @@ mod tests {
         read(&other);
         sink.take();
 
-        fx.trust_destination(&peer, t(3_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
         read(&other);
         assert_eq!(sink.take(), [changes(&[id], &[dest])], "a session grant");
         read(&other);
         assert!(sink.take().is_empty(), "nothing new, nothing told");
 
-        fx.trust_identity(&user, t(3_000));
+        fx.trust_identity(&user, t_epoch(3_000));
         read(&other);
         assert_eq!(sink.take(), [changes(&[&user], &[])], "a user grant");
 
@@ -7769,7 +6483,7 @@ mod tests {
         assert_eq!(sink.take(), [changes(&[&user], &[])], "a user revoke");
 
         fx.store
-            .block_identity(&fx.mesh, &user, None, t(4_000))
+            .block_identity(&fx.mesh, &user, None, t_epoch(4_000))
             .unwrap();
         read(&other);
         assert_eq!(sink.take(), [changes(&[&user], &[])], "a block");
@@ -7783,7 +6497,7 @@ mod tests {
         assert_eq!(sink.take(), [changes(&[id], &[dest])], "a forget");
 
         other
-            .trust_destination(&fx.mesh, dest, TrustOptions::default(), t(5_000))
+            .trust_destination(&fx.mesh, dest, TrustOptions::default(), t_epoch(5_000))
             .unwrap();
         read(&other);
         assert!(
@@ -7797,13 +6511,13 @@ mod tests {
         let fx = Fixture::new("trust-shared-grant-seen");
         let (other, _, _) = second_process(&fx);
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         assert_eq!(
             other.authorize(&peer.identity_hash, &peer.destination_hash),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
 
-        fx.trust_destination(&peer, t(3_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
 
         assert_eq!(
             other.authorize(&peer.identity_hash, &peer.destination_hash),
@@ -7828,16 +6542,16 @@ mod tests {
         let (other, _, _) = second_process(&fx);
         let alpha = announced("alpha");
         let beta = announced("beta");
-        fx.announce(&alpha, t(2_000));
-        fx.announce(&beta, t(2_000));
+        fx.announce(&alpha, t_epoch(2_000));
+        fx.announce(&beta, t_epoch(2_000));
 
-        fx.trust_destination(&alpha, t(3_000));
+        fx.trust_destination(&alpha, t_epoch(3_000));
         other
             .trust_destination(
                 &fx.mesh,
                 &beta.destination_hash,
                 TrustOptions::default(),
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
 
@@ -7874,7 +6588,7 @@ mod tests {
                 let mine = identities(base);
                 for (i, identity) in mine.iter().enumerate() {
                     store
-                        .trust_identity(&mesh, identity, TrustOptions::default(), t(3_000))
+                        .trust_identity(&mesh, identity, TrustOptions::default(), t_epoch(3_000))
                         .unwrap();
                     if i % 5 == 4 {
                         store.forget_identity(&mesh, identity, false).unwrap();
@@ -7921,7 +6635,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Served,
-            t(4_000),
+            t_epoch(4_000),
         );
         let after = fx.file_bytes().unwrap();
         assert_ne!(after, before);
@@ -7944,10 +6658,10 @@ mod tests {
         let fx = Fixture::new("trust-shared-verbs");
         let (other, memory, sink) = second_process(&fx);
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(3_000));
-        fx.trust_destination(&peer, t(3_000));
-        let now = t(4_000);
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
+        let now = t_epoch(4_000);
         assert_eq!(
             other.authorize(&peer.identity_hash, &peer.destination_hash),
             verdict(Decision::Allow, Rule::DestinationTrusted)
@@ -8032,8 +6746,8 @@ mod tests {
 
         // revoke of the user with a record bound: the other sees the grant and the record
         // gone, the identity entry granting nothing, and refuses the instance by default.
-        fx.trust_identity(&peer.identity_hash, t(5_000));
-        fx.trust_destination(&peer, t(5_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(5_000));
+        fx.trust_destination(&peer, t_epoch(5_000));
         assert_eq!(
             other.authorize(&peer.identity_hash, &peer.destination_hash),
             verdict(Decision::Allow, Rule::DestinationTrusted)
@@ -8055,7 +6769,7 @@ mod tests {
             other.authorize(&peer.identity_hash, &peer.destination_hash),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
-        fx.trust_destination(&peer, t(6_000));
+        fx.trust_destination(&peer, t_epoch(6_000));
 
         // forget --identity from the other session: the first holds nothing of the peer.
         let forgotten = other
@@ -8078,13 +6792,13 @@ mod tests {
         let first = fake_hash(0x11);
         let second = fake_hash(0x22);
         let dest = fake_hash(0x0d);
-        fx.trust_identity(&first, t(3_000));
+        fx.trust_identity(&first, t_epoch(3_000));
         let (other, _, _) = second_process(&fx);
         assert_eq!(
             other.authorize(&first, &dest),
             verdict(Decision::Allow, Rule::IdentityTrusted)
         );
-        fx.trust_identity(&second, t(3_000));
+        fx.trust_identity(&second, t_epoch(3_000));
         let good = fx.file_bytes().unwrap();
         let path_text = fx.store.path().display().to_string();
         let warnings = || {
@@ -8109,7 +6823,7 @@ mod tests {
                 &fx.mesh,
                 &fake_hash(0x33),
                 TrustOptions::default(),
-                t(4_000),
+                t_epoch(4_000),
             )
             .unwrap_err()
             .to_string();
@@ -8138,16 +6852,16 @@ mod tests {
     fn a_headed_file_written_by_another_process_is_taken_over_on_the_next_look() {
         let fx = Fixture::new("trust-shared-header");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         let identity = fake_hash(0x11);
-        fx.trust_identity(&identity, t(3_000));
+        fx.trust_identity(&identity, t_epoch(3_000));
         let (other, _, _) = second_process(&fx);
         assert_eq!(
             other.authorize(&peer.identity_hash, &peer.destination_hash),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
 
-        let ts = rfc3339_utc(t(3_000));
+        let ts = rfc3339_utc(t_epoch(3_000));
         let external = format!(
             "{TRUST_FILE_HEADER}version: {TRUST_FILE_VERSION}\n\
              identities:\n  {id}:\n    added_at: {ts}\n    last_seen_at: {ts}\n    label: null\n    note: null\n    all_destinations: false\n\
@@ -8189,7 +6903,7 @@ mod tests {
         let (other, memory, sink) = second_process(&fx);
         let identity = fake_hash(0x11);
         let dest = fake_hash(0x0d);
-        fx.trust_identity(&identity, t(3_000));
+        fx.trust_identity(&identity, t_epoch(3_000));
         assert_eq!(
             other.authorize(&identity, &dest),
             verdict(Decision::Allow, Rule::IdentityTrusted)
@@ -8227,7 +6941,7 @@ mod tests {
 
         let second = fake_hash(0x22);
         other
-            .trust_identity(&fx.mesh, &second, TrustOptions::default(), t(4_000))
+            .trust_identity(&fx.mesh, &second, TrustOptions::default(), t_epoch(4_000))
             .unwrap();
 
         assert_eq!(
@@ -8249,16 +6963,16 @@ mod tests {
         let (other, _, _) = second_process(&fx);
         let alpha = announced("alpha");
         let beta = announced("beta");
-        fx.announce(&alpha, t(2_000));
-        fx.announce(&beta, t(2_000));
+        fx.announce(&alpha, t_epoch(2_000));
+        fx.announce(&beta, t_epoch(2_000));
         other
-            .trust_destination_for_session(&fx.mesh, &alpha.destination_hash, t(2_500))
+            .trust_destination_for_session(&fx.mesh, &alpha.destination_hash, t_epoch(2_500))
             .unwrap();
         other
-            .trust_destination_for_session(&fx.mesh, &beta.destination_hash, t(2_500))
+            .trust_destination_for_session(&fx.mesh, &beta.destination_hash, t_epoch(2_500))
             .unwrap();
 
-        fx.trust_destination(&alpha, t(3_000));
+        fx.trust_destination(&alpha, t_epoch(3_000));
 
         let records = other.records();
         let of = |hash: &str| -> Vec<bool> {
@@ -8293,14 +7007,14 @@ mod tests {
         let fx = Fixture::new("trust-shared-revoke");
         let (other, memory, sink) = second_process(&fx);
         let untrusted = announced("alpha");
-        fx.announce(&untrusted, t(2_000));
+        fx.announce(&untrusted, t_epoch(2_000));
         let forgotten = fake_hash(0xaa);
         let blocked = fake_hash(0xbb);
         let dest = fake_hash(0x0d);
-        fx.trust_identity(&untrusted.identity_hash, t(3_000));
-        fx.trust_destination(&untrusted, t(3_000));
-        fx.trust_identity(&forgotten, t(3_000));
-        fx.trust_identity(&blocked, t(3_000));
+        fx.trust_identity(&untrusted.identity_hash, t_epoch(3_000));
+        fx.trust_destination(&untrusted, t_epoch(3_000));
+        fx.trust_identity(&forgotten, t_epoch(3_000));
+        fx.trust_identity(&blocked, t_epoch(3_000));
         assert_eq!(
             other.authorize(&untrusted.identity_hash, &dest),
             verdict(Decision::Allow, Rule::IdentityTrusted)
@@ -8340,7 +7054,7 @@ mod tests {
         );
 
         fx.store
-            .block_identity(&fx.mesh, &blocked, None, t(4_000))
+            .block_identity(&fx.mesh, &blocked, None, t_epoch(4_000))
             .unwrap();
 
         assert!(other.is_blocked_identity(&blocked));
@@ -8361,9 +7075,9 @@ mod tests {
         let fx = Fixture::new("trust-shared-entry-gone");
         let (other, memory, _) = second_process(&fx);
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(3_000));
-        fx.trust_destination(&peer, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
         assert!(other.knows_identity(&peer.identity_hash));
 
         assert_eq!(
@@ -8405,7 +7119,7 @@ mod tests {
         let fx = Fixture::new("trust-shared-hot-path");
         let identity = fake_hash(0x11);
         let dest = fake_hash(0x0d);
-        fx.trust_identity(&identity, t(3_000));
+        fx.trust_identity(&identity, t_epoch(3_000));
         age_file(fx.store.path());
         fx.store.authorize(&identity, &dest);
         let stats = fx.store.stat_count();
@@ -8430,7 +7144,7 @@ mod tests {
         let fx = Fixture::new("trust-shared-window");
         let identity = fake_hash(0x11);
         let dest = fake_hash(0x0d);
-        fx.trust_identity(&identity, t(3_000));
+        fx.trust_identity(&identity, t_epoch(3_000));
         let reads = fx.store.read_count();
 
         fx.store.authorize(&identity, &dest);
@@ -8461,7 +7175,7 @@ mod tests {
         let started = std::time::Instant::now();
         let err = fx
             .store
-            .trust_identity(&fx.mesh, &identity, TrustOptions::default(), t(3_000))
+            .trust_identity(&fx.mesh, &identity, TrustOptions::default(), t_epoch(3_000))
             .unwrap_err()
             .to_string();
         let waited = started.elapsed();
@@ -8476,7 +7190,10 @@ mod tests {
         );
         assert_eq!(fx.file_bytes(), None, "a refused mutation writes nothing");
         holder.unlock().unwrap();
-        assert_eq!(fx.trust_identity(&identity, t(3_000)), TrustChange::Added);
+        assert_eq!(
+            fx.trust_identity(&identity, t_epoch(3_000)),
+            TrustChange::Added
+        );
     }
 
     #[test]
@@ -8486,7 +7203,7 @@ mod tests {
         let mesh = MeshOff;
         let dest = fake_hash(0x0d);
         let identity = fake_hash(0x1d);
-        let now = t(3_000);
+        let now = t_epoch(3_000);
         let attempts: Vec<(&str, Result<()>)> = vec![
             (
                 "trust_destination",
@@ -8564,7 +7281,10 @@ mod tests {
         let sink = fx.observed();
         let identity = fake_hash(0xaa);
 
-        assert_eq!(fx.trust_identity(&identity, t(3_000)), TrustChange::Added);
+        assert_eq!(
+            fx.trust_identity(&identity, t_epoch(3_000)),
+            TrustChange::Added
+        );
 
         let envs = one_fire(&sink, HookEvent::MeshTrustGranted);
         assert_eq!(env_value(&envs, "COYOTE_MESH_TRUST_TIER"), Some("identity"));
@@ -8574,7 +7294,10 @@ mod tests {
         );
         assert_eq!(env_value(&envs, "COYOTE_MESH_PEER_DESTINATION"), None);
 
-        assert_eq!(fx.trust_identity(&identity, t(4_000)), TrustChange::Updated);
+        assert_eq!(
+            fx.trust_identity(&identity, t_epoch(4_000)),
+            TrustChange::Updated
+        );
         assert!(sink.drain().is_empty(), "an update grants nothing new");
     }
 
@@ -8584,12 +7307,12 @@ mod tests {
     fn trust_identity_over_a_binding_only_record_fires_granted_and_untrust_revokes_both() {
         let fx = Fixture::new("trust-hook-identity-upgrade");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_destination(&peer, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
         let sink = fx.observed();
 
         assert_eq!(
-            fx.trust_identity(&peer.identity_hash, t(4_000)),
+            fx.trust_identity(&peer.identity_hash, t_epoch(4_000)),
             TrustChange::Updated
         );
 
@@ -8638,8 +7361,8 @@ mod tests {
     fn untrusting_a_binding_only_identity_takes_its_instance_and_keeps_it_known() {
         let fx = Fixture::new("trust-hook-identity-binding-only");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_destination(&peer, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
         let sink = fx.observed();
 
         assert_eq!(
@@ -8686,9 +7409,12 @@ mod tests {
         let fx = Fixture::new("trust-hook-destination");
         let sink = fx.observed();
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
 
-        assert_eq!(fx.trust_destination(&peer, t(3_000)), TrustChange::Added);
+        assert_eq!(
+            fx.trust_destination(&peer, t_epoch(3_000)),
+            TrustChange::Added
+        );
 
         let envs = one_fire(&sink, HookEvent::MeshTrustGranted);
         assert_eq!(
@@ -8712,11 +7438,11 @@ mod tests {
         let first = announced_as(identity.clone(), "alpha");
         let second = announced_as(identity, "beta");
         assert_eq!(first.identity_hash, second.identity_hash);
-        fx.announce(&first, t(2_000));
-        fx.announce(&second, t(2_000));
-        fx.trust_identity(&first.identity_hash, t(3_000));
-        fx.trust_destination(&first, t(3_000));
-        fx.trust_destination(&second, t(3_000));
+        fx.announce(&first, t_epoch(2_000));
+        fx.announce(&second, t_epoch(2_000));
+        fx.trust_identity(&first.identity_hash, t_epoch(3_000));
+        fx.trust_destination(&first, t_epoch(3_000));
+        fx.trust_destination(&second, t_epoch(3_000));
         let sink = fx.observed();
 
         let revoked = fx
@@ -8765,11 +7491,11 @@ mod tests {
     fn block_identity_fires_revoked_only_for_an_identity_on_the_list() {
         let fx = Fixture::new("trust-hook-block");
         let listed = fake_hash(0xaa);
-        fx.trust_identity(&listed, t(3_000));
+        fx.trust_identity(&listed, t_epoch(3_000));
         let sink = fx.observed();
 
         fx.store
-            .block_identity(&fx.mesh, &listed, Some("spam".to_string()), t(4_000))
+            .block_identity(&fx.mesh, &listed, Some("spam".to_string()), t_epoch(4_000))
             .unwrap();
 
         let envs = one_fire(&sink, HookEvent::MeshTrustRevoked);
@@ -8782,7 +7508,7 @@ mod tests {
 
         let stranger = fake_hash(0xbb);
         fx.store
-            .block_identity(&fx.mesh, &stranger, None, t(4_000))
+            .block_identity(&fx.mesh, &stranger, None, t_epoch(4_000))
             .unwrap();
 
         assert!(fx.store.is_blocked_identity(&stranger));
@@ -8797,11 +7523,11 @@ mod tests {
         let fx = Fixture::new("trust-hook-prune");
         let stale = [announced("alpha"), announced("beta")];
         for peer in &stale {
-            fx.announce(peer, t(1_000));
-            fx.trust_destination(peer, t(1_000));
+            fx.announce(peer, t_epoch(1_000));
+            fx.trust_destination(peer, t_epoch(1_000));
         }
         let sink = fx.observed();
-        let now = t(1_000 + 3_600);
+        let now = t_epoch(1_000 + 3_600);
         let horizon = Duration::from_secs(3_600);
 
         let dry = fx
@@ -8850,7 +7576,7 @@ mod tests {
                 &fx.mesh,
                 &destination,
                 Some("noisy".to_string()),
-                t(3_000),
+                t_epoch(3_000),
                 false,
             )
             .unwrap();
@@ -8858,7 +7584,7 @@ mod tests {
             .undeny_destination(&fx.mesh, &destination, false)
             .unwrap();
         fx.store
-            .block_identity(&fx.mesh, &identity, None, t(3_000))
+            .block_identity(&fx.mesh, &identity, None, t_epoch(3_000))
             .unwrap();
         fx.store
             .unblock_identity(&fx.mesh, &identity, false)
@@ -8871,8 +7597,8 @@ mod tests {
     fn untrust_destination_fires_one_revoked_for_the_destination_tier() {
         let fx = Fixture::new("trust-hook-untrust-destination");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_destination(&peer, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(3_000));
         let sink = fx.observed();
 
         fx.store
@@ -8903,8 +7629,8 @@ mod tests {
         let fx = Fixture::new("trust-untrust-refuse-dry-run");
         let peer = announced("alpha");
         let sibling = fake_hash(0xcc);
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(2_000));
         let sink = fx.observed();
         let before = fx.file_bytes();
         let expected = format!(
@@ -8935,7 +7661,13 @@ mod tests {
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(
@@ -8965,7 +7697,13 @@ mod tests {
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(
@@ -8984,8 +7722,8 @@ mod tests {
      {
         let fx = Fixture::new("trust-untrust-refuse-bound");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
@@ -8994,7 +7732,7 @@ mod tests {
                     label: Some("Bob".to_string()),
                     note: None,
                 },
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         let sink = fx.observed();
@@ -9002,7 +7740,7 @@ mod tests {
 
         let dry = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), true)
+            .deny_destination(&fx.mesh, &peer.destination_hash, None, t_epoch(4_000), true)
             .unwrap();
         assert_eq!(
             dry,
@@ -9021,7 +7759,13 @@ mod tests {
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(outcome, dry);
@@ -9060,14 +7804,14 @@ mod tests {
         let fx = Fixture::new("trust-untrust-tampered-row");
         let peer = announced("alpha");
         let impostor = announced("beta");
-        fx.announce(&impostor, t(2_000));
-        fx.trust_identity(&impostor.identity_hash, t(2_000));
+        fx.announce(&impostor, t_epoch(2_000));
+        fx.trust_identity(&impostor.identity_hash, t_epoch(2_000));
         fx.mesh.0.observe(
             PeerSighting {
                 identity_hash: impostor.identity_hash.clone(),
                 ..sighting(&peer)
             },
-            t(2_000),
+            t_epoch(2_000),
         );
         let before = fx.file_bytes();
 
@@ -9087,7 +7831,7 @@ mod tests {
         assert!(fx.store.denied().is_empty());
         let denied = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(3_000), true)
+            .deny_destination(&fx.mesh, &peer.destination_hash, None, t_epoch(3_000), true)
             .unwrap();
         assert_eq!(
             denied.identity, None,
@@ -9099,8 +7843,8 @@ mod tests {
     fn deny_destination_of_a_peer_table_only_instance_writes_the_deny_alone() {
         let fx = Fixture::new("trust-untrust-refuse-peer-table-only");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
         let sink = fx.observed();
         let before = fx.file_bytes();
 
@@ -9117,7 +7861,13 @@ mod tests {
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(
@@ -9134,7 +7884,7 @@ mod tests {
         assert_eq!(listed.label, None);
         assert!(listed.denied);
         assert!(!listed.session);
-        assert_eq!(listed.added_at, t(4_000));
+        assert_eq!(listed.added_at, t_epoch(4_000));
         assert_eq!(fx.store.denied().len(), 1);
         assert_eq!(fx.store.denied()[0].hash, peer.destination_hash);
         assert_eq!(
@@ -9158,13 +7908,25 @@ mod tests {
         let dest = fake_hash(0x0d);
         let sink = fx.observed();
         fx.store
-            .deny_destination(&fx.mesh, &dest, Some("first".to_string()), t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &dest,
+                Some("first".to_string()),
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         assert_eq!(fx.store.denied()[0].note.as_deref(), Some("first"));
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &dest, Some("second".to_string()), t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &dest,
+                Some("second".to_string()),
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(
@@ -9179,13 +7941,13 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hash, dest);
         assert_eq!(rows[0].note.as_deref(), Some("second"));
-        assert_eq!(rows[0].added_at, t(3_000), "the deny keeps its stamp");
+        assert_eq!(rows[0].added_at, t_epoch(3_000), "the deny keeps its stamp");
         assert!(sink.drain().is_empty(), "a note upsert fires nothing");
         let after = fx.file_bytes();
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &dest, None, t(5_000), false)
+            .deny_destination(&fx.mesh, &dest, None, t_epoch(5_000), false)
             .unwrap();
 
         assert!(outcome.already_denied);
@@ -9206,11 +7968,11 @@ mod tests {
     fn untrust_identity_leaves_a_blocked_bound_record_and_its_deny_standing() {
         let fx = Fixture::new("trust-untrust-identity-sweeps-denies");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(2_000));
-        fx.trust_destination(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(2_000));
         fx.store
-            .seed_deny(&fx.mesh, &peer.destination_hash, t(3_000))
+            .seed_deny(&fx.mesh, &peer.destination_hash, t_epoch(3_000))
             .unwrap();
         assert!(record(&fx.store, &peer.destination_hash).denied);
         assert_eq!(fx.store.denied().len(), 1);
@@ -9258,12 +8020,18 @@ mod tests {
         let identity = PrivateIdentity::new_from_rand(OsRng);
         let bound = announced_as(identity.clone(), "alpha");
         let heard = announced_as(identity, "beta");
-        fx.announce(&bound, t(2_000));
-        fx.announce(&heard, t(2_000));
-        fx.trust_identity(&bound.identity_hash, t(2_000));
-        fx.trust_destination(&bound, t(2_000));
+        fx.announce(&bound, t_epoch(2_000));
+        fx.announce(&heard, t_epoch(2_000));
+        fx.trust_identity(&bound.identity_hash, t_epoch(2_000));
+        fx.trust_destination(&bound, t_epoch(2_000));
         fx.store
-            .deny_destination(&fx.mesh, &heard.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &heard.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         assert_eq!(fx.store.denied().len(), 1);
 
@@ -9325,8 +8093,8 @@ mod tests {
     fn untrust_destination_dry_run_on_a_bound_record_writes_nothing() {
         let fx = Fixture::new("trust-untrust-forget-dry-run");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_destination(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(2_000));
         let sink = fx.observed();
         let before = fx.file_bytes();
 
@@ -9358,10 +8126,16 @@ mod tests {
     fn undeny_destination_lifts_the_deny_alone_and_refuses_a_second_time() {
         let fx = Fixture::new("trust-untrust-refuse-twice");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(2_000));
         fx.store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         let before = fx.file_bytes();
         assert!(before.is_some());
@@ -9423,33 +8197,39 @@ mod tests {
     fn undeny_destination_reads_the_standing_the_lift_leaves() {
         let fx = Fixture::new("trust-undeny-standing");
         let own = announced("alpha");
-        fx.announce(&own, t(2_000));
-        fx.trust_destination(&own, t(2_000));
+        fx.announce(&own, t_epoch(2_000));
+        fx.trust_destination(&own, t_epoch(2_000));
         fx.store
-            .seed_deny(&fx.mesh, &own.destination_hash, t(3_000))
+            .seed_deny(&fx.mesh, &own.destination_hash, t_epoch(3_000))
             .unwrap();
         let stranger = fake_hash(0x5d);
         let stranger_identity = fake_hash(0x1d);
         fx.store
-            .deny_destination(&fx.mesh, &stranger, None, t(3_000), false)
+            .deny_destination(&fx.mesh, &stranger, None, t_epoch(3_000), false)
             .unwrap();
         let blocked = announced("beta");
-        fx.announce(&blocked, t(2_000));
-        fx.trust_destination(&blocked, t(2_000));
+        fx.announce(&blocked, t_epoch(2_000));
+        fx.trust_destination(&blocked, t_epoch(2_000));
         fx.store
-            .seed_deny(&fx.mesh, &blocked.destination_hash, t(3_000))
+            .seed_deny(&fx.mesh, &blocked.destination_hash, t_epoch(3_000))
             .unwrap();
         fx.store
-            .block_identity(&fx.mesh, &blocked.identity_hash, None, t(3_500))
+            .block_identity(&fx.mesh, &blocked.identity_hash, None, t_epoch(3_500))
             .unwrap();
         let bare = announced("gamma");
-        fx.announce(&bare, t(2_000));
-        fx.trust_destination(&bare, t(2_000));
+        fx.announce(&bare, t_epoch(2_000));
+        fx.trust_destination(&bare, t_epoch(2_000));
         fx.store
             .untrust_destination(&fx.mesh, &bare.destination_hash, false)
             .unwrap();
         fx.store
-            .deny_destination(&fx.mesh, &bare.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &bare.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         assert_eq!(
             fx.store.identity_standing(&bare.identity_hash),
@@ -9548,8 +8328,8 @@ mod tests {
     fn deny_destination_of_a_legacy_denied_record_takes_the_record_and_rewrites() {
         let fx = Fixture::new("trust-untrust-refuse-backfill");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
@@ -9558,11 +8338,11 @@ mod tests {
                     label: Some("Bob".to_string()),
                     note: None,
                 },
-                t(3_000),
+                t_epoch(3_000),
             )
             .unwrap();
         fx.store
-            .seed_deny(&fx.mesh, &peer.destination_hash, t(3_500))
+            .seed_deny(&fx.mesh, &peer.destination_hash, t_epoch(3_500))
             .unwrap();
         assert_eq!(
             record(&fx.store, &peer.destination_hash)
@@ -9575,7 +8355,13 @@ mod tests {
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
 
         assert_eq!(
@@ -9594,7 +8380,7 @@ mod tests {
         assert_eq!(fx.store.denied().len(), 1);
         assert_eq!(
             fx.store.denied()[0].added_at,
-            t(3_500),
+            t_epoch(3_500),
             "the standing deny keeps its stamp"
         );
         assert_eq!(fx.reopen().records(), fx.store.records());
@@ -9605,12 +8391,18 @@ mod tests {
         let fx = Fixture::new("trust-untrust-deny-only");
         let unheard = fake_hash(0xcc);
         fx.store
-            .deny_destination(&fx.mesh, &unheard, None, t(2_000), false)
+            .deny_destination(&fx.mesh, &unheard, None, t_epoch(2_000), false)
             .unwrap();
         let heard = announced("alpha");
-        fx.announce(&heard, t(2_000));
+        fx.announce(&heard, t_epoch(2_000));
         fx.store
-            .deny_destination(&fx.mesh, &heard.destination_hash, None, t(2_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &heard.destination_hash,
+                None,
+                t_epoch(2_000),
+                false,
+            )
             .unwrap();
         let stranger = fake_hash(0xdd);
         let before = fx.file_bytes();
@@ -9657,7 +8449,7 @@ mod tests {
         let fx = Fixture::new("trust-untrust-blocked-identity");
         let id = fake_hash(0xee);
         fx.store
-            .block_identity(&fx.mesh, &id, None, t(2_000))
+            .block_identity(&fx.mesh, &id, None, t_epoch(2_000))
             .unwrap();
         let before = fx.file_bytes();
 
@@ -9698,10 +8490,10 @@ mod tests {
     /// A denied record under a plain identity, as earlier releases could leave one.
     fn denied_record_under_a_plain_identity(fx: &Fixture) -> Announced {
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_destination(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(2_000));
         fx.store
-            .seed_deny(&fx.mesh, &peer.destination_hash, t(2_500))
+            .seed_deny(&fx.mesh, &peer.destination_hash, t_epoch(2_500))
             .unwrap();
         assert!(record(&fx.store, &peer.destination_hash).denied);
         peer
@@ -9786,16 +8578,22 @@ mod tests {
         let fx = Fixture::new("trust-prune-refused");
         let refused = announced("alpha");
         let sibling = announced("beta");
-        fx.announce(&refused, t(1_000));
-        fx.announce(&sibling, t(1_000));
-        fx.trust_identity(&refused.identity_hash, t(1_000));
-        fx.trust_destination(&sibling, t(1_000));
+        fx.announce(&refused, t_epoch(1_000));
+        fx.announce(&sibling, t_epoch(1_000));
+        fx.trust_identity(&refused.identity_hash, t_epoch(1_000));
+        fx.trust_destination(&sibling, t_epoch(1_000));
         fx.store
-            .deny_destination(&fx.mesh, &refused.destination_hash, None, t(1_500), false)
+            .deny_destination(
+                &fx.mesh,
+                &refused.destination_hash,
+                None,
+                t_epoch(1_500),
+                false,
+            )
             .unwrap();
         assert!(record(&fx.store, &refused.destination_hash).denied);
         let sink = fx.observed();
-        let now = t(1_000 + 3_600);
+        let now = t_epoch(1_000 + 3_600);
         let horizon = Duration::from_secs(3_600);
 
         let dry = fx
@@ -9833,8 +8631,8 @@ mod tests {
     fn block_lift_and_block_again_fire_one_revoke_and_one_grant() {
         let fx = Fixture::new("trust-usage-probe-refuse-lift-silent");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(2_000));
         fx.store
             .trust_destination(
                 &fx.mesh,
@@ -9843,13 +8641,19 @@ mod tests {
                     label: Some("Bob".to_string()),
                     note: None,
                 },
-                t(2_000),
+                t_epoch(2_000),
             )
             .unwrap();
         let sink = fx.observed();
 
         fx.store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         let envs = one_fire(&sink, HookEvent::MeshTrustRevoked);
         assert_eq!(env_value(&envs, "COYOTE_MESH_TRUST_REASON"), Some("block"));
@@ -9859,7 +8663,13 @@ mod tests {
         );
 
         fx.store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(3_500), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(3_500),
+                false,
+            )
             .unwrap();
         assert!(sink.drain().is_empty(), "a second block is a no-op");
 
@@ -9869,7 +8679,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(4_000),
+                t_epoch(4_000),
             )
             .unwrap();
         assert_eq!(lifted.change, TrustChange::Added);
@@ -9914,10 +8724,16 @@ mod tests {
     fn lifting_a_record_less_deny_is_a_grant_that_fires_granted() {
         let fx = Fixture::new("trust-usage-probe-lift-orphan-grants");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(2_000));
         fx.store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(3_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(3_000),
+                false,
+            )
             .unwrap();
         assert!(
             !fx.store
@@ -9934,7 +8750,7 @@ mod tests {
                 &fx.mesh,
                 &peer.destination_hash,
                 TrustOptions::default(),
-                t(4_000),
+                t_epoch(4_000),
             )
             .unwrap();
 
@@ -9960,13 +8776,19 @@ mod tests {
     fn block_of_a_record_less_instance_writes_the_deny_alone_and_trust_lifts_it_as_a_grant() {
         let fx = Fixture::new("trust-usage-probe-record-less-refusal-lift");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
-        fx.trust_identity(&peer.identity_hash, t(3_000));
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
         let sink = fx.observed();
 
         let denied = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
         assert_eq!(
             denied,
@@ -9981,7 +8803,13 @@ mod tests {
 
         let again = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(5_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(5_000),
+                false,
+            )
             .unwrap();
         assert!(again.already_denied);
         assert_eq!(
@@ -9991,7 +8819,7 @@ mod tests {
         );
         assert_eq!(
             record(&fx.store, &peer.destination_hash).added_at,
-            t(4_000),
+            t_epoch(4_000),
             "the deny keeps the stamp of the block that wrote it"
         );
         assert!(
@@ -10008,7 +8836,7 @@ mod tests {
                     label: Some("Alpha desk".to_string()),
                     note: None,
                 },
-                t(6_000),
+                t_epoch(6_000),
             )
             .unwrap();
         assert_eq!(lifted.change, TrustChange::Added);
@@ -10044,18 +8872,18 @@ mod tests {
     fn block_through_a_session_twin_folds_the_twin_into_the_deny() {
         let fx = Fixture::new("trust-usage-probe-session-twin-refusal");
         let peer = announced("alpha");
-        fx.announce(&peer, t(2_000));
+        fx.announce(&peer, t_epoch(2_000));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t(2_500))
+            .trust_destination_for_session(&fx.mesh, &peer.destination_hash, t_epoch(2_500))
             .unwrap();
-        fx.trust_identity(&peer.identity_hash, t(3_000));
+        fx.trust_identity(&peer.identity_hash, t_epoch(3_000));
         assert!(record(&fx.store, &peer.destination_hash).session);
         let before = fx.file_bytes();
         let sink = fx.observed();
 
         let dry = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), true)
+            .deny_destination(&fx.mesh, &peer.destination_hash, None, t_epoch(4_000), true)
             .unwrap();
         assert_eq!(
             dry,
@@ -10071,7 +8899,13 @@ mod tests {
 
         let outcome = fx
             .store
-            .deny_destination(&fx.mesh, &peer.destination_hash, None, t(4_000), false)
+            .deny_destination(
+                &fx.mesh,
+                &peer.destination_hash,
+                None,
+                t_epoch(4_000),
+                false,
+            )
             .unwrap();
         assert_eq!(outcome, dry);
         let rows: Vec<TrustRecord> = fx
@@ -10089,7 +8923,7 @@ mod tests {
         assert!(!listed.session);
         assert!(listed.denied);
         assert_eq!(listed.identity, None, "the twin went with the deny");
-        assert_eq!(listed.added_at, t(4_000));
+        assert_eq!(listed.added_at, t_epoch(4_000));
         assert_eq!(
             fx.store
                 .authorize(&peer.identity_hash, &peer.destination_hash),
@@ -10182,13 +9016,13 @@ mod tests {
     fn identity_changed_is_never_an_allow() {
         let fx = Fixture::new("trust-identity-changed-refuses");
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_destination(&old, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_destination(&old, t_epoch(3_000));
         let rotated = PrivateIdentity::new_from_rand(OsRng);
         let new = announced_as(rotated.clone(), "alpha");
         let new_key_elsewhere = announced_as(rotated, "beta");
-        fx.announce(&new_key_elsewhere, t(4_000));
-        fx.trust_destination(&new_key_elsewhere, t(4_500));
+        fx.announce(&new_key_elsewhere, t_epoch(4_000));
+        fx.trust_destination(&new_key_elsewhere, t_epoch(4_500));
         assert!(fx.store.is_trusted_identity(&new.identity_hash));
 
         let before = fx.store.authorize_origin(
@@ -10205,7 +9039,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
         assert_eq!(marked.len(), 1);
 
@@ -10251,7 +9085,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
 
         assert_eq!(
@@ -10268,7 +9102,7 @@ mod tests {
             record(&fx.store, &old.destination_hash).key_changed,
             Some(KeyChange {
                 seen_identity: new.identity_hash.clone(),
-                at: t(5_000),
+                at: t_epoch(5_000),
             })
         );
         let texts = surface.texts();
@@ -10300,7 +9134,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(6_000),
+            t_epoch(6_000),
         );
         assert!(again.is_empty(), "{again:?}");
         assert_eq!(fx.file_bytes().unwrap(), after_first);
@@ -10310,7 +9144,7 @@ mod tests {
             &third.identity_hash,
             &third.name_hash,
             KeyChangeOutcome::Refused,
-            t(7_000),
+            t_epoch(7_000),
         );
         assert!(other.is_empty(), "{other:?}");
         assert_eq!(fx.file_bytes().unwrap(), after_first);
@@ -10333,7 +9167,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
 
         let reopened = fx.reopen();
@@ -10342,7 +9176,7 @@ mod tests {
             record(&reopened, &old.destination_hash).key_changed,
             Some(KeyChange {
                 seen_identity: new.identity_hash.clone(),
-                at: t(5_000),
+                at: t_epoch(5_000),
             })
         );
         assert_eq!(
@@ -10355,7 +9189,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Refused,
-                    t(6_000)
+                    t_epoch(6_000)
                 )
                 .is_empty(),
             "a mark loaded from disk is not written again"
@@ -10408,12 +9242,15 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
         let mark = record(&fx.store, &old.destination_hash).key_changed;
         assert!(mark.is_some());
 
-        assert_eq!(fx.trust_destination(&old, t(7_000)), TrustChange::Updated);
+        assert_eq!(
+            fx.trust_destination(&old, t_epoch(7_000)),
+            TrustChange::Updated
+        );
 
         assert_eq!(record(&fx.store, &old.destination_hash).key_changed, mark);
         assert_eq!(
@@ -10426,7 +9263,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Refused,
-                    t(8_000)
+                    t_epoch(8_000)
                 )
                 .is_empty(),
             "the mark stands, so the next conflicting sighting writes nothing"
@@ -10445,14 +9282,14 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
         let mark = record(&fx.store, &old.destination_hash).key_changed;
         assert!(mark.is_some());
 
         let removed = fx
             .store
-            .block_identity(&fx.mesh, &new.identity_hash, None, t(6_000))
+            .block_identity(&fx.mesh, &new.identity_hash, None, t_epoch(6_000))
             .unwrap();
 
         assert!(removed.is_empty(), "the new identity held no records");
@@ -10474,7 +9311,7 @@ mod tests {
                     &third.identity_hash,
                     &third.name_hash,
                     KeyChangeOutcome::Refused,
-                    t(7_000)
+                    t_epoch(7_000)
                 )
                 .is_empty(),
             "the mark keeps its first sighting"
@@ -10490,13 +9327,13 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
         let mark = record(&fx.store, &old.destination_hash).key_changed;
         assert!(mark.is_some());
 
         assert_eq!(
-            fx.trust_identity(&new.identity_hash, t(6_000)),
+            fx.trust_identity(&new.identity_hash, t_epoch(6_000)),
             TrustChange::Added
         );
 
@@ -10527,7 +9364,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Served,
-                    t(7_000)
+                    t_epoch(7_000)
                 )
                 .is_empty(),
             "a record already marked is not written again"
@@ -10539,7 +9376,7 @@ mod tests {
         let fx = Fixture::new("trust-key-change-blocked-seen");
         let (old, new) = trusted_then_rotated(&fx);
         fx.store
-            .block_identity(&fx.mesh, &new.identity_hash, None, t(4_000))
+            .block_identity(&fx.mesh, &new.identity_hash, None, t_epoch(4_000))
             .unwrap();
         let before = fx.file_bytes().unwrap();
 
@@ -10547,7 +9384,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
 
         assert!(marked.is_empty(), "{marked:?}");
@@ -10560,7 +9397,7 @@ mod tests {
         let fx = Fixture::new("trust-key-change-denied-record");
         let (old, new) = trusted_then_rotated(&fx);
         fx.store
-            .seed_deny(&fx.mesh, &old.destination_hash, t(4_000))
+            .seed_deny(&fx.mesh, &old.destination_hash, t_epoch(4_000))
             .unwrap();
         let before = fx.file_bytes().unwrap();
 
@@ -10568,7 +9405,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
 
         assert_eq!(marked.len(), 1, "{marked:?}");
@@ -10578,7 +9415,7 @@ mod tests {
             listed.key_changed,
             Some(KeyChange {
                 seen_identity: new.identity_hash.clone(),
-                at: t(5_000),
+                at: t_epoch(5_000),
             })
         );
         assert_ne!(fx.file_bytes().unwrap(), before);
@@ -10596,7 +9433,7 @@ mod tests {
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         let (old, new) = trusted_then_rotated(&fx);
         assert_eq!(
-            fx.trust_identity(&new.identity_hash, t(4_000)),
+            fx.trust_identity(&new.identity_hash, t_epoch(4_000)),
             TrustChange::Added
         );
         let before = fx.file_bytes().unwrap();
@@ -10605,14 +9442,14 @@ mod tests {
 
         let marked =
             fx.store
-                .note_key_change(&new.identity_hash, &new.name_hash, outcome, t(5_000));
+                .note_key_change(&new.identity_hash, &new.name_hash, outcome, t_epoch(5_000));
 
         assert_eq!(marked.len(), 1, "{marked:?}");
         assert_eq!(
             record(&fx.store, &old.destination_hash).key_changed,
             Some(KeyChange {
                 seen_identity: new.identity_hash.clone(),
-                at: t(5_000),
+                at: t_epoch(5_000),
             })
         );
         assert_ne!(fx.file_bytes().unwrap(), before);
@@ -10643,9 +9480,9 @@ mod tests {
         fx.store
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
+        fx.announce(&old, t_epoch(2_000));
         assert_eq!(
-            fx.trust_identity(&old.identity_hash, t(3_000)),
+            fx.trust_identity(&old.identity_hash, t_epoch(3_000)),
             TrustChange::Added
         );
         assert_eq!(
@@ -10654,14 +9491,14 @@ mod tests {
         );
         let new = announced("alpha");
         assert_eq!(new.name_hash, old.name_hash);
-        fx.announce(&new, t(4_000));
+        fx.announce(&new, t_epoch(4_000));
         let before = fx.file_bytes().unwrap();
 
         let marked = fx.store.note_key_change(
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(4_500),
+            t_epoch(4_500),
         );
 
         assert!(marked.is_empty(), "{marked:?}");
@@ -10717,14 +9554,14 @@ mod tests {
         fx.store
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
+        fx.announce(&old, t_epoch(2_000));
         assert_eq!(
-            fx.trust_identity(&old.identity_hash, t(3_000)),
+            fx.trust_identity(&old.identity_hash, t_epoch(3_000)),
             TrustChange::Added
         );
         let new = announced("alpha");
         assert_eq!(new.name_hash, old.name_hash);
-        fx.announce(&new, t(4_000));
+        fx.announce(&new, t_epoch(4_000));
         let before = fx.file_bytes().unwrap();
         let upper = new.name_hash.to_ascii_uppercase();
         assert_ne!(upper, new.name_hash, "the fixture's name hash has letters");
@@ -10733,7 +9570,7 @@ mod tests {
             &new.identity_hash,
             &upper,
             KeyChangeOutcome::Refused,
-            t(4_500),
+            t_epoch(4_500),
         );
 
         assert!(marked.is_empty(), "{marked:?}");
@@ -10758,7 +9595,7 @@ mod tests {
                         &new.identity_hash,
                         &spelling,
                         KeyChangeOutcome::Refused,
-                        t(5_000),
+                        t_epoch(5_000),
                     )
                     .is_empty()
             );
@@ -10792,7 +9629,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
 
         assert_eq!(marked.len(), 1);
@@ -10812,7 +9649,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Refused,
-                    t(6_000)
+                    t_epoch(6_000)
                 )
                 .is_empty(),
             "a dropped line is not offered again"
@@ -10830,10 +9667,10 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
         assert_eq!(surface.texts().len(), 1);
-        fx.announce(&new, t(6_000));
+        fx.announce(&new, t_epoch(6_000));
 
         let outcome = fx
             .store
@@ -10841,7 +9678,7 @@ mod tests {
                 &fx.mesh,
                 &new.destination_hash,
                 TrustOptions::default(),
-                t(7_000),
+                t_epoch(7_000),
             )
             .unwrap();
 
@@ -10878,12 +9715,12 @@ mod tests {
         );
 
         let after_trust = fx.file_bytes().unwrap();
-        fx.announce(&new, t(8_000));
+        fx.announce(&new, t_epoch(8_000));
         let again = fx.store.note_key_change(
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(8_000),
+            t_epoch(8_000),
         );
 
         assert!(again.is_empty(), "{again:?}");
@@ -10936,7 +9773,7 @@ mod tests {
         );
         assert!(bound.collisions.is_empty(), "{:?}", bound.collisions);
 
-        fx.trust_identity(&new.identity_hash, t(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(4_000));
         let served = origin_of(&fx.store, &new);
         assert_eq!(
             served.verdict,
@@ -10945,7 +9782,7 @@ mod tests {
         assert_eq!(served.collisions.len(), 1, "{:?}", served.collisions);
 
         fx.store
-            .deny_destination(&fx.mesh, &new.destination_hash, None, t(5_000), false)
+            .deny_destination(&fx.mesh, &new.destination_hash, None, t_epoch(5_000), false)
             .unwrap();
         let denied = origin_of(&fx.store, &new);
         assert_eq!(
@@ -10963,7 +9800,7 @@ mod tests {
             .unwrap();
 
         fx.store
-            .block_identity(&fx.mesh, &new.identity_hash, None, t(6_000))
+            .block_identity(&fx.mesh, &new.identity_hash, None, t_epoch(6_000))
             .unwrap();
         let blocked = origin_of(&fx.store, &new);
         assert_eq!(
@@ -10980,10 +9817,10 @@ mod tests {
     fn a_denied_requester_over_a_colliding_record_gets_the_collisions_with_its_verdict() {
         let fx = Fixture::new("trust-origin-verdict-denied-requester");
         let (old, new) = trusted_then_rotated(&fx);
-        fx.announce(&new, t(3_500));
-        fx.trust_identity(&new.identity_hash, t(4_000));
+        fx.announce(&new, t_epoch(3_500));
+        fx.trust_identity(&new.identity_hash, t_epoch(4_000));
         fx.store
-            .deny_destination(&fx.mesh, &new.destination_hash, None, t(5_000), false)
+            .deny_destination(&fx.mesh, &new.destination_hash, None, t_epoch(5_000), false)
             .unwrap();
 
         let denied = origin_of(&fx.store, &new);
@@ -11004,7 +9841,7 @@ mod tests {
         );
 
         fx.store
-            .seed_deny(&fx.mesh, &old.destination_hash, t(6_000))
+            .seed_deny(&fx.mesh, &old.destination_hash, t_epoch(6_000))
             .unwrap();
         let both_denied = origin_of(&fx.store, &new);
         assert_eq!(
@@ -11043,7 +9880,7 @@ mod tests {
         );
 
         fx.store
-            .seed_deny(&fx.mesh, &old.destination_hash, t(4_000))
+            .seed_deny(&fx.mesh, &old.destination_hash, t_epoch(4_000))
             .unwrap();
         assert_eq!(
             conflicting(&fx.store),
@@ -11051,15 +9888,15 @@ mod tests {
             "a denied record still collides"
         );
 
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         assert_eq!(
             conflicting(&fx.store),
             vec![old.destination_hash.clone()],
             "an identity trusted for all destinations still collides"
         );
 
-        fx.announce(&new, t(6_000));
-        fx.trust_destination(&new, t(7_000));
+        fx.announce(&new, t_epoch(6_000));
+        fx.trust_destination(&new, t_epoch(7_000));
         assert!(
             conflicting(&fx.store).is_empty(),
             "an identity holding its own record for the instance conflicts with nothing"
@@ -11070,9 +9907,9 @@ mod tests {
     fn note_key_change_marks_every_record_binding_conflicts_reports() {
         let fx = Fixture::new("trust-key-change-marks-all");
         let (first, second) = trusted_then_rotated(&fx);
-        fx.announce(&second, t(3_500));
+        fx.announce(&second, t_epoch(3_500));
         fx.store
-            .trust_destination_for_session(&fx.mesh, &second.destination_hash, t(4_000))
+            .trust_destination_for_session(&fx.mesh, &second.destination_hash, t_epoch(4_000))
             .unwrap();
         let third = announced("alpha");
         let name_hash = decode_name_hash(&third.name_hash).unwrap();
@@ -11091,7 +9928,7 @@ mod tests {
                 &third.identity_hash,
                 &third.name_hash,
                 KeyChangeOutcome::Refused,
-                t(5_000),
+                t_epoch(5_000),
             )
             .into_iter()
             .map(|change| change.destination_hash)
@@ -11104,7 +9941,7 @@ mod tests {
                 record(&fx.store, destination).key_changed,
                 Some(KeyChange {
                     seen_identity: third.identity_hash.clone(),
-                    at: t(5_000),
+                    at: t_epoch(5_000),
                 })
             );
         }
@@ -11123,23 +9960,65 @@ mod tests {
     }
 
     #[test]
+    fn binding_conflicts_list_the_record_on_disk_before_the_session_record() {
+        let name_hash = [0x42; NAME_HASH_LEN];
+        let instance = |identity: &str| {
+            let address = destination_address(&name_hash, &parse_hash(identity).unwrap());
+            (identity.to_string(), address.to_hex_string())
+        };
+        let (first, second) = (instance(&fake_hash(0x11)), instance(&fake_hash(0x22)));
+        // The session record's address sorts first, so only the disk-first chain lists
+        // the record on disk first; a sorted or merged walk would not.
+        let (on_disk, for_session) = if first.1 > second.1 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(for_session.1 < on_disk.1);
+        let bound_to = |identity: &str| DestinationEntry {
+            identity: identity.to_string(),
+            added_at: Stamp::new(t_epoch(1_000)),
+            last_seen_at: Stamp::new(t_epoch(1_000)),
+            label: None,
+            note: None,
+            key_changed: None,
+        };
+        let mut state = State::default();
+        state
+            .file
+            .destinations
+            .insert(on_disk.1.clone(), bound_to(&on_disk.0));
+        state
+            .session_destinations
+            .insert(for_session.1.clone(), bound_to(&for_session.0));
+
+        let listed: Vec<String> = state
+            .binding_conflicts(&fake_hash(0x33), &name_hash)
+            .into_iter()
+            .map(|conflict| conflict.destination_hash)
+            .collect();
+
+        assert_eq!(listed, vec![on_disk.1, for_session.1]);
+    }
+
+    #[test]
     fn trusting_the_new_destination_clears_the_old_record_even_when_its_identity_is_trusted_for_all()
      {
         let fx = Fixture::new("trust-key-change-superseded-all-destinations");
         let (old, new) = trusted_then_rotated(&fx);
-        fx.trust_identity(&new.identity_hash, t(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(4_000));
         fx.store.note_key_change(
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Served,
-            t(5_000),
+            t_epoch(5_000),
         );
         assert!(
             record(&fx.store, &old.destination_hash)
                 .key_changed
                 .is_some()
         );
-        fx.announce(&new, t(6_000));
+        fx.announce(&new, t_epoch(6_000));
 
         let outcome = fx
             .store
@@ -11147,7 +10026,7 @@ mod tests {
                 &fx.mesh,
                 &new.destination_hash,
                 TrustOptions::default(),
-                t(7_000),
+                t_epoch(7_000),
             )
             .unwrap();
 
@@ -11173,7 +10052,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Served,
-                    t(8_000)
+                    t_epoch(8_000)
                 )
                 .is_empty()
         );
@@ -11186,18 +10065,18 @@ mod tests {
         let fx = Fixture::new("trust-key-change-superseded-denied");
         let (old, new) = trusted_then_rotated(&fx);
         fx.store
-            .seed_deny(&fx.mesh, &old.destination_hash, t(3_500))
+            .seed_deny(&fx.mesh, &old.destination_hash, t_epoch(3_500))
             .unwrap();
         fx.store.note_key_change(
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
         let old_record = record(&fx.store, &old.destination_hash);
         assert!(old_record.denied);
         assert!(old_record.key_changed.is_some());
-        fx.announce(&new, t(6_000));
+        fx.announce(&new, t_epoch(6_000));
 
         let outcome = fx
             .store
@@ -11205,7 +10084,7 @@ mod tests {
                 &fx.mesh,
                 &new.destination_hash,
                 TrustOptions::default(),
-                t(7_000),
+                t_epoch(7_000),
             )
             .unwrap();
 
@@ -11236,7 +10115,7 @@ mod tests {
     fn collision_protection_refuses_an_all_destinations_identity_over_a_colliding_record() {
         let fx = Fixture::new("trust-collision-protection-on");
         let (old, new) = trusted_then_rotated(&fx);
-        fx.trust_identity(&new.identity_hash, t(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(4_000));
         assert_eq!(
             origin_verdict(&fx.store, &new),
             verdict(Decision::Allow, Rule::IdentityTrusted)
@@ -11281,9 +10160,9 @@ mod tests {
         fx.store
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         let (old, new) = trusted_then_rotated(&fx);
-        fx.trust_identity(&new.identity_hash, t(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(4_000));
         fx.store
-            .deny_destination(&fx.mesh, &new.destination_hash, None, t(4_500), false)
+            .deny_destination(&fx.mesh, &new.destination_hash, None, t_epoch(4_500), false)
             .unwrap();
         let refused = origin_of(&fx.store, &new);
         assert_eq!(
@@ -11296,7 +10175,7 @@ mod tests {
 
         let marked =
             fx.store
-                .note_key_change(&new.identity_hash, &new.name_hash, outcome, t(5_000));
+                .note_key_change(&new.identity_hash, &new.name_hash, outcome, t_epoch(5_000));
 
         assert_eq!(marked.len(), 1, "{marked:?}");
         assert_eq!(
@@ -11315,8 +10194,8 @@ mod tests {
     fn a_destination_allow_admits_in_either_collision_protection_mode() {
         let fx = Fixture::new("trust-collision-protection-destination-allow");
         let (old, new) = trusted_then_rotated(&fx);
-        fx.announce(&new, t(4_000));
-        fx.trust_destination(&new, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_destination(&new, t_epoch(5_000));
 
         for protection in [false, true] {
             fx.store.set_collision_protection(protection);
@@ -11341,10 +10220,10 @@ mod tests {
         fx.store
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
+        fx.announce(&new, t_epoch(4_000));
         let before = fx.file_bytes().unwrap();
 
         for at in [4_100, 4_200] {
@@ -11352,7 +10231,7 @@ mod tests {
                 &new.identity_hash,
                 &new.name_hash,
                 KeyChangeOutcome::Refused,
-                t(at),
+                t_epoch(at),
             );
             assert!(marked.is_empty(), "{marked:?}");
         }
@@ -11361,14 +10240,14 @@ mod tests {
         assert_eq!(surface.texts().len(), 1, "{:#?}", surface.texts());
 
         let stranger_instance = announced("beta");
-        fx.announce(&stranger_instance, t(9_000));
+        fx.announce(&stranger_instance, t_epoch(9_000));
         let other_stranger = announced("beta");
-        fx.announce(&other_stranger, t(10_000));
+        fx.announce(&other_stranger, t_epoch(10_000));
         fx.store.note_key_change(
             &other_stranger.identity_hash,
             &other_stranger.name_hash,
             KeyChangeOutcome::Refused,
-            t(11_000),
+            t_epoch(11_000),
         );
         assert_eq!(
             surface.texts().len(),
@@ -11391,18 +10270,18 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let rotating = PrivateIdentity::new_from_rand(OsRng);
         let old = announced_as(rotating.clone(), "alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let before = fx.file_bytes().unwrap();
 
         for (n, at) in [3_100, 3_200, 3_300].into_iter().enumerate() {
             let fresh = announced("alpha");
-            fx.announce(&fresh, t(at));
+            fx.announce(&fresh, t_epoch(at));
             let marked = fx.store.note_key_change(
                 &fresh.identity_hash,
                 &fresh.name_hash,
                 KeyChangeOutcome::Refused,
-                t(at + 50),
+                t_epoch(at + 50),
             );
             assert!(marked.is_empty(), "{marked:?}");
             assert_eq!(
@@ -11417,9 +10296,9 @@ mod tests {
         assert_eq!(fx.file_bytes().unwrap(), before);
 
         let old_gamma = announced_as(rotating, "gamma");
-        fx.announce(&old_gamma, t(2_000));
+        fx.announce(&old_gamma, t_epoch(2_000));
         let late = announced("gamma");
-        let expired = t(2_000) + PEER_TTL;
+        let expired = t_epoch(2_000) + PEER_TTL;
         fx.announce(&late, expired);
         fx.store.note_key_change(
             &late.identity_hash,
@@ -11446,25 +10325,25 @@ mod tests {
         fx.store
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(4_200));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(4_200));
         fx.store.note_key_change(
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Served,
-            t(4_500),
+            t_epoch(4_500),
         );
         assert_eq!(surface.texts().len(), 1, "{:#?}", surface.texts());
 
-        fx.announce(&old, t(5_000));
+        fx.announce(&old, t_epoch(5_000));
         let marked = fx.store.note_key_change(
             &old.identity_hash,
             &old.name_hash,
             KeyChangeOutcome::Served,
-            t(5_100),
+            t_epoch(5_100),
         );
 
         assert!(marked.is_empty(), "{marked:?}");
@@ -11482,14 +10361,14 @@ mod tests {
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         let (old, new) = trusted_then_rotated(&fx);
         fx.store
-            .seed_deny(&fx.mesh, &old.destination_hash, t(4_000))
+            .seed_deny(&fx.mesh, &old.destination_hash, t_epoch(4_000))
             .unwrap();
 
         let marked = fx.store.note_key_change(
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(5_000),
+            t_epoch(5_000),
         );
 
         assert_eq!(marked.len(), 1, "{marked:?}");
@@ -11517,17 +10396,17 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let rotating = PrivateIdentity::new_from_rand(OsRng);
         let old = announced_as(rotating.clone(), "alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let outcome = announce_outcome(&fx.store, &new);
         assert_eq!(outcome, KeyChangeOutcome::Served);
 
         let marked =
             fx.store
-                .note_key_change(&new.identity_hash, &new.name_hash, outcome, t(4_500));
+                .note_key_change(&new.identity_hash, &new.name_hash, outcome, t_epoch(4_500));
 
         assert!(marked.is_empty(), "{marked:?}");
         let texts = surface.texts();
@@ -11547,17 +10426,17 @@ mod tests {
         );
 
         let old_beta = announced_as(rotating, "beta");
-        fx.announce(&old_beta, t(7_000));
+        fx.announce(&old_beta, t_epoch(7_000));
         let new_beta = announced("beta");
-        fx.announce(&new_beta, t(8_000));
-        fx.trust_destination(&new_beta, t(9_000));
+        fx.announce(&new_beta, t_epoch(8_000));
+        fx.trust_destination(&new_beta, t_epoch(9_000));
         assert!(
             fx.store
                 .note_key_change(
                     &new_beta.identity_hash,
                     &new_beta.name_hash,
                     KeyChangeOutcome::Refused,
-                    t(10_000)
+                    t_epoch(10_000)
                 )
                 .is_empty()
         );
@@ -11566,6 +10445,142 @@ mod tests {
             1,
             "an identity holding its own record for the instance is not a presence collision"
         );
+    }
+
+    /// Whatever the list holds of the presenter, its instance and the peer table,
+    /// `authorize_origin_at` pairs identity changed only with a refusal: the owner line
+    /// and the dispatcher's refusal path both rely on it.
+    #[test]
+    fn an_identity_change_is_never_allowed() {
+        #[derive(Debug, Clone, Copy)]
+        enum Standing {
+            Unknown,
+            Blocked,
+            TrustedForAll,
+            TrustedForSome,
+        }
+        #[derive(Debug, Clone, Copy)]
+        enum Presented {
+            Trusted,
+            Denied,
+            Absent,
+        }
+        let mut cases = Vec::new();
+        for standing in [
+            Standing::Unknown,
+            Standing::Blocked,
+            Standing::TrustedForAll,
+            Standing::TrustedForSome,
+        ] {
+            for presented in [Presented::Trusted, Presented::Denied, Presented::Absent] {
+                for collision in [false, true] {
+                    for protection in [false, true] {
+                        for presence in [false, true] {
+                            cases.push((standing, presented, collision, protection, presence));
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed_by_record = 0;
+        let mut changed_by_presence = 0;
+        for (standing, presented, collision, protection, presence) in cases {
+            let case = format!(
+                "{standing:?} {presented:?} collision={collision} protection={protection} \
+                 presence={presence}"
+            );
+            let fx = Fixture::new("trust-identity-change-refuses");
+            fx.store
+                .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
+            fx.store.set_collision_protection(protection);
+            if presence {
+                let holder = announced("alpha");
+                fx.announce(&holder, t_epoch(2_000));
+                fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
+            }
+            if collision {
+                let bound = announced("alpha");
+                fx.announce(&bound, t_epoch(2_000));
+                fx.trust_destination(&bound, t_epoch(3_000));
+            }
+            let identity = PrivateIdentity::new_from_rand(OsRng);
+            let presenter = announced_as(identity.clone(), "alpha");
+            let sibling = announced_as(identity, "beta");
+            fx.announce(&presenter, t_epoch(2_500));
+            fx.announce(&sibling, t_epoch(2_500));
+            match presented {
+                Presented::Trusted => {
+                    fx.trust_destination(&presenter, t_epoch(3_000));
+                }
+                Presented::Denied => {
+                    fx.store
+                        .deny_destination(
+                            &fx.mesh,
+                            &presenter.destination_hash,
+                            None,
+                            t_epoch(3_000),
+                            false,
+                        )
+                        .unwrap();
+                }
+                Presented::Absent => {}
+            }
+            match standing {
+                Standing::Unknown => {}
+                Standing::Blocked => {
+                    fx.store
+                        .block_identity(&fx.mesh, &presenter.identity_hash, None, t_epoch(3_000))
+                        .unwrap();
+                }
+                Standing::TrustedForAll => {
+                    fx.trust_identity(&presenter.identity_hash, t_epoch(3_000));
+                }
+                Standing::TrustedForSome => {
+                    fx.trust_destination(&sibling, t_epoch(3_000));
+                }
+            }
+
+            let origin = fx.store.authorize_origin_at(
+                &parse_hash(&presenter.identity_hash).unwrap(),
+                &decode_name_hash(&presenter.name_hash).unwrap(),
+                t_epoch(3_500),
+            );
+
+            if origin.verdict.rule == Rule::IdentityChanged {
+                assert_eq!(origin.verdict.decision, Decision::Refuse, "{case}");
+                if origin.collisions.is_empty() {
+                    changed_by_presence += 1;
+                } else {
+                    changed_by_record += 1;
+                }
+            }
+        }
+        assert_eq!(
+            changed_by_record, 10,
+            "identity changed over a colliding record"
+        );
+        assert_eq!(changed_by_presence, 1, "identity changed over a presence");
+    }
+
+    /// The owner line and the refusal taxonomy both read the decision and rule together,
+    /// so an allow paired with an identity change would mis-answer both.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "an identity change is always a refusal")]
+    fn marking_an_allowed_identity_change_is_a_debug_assertion_failure() {
+        let fx = Fixture::new("trust-allowed-identity-change-mark");
+        let presenter = announced("alpha");
+        let judgement = OriginJudgement {
+            origin: OriginVerdict {
+                verdict: verdict(Decision::Allow, Rule::IdentityChanged),
+                destination: parse_hash(&presenter.destination_hash).unwrap(),
+                collisions: Vec::new(),
+            },
+            trust: &fx.store,
+            now: t_epoch(3_000),
+            mark: Mark::OnKeyChange,
+        };
+        judgement.mark(&presenter.identity_hash, &presenter.name_hash);
     }
 
     /// The presence rung of `authorize_origin`: under collision protection an identity
@@ -11585,19 +10600,19 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
         assert_eq!(new.name_hash, old.name_hash);
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let before = fx.file_bytes().unwrap();
         let identity = parse_hash(&new.identity_hash).unwrap();
         let name_hash = decode_name_hash(&new.name_hash).unwrap();
 
         let origin = fx
             .store
-            .authorize_origin_at(&identity, &name_hash, t(4_500));
+            .authorize_origin_at(&identity, &name_hash, t_epoch(4_500));
         assert_eq!(
             origin.verdict,
             verdict(Decision::Refuse, Rule::IdentityChanged)
@@ -11614,7 +10629,7 @@ mod tests {
                 .authorize_origin_at(
                     &parse_hash(&old.identity_hash).unwrap(),
                     &name_hash,
-                    t(4_500)
+                    t_epoch(4_500)
                 )
                 .verdict,
             verdict(Decision::Allow, Rule::IdentityTrusted),
@@ -11625,7 +10640,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Refused,
-            t(4_500),
+            t_epoch(4_500),
         );
         assert!(marked.is_empty(), "{marked:?}");
         let texts = surface.texts();
@@ -11658,17 +10673,20 @@ mod tests {
         fx.store.set_collision_protection(false);
         assert_eq!(
             fx.store
-                .authorize_origin_at(&identity, &name_hash, t(4_500))
+                .authorize_origin_at(&identity, &name_hash, t_epoch(4_500))
                 .verdict,
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "protection off serves the identity allow"
         );
         fx.store.set_collision_protection(true);
 
-        assert_eq!(fx.trust_destination(&new, t(6_000)), TrustChange::Added);
+        assert_eq!(
+            fx.trust_destination(&new, t_epoch(6_000)),
+            TrustChange::Added
+        );
         assert_eq!(
             fx.store
-                .authorize_origin_at(&identity, &name_hash, t(6_500))
+                .authorize_origin_at(&identity, &name_hash, t_epoch(6_500))
                 .verdict,
             verdict(Decision::Allow, Rule::DestinationTrusted),
             "the human trusting the new destination admits it under protection"
@@ -11697,10 +10715,10 @@ mod tests {
         fx.store
             .attach_presence(Arc::downgrade(&presence) as Weak<dyn InstancePresence>);
         let old = announced("alpha");
-        fx.announce(&old, t(4_000));
-        fx.trust_identity(&old.identity_hash, t(4_000));
+        fx.announce(&old, t_epoch(4_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(4_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_100));
+        fx.announce(&new, t_epoch(4_100));
         let identity = parse_hash(&new.identity_hash).unwrap();
         let name_hash = decode_name_hash(&new.name_hash).unwrap();
         let origin = |now| {
@@ -11712,22 +10730,22 @@ mod tests {
 
         fx.store.set_collision_protection(true);
         assert_eq!(
-            origin(t(4_500)),
+            origin(t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
         assert_eq!(scans(), 0, "a stranger is not judged against the table");
 
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         fx.store.set_collision_protection(false);
         assert_eq!(
-            origin(t(5_500)),
+            origin(t_epoch(5_500)),
             verdict(Decision::Allow, Rule::IdentityTrusted)
         );
         assert_eq!(scans(), 0, "protection off never reads the table");
 
         fx.store.set_collision_protection(true);
         assert_eq!(
-            origin(t(5_500)),
+            origin(t_epoch(5_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(
@@ -11736,9 +10754,12 @@ mod tests {
             "the identity allow under protection is the one rung that scans"
         );
 
-        assert_eq!(fx.trust_destination(&new, t(6_000)), TrustChange::Added);
         assert_eq!(
-            origin(t(6_500)),
+            fx.trust_destination(&new, t_epoch(6_000)),
+            TrustChange::Added
+        );
+        assert_eq!(
+            origin(t_epoch(6_500)),
             verdict(Decision::Allow, Rule::DestinationTrusted)
         );
         assert_eq!(
@@ -11748,10 +10769,10 @@ mod tests {
         );
 
         fx.store
-            .block_identity(&fx.mesh, &new.identity_hash, None, t(7_000))
+            .block_identity(&fx.mesh, &new.identity_hash, None, t_epoch(7_000))
             .unwrap();
         assert_eq!(
-            origin(t(7_500)),
+            origin(t_epoch(7_500)),
             verdict(Decision::Refuse, Rule::IdentityBlocked)
         );
         assert_eq!(
@@ -11780,12 +10801,12 @@ mod tests {
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
         assert_eq!(new.name_hash, old.name_hash);
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let before = fx.file_bytes().unwrap();
         let name_hash = decode_name_hash(&new.name_hash).unwrap();
         let origin = |peer: &Announced, now| {
@@ -11793,10 +10814,10 @@ mod tests {
                 .authorize_origin_at(&parse_hash(&peer.identity_hash).unwrap(), &name_hash, now)
                 .verdict
         };
-        let aged_out = t(4_000) + PEER_TTL;
+        let aged_out = t_epoch(4_000) + PEER_TTL;
 
         assert_eq!(
-            origin(&new, t(4_500)),
+            origin(&new, t_epoch(4_500)),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "no peer table attached: nothing to consult, the identity allow stands"
         );
@@ -11809,12 +10830,12 @@ mod tests {
             "nobody refused yet and both rows aged out: nothing is remembered"
         );
         assert_eq!(
-            origin(&new, t(4_500)),
+            origin(&new, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the old row is live at 4 500 s"
         );
         assert_eq!(
-            origin(&old, t(4_500)),
+            origin(&old, t_epoch(4_500)),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "the old key was heard first: the holder is never refused by this rung"
         );
@@ -11831,7 +10852,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Refused,
-                    t(4_500),
+                    t_epoch(4_500),
                 )
                 .is_empty(),
             "nothing is marked"
@@ -11857,7 +10878,7 @@ mod tests {
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "the holder no longer trusted for all destinations: the memo refuses nobody"
         );
-        fx.trust_identity(&old.identity_hash, t(5_200));
+        fx.trust_identity(&old.identity_hash, t_epoch(5_200));
         assert_eq!(
             origin(&new, aged_out),
             verdict(Decision::Refuse, Rule::IdentityChanged),
@@ -11865,7 +10886,7 @@ mod tests {
         );
 
         fx.store
-            .block_identity(&fx.mesh, &old.identity_hash, None, t(5_300))
+            .block_identity(&fx.mesh, &old.identity_hash, None, t_epoch(5_300))
             .unwrap();
         assert_eq!(
             origin(&new, aged_out),
@@ -11875,7 +10896,7 @@ mod tests {
         fx.store
             .unblock_identity(&fx.mesh, &old.identity_hash, false)
             .unwrap();
-        fx.trust_identity(&old.identity_hash, t(5_400));
+        fx.trust_identity(&old.identity_hash, t_epoch(5_400));
         assert_eq!(
             origin(&new, aged_out),
             verdict(Decision::Allow, Rule::IdentityTrusted),
@@ -11883,7 +10904,7 @@ mod tests {
              rung refuses over a live row again"
         );
         assert_eq!(
-            origin(&new, t(4_500)),
+            origin(&new, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the live row refuses and arms the memo again"
         );
@@ -11893,21 +10914,21 @@ mod tests {
         );
 
         fx.store
-            .block_identity(&fx.mesh, &new.identity_hash, None, t(5_500))
+            .block_identity(&fx.mesh, &new.identity_hash, None, t_epoch(5_500))
             .unwrap();
         assert_eq!(
-            origin(&new, t(4_500)),
+            origin(&new, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityBlocked)
         );
         assert_eq!(
-            origin(&old, t(4_500)),
+            origin(&old, t_epoch(4_500)),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "the holder is admitted whatever becomes of the presenter"
         );
         fx.store
             .unblock_identity(&fx.mesh, &new.identity_hash, false)
             .unwrap();
-        fx.trust_identity(&new.identity_hash, t(5_600));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_600));
         assert_eq!(
             origin(&new, aged_out),
             verdict(Decision::Allow, Rule::IdentityTrusted),
@@ -11915,12 +10936,15 @@ mod tests {
              admitted with the old row gone"
         );
         assert_eq!(
-            origin(&new, t(4_500)),
+            origin(&new, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "and refused over the live row again"
         );
 
-        assert_eq!(fx.trust_destination(&new, t(6_000)), TrustChange::Added);
+        assert_eq!(
+            fx.trust_destination(&new, t_epoch(6_000)),
+            TrustChange::Added
+        );
         assert_eq!(
             origin(&new, aged_out),
             verdict(Decision::Allow, Rule::DestinationTrusted),
@@ -11937,99 +10961,50 @@ mod tests {
         );
     }
 
-    /// The memos and their insertion order stay in step across the `PRESENCE_SURFACED_CAP`
-    /// eviction: a memo evicted from the oldest end is gone with who it had told, a
-    /// remembered one still names its holder, the order names no instance without a memo,
-    /// and the shared-line pairs are bounded the same way on their own.
+    /// The instances holding a presence memo, oldest first.
+    pub(super) fn memo_order(state: &State) -> Vec<String> {
+        state.presence_memos.keys().cloned().collect()
+    }
+
+    /// The `(name hash, holder)` pairs whose shared line was told, oldest first.
+    pub(super) fn shared_line_order(state: &State) -> Vec<(String, String)> {
+        state.presence_surfaced.keys().cloned().collect()
+    }
+
     #[test]
-    fn remembered_presence_pairs_and_their_index_evict_together_at_the_cap() {
-        let holder = fake_hash(0x11);
-        let presenter = fake_hash(0x22);
+    fn a_record_on_disk_outranks_a_session_record_of_the_same_destination() {
+        let tmp = TempDir::new("trust-disk-outranks-session");
+        let peers = PeerTable::load(tmp.path.join("peers.json"), t_epoch(1_000)).unwrap();
+        let (destination, on_disk, for_session) =
+            (fake_hash(0x11), fake_hash(0x22), fake_hash(0x33));
+        let bound_to = |identity: &str| DestinationEntry {
+            identity: identity.to_string(),
+            added_at: Stamp::new(t_epoch(1_000)),
+            last_seen_at: Stamp::new(t_epoch(1_000)),
+            label: None,
+            note: None,
+            key_changed: None,
+        };
         let mut state = State::default();
         state
             .file
-            .identities
-            .insert(holder.clone(), identity_entry(t(1_000), t(1_000), true));
-        let instance = |n: usize| format!("instance-{n}");
+            .destinations
+            .insert(destination.clone(), bound_to(&on_disk));
+        state
+            .session_destinations
+            .insert(destination.clone(), bound_to(&for_session));
 
-        state.remember_refusal(&instance(0), &holder, &presenter);
-        state.remember_refusal(&instance(0), &presenter, &holder);
         assert_eq!(
-            state.presence_memos.get(&instance(0)),
-            Some(&PresenceMemo {
-                holder: holder.clone(),
-                refused: BTreeSet::from([presenter.clone(), holder.clone()]),
-                told: BTreeSet::new(),
-            }),
-            "a standing memo keeps its holder, whoever is refused later"
-        );
-        assert_eq!(state.presence_memo_order.len(), 1);
-        assert!(state.tell_presence_line(&instance(0), &presenter));
-        assert!(
-            !state.tell_presence_line(&instance(0), &presenter),
-            "a presenter is told once per instance"
-        );
-        assert!(
-            !state.tell_presence_line(&instance(1), &presenter),
-            "no memo, nothing to be told of"
-        );
-
-        for n in 1..=PRESENCE_SURFACED_CAP {
-            state.remember_refusal(&instance(n), &holder, &presenter);
-        }
-        assert_eq!(state.presence_memos.len(), PRESENCE_SURFACED_CAP);
-        assert_eq!(state.presence_memo_order.len(), PRESENCE_SURFACED_CAP);
-        assert!(
-            !state.presence_memos.contains_key(&instance(0)),
-            "the oldest memo was evicted"
-        );
-        assert!(
-            !state.tell_presence_line(&instance(0), &presenter),
-            "the evicted memo took who it told with it"
+            state.authorize(&on_disk, &destination),
+            verdict(Decision::Allow, Rule::DestinationTrusted)
         );
         assert_eq!(
-            state
-                .presence_memos
-                .get(&instance(1))
-                .map(|memo| &memo.holder),
-            Some(&holder),
-            "the next-oldest memo still names its holder"
+            state.authorize(&for_session, &destination),
+            verdict(Decision::Refuse, Rule::DefaultClosed)
         );
         assert_eq!(
-            state
-                .presence_memos
-                .get(&instance(PRESENCE_SURFACED_CAP))
-                .map(|memo| &memo.holder),
-            Some(&holder),
-            "and so does the newest"
-        );
-        assert!(
-            state
-                .presence_memo_order
-                .iter()
-                .all(|instance| state.presence_memos.contains_key(instance))
-        );
-        state.remember_refusal(&instance(0), &holder, &presenter);
-        assert!(
-            state.tell_presence_line(&instance(0), &presenter),
-            "an evicted instance armed again tells its line again"
-        );
-        assert!(!state.presence_memos.contains_key(&instance(1)));
-        assert_eq!(state.presence_memo_order.len(), PRESENCE_SURFACED_CAP);
-
-        assert!(state.remember_shared_line((instance(0), holder.clone())));
-        assert!(
-            !state.remember_shared_line((instance(0), holder.clone())),
-            "a shared line is told once per pair"
-        );
-        for n in 1..=PRESENCE_SURFACED_CAP {
-            assert!(state.remember_shared_line((instance(n), holder.clone())));
-        }
-        assert_eq!(state.presence_surfaced.len(), PRESENCE_SURFACED_CAP);
-        assert_eq!(state.presence_surfaced_order.len(), PRESENCE_SURFACED_CAP);
-        assert!(
-            state.remember_shared_line((instance(0), holder)),
-            "the oldest pair was evicted and can be told again"
+            resolve_identity(&state.file, &state, &peers, &destination),
+            Some(on_disk)
         );
     }
 
@@ -12047,18 +11022,18 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let identity = parse_hash(&new.identity_hash).unwrap();
         let name_hash = decode_name_hash(&new.name_hash).unwrap();
 
         for round in 0..3 {
-            let origin = fx
-                .store
-                .authorize_origin_at(&identity, &name_hash, t(4_500 + round));
+            let origin =
+                fx.store
+                    .authorize_origin_at(&identity, &name_hash, t_epoch(4_500 + round));
             assert_eq!(
                 origin.verdict,
                 verdict(Decision::Refuse, Rule::IdentityChanged),
@@ -12070,7 +11045,7 @@ mod tests {
                         &new.identity_hash,
                         &new.name_hash,
                         KeyChangeOutcome::Refused,
-                        t(4_500 + round),
+                        t_epoch(4_500 + round),
                     )
                     .is_empty(),
                 "round {round}: nothing is marked"
@@ -12087,7 +11062,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Served,
-                    t(4_600),
+                    t_epoch(4_600),
                 )
                 .is_empty()
         );
@@ -12112,11 +11087,11 @@ mod tests {
         fx.store
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         assert_eq!(
             origin_verdict(&fx.store, &new),
             verdict(Decision::Allow, Rule::IdentityTrusted),
@@ -12127,7 +11102,7 @@ mod tests {
             &new.identity_hash,
             &new.name_hash,
             KeyChangeOutcome::Served,
-            t(4_500),
+            t_epoch(4_500),
         );
 
         let texts = surface.texts();
@@ -12166,16 +11141,16 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let before = fx.file_bytes().unwrap();
         let instance = new.name_hash.as_str();
 
         assert_eq!(
-            present(&fx, &new, instance, t(4_500)),
+            present(&fx, &new, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         let texts = surface.texts();
@@ -12198,7 +11173,7 @@ mod tests {
         }
 
         assert_eq!(
-            present(&fx, &old, instance, t(4_500)),
+            present(&fx, &old, instance, t_epoch(4_500)),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "the first-heard holder is never refused by this rung"
         );
@@ -12224,16 +11199,16 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let instance = new.name_hash.as_str();
-        let old_row_gone = t(2_000) + PEER_TTL + Duration::from_secs(1);
+        let old_row_gone = t_epoch(2_000) + PEER_TTL + Duration::from_secs(1);
 
         assert_eq!(
-            present(&fx, &new, instance, t(4_500)),
+            present(&fx, &new, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert!(
@@ -12272,15 +11247,15 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let victim = announced("alpha");
-        fx.announce(&victim, t(2_000));
-        fx.trust_identity(&victim.identity_hash, t(2_100));
+        fx.announce(&victim, t_epoch(2_000));
+        fx.trust_identity(&victim.identity_hash, t_epoch(2_100));
         let insider = announced("alpha");
-        fx.announce(&insider, t(3_000));
-        fx.trust_identity(&insider.identity_hash, t(3_100));
+        fx.announce(&insider, t_epoch(3_000));
+        fx.trust_identity(&insider.identity_hash, t_epoch(3_100));
         let instance = victim.name_hash.as_str();
 
         assert_eq!(
-            present(&fx, &insider, instance, t(3_500)),
+            present(&fx, &insider, instance, t_epoch(3_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "presenting first makes nobody the holder"
         );
@@ -12293,12 +11268,12 @@ mod tests {
             );
         }
         assert_eq!(
-            present(&fx, &victim, instance, t(3_600)),
+            present(&fx, &victim, instance, t_epoch(3_600)),
             verdict(Decision::Allow, Rule::IdentityTrusted)
         );
         assert_eq!(surface.texts().len(), 1, "{:#?}", surface.texts());
 
-        let victim_row_gone = t(2_000) + PEER_TTL + Duration::from_secs(1);
+        let victim_row_gone = t_epoch(2_000) + PEER_TTL + Duration::from_secs(1);
         assert_eq!(
             present(&fx, &victim, instance, victim_row_gone),
             verdict(Decision::Allow, Rule::IdentityTrusted),
@@ -12325,15 +11300,15 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let victim = announced("alpha");
-        fx.announce(&victim, t(2_000));
-        fx.trust_identity(&victim.identity_hash, t(2_100));
+        fx.announce(&victim, t_epoch(2_000));
+        fx.trust_identity(&victim.identity_hash, t_epoch(2_100));
         let insider = announced("alpha");
-        fx.announce(&insider, t(3_000));
-        fx.trust_identity(&insider.identity_hash, t(3_100));
+        fx.announce(&insider, t_epoch(3_000));
+        fx.trust_identity(&insider.identity_hash, t_epoch(3_100));
         let instance = victim.name_hash.as_str();
 
         assert_eq!(
-            present(&fx, &victim, instance, t(3_500)),
+            present(&fx, &victim, instance, t_epoch(3_500)),
             verdict(Decision::Allow, Rule::IdentityTrusted)
         );
         {
@@ -12343,12 +11318,12 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         assert!(surface.texts().is_empty(), "{:#?}", surface.texts());
 
         assert_eq!(
-            present(&fx, &insider, instance, t(3_600)),
+            present(&fx, &insider, instance, t_epoch(3_600)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         {
@@ -12375,16 +11350,16 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let instance = new.name_hash.as_str();
-        let old_row_gone = t(2_000) + PEER_TTL + Duration::from_secs(1);
+        let old_row_gone = t_epoch(2_000) + PEER_TTL + Duration::from_secs(1);
 
         assert_eq!(
-            present(&fx, &new, instance, t(4_500)),
+            present(&fx, &new, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(
@@ -12393,7 +11368,10 @@ mod tests {
             "the memo alone refuses"
         );
 
-        assert_eq!(fx.trust_destination(&new, t(6_000)), TrustChange::Added);
+        assert_eq!(
+            fx.trust_destination(&new, t_epoch(6_000)),
+            TrustChange::Added
+        );
         {
             let state = fx.store.inner.lock();
             assert!(
@@ -12401,7 +11379,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         assert_eq!(
             present(&fx, &new, instance, old_row_gone),
@@ -12419,7 +11397,7 @@ mod tests {
                 removed: vec![new.destination_hash.clone()],
             }
         );
-        fx.trust_identity(&new.identity_hash, t(6_100));
+        fx.trust_identity(&new.identity_hash, t_epoch(6_100));
         assert_eq!(
             present(&fx, &new, instance, old_row_gone),
             verdict(Decision::Allow, Rule::IdentityTrusted),
@@ -12442,19 +11420,19 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let presenter = announced("alpha");
-        fx.announce(&presenter, t(4_000));
-        fx.trust_identity(&presenter.identity_hash, t(5_000));
+        fx.announce(&presenter, t_epoch(4_000));
+        fx.trust_identity(&presenter.identity_hash, t_epoch(5_000));
         let third = announced("beta");
-        fx.announce(&third, t(2_000));
-        fx.trust_identity(&third.identity_hash, t(3_000));
+        fx.announce(&third, t_epoch(2_000));
+        fx.trust_identity(&third.identity_hash, t_epoch(3_000));
         let instance = holder.name_hash.as_str();
-        let holder_row_gone = t(2_000) + PEER_TTL + Duration::from_secs(1);
+        let holder_row_gone = t_epoch(2_000) + PEER_TTL + Duration::from_secs(1);
 
         assert_eq!(
-            present(&fx, &presenter, instance, t(4_500)),
+            present(&fx, &presenter, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(
@@ -12474,7 +11452,7 @@ mod tests {
         }
 
         fx.store
-            .block_identity(&fx.mesh, &presenter.identity_hash, None, t(6_000))
+            .block_identity(&fx.mesh, &presenter.identity_hash, None, t_epoch(6_000))
             .unwrap();
         {
             let state = fx.store.inner.lock();
@@ -12483,7 +11461,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         assert_eq!(
             present(&fx, &third, instance, holder_row_gone),
@@ -12491,7 +11469,7 @@ mod tests {
             "no memo and no live row under a key trusted for all destinations: admitted"
         );
         assert_eq!(
-            present(&fx, &third, instance, t(4_500)),
+            present(&fx, &third, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the holder's live row refuses as before"
         );
@@ -12523,22 +11501,22 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let presenter = announced("alpha");
-        fx.announce(&presenter, t(4_000));
-        fx.trust_identity(&presenter.identity_hash, t(5_000));
+        fx.announce(&presenter, t_epoch(4_000));
+        fx.trust_identity(&presenter.identity_hash, t_epoch(5_000));
         let instance = holder.name_hash.as_str();
-        let holder_row_gone = t(2_000) + PEER_TTL + Duration::from_secs(1);
+        let holder_row_gone = t_epoch(2_000) + PEER_TTL + Duration::from_secs(1);
 
         assert_eq!(
-            present(&fx, &presenter, instance, t(4_500)),
+            present(&fx, &presenter, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         fx.store
             .untrust_identity(&fx.mesh, &holder.identity_hash, false)
             .unwrap();
-        fx.trust_identity(&holder.identity_hash, t(5_100));
+        fx.trust_identity(&holder.identity_hash, t_epoch(5_100));
         assert_eq!(
             present(&fx, &presenter, instance, holder_row_gone),
             verdict(Decision::Refuse, Rule::IdentityChanged),
@@ -12546,7 +11524,7 @@ mod tests {
         );
 
         fx.store
-            .block_identity(&fx.mesh, &holder.identity_hash, None, t(6_000))
+            .block_identity(&fx.mesh, &holder.identity_hash, None, t_epoch(6_000))
             .unwrap();
         {
             let state = fx.store.inner.lock();
@@ -12555,19 +11533,19 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
         }
         fx.store
             .unblock_identity(&fx.mesh, &holder.identity_hash, false)
             .unwrap();
-        fx.trust_identity(&holder.identity_hash, t(6_100));
+        fx.trust_identity(&holder.identity_hash, t_epoch(6_100));
         assert_eq!(
             present(&fx, &presenter, instance, holder_row_gone),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "blocking cleared the memo: trusted again, the holder refuses nothing by memory"
         );
         assert_eq!(
-            present(&fx, &presenter, instance, t(4_500)),
+            present(&fx, &presenter, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "its live row refuses again"
         );
@@ -12580,7 +11558,7 @@ mod tests {
     }
 
     /// `InstancePresence` that reports every instance as held by one identity, heard at
-    /// t(1 000), while `live`, and nothing once switched off, so the memos can be told from
+    /// t_epoch(1 000), while `live`, and nothing once switched off, so the memos can be told from
     /// the table.
     struct SwitchablePresence {
         holder: String,
@@ -12595,7 +11573,7 @@ mod tests {
             vec![PresenceRow {
                 destination_hash: format!("{name_hash}{}", &fake_hash(0x7d)[name_hash.len()..]),
                 identity_hash: self.holder.clone(),
-                first_seen: t(1_000),
+                first_seen: t_epoch(1_000),
             }]
         }
     }
@@ -12614,11 +11592,11 @@ mod tests {
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         fx.store.set_collision_protection(true);
         let holder = announced("holder");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let presenter = announced("presenter");
-        fx.announce(&presenter, t(2_000));
-        fx.trust_identity(&presenter.identity_hash, t(3_000));
+        fx.announce(&presenter, t_epoch(2_000));
+        fx.trust_identity(&presenter.identity_hash, t_epoch(3_000));
         let presence = Arc::new(SwitchablePresence {
             holder: holder.identity_hash.clone(),
             live: AtomicBool::new(true),
@@ -12649,7 +11627,7 @@ mod tests {
 
         for n in 0..=PRESENCE_SURFACED_CAP {
             assert_eq!(
-                judge(n, t(4_000)),
+                judge(n, t_epoch(4_000)),
                 verdict(Decision::Refuse, Rule::IdentityChanged),
                 "instance {n}"
             );
@@ -12662,17 +11640,17 @@ mod tests {
 
         presence.live.store(false, Ordering::SeqCst);
         assert_eq!(
-            judge(0, t(4_100)),
+            judge(0, t_epoch(4_100)),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "the oldest pair was evicted at the cap: with the table silent it refuses nobody"
         );
         assert_eq!(
-            judge(1, t(4_100)),
+            judge(1, t_epoch(4_100)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the next-oldest pair is still remembered"
         );
         assert_eq!(
-            judge(PRESENCE_SURFACED_CAP, t(4_100)),
+            judge(PRESENCE_SURFACED_CAP, t_epoch(4_100)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "and so is the newest"
         );
@@ -12684,7 +11662,7 @@ mod tests {
 
         presence.live.store(true, Ordering::SeqCst);
         assert_eq!(
-            judge(0, t(4_200)),
+            judge(0, t_epoch(4_200)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "heard again, the evicted instance is refused from the table"
         );
@@ -12695,12 +11673,12 @@ mod tests {
         );
         presence.live.store(false, Ordering::SeqCst);
         assert_eq!(
-            judge(0, t(4_300)),
+            judge(0, t_epoch(4_300)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the re-earned line remembers the pair again"
         );
         assert_eq!(
-            judge(1, t(4_300)),
+            judge(1, t_epoch(4_300)),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "re-remembering instance 0 evicted the then-oldest pair, instance 1"
         );
@@ -12724,10 +11702,10 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let stranger = announced("alpha");
-        fx.announce(&stranger, t(4_000));
+        fx.announce(&stranger, t_epoch(4_000));
         let name_hash = decode_name_hash(&holder.name_hash).unwrap();
         let judge = |peer: &Announced, now| {
             let origin = fx.store.authorize_origin_at(
@@ -12749,7 +11727,7 @@ mod tests {
         };
 
         assert_eq!(
-            judge(&stranger, t(4_500)),
+            judge(&stranger, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
         let texts = surface.texts();
@@ -12761,11 +11739,11 @@ mod tests {
         );
 
         let successor = announced("alpha");
-        fx.announce(&successor, t(4_550));
-        fx.trust_identity(&successor.identity_hash, t(4_550));
+        fx.announce(&successor, t_epoch(4_550));
+        fx.trust_identity(&successor.identity_hash, t_epoch(4_550));
         let before = fx.file_bytes().unwrap();
         assert_eq!(
-            judge(&successor, t(4_600)),
+            judge(&successor, t_epoch(4_600)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         let texts = surface.texts();
@@ -12797,7 +11775,7 @@ mod tests {
         );
 
         assert_eq!(
-            judge(&successor, t(4_650)),
+            judge(&successor, t_epoch(4_650)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(
@@ -12807,7 +11785,7 @@ mod tests {
             surface.texts()
         );
         assert_eq!(
-            judge(&holder, t(4_650)),
+            judge(&holder, t_epoch(4_650)),
             verdict(Decision::Allow, Rule::IdentityTrusted),
             "the first-heard holder is admitted while the successor's row is live"
         );
@@ -12818,7 +11796,7 @@ mod tests {
             surface.texts()
         );
         assert_eq!(
-            judge(&successor, t(4_550) + PEER_TTL),
+            judge(&successor, t_epoch(4_550) + PEER_TTL),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the successor's own refusal armed the memo; every row gone, it still refuses"
         );
@@ -12848,21 +11826,21 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let name_hash = decode_name_hash(&new.name_hash).unwrap();
         let origin = |now| {
             fx.store
                 .authorize_origin_at(&parse_hash(&new.identity_hash).unwrap(), &name_hash, now)
                 .verdict
         };
-        let old_row_gone = t(2_000) + PEER_TTL;
+        let old_row_gone = t_epoch(2_000) + PEER_TTL;
 
         assert_eq!(
-            origin(t(4_500)),
+            origin(t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert!(
@@ -12871,7 +11849,7 @@ mod tests {
                     &new.identity_hash,
                     &new.name_hash,
                     KeyChangeOutcome::Refused,
-                    t(4_500),
+                    t_epoch(4_500),
                 )
                 .is_empty()
         );
@@ -12883,7 +11861,7 @@ mod tests {
             warn_snapshot()
         );
         assert_eq!(
-            origin(t(4_500)),
+            origin(t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the live row still refuses"
         );
@@ -12904,7 +11882,7 @@ mod tests {
                 "the memo stands, its line untold"
             );
             assert!(state.presence_surfaced.is_empty());
-            assert!(state.presence_surfaced_order.is_empty());
+            assert!(shared_line_order(&state).is_empty());
         }
 
         let surface = Arc::new(RecordingSurface::default());
@@ -12986,9 +11964,9 @@ mod tests {
         fx.store
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         let own = announced("alpha");
-        fx.announce(&own, t(2_000));
+        fx.announce(&own, t_epoch(2_000));
         fx.store.set_own_identity(&own.identity_hash).unwrap();
-        fx.trust_destination(&own, t(3_000));
+        fx.trust_destination(&own, t_epoch(3_000));
         let cache = TempDir::new("trust-key-change-own-session-cache");
         instances::register(
             &cache.path,
@@ -13001,13 +11979,13 @@ mod tests {
         );
         fx.store.attach_instance_registry(&cache.path);
         let presenter = announced("alpha");
-        fx.announce(&presenter, t(4_000));
+        fx.announce(&presenter, t_epoch(4_000));
 
         fx.store.note_key_change(
             &presenter.identity_hash,
             &own.name_hash,
             KeyChangeOutcome::Refused,
-            t(4_500),
+            t_epoch(4_500),
         );
 
         let texts = surface.texts();
@@ -13042,20 +12020,20 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         // Two more identities trusted for all destinations, heard under their own
         // instances, and one trusted for its own destination only.
         let first = announced("beta");
-        fx.announce(&first, t(2_000));
-        fx.trust_identity(&first.identity_hash, t(3_000));
+        fx.announce(&first, t_epoch(2_000));
+        fx.trust_identity(&first.identity_hash, t_epoch(3_000));
         let second = announced("gamma");
-        fx.announce(&second, t(2_000));
-        fx.trust_identity(&second.identity_hash, t(3_000));
+        fx.announce(&second, t_epoch(2_000));
+        fx.trust_identity(&second.identity_hash, t_epoch(3_000));
         let destination_tier = announced("delta");
-        fx.announce(&destination_tier, t(2_000));
+        fx.announce(&destination_tier, t_epoch(2_000));
         assert_eq!(
-            fx.trust_destination(&destination_tier, t(3_000)),
+            fx.trust_destination(&destination_tier, t_epoch(3_000)),
             TrustChange::Added
         );
         let stranger = announced("alpha");
@@ -13063,7 +12041,7 @@ mod tests {
         let instance = holder.name_hash.as_str();
 
         assert_eq!(
-            present(&fx, &first, instance, t(4_500)),
+            present(&fx, &first, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         let texts = surface.texts();
@@ -13083,7 +12061,7 @@ mod tests {
         );
 
         assert_eq!(
-            present(&fx, &second, instance, t(4_600)),
+            present(&fx, &second, instance, t_epoch(4_600)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         let texts = surface.texts();
@@ -13108,11 +12086,11 @@ mod tests {
         );
 
         assert_eq!(
-            present(&fx, &first, instance, t(4_650)),
+            present(&fx, &first, instance, t_epoch(4_650)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(
-            present(&fx, &second, instance, t(4_650)),
+            present(&fx, &second, instance, t_epoch(4_650)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(
@@ -13123,11 +12101,11 @@ mod tests {
         );
 
         assert_eq!(
-            present(&fx, &stranger, instance, t(4_680)),
+            present(&fx, &stranger, instance, t_epoch(4_680)),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
         assert_eq!(
-            present(&fx, &destination_tier, instance, t(4_680)),
+            present(&fx, &destination_tier, instance, t_epoch(4_680)),
             verdict(Decision::Refuse, Rule::DefaultClosed),
             "a known identity with no allow of its own still knocks for a presence-only instance"
         );
@@ -13138,7 +12116,7 @@ mod tests {
             surface.texts()
         );
 
-        let holder_row_gone = t(2_000) + PEER_TTL;
+        let holder_row_gone = t_epoch(2_000) + PEER_TTL;
         assert_eq!(
             present(&fx, &first, instance, holder_row_gone),
             verdict(Decision::Refuse, Rule::IdentityChanged),
@@ -13181,18 +12159,18 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let refused = announced("beta");
-        fx.announce(&refused, t(2_000));
-        fx.trust_identity(&refused.identity_hash, t(3_000));
+        fx.announce(&refused, t_epoch(2_000));
+        fx.trust_identity(&refused.identity_hash, t_epoch(3_000));
         let stranger = announced("alpha");
         let before = fx.file_bytes().unwrap();
         let instance = holder.name_hash.as_str();
-        let holder_row_gone = t(2_000) + PEER_TTL;
+        let holder_row_gone = t_epoch(2_000) + PEER_TTL;
 
         assert_eq!(
-            present(&fx, &stranger, instance, t(4_500)),
+            present(&fx, &stranger, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
         assert_eq!(recording.texts().len(), 1, "{:#?}", recording.texts());
@@ -13201,7 +12179,7 @@ mod tests {
         fx.store
             .attach_surface(Arc::downgrade(&dropping) as Weak<dyn KnockSurface>);
         assert_eq!(
-            present(&fx, &refused, instance, t(4_600)),
+            present(&fx, &refused, instance, t_epoch(4_600)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert!(
@@ -13220,7 +12198,7 @@ mod tests {
         fx.store
             .attach_surface(Arc::downgrade(&recording) as Weak<dyn KnockSurface>);
         assert_eq!(
-            present(&fx, &refused, instance, t(4_650)),
+            present(&fx, &refused, instance, t_epoch(4_650)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         let texts = recording.texts();
@@ -13239,7 +12217,7 @@ mod tests {
             texts[1]
         );
         assert_eq!(
-            present(&fx, &refused, instance, t(4_680)),
+            present(&fx, &refused, instance, t_epoch(4_680)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(
@@ -13262,24 +12240,24 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let before = fx.file_bytes().unwrap();
         let instance = new.name_hash.as_str();
-        let old_row_gone = t(2_000) + PEER_TTL;
+        let old_row_gone = t_epoch(2_000) + PEER_TTL;
 
         assert_eq!(
-            present(&fx, &new, instance, t(4_500)),
+            present(&fx, &new, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the live row refuses"
         );
         {
             let state = fx.store.inner.lock();
             assert!(state.presence_surfaced.is_empty());
-            assert!(state.presence_surfaced_order.is_empty());
+            assert!(shared_line_order(&state).is_empty());
             assert_eq!(
                 state.presence_memos.get(instance),
                 Some(&PresenceMemo {
@@ -13299,7 +12277,7 @@ mod tests {
         fx.store
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         assert_eq!(
-            present(&fx, &new, instance, t(4_600)),
+            present(&fx, &new, instance, t_epoch(4_600)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         let texts = surface.texts();
@@ -13334,17 +12312,17 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let first = announced("beta");
-        fx.announce(&first, t(2_000));
-        fx.trust_identity(&first.identity_hash, t(3_000));
+        fx.announce(&first, t_epoch(2_000));
+        fx.trust_identity(&first.identity_hash, t_epoch(3_000));
         let newcomer = announced("alpha");
         let instance = holder.name_hash.as_str();
-        let holder_row_gone = t(2_000) + PEER_TTL;
+        let holder_row_gone = t_epoch(2_000) + PEER_TTL;
 
         assert_eq!(
-            present(&fx, &first, instance, t(4_500)),
+            present(&fx, &first, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(surface.texts().len(), 1, "{:#?}", surface.texts());
@@ -13418,17 +12396,17 @@ mod tests {
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         fx.store.set_collision_protection(true);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let first = announced("beta");
-        fx.announce(&first, t(2_000));
-        fx.trust_identity(&first.identity_hash, t(3_000));
+        fx.announce(&first, t_epoch(2_000));
+        fx.trust_identity(&first.identity_hash, t_epoch(3_000));
         let newcomer = announced("alpha");
         let instance = holder.name_hash.as_str();
-        let holder_row_gone = t(2_000) + PEER_TTL;
+        let holder_row_gone = t_epoch(2_000) + PEER_TTL;
 
         assert_eq!(
-            present(&fx, &first, instance, t(4_500)),
+            present(&fx, &first, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(recording.texts().len(), 1, "{:#?}", recording.texts());
@@ -13457,8 +12435,8 @@ mod tests {
                 }),
                 "the memo stands and the dropped own line is not told"
             );
-            assert_eq!(state.presence_memo_order.len(), 1);
-            assert_eq!(state.presence_surfaced_order.len(), 1);
+            assert_eq!(memo_order(&state).len(), 1);
+            assert_eq!(shared_line_order(&state).len(), 1);
         }
         assert!(
             warn_snapshot().iter().any(|line| line.contains(
@@ -13515,8 +12493,8 @@ mod tests {
                 }),
                 "nothing is re-seeded"
             );
-            assert_eq!(state.presence_memo_order.len(), 1);
-            assert_eq!(state.presence_surfaced_order.len(), 1);
+            assert_eq!(memo_order(&state).len(), 1);
+            assert_eq!(shared_line_order(&state).len(), 1);
         }
         assert_eq!(
             present(&fx, &newcomer, instance, holder_row_gone + 3 * PEER_TTL),
@@ -13564,24 +12542,24 @@ mod tests {
             .attach_surface(Arc::downgrade(&gone) as Weak<dyn KnockSurface>);
         drop(gone);
         let old = announced("alpha");
-        fx.announce(&old, t(2_000));
-        fx.trust_identity(&old.identity_hash, t(3_000));
+        fx.announce(&old, t_epoch(2_000));
+        fx.trust_identity(&old.identity_hash, t_epoch(3_000));
         let new = announced("alpha");
-        fx.announce(&new, t(4_000));
-        fx.trust_identity(&new.identity_hash, t(5_000));
+        fx.announce(&new, t_epoch(4_000));
+        fx.trust_identity(&new.identity_hash, t_epoch(5_000));
         let before = fx.file_bytes().unwrap();
         let instance = new.name_hash.as_str();
-        let old_row_gone = t(2_000) + PEER_TTL;
+        let old_row_gone = t_epoch(2_000) + PEER_TTL;
 
         assert_eq!(
-            present(&fx, &new, instance, t(4_500)),
+            present(&fx, &new, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::IdentityChanged),
             "the live row refuses"
         );
         {
             let state = fx.store.inner.lock();
             assert!(state.presence_surfaced.is_empty());
-            assert!(state.presence_surfaced_order.is_empty());
+            assert!(shared_line_order(&state).is_empty());
             assert_eq!(
                 state.presence_memos.get(instance),
                 Some(&PresenceMemo {
@@ -13607,7 +12585,7 @@ mod tests {
         fx.store
             .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
         assert_eq!(
-            present(&fx, &new, instance, t(4_600)),
+            present(&fx, &new, instance, t_epoch(4_600)),
             verdict(Decision::Refuse, Rule::IdentityChanged)
         );
         assert_eq!(surface.texts().len(), 1, "{:#?}", surface.texts());
@@ -13633,25 +12611,29 @@ mod tests {
         fx.store
             .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
         let holder = announced("alpha");
-        fx.announce(&holder, t(2_000));
-        fx.trust_identity(&holder.identity_hash, t(3_000));
+        fx.announce(&holder, t_epoch(2_000));
+        fx.trust_identity(&holder.identity_hash, t_epoch(3_000));
         let first = announced("beta");
-        fx.announce(&first, t(2_000));
-        fx.trust_identity(&first.identity_hash, t(3_000));
+        fx.announce(&first, t_epoch(2_000));
+        fx.trust_identity(&first.identity_hash, t_epoch(3_000));
         let second = announced("gamma");
-        fx.announce(&second, t(2_000));
-        fx.trust_identity(&second.identity_hash, t(3_000));
+        fx.announce(&second, t_epoch(2_000));
+        fx.trust_identity(&second.identity_hash, t_epoch(3_000));
         let stranger = announced("alpha");
         let before = fx.file_bytes().unwrap();
         let instance = holder.name_hash.as_str();
 
         assert_eq!(
-            present(&fx, &stranger, instance, t(4_500)),
+            present(&fx, &stranger, instance, t_epoch(4_500)),
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
         assert_eq!(surface.texts().len(), 1, "{:#?}", surface.texts());
 
-        for (peer, at) in [(&first, t(4_600)), (&second, t(4_650)), (&first, t(4_690))] {
+        for (peer, at) in [
+            (&first, t_epoch(4_600)),
+            (&second, t_epoch(4_650)),
+            (&first, t_epoch(4_690)),
+        ] {
             assert_eq!(
                 present(&fx, peer, instance, at),
                 verdict(Decision::Allow, Rule::IdentityTrusted),
@@ -13671,7 +12653,7 @@ mod tests {
                 "{:#?}",
                 state.presence_memos
             );
-            assert!(state.presence_memo_order.is_empty());
+            assert!(memo_order(&state).is_empty());
             assert!(
                 state
                     .presence_surfaced
@@ -13728,7 +12710,7 @@ mod tests {
         fn naming_a_stranger_leaves_it_a_stranger() {
             let fx = Fixture::new("trust-people-stranger");
             let stranger = announced("alpha");
-            fx.announce(&stranger, t(1_000));
+            fx.announce(&stranger, t_epoch(1_000));
             let (id, dest) = (&stranger.identity_hash, &stranger.destination_hash);
 
             fx.store.set_person_alias(id, Some("Bea"), &[]).unwrap();
@@ -13778,9 +12760,9 @@ mod tests {
         fn revoke_and_block_keep_a_persons_names_and_forget_erases_them() {
             let fx = Fixture::new("trust-people-lifecycle");
             let peer = announced("alpha");
-            fx.announce(&peer, t(1_000));
+            fx.announce(&peer, t_epoch(1_000));
             let (id, dest) = (&peer.identity_hash, &peer.destination_hash);
-            trust_labelled(&fx, &peer, "laptop", t(1_000));
+            trust_labelled(&fx, &peer, "laptop", t_epoch(1_000));
             fx.store.set_person_alias(id, Some("Alex"), &[]).unwrap();
             let named = (Some("Alex".to_string()), Some("laptop".to_string()));
             let names =
@@ -13795,14 +12777,14 @@ mod tests {
             );
 
             fx.store
-                .trust_destination(&fx.mesh, dest, TrustOptions::default(), t(1_100))
+                .trust_destination(&fx.mesh, dest, TrustOptions::default(), t_epoch(1_100))
                 .unwrap();
             assert_eq!(
                 record(&fx.store, dest).label.as_deref(),
                 Some("laptop"),
                 "a re-trusted session is listed under the name it kept"
             );
-            fx.trust_identity(id, t(1_200));
+            fx.trust_identity(id, t_epoch(1_200));
             fx.store.untrust_identity(&fx.mesh, id, false).unwrap();
             assert_eq!(
                 names(&fx.store),
@@ -13811,7 +12793,7 @@ mod tests {
             );
 
             fx.store
-                .deny_destination(&fx.mesh, dest, None, t(1_300), false)
+                .deny_destination(&fx.mesh, dest, None, t_epoch(1_300), false)
                 .unwrap();
             assert_eq!(
                 names(&fx.store),
@@ -13820,7 +12802,7 @@ mod tests {
             );
 
             fx.store
-                .block_identity(&fx.mesh, id, None, t(1_400))
+                .block_identity(&fx.mesh, id, None, t_epoch(1_400))
                 .unwrap();
             assert_eq!(fx.store.identity_standing(id), IdentityStanding::Blocked);
             assert_eq!(
@@ -13871,9 +12853,9 @@ mod tests {
         fn a_trust_label_is_the_owners_alias_and_is_never_written_on_the_record() {
             let fx = Fixture::new("trust-people-label");
             let peer = announced("alpha");
-            fx.announce(&peer, t(1_000));
+            fx.announce(&peer, t_epoch(1_000));
             let (id, dest) = (&peer.identity_hash, &peer.destination_hash);
-            trust_labelled(&fx, &peer, "Bob desk", t(1_000));
+            trust_labelled(&fx, &peer, "Bob desk", t_epoch(1_000));
             fx.store
                 .trust_identity(
                     &fx.mesh,
@@ -13882,7 +12864,7 @@ mod tests {
                         label: Some("Bob".to_string()),
                         note: Some("met at the meetup".to_string()),
                     },
-                    t(1_000),
+                    t_epoch(1_000),
                 )
                 .unwrap();
 
@@ -13899,7 +12881,7 @@ mod tests {
             assert!(!text.contains("    label:"), "{text}");
             assert!(text.contains("\npeople:\n"), "{text}");
 
-            trust_labelled(&fx, &peer, " ", t(1_100));
+            trust_labelled(&fx, &peer, " ", t_epoch(1_100));
             assert_eq!(record(&fx.store, dest).label, None, "a blank label clears");
             assert_eq!(record(&fx.store, id).label.as_deref(), Some("Bob"));
         }
@@ -14297,7 +13279,7 @@ mod tests {
             install_log_collector();
             let fx = Fixture::new("trust-people-unlogged");
             let peer = announced("alpha");
-            fx.announce(&peer, t(1_000));
+            fx.announce(&peer, t_epoch(1_000));
             let (id, dest) = (&peer.identity_hash, &peer.destination_hash);
             let names = [
                 "Quilliam-pp1",
@@ -14306,7 +13288,7 @@ mod tests {
                 "Quilliam-pp4",
                 "Quilliam-pp5",
             ];
-            trust_labelled(&fx, &peer, names[0], t(1_000));
+            trust_labelled(&fx, &peer, names[0], t_epoch(1_000));
             fx.store.set_person_alias(id, Some(names[1]), &[]).unwrap();
             fx.store
                 .record_advertised(id, dest, Some(names[2]), Some(names[3]))

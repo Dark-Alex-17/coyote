@@ -1,8 +1,6 @@
 use crate::config::mesh_config::MeshBrief;
 use crate::config::todo::TodoList;
-use crate::mesh::card::{
-    OBJECTIVE_MAX_CHARS, STATE_IDLE, STATE_WORKING, StatusCard, TODO_GOAL_MAX_CHARS,
-};
+use crate::mesh::card::{OBJECTIVE_MAX_CHARS, StatusCard, TODO_GOAL_MAX_CHARS, state_label};
 use crate::mesh::snapshot::MeshSnapshot;
 use crate::mesh::{display_text, rfc3339_utc};
 
@@ -141,14 +139,8 @@ fn render_card(card: &StatusCard) -> Option<String> {
     if !card.caps.is_empty() {
         lines.push(format!("Caps: {}", card.caps.join(", ")));
     }
-    // These labels mirror the STATE_* codes in card.rs; a new code needs a label here.
-    let state = match card.state.code {
-        STATE_IDLE => Some("idle"),
-        STATE_WORKING => Some("working"),
-        _ => None,
-    };
-    if let Some(state) = state {
-        lines.push(format!("State: {state}"));
+    if let Some(label) = state_label(card.state.code) {
+        lines.push(format!("State: {label}"));
     }
     if let Some(repo) = &card.repo {
         match &repo.branch {
@@ -265,7 +257,9 @@ fn cap_chars(text: &str, max_chars: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_UNKNOWN};
+    use crate::mesh::card::{
+        CardRepo, CardState, CardTodo, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING,
+    };
     use std::time::{Duration, UNIX_EPOCH};
 
     fn now() -> SystemTime {
@@ -563,6 +557,34 @@ mod tests {
                 wide.text.contains("Todo: 4294967295/4294967295 done"),
                 "{}",
                 wide.text
+            );
+        }
+    }
+
+    #[test]
+    fn brief_names_only_the_idle_and_working_states() {
+        for (code, line) in [
+            (STATE_UNKNOWN, None),
+            (STATE_IDLE, Some("State: idle")),
+            (STATE_WORKING, Some("State: working")),
+            (7, None),
+        ] {
+            let card = StatusCard {
+                state: CardState {
+                    code,
+                    since_secs: None,
+                },
+                ..card()
+            };
+            let section = render_card(&card).unwrap();
+            let shown: Vec<&str> = section
+                .lines()
+                .filter(|shown| shown.starts_with("State:"))
+                .collect();
+            assert_eq!(
+                shown,
+                line.into_iter().collect::<Vec<_>>(),
+                "{code}: {section}"
             );
         }
     }

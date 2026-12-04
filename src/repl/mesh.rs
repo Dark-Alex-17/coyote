@@ -420,7 +420,7 @@ async fn run_verb(
             }
             Some(("name", rest)) => session_name(ctx, rest),
             Some((sub, _)) => bail!(
-                "Unknown .mesh command 'session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
+                "{UNKNOWN_COMMAND_LEAD}session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
             ),
         },
         ("", "help") => match rest {
@@ -485,8 +485,11 @@ fn unknown_command_error(group: &str, verb: &str) -> String {
     } else {
         format!("{group} {verb}")
     };
-    format!("Unknown .mesh command '{typed}'. Type `.mesh help` for the list.")
+    format!("{UNKNOWN_COMMAND_LEAD}{typed}{UNKNOWN_COMMAND_TAIL}")
 }
+
+pub(crate) const UNKNOWN_COMMAND_LEAD: &str = "Unknown .mesh command '";
+pub(crate) const UNKNOWN_COMMAND_TAIL: &str = "'. Type `.mesh help` for the list.";
 
 async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
@@ -671,14 +674,25 @@ async fn turn_off(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
 /// decision: with `mesh.enabled: true` in config.yaml the sessions entered after it
 /// would otherwise join again, so the line says it stays off.
 fn turn_off_line(already_off: bool, mesh_enabled_in_config: bool) -> String {
-    let state = if already_off { "already off" } else { "off" };
+    let state = if already_off {
+        OFF_LINE_ALREADY_OFF
+    } else {
+        OFF_LINE_OFF
+    };
     let stays_off = if mesh_enabled_in_config {
-        " (it stays off for the rest of this run)"
+        OFF_LINE_STAYS_OFF
     } else {
         ""
     };
-    format!("Mesh is {state} for this session{stays_off}; `.mesh on` joins again.")
+    format!("{OFF_LINE_LEAD}{state}{OFF_LINE_SCOPE}{stays_off}{OFF_LINE_TAIL}")
 }
+
+pub(crate) const OFF_LINE_LEAD: &str = "Mesh is ";
+pub(crate) const OFF_LINE_OFF: &str = "off";
+pub(crate) const OFF_LINE_ALREADY_OFF: &str = "already off";
+pub(crate) const OFF_LINE_SCOPE: &str = " for this session";
+pub(crate) const OFF_LINE_STAYS_OFF: &str = " (it stays off for the rest of this run)";
+pub(crate) const OFF_LINE_TAIL: &str = "; `.mesh on` joins again.";
 
 /// The one leave site behind every REPL path that exits a session: `.exit session`, and
 /// `.exit agent` while the agent holds one. The node's instance id belongs to the session
@@ -1237,7 +1251,7 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 .mesh
                 .set_objective_override(Some(objective.to_string()));
             out_text(&ctx.render_hints(&format!(
-                "Objective set to \"{objective}\" for this session; sessions that ask see it in your status card; unless brief mode is off, your envoy also answers from it. `.mesh status clear` removes it."
+                "{OBJECTIVE_SET_LEAD}{objective}{OBJECTIVE_SET_TAIL}"
             )));
         }
         StatusArg::Clear => {
@@ -1248,6 +1262,9 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) const OBJECTIVE_SET_LEAD: &str = "Objective set to \"";
+pub(crate) const OBJECTIVE_SET_TAIL: &str = "\" for this session; sessions that ask see it in your status card; unless brief mode is off, your envoy also answers from it. `.mesh status clear` removes it.";
 
 /// Only a single unquoted word names a peer; anything `classify_status` reads as this
 /// node's own status prints the usage.
@@ -1285,7 +1302,7 @@ async fn peer_status(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {STATUS_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&peer), SystemTime::now())
             );
@@ -1298,7 +1315,7 @@ async fn peer_status(
     };
     out_text(
         &NoticeText::from_template(
-            "Asking {who}{hash} for its status card; Ctrl-C cancels...",
+            STATUS_PROGRESS_TEMPLATE,
             &[("hash", &hash_after(&who, &destination))],
             &[("who", who.as_str())],
         )
@@ -1326,6 +1343,12 @@ async fn peer_status(
     Ok(())
 }
 
+pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
+    "Asking {who}{hash} for its status card; Ctrl-C cancels...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh people status` finds
+/// no route.
+pub(crate) const STATUS_UNREACHABLE_TAIL: &str = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
+
 fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     match classify_brief(rest) {
         BriefArg::Show => {
@@ -1337,11 +1360,9 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
                     brief.render_for_human()
                 ),
                 None if mode == MeshBrief::Off => format!(
-                    "brief mode: {mode}\nNo brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on."
+                    "brief mode: {mode}\n{BRIEF_OFF_BARE}"
                 ),
-                None => format!(
-                    "brief mode: {mode}\nNo brief is assembled yet: it is built at the first turn boundary after the mesh is on."
-                ),
+                None => format!("brief mode: {mode}\n{BRIEF_NOT_YET}"),
             };
             out_text(&ctx.render_hints(&text));
         }
@@ -1350,17 +1371,15 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
             // Under off the bare verb shows no sections, so the next command is the mode
             // that will carry the note, not `.mesh envoy brief`.
             let line = if ctx.app.config.mesh.brief != MeshBrief::Off {
-                "Note set; your envoy includes it the next time it answers another session (with the card and, in auto mode, the digest). Run `.mesh envoy brief` to see what your envoy answers from."
+                NOTE_SET_LINE
             } else {
-                "Note set, but brief mode is off, so your envoy does not include it until `.mesh envoy brief auto` or `.mesh envoy brief manual`; then it goes with the card (and, in auto mode, the digest)."
+                NOTE_HELD_LINE
             };
             out_text(&ctx.render_hints(line));
         }
         BriefArg::NoteClear => {
             ctx.app.mesh.set_user_brief(None);
-            out_text(&ctx.render_hints(
-                "Note cleared; your envoy answers other sessions without it from now on. `.mesh envoy brief note \"text\"` sets a new one.",
-            ));
+            out_text(&ctx.render_hints(NOTE_CLEARED_LINE));
         }
         BriefArg::Mode(mode) => {
             ctx.set_mesh_brief_for_session(mode);
@@ -1377,21 +1396,26 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const BRIEF_OFF_BARE: &str = "No brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on.";
+pub(crate) const BRIEF_NOT_YET: &str =
+    "No brief is assembled yet: it is built at the first turn boundary after the mesh is on.";
+pub(crate) const NOTE_SET_LINE: &str = "Note set; your envoy includes it the next time it answers another session (with the card and, in auto mode, the digest). Run `.mesh envoy brief` to see what your envoy answers from.";
+pub(crate) const NOTE_HELD_LINE: &str = "Note set, but brief mode is off, so your envoy does not include it until `.mesh envoy brief auto` or `.mesh envoy brief manual`; then it goes with the card (and, in auto mode, the digest).";
+pub(crate) const NOTE_CLEARED_LINE: &str = "Note cleared; your envoy answers other sessions without it from now on. `.mesh envoy brief note \"text\"` sets a new one.";
+
 /// The confirmation for `.mesh envoy brief auto|manual|off`: what the envoy answers peers from
 /// under the new mode, and the command that shows or reverses it.
 fn brief_mode_line(mode: MeshBrief) -> &'static str {
     match mode {
-        MeshBrief::Auto => {
-            "Brief mode is auto for this session: your envoy answers other sessions from the status card, the session digest, your note and the todo list (the digest is model-written, so it spends tokens). config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections."
-        }
-        MeshBrief::Manual => {
-            "Brief mode is manual for this session: your envoy answers other sessions from the status card, your note and the todo list; no model spend. config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections."
-        }
-        MeshBrief::Off => {
-            "Brief mode is off for this session: no brief is assembled, so your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. config.yaml is not changed; the change applies at the next turn boundary. .mesh envoy brief auto or .mesh envoy brief manual turns the brief back on."
-        }
+        MeshBrief::Auto => BRIEF_MODE_AUTO_LINE,
+        MeshBrief::Manual => BRIEF_MODE_MANUAL_LINE,
+        MeshBrief::Off => BRIEF_MODE_OFF_LINE,
     }
 }
+
+pub(crate) const BRIEF_MODE_AUTO_LINE: &str = "Brief mode is auto for this session: your envoy answers other sessions from the status card, the session digest, your note and the todo list (the digest is model-written, so it spends tokens). config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections.";
+pub(crate) const BRIEF_MODE_MANUAL_LINE: &str = "Brief mode is manual for this session: your envoy answers other sessions from the status card, your note and the todo list; no model spend. config.yaml is not changed; the change applies at the next turn boundary. Run .mesh envoy brief to see the sections.";
+pub(crate) const BRIEF_MODE_OFF_LINE: &str = "Brief mode is off for this session: no brief is assembled, so your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. config.yaml is not changed; the change applies at the next turn boundary. .mesh envoy brief auto or .mesh envoy brief manual turns the brief back on.";
 
 /// One label per section the brief is assembled from, present or not, so the user sees
 /// what the envoy answers from and what `.mesh envoy brief note` would add. `mode` is the
@@ -1399,27 +1423,44 @@ fn brief_mode_line(mode: MeshBrief) -> &'static str {
 fn brief_sections(brief: &Brief, mode: MeshBrief) -> String {
     let has = |source| brief.sources.contains(&source);
     let card = if has(BriefSource::Card) {
-        "card"
+        BRIEF_CARD_LABEL
     } else {
-        "card (empty)"
+        BRIEF_CARD_EMPTY_LABEL
     };
     let digest = match brief.digest_generated_at {
-        Some(generated_at) => format!("digest (as of {})", rfc3339_utc(generated_at)),
-        _ if mode == MeshBrief::Auto => "digest (none yet)".to_string(),
-        _ => format!("digest (not used in {mode} mode)"),
+        Some(generated_at) => format!(
+            "{BRIEF_DIGEST_AS_OF_LEAD}{}{BRIEF_DIGEST_AS_OF_TAIL}",
+            rfc3339_utc(generated_at)
+        ),
+        _ if mode == MeshBrief::Auto => BRIEF_DIGEST_NONE_YET_LABEL.to_string(),
+        _ => format!("{BRIEF_DIGEST_UNUSED_LEAD}{mode}{BRIEF_DIGEST_UNUSED_TAIL}"),
     };
     let note = if has(BriefSource::UserBrief) {
-        "your note"
+        BRIEF_NOTE_LABEL
     } else {
-        "your note (none; .mesh envoy brief note \"text\" sets it)"
+        BRIEF_NOTE_NONE_LABEL
     };
     let todo = if has(BriefSource::Todo) {
-        "todo"
+        BRIEF_TODO_LABEL
     } else {
-        "todo (empty)"
+        BRIEF_TODO_EMPTY_LABEL
     };
-    [card, &digest, note, todo].join(" . ")
+    [card, &digest, note, todo].join(BRIEF_SECTION_SEPARATOR)
 }
+
+pub(crate) const BRIEF_CARD_LABEL: &str = "card";
+pub(crate) const BRIEF_CARD_EMPTY_LABEL: &str = "card (empty)";
+pub(crate) const BRIEF_DIGEST_AS_OF_LEAD: &str = "digest (as of ";
+pub(crate) const BRIEF_DIGEST_AS_OF_TAIL: &str = ")";
+pub(crate) const BRIEF_DIGEST_NONE_YET_LABEL: &str = "digest (none yet)";
+pub(crate) const BRIEF_DIGEST_UNUSED_LEAD: &str = "digest (not used in ";
+pub(crate) const BRIEF_DIGEST_UNUSED_TAIL: &str = " mode)";
+pub(crate) const BRIEF_NOTE_LABEL: &str = "your note";
+pub(crate) const BRIEF_NOTE_NONE_LABEL: &str =
+    "your note (none; .mesh envoy brief note \"text\" sets it)";
+pub(crate) const BRIEF_TODO_LABEL: &str = "todo";
+pub(crate) const BRIEF_TODO_EMPTY_LABEL: &str = "todo (empty)";
+pub(crate) const BRIEF_SECTION_SEPARATOR: &str = " . ";
 
 fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
@@ -1508,29 +1549,29 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
     let inbox = ctx.app.mesh.peer_inbox();
     let view = inbox.human_view();
     if view.shown == 0 {
-        out_text("Inbox is empty; nothing to clear.");
+        out_text(INBOX_NOTHING_TO_CLEAR);
         return Ok(());
     }
     let messages = plural(view.shown, "message", "messages");
-    let mut question = format!("Clear {messages} from your inbox?");
+    let mut question = format!("{INBOX_CLEAR_LEAD}{messages}{INBOX_CLEAR_TAIL}");
     if view.unseen > 0 {
         let which = match (view.unseen, view.shown) {
             (1, 1) => "it".to_string(),
             (unseen, shown) if unseen == shown => "them".to_string(),
             (unseen, _) => format!("{unseen} of them"),
         };
-        question.push_str(&format!(" You have not seen {which} yet."));
+        question.push_str(&format!("{INBOX_UNSEEN_LEAD}{which}{INBOX_UNSEEN_TAIL}"));
     }
     if view.unread_by_model > 0 {
         question.push_str(&format!(" {}", kept_for_model_text(view.unread_by_model)));
     }
-    question.push_str(" This cannot be undone.");
+    question.push_str(INBOX_CLEAR_UNDONE);
     if !confirm_or_flag(&question, "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
     let kept = inbox.clear_for_human(&view);
-    let mut done = format!("Cleared {messages} from your inbox.");
+    let mut done = format!("{INBOX_CLEARED_LEAD}{messages}{INBOX_CLEARED_TAIL}");
     if kept > 0 {
         done.push_str(&format!(" {}", kept_for_model_text(kept)));
     }
@@ -1538,16 +1579,27 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const INBOX_NOTHING_TO_CLEAR: &str = "Inbox is empty; nothing to clear.";
+pub(crate) const INBOX_CLEAR_LEAD: &str = "Clear ";
+pub(crate) const INBOX_CLEAR_TAIL: &str = " from your inbox?";
+pub(crate) const INBOX_UNSEEN_LEAD: &str = " You have not seen ";
+pub(crate) const INBOX_UNSEEN_TAIL: &str = " yet.";
+pub(crate) const INBOX_CLEAR_UNDONE: &str = " This cannot be undone.";
+pub(crate) const INBOX_CLEARED_LEAD: &str = "Cleared ";
+pub(crate) const INBOX_CLEARED_TAIL: &str = " from your inbox.";
+
 fn kept_for_model_text(count: usize) -> String {
     if count == 1 {
-        "The model has not read 1 message yet; it stays for the model, out of your view."
-            .to_string()
+        KEPT_FOR_MODEL_ONE.to_string()
     } else {
         format!(
             "The model has not read {count} messages yet; they stay for the model, out of your view."
         )
     }
 }
+
+pub(crate) const KEPT_FOR_MODEL_ONE: &str =
+    "The model has not read 1 message yet; it stays for the model, out of your view.";
 
 /// How many staged paths a `--purge-files --dry-run` lists before counting the rest.
 const PURGE_PREVIEW_LINES: usize = 20;
@@ -2269,9 +2321,9 @@ async fn dismiss_one(ctx: &RequestContext, id: &str, silent: bool) -> Result<()>
 /// they stand, since a peer chose them.
 fn dismissed_line(id: &str, name: &str, silent: bool) -> NoticeText {
     let template = if silent {
-        "Dismissed {id} without telling {name}. .mesh envoy questions shows what is still open."
+        DISMISSED_SILENT_TEMPLATE
     } else {
-        "Dismissed {id}; {name} hears that {declined}. .mesh envoy questions shows what is still open."
+        DISMISSED_TOLD_TEMPLATE
     };
     NoticeText::from_template(
         template,
@@ -2279,6 +2331,11 @@ fn dismissed_line(id: &str, name: &str, silent: bool) -> NoticeText {
         &[("id", short(id)), ("name", name)],
     )
 }
+
+pub(crate) const DISMISSED_SILENT_TEMPLATE: &str =
+    "Dismissed {id} without telling {name}. .mesh envoy questions shows what is still open.";
+pub(crate) const DISMISSED_TOLD_TEMPLATE: &str =
+    "Dismissed {id}; {name} hears that {declined}. .mesh envoy questions shows what is still open.";
 
 /// Every open escalated question is listed first, one row each, so the person sees what
 /// goes before confirming; a send that fails or a hold the envoy has on the question
@@ -2313,7 +2370,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         .map(|record| {
             let asked = match parse_rfc3339(&record.received_at) {
                 Some(when) => age_text(now, when),
-                None => "at an unknown time".to_string(),
+                None => PENDING_UNKNOWN_AGE.to_string(),
             };
             dismiss_all_row(
                 &record.id,
@@ -2334,9 +2391,9 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     let count = questions.len();
     let open_questions = plural(count, "open question", "open questions");
     let question = if silent {
-        format!("Dismiss {open_questions} without telling the askers?")
+        format!("{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_SILENT_TAIL}")
     } else {
-        format!("Dismiss {open_questions}? Each asker hears that {HUMAN_DECLINED}.")
+        format!("{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_TOLD_TAIL}{HUMAN_DECLINED}.")
     };
     if !confirm_or_flag(&question, "--yes", yes)? {
         out_path_text(&NoticeText::from(NOTHING_CHANGED).render(live_prefix()));
@@ -2345,7 +2402,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     if !silent {
         out_path_text(
             &NoticeText::from(format!(
-                "Telling {} that you declined over the mesh...",
+                "{DECLINING_LEAD}{}{DECLINING_TAIL}",
                 plural(count, "asker", "askers")
             ))
             .render(live_prefix()),
@@ -2374,6 +2431,10 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     out_path_text(&dismiss_all_summary(dismissed, &held, &stayed, silent).render(live_prefix()));
     Ok(())
 }
+
+pub(crate) const DISMISS_ALL_LEAD: &str = "Dismiss ";
+pub(crate) const DISMISS_ALL_SILENT_TAIL: &str = " without telling the askers?";
+pub(crate) const DISMISS_ALL_TOLD_TAIL: &str = "? Each asker hears that ";
 
 /// One question `--all` lists before it asks, carrying the full id `.mesh envoy dismiss <id>`
 /// takes. The id and the asker's name are quoted as they stand, since a peer chose them.
@@ -2937,9 +2998,11 @@ fn message_send_failure(
 
 #[cfg(test)]
 mod peer_side_refusal_tests {
+    use super::verb_error_text::shown_as;
     use super::*;
     use crate::mesh::request::{NoAnswer, RemoteRefusal};
-    use crate::render::{MeshVerbError, command_error_text};
+
+    const FETCH_FAILED: &str = "`.mesh files fetch` failed";
 
     /// A fetch whose answer the link dropped under names what was cut off and from whom,
     /// says nothing was kept and gives the retry with the session as typed; the
@@ -2972,7 +3035,7 @@ mod peer_side_refusal_tests {
     #[test]
     fn a_fetch_the_link_dropped_under_keeps_the_typed_path_under_slash() {
         let err = fetch_link_dropped_failure("Maki / m (51515151)", "m", ".session", ".session");
-        let slash = command_error_text(&MeshVerbError::wrap(err), CommandPrefix::Slash);
+        let slash = shown_as(err, None, CommandPrefix::Slash);
         assert_eq!(
             slash,
             "Error: The transfer of `.session` from Maki / m (51515151) stopped partway: the link to that session dropped. Nothing was kept; run /mesh files fetch m .session again once /mesh people list shows it reachable."
@@ -3189,13 +3252,6 @@ mod peer_side_refusal_tests {
         );
     }
 
-    fn shown_as(err: anyhow::Error, prefix: CommandPrefix) -> String {
-        command_error_text(
-            &MeshVerbError::wrap(err.context("`.mesh files fetch` failed")),
-            prefix,
-        )
-    }
-
     fn refusal() -> RemoteRefusal {
         RemoteRefusal::new(&"ab".repeat(16), Some(".session"), "cd".repeat(16))
     }
@@ -3229,10 +3285,14 @@ mod peer_side_refusal_tests {
         ];
         for (quoted, today) in cases {
             assert_eq!(
-                shown_as(quoted(), CommandPrefix::Dot),
-                shown_as(anyhow!(today.clone()), CommandPrefix::Dot)
+                shown_as(quoted(), Some(FETCH_FAILED), CommandPrefix::Dot),
+                shown_as(
+                    anyhow!(today.clone()),
+                    Some(FETCH_FAILED),
+                    CommandPrefix::Dot
+                )
             );
-            let slash = shown_as(quoted(), CommandPrefix::Slash);
+            let slash = shown_as(quoted(), Some(FETCH_FAILED), CommandPrefix::Slash);
             assert!(
                 slash.starts_with("Error: `/mesh files fetch` failed"),
                 "{slash}"
@@ -3269,12 +3329,18 @@ mod peer_side_refusal_tests {
                     &"ab".repeat(16),
                     "abababab"
                 ),
+                Some(FETCH_FAILED),
                 CommandPrefix::Dot
             ),
-            shown_as(anyhow!(named.clone()), CommandPrefix::Dot)
+            shown_as(
+                anyhow!(named.clone()),
+                Some(FETCH_FAILED),
+                CommandPrefix::Dot
+            )
         );
         let slash = shown_as(
             quoted_access_failure(err, &"ab".repeat(16), "abababab"),
+            Some(FETCH_FAILED),
             CommandPrefix::Slash,
         );
         assert!(
@@ -3303,6 +3369,7 @@ mod peer_side_refusal_tests {
             NoAnswer::new(&destination, "ab".repeat(16)).named(Some("01a53635 / 5d5d5d5d"));
         let slash = shown_as(
             quoted_send_failure(SendError::NoAnswer(no_answer).into(), "Alice / notes"),
+            Some(FETCH_FAILED),
             CommandPrefix::Slash,
         );
 
@@ -3352,7 +3419,7 @@ async fn heard_or_asked(
         bail!(refusal);
     }
     out_text(&format!(
-        "Asking the mesh for {}'s announce; Ctrl-C cancels...",
+        "{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}",
         short(destination)
     ));
     result_follows();
@@ -3370,6 +3437,9 @@ async fn heard_or_asked(
         }
     }
 }
+
+pub(crate) const ANNOUNCE_WAIT_LEAD: &str = "Asking the mesh for ";
+pub(crate) const ANNOUNCE_WAIT_TAIL: &str = "'s announce; Ctrl-C cancels...";
 
 /// Why a verb that links to one session has no route to link over.
 enum Unrouted {
@@ -3418,11 +3488,15 @@ async fn route_to(
 
 fn route_request_line(destination: &str) -> String {
     format!(
-        "No route to {} yet; asking the network for one (up to {} s); Ctrl-C cancels...",
+        "{ROUTE_LINE_LEAD}{}{ROUTE_LINE_WAIT}{}{ROUTE_LINE_TAIL}",
         short(destination),
         PATH_REQUEST_TIMEOUT.as_secs()
     )
 }
+
+pub(crate) const ROUTE_LINE_LEAD: &str = "No route to ";
+pub(crate) const ROUTE_LINE_WAIT: &str = " yet; asking the network for one (up to ";
+pub(crate) const ROUTE_LINE_TAIL: &str = " s); Ctrl-C cancels...";
 
 #[derive(Debug)]
 struct AttachArgs {
@@ -3869,11 +3943,9 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     };
     let rounds = targets.len();
     if rounds == 1 {
-        out_text("Asking the nearest propagation node for held messages; Ctrl-C cancels...");
+        out_text(SYNC_PROGRESS_LINE);
     } else {
-        out_text(&format!(
-            "Asking each of your {rounds} configured propagation nodes for held messages; Ctrl-C cancels..."
-        ));
+        out_text(&format!("{SYNC_EACH_LEAD}{rounds}{SYNC_EACH_TAIL}"));
     }
     result_follows();
     let mut failed = 0;
@@ -3909,6 +3981,12 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     }
     Ok(())
 }
+
+pub(crate) const SYNC_PROGRESS_LINE: &str =
+    "Asking the nearest propagation node for held messages; Ctrl-C cancels...";
+pub(crate) const SYNC_EACH_LEAD: &str = "Asking each of your ";
+pub(crate) const SYNC_EACH_TAIL: &str =
+    " configured propagation nodes for held messages; Ctrl-C cancels...";
 
 /// What `.mesh messaging sync` prints for a fetch that ended: the report, or a notice for a fetch
 /// already running here or in another process. Every other failure, a propagation node
@@ -3978,7 +4056,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+                "{}{} {KNOCK_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&peer), SystemTime::now())
             );
@@ -3991,9 +4069,9 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     };
     out_path_text(
         &NoticeText::default()
-            .frame("Asking ")
+            .frame(ASKING_LEAD)
             .peer(name.as_str())
-            .frame(" to trust you; Ctrl-C cancels...")
+            .frame(KNOCK_PROGRESS_TAIL)
             .render(live_prefix()),
     );
     result_follows();
@@ -4010,6 +4088,13 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     }
     Ok(())
 }
+
+/// Opens the progress line of `.mesh access ask` and of `.mesh files request`.
+pub(crate) const ASKING_LEAD: &str = "Asking ";
+pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh access ask` finds no
+/// route.
+pub(crate) const KNOCK_UNREACHABLE_TAIL: &str = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.";
 
 /// The line `.mesh access ask` shows before it asks to send, naming the session as
 /// `.mesh messaging send` does. The name and the intro the human typed are quoted as they
@@ -4028,8 +4113,12 @@ fn knock_confirmation(name: &str, destination: &str, trust: &str, intro: &str) -
             short(destination)
         ))
         .then(intro_label)
-        .frame("; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.")
+        .frame(format!(
+            "; if the session is unreachable the request is held on a propagation node. {KNOCK_PREVIEW_FIRST_CONTACT}"
+        ))
 }
+
+pub(crate) const KNOCK_PREVIEW_FIRST_CONTACT: &str = "Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.";
 
 /// The line `.mesh access ask` ends with for a request that was delivered somewhere. A
 /// link that came up and drew no reply is the mark of a session whose owner does not know
@@ -4043,19 +4132,21 @@ fn knock_report(who: &str, outcome: &KnockOutcome) -> NoticeText {
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             fallback: Some(KnockFallback::Unanswered),
-        } => format!(
-            "; no answer over the link, so a propagation node holds the request until the session fetches it. {KNOCK_IS_NOT_FIRST_CONTACT}"
-        ),
+        } => format!("{KNOCK_STORED_AFTER_SILENCE}{KNOCK_IS_NOT_FIRST_CONTACT}"),
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             ..
         } => " via store-and-forward; a propagation node holds the request until the session fetches it.".to_string(),
     };
     NoticeText::default()
-        .frame("Asked ")
+        .frame(KNOCK_REPORT_LEAD)
         .peer(who)
-        .frame(format!(" to trust you{tail}"))
+        .frame(format!("{KNOCK_REPORT_TRUST}{tail}"))
 }
+
+pub(crate) const KNOCK_REPORT_LEAD: &str = "Asked ";
+pub(crate) const KNOCK_REPORT_TRUST: &str = " to trust you";
+pub(crate) const KNOCK_STORED_AFTER_SILENCE: &str = "; no answer over the link, so a propagation node holds the request until the session fetches it. ";
 
 /// The rule a request to a session you do not trust is refused by, naming the command
 /// that trusts it. A blocked user outranks a trust record for their session, so they have
@@ -4116,9 +4207,7 @@ async fn request(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let valid = match validate_access(&id, args.paths, reason) {
         Ok(valid) => valid,
-        Err("a path is not a wire path") => bail!(
-            "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it."
-        ),
+        Err("a path is not a wire path") => bail!(REQUEST_NOT_A_WIRE_PATH),
         Err(rule) => bail!(AccessError::Invalid(rule).to_string()),
     };
     let question = format!(
@@ -4133,6 +4222,8 @@ async fn request(
     }
     send_request(ctx, abort_signal, &runtime, &destination, &valid, reason).await
 }
+
+pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
 
 /// Links to the peer and sends the access request; prints the outcome.
 async fn send_request(
@@ -4149,7 +4240,7 @@ async fn send_request(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.",
+                "{}{} {REQUEST_UNREACHABLE_TAIL}",
                 unreachable_head(destination),
                 left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now())
             );
@@ -4166,7 +4257,7 @@ async fn send_request(
     let d8 = short(destination);
     out_path_text(
         &NoticeText::from(format!(
-            "Asking {} for {} path(s); Ctrl-C cancels...",
+            "{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
             short(destination),
             valid.paths.len()
         ))
@@ -4221,6 +4312,11 @@ async fn send_request(
     }
     Ok(())
 }
+
+pub(crate) const REQUEST_PROGRESS_FOR: &str = " for ";
+pub(crate) const REQUEST_PROGRESS_TAIL: &str = " path(s); Ctrl-C cancels...";
+pub(crate) const REQUEST_UNREACHABLE_TAIL: &str =
+    "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.";
 
 /// The line `.mesh files request` ends with. A grant names a path, so the line is printed
 /// byte for byte and its hints are rendered in `prefix` here.
@@ -4355,7 +4451,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         return Err(QuotingError::wrap(
             not_shared_refusal(&named, peer, &shown, &args.path, &reason).then(
                 NoticeText::from_template(
-                    " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.",
+                    FETCH_ANSWERED_LOCALLY_TEMPLATE,
                     &[],
                     &[("peer", &named)],
                 ),
@@ -4366,7 +4462,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {FETCH_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&record), SystemTime::now())
             );
@@ -4382,7 +4478,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         }
     };
     out_path_text(&format!(
-        "Fetching `{shown}` from {named} over the mesh (up to {} s)...",
+        "{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}",
         FILE_FETCH_REQUEST_TIMEOUT.as_secs()
     ));
     result_follows();
@@ -4460,6 +4556,17 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     Ok(())
 }
 
+pub(crate) const FETCH_PROGRESS_LEAD: &str = "Fetching `";
+pub(crate) const FETCH_PROGRESS_FROM: &str = "` from ";
+pub(crate) const FETCH_PROGRESS_WAIT: &str = " over the mesh (up to ";
+pub(crate) const FETCH_PROGRESS_TAIL: &str = " s)...";
+/// Follows `unreachable_head` and the left-the-mesh hint when `.mesh files fetch` finds no
+/// route.
+pub(crate) const FETCH_UNREACHABLE_TAIL: &str = "A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
+/// Follows the not-shared refusal of a spent attachment `.mesh files fetch` answers
+/// without asking the session.
+pub(crate) const FETCH_ANSWERED_LOCALLY_TEMPLATE: &str = " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.";
+
 /// The fetched path is quoted as it stands in each fetch refusal, since a `.vault` is a
 /// file name there and not a command.
 fn invalid_path_refusal(peer: &str, shown: &str, rule: &str) -> anyhow::Error {
@@ -4488,11 +4595,13 @@ fn fetch_link_dropped_failure(
 
 fn too_large_refusal(named: &str, shown: &str, limit: u64) -> anyhow::Error {
     QuotingError::wrap(NoticeText::from_template(
-        "{named} serves files of at most {limit} bytes and `{shown}` is larger. Ask the user of {named} for a smaller copy, or for the file another way.",
+        TOO_LARGE_REFUSAL_TEMPLATE,
         &[("limit", &limit.to_string())],
         &[("named", named), ("shown", shown)],
     ))
 }
+
+pub(crate) const TOO_LARGE_REFUSAL_TEMPLATE: &str = "{named} serves files of at most {limit} bytes and `{shown}` is larger. Ask the user of {named} for a smaller copy, or for the file another way.";
 
 /// `named` is the session's `<user> / <session> (<dest8>)` name, quoted as peer text;
 /// the command names it by `peer`, its short hash.
@@ -4512,12 +4621,8 @@ fn undelivered_refusal(
 
 #[cfg(test)]
 mod fetch_path_refusal_tests {
+    use super::verb_error_text::shown_as;
     use super::*;
-    use crate::render::{MeshVerbError, command_error_text};
-
-    fn shown_as(err: anyhow::Error, prefix: CommandPrefix) -> String {
-        command_error_text(&MeshVerbError::wrap(err), prefix)
-    }
 
     /// Each refusal for the path `.vault/key` from the session `Ann / laptop (1a2b3c4d)`,
     /// with its dot text.
@@ -4556,14 +4661,17 @@ mod fetch_path_refusal_tests {
     #[test]
     fn under_dot_each_fetch_refusal_reads_as_it_did() {
         for (err, dot) in refusals() {
-            assert_eq!(shown_as(err, CommandPrefix::Dot), format!("Error: {dot}"));
+            assert_eq!(
+                shown_as(err, None, CommandPrefix::Dot),
+                format!("Error: {dot}")
+            );
         }
     }
 
     #[test]
     fn under_slash_each_fetch_refusal_keeps_the_path_and_slashes_its_hints() {
         for (err, dot) in refusals() {
-            let slash = shown_as(err, CommandPrefix::Slash);
+            let slash = shown_as(err, None, CommandPrefix::Slash);
             assert_eq!(slash, format!("Error: {}", dot.replace(".mesh ", "/mesh ")));
             assert!(slash.contains("`.vault/key`"), "{slash}");
         }
@@ -5013,17 +5121,17 @@ fn render_sync(report: &FetchReport) -> String {
         if left > 0 {
             let processed = report.listed.saturating_sub(left);
             let processed = if processed > 0 {
-                format!("{processed} already processed, ")
+                format!("{processed}{QUIET_SYNC_PROCESSED}")
             } else {
                 String::new()
             };
             return format!(
-                "Nothing new held for you at propagation node {node}: {} listed, {processed}{left} {LEFT_FOR_ANOTHER_SESSION}.",
+                "{QUIET_SYNC_LEAD}{node}: {}{QUIET_SYNC_LISTED}{processed}{left} {LEFT_FOR_ANOTHER_SESSION}.",
                 report.listed
             );
         }
         return format!(
-            "Nothing new held for you at propagation node {node}: {} listed, all already processed.",
+            "{QUIET_SYNC_LEAD}{node}: {}{QUIET_SYNC_LISTED}{QUIET_SYNC_ALL_PROCESSED}",
             report.listed
         );
     }
@@ -5042,7 +5150,7 @@ fn render_sync(report: &FetchReport) -> String {
         return line;
     }
     if report.received == 0 {
-        return format!("Nothing held for you at propagation node {node}.");
+        return format!("{NOTHING_HELD_LEAD}{node}.");
     }
     let presence = if report.presence > 0 {
         format!(", {} presence", report.presence)
@@ -5071,6 +5179,12 @@ fn render_sync(report: &FetchReport) -> String {
     }
     format!("{line}\n{}", help_pointer("messaging", "the sync counts"))
 }
+
+pub(crate) const QUIET_SYNC_LEAD: &str = "Nothing new held for you at propagation node ";
+pub(crate) const QUIET_SYNC_LISTED: &str = " listed, ";
+pub(crate) const QUIET_SYNC_PROCESSED: &str = " already processed, ";
+pub(crate) const QUIET_SYNC_ALL_PROCESSED: &str = "all already processed.";
+pub(crate) const NOTHING_HELD_LEAD: &str = "Nothing held for you at propagation node ";
 
 #[cfg(test)]
 mod sync_ask_line_tests {
@@ -5468,7 +5582,7 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let namer = trust_namer(ctx, &store);
             let who = namer.who(Some(&preview.identity), &destination);
             out_text(&format!(
-                "This revokes {who}: it can no longer message you, ask your envoy or fetch your files; {} stays known, so they can ask again and you will see the request. {}",
+                "{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}",
                 who.user,
                 untrusted_tail(&destination, preview.deny_stays)
             ));
@@ -5517,6 +5631,12 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const REVOKES_LEAD: &str = "This revokes ";
+pub(crate) const REVOKES_MIDDLE: &str =
+    ": it can no longer message you, ask your envoy or fetch your files; ";
+pub(crate) const REVOKES_TAIL: &str =
+    " stays known, so they can ask again and you will see the request. ";
+
 /// How a revoked session is treated from now on: a block that stands keeps its requests
 /// to be trusted out too, so the remedy is named in place of the request.
 fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
@@ -5525,9 +5645,12 @@ fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
             "It stays blocked, so its requests to be trusted are ignored; .mesh access unblock session {destination} lifts that."
         )
     } else {
-        "A request from it to be trusted is listed by .mesh access requests again.".to_string()
+        UNTRUSTED_REQUEST_LISTED.to_string()
     }
 }
+
+pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
+    "A request from it to be trusted is listed by .mesh access requests again.";
 
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
@@ -5663,7 +5786,7 @@ fn envoy_memory_sweep_line(
     let sentence = match after {
         Some(Ok(RememberedOf { threads: 0, .. })) | None => match before {
             Some(Ok(remembered)) if remembered.threads > 0 => Some(format!(
-                "Forgot the {} remembered of it.",
+                "{FORGOT_MEMORY_LEAD}{}{FORGOT_MEMORY_TAIL}",
                 plural(
                     remembered.threads,
                     "envoy conversation",
@@ -5691,6 +5814,9 @@ fn envoy_memory_sweep_line(
         (Some(sentence), Some(stores)) => Some(format!("{sentence} {stores}.")),
     }
 }
+
+pub(crate) const FORGOT_MEMORY_LEAD: &str = "Forgot the ";
+pub(crate) const FORGOT_MEMORY_TAIL: &str = " remembered of it.";
 
 /// What a revocation's disclosure says of the envoy memory stores whose index cannot be
 /// read: they may hold more of the identity, and only `.mesh envoy memory forget all` reaches
@@ -5755,9 +5881,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         None => false,
     };
     if preview.is_empty() && knocks == 0 && claims == 0 && !remembered {
-        bail!(
-            "{user} is a stranger already: no trust, block, request to be trusted, name, remembered attachment or envoy memory is recorded for them, so there is nothing to forget. .mesh envoy memory forget {identity} --dry-run lists what the envoy memory on disk holds of them."
-        );
+        bail!("{user}{STRANGER_ALREADY_LEAD}{identity}{STRANGER_ALREADY_TAIL}");
     }
     let expected = format!("forget-{}", short(&identity));
     if let Some(token) = &confirm
@@ -5814,12 +5938,8 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         }
         if claims > 0 {
             lines.push(format!(
-                "  {} from their sessions",
-                plural(
-                    claims,
-                    "remembered attachment, grant or access request",
-                    "remembered attachments, grants and access requests"
-                )
+                "  {}{FORGET_CLAIMS_TAIL}",
+                plural(claims, FORGET_CLAIMS_ONE, FORGET_CLAIMS_MANY)
             ));
         }
         lines
@@ -5861,9 +5981,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let knocks = runtime.knock_gate().forget_identity(&identity);
             let claims = runtime.memory().forget_identity(&identity);
             runtime.forget_card_cadence(&identity);
-            let mut lines = vec![format!(
-                "Forgot {user}: trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again."
-            )];
+            let mut lines = vec![format!("{FORGOT_LEAD}{user}{FORGOT_TAIL}")];
             lines.extend(erased(&forgotten, *knocks.as_ref().unwrap_or(&0), claims));
             lines.extend(envoy_memory_sweep_line(
                 &identity,
@@ -5880,6 +5998,15 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) const STRANGER_ALREADY_LEAD: &str = " is a stranger already: no trust, block, request to be trusted, name, remembered attachment or envoy memory is recorded for them, so there is nothing to forget. .mesh envoy memory forget ";
+pub(crate) const STRANGER_ALREADY_TAIL: &str =
+    " --dry-run lists what the envoy memory on disk holds of them.";
+pub(crate) const FORGET_CLAIMS_ONE: &str = "remembered attachment, grant or access request";
+pub(crate) const FORGET_CLAIMS_MANY: &str = "remembered attachments, grants and access requests";
+pub(crate) const FORGET_CLAIMS_TAIL: &str = " from their sessions";
+pub(crate) const FORGOT_LEAD: &str = "Forgot ";
+pub(crate) const FORGOT_TAIL: &str = ": trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again.";
 
 fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
@@ -6883,7 +7010,7 @@ async fn list_remote(
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
-                "{}{} A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{}{} {LIST_UNREACHABLE_TAIL}",
                 unreachable_head(&destination),
                 left_mesh_hint(Some(&record), SystemTime::now())
             );
@@ -6895,12 +7022,8 @@ async fn list_remote(
         }
     };
     out_path_text(
-        &NoticeText::from_template(
-            "Asking {named} which files it shares with you; Ctrl-C cancels...",
-            &[],
-            &[("named", &named)],
-        )
-        .render(live_prefix()),
+        &NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[("named", &named)])
+            .render(live_prefix()),
     );
     result_follows();
     let outcome = tokio::select! {
@@ -6954,6 +7077,10 @@ async fn list_remote(
     out_path_text(&listed_page(&page, &named, &spelled, prefix).render(live_prefix()));
     Ok(())
 }
+
+pub(crate) const LIST_PROGRESS_TEMPLATE: &str =
+    "Asking {named} which files it shares with you; Ctrl-C cancels...";
+pub(crate) const LIST_UNREACHABLE_TAIL: &str = "A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
 
 /// The session as a command this REPL suggests spells it: as the user typed it when that
 /// was a name the command takes as one word, else the short hash, so a hash typed in full
@@ -7279,7 +7406,7 @@ fn refuse_unservable(
             return Err(unservable(
                 shown,
                 format!(
-                    "it is {} and you serve at most {limit} bytes",
+                    "{UNSERVABLE_SIZE_LEAD}{}{UNSERVABLE_SIZE_LIMIT}{limit}{UNSERVABLE_SIZE_TAIL}",
                     human_size(size)
                 ),
                 id,
@@ -7289,19 +7416,25 @@ fn refuse_unservable(
     Ok(())
 }
 
+pub(crate) const UNSERVABLE_SIZE_LEAD: &str = "it is ";
+pub(crate) const UNSERVABLE_SIZE_LIMIT: &str = " and you serve at most ";
+pub(crate) const UNSERVABLE_SIZE_TAIL: &str = " bytes";
+
 /// The requested path is the peer's text, quoted as it wrote it; the remedy is this
 /// node's own and follows the prefix.
 fn unservable(shown: String, why: impl std::fmt::Display, id: &str) -> anyhow::Error {
     QuotingError::wrap(
         NoticeText::default()
             .peer(shown)
-            .frame(format!(
-                " would not be served even once granted ({why}); refuse the request with `.mesh files refuse "
-            ))
+            .frame(format!("{UNSERVABLE_LEAD}{why}{UNSERVABLE_REFUSE}"))
             .peer(id)
-            .frame("`, or lift the rule first."),
+            .frame(UNSERVABLE_TAIL),
     )
 }
+
+pub(crate) const UNSERVABLE_LEAD: &str = " would not be served even once granted (";
+pub(crate) const UNSERVABLE_REFUSE: &str = "); refuse the request with `.mesh files refuse ";
+pub(crate) const UNSERVABLE_TAIL: &str = "`, or lift the rule first.";
 
 /// The pattern is the human's own text and the files are paths, both quoted as typed.
 fn no_share_rule(
@@ -7348,12 +7481,13 @@ fn held_elsewhere(
 
 #[cfg(test)]
 mod peer_text_prefix_tests {
+    use super::verb_error_text::shown_as;
     use super::*;
-    use crate::render::{MeshVerbError, command_error_text};
 
     fn shown_under_slash(err: anyhow::Error) -> String {
-        command_error_text(
-            &MeshVerbError::wrap(err.context("`.mesh files grant` failed")),
+        shown_as(
+            err,
+            Some("`.mesh files grant` failed"),
             CommandPrefix::Slash,
         )
     }
@@ -7651,7 +7785,7 @@ fn render_share_rules(
     let for_peer = scoped_to
         .map(|hash| format!(" for user or session {}", short(hash)))
         .unwrap_or_default();
-    let mut table = mesh_table(&["kind", "pattern", "layer", "note"]);
+    let mut table = mesh_table(&SHARE_RULES_TABLE_HEADER);
     table.add_rows(rows);
     let header = format!(
         "Share rules (global {}{}; workspace {}{}){for_peer}:",
@@ -7662,6 +7796,8 @@ fn render_share_rules(
     );
     [header, table.to_string()].join("\n")
 }
+
+pub(crate) const SHARE_RULES_TABLE_HEADER: [&str; 4] = ["kind", "pattern", "layer", "note"];
 
 fn render_effective_shares(
     set: &ShareSet,
@@ -7700,14 +7836,14 @@ fn render_effective_shares(
     } else {
         format!("Files {audience} can fetch from {}:", root.display())
     });
-    let mut table = mesh_table(&["path", "verdict"]);
+    let mut table = mesh_table(&EFFECTIVE_SHARES_TABLE_HEADER);
     for entry in &resolved.entries {
         let verdict = match entry.verdict {
-            ShareVerdict::Shared => "shared",
-            ShareVerdict::BuiltinDenied => "built-in deny",
-            ShareVerdict::Denied => "denied",
-            ShareVerdict::Protected => "protected",
-            ShareVerdict::NotAllowed => "not allowed",
+            ShareVerdict::Shared => SHARE_VERDICT_SHARED,
+            ShareVerdict::BuiltinDenied => SHARE_VERDICT_BUILTIN_DENY,
+            ShareVerdict::Denied => SHARE_VERDICT_DENIED,
+            ShareVerdict::Protected => SHARE_VERDICT_PROTECTED,
+            ShareVerdict::NotAllowed => SHARE_VERDICT_NOT_ALLOWED,
         };
         table.add_row([entry.path.as_str(), verdict]);
     }
@@ -7736,6 +7872,13 @@ fn render_effective_shares(
     }
     lines.join("\n")
 }
+
+pub(crate) const EFFECTIVE_SHARES_TABLE_HEADER: [&str; 2] = ["path", "verdict"];
+pub(crate) const SHARE_VERDICT_SHARED: &str = "shared";
+pub(crate) const SHARE_VERDICT_BUILTIN_DENY: &str = "built-in deny";
+pub(crate) const SHARE_VERDICT_DENIED: &str = "denied";
+pub(crate) const SHARE_VERDICT_PROTECTED: &str = "protected";
+pub(crate) const SHARE_VERDICT_NOT_ALLOWED: &str = "not allowed";
 
 /// A pattern as a share file holds it, shown the way peer text is: escapes stripped.
 fn shown_pattern(pattern: &str) -> String {
@@ -9121,9 +9264,9 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
     ));
     if let Some(closest) = closest_name(token, spelled.iter().map(String::as_str)) {
         text = text
-            .frame(" Did you mean `")
+            .frame(DID_YOU_MEAN_LEAD)
             .peer(closest)
-            .frame("`? Type it in its place.");
+            .frame(DID_YOU_MEAN_TAIL);
     }
     for (heading, list) in [
         ("Your sessions: ", &sessions),
@@ -9147,6 +9290,9 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
         kind.listing()
     )))
 }
+
+pub(crate) const DID_YOU_MEAN_LEAD: &str = " Did you mean `";
+pub(crate) const DID_YOU_MEAN_TAIL: &str = "`? Type it in its place.";
 
 /// The name nearest `token` by edit distance, case aside, when it is within half the
 /// longer spelling, so a slip of a letter or two is caught and an unrelated word is not.
@@ -9183,8 +9329,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod name_addressing_tests {
     use super::tests::{peer, table_header, table_rows};
+    use super::verb_error_text::shown_as;
     use super::*;
-    use crate::render::{MeshVerbError, command_error_text};
 
     const TEMP: &str = "11111111111111111111111111111111";
     const LAPTOP: &str = "22222222222222222222222222222222";
@@ -9378,7 +9524,7 @@ mod name_addressing_tests {
             ),
             quote_status_tail(".info"),
         );
-        let text = command_error_text(&MeshVerbError::wrap(refused), CommandPrefix::Slash);
+        let text = shown_as(refused, None, CommandPrefix::Slash);
         assert!(text.contains("'working' is not a session hash"), "{text}");
         assert!(
             text.contains("no user or session you know is called that"),
@@ -9924,22 +10070,29 @@ fn change_text(change: TrustChange) -> &'static str {
 /// had every session trusted before and still has.
 fn trusted_destination_line(store: &TrustStore, namer: &Namer, outcome: &TrustOutcome) -> String {
     let who = namer.who(Some(&outcome.identity_hash), &outcome.destination_hash);
-    let head = format!("Trusted {who} - {}.", change_text(outcome.change));
+    let head = format!(
+        "{TRUSTED_LEAD}{who}{TRUSTED_CHANGE_LEAD}{}{TRUSTED_CHANGE_TAIL}",
+        change_text(outcome.change)
+    );
     if grants_all(store, &outcome.identity_hash) {
-        return format!(
-            "{head} {} is trusted for every session, so all of theirs are trusted.",
-            who.user
-        );
+        return format!("{head} {}{TRUSTED_FOR_EVERY_SESSION_TAIL}", who.user);
     }
     let known = match outcome.change {
-        TrustChange::Added => "is now known",
-        TrustChange::Updated => "is known",
+        TrustChange::Added => USER_NOW_KNOWN,
+        TrustChange::Updated => USER_KNOWN,
     };
-    format!(
-        "{head} {} {known} - their other sessions may ask to be trusted - but only this session is trusted.",
-        who.user
-    )
+    format!("{head} {} {known}{ONLY_THIS_SESSION_TAIL}", who.user)
 }
+
+pub(crate) const TRUSTED_LEAD: &str = "Trusted ";
+pub(crate) const TRUSTED_CHANGE_LEAD: &str = " - ";
+pub(crate) const TRUSTED_CHANGE_TAIL: &str = ".";
+pub(crate) const TRUSTED_FOR_EVERY_SESSION_TAIL: &str =
+    " is trusted for every session, so all of theirs are trusted.";
+pub(crate) const USER_NOW_KNOWN: &str = "is now known";
+pub(crate) const USER_KNOWN: &str = "is known";
+pub(crate) const ONLY_THIS_SESSION_TAIL: &str =
+    " - their other sessions may ask to be trusted - but only this session is trusted.";
 
 /// A trust record as the listings name it: an identity record by its user, a destination
 /// record as `<user> / <session>` under the identity it is bound to.
@@ -10632,36 +10785,45 @@ fn answer_route(inbound: bool, outbound: bool) -> AnswerRoute {
 
 fn via_text(via: PeerVia) -> &'static str {
     match via {
-        PeerVia::Direct => "direct",
-        PeerVia::StoreAndForward => "store-and-forward",
+        PeerVia::Direct => VIA_DIRECT,
+        PeerVia::StoreAndForward => VIA_STORE_AND_FORWARD,
     }
 }
+
+pub(crate) const VIA_DIRECT: &str = "direct";
+pub(crate) const VIA_STORE_AND_FORWARD: &str = "store-and-forward";
 
 /// The progress line before an answer goes out, the session named `who`, its
 /// `<user> / <session>`, quoted as it stands with the short hash after it.
 fn sending_notice(who: &str, destination: &str) -> NoticeText {
     NoticeText::from_template(
-        "Sending your answer to {who}{hash} over the mesh...",
+        SENDING_PROGRESS_TEMPLATE,
         &[("hash", &hash_after(who, destination))],
         &[("who", who)],
     )
 }
+
+pub(crate) const SENDING_PROGRESS_TEMPLATE: &str =
+    "Sending your answer to {who}{hash} over the mesh...";
 
 /// `sending_notice` for a follow-up on a question or message this node sent.
 fn follow_up_notice(who: &str, destination: &str) -> NoticeText {
     NoticeText::from_template(
-        "Sending your follow-up to {who}{hash} over the mesh...",
+        FOLLOW_UP_PROGRESS_TEMPLATE,
         &[("hash", &hash_after(who, destination))],
         &[("who", who)],
     )
 }
 
+pub(crate) const FOLLOW_UP_PROGRESS_TEMPLATE: &str =
+    "Sending your follow-up to {who}{hash} over the mesh...";
+
 fn declining_notice(destination: &str) -> String {
-    format!(
-        "Telling {} that you declined over the mesh...",
-        short(destination)
-    )
+    format!("{DECLINING_LEAD}{}{DECLINING_TAIL}", short(destination))
 }
+
+pub(crate) const DECLINING_LEAD: &str = "Telling ";
+pub(crate) const DECLINING_TAIL: &str = " that you declined over the mesh...";
 
 /// The blank line between a verb's progress line and whatever comes next (the result, a
 /// refusal or the interruption notice), so the two read apart on a terminal.
@@ -10670,10 +10832,11 @@ fn result_follows() {
 }
 
 fn dropped_warning(dropped: usize) -> String {
-    format!(
-        "WARNING: {dropped} message(s) were dropped before you read them because the inbox was full."
-    )
+    format!("{WARNING_LEAD}{dropped}{DROPPED_WARNING_TAIL}")
 }
+
+pub(crate) const DROPPED_WARNING_TAIL: &str =
+    " message(s) were dropped before you read them because the inbox was full.";
 
 /// Asks the human when nothing already said yes: `flag_given` skips the prompt, no
 /// terminal on stdin is an error naming the flag rather than a hang, and any prompt
@@ -10723,13 +10886,16 @@ const ANSWER_PROMPT: &str = "Your answer:";
 fn nothing_sent(route: AnswerRoute, id: &str) -> NoticeText {
     let (group, verb) = route.command();
     NoticeText::from_template(
-        &format!(
-            "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh {group} {verb} {{id}} \"<text>\"."
-        ),
+        &format!("{NOTHING_SENT_LEAD}{group} {verb} {NOTHING_SENT_TAIL}"),
         &[],
         &[("id", id)],
     )
 }
+
+pub(crate) const NOTHING_SENT_LEAD: &str =
+    "Nothing was sent: the answer was left blank or cancelled. Answer later with .mesh ";
+/// A template: `{id}` is filled with the question's full id.
+pub(crate) const NOTHING_SENT_TAIL: &str = "{id} \"<text>\".";
 
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
@@ -10754,13 +10920,17 @@ fn prompt_answer_text_with(
     if !stdin_is_tty {
         let (group, verb) = route.command();
         bail!(
-            "`.mesh {group} {verb} {id}` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
+            "{NO_TERMINAL_ANSWER_LEAD}{group} {verb} {id}{NO_TERMINAL_ANSWER_MIDDLE}{group} {verb} {id}{NO_TERMINAL_ANSWER_TAIL}"
         );
     }
     Ok(prompt(ANSWER_PROMPT)
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty()))
 }
+
+pub(crate) const NO_TERMINAL_ANSWER_LEAD: &str = "`.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_MIDDLE: &str = "` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_TAIL: &str = " \"<text>\"`.";
 
 pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
     stream_is_tty && !no_color
@@ -11015,6 +11185,24 @@ pub(crate) mod capture {
             .clone()
     }
 
+    /// What went to stdout since the guard was installed, oldest first.
+    pub fn stdout_lines() -> Vec<String> {
+        lines_of(Stream::Out)
+    }
+
+    /// What went to stderr since the guard was installed, oldest first.
+    pub fn stderr_lines() -> Vec<String> {
+        lines_of(Stream::Err)
+    }
+
+    fn lines_of(wanted: Stream) -> Vec<String> {
+        lines()
+            .into_iter()
+            .filter(|(stream, _)| *stream == wanted)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
     pub(super) fn push(stream: Stream, text: &str) {
         if !ACTIVE.load(Ordering::SeqCst) {
             return;
@@ -11023,6 +11211,27 @@ pub(crate) mod capture {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((stream, text.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod verb_error_text {
+    use crate::config::CommandPrefix;
+    use crate::render::{MeshVerbError, command_error_text};
+
+    pub(crate) const ENVOY_ANSWER_FAILED: &str = "`.mesh envoy answer` failed";
+
+    /// How `err` reads once a `.mesh` verb fails with it, wrapped in `context` when given.
+    pub(crate) fn shown_as(
+        err: anyhow::Error,
+        context: Option<&'static str>,
+        prefix: CommandPrefix,
+    ) -> String {
+        let err = match context {
+            Some(context) => err.context(context),
+            None => err,
+        };
+        command_error_text(&MeshVerbError::wrap(err), prefix)
     }
 }
 
@@ -11276,6 +11485,7 @@ mod help_output_tests {
     //! borders), and blank lines are dropped (`blocks_are_separated_by_one_blank_line`
     //! pins where they go).
     use super::*;
+    use crate::source_scan;
 
     fn flat(text: &str) -> Vec<String> {
         text.lines()
@@ -11866,9 +12076,31 @@ mod help_output_tests {
             .collect()
     }
 
+    /// The production code of each file of the module `name` declared in `src/<dir>`, as
+    /// `(path, code)`, so a scan keyed by the module still reads code moved into a child
+    /// file.
+    fn module_production(dir: &[&str], name: &str) -> Vec<(String, String)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = dir
+            .iter()
+            .fold(root.join("src"), |path, segment| path.join(segment));
+        source_scan::module_files(&dir, name)
+            .into_iter()
+            .map(|path| {
+                let shown = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (shown, source_scan::production_code(&path).join("\n"))
+            })
+            .collect()
+    }
+
     /// The help's rule holds for every line the REPL prints: no result, refusal or
-    /// question in this file says this node, identity, destination, instance or knock.
-    /// The scan reads this file's own literals, so a line that slips back fails here.
+    /// question in the REPL mesh module says this node, identity, destination, instance or
+    /// knock. The scan reads the module's own literals, so a line that slips back fails
+    /// here.
     #[test]
     fn no_shown_literal_says_this_node_identity_destination_instance_or_knock() {
         let fixture = r##"
@@ -11896,13 +12128,23 @@ mod tests {
             "the scan misreads its fixture"
         );
 
-        let source = include_str!("mesh.rs");
-        let read = shown_literals(source).len();
+        let sources = module_production(&["repl"], "mesh");
+        let read: usize = sources
+            .iter()
+            .map(|(_, code)| shown_literals(code).len())
+            .sum();
         assert!(read > 1000, "the scan read only {read} literals");
-        let hits = protocol_word_hits(source);
+        let hits: Vec<String> = sources
+            .iter()
+            .flat_map(|(path, code)| {
+                protocol_word_hits(code)
+                    .into_iter()
+                    .map(move |hit| format!("{path}:{hit}"))
+            })
+            .collect();
         assert!(
             hits.is_empty(),
-            "src/repl/mesh.rs prints protocol words a user should not read:\n{}",
+            "the REPL mesh module prints protocol words a user should not read:\n{}",
             hits.join("\n")
         );
     }
@@ -11950,82 +12192,10 @@ mod tests {
             .collect()
     }
 
-    /// The names `#[cfg(test)]` declares as `mod name;` in `source`: the files of those
-    /// modules hold no text a user reads.
-    fn test_only_modules(source: &str) -> Vec<String> {
-        let tokens = tokens(source);
-        let punct = |at: usize, wanted: char| matches!(tokens.get(at), Some((_, Token::Punct(c))) if *c == wanted);
-        let word = |at: usize| match tokens.get(at) {
-            Some((_, Token::Word(word))) => word.as_str(),
-            _ => "",
-        };
-        let mut names = Vec::new();
-        for at in 0..tokens.len() {
-            let cfg_test = punct(at, '#')
-                && punct(at + 1, '[')
-                && word(at + 2) == "cfg"
-                && punct(at + 3, '(')
-                && word(at + 4) == "test"
-                && punct(at + 5, ')')
-                && punct(at + 6, ']');
-            if !cfg_test {
-                continue;
-            }
-            let mut item = at + 7;
-            if word(item) == "pub" {
-                item += 1;
-                if punct(item, '(') {
-                    item += 3;
-                }
-            }
-            if word(item) == "mod" && punct(item + 2, ';') {
-                names.push(word(item + 1).to_string());
-            }
-        }
-        names
-    }
-
-    /// Every `.rs` file under `dir` that the build compiles outside tests, as
-    /// `(path, source)`, sorted by path. A module `dir/mod.rs` declares under
-    /// `#[cfg(test)]` is left out with everything under it.
-    fn non_test_sources(dir: &std::path::Path) -> Vec<(String, String)> {
-        let test_only = std::fs::read_to_string(dir.join("mod.rs"))
-            .map(|parent| test_only_modules(&parent))
-            .unwrap_or_default();
-        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()))
-            .map(|entry| entry.expect("a directory entry reads").path())
-            .collect();
-        entries.sort();
-        let mut sources = Vec::new();
-        for path in entries {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if test_only.iter().any(|name| name == stem) {
-                continue;
-            }
-            if path.is_dir() {
-                sources.extend(non_test_sources(&path));
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-                let shown = path
-                    .strip_prefix(env!("CARGO_MANIFEST_DIR"))
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                sources.push((shown, source));
-            }
-        }
-        sources
-    }
-
     /// Every help, result and tool line speaks of users, sessions and envoys: no literal
-    /// a user or a model reads in this file, in src/mesh, in the mesh tools or in the
-    /// untrusted-content fence markers says peer, owner, person or node outside a group's
-    /// "Under the hood" paragraph.
+    /// a user or a model reads in the REPL mesh module, in src/mesh, in the mesh tools or
+    /// in the untrusted-content fence markers says peer, owner, person or node outside a
+    /// group's "Under the hood" paragraph.
     #[test]
     fn no_shown_literal_says_peer_owner_person_or_node() {
         let fixture = r##"
@@ -12062,16 +12232,21 @@ const OTHER_LABEL: &str = "this node";
             ],
             "the scan misreads its fixture"
         );
-        assert_eq!(
-            test_only_modules(
-                "#[cfg(test)]\npub(crate) mod conformance;\nmod fetch;\n#[cfg(test)]\nmod fuzz;\n#[cfg(test)]\nmod tests {}\n"
-            ),
-            ["conformance", "fuzz"],
-            "the scan misreads which modules are test-only"
-        );
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mesh_sources = non_test_sources(&root.join("src/mesh"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mesh_sources: Vec<(String, String)> =
+            source_scan::rust_files(&[&root.join("src").join("mesh")])
+                .into_iter()
+                .filter(|path| !source_scan::is_test_file(path))
+                .map(|path| {
+                    let shown = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    (shown, source_scan::production_code(&path).join("\n"))
+                })
+                .collect();
         for kept in [
             "request/error.rs",
             "fetch.rs",
@@ -12080,6 +12255,12 @@ const OTHER_LABEL: &str = "this node";
             "access.rs",
             "knock.rs",
             "idle.rs",
+            "trust/mod.rs",
+            "trust/file.rs",
+            "trust/reload.rs",
+            "trust/events.rs",
+            "trust/key_change.rs",
+            "trust/names.rs",
         ] {
             assert!(
                 mesh_sources.iter().any(|(path, _)| path.ends_with(kept)),
@@ -12092,23 +12273,34 @@ const OTHER_LABEL: &str = "this node";
                 .any(|(path, _)| path.contains("conformance") || path.ends_with("pins.rs")),
             "the scan read a test-only module"
         );
-        let sources = [
-            (
-                "src/repl/mesh.rs".to_string(),
-                include_str!("mesh.rs").to_string(),
-            ),
-            (
-                "src/function/mesh.rs".to_string(),
-                include_str!("../function/mesh.rs").to_string(),
-            ),
-            (
-                "src/utils/untrusted_content.rs".to_string(),
-                include_str!("../utils/untrusted_content.rs").to_string(),
-            ),
-        ]
-        .into_iter()
-        .chain(mesh_sources);
+        let mesh_shown: usize = mesh_sources
+            .iter()
+            .map(|(_, code)| shown_literals(code).len())
+            .sum();
+        assert!(
+            mesh_shown >= 1_000,
+            "the scan reads only {mesh_shown} shown literals under src/mesh, so a blanked or empty read would pass it with no hit"
+        );
+        let mut sources = Vec::new();
+        for (dir, name) in [
+            ("repl", "mesh"),
+            ("function", "mesh"),
+            ("utils", "untrusted_content"),
+        ] {
+            let module = module_production(&[dir], name);
+            let shown: usize = module
+                .iter()
+                .map(|(_, code)| shown_literals(code).len())
+                .sum();
+            assert!(
+                !module.is_empty() && shown >= 5,
+                "the scan does not reach the shown literals of src/{dir}/{name}"
+            );
+            sources.extend(module);
+        }
+        sources.extend(mesh_sources);
         let hits: Vec<String> = sources
+            .into_iter()
             .flat_map(|(path, source)| {
                 user_model_word_hits(&source)
                     .into_iter()
@@ -12308,9 +12500,7 @@ fn verb_help_note(group: &str, verb: &str) -> Option<&'static str> {
         ("access", "ask") => {
             "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides."
         }
-        ("messaging", "send") => {
-            "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox)."
-        }
+        ("messaging", "send") => REPLY_LANDS_NOTE,
         ("messaging", "broadcast") => {
             "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox."
         }
@@ -12373,6 +12563,8 @@ fn verb_help_note(group: &str, verb: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+pub(crate) const REPLY_LANDS_NOTE: &str = "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).";
 
 fn is_public(config: &MeshConfig) -> bool {
     config
@@ -12445,7 +12637,7 @@ fn reach_line(interfaces: &[ReachFact]) -> String {
         }
         (false, []) => "this link-local segment only".to_string(),
         (false, relays) if all_loopback => format!(
-            "via rnsd at {} - rnstatus shows what it reaches",
+            "{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}",
             relays.join(", ")
         ),
         (false, [relay]) => format!("the configured relay {relay} and the sessions it reaches"),
@@ -12455,6 +12647,9 @@ fn reach_line(interfaces: &[ReachFact]) -> String {
         ),
     }
 }
+
+pub(crate) const LOOPBACK_REACH_LEAD: &str = "via rnsd at ";
+pub(crate) const LOOPBACK_REACH_TAIL: &str = " - rnstatus shows what it reaches";
 
 /// Why a verb declines to reach a session that is in the table but not trusted, `who`
 /// naming it `<user> / <session>` and `only` being the verb's own rule; `None` for a
@@ -12476,12 +12671,17 @@ fn trust_refusal(
 
 fn audience(interface: &MeshInterface) -> &'static str {
     match interface {
-        MeshInterface::Lan => "everyone on this LAN",
-        MeshInterface::Private { .. } => "everyone joined to that relay",
-        MeshInterface::Local { .. } => "everyone reachable through this host's rnsd",
-        MeshInterface::Public { .. } => "anyone on the internet who reaches that relay",
+        MeshInterface::Lan => LAN_AUDIENCE,
+        MeshInterface::Private { .. } => PRIVATE_RELAY_AUDIENCE,
+        MeshInterface::Local { .. } => LOCAL_RNSD_AUDIENCE,
+        MeshInterface::Public { .. } => PUBLIC_RELAY_AUDIENCE,
     }
 }
+
+pub(crate) const LAN_AUDIENCE: &str = "everyone on this LAN";
+pub(crate) const PRIVATE_RELAY_AUDIENCE: &str = "everyone joined to that relay";
+pub(crate) const LOCAL_RNSD_AUDIENCE: &str = "everyone reachable through this host's rnsd";
+pub(crate) const PUBLIC_RELAY_AUDIENCE: &str = "anyone on the internet who reaches that relay";
 
 /// How many paths the share files already hand every trusted session, for the `.mesh on`
 /// preview: the peer-less entries only, after the built-in and user denies, so a
@@ -12549,20 +12749,15 @@ fn render_on_preview(
         ),
         None => "  display name: none".to_string(),
     });
+    lines.push(STATUS_CARD_PREVIEW_ROW.to_string());
     lines.push(
-        "  status card: this session's objective, state, repo and todo, served to trusted sessions on request".to_string(),
+        match config.brief {
+            MeshBrief::Auto => BRIEF_AUTO_PREVIEW_ROW,
+            MeshBrief::Manual => BRIEF_MANUAL_PREVIEW_ROW,
+            MeshBrief::Off => BRIEF_OFF_PREVIEW_ROW,
+        }
+        .to_string(),
     );
-    lines.push(match config.brief {
-        MeshBrief::Auto => {
-            "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such".to_string()
-        }
-        MeshBrief::Manual => {
-            "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such".to_string()
-        }
-        MeshBrief::Off => {
-            "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on".to_string()
-        }
-    });
     if let Some(shared) = shared.filter(|shared| shared.files > 0) {
         let n = match shared {
             MatchCount { capped: true, .. } => format!("{LIST_PAGE_SIZE} or more"),
@@ -12584,11 +12779,21 @@ fn render_on_preview(
     }
     lines.push("To whom:".to_string());
     for interface in &config.interfaces {
-        lines.push(format!("  {interface}: {}", audience(interface)));
+        lines.push(format!(
+            "{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}",
+            audience(interface)
+        ));
     }
     lines.push("Turn it off again with `.mesh off`.".to_string());
     lines.join("\n")
 }
+
+pub(crate) const AUDIENCE_ROW_INDENT: &str = "  ";
+pub(crate) const AUDIENCE_ROW_SEPARATOR: &str = ": ";
+pub(crate) const STATUS_CARD_PREVIEW_ROW: &str = "  status card: this session's objective, state, repo and todo, served to trusted sessions on request";
+pub(crate) const BRIEF_AUTO_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such";
+pub(crate) const BRIEF_MANUAL_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such";
+pub(crate) const BRIEF_OFF_PREVIEW_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
 
 fn on_question(config: &MeshConfig) -> String {
     if is_public(config) {
@@ -12641,10 +12846,13 @@ fn joined_line(session_name: &str, destination: &str, fresh: bool) -> String {
     };
     let fresh = if fresh { " with a new address" } else { "" };
     format!(
-        "Joined the mesh as {who} ({}){fresh}; .mesh help shows the commands and what they mean.",
+        "{JOINED_LEAD}{who} ({}){fresh}{JOINED_TAIL}",
         short(destination)
     )
 }
+
+pub(crate) const JOINED_LEAD: &str = "Joined the mesh as ";
+pub(crate) const JOINED_TAIL: &str = "; .mesh help shows the commands and what they mean.";
 
 /// Told once, on the first start that gave an existing identity its own grant; a fresh
 /// config dir gets the grant with its first key and needs no telling.
@@ -12657,7 +12865,7 @@ fn self_trust_notice(identity: &str) -> String {
 
 /// One line per interface the node came up without, in config order; `.mesh on` and
 /// autostart print them on stderr after the summary, `MeshRuntime::start` never does.
-fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
+pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
     states
         .iter()
         .filter_map(|status| {
@@ -12668,18 +12876,18 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                 // stopped reporting before it connected (a down rnsd reads `Connecting`),
                 // and nothing retries it: whatever the fix, the node must start again.
                 InterfaceState::Unreachable { reason, .. } if status.kind == "local" => format!(
-                    "WARNING: {label} is unreachable ({reason}); sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`."
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOCAL_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } if status.is_loopback() => {
                     format!(
-                        "WARNING: {label} is unreachable ({reason}); sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there."
+                        "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOOPBACK_UNREACHABLE_WARNING_TAIL}"
                     )
                 }
                 InterfaceState::Unreachable { reason, .. } if status.kind == "lan" => format!(
-                    "WARNING: lan is unreachable ({reason}); sessions on this link-local segment are out of reach."
+                    "{WARNING_LEAD}{LAN_WARNING_LABEL}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LAN_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } => format!(
-                    "WARNING: {label} is unreachable ({reason}); sessions behind that relay are out of reach."
+                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{RELAY_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12688,7 +12896,7 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                             advice: DialAdvice::StartRnsd,
                         }),
                 } => format!(
-                    "WARNING: {label} is not reachable yet: {reason}; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects"
+                    "{WARNING_LEAD}{label}{NOT_REACHABLE_WARNING_LEAD}{reason}{START_RNSD_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting {
                     dial_failure:
@@ -12697,18 +12905,39 @@ fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                             advice: DialAdvice::Redialing,
                         }),
                 } => format!(
-                    "WARNING: {label} is not reachable yet: {reason}; the transport keeps redialing it, and `.mesh config show` shows when it connects"
+                    "{WARNING_LEAD}{label}{NOT_REACHABLE_WARNING_LEAD}{reason}{REDIALING_WARNING_TAIL}"
                 ),
                 InterfaceState::Connecting { dial_failure: None } => format!(
-                    "WARNING: {label} has not finished connecting; mesh traffic through it waits until it does"
+                    "{WARNING_LEAD}{label}{CONNECTING_WARNING_TAIL}"
                 ),
                 InterfaceState::Disconnected { reason } => format!(
-                    "WARNING: {label} lost its connection: {reason}; the transport is redialing it, and `.mesh config show` shows when it reconnects"
+                    "{WARNING_LEAD}{label}{LOST_CONNECTION_WARNING_LEAD}{reason}{DISCONNECTED_WARNING_TAIL}"
                 ),
             })
         })
         .collect()
 }
+
+pub(crate) const WARNING_LEAD: &str = "WARNING: ";
+pub(crate) const LAN_WARNING_LABEL: &str = "lan";
+pub(crate) const UNREACHABLE_WARNING_LEAD: &str = " is unreachable (";
+pub(crate) const UNREACHABLE_WARNING_CLOSE: &str = ")";
+pub(crate) const NOT_REACHABLE_WARNING_LEAD: &str = " is not reachable yet: ";
+pub(crate) const LOST_CONNECTION_WARNING_LEAD: &str = " lost its connection: ";
+pub(crate) const LOCAL_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.";
+pub(crate) const LOOPBACK_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.";
+pub(crate) const LAN_UNREACHABLE_WARNING_TAIL: &str =
+    "; sessions on this link-local segment are out of reach.";
+pub(crate) const RELAY_UNREACHABLE_WARNING_TAIL: &str =
+    "; sessions behind that relay are out of reach.";
+pub(crate) const START_RNSD_WARNING_TAIL: &str =
+    "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects";
+pub(crate) const REDIALING_WARNING_TAIL: &str =
+    "; the transport keeps redialing it, and `.mesh config show` shows when it connects";
+pub(crate) const CONNECTING_WARNING_TAIL: &str =
+    " has not finished connecting; mesh traffic through it waits until it does";
+pub(crate) const DISCONNECTED_WARNING_TAIL: &str =
+    "; the transport is redialing it, and `.mesh config show` shows when it reconnects";
 
 fn name_label(name: Option<&str>) -> String {
     name.and_then(|name| display_text(name, DISPLAY_NAME_MAX_CHARS))
@@ -12754,17 +12983,20 @@ fn own_session_name(session: &str) -> String {
 fn asked_by(verb: &str, asker: Option<&InstanceSession>) -> String {
     match asker {
         Some(InstanceSession::Running(session)) => {
-            format!("{verb} by {}", own_session_name(session))
+            format!("{verb}{ASKED_BY_JOIN}{}", own_session_name(session))
         }
         Some(InstanceSession::Gone(session)) => {
             format!(
-                "{verb} by {}{ENDED_SESSION_MARK}",
+                "{verb}{ASKED_BY_JOIN}{}{ENDED_SESSION_MARK}",
                 own_session_name(session)
             )
         }
-        None => format!("{verb} by another session"),
+        None => format!("{verb}{ASKED_BY_JOIN}{ANOTHER_SESSION_ASKER}"),
     }
 }
+
+pub(crate) const ASKED_BY_JOIN: &str = " by ";
+pub(crate) const ANOTHER_SESSION_ASKER: &str = "another session";
 
 /// A trust record's key-change mark with, when the peer table has heard it, the destination
 /// the same instance announces under the new identity, so the marker can name what to trust,
@@ -12841,15 +13073,7 @@ fn render_peers(
             PeerRow::DenyOnly(..) | PeerRow::MarkedOnly(..) => None,
         })
         .collect();
-    let mut table = mesh_table(&[
-        "user",
-        "session",
-        "trust",
-        "hops",
-        "last seen",
-        "state",
-        "hashes",
-    ]);
+    let mut table = mesh_table(&PEERS_TABLE_HEADER);
     if let Some(hops) = table.column_mut(3) {
         hops.set_cell_alignment(comfy_table::CellAlignment::Right);
     }
@@ -12984,13 +13208,32 @@ fn render_peers(
     lines.push(format!(
         "{} and {}.",
         plural(users, "user", "users"),
-        plural(rows.len(), "session", "sessions")
+        plural(rows.len(), SESSION_WORD, SESSIONS_WORD)
     ));
-    lines.push(help_pointer("people", "the columns, states and names"));
+    lines.push(PEOPLE_HELP_POINTER.to_string());
     NoticeText::default()
         .peer(table.to_string())
         .frame(format!("\n{}", lines.join("\n")))
 }
+
+pub(crate) const PEERS_TABLE_HEADER: [&str; 7] = [
+    "user",
+    "session",
+    "trust",
+    "hops",
+    "last seen",
+    "state",
+    "hashes",
+];
+/// The singular the people list's count line ends on for one session.
+pub(crate) const SESSION_WORD: &str = "session";
+/// The plural the people list's count line ends on, before its full stop.
+pub(crate) const SESSIONS_WORD: &str = "sessions";
+/// The sentence `help_pointer("people", "the columns, states and names")` renders;
+/// `peers_prints_every_key_change_as_a_plain_line_under_the_table_led_by_its_dest` holds
+/// the two together.
+pub(crate) const PEOPLE_HELP_POINTER: &str =
+    "`.mesh people help` says what the columns, states and names mean.";
 
 /// What `people help` says `word` means.
 #[cfg(test)]
@@ -13324,18 +13567,24 @@ mod peers_you_tests {
 fn row_state(peer: &PeerRecord, successor: Option<&PeerRecord>, now: SystemTime) -> Option<String> {
     if let Some(successor) = successor {
         return Some(format!(
-            "(superseded by {}: same user announced a new session)",
+            "{SUPERSEDED_STATE_LEAD}{}{SUPERSEDED_STATE_TAIL}",
             short(&successor.destination_hash)
         ));
     }
     peer.is_stale(now).then(|| {
         format!(
-            "(stale: no announce for {} heartbeats; forgotten after {})",
+            "{STALE_STATE_LEAD}{}{STALE_STATE_FORGOTTEN}{}{STALE_STATE_TAIL}",
             PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS,
             period_text(PEER_TTL)
         )
     })
 }
+
+pub(crate) const SUPERSEDED_STATE_LEAD: &str = "(superseded by ";
+pub(crate) const SUPERSEDED_STATE_TAIL: &str = ": same user announced a new session)";
+pub(crate) const STALE_STATE_LEAD: &str = "(stale: no announce for ";
+pub(crate) const STALE_STATE_FORGOTTEN: &str = " heartbeats; forgotten after ";
+pub(crate) const STALE_STATE_TAIL: &str = ")";
 
 /// The `state` of a heard row with no route: the transport holds no path to it, the last
 /// link to it failed, or it is a session of yours that has gone. It outranks `stale`,
@@ -13351,10 +13600,13 @@ const NO_ROUTE_STATE: &str = "(no route: no path, its link failed or its session
 /// next announce lifts it, and so does any other request the instance makes over a link.
 fn left_state(now: SystemTime, left_at: SystemTime) -> String {
     format!(
-        "(left {}: it said it was leaving the mesh)",
+        "{LEFT_STATE_LEAD}{}{LEFT_STATE_TAIL}",
         age_text(now, left_at)
     )
 }
+
+pub(crate) const LEFT_STATE_LEAD: &str = "(left ";
+pub(crate) const LEFT_STATE_TAIL: &str = ": it said it was leaving the mesh)";
 
 /// What `.mesh people list` puts after a session of yours on this computer that has
 /// stopped or whose process has gone, while the instance registry still keeps its row.
@@ -13433,7 +13685,7 @@ fn people_concepts() -> Vec<(String, String)> {
             (
                 "stale",
                 format!(
-                    "Silent for {}+ {} heartbeats; dropped after {}.",
+                    "{STALE_LEGEND_LEAD}{}+ {}{STALE_LEGEND_DROPPED}{}.",
                     PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS,
                     heartbeat_cadence(),
                     period_text(PEER_TTL)
@@ -13463,17 +13715,22 @@ fn people_concepts() -> Vec<(String, String)> {
     rows
 }
 
+pub(crate) const STALE_LEGEND_LEAD: &str = "Silent for ";
+pub(crate) const STALE_LEGEND_DROPPED: &str = " heartbeats; dropped after ";
+
 /// The heartbeat period as the adjective before `heartbeats` in the legend: `hourly` at
 /// exactly one hour, which is the Reticulum announce-rate default the constant follows,
 /// else the period spelled out, as in `15-minute`.
 fn heartbeat_cadence() -> String {
     match HEARTBEAT_SECS {
-        3600 => "hourly".to_string(),
+        3600 => HOURLY_CADENCE.to_string(),
         secs if secs % 3600 == 0 => format!("{}-hour", secs / 3600),
         secs if secs % 60 == 0 => format!("{}-minute", secs / 60),
         secs => format!("{secs}-second"),
     }
 }
+
+pub(crate) const HOURLY_CADENCE: &str = "hourly";
 
 /// A period in whole hours when it divides evenly, `about N h` to the nearest hour when
 /// it is an hour or more but does not (the age-out is three slack-carrying heartbeats,
@@ -13575,13 +13832,15 @@ fn key_change_line(
         )
     };
     format!(
-        "key changed: announced under the key of user {} {}; {standing} {}. If they changed their key, verify out of band, then {trust}; otherwise .mesh access block user {}; {old_key}",
+        "{KEY_CHANGED_LEAD}{} {}; {standing} {}. If they changed their key, verify out of band, then {trust}; otherwise .mesh access block user {}; {old_key}",
         short(&mark.change.seen_identity),
         age_text(now, mark.change.at),
         short(bound_identity),
         mark.change.seen_identity,
     )
 }
+
+pub(crate) const KEY_CHANGED_LEAD: &str = "key changed: announced under the key of user ";
 
 /// The cached requests to be trusted, each row naming the session `<user> / <session>`
 /// with the hashes last, then one line per user whose requests the rate limit dropped
@@ -13604,7 +13863,7 @@ fn render_knocks(
             "No requests to be trusted. A session that asks you to trust it appears here.",
         ));
     } else {
-        let mut table = mesh_table(&["who", "name", "age", "intro", "user", "session"]);
+        let mut table = mesh_table(&KNOCKS_TABLE_HEADER);
         for knock in records {
             let age = parse_rfc3339(&knock.received_at)
                 .map(|then| age_text(now, then))
@@ -13632,7 +13891,7 @@ fn render_knocks(
             "the next one is accepted now".to_string()
         } else {
             format!(
-                "next accepted in {}m",
+                "{RATE_LIMITED_NEXT_LEAD}{}m",
                 drop.next_token_in.as_secs().div_ceil(60).max(1)
             )
         };
@@ -13646,13 +13905,13 @@ fn render_knocks(
             .find(|knock| knock.identity_hash == drop.identity_hash);
         let serve = match newest_cached {
             Some(knock) => format!(
-                "; their earlier requests are listed above, .mesh access trust session {} on one of them trusts it",
+                "{RATE_LIMITED_LISTED_LEAD}{}{RATE_LIMITED_LISTED_TAIL}",
                 knock.destination_hash
             ),
-            None => "; none of their requests is on file".to_string(),
+            None => RATE_LIMITED_NONE_ON_FILE.to_string(),
         };
         lines.push(NoticeText::from(format!(
-            "{} request(s) from {} dropped in the last {} (rate limit; {next}){serve}",
+            "{}{RATE_LIMITED_FROM}{}{RATE_LIMITED_IN_THE_LAST}{}{RATE_LIMITED_NOTE}{next}){serve}",
             count,
             namer.user(Some(&drop.identity_hash)),
             period_text(KNOCK_BUCKET_REFILL_INTERVAL),
@@ -13661,13 +13920,37 @@ fn render_knocks(
     joined_text(lines, "\n")
 }
 
+pub(crate) const RATE_LIMITED_FROM: &str = " request(s) from ";
+pub(crate) const RATE_LIMITED_IN_THE_LAST: &str = " dropped in the last ";
+pub(crate) const RATE_LIMITED_NOTE: &str = " (rate limit; ";
+pub(crate) const RATE_LIMITED_NEXT_LEAD: &str = "next accepted in ";
+pub(crate) const RATE_LIMITED_LISTED_LEAD: &str =
+    "; their earlier requests are listed above, .mesh access trust session ";
+pub(crate) const RATE_LIMITED_LISTED_TAIL: &str = " on one of them trusts it";
+pub(crate) const RATE_LIMITED_NONE_ON_FILE: &str = "; none of their requests is on file";
+
+pub(crate) const KNOCKS_TABLE_HEADER: [&str; 6] =
+    ["who", "name", "age", "intro", "user", "session"];
+
 /// The `.mesh config show` card: the settings, then the node's own rows, as one key/value
 /// table.
 fn render_info_table(rows: Vec<(String, String)>) -> String {
-    let mut table = mesh_table(&["key", "value"]);
+    let mut table = mesh_table(&INFO_TABLE_HEADER);
     table.add_rows(rows.into_iter().map(|(name, value)| [name, value]));
     table.to_string()
 }
+
+pub(crate) const INFO_TABLE_HEADER: [&str; 2] = ["key", "value"];
+pub(crate) const USER_HASH_KEY: &str = "user hash";
+pub(crate) const SESSION_HASH_KEY: &str = "session hash";
+pub(crate) const SESSION_ID_KEY: &str = "session id";
+pub(crate) const INTERFACES_KEY: &str = "interfaces";
+pub(crate) const JOINED_KEY: &str = "joined";
+pub(crate) const LAST_ANNOUNCE_KEY: &str = "last announce";
+pub(crate) const ENVOY_MEMORY_KEY: &str = "envoy memory";
+pub(crate) const PROPAGATION_NODES_KEY: &str = "propagation_nodes";
+pub(crate) const EARLIER_USER_HASHES_KEY: &str = "earlier user hashes";
+pub(crate) const KEY_CHANGES_KEY: &str = "key changes";
 
 fn node_fact_rows(
     runtime: &MeshRuntime,
@@ -13676,12 +13959,12 @@ fn node_fact_rows(
 ) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     let mut row = |name: &str, value: String| rows.push((name.to_string(), value));
-    row("user hash", runtime.fingerprint().to_string());
+    row(USER_HASH_KEY, runtime.fingerprint().to_string());
     if let Some(text) = predecessors_text(predecessors, now) {
-        row("earlier user hashes", text);
+        row(EARLIER_USER_HASHES_KEY, text);
     }
-    row("session hash", runtime.current_destination_hash());
-    row("session id", runtime.current_instance_id());
+    row(SESSION_HASH_KEY, runtime.current_destination_hash());
+    row(SESSION_ID_KEY, runtime.current_instance_id());
     for (i, status) in runtime.interface_states().iter().enumerate() {
         let (name, value) = interface_row(i, status);
         row(&name, value);
@@ -13702,13 +13985,13 @@ fn node_fact_rows(
         .count();
     if key_changes > 0 {
         row(
-            "key changes",
+            KEY_CHANGES_KEY,
             format!(
                 "{key_changes} session(s) announced under another user's key; see .mesh people list"
             ),
         );
     }
-    row("envoy memory", envoy_memory_text(runtime));
+    row(ENVOY_MEMORY_KEY, envoy_memory_text(runtime));
     rows.extend(propagation_node_rows(
         runtime.propagation_nodes().snapshot(),
         runtime.configured_propagation_nodes().hashes(),
@@ -13730,22 +14013,27 @@ fn liveness_rows(
     let up = now.duration_since(joined_at).unwrap_or_default().as_secs();
     let next = Duration::from_secs(HEARTBEAT_PERIOD_SECS - up % HEARTBEAT_PERIOD_SECS);
     let last_announce = match (announces, last_announce) {
-        (false, _) => "never (announce is off)".to_string(),
+        (false, _) => ANNOUNCE_OFF_ROW.to_string(),
         (true, Some(at)) => format!("{} (next in {})", age_text(now, at), span_text(next)),
         (true, None) => format!("none yet (next in {})", span_text(next)),
     };
     vec![
-        ("joined".to_string(), age_text(now, joined_at)),
-        ("last announce".to_string(), last_announce),
+        (JOINED_KEY.to_string(), age_text(now, joined_at)),
+        (LAST_ANNOUNCE_KEY.to_string(), last_announce),
     ]
 }
 
+pub(crate) const ANNOUNCE_OFF_ROW: &str = "never (announce is off)";
+
 fn interface_row(i: usize, status: &InterfaceStatus) -> (String, String) {
     (
-        format!("interfaces[{i}]"),
-        format!("{}  {}", status.label, status.state),
+        format!("{INTERFACES_KEY}[{i}]"),
+        format!("{}{INTERFACE_ROW_GAP}{}", status.label, status.state),
     )
 }
+
+/// The two spaces between an interface's label and its state on an `interfaces[i]` row.
+pub(crate) const INTERFACE_ROW_GAP: &str = "  ";
 
 /// `off` while `mesh.envoy_memory` is off, else how many conversations of how many
 /// identities the store the node serves holds.
@@ -13825,7 +14113,7 @@ fn propagation_node_rows(
                 PROPAGATION_NODE_TTL.as_secs() / 3600
             )
         };
-        rows.push(("propagation_nodes".to_string(), none));
+        rows.push((PROPAGATION_NODES_KEY.to_string(), none));
     }
     for (i, (record, hash)) in nodes.iter().zip(&filed).enumerate() {
         let mark = if configured.contains(hash) {
@@ -13834,7 +14122,7 @@ fn propagation_node_rows(
             ""
         };
         rows.push((
-            format!("propagation_nodes[{i}]"),
+            format!("{PROPAGATION_NODES_KEY}[{i}]"),
             format!(
                 "{hash} ({mark}{} hop(s), {})",
                 record.hops,
@@ -13844,7 +14132,7 @@ fn propagation_node_rows(
     }
     for (i, hash) in unresolved.into_iter().enumerate() {
         rows.push((
-            format!("propagation_nodes[{}]", filed.len() + i),
+            format!("{PROPAGATION_NODES_KEY}[{}]", filed.len() + i),
             format!(
                 "{hash} (configured, not resolved yet; asking again every {} s)",
                 crate::mesh::CONFIGURED_NODE_ASK_GAP.as_secs()
@@ -13979,11 +14267,11 @@ fn render_inbox(
             match part {
                 Part::Text { text } => {
                     let text = peer_line(Some(text), PEER_CONTENT_MAX_CHARS).unwrap_or_default();
-                    lines.extend(indented_rows("text: ", &text, width));
+                    lines.extend(indented_rows(INBOX_TEXT_LABEL, &text, width));
                 }
                 Part::Data { data } => {
                     let row = format!("{} bytes", data.to_string().len());
-                    lines.extend(indented_rows("data: ", &row, width));
+                    lines.extend(indented_rows(INBOX_DATA_LABEL, &row, width));
                 }
                 Part::File {
                     name,
@@ -14001,7 +14289,7 @@ fn render_inbox(
                     };
                     let name = shown(name);
                     let row = format!("{name} ({size} B) {location}");
-                    lines.extend(indented_rows("file: ", &row, width));
+                    lines.extend(indented_rows(INBOX_FILE_LABEL, &row, width));
                 }
             }
         }
@@ -14025,7 +14313,7 @@ fn render_inbox(
         };
         if let Some(disposition) = message.disposition {
             lines.extend(indented_rows(
-                "disposition: ",
+                INBOX_DISPOSITION_LABEL,
                 &format!(
                     "{} ({})",
                     disposition.wire_name(),
@@ -14036,7 +14324,7 @@ fn render_inbox(
         }
         if let Some(seconds) = message.retry_after {
             lines.extend(indented_rows(
-                "retry after: ",
+                INBOX_RETRY_AFTER_LABEL,
                 &format!("{seconds} s"),
                 width,
             ));
@@ -14056,6 +14344,12 @@ fn render_inbox(
     }
     blocks.join("\n\n")
 }
+
+pub(crate) const INBOX_TEXT_LABEL: &str = "text: ";
+pub(crate) const INBOX_DATA_LABEL: &str = "data: ";
+pub(crate) const INBOX_FILE_LABEL: &str = "file: ";
+pub(crate) const INBOX_DISPOSITION_LABEL: &str = "disposition: ";
+pub(crate) const INBOX_RETRY_AFTER_LABEL: &str = "retry after: ";
 
 /// How the inbox labels a reply to a question the model asked, until the model
 /// collects it.
@@ -14092,7 +14386,7 @@ fn inbox_header(row: &InboxRow) -> String {
             let name = if name.is_empty() { "unknown" } else { name };
             let thread = short(message.thread());
             let mut header = format!(
-                "{} . from {name} ({}) . {via} . {time} . thread {thread}",
+                "{}{INBOX_FROM}{name} ({}) . {via} . {time}{INBOX_THREAD}{thread}",
                 message.kind,
                 short(&message.source_destination),
             );
@@ -14101,23 +14395,30 @@ fn inbox_header(row: &InboxRow) -> String {
                 .as_deref()
                 .filter(|id| *id != message.thread())
             {
-                header.push_str(&format!(" . reply to {}", short(id)));
+                header.push_str(&format!("{INBOX_REPLY_TO}{}", short(id)));
             }
             header
         }
         InboxSender::ThisNode { answered } => {
             let id = short(message.in_reply_to.as_deref().unwrap_or(message.thread()));
             format!(
-                "you -> {answered} ({}) . {via} . {time} . answering {id}",
+                "{INBOX_OWN_LEAD}{answered} ({}) . {via} . {time}{INBOX_ANSWERING}{id}",
                 short(&message.destination),
             )
         }
     };
     if row.new {
-        header.push_str(" . new");
+        header.push_str(INBOX_NEW_MARK);
     }
     header
 }
+
+pub(crate) const INBOX_FROM: &str = " . from ";
+pub(crate) const INBOX_THREAD: &str = " . thread ";
+pub(crate) const INBOX_REPLY_TO: &str = " . reply to ";
+pub(crate) const INBOX_OWN_LEAD: &str = "you -> ";
+pub(crate) const INBOX_ANSWERING: &str = " . answering ";
+pub(crate) const INBOX_NEW_MARK: &str = " . new";
 
 /// What a reply's disposition means for the reader, after its wire name: from the
 /// sending session's side for its reply, from this node's for its own copy of what the
@@ -14193,12 +14494,15 @@ impl QuestionRow {
         let line = match record.kind {
             CorrelationKind::Ask => {
                 format!(
-                    "{} . collect it from that session",
-                    asked_by("asked", asker)
+                    "{} . {COLLECT_FROM_THAT_SESSION}",
+                    asked_by(ASKED_LABEL, asker)
                 )
             }
             CorrelationKind::Message => {
-                format!("{} . follow up from that session", asked_by("sent", asker))
+                format!(
+                    "{} . {FOLLOW_UP_FROM_THAT_SESSION}",
+                    asked_by(SENT_LABEL, asker)
+                )
             }
         };
         row.extra.push(("", line));
@@ -14214,16 +14518,16 @@ impl QuestionRow {
 
     fn outbound(record: &PendingRecord, name: String) -> Self {
         let state = match record.state {
-            PendingState::Open if record.kind == CorrelationKind::Message => "no reply yet",
-            PendingState::Open => "open",
-            PendingState::Escalated => "escalated: that session's user has been asked",
+            PendingState::Open if record.kind == CorrelationKind::Message => OUTBOUND_NO_REPLY_YET,
+            PendingState::Open => OUTBOUND_OPEN,
+            PendingState::Escalated => OUTBOUND_ESCALATED,
             PendingState::Answered => AWAITING_THE_MODEL,
         };
         Self {
             state,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "sent",
+            when_label: SENT_LABEL,
             when: parse_rfc3339(&record.sent_at),
             id: record.id.clone(),
             body: record.question.clone(),
@@ -14238,10 +14542,10 @@ impl QuestionRow {
 
     fn inbound(record: &InboundRecord, name: String, now: SystemTime) -> Self {
         Self {
-            state: "awaiting your answer",
+            state: INBOUND_AWAITING,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "asked",
+            when_label: ASKED_LABEL,
             when: parse_rfc3339(&record.received_at),
             id: record.id.clone(),
             body: record.question.clone(),
@@ -14256,10 +14560,10 @@ impl QuestionRow {
 
     fn access(record: &InboundRecord, name: String, now: SystemTime) -> Self {
         Self {
-            state: "access request",
+            state: ACCESS_REQUEST_STATE,
             name,
             destination: record.peer_destination.clone(),
-            when_label: "asked",
+            when_label: ASKED_LABEL,
             when: parse_rfc3339(&record.received_at),
             id: record.id.clone(),
             body: String::new(),
@@ -14273,6 +14577,16 @@ impl QuestionRow {
     }
 }
 
+pub(crate) const COLLECT_FROM_THAT_SESSION: &str = "collect it from that session";
+pub(crate) const FOLLOW_UP_FROM_THAT_SESSION: &str = "follow up from that session";
+pub(crate) const OUTBOUND_NO_REPLY_YET: &str = "no reply yet";
+pub(crate) const OUTBOUND_OPEN: &str = "open";
+pub(crate) const OUTBOUND_ESCALATED: &str = "escalated: that session's user has been asked";
+pub(crate) const INBOUND_AWAITING: &str = "awaiting your answer";
+pub(crate) const ACCESS_REQUEST_STATE: &str = "access request";
+pub(crate) const ASKED_LABEL: &str = "asked";
+pub(crate) const SENT_LABEL: &str = "sent";
+
 /// What is left of `PENDING_TTL` for a record that arrived at `received_at`, zero once
 /// it has run out; `None` for a stamp that does not parse or that sits within
 /// `PENDING_TTL` of the platform's latest representable time.
@@ -14285,11 +14599,15 @@ fn time_left(received_at: &str, now: SystemTime) -> Option<Duration> {
 fn answer_footer(route: AnswerRoute, id: &str) -> NoticeText {
     let (group, verb) = route.command();
     NoticeText::from_template(
-        &format!("answer: .mesh {group} {verb} {{id}} \"<text>\""),
+        &format!("{ANSWER_FOOTER_LEAD}{group} {verb} {ANSWER_FOOTER_TAIL}"),
         &[],
         &[("id", id)],
     )
 }
+
+pub(crate) const ANSWER_FOOTER_LEAD: &str = "answer: .mesh ";
+/// A template: `{id}` is filled with the question's full id.
+pub(crate) const ANSWER_FOOTER_TAIL: &str = "{id} \"<text>\"";
 
 /// A question block in the `.mesh messaging inbox` shape: a header the colour paints, then the
 /// body, the envoy's framing and the extra rows, each indented and word-wrapped at
@@ -14315,7 +14633,7 @@ fn render_question_block(
         lines.extend(quoted_rows("", &body, width));
     }
     if let Some(question) = peer_line(Some(&row.envoy_question), INBOUND_ENVOY_QUESTION_MAX_CHARS) {
-        lines.extend(quoted_rows("envoy asks: ", &question, width));
+        lines.extend(quoted_rows(ENVOY_ASKS_LABEL, &question, width));
     }
     for (label, text) in &row.extra {
         lines.extend(
@@ -14328,27 +14646,33 @@ fn render_question_block(
     joined_text(lines, "\n")
 }
 
+pub(crate) const ENVOY_ASKS_LABEL: &str = "envoy asks: ";
+
 /// A question block's first line, dot-separated: state, peer, when it was asked or
 /// sent as a relative age, the short id, and the time left when that is known.
 fn question_header(row: &QuestionRow, now: SystemTime) -> NoticeText {
     let age = match row.when {
         Some(when) => age_text(now, when),
-        None => "at an unknown time".to_string(),
+        None => PENDING_UNKNOWN_AGE.to_string(),
     };
     let mut header = NoticeText::default()
         .frame(format!("{} . ", row.state))
         .peer(row.name.clone())
         .frame(format!(
-            "{} . {} {age} . id ",
+            "{} . {} {age}{PENDING_ID_LEAD}",
             hash_after(&row.name, &row.destination),
             row.when_label
         ))
         .peer(short(&row.id));
     if let Some(left) = row.expires_in {
-        header = header.frame(format!(" . expires in {}", span_text(left)));
+        header = header.frame(format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)));
     }
     header
 }
+
+pub(crate) const PENDING_UNKNOWN_AGE: &str = "at an unknown time";
+pub(crate) const PENDING_ID_LEAD: &str = " . id ";
+pub(crate) const PENDING_EXPIRES_IN_LEAD: &str = " . expires in ";
 
 /// `header` painted as `tool_name_text_forced` paints a line, its runs kept apart so the
 /// peer's part is still quoted as it stands.
@@ -14437,29 +14761,29 @@ fn render_pending(
     let sections = [
         (
             PendingList::Escalated,
-            "Waiting for YOU",
-            "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>",
+            PENDING_ESCALATED_TITLE,
+            PENDING_ESCALATED_COMMANDS,
             escalated.iter().collect::<Vec<_>>(),
             false,
         ),
         (
             PendingList::Access,
-            "Access requests",
-            "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>",
+            PENDING_ACCESS_TITLE,
+            PENDING_ACCESS_COMMANDS,
             access.iter().collect(),
             false,
         ),
         (
             PendingList::Asked,
-            "Asked by your sessions",
-            "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",
+            PENDING_ASKED_TITLE,
+            PENDING_ASKED_COMMANDS,
             questions,
             true,
         ),
         (
             PendingList::Asked,
-            "Sent by your sessions",
-            "follow up: .mesh messaging follow-up <id> \"<text>\"",
+            PENDING_SENT_TITLE,
+            PENDING_SENT_COMMANDS,
             messages,
             true,
         ),
@@ -14485,7 +14809,7 @@ fn render_pending(
             continue;
         }
         let header = if rows.is_empty() {
-            format!("{title}: none")
+            format!("{title}{PENDING_NONE_TAIL}")
         } else {
             format!("{:<column$}{commands}", format!("{title} ({})", rows.len()))
         };
@@ -14509,6 +14833,19 @@ fn render_pending(
     }
     joined_text(lines, "\n")
 }
+
+pub(crate) const PENDING_ESCALATED_TITLE: &str = "Waiting for YOU";
+pub(crate) const PENDING_ESCALATED_COMMANDS: &str =
+    "answer: .mesh envoy answer <id> \"<text>\" . dismiss: .mesh envoy dismiss <id>";
+pub(crate) const PENDING_ACCESS_TITLE: &str = "Access requests";
+pub(crate) const PENDING_ACCESS_COMMANDS: &str =
+    "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>";
+pub(crate) const PENDING_ASKED_TITLE: &str = "Asked by your sessions";
+pub(crate) const PENDING_ASKED_COMMANDS: &str = "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"";
+pub(crate) const PENDING_SENT_TITLE: &str = "Sent by your sessions";
+pub(crate) const PENDING_SENT_COMMANDS: &str =
+    "follow up: .mesh messaging follow-up <id> \"<text>\"";
+pub(crate) const PENDING_NONE_TAIL: &str = ": none";
 
 /// The three lists one after another, in the order the escalation, access and asked
 /// verbs are listed, for the rendering tests that check how the lists line up.
@@ -14567,7 +14904,7 @@ fn pending_entry(
 ) -> Vec<NoticeText> {
     let age = match row.when {
         Some(when) => age_text(now, when),
-        None => "at an unknown time".to_string(),
+        None => PENDING_UNKNOWN_AGE.to_string(),
     };
     let marker = format!("  {number}. ");
     let peer = NoticeText::default()
@@ -14577,19 +14914,20 @@ fn pending_entry(
     let head = if outbound {
         let left = row
             .peer_left
-            .map(|at| format!(" . session left {}", age_text(now, at)))
+            .map(|at| format!("{PENDING_SESSION_LEFT_LEAD}{}", age_text(now, at)))
             .unwrap_or_default();
-        NoticeText::from(format!("{marker}-> "))
+        NoticeText::from(format!("{marker}{PENDING_OWN_MARK}"))
             .then(peer)
-            .frame(format!(" {age} . {}{left} . id ", row.state))
+            .frame(format!(" {age} . {}{left}{PENDING_ID_LEAD}", row.state))
     } else {
         let expires = row
             .expires_in
-            .map(|left| format!(" . expires in {}", span_text(left)))
+            .map(|left| format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)))
             .unwrap_or_default();
-        NoticeText::from(marker.clone())
-            .then(peer)
-            .frame(format!(" {} {age}{expires} . id ", row.when_label))
+        NoticeText::from(marker.clone()).then(peer).frame(format!(
+            " {} {age}{expires}{PENDING_ID_LEAD}",
+            row.when_label
+        ))
     };
     let mut lines = vec![head.peer(id)];
     let indent = " ".repeat(marker.len() - 2);
@@ -14607,13 +14945,16 @@ fn pending_entry(
         push("", &format!("\"{body}\""), true);
     }
     if let Some(question) = peer_line(Some(&row.envoy_question), INBOUND_ENVOY_QUESTION_MAX_CHARS) {
-        push("envoy asks: ", &question, true);
+        push(ENVOY_ASKS_LABEL, &question, true);
     }
     for (label, text) in &row.extra {
         push(label, text, false);
     }
     lines
 }
+
+pub(crate) const PENDING_SESSION_LEFT_LEAD: &str = " . session left ";
+pub(crate) const PENDING_OWN_MARK: &str = "-> ";
 
 /// The `.mesh messaging broadcast` report: one row per recipient, named by `who` from its
 /// destination as every other line names a session, then the tally.
@@ -14847,6 +15188,7 @@ mod tests {
     };
     use crate::mesh::request::RemoteRefusal;
     use crate::mesh::test_support::{Compatibility, PropagationNode};
+    use crate::source_scan;
     use rns_transport::destination::{DestinationName, SingleOutputDestination};
     use rns_transport::identity::PrivateIdentity as TransportIdentity;
     use rns_transport::rand_core::OsRng;
@@ -18408,22 +18750,11 @@ mod tests {
 
     fn message(kind: PeerKind, content: &str, in_reply_to: Option<&str>) -> PeerMessage {
         PeerMessage::new(RawPeerMessage {
-            source_identity: "cd".repeat(16),
-            source_destination: "ab".repeat(16),
-            destination: "01".repeat(16),
-            title: None,
             content: content.to_string(),
-            fields: None,
             timestamp: 0.0,
-            message_id: "m1".repeat(16),
             in_reply_to: in_reply_to.map(str::to_string),
             kind,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         })
     }
 
@@ -19807,8 +20138,8 @@ mod tests {
     }
 
     mod pending_quoting_tests {
+        use super::super::verb_error_text::{ENVOY_ANSWER_FAILED, shown_as};
         use super::*;
-        use crate::render::{MeshVerbError, command_error_text};
 
         /// A peer's question whose name, id and words all read as commands.
         fn command_shaped_row() -> QuestionRow {
@@ -19816,13 +20147,6 @@ mod tests {
             row.name = ".session".to_string();
             row.body = ".mesh access trust x".to_string();
             row
-        }
-
-        fn shown_as(err: anyhow::Error, prefix: CommandPrefix) -> String {
-            command_error_text(
-                &MeshVerbError::wrap(err.context("`.mesh envoy answer` failed")),
-                prefix,
-            )
         }
 
         #[test]
@@ -19922,7 +20246,9 @@ mod tests {
             for (refused, dot) in cases {
                 let err = refused.unwrap_err();
                 assert_eq!(err.to_string(), dot);
-                assert!(shown_as(err, CommandPrefix::Dot).ends_with(dot));
+                assert!(
+                    shown_as(err, Some(ENVOY_ANSWER_FAILED), CommandPrefix::Dot).ends_with(dot)
+                );
             }
 
             let slashed = shown_as(
@@ -19935,6 +20261,7 @@ mod tests {
                     ]),
                 )
                 .unwrap_err(),
+                Some(ENVOY_ANSWER_FAILED),
                 CommandPrefix::Slash,
             );
             assert!(
@@ -19949,6 +20276,7 @@ mod tests {
             );
             let short = shown_as(
                 resolve_pending_id(".vault", held(&[(".vault:a", question)])).unwrap_err(),
+                Some(ENVOY_ANSWER_FAILED),
                 CommandPrefix::Slash,
             );
             assert!(
@@ -19959,16 +20287,9 @@ mod tests {
     }
 
     mod sibling_id_quoting_tests {
+        use super::super::verb_error_text::{ENVOY_ANSWER_FAILED, shown_as};
         use super::*;
         use crate::mesh::already_closed;
-        use crate::render::{MeshVerbError, command_error_text};
-
-        fn shown_as(err: anyhow::Error, prefix: CommandPrefix) -> String {
-            command_error_text(
-                &MeshVerbError::wrap(err.context("`.mesh envoy answer` failed")),
-                prefix,
-            )
-        }
 
         /// Each refusal for an id a peer chose, with the id `.vault`, and the sentence
         /// it reads as under the dot and the slash prefix.
@@ -20007,7 +20328,7 @@ mod tests {
             for (err, dot, _) in refusals() {
                 assert_eq!(err.to_string(), dot);
                 assert_eq!(
-                    shown_as(err, CommandPrefix::Dot),
+                    shown_as(err, Some(ENVOY_ANSWER_FAILED), CommandPrefix::Dot),
                     format!("Error: `.mesh envoy answer` failed\n\nCaused by:\n    {dot}")
                 );
             }
@@ -20017,7 +20338,7 @@ mod tests {
         fn under_slash_each_refusal_keeps_the_id_and_slashes_its_hints() {
             for (err, _, slash) in refusals() {
                 assert_eq!(
-                    shown_as(err, CommandPrefix::Slash),
+                    shown_as(err, Some(ENVOY_ANSWER_FAILED), CommandPrefix::Slash),
                     format!("Error: `/mesh envoy answer` failed\n\nCaused by:\n    {slash}")
                 );
             }
@@ -20621,11 +20942,12 @@ mod tests {
 
     #[test]
     fn results_go_to_stdout_and_warnings_to_stderr() {
-        let source = include_str!("mesh.rs");
-        let println = format!("{}!(", "println");
-        let eprintln = format!("e{println}");
-        let eprintln_count = source.matches(&eprintln).count();
-        let println_count = source.matches(&println).count() - eprintln_count;
+        let repl = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl");
+        let production = source_scan::module_text(&repl, "mesh");
+        let eprintln_count = production.matches("eprintln!(").count();
+        let println_count = production.matches("println!(").count() - eprintln_count;
         assert_eq!(println_count, 1, "stdout is written by out_text alone");
         assert_eq!(eprintln_count, 2, "stderr is written by err_text alone");
     }
@@ -20771,18 +21093,21 @@ mod tests {
     }
 
     mod repl {
+        use super::super::capture::{stderr_lines, stdout_lines};
         use super::super::*;
         #[cfg(unix)]
         use super::{INFO_SNAPSHOT, key_change_line_of};
         use super::{table_footer, table_header, table_rows};
-        use crate::config::{AppConfig, AppState, Session, WorkingMode};
+        use crate::config::{AppState, Session, WorkingMode};
         #[cfg(unix)]
         use crate::mesh::message::{answered_not_as_coyote, unanswered_path_request};
         #[cfg(unix)]
         use crate::mesh::pending::CorrelationKind;
         use crate::repl::run_repl_command;
-        use crate::testing::TestConfigDirGuard;
-        use crate::utils::create_abort_signal;
+        #[cfg(unix)]
+        use crate::testing::RestoreMode;
+        use crate::testing::{EnvVarGuard, TestConfigDirGuard};
+        use crate::utils::{create_abort_signal, get_env_name};
         use serial_test::serial;
         use std::future::Future;
 
@@ -20810,18 +21135,93 @@ mod tests {
             })
         }
 
-        fn ctx_with(mesh: MeshConfig, function_calling_support: bool) -> RequestContext {
-            let mut app = AppState::test_default();
-            app.config = Arc::new(AppConfig {
-                mesh,
-                function_calling_support,
-                ..AppConfig::default()
-            });
-            RequestContext::new(Arc::new(app), WorkingMode::Repl)
+        /// A fresh config dir with the cache dir pinned inside it, plus the prompt script
+        /// and output capture a test opts into.
+        struct MeshTestEnv {
+            // Fields drop in declaration order, so the cache env is put back before the
+            // config guard restores the cache dir it pinned itself. That order holds
+            // whichever order the builder methods were called in. The capture and script
+            // guards touch disjoint statics, so their order relative to each other is
+            // arbitrary.
+            _capture: Option<capture::CaptureGuard>,
+            _script: Option<prompt_script::ScriptGuard>,
+            _cache: EnvVarGuard,
+            config: TestConfigDirGuard,
         }
 
-        fn off_ctx() -> RequestContext {
-            RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl)
+        impl MeshTestEnv {
+            fn new(label: &str) -> Self {
+                let config = TestConfigDirGuard::new(label);
+                let cache_env =
+                    EnvVarGuard::set(get_env_name("cache_dir"), config.path.join("cache"));
+                Self {
+                    _capture: None,
+                    _script: None,
+                    _cache: cache_env,
+                    config,
+                }
+            }
+
+            fn with_script(mut self, script: prompt_script::ScriptGuard) -> Self {
+                self._script = Some(script);
+                self
+            }
+
+            fn with_capture(mut self) -> Self {
+                self._capture = Some(capture::install());
+                self
+            }
+
+            fn cache_dir(&self) -> PathBuf {
+                self.config.path.join("cache")
+            }
+
+            /// Runs `f` on the test runtime while this env's guards are held.
+            fn run<F>(&self, f: F) -> F::Output
+            where
+                F: Future + Send,
+                F::Output: Send,
+            {
+                run_async(f)
+            }
+        }
+
+        /// How a test context's config is set up apart from its mesh section.
+        enum CtxMode {
+            /// The default config with function calling declared supported.
+            Tools,
+            /// The default config with function calling declared unsupported.
+            NoTools,
+            /// An off-mesh config whose chat path completes offline under the prefix, so a
+            /// line that is NOT a command under it can be told apart from one that is: the
+            /// former succeeds and prints no mesh output, the latter prints the mesh text
+            /// or fails with its usage.
+            Chat(crate::config::CommandPrefix),
+        }
+
+        /// A REPL context over a test app state whose config is set up per `mode` with `mesh`.
+        fn test_ctx(mode: CtxMode, mesh: MeshConfig) -> RequestContext {
+            use crate::client::{ClientConfig, Model};
+            let chat = matches!(mode, CtxMode::Chat(_));
+            let app = AppState::test_with(|config| {
+                config.mesh = mesh;
+                match mode {
+                    CtxMode::Tools => config.function_calling_support = true,
+                    CtxMode::NoTools => config.function_calling_support = false,
+                    CtxMode::Chat(prefix) => {
+                        config.command_prefix = prefix;
+                        config.dry_run = true;
+                        config.clients = vec![ClientConfig::default()];
+                        config.memory = Some(false);
+                        config.workspace_instructions = Some(false);
+                    }
+                }
+            });
+            let mut ctx = RequestContext::new(app, WorkingMode::Repl);
+            if chat {
+                ctx.model = Model::new("openai", "test-model");
+            }
+            ctx
         }
 
         async fn run(ctx: &mut RequestContext, line: &str) -> Result<bool> {
@@ -20893,21 +21293,13 @@ mod tests {
                 out_path_text("Staged `.vault` from 1a2b3c4d.");
                 out_text("Staged `.vault` from 1a2b3c4d.");
                 assert_eq!(
-                    stdout_of_capture(),
+                    stdout_lines(),
                     [
                         "Staged `.vault` from 1a2b3c4d.",
                         "Staged `/vault` from 1a2b3c4d.",
                     ],
                     "the path sink leaves the path alone; the hint sink would not"
                 );
-            }
-
-            fn stdout_of_capture() -> Vec<String> {
-                capture::lines()
-                    .into_iter()
-                    .filter(|(stream, _)| *stream == capture::Stream::Out)
-                    .map(|(_, text)| text)
-                    .collect()
             }
 
             /// The node-off line of `.mesh config show` and the `.mesh off` pointer follow the
@@ -20918,7 +21310,7 @@ mod tests {
             fn mesh_verbs_spell_their_hints_in_the_configured_prefix() {
                 let _guard = TestConfigDirGuard::new("repl-mesh-prefix-verbs");
                 for (prefix, sigil, mesh) in PREFIXES {
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.mesh_enabled_in_config = true;
                     let _prefix =
                         live_prefix_override::install(ctx.app.mesh.command_prefix().clone());
@@ -20928,7 +21320,7 @@ mod tests {
                     run_async(run(&mut ctx, &format!("{sigil}mesh config show"))).unwrap();
                     run_async(run(&mut ctx, &format!("{sigil}mesh off"))).unwrap();
 
-                    let out = stdout_of_capture();
+                    let out = stdout_lines();
                     assert_eq!(out[0], format!("mesh: off - {mesh} on joins"), "{prefix}");
                     assert_eq!(
                         out.last().unwrap(),
@@ -20962,7 +21354,7 @@ mod tests {
             fn help_spellings_print_their_listing_in_the_configured_prefix() {
                 let _guard = TestConfigDirGuard::new("repl-mesh-help-dispatch");
                 for (prefix, sigil, mesh) in PREFIXES {
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.mesh_enabled_in_config = true;
                     let _prefix =
                         live_prefix_override::install(ctx.app.mesh.command_prefix().clone());
@@ -20977,7 +21369,7 @@ mod tests {
                             "{prefix} {line}: {:?}",
                             capture::lines()
                         );
-                        stdout_of_capture()
+                        stdout_lines()
                     };
                     let people = live_prefix()
                         .render_hints(&render_group_help("people"))
@@ -21020,7 +21412,7 @@ mod tests {
             #[serial]
             fn set_command_prefix_changes_the_next_printed_line() {
                 let _guard = TestConfigDirGuard::new("repl-mesh-prefix-live");
-                let mut ctx = off_ctx();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let live = ctx.app.mesh.command_prefix().clone();
                 let _prefix = live_prefix_override::install(live.clone());
                 let printer =
@@ -21036,7 +21428,7 @@ mod tests {
                 run_async(run(&mut ctx, "/mesh config show")).unwrap();
                 printer.notify(knock());
 
-                let infos: Vec<String> = stdout_of_capture()
+                let infos: Vec<String> = stdout_lines()
                     .into_iter()
                     .filter(|line| line.starts_with("mesh: off"))
                     .collect();
@@ -21099,7 +21491,7 @@ mod tests {
 
         #[test]
         fn every_mesh_verb_is_refused_inside_a_macro() {
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.macro_flag = true;
             for (group, verb, _, _) in COMMANDS {
                 let line = format!(".mesh {group} {verb}");
@@ -21115,7 +21507,7 @@ mod tests {
         #[serial]
         fn bare_info_while_off_is_one_key_value_table() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             run_async(run(&mut ctx, ".mesh config show")).unwrap();
             let lines = stdout_lines();
             let out = lines.join("\n");
@@ -21152,7 +21544,7 @@ mod tests {
         #[serial]
         fn info_says_how_to_join_when_off() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             run_async(run(&mut ctx, ".mesh config show")).unwrap();
             let lines = stdout_lines();
             let out = lines.join("\n");
@@ -21182,7 +21574,8 @@ mod tests {
         #[serial]
         fn info_while_off_keys_reach_on_the_configured_interfaces() {
             let _capture = capture::install();
-            let mut ctx = ctx_with(
+            let mut ctx = test_ctx(
+                CtxMode::Tools,
                 MeshConfig {
                     interfaces: vec![MeshInterface::Private {
                         host: "relay.example".into(),
@@ -21190,7 +21583,6 @@ mod tests {
                     }],
                     ..MeshConfig::default()
                 },
-                true,
             );
             run_async(run(&mut ctx, ".mesh config show")).unwrap();
             let lines = stdout_lines();
@@ -21216,7 +21608,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 4242,
             });
-            let mut ctx = ctx_with(both, true);
+            let mut ctx = test_ctx(CtxMode::Tools, both);
             run_async(run(&mut ctx, ".mesh config show")).unwrap();
             let lines = stdout_lines();
             let out = lines.join("\n");
@@ -21258,7 +21650,7 @@ mod tests {
         fn bare_mesh_and_verb_help_never_error() {
             let _capture = capture::install();
             let _script = prompt_script::install(&[]);
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             for line in [
                 ".mesh",
                 ".mesh envoy brief note",
@@ -21323,7 +21715,7 @@ mod tests {
         #[serial]
         fn trust_mutations_are_refused_while_the_mesh_is_off_before_any_prompt() {
             let _script = prompt_script::install(&[true; 9]);
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let h = "ab".repeat(16);
             for line in [
                 format!(".mesh access trust session {h}"),
@@ -21353,7 +21745,7 @@ mod tests {
         fn sync_and_knock_are_refused_while_the_mesh_is_off_before_any_prompt() {
             let _capture = capture::install();
             let _script = prompt_script::install(&[true; 4]);
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let h = "ab".repeat(16);
             for line in [
                 ".mesh messaging sync".to_string(),
@@ -21379,7 +21771,7 @@ mod tests {
         #[serial]
         fn sync_with_arguments_is_a_usage_error_naming_the_verb() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             for line in [".mesh messaging sync now", ".mesh messaging sync --yes"] {
                 let err = err_of(&mut ctx, line);
                 assert!(err.starts_with("Unexpected '"), "{line}: {err}");
@@ -21506,7 +21898,7 @@ mod tests {
             use crate::mesh::test_support::snapshot_fixture;
 
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.app.mesh.publish(snapshot_fixture());
             ctx.app.mesh.set_user_brief(Some("note".to_string()));
             let served = ctx
@@ -21532,7 +21924,7 @@ mod tests {
             use crate::mesh::test_support::snapshot_fixture;
 
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.app.mesh.publish(snapshot_fixture());
 
             let out = run_async(out_of(&mut ctx, ".mesh envoy brief")).unwrap();
@@ -21587,7 +21979,7 @@ mod tests {
         #[serial]
         fn brief_mode_lines_say_what_the_envoy_answers_from_and_the_next_command() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             for (word, expected) in [
                 (
                     "auto",
@@ -21615,7 +22007,7 @@ mod tests {
         #[serial]
         fn objective_line_and_the_not_yet_line_keep_the_brief_out_of_peers_sight() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             assert!(
                 ctx.app.mesh.brief().is_none(),
                 "no snapshot is published before the first turn boundary"
@@ -21641,7 +22033,7 @@ mod tests {
             use crate::mesh::test_support::snapshot_fixture;
 
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.app.mesh.publish(snapshot_fixture());
             run_async(run(&mut ctx, ".mesh envoy brief off")).unwrap();
             let mut snapshot = snapshot_fixture();
@@ -21667,7 +22059,7 @@ mod tests {
         #[serial]
         fn a_note_set_under_off_names_the_modes_that_will_carry_it() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             run_async(run(&mut ctx, ".mesh envoy brief off")).unwrap();
             assert_eq!(ctx.app.config.mesh.brief, MeshBrief::Off);
 
@@ -21696,7 +22088,7 @@ mod tests {
         #[serial]
         fn mesh_off_teaching_error_names_the_enabling_command() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let hash = "ab".repeat(16);
             // `.mesh config rotate-identity` is gated the other way round and has its own tests.
             for line in [
@@ -21740,7 +22132,7 @@ mod tests {
                 enabled: true,
                 ..MeshConfig::default()
             };
-            let mut ctx = ctx_with(mesh, true);
+            let mut ctx = test_ctx(CtxMode::Tools, mesh);
             assert!(ctx.app.config.mesh.enabled);
             assert!(ctx.app.mesh.get().is_none());
 
@@ -21757,7 +22149,7 @@ mod tests {
             );
             // The clause is for a config that would join again; a config with the mesh
             // off has nothing to keep off.
-            let mut off = off_ctx();
+            let mut off = test_ctx(CtxMode::Tools, MeshConfig::default());
             run_async(run(&mut off, ".mesh off")).unwrap();
             assert!(
                 stdout_lines()
@@ -21780,7 +22172,7 @@ mod tests {
                 enabled: true,
                 ..MeshConfig::default()
             };
-            let mut ctx = ctx_with(enabled.clone(), true);
+            let mut ctx = test_ctx(CtxMode::Tools, enabled.clone());
             assert!(ctx.mesh_enabled_in_config);
             assert!(
                 autostart_wanted(&ctx),
@@ -21809,7 +22201,7 @@ mod tests {
 
             // A config with the mesh off never joins on its own, even after `.mesh on`
             // flipped the in-memory copy for this run.
-            let mut off = off_ctx();
+            let mut off = test_ctx(CtxMode::Tools, MeshConfig::default());
             assert!(!off.mesh_enabled_in_config);
             assert!(!autostart_wanted(&off));
             off.set_mesh_enabled_for_session(true);
@@ -21823,12 +22215,12 @@ mod tests {
         fn exit_session_while_the_mesh_is_off_mentions_no_leaving() {
             let _guard = TestConfigDirGuard::new("repl-mesh-exit-session-off");
             let _capture = capture::install();
-            let mut ctx = ctx_with(
+            let mut ctx = test_ctx(
+                CtxMode::Tools,
                 MeshConfig {
                     enabled: true,
                     ..MeshConfig::default()
                 },
-                true,
             );
             ctx.session = Some(Session::default());
 
@@ -21850,7 +22242,7 @@ mod tests {
         #[serial]
         fn set_mesh_enabled_for_session_overrides_the_loaded_config_without_touching_disk() {
             let guard = TestConfigDirGuard::new("repl-mesh-session-override");
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             assert!(!ctx.app.config.mesh.enabled);
             let slot = Arc::clone(&ctx.app.mesh);
 
@@ -21869,7 +22261,7 @@ mod tests {
                 interfaces: vec![MeshInterface::Lan],
                 ..MeshConfig::default()
             };
-            let mut ctx = ctx_with(mesh, true);
+            let mut ctx = test_ctx(CtxMode::Tools, mesh);
             ctx.session = Some(Session::default());
             let err = err_of(&mut ctx, ".mesh on");
             assert!(err.contains("--yes"), "{err}");
@@ -21886,7 +22278,7 @@ mod tests {
                 interfaces: vec![MeshInterface::Lan],
                 ..MeshConfig::default()
             };
-            let mut ctx = ctx_with(mesh, true);
+            let mut ctx = test_ctx(CtxMode::Tools, mesh);
             ctx.session = Some(Session::default());
 
             run_async(run(&mut ctx, ".mesh on")).unwrap();
@@ -21910,7 +22302,7 @@ mod tests {
             ))
             .unwrap();
             assert!(!session.dirty());
-            let mut ctx = ctx_with(MeshConfig::default(), false);
+            let mut ctx = test_ctx(CtxMode::NoTools, MeshConfig::default());
             ctx.session = Some(session);
 
             let err = err_of(&mut ctx, ".mesh on --fresh --yes");
@@ -21932,10 +22324,8 @@ mod tests {
         #[test]
         #[serial]
         fn public_on_confirmation_reaches_the_human_and_a_home_cwd_warns_on_stderr() {
-            use crate::testing::EnvVarGuard;
-
             let public = || {
-                let mut ctx = ctx_with(super::public_config(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, super::public_config());
                 ctx.session = Some(Session::default());
                 ctx
             };
@@ -21944,7 +22334,7 @@ mod tests {
                     interfaces: vec![MeshInterface::Lan],
                     ..MeshConfig::default()
                 };
-                let mut ctx = ctx_with(mesh, true);
+                let mut ctx = test_ctx(CtxMode::Tools, mesh);
                 ctx.session = Some(Session::default());
                 ctx
             };
@@ -22030,26 +22420,14 @@ mod tests {
 
             let raw = |content: String, id: &str| {
                 PeerMessage::new(RawPeerMessage {
-                    source_identity: "cd".repeat(16),
-                    source_destination: "ab".repeat(16),
-                    destination: "01".repeat(16),
-                    title: None,
                     content,
-                    fields: None,
                     timestamp: 0.0,
                     message_id: id.repeat(16),
-                    in_reply_to: None,
-                    kind: PeerKind::Message,
-                    via: PeerVia::Direct,
-                    thread: None,
-                    disposition: None,
-                    retry_after: None,
-                    parts: Vec::new(),
-                    dropped_parts: 0,
+                    ..RawPeerMessage::fixture()
                 })
             };
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             assert!(ctx.app.mesh.get().is_none());
             let head = "a".repeat(900);
             let tail = "b".repeat(900);
@@ -22125,24 +22503,10 @@ mod tests {
         }
 
         fn inbox_message(id: &str) -> PeerMessage {
-            PeerMessage::new(crate::mesh::message::RawPeerMessage {
-                source_identity: "cd".repeat(16),
-                source_destination: "ab".repeat(16),
-                destination: "01".repeat(16),
-                title: None,
-                content: format!("content of {id}"),
-                fields: None,
-                timestamp: 0.0,
-                message_id: id.repeat(16),
-                in_reply_to: None,
-                kind: PeerKind::Message,
-                via: PeerVia::Direct,
-                thread: None,
-                disposition: None,
-                retry_after: None,
-                parts: Vec::new(),
-                dropped_parts: 0,
-            })
+            PeerMessage::fixture()
+                .with_content(format!("content of {id}"))
+                .with_timestamp(0.0)
+                .with_message_id(id.repeat(16))
         }
 
         /// The header lines of an inbox listing, one per block.
@@ -22160,7 +22524,7 @@ mod tests {
         #[serial]
         fn inbox_view_and_the_models_reading_never_take_from_each_other() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.app.mesh.peer_inbox().deliver(inbox_message("m1"));
             ctx.app.mesh.peer_inbox().deliver(inbox_message("m2"));
             assert_eq!(ctx.app.mesh.peer_inbox().read_for_model().0.len(), 2);
@@ -22198,7 +22562,7 @@ mod tests {
                 asked.lock().unwrap().push(question.to_string());
                 answers.lock().unwrap().pop().unwrap()
             });
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.app.mesh.peer_inbox().deliver(inbox_message("m1"));
             ctx.app.mesh.peer_inbox().deliver(inbox_message("m2"));
             assert_eq!(ctx.app.mesh.peer_inbox().read_for_model().0.len(), 2);
@@ -22263,7 +22627,7 @@ mod tests {
         #[serial]
         fn inbox_clear_leaves_a_message_that_lands_while_it_asks() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let app = Arc::clone(&ctx.app);
             let questions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let asked = Arc::clone(&questions);
@@ -22303,7 +22667,7 @@ mod tests {
         fn inbox_clear_refuses_other_flags_and_names_yes_without_a_terminal() {
             let _capture = capture::install();
             let _script = prompt_script::install_non_interactive();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.app.mesh.peer_inbox().deliver(inbox_message("m1"));
             for (line, token) in [
                 (".mesh messaging inbox clear --dry-run", "--dry-run"),
@@ -22340,7 +22704,7 @@ mod tests {
             use crate::mesh::message::PEER_INBOX_CAPACITY;
 
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             for i in 0..=PEER_INBOX_CAPACITY {
                 ctx.app
                     .mesh
@@ -22411,30 +22775,18 @@ mod tests {
         #[test]
         #[serial]
         fn inbox_with_the_mesh_off_heads_every_block_from_a_peer() {
-            use crate::mesh::message::RawPeerMessage;
-
             let raw = |source: String, id: &str| {
-                PeerMessage::new(RawPeerMessage {
-                    source_identity: "cd".repeat(16),
-                    source_destination: source,
-                    destination: "ab".repeat(16),
-                    title: None,
-                    content: format!("content of {id}"),
-                    fields: None,
-                    timestamp: 0.0,
-                    message_id: id.repeat(16),
-                    in_reply_to: Some("q1".repeat(16)),
-                    kind: PeerKind::Reply,
-                    via: PeerVia::Direct,
-                    thread: None,
-                    disposition: None,
-                    retry_after: None,
-                    parts: Vec::new(),
-                    dropped_parts: 0,
-                })
+                PeerMessage::fixture()
+                    .with_source_destination(source)
+                    .with_destination("ab".repeat(16))
+                    .with_content(format!("content of {id}"))
+                    .with_timestamp(0.0)
+                    .with_message_id(id.repeat(16))
+                    .with_in_reply_to(Some("q1".repeat(16)))
+                    .with_kind(PeerKind::Reply)
             };
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             assert!(ctx.app.mesh.get().is_none());
             let inbox = ctx.app.mesh.peer_inbox();
             inbox.deliver(raw(String::new(), "r1"));
@@ -22474,33 +22826,18 @@ mod tests {
         #[test]
         #[serial]
         fn inbox_file_line_stays_one_clean_line_whatever_the_peer_put_in_its_paths() {
-            use crate::mesh::message::{Part, RawPeerMessage};
+            use crate::mesh::message::Part;
 
             let hostile = "docs/\nREADME\r\u{1b}[31m\u{2028}notes\u{FE0F}.md";
             let raw = |id: &str, parts: Vec<Part>| {
-                let mut message = PeerMessage::new(RawPeerMessage {
-                    source_identity: "cd".repeat(16),
-                    source_destination: "ab".repeat(16),
-                    destination: "01".repeat(16),
-                    title: None,
-                    content: "see attached".into(),
-                    fields: None,
-                    timestamp: 0.0,
-                    message_id: id.repeat(16),
-                    in_reply_to: None,
-                    kind: PeerKind::Message,
-                    via: PeerVia::Direct,
-                    thread: None,
-                    disposition: None,
-                    retry_after: None,
-                    parts: Vec::new(),
-                    dropped_parts: 0,
-                });
-                message.parts = parts;
-                message
+                PeerMessage::fixture()
+                    .with_content("see attached")
+                    .with_timestamp(0.0)
+                    .with_message_id(id.repeat(16))
+                    .with_parts(parts)
             };
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
             ctx.app.mesh.peer_inbox().deliver(raw(
                 "f1",
@@ -22573,14 +22910,6 @@ mod tests {
             assert!(stderr_lines().is_empty(), "{:?}", stderr_lines());
         }
 
-        fn stdout_lines() -> Vec<String> {
-            capture::lines()
-                .into_iter()
-                .filter(|(stream, _)| *stream == capture::Stream::Out)
-                .map(|(_, text)| text)
-                .collect()
-        }
-
         /// What `line` alone printed to stdout, apart from the commands before it.
         async fn out_of(ctx: &mut RequestContext, line: &str) -> Result<String> {
             let before = stdout_lines().len();
@@ -22598,26 +22927,6 @@ mod tests {
             Ok(lists.join("\n"))
         }
 
-        /// An off-mesh context whose chat path completes offline under
-        /// `prefix`, so a line that is NOT a command under that prefix can be
-        /// told apart from one that is: the former succeeds and prints no mesh
-        /// output, the latter prints the mesh text or fails with its usage.
-        fn chat_capable_ctx(prefix: crate::config::CommandPrefix) -> RequestContext {
-            use crate::client::{ClientConfig, Model};
-            let mut app = AppState::test_default();
-            app.config = Arc::new(AppConfig {
-                command_prefix: prefix,
-                dry_run: true,
-                clients: vec![ClientConfig::default()],
-                memory: Some(false),
-                workspace_instructions: Some(false),
-                ..AppConfig::default()
-            });
-            let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
-            ctx.model = Model::new("openai", "test-model");
-            ctx
-        }
-
         #[test]
         #[serial]
         fn mesh_verbs_dispatch_under_slash_and_both_like_every_builtin() {
@@ -22626,7 +22935,7 @@ mod tests {
             let _script = prompt_script::install(&[]);
 
             for prefix in [CommandPrefix::Slash, CommandPrefix::Both] {
-                let mut ctx = chat_capable_ctx(prefix);
+                let mut ctx = test_ctx(CtxMode::Chat(prefix), MeshConfig::default());
 
                 // Bare `/mesh` is the verb list, `/mesh config show` the info card.
                 let help = run_async(out_of(&mut ctx, "/mesh")).unwrap();
@@ -22654,7 +22963,7 @@ mod tests {
             }
 
             // Under both, the dot form is a command as well.
-            let mut ctx = chat_capable_ctx(CommandPrefix::Both);
+            let mut ctx = test_ctx(CtxMode::Chat(CommandPrefix::Both), MeshConfig::default());
             let help = run_async(out_of(&mut ctx, ".mesh")).unwrap();
             assert!(help.contains("Mesh commands"), "{help}");
         }
@@ -22668,7 +22977,7 @@ mod tests {
 
             // Under slash, `.mesh config show` is prose: the dry-run chat path
             // completes and nothing of the info card is printed.
-            let mut ctx = chat_capable_ctx(CommandPrefix::Slash);
+            let mut ctx = test_ctx(CtxMode::Chat(CommandPrefix::Slash), MeshConfig::default());
             let out = run_async(out_of(&mut ctx, ".mesh config show"))
                 .expect("a dot-led line is chat under slash, never an unknown command");
             assert!(
@@ -22682,7 +22991,7 @@ mod tests {
             assert!(!out.contains("Usage:"), "{out}");
 
             // Under dot, the slash form is prose the same way.
-            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            let mut ctx = test_ctx(CtxMode::Chat(CommandPrefix::Dot), MeshConfig::default());
             let out = run_async(out_of(&mut ctx, "/mesh config show"))
                 .expect("a slash-led line is chat under dot, never an unknown command");
             assert!(
@@ -22700,7 +23009,7 @@ mod tests {
             use crate::config::CommandPrefix;
             let _capture = capture::install();
             let _script = prompt_script::install(&[]);
-            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            let mut ctx = test_ctx(CtxMode::Chat(CommandPrefix::Dot), MeshConfig::default());
 
             let help = run_async(out_of(&mut ctx, ".mesh")).unwrap();
             assert!(help.contains("Mesh commands"), "{help}");
@@ -22751,47 +23060,6 @@ mod tests {
             out.contains('┌') && info_rows(out).iter().any(|(key, _)| key == name)
         }
 
-        /// Restores the mode of a directory the test made read-only, panic or not, so
-        /// the config-dir guard can still remove it.
-        #[cfg(unix)]
-        struct ModeRestore {
-            path: std::path::PathBuf,
-            mode: u32,
-        }
-
-        #[cfg(unix)]
-        impl ModeRestore {
-            fn read_only(path: &Path) -> Self {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(path).unwrap().permissions().mode();
-                fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
-                Self {
-                    path: path.to_path_buf(),
-                    mode,
-                }
-            }
-
-            fn restore(&self) {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-            }
-        }
-
-        #[cfg(unix)]
-        impl Drop for ModeRestore {
-            fn drop(&mut self) {
-                self.restore();
-            }
-        }
-
-        fn stderr_lines() -> Vec<String> {
-            capture::lines()
-                .into_iter()
-                .filter(|(stream, _)| *stream == capture::Stream::Err)
-                .map(|(_, text)| text)
-                .collect()
-        }
-
         fn index_of(lines: &[String], needle: &str) -> usize {
             lines
                 .iter()
@@ -22801,7 +23069,7 @@ mod tests {
 
         #[test]
         fn mesh_on_refuses_without_function_calling() {
-            let mut ctx = ctx_with(MeshConfig::default(), false);
+            let mut ctx = test_ctx(CtxMode::NoTools, MeshConfig::default());
             ctx.session = Some(Session::default());
             let err = err_of(&mut ctx, ".mesh on --yes");
             assert!(err.contains("function_calling_support"), "{err}");
@@ -22811,7 +23079,7 @@ mod tests {
 
         #[test]
         fn mesh_on_refuses_without_a_session() {
-            let mut ctx = ctx_with(MeshConfig::default(), true);
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let err = err_of(&mut ctx, ".mesh on --yes");
             assert!(err.contains(".session"), "{err}");
             assert!(ctx.app.mesh.get().is_none());
@@ -22853,7 +23121,7 @@ mod tests {
                     mesh.validate(true).is_ok(),
                     "the loader accepts the timers while the mesh is off: {request:?}/{link:?}"
                 );
-                let mut ctx = ctx_with(mesh, true);
+                let mut ctx = test_ctx(CtxMode::Tools, mesh);
                 ctx.session = Some(Session::default());
 
                 let err = err_of(&mut ctx, ".mesh on --yes");
@@ -22884,7 +23152,7 @@ mod tests {
                 enabled: true,
                 ..MeshConfig::default()
             };
-            let mut ctx = ctx_with(enabled.clone(), true);
+            let mut ctx = test_ctx(CtxMode::Tools, enabled.clone());
             let err = run_async(autostart(&mut ctx)).unwrap_err().to_string();
             assert_eq!(
                 err,
@@ -22892,7 +23160,7 @@ mod tests {
             );
             assert!(ctx.app.mesh.get().is_none());
 
-            let mut by_command = ctx_with(enabled, true);
+            let mut by_command = test_ctx(CtxMode::Tools, enabled);
             assert_eq!(err_of(&mut by_command, ".mesh on --yes"), err);
             assert!(by_command.app.mesh.get().is_none());
         }
@@ -22901,7 +23169,7 @@ mod tests {
         /// and never falls through to the macro path's generic "Unknown command".
         #[test]
         fn an_unknown_mesh_verb_is_refused_by_mesh_itself_not_the_macro_path() {
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let err = err_of(&mut ctx, ".mesh bogus");
             assert!(err.starts_with("Unknown .mesh command 'bogus'"), "{err}");
             assert!(err.contains("`.mesh help`"), "{err}");
@@ -22918,7 +23186,7 @@ mod tests {
         fn brief_mode_and_text_are_session_scoped_and_never_written_to_disk() {
             let guard = TestConfigDirGuard::new("repl-mesh-brief");
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             assert_eq!(ctx.app.config.mesh.brief, MeshBrief::Auto);
             let slot = Arc::clone(&ctx.app.mesh);
 
@@ -22992,7 +23260,7 @@ mod tests {
                 interfaces: vec![MeshInterface::Lan],
                 ..MeshConfig::default()
             };
-            let mut ctx = ctx_with(mesh, true);
+            let mut ctx = test_ctx(CtxMode::Tools, mesh);
             ctx.session = Some(Session::default());
             const CARD_ROW: &str = "  status card: this session's objective, state, repo and todo, served to trusted sessions on request";
             const AUTO_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such";
@@ -23044,7 +23312,7 @@ mod tests {
         #[serial]
         fn the_retired_reply_verb_is_refused_like_any_unknown_word() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let hash = "ab".repeat(16);
             let err = err_of(&mut ctx, &format!(".mesh reply {hash} --yes hi"));
             assert_eq!(
@@ -23070,7 +23338,7 @@ mod tests {
         #[serial]
         fn help_and_unknown_verbs_name_message_and_never_a_retired_spelling() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
             let bare = err_of(&mut ctx, ".mesh reply");
             assert_eq!(
@@ -23145,7 +23413,7 @@ mod tests {
         #[serial]
         fn a_quoted_clear_is_note_text_while_the_bare_word_clears_the_note() {
             let _capture = capture::install();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
             let out = run_async(out_of(&mut ctx, ".mesh envoy brief note \"clear\"")).unwrap();
             assert!(out.starts_with("Note set;"), "{out}");
@@ -23219,7 +23487,7 @@ mod tests {
             let (path, before, old) = minted_key(&guard);
             let stale = path.with_added_extension("new");
             fs::write(&stale, [3u8; 64]).unwrap();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let token = format!("rotate-{}", short(&old));
 
             for line in [
@@ -23257,7 +23525,7 @@ mod tests {
             let history = identity::predecessors_path(&path);
             let unversioned = "{\"identity_hash\":\"ab\",\"rotated_at\":\"2026-01-01T00:00:00Z\",\"reason\":\"rotate\"}\n";
             fs::write(&history, unversioned).unwrap();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let token = format!("rotate-{}", short(&old));
 
             for line in [
@@ -23285,7 +23553,7 @@ mod tests {
             let guard = TestConfigDirGuard::new("repl-mesh-rotate-locked");
             let (path, before, old) = minted_key(&guard);
             let _node = identity::IdentityLock::share(&path).unwrap();
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let token = format!("rotate-{}", short(&old));
 
             for line in [
@@ -23311,7 +23579,7 @@ mod tests {
         fn rotate_with_a_wrong_token_refuses_and_changes_nothing() {
             let guard = TestConfigDirGuard::new("repl-mesh-rotate-wrong-token");
             let (path, before, old) = minted_key(&guard);
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
             let err = err_of(
                 &mut ctx,
@@ -23342,7 +23610,7 @@ mod tests {
                 64,
                 "the minted key is the 64-byte private key"
             );
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let mut session = Session::default();
             let id = session.ensure_mesh_instance_id().to_string();
             ctx.session = Some(session);
@@ -23390,7 +23658,7 @@ mod tests {
         fn rotate_refuses_yes_and_positional_and_dry_run_with_confirm() {
             let guard = TestConfigDirGuard::new("repl-mesh-rotate-flags");
             let (path, before, old) = minted_key(&guard);
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             let token = format!("rotate-{}", short(&old));
 
             let err = err_of(&mut ctx, ".mesh config rotate-identity --yes");
@@ -23427,7 +23695,7 @@ mod tests {
         #[serial]
         fn rotate_with_no_identity_names_mesh_on() {
             let guard = TestConfigDirGuard::new("repl-mesh-rotate-no-identity");
-            let mut ctx = off_ctx();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
             let err = err_of(&mut ctx, ".mesh config rotate-identity");
 
@@ -23461,7 +23729,7 @@ mod tests {
                 let guard = TestConfigDirGuard::new("repl-mesh-rotate-self-trust");
                 let _capture = capture::install();
                 let (_, _, old) = minted_key(&guard);
-                let mut ctx = off_ctx();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
                 run_async(run(
                     &mut ctx,
@@ -23497,17 +23765,13 @@ mod tests {
             #[serial]
             fn mesh_on_tells_an_existing_identity_once_and_a_fresh_one_never() {
                 use crate::mesh::test_support::{loopback_relay, private_config};
-                use crate::testing::EnvVarGuard;
-                use crate::utils::get_env_name;
 
-                let guard = TestConfigDirGuard::new("repl-mesh-on-self-trust");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let (_, _, identity) = minted_key(&guard);
+                let env = MeshTestEnv::new("repl-mesh-on-self-trust").with_capture();
+                let (_, _, identity) = minted_key(&env.config);
                 let notice = self_trust_notice(&identity);
-                run_async(async {
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(private_config(addr.port()), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
                     ctx.session = Some(Session::default());
 
                     run(&mut ctx, ".mesh on --yes").await.unwrap();
@@ -23527,7 +23791,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(out[summary + 1], notice, "{out:?}");
 
-                    fs::remove_dir_all(guard.path.join("mesh")).unwrap();
+                    fs::remove_dir_all(env.config.path.join("mesh")).unwrap();
                     let before = stdout_lines().len();
                     run(&mut ctx, ".mesh on --yes").await.unwrap();
                     run(&mut ctx, ".mesh off --yes").await.unwrap();
@@ -23580,7 +23844,7 @@ mod tests {
                     .unwrap()
                     .seed_self_trust(&old, true, SystemTime::now())
                     .unwrap();
-                let mut ctx = off_ctx();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let sink = RecordingHookSink::attach(&ctx.app.mesh.hooks());
 
                 let (dry_run, out) = rotate_twice(&mut ctx, &old);
@@ -23626,7 +23890,7 @@ mod tests {
                     format!("version: {TRUST_FILE_VERSION}\nself_trust_seeded: true\n"),
                 )
                 .unwrap();
-                let mut ctx = off_ctx();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
                 let (dry_run, out) = rotate_twice(&mut ctx, &old);
 
@@ -23664,7 +23928,7 @@ mod tests {
                 let _capture = capture::install();
                 let (_, _, old) = minted_key(&guard);
                 let trust_path = corrupt_trust_file(&guard);
-                let mut ctx = off_ctx();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
                 run_async(run(&mut ctx, ".mesh config rotate-identity")).unwrap();
 
@@ -23693,7 +23957,7 @@ mod tests {
                 let _capture = capture::install();
                 let (_, _, old) = minted_key(&guard);
                 let trust_path = corrupt_trust_file(&guard);
-                let mut ctx = off_ctx();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
                 let err = run_async(run(
                     &mut ctx,
@@ -23807,23 +24071,19 @@ mod tests {
             use crate::mesh::events::RecordingHookSink;
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
-            use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
+            use crate::mesh::idle::{IdleNotify, Origin};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
-            use crate::mesh::notify::{
-                Notification, NotificationSink, RenderedNotification, Source,
-            };
+            use crate::mesh::notify::{Notification, Source};
             use crate::mesh::pending::INBOUND_RECORD_VERSION;
             use crate::mesh::rfc3339_utc;
             use crate::mesh::test_support::{
-                FakeNode, PEER_TTL, PeerSighting, PeerStub, StartedRuntime, TempDir,
-                TransportRelay, closed_port, held_port, loopback_relay, mesh_paths, private_config,
-                serve_as_daemon, serve_as_sink, snapshot_fixture, started_runtime,
-                started_runtime_on, started_runtime_on_with, started_runtime_with,
+                FakeNode, PEER_TTL, PeerSighting, PeerStub, RecordingIdleSink, RecordingSink,
+                StartedRuntime, TempDir, TransportRelay, closed_port, held_port, loopback_relay,
+                mesh_paths, private_config, serve_as_daemon, serve_as_sink, snapshot_fixture,
+                started_runtime, started_runtime_on, started_runtime_on_with, started_runtime_with,
                 started_runtime_with_options, status_round_trip, wait_until,
             };
             use crate::mesh::trust::{KeyChangeOutcome, LiveMesh, TrustOptions};
-            use crate::testing::EnvVarGuard;
-            use crate::utils::get_env_name;
             use parking_lot::Mutex;
             use rmpv::Value;
             use rns_transport::iface::tcp_server::TcpServer;
@@ -23913,24 +24173,6 @@ mod tests {
                     .verdict
             }
 
-            #[derive(Default)]
-            struct Recording(Mutex<Vec<String>>);
-
-            impl IdleSink for Recording {
-                fn push(&self, note: IdleNotify) -> std::result::Result<(), IdleNotify> {
-                    self.0.lock().push(note.text.plain());
-                    Ok(())
-                }
-
-                fn request_sync(&self) {}
-            }
-
-            impl NotificationSink for Recording {
-                fn notify(&self, rendered: RenderedNotification) {
-                    self.0.lock().extend(rendered.lines().iter().cloned());
-                }
-            }
-
             /// An envoy that takes nothing and only counts how often it is interrupted.
             #[derive(Default)]
             struct BusyEnvoy {
@@ -23961,10 +24203,10 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-off");
                 run_async(async {
                     let started = started_runtime("repl-mesh-off").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
-                    let notifier = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
+                    let notifier = Arc::new(RecordingSink::default());
                     let envoy = Arc::new(BusyEnvoy::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     ctx.app.mesh.set_notifier(notifier.clone());
@@ -23988,11 +24230,11 @@ mod tests {
                         origin: Origin::Local,
                         model_note: None,
                     }));
-                    assert_eq!(idle.0.lock().as_slice(), ["still routed"]);
+                    assert_eq!(idle.texts().as_slice(), ["still routed"]);
                     ctx.app
                         .mesh
                         .notify(Notification::new(Source::Mesh, "still printed"));
-                    let printed = notifier.0.lock();
+                    let printed = notifier.lines();
                     assert_eq!(printed.len(), 1, "{printed:?}");
                     assert!(printed[0].contains("still printed"), "{printed:?}");
                     started.relay_handle.abort();
@@ -24005,16 +24247,14 @@ mod tests {
             #[test]
             #[serial]
             fn exit_agent_with_a_session_held_leaves_the_mesh_first() {
-                let guard = TestConfigDirGuard::new("repl-mesh-exit-agent");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                run_async(async {
-                    let mut ctx = ctx_with(
+                let env = MeshTestEnv::new("repl-mesh-exit-agent").with_capture();
+                env.run(async {
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     let hooks = RecordingHookSink::attach(&ctx.app.mesh.hooks());
                     let options = NodeOptions {
@@ -24062,18 +24302,17 @@ mod tests {
             #[test]
             #[serial]
             fn after_session_entered_joins_an_agent_session_and_is_quiet_without_one() {
-                let guard = TestConfigDirGuard::new("repl-mesh-after-entered");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install_non_interactive();
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-after-entered")
+                    .with_script(prompt_script::install_non_interactive())
+                    .with_capture();
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
                             ..private_config(addr.port())
                         },
-                        true,
                     );
                     ctx.agent = Some(Agent::test_new(AgentConfig {
                         name: "plain".to_string(),
@@ -24131,7 +24370,7 @@ mod tests {
 
                 #[test]
                 fn running_agent_names_the_agent_and_nothing_without_one() {
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     assert_eq!(running_agent(&ctx), None);
                     ctx.agent = Some(pr_reviewer());
                     assert_eq!(running_agent(&ctx).as_deref(), Some("pr-reviewer"));
@@ -24142,20 +24381,18 @@ mod tests {
                 #[test]
                 #[serial]
                 fn joining_an_agent_session_announces_the_agent_label() {
-                    let guard = TestConfigDirGuard::new("repl-mesh-agent-label");
-                    let _cache =
-                        EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                    let _script = prompt_script::install_non_interactive();
-                    let _capture = capture::install();
-                    run_async(async {
+                    let env = MeshTestEnv::new("repl-mesh-agent-label")
+                        .with_script(prompt_script::install_non_interactive())
+                        .with_capture();
+                    env.run(async {
                         let (addr, relay_handle, _) = loopback_relay().await;
-                        let mut ctx = ctx_with(
+                        let mut ctx = test_ctx(
+                            CtxMode::Tools,
                             MeshConfig {
                                 enabled: true,
                                 display_name: Some("alice".to_string()),
                                 ..private_config(addr.port())
                             },
-                            true,
                         );
                         ctx.agent = Some(pr_reviewer());
                         ctx.session = Some(Session::default());
@@ -24181,17 +24418,15 @@ mod tests {
             #[test]
             #[serial]
             fn before_session_left_keeps_the_node_when_no_session_is_held() {
-                let guard = TestConfigDirGuard::new("repl-mesh-before-left");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-before-left").with_capture();
+                env.run(async {
                     let started = started_runtime("repl-mesh-before-left").await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
 
@@ -24223,7 +24458,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-superseded").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let now = SystemTime::now();
@@ -24315,7 +24550,7 @@ mod tests {
                             config.propagation_nodes = pinned.clone();
                         })
                         .await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let table = started.runtime.propagation_nodes();
                         for (node, hops) in [(&first, 4), (&second, 5), (&stranger, 1)] {
@@ -24372,7 +24607,7 @@ mod tests {
                     run_async(async {
                         let (started, relay) =
                             started_runtime_on_doomed_relay("repl-mesh-peers-alone").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let runtime = started.runtime.clone();
                         leave_relay(relay, &runtime).await;
@@ -24428,7 +24663,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let started = started_runtime("repl-mesh-peers-no-route").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let runtime = started.runtime.clone();
                         let (unrouted, _) = heard_peer(&runtime, "Tia", SystemTime::now());
@@ -24520,7 +24755,7 @@ mod tests {
                         let temp = start_as("temp", &tmp, addr.port()).await;
                         let temp_slot = Arc::new(MeshSlot::default());
                         temp_slot.install(temp.clone()).unwrap();
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(a.clone()).unwrap();
                         let temp_dest = temp.current_destination_hash();
                         heard_as_you(&a, &temp_dest);
@@ -24613,7 +24848,7 @@ mod tests {
                             (&a, &a_dest, &b_dest, "a", "b"),
                             (&b, &b_dest, &a_dest, "b", "a"),
                         ] {
-                            let mut ctx = ctx_with(MeshConfig::default(), true);
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                             ctx.app.mesh.install(runtime.clone()).unwrap();
                             let (own8, sibling8) = (short(own), short(sibling));
                             assert!(
@@ -24717,7 +24952,7 @@ mod tests {
                                 .session
                         };
                         assert_eq!(card_session().as_deref(), Some("temp"));
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(a.clone()).unwrap();
                         let temp_dest = temp.current_destination_hash();
                         let dest8 = short(&temp_dest).to_string();
@@ -24788,7 +25023,7 @@ mod tests {
                         let (addr, relay_handle, _) = loopback_relay().await;
                         let tmp = TempDir::new("repl-mesh-own-label-brief");
                         let a = start_as("a", &tmp, addr.port()).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(a.clone()).unwrap();
                         ctx.app.mesh.publish(MeshSnapshot {
                             session: CardSource::shared_session(ctx.app.mesh.as_ref()),
@@ -24839,7 +25074,7 @@ mod tests {
                         let temp = start_as("temp", &tmp, relay.port).await;
                         let temp_slot = Arc::new(MeshSlot::default());
                         temp_slot.install(temp.clone()).unwrap();
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(a.clone()).unwrap();
                         let temp_dest = temp.current_destination_hash();
                         heard_as_you(&a, &temp_dest);
@@ -24990,7 +25225,7 @@ mod tests {
                         let temp = start_as("temp", &tmp, addr.port()).await;
                         let temp_slot = Arc::new(MeshSlot::default());
                         temp_slot.install(temp.clone()).unwrap();
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(a.clone()).unwrap();
                         let now = SystemTime::now();
                         let peer = hex_lower(&[0x5e; 16]);
@@ -25117,7 +25352,7 @@ mod tests {
                             let temp = start_as("temp", &tmp, addr.port()).await;
                             let temp_slot = Arc::new(MeshSlot::default());
                             temp_slot.install(temp.clone()).unwrap();
-                            let mut ctx = ctx_with(MeshConfig::default(), true);
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                             ctx.app.mesh.install(a.clone()).unwrap();
                             let temp_dest = temp.current_destination_hash();
                             let forger = hex_lower(&[0x7a; 16]);
@@ -25211,7 +25446,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-known-instance").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let now = SystemTime::now();
@@ -25295,7 +25530,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-peers-boundary").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let peers = started.runtime.peers();
                     let now = SystemTime::now();
@@ -25429,13 +25664,11 @@ mod tests {
             #[test]
             #[serial]
             fn inbox_drain_marks_this_nodes_own_replies_and_names_the_peer_they_answered() {
-                use crate::mesh::message::RawPeerMessage;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-inbox-own-replies");
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-inbox-own-replies").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let peer = hex_lower(&[0xab; 16]);
                     started.runtime.peers().observe(
@@ -25451,24 +25684,12 @@ mod tests {
                         SystemTime::now(),
                     );
                     let own = started.runtime.current_destination_hash();
-                    let question = PeerMessage::new(RawPeerMessage {
-                        source_identity: hex_lower(&[0xcd; 16]),
-                        source_destination: peer.clone(),
-                        destination: own.clone(),
-                        title: None,
-                        content: "content of m1".to_string(),
-                        fields: None,
-                        timestamp: 0.0,
-                        message_id: "m1".repeat(16),
-                        in_reply_to: None,
-                        kind: PeerKind::Message,
-                        via: PeerVia::Direct,
-                        thread: None,
-                        disposition: None,
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    });
+                    let question = PeerMessage::fixture()
+                        .with_source_identity(hex_lower(&[0xcd; 16]))
+                        .with_source_destination(peer.clone())
+                        .with_destination(own.clone())
+                        .with_content("content of m1")
+                        .with_timestamp(0.0);
                     ctx.app
                         .mesh
                         .record_envoy_exchange(&question, "content of r1");
@@ -25516,33 +25737,21 @@ mod tests {
             #[test]
             #[serial]
             fn inbox_drain_heads_the_envoys_filed_reply_this_node() {
-                use crate::mesh::message::RawPeerMessage;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-inbox-envoy-reply");
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-inbox-envoy-reply").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let peer = hex_lower(&[0xab; 16]);
-                    let question = PeerMessage::new(RawPeerMessage {
-                        source_identity: hex_lower(&[0xcd; 16]),
-                        source_destination: peer.clone(),
-                        destination: started.runtime.current_destination_hash(),
-                        title: None,
-                        content: "is the build green?".to_string(),
-                        fields: None,
-                        timestamp: 0.0,
-                        message_id: "a1".repeat(16),
-                        in_reply_to: None,
-                        kind: PeerKind::Ask,
-                        via: PeerVia::Direct,
-                        thread: None,
-                        disposition: None,
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    });
+                    let question = PeerMessage::fixture()
+                        .with_source_identity(hex_lower(&[0xcd; 16]))
+                        .with_source_destination(peer.clone())
+                        .with_destination(started.runtime.current_destination_hash())
+                        .with_content("is the build green?")
+                        .with_timestamp(0.0)
+                        .with_message_id("a1".repeat(16))
+                        .with_kind(PeerKind::Ask);
 
                     ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
                     let out = out_of(&mut ctx, ".mesh messaging inbox").await.unwrap();
@@ -25584,33 +25793,21 @@ mod tests {
             #[test]
             #[serial]
             fn inbox_drain_after_mesh_off_still_heads_the_reply_this_node_filed() {
-                use crate::mesh::message::RawPeerMessage;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-inbox-reply-after-off");
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-inbox-reply-after-off").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let peer = hex_lower(&[0xab; 16]);
-                    let question = PeerMessage::new(RawPeerMessage {
-                        source_identity: hex_lower(&[0xcd; 16]),
-                        source_destination: peer.clone(),
-                        destination: started.runtime.current_destination_hash(),
-                        title: None,
-                        content: "is the build green?".to_string(),
-                        fields: None,
-                        timestamp: 0.0,
-                        message_id: "a1".repeat(16),
-                        in_reply_to: None,
-                        kind: PeerKind::Ask,
-                        via: PeerVia::Direct,
-                        thread: None,
-                        disposition: None,
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    });
+                    let question = PeerMessage::fixture()
+                        .with_source_identity(hex_lower(&[0xcd; 16]))
+                        .with_source_destination(peer.clone())
+                        .with_destination(started.runtime.current_destination_hash())
+                        .with_content("is the build green?")
+                        .with_timestamp(0.0)
+                        .with_message_id("a1".repeat(16))
+                        .with_kind(PeerKind::Ask);
                     ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     started.relay_handle.abort();
@@ -25640,16 +25837,15 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_and_off_flip_the_session_config_and_the_tool_catalog() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on");
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(private_config(addr.port()), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
                     ctx.session = Some(Session::default());
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
                     assert!(mesh_tool_names(&ctx).is_empty());
-                    let idle = Arc::new(Recording::default());
-                    let notifier = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
+                    let notifier = Arc::new(RecordingSink::default());
                     let envoy = Arc::new(BusyEnvoy::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     ctx.app.mesh.set_notifier(notifier.clone());
@@ -25666,7 +25862,7 @@ mod tests {
                         model_note: None,
                     }));
                     assert!(
-                        idle.0.lock().contains(&"routed after on".to_string()),
+                        idle.texts().contains(&"routed after on".to_string()),
                         "the idle hook attached before `.mesh on` still receives events"
                     );
                     ctx.app
@@ -25674,8 +25870,7 @@ mod tests {
                         .notify(Notification::new(Source::Mesh, "printed after on"));
                     assert!(
                         notifier
-                            .0
-                            .lock()
+                            .lines()
                             .iter()
                             .any(|line| line.contains("printed after on")),
                         "the notifier attached before `.mesh on` still prints"
@@ -25757,8 +25952,7 @@ mod tests {
                 use crate::client::{Model, ModelData};
                 use crate::graph::session_turn::chat_tool_declarations;
 
-                let guard = TestConfigDirGuard::new("repl-mesh-graph-chat");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
+                let env = MeshTestEnv::new("repl-mesh-graph-chat");
                 let name = "graph_chat_mesh";
                 std::fs::create_dir_all(paths::agent_data_dir(name)).unwrap();
                 std::fs::write(
@@ -25768,9 +25962,9 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                run_async(async {
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(private_config(addr.port()), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
                     let mut data = ModelData::new("fc-model");
                     data.supports_function_calling = true;
                     ctx.model = Model::from_config("openai", &[data]).remove(0);
@@ -25813,18 +26007,17 @@ mod tests {
             #[test]
             #[serial]
             fn autostart_joins_the_mesh_without_a_prompt() {
-                let guard = TestConfigDirGuard::new("repl-mesh-autostart");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install_non_interactive();
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-autostart")
+                    .with_script(prompt_script::install_non_interactive())
+                    .with_capture();
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
                             ..private_config(addr.port())
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
 
@@ -25869,16 +26062,14 @@ mod tests {
             #[test]
             #[serial]
             fn exit_session_leaves_the_mesh_without_deciding_against_the_next_session() {
-                let guard = TestConfigDirGuard::new("repl-mesh-exit-session");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                run_async(async {
-                    let mut ctx = ctx_with(
+                let env = MeshTestEnv::new("repl-mesh-exit-session").with_capture();
+                env.run(async {
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     // The node fires through the slot's hooks, as a joined node does.
                     let hooks = RecordingHookSink::attach(&ctx.app.mesh.hooks());
@@ -25933,12 +26124,12 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-autostart-already-on");
                 run_async(async {
                     let started = started_runtime("repl-mesh-autostart-already-on").await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
@@ -25958,12 +26149,10 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_writes_nothing_to_disk_and_status_objective_is_session_scoped() {
-                let guard = TestConfigDirGuard::new("repl-mesh-objective");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-objective").with_capture();
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(private_config(addr.port()), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
                     ctx.session = Some(Session::default());
 
                     run(&mut ctx, ".mesh on --yes").await.unwrap();
@@ -25975,7 +26164,7 @@ mod tests {
                         crate::mesh::snapshot::TurnState::idle_now(),
                     );
                     assert!(
-                        !guard.path.join("config.yaml").exists(),
+                        !env.config.path.join("config.yaml").exists(),
                         "`.mesh on` must not persist"
                     );
 
@@ -26029,7 +26218,7 @@ mod tests {
                     }
 
                     run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(!guard.path.join("config.yaml").exists());
+                    assert!(!env.config.path.join("config.yaml").exists());
                     relay_handle.abort();
                 });
             }
@@ -26046,7 +26235,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-help-on").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let hash = "ab".repeat(16);
 
@@ -26140,7 +26329,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-node").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
 
@@ -26269,7 +26458,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(Arc::clone(&runtime)).unwrap();
                     let label = format!("private 127.0.0.1:{closed}");
 
@@ -26298,7 +26487,7 @@ mod tests {
                 let guard = TestConfigDirGuard::new("repl-mesh-rotate-while-on");
                 run_async(async {
                     let started = started_runtime("repl-mesh-rotate-while-on").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let path = identity::identity_path();
                     let minted = identity::load_or_mint_identity(&path).unwrap();
@@ -26329,7 +26518,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-predecessors").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
 
@@ -26472,7 +26661,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-liveness").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
 
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
@@ -26650,7 +26839,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-order").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
 
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
@@ -26699,7 +26888,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-envoy-memory-off-line").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     assert!(started.runtime.envoy_memory().is_none());
 
@@ -26728,7 +26917,7 @@ mod tests {
                         c.envoy_memory.enabled = true;
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let store = started
                         .runtime
@@ -26819,7 +27008,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-superseded").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -26898,7 +27087,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-superseded-denied").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -26987,7 +27176,7 @@ mod tests {
                 run_async(async {
                     let started =
                         started_runtime("repl-mesh-trust-superseded-refused-instance").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let (old_dest, old_identity) = heard_peer(&runtime, "Tia", SystemTime::now());
@@ -27098,7 +27287,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-probe-collision-all").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27187,7 +27376,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-peers-aged-out-successor").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27268,7 +27457,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-peers-aged-out-denied").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27336,7 +27525,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-peers-protected-label").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27389,7 +27578,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-peers-presence-refused-label").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27461,7 +27650,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-protected-label").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27509,9 +27698,9 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-probe-peers-judges-only").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27567,9 +27756,9 @@ mod tests {
                         runtime.trust().records()
                     );
                     assert!(
-                        idle.0.lock().is_empty(),
+                        idle.texts().is_empty(),
                         "listing tells the owner nothing: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
                     assert!(runtime.trust().records().iter().any(|r| r.hash == old_dest));
 
@@ -27598,9 +27787,9 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-probe-presence-remedies").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let runtime = started.runtime.clone();
                     let trust = runtime.trust();
@@ -27668,11 +27857,11 @@ mod tests {
                     };
 
                     assert_eq!(judge(&new_identity, heard_at), refused);
-                    assert_eq!(idle.0.lock().len(), 1, "{:#?}", idle.0.lock());
+                    assert_eq!(idle.texts().len(), 1, "{:#?}", idle.texts());
                     assert!(
-                        idle.0.lock()[0].starts_with("error: "),
+                        idle.texts()[0].starts_with("error: "),
                         "{:#?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
                     let aged_out = heard_at + PEER_TTL;
                     assert_eq!(
@@ -27769,12 +27958,7 @@ mod tests {
                          admitted with the old row gone"
                     );
 
-                    assert_eq!(
-                        idle.0.lock().len(),
-                        1,
-                        "one line only: {:#?}",
-                        idle.0.lock()
-                    );
+                    assert_eq!(idle.texts().len(), 1, "one line only: {:#?}", idle.texts());
                     assert!(
                         trust
                             .records()
@@ -27842,9 +28026,9 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-probe-info-served-labels").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -27921,9 +28105,9 @@ mod tests {
                         runtime.trust().records()
                     );
                     assert!(
-                        idle.0.lock().is_empty(),
+                        idle.texts().is_empty(),
                         "describing tells the owner nothing: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
@@ -27942,7 +28126,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-probe-mark-keepers").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -28017,13 +28201,12 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_accepted_at_the_prompt_reaches_start() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-accepted");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on-accepted")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(private_config(addr.port()), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
                     ctx.session = Some(Session::default());
 
                     run(&mut ctx, ".mesh on").await.unwrap();
@@ -28074,14 +28257,14 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_prints_one_warning_per_unreachable_interface_and_the_node_serves() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-partial");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on-partial")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let closed = closed_port().await;
                     let relay = TransportRelay::start().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
@@ -28095,7 +28278,6 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
 
@@ -28145,14 +28327,14 @@ mod tests {
             #[test]
             #[serial]
             fn autostart_prints_the_warning_for_an_unreachable_interface() {
-                let guard = TestConfigDirGuard::new("repl-mesh-autostart-partial");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install_non_interactive();
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-autostart-partial")
+                    .with_script(prompt_script::install_non_interactive())
+                    .with_capture();
+                env.run(async {
                     let closed = closed_port().await;
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
                             interfaces: vec![
@@ -28167,7 +28349,6 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
 
@@ -28198,13 +28379,13 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_warns_with_the_relay_tail_for_a_non_loopback_interface() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-partial-remote");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on-partial-remote")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Public {
@@ -28218,7 +28399,6 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
 
@@ -28270,13 +28450,13 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_with_every_relay_refused_fails_with_the_hint_and_no_warning() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-all-refused");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on-all-refused")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let closed = closed_port().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![MeshInterface::Private {
                                 host: "127.0.0.1".to_string(),
@@ -28284,7 +28464,6 @@ mod tests {
                             }],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
 
@@ -28313,14 +28492,14 @@ mod tests {
             #[test]
             #[serial]
             fn second_mesh_on_repeats_no_warning() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-twice-partial");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true, true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on-twice-partial")
+                    .with_script(prompt_script::install(&[true, true]))
+                    .with_capture();
+                env.run(async {
                     let closed = closed_port().await;
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
@@ -28334,7 +28513,6 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
 
@@ -28365,14 +28543,14 @@ mod tests {
             #[test]
             #[serial]
             fn info_flips_the_retrying_row_to_connected_after_a_late_connect() {
-                let guard = TestConfigDirGuard::new("repl-mesh-info-late-connect");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-info-late-connect")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let (held, socket) = held_port().await;
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
@@ -28386,10 +28564,9 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let label = format!("private 127.0.0.1:{held}");
 
@@ -28405,17 +28582,16 @@ mod tests {
                         "{before}"
                     );
                     assert!(
-                        idle.0.lock().is_empty(),
+                        idle.texts().is_empty(),
                         "nothing connected yet: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
 
                     // Something starts listening on the held port.
                     let listener = socket.listen(16).unwrap();
                     let (sink_handle, _) = serve_as_sink(listener).await;
                     wait_until("the idle line for the late connect", || {
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .any(|text| *text == format!("{label} connected"))
                     })
@@ -28439,14 +28615,13 @@ mod tests {
                         "the late interface now counts among the connected ones"
                     );
                     assert_eq!(
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .filter(|text| **text == format!("{label} connected"))
                             .count(),
                         1,
                         "{:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
                     assert_eq!(
                         warnings(),
@@ -28467,14 +28642,14 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_warns_with_the_local_daemon_tail_for_any_loopback_address() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-partial-loopback-block");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on-partial-loopback-block")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let closed = closed_port().await;
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
@@ -28488,7 +28663,6 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
                     let label = format!("private 127.0.0.2:{closed}");
@@ -28631,14 +28805,14 @@ mod tests {
             #[test]
             #[serial]
             fn info_follows_a_local_rnsd_through_connecting_connected_lost_and_back() {
-                let guard = TestConfigDirGuard::new("repl-mesh-info-local-round-trip");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-info-local-round-trip")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let (entry, endpoint) = absent_local_entry(closed_port().await);
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
@@ -28649,10 +28823,9 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     let label = format!("local rnsd at {endpoint}");
                     let relay_label = format!("private 127.0.0.1:{}", addr.port());
@@ -28745,8 +28918,7 @@ mod tests {
                     assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
 
                     let told = || -> Vec<String> {
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .filter(|text| text.contains("local rnsd"))
                             .cloned()
@@ -28798,17 +28970,17 @@ mod tests {
             fn mesh_on_beside_a_relay_warns_and_lists_a_dialing_local_rnsd_with_its_dial_reason() {
                 use crate::testing::{info_snapshot, install_log_collector};
 
-                let guard = TestConfigDirGuard::new("repl-mesh-local-dialing-reason");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
+                let env = MeshTestEnv::new("repl-mesh-local-dialing-reason")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
                 install_log_collector();
-                run_async(async {
+                env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
                     let relay_label = format!("private 127.0.0.1:{}", addr.port());
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     let (entry, endpoint) = absent_local_entry(closed_port().await);
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Private {
@@ -28819,7 +28991,6 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
                     ctx.app.mesh.set_idle(idle.clone());
@@ -28898,12 +29069,11 @@ mod tests {
                         stderr_lines()
                     );
                     assert!(
-                        idle.0
-                            .lock()
+                        idle.texts()
                             .iter()
                             .all(|text| !text.contains("local rnsd")),
                         "a local rnsd prints no idle line: {:?}",
-                        idle.0.lock()
+                        idle.texts()
                     );
 
                     run(&mut ctx, ".mesh off --yes").await.unwrap();
@@ -28924,11 +29094,10 @@ mod tests {
             #[test]
             #[serial]
             fn a_second_local_entry_is_refused_before_the_preview_even_beside_a_live_relay() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-two-locals");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-on-two-locals")
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
+                env.run(async {
                     let (port_a, _held_a) = held_port().await;
                     let (port_b, _held_b) = held_port().await;
                     let (first, _) = absent_local_entry(port_a);
@@ -28944,12 +29113,12 @@ mod tests {
                         vec![relay.clone(), first.clone(), second.clone()],
                         vec![first.clone(), second.clone()],
                     ] {
-                        let mut ctx = ctx_with(
+                        let mut ctx = test_ctx(
+                            CtxMode::Tools,
                             MeshConfig {
                                 interfaces,
                                 ..MeshConfig::default()
                             },
-                            true,
                         );
                         ctx.session = Some(Session::default());
                         let before = stdout_lines().len();
@@ -28982,11 +29151,10 @@ mod tests {
             #[test]
             #[serial]
             fn info_lists_each_interface_exactly_once_across_off_on_and_off_again() {
-                let guard = TestConfigDirGuard::new("repl-mesh-info-rows-once");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _script = prompt_script::install(&[true]);
-                let _capture = capture::install();
-                run_async(async {
+                let env = MeshTestEnv::new("repl-mesh-info-rows-once")
+                    .with_script(prompt_script::install(&[true]))
+                    .with_capture();
+                env.run(async {
                     let closed = closed_port().await;
                     let (addr, relay_handle, _) = loopback_relay().await;
                     let interfaces = vec![
@@ -29008,12 +29176,12 @@ mod tests {
                             format!("private 127.0.0.1:{closed}"),
                         ]
                     );
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces,
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.session = Some(Session::default());
 
@@ -29114,7 +29282,8 @@ mod tests {
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-rows-node-wins").await;
                     // Settings the REPL holds name three interfaces the node never joined.
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             interfaces: vec![
                                 MeshInterface::Lan,
@@ -29129,7 +29298,6 @@ mod tests {
                             ],
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let states = started.runtime.interface_states();
@@ -29162,7 +29330,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-off-declined").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     ctx.set_mesh_enabled_for_session(true);
 
@@ -29187,7 +29355,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-declined-sends").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let hash = heard_trusted_peer(&started.runtime, ctx.app.mesh.as_ref());
 
@@ -29222,7 +29390,7 @@ mod tests {
                 let _script = prompt_script::install_non_interactive();
                 run_async(async {
                     let started = started_runtime("repl-mesh-non-tty").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let hash = heard_trusted_peer(&started.runtime, ctx.app.mesh.as_ref());
 
@@ -29255,7 +29423,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-yes-in-text").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let hash = heard_trusted_peer(&started.runtime, ctx.app.mesh.as_ref());
 
@@ -29316,7 +29484,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-answer").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let asked_peer = "ab".repeat(16);
@@ -29437,7 +29605,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-follow-up-notice").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let asked_peer = "ab".repeat(16);
@@ -29507,7 +29675,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-grant-refuse-names").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let peer = "ab".repeat(16);
@@ -29582,7 +29750,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-answer-block").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let asked_peer = "ab".repeat(16);
@@ -29780,7 +29948,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-answer-empty-quoted").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let asked_peer = "ab".repeat(16);
@@ -29967,7 +30135,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-answer-access").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let asker_peer = "12".repeat(16);
@@ -30120,21 +30288,19 @@ mod tests {
             #[test]
             #[serial]
             fn fresh_id_is_not_committed_when_the_real_start_is_refused() {
-                let guard = TestConfigDirGuard::new("repl-mesh-fresh-refused");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
+                let env = MeshTestEnv::new("repl-mesh-fresh-refused").with_capture();
                 let id = "fedcba9876543210".repeat(2);
                 let session: Session = serde_yaml::from_str(&format!(
                     "model: provider:test\nmessages: []\nmesh_instance_id: {id}"
                 ))
                 .unwrap();
                 assert!(!session.dirty());
-                run_async(async {
+                env.run(async {
                     let closed_port = {
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         listener.local_addr().unwrap().port()
                     };
-                    let mut ctx = ctx_with(private_config(closed_port), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(closed_port));
                     ctx.session = Some(session);
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
 
@@ -30181,7 +30347,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-status-unresolvable").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let name = session_destination_name("probe");
@@ -30240,7 +30406,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let started = started_runtime("repl-mesh-status-left-mesh").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let runtime = started.runtime.clone();
                         let now = SystemTime::now();
@@ -30281,7 +30447,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let started = started_runtime("repl-mesh-fetch-no-route-name").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let runtime = started.runtime.clone();
                         let now = SystemTime::now();
@@ -30333,7 +30499,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-request-unresolvable").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let name = session_destination_name("probe");
@@ -30410,7 +30576,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-request-keyed-unroutable").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let name = session_destination_name("probe");
@@ -30485,7 +30651,7 @@ mod tests {
                     )
                     .await;
                     pair.introduce_b_to_a().await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(pair.node_a.clone()).unwrap();
                     let a_instance = pair.node_a.destination_hash().await;
                     let b_hex = pair.responder.desc.address_hash.to_hex_string();
@@ -30546,7 +30712,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-route-wait-ctrl-c").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let name = session_destination_name("probe");
@@ -30667,7 +30833,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-status-refusal").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let sighting = |dest: u8, identity: u8, name: &str| PeerSighting {
@@ -30778,7 +30944,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-knocks").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let known = hex_lower(&[0x5a; 16]);
@@ -30804,11 +30970,7 @@ mod tests {
                     let out = stdout_lines();
                     assert!(out.iter().any(|line| line.contains("Kay")), "{out:?}");
                     assert!(out.iter().any(|line| line.contains(&known)), "{out:?}");
-                    let warned: Vec<String> = capture::lines()
-                        .into_iter()
-                        .filter(|(stream, _)| *stream == capture::Stream::Err)
-                        .map(|(_, text)| text)
-                        .collect();
+                    let warned = stderr_lines();
                     assert!(
                         warned.iter().any(|line| line
                             .contains("The list of requests to be trusted could not be read")),
@@ -30850,7 +31012,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-unheard").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let unheard = hex_lower(&[0x6c; 16]);
 
@@ -30895,7 +31057,7 @@ mod tests {
                 run_async(async {
                     let started = started_runtime("repl-mesh-hash-prefix").await;
                     let runtime = started.runtime.clone();
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let (destination, identity) = heard_peer(&runtime, "Tia", now);
@@ -31104,7 +31266,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-knock-only").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
                     let trusted_dest = heard_trusted_peer(&started.runtime, slot);
@@ -31187,7 +31349,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-message-standing").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let sighting = |dest: u8, identity: u8, name: &str| PeerSighting {
@@ -31367,7 +31529,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-message-gate-first").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let unheard = hex_lower(&[0x77; 16]);
@@ -31461,7 +31623,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-teaching").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let (heard, _) = heard_peer(&started.runtime, "Tia", SystemTime::now());
 
@@ -31526,7 +31688,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-declined").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let (heard, _) = heard_peer(&started.runtime, "Tia", SystemTime::now());
 
@@ -31567,7 +31729,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-unheard").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let unheard = hex_lower(&[0x77; 16]);
 
@@ -31613,7 +31775,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-message-status-parity").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let sighting = |dest: u8, identity: u8, name: &str| PeerSighting {
@@ -31760,7 +31922,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-confirm").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -31832,7 +31994,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-session-name").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let (dest, _) = heard_peer(&started.runtime, "Tia", SystemTime::now());
                     let dest8 = short(&dest).to_string();
@@ -31912,7 +32074,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-session-name-arity").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let now = SystemTime::now();
@@ -32057,7 +32219,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-wording").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
 
@@ -32122,7 +32284,7 @@ mod tests {
                 let _script = prompt_script::install_non_interactive();
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-non-tty").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -32192,7 +32354,7 @@ mod tests {
                 let _script = prompt_script::install(&[true]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-identity").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (_, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -32245,7 +32407,7 @@ mod tests {
                     let _script = prompt_script::install(&[true]);
                     run_async(async {
                         let started = started_runtime("repl-mesh-trust-own-identity").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let trust = started.runtime.trust();
                         let own = started.runtime.fingerprint().to_string();
@@ -32322,7 +32484,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let started = started_runtime("repl-mesh-trust-other-identity").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let (_, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
 
@@ -32348,7 +32510,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-prune").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -32433,7 +32595,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-prune-marked").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -32515,7 +32677,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-identity").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -32653,7 +32815,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-knock-only").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -32710,7 +32872,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-hash-shape").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
 
                     for flag in ["", " --yes"] {
@@ -32742,7 +32904,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-bare-trust-on").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -32802,7 +32964,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-dest").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -32874,7 +33036,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-vs-block").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -32994,7 +33156,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-deny-only").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -33051,7 +33213,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-identity-refused-count").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -33100,7 +33262,7 @@ mod tests {
                 let _non_tty = prompt_script::install_non_interactive();
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-refuse-non-tty").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -33143,7 +33305,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-sentence-order").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -33192,7 +33354,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-dry-run").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -33239,7 +33401,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-bound-dry-run").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -33281,7 +33443,7 @@ mod tests {
                 let _script = prompt_script::install(&[false]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-preview-lift").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -33342,7 +33504,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-bound").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -33383,7 +33545,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-twice").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -33436,7 +33598,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-block-twice-note").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let dest = hex_lower(&[0x6e; 16]);
@@ -33517,7 +33679,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-unblock-standing").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -33675,7 +33837,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-unblock-identity").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -33739,7 +33901,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-blocked-identity").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -33792,7 +33954,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-unblock-not-blocked").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -33843,7 +34005,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-stranger").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (_, id, _) = announced_peer();
@@ -33901,7 +34063,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-claims-only").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let memory = started.runtime.memory();
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", SystemTime::now());
@@ -34003,7 +34165,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-cadence").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", now);
@@ -34070,7 +34232,7 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-sibling-trust-cadence");
                 run_async(async {
                     let started = started_runtime("repl-mesh-sibling-trust-cadence").await;
-                    let ctx = ctx_with(MeshConfig::default(), true);
+                    let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", now);
@@ -34137,7 +34299,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-names").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -34226,7 +34388,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-pending-access").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let memory = started.runtime.memory();
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", SystemTime::now());
@@ -34359,7 +34521,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-block-identity-twice").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -34428,7 +34590,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-block-recorded-instance").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -34503,7 +34665,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-knocks").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let gate = started.runtime.knock_gate();
@@ -34677,7 +34839,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knocks-dropped").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -34751,7 +34913,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-revoke-user-keeps-requests").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let trust = runtime.trust();
@@ -34838,7 +35000,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-user-by-session").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -34880,7 +35042,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-user-by-knock").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -34935,7 +35097,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-backfill-dry-run").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -35005,7 +35167,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-alias").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -35091,7 +35253,7 @@ mod tests {
                         c.envoy_memory.enabled = true;
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let store = started
@@ -35255,7 +35417,7 @@ mod tests {
                         c.envoy_memory.enabled = true;
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let store = started
@@ -35352,7 +35514,7 @@ mod tests {
                         c.envoy_memory.enabled = true;
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let third = started
@@ -35414,7 +35576,7 @@ mod tests {
                         move |c| c.envoy_memory = config
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let served = started
@@ -35553,7 +35715,7 @@ mod tests {
                         assert!(!c.envoy_memory.enabled, "the memory is off by default");
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     assert!(
                         started.runtime.envoy_memory().is_none(),
@@ -35733,7 +35895,7 @@ mod tests {
                         move |c| c.envoy_memory = config
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let served = started
@@ -35970,7 +36132,7 @@ mod tests {
                         move |c| c.envoy_memory = config
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let served = started
@@ -36026,7 +36188,7 @@ mod tests {
                         .join("envoy-sessions")
                         .join("fork-instance");
 
-                    let locked = ModeRestore::read_only(&fork_dir);
+                    let locked = RestoreMode::read_only(&fork_dir);
                     if fs::File::create(fork_dir.join("probe-write-check")).is_ok() {
                         // A user that ignores directory modes (root) cannot stage the failure.
                         let _ = fs::remove_file(fork_dir.join("probe-write-check"));
@@ -36110,7 +36272,7 @@ mod tests {
                         }
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -36242,7 +36404,7 @@ mod tests {
                             }
                         })
                         .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let served = started
@@ -36453,7 +36615,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-peer-table").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -36512,7 +36674,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-withdrawn-verbs").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -36608,7 +36770,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-forget-trusted-all").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -36726,7 +36888,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-identity-sweeps").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -36855,7 +37017,7 @@ mod tests {
                         c.envoy_memory.enabled = true;
                     })
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let store = started
                         .runtime
@@ -36930,7 +37092,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-peer-table-only-refusal").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -37014,7 +37176,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-refuse-lift-roundtrip").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -37149,7 +37311,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-untrust-forged-row").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -37229,7 +37391,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-record-less-refusal-visible").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -37372,7 +37534,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-prune-refused").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -37458,7 +37620,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-deny-only-lift").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -37546,7 +37708,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-backfill").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -37647,7 +37809,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-rebind-silent").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -37723,7 +37885,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-forget-rebind").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -37837,7 +37999,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-refusal-name").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -37955,7 +38117,7 @@ mod tests {
                 run_async(async {
                     let started =
                         started_runtime("repl-mesh-usage-probe-plain-denied-forget").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -38090,7 +38252,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-sibling-deny").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -38248,7 +38410,7 @@ mod tests {
                 let _script = prompt_script::install(&[true; 4]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-knock-proof").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -38337,7 +38499,7 @@ mod tests {
                     let slot_a = Arc::new(MeshSlot::default());
                     slot_a.install(a.runtime.clone()).unwrap();
                     slot_a.rename_session("review");
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(b.runtime.clone()).unwrap();
                     let (a_rt, b_rt) = (&a.runtime, &b.runtime);
                     let a_dest = a_rt.current_destination_hash();
@@ -38416,7 +38578,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-trust-identity-refused").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -38463,7 +38625,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let (fake, started) = runtime_with_fake_node("repl-mesh-fetch").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     fake.script.reply_with([Value::Array(vec![])]);
 
@@ -38502,7 +38664,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let (fake, started) = runtime_with_fake_node("repl-mesh-fetch-busy").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     // Nothing scripted: the fake stays silent and the fetch waits in round 1.
                     let blocked = tokio::spawn({
@@ -38536,7 +38698,7 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-fetch-no-node");
                 run_async(async {
                     let started = started_runtime("repl-mesh-fetch-no-node").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
 
                     let err = refusal(&mut ctx, ".mesh messaging sync").await;
@@ -38558,12 +38720,12 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let (fake, started) = runtime_with_fake_node("repl-mesh-fetch-quiet").await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             announce: false,
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     fake.script.reply_with([Value::Array(vec![])]);
@@ -38594,12 +38756,12 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let (fake, started) = runtime_with_fake_node("repl-mesh-fetch-zero").await;
-                    let mut ctx = ctx_with(
+                    let mut ctx = test_ctx(
+                        CtxMode::Tools,
                         MeshConfig {
                             propagation_sync_interval_secs: 0,
                             ..MeshConfig::default()
                         },
-                        true,
                     );
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     fake.script.reply_with([Value::Array(vec![])]);
@@ -38634,7 +38796,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let (fake, started) = runtime_with_fake_node("repl-mesh-fetch-held").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let lock_dir = mesh_cache_dir(started.runtime.cache_dir());
                     fs::create_dir_all(&lock_dir).unwrap();
@@ -38697,7 +38859,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-non-tty").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let (heard, _) = heard_peer(&started.runtime, "Tia", SystemTime::now());
 
@@ -38756,7 +38918,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-untrusted").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let (heard, _) = heard_peer(&started.runtime, "Tia", SystemTime::now());
 
@@ -38800,7 +38962,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-denied").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let now = SystemTime::now();
                     let (denied, _) = heard_peer(&started.runtime, "Dot", now);
@@ -38866,7 +39028,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-key-changed").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -38943,7 +39105,7 @@ mod tests {
                     )
                     .await;
                     let started = started_runtime_on("repl-mesh-knock-direct", stub.port()).await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     stub.know_identity(started.runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -39015,7 +39177,7 @@ mod tests {
                     let started =
                         started_runtime_on("repl-mesh-link-failed-held-path", stub.port()).await;
                     let runtime = started.runtime.clone();
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(runtime.clone()).unwrap();
                     stub.know_identity(runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -39103,7 +39265,7 @@ mod tests {
                             .await;
                     let started = started_runtime_on("repl-mesh-left-peer", stub.port()).await;
                     let runtime = started.runtime.clone();
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(runtime.clone()).unwrap();
                     stub.know_identity(runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -39281,7 +39443,7 @@ mod tests {
                 })
                 .await;
                 let runtime = started.runtime.clone();
-                let ctx = ctx_with(MeshConfig::default(), true);
+                let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 ctx.app.mesh.install(runtime.clone()).unwrap();
                 stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
                 // Heard already in this run, so a later announce of the stub asks for no
@@ -39624,9 +39786,9 @@ mod tests {
                     let started =
                         started_runtime_on("repl-mesh-left-back-silent", stub.port()).await;
                     let runtime = started.runtime.clone();
-                    let ctx = ctx_with(MeshConfig::default(), true);
+                    let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(runtime.clone()).unwrap();
-                    let idle = Arc::new(Recording::default());
+                    let idle = Arc::new(RecordingIdleSink::default());
                     ctx.app.mesh.set_idle(idle.clone());
                     stub.know_identity(runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -39651,7 +39813,7 @@ mod tests {
                     })
                     .await;
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                    assert!(idle.0.lock().is_empty(), "{:?}", idle.0.lock());
+                    assert!(idle.texts().is_empty(), "{:?}", idle.texts());
 
                     let now = SystemTime::now();
                     let asked = now - Duration::from_secs(2 * 86400);
@@ -39681,12 +39843,12 @@ mod tests {
                         ),
                         crate::mesh::test_support::LeftMark::Marked
                     );
-                    announce_until(&stub, "the is-back line", || !idle.0.lock().is_empty()).await;
+                    announce_until(&stub, "the is-back line", || !idle.texts().is_empty()).await;
                     assert!(runtime.peers().get(&peer).unwrap().left_at.is_none());
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     stub.announce(Some("Tia")).await;
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    let lines = idle.0.lock().clone();
+                    let lines = idle.texts();
                     assert_eq!(
                         lines,
                         [format!(
@@ -39718,7 +39880,7 @@ mod tests {
                     .await;
                     let started =
                         started_runtime_on("repl-mesh-knock-expired-route", stub.port()).await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     stub.know_identity(started.runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -39778,7 +39940,7 @@ mod tests {
                     .await;
                     let started =
                         started_runtime_on("repl-mesh-not-trusted-by-peer", stub.port()).await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     stub.know_identity(started.runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -39870,7 +40032,7 @@ mod tests {
                         )
                         .await;
                         let started = started_runtime_on("repl-mesh-no-answer", stub.port()).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         stub.announce(Some("Tia")).await;
                         let peer = stub.destination_hex();
@@ -39949,7 +40111,7 @@ mod tests {
                     .await;
                     let started =
                         started_runtime_on("repl-mesh-status-no-provider", stub.port()).await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     stub.trust(
                         &started.runtime.current_destination_hash(),
@@ -40016,7 +40178,7 @@ mod tests {
                     .await;
                     let started =
                         started_runtime_on("repl-mesh-status-refusal-name", stub.port()).await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     stub.know_identity(started.runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
@@ -40095,7 +40257,7 @@ mod tests {
                         },
                     )
                     .await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let own = started.runtime.current_destination_hash();
                     bea.trust(&own, started.runtime.fingerprint());
@@ -40172,7 +40334,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-known-refusals").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let identity = PrivateIdentity::new_from_rand(OsRng);
@@ -40253,7 +40415,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knocks-dropped-forgotten").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let runtime = started.runtime.clone();
                     let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
@@ -40330,7 +40492,7 @@ mod tests {
                 impl Rig {
                     async fn new(tag: &str) -> Self {
                         let started = started_runtime(tag).await;
-                        let ctx = ctx_with(MeshConfig::default(), true);
+                        let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let now = SystemTime::now();
                         let key = PrivateIdentity::new_from_rand(OsRng);
@@ -40659,7 +40821,7 @@ mod tests {
                         let to_b = b.runtime.current_destination_hash();
                         let slot_a = Arc::new(MeshSlot::default());
                         slot_a.install(a.runtime.clone()).unwrap();
-                        let ctx = ctx_with(MeshConfig::default(), true);
+                        let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(b.runtime.clone()).unwrap();
                         Self {
                             relay,
@@ -40882,7 +41044,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime("repl-mesh-first-contact-unanswered").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let unheard = hex_lower(&[0x5d; 16]);
                         assert_eq!(
@@ -40969,7 +41131,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime("repl-mesh-first-contact-ctrl-c").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let unheard = hex_lower(&[0x6e; 16]);
 
@@ -41054,7 +41216,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime("repl-mesh-first-contact-malformed").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let non_hex = "z".repeat(32);
                         for line in [
@@ -41162,7 +41324,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime("repl-mesh-prefix-refusals").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let live = ctx.app.mesh.command_prefix().clone();
                         let _prefix = live_prefix_override::install(live.clone());
@@ -41217,7 +41379,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let started = started_runtime("repl-mesh-prefix-knocks").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let _prefix =
                             live_prefix_override::install(ctx.app.mesh.command_prefix().clone());
@@ -41266,7 +41428,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let started = started_runtime("repl-mesh-typed-vault").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let live = ctx.app.mesh.command_prefix().clone();
                         let _prefix = live_prefix_override::install(live.clone());
@@ -41332,19 +41494,17 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_refuses_a_pre_scope_trust_file_and_stays_off() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-pre-scope-trust");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let trust_path = crate::mesh::mesh_config_dir(&guard.path).join("trust.yaml");
+                let env = MeshTestEnv::new("repl-mesh-on-pre-scope-trust").with_capture();
+                let trust_path = crate::mesh::mesh_config_dir(&env.config.path).join("trust.yaml");
                 fs::create_dir_all(trust_path.parent().unwrap()).unwrap();
                 let old = pre_scope_trust_file();
                 fs::write(&trust_path, &old).unwrap();
-                run_async(async {
+                env.run(async {
                     let closed_port = {
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         listener.local_addr().unwrap().port()
                     };
-                    let mut ctx = ctx_with(private_config(closed_port), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(closed_port));
                     ctx.session = Some(session_with_id());
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
 
@@ -41380,20 +41540,18 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_refuses_a_pre_scope_peer_table_and_stays_off() {
-                let guard = TestConfigDirGuard::new("repl-mesh-on-pre-scope-peers");
-                let cache_dir = guard.path.join("cache");
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), &cache_dir);
-                let _capture = capture::install();
+                let env = MeshTestEnv::new("repl-mesh-on-pre-scope-peers").with_capture();
+                let cache_dir = env.cache_dir();
                 let peers_path = crate::mesh::mesh_cache_dir(&cache_dir).join("peers.json");
                 fs::create_dir_all(peers_path.parent().unwrap()).unwrap();
                 let old = br#"{"version":1,"peers":[]}"#.to_vec();
                 fs::write(&peers_path, &old).unwrap();
-                run_async(async {
+                env.run(async {
                     let closed_port = {
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         listener.local_addr().unwrap().port()
                     };
-                    let mut ctx = ctx_with(private_config(closed_port), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, private_config(closed_port));
                     ctx.session = Some(session_with_id());
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
 
@@ -41428,7 +41586,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knocks-pre-scope").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let path = started.runtime.knock_gate().cache().path().to_path_buf();
                     let (dest, id, name_hash) = announced_peer();
@@ -41493,7 +41651,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-failed-write").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -41523,7 +41681,7 @@ mod tests {
                         short(&plain)
                     );
 
-                    let locked = ModeRestore::read_only(&mesh_dir);
+                    let locked = RestoreMode::read_only(&mesh_dir);
                     if fs::File::create(mesh_dir.join("probe-write-check")).is_ok() {
                         // A user that ignores directory modes (root) cannot stage the failure.
                         let _ = fs::remove_file(mesh_dir.join("probe-write-check"));
@@ -41639,7 +41797,7 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-forget-question").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -41768,7 +41926,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-verb-list").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let (dest, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
@@ -41890,7 +42048,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime("repl-mesh-usage-probe-completion-gate").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -42058,7 +42216,7 @@ mod tests {
                 run_async(async {
                     let started =
                         started_runtime("repl-mesh-usage-probe-prune-block-unblock").await;
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let trust = started.runtime.trust();
                     let now = SystemTime::now();
@@ -42189,7 +42347,7 @@ mod tests {
                     let runtime = started.runtime.clone();
                     let mut config = MeshConfig::default();
                     adjust(&mut config);
-                    let ctx = ctx_with(config, true);
+                    let ctx = test_ctx(CtxMode::Tools, config);
                     ctx.app.mesh.install(runtime.clone()).unwrap();
                     stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
                     stub.announce(Some("Stub")).await;
@@ -42346,7 +42504,7 @@ mod tests {
                             },
                             ..MeshConfig::default()
                         };
-                        let ctx = ctx_with(config, true);
+                        let ctx = test_ctx(CtxMode::Tools, config);
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         publish_root(&ctx, &root.path);
                         let (_, locations) = share_locations(&ctx).unwrap();
@@ -43296,7 +43454,7 @@ mod tests {
                         },
                         ..MeshConfig::default()
                     };
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     publish_root(&ctx, &root.path);
                     let (_, locations) = share_locations(&ctx).unwrap();
 
@@ -43661,7 +43819,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-allow-force-peer");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-allow-force-peer-root");
                     seed_files(&root.path, &[".env"]);
                     publish_root(&ctx, &root.path);
@@ -43688,7 +43846,7 @@ mod tests {
                 fn allow_yes_with_dry_run_is_a_usage_error() {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     for verb in ["allow", "deny", "unshare"] {
                         let err = err_of(
                             &mut ctx,
@@ -43709,7 +43867,7 @@ mod tests {
                 fn allow_global_with_workspace_is_a_usage_error() {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     for verb in ["allow", "deny", "unshare"] {
                         let err = err_of(
                             &mut ctx,
@@ -44977,7 +45135,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-shares-off");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[true; 4]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-shares-off-root");
                     seed_files(&root.path, &["docs/a.md"]);
                     publish_root(&ctx, &root.path);
@@ -45058,7 +45216,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-shares-peer-no-rows");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-shares-peer-no-rows-root");
                     seed_files(&root.path, &["docs/a.md"]);
                     publish_root(&ctx, &root.path);
@@ -45101,7 +45259,7 @@ mod tests {
                         },
                         ..MeshConfig::default()
                     };
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     publish_root(&ctx, &root.path);
                     let (_, locations) = share_locations(&ctx).unwrap();
@@ -45199,7 +45357,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-on-preview-shares");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     let root = TempDir::new("repl-mesh-on-preview-shares-root");
                     seed_files(
@@ -45268,13 +45426,13 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-shares-no-root");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut off = off_ctx();
+                    let mut off = test_ctx(CtxMode::Tools, MeshConfig::default());
                     for line in [".mesh files list", ".mesh files list --effective"] {
                         assert_eq!(err_of(&mut off, line), SHARE_ROOT_UNKNOWN, "{line}");
                     }
                     run_async(async {
                         let started = started_runtime("repl-mesh-shares-no-root").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         for line in [
                             ".mesh files allow docs/**",
@@ -45643,7 +45801,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-count");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false, false]);
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     let root = TempDir::new("repl-mesh-probe-on-preview-count-root");
                     seed_files(
@@ -45705,7 +45863,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime("repl-mesh-probe-bare-on").await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         for verb in ["allow", "deny", "unshare"] {
                             let out = out_of(&mut ctx, &format!(".mesh files {verb}"))
@@ -45746,7 +45904,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-classify-off");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let dest = "3f9c2a7b1d4e6f80a1b2c3d4e5f60718";
 
                     let err = err_of(&mut ctx, &format!(".mesh files deny {dest}"));
@@ -45777,7 +45935,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-cap");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     let root = TempDir::new("repl-mesh-probe-on-preview-cap-root");
                     let many: Vec<String> = (0..LIST_PAGE_SIZE + 1)
@@ -45814,7 +45972,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-on-preview-denied-first");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     let root = TempDir::new("repl-mesh-on-preview-denied-first-root");
                     let mut many: Vec<String> = (0..LIST_PAGE_SIZE + 1)
@@ -45959,7 +46117,7 @@ mod tests {
                 fn peer_flag_without_a_value_is_a_usage_error_before_the_gate() {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     for line in [
                         ".mesh files allow docs/** --peer",
                         ".mesh files list --peer",
@@ -45983,7 +46141,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-refused");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     let root = TempDir::new("repl-mesh-probe-on-preview-refused-root");
                     seed_files(&root.path, &["docs/a.md"]);
@@ -46016,7 +46174,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-gate-order");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-probe-gate-order-root");
                     seed_files(
                         &root.path,
@@ -46214,7 +46372,7 @@ mod tests {
                         interfaces: vec![MeshInterface::Lan],
                         ..MeshConfig::default()
                     };
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     publish_root(&ctx, &root.path);
                     let (_, locations) = share_locations(&ctx).unwrap();
@@ -46543,7 +46701,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-allow-hash-off");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-probe-allow-hash-off-root");
                     seed_files(&root.path, &["docs/a.md"]);
                     publish_root(&ctx, &root.path);
@@ -46598,7 +46756,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-undeny-off");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-probe-undeny-off-root");
                     seed_files(&root.path, &["docs/a.md"]);
                     publish_root(&ctx, &root.path);
@@ -46637,7 +46795,7 @@ mod tests {
                     run_async(async {
                         let mut fx =
                             ShareFixture::new("repl-mesh-unprobeable-root", &["docs/a.md"]).await;
-                        let locked = ModeRestore::read_only(&fx.root.path);
+                        let locked = RestoreMode::read_only(&fx.root.path);
                         if fs::File::create(fx.root.path.join("probe-write-check")).is_ok() {
                             locked.restore();
                             fx.stop().await;
@@ -46673,7 +46831,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-shares-off-no-hint");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-shares-off-no-hint-root");
                     seed_files(&root.path, &["1/2.md"]);
                     publish_root(&ctx, &root.path);
@@ -46707,7 +46865,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-shares-no-rules");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-shares-no-rules-root");
                     publish_root(&ctx, &root.path.join("gone"));
                     let (_, locations) = share_locations(&ctx).unwrap();
@@ -46742,7 +46900,7 @@ mod tests {
                             "version: 1\nallow:\n- pattern: docs/**\ndeny:\n- pattern: secrets/**\n",
                         );
                         let before = fs::read_to_string(&fx.locations.global).unwrap();
-                        let locked = ModeRestore::read_only(&fx.root.path);
+                        let locked = RestoreMode::read_only(&fx.root.path);
                         if fs::File::create(fx.root.path.join("probe-write-check")).is_ok() {
                             locked.restore();
                             fx.stop().await;
@@ -46798,7 +46956,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-distinct-count");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     let root = TempDir::new("repl-mesh-probe-distinct-count-root");
                     seed_files(
@@ -47029,7 +47187,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     let peer = "ab".repeat(16);
                     {
-                        let mut ctx = off_ctx();
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         let root = TempDir::new("repl-mesh-probe-effective-why-root");
                         publish_root(&ctx, &root.path.join("gone"));
                         let (_, locations) = share_locations(&ctx).unwrap();
@@ -47050,7 +47208,7 @@ mod tests {
                     }
                     let _capture = capture::install();
                     {
-                        let mut ctx = off_ctx();
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         let root = TempDir::new("repl-mesh-probe-effective-refused-root");
                         seed_files(&root.path, &["docs/a.md"]);
                         publish_root(&ctx, &root.path);
@@ -47380,7 +47538,7 @@ mod tests {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
                     run_async(async {
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         for verb in ["allow", "deny", "unshare"] {
                             let err = refusal(
                                 &mut ctx,
@@ -47675,7 +47833,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-bare-dir-gate");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-probe-bare-dir-gate-root");
                     seed_files(&root.path, &["docs/a.md"]);
                     publish_root(&ctx, &root.path);
@@ -48026,7 +48184,7 @@ mod tests {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
                     {
-                        let mut ctx = off_ctx();
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         let root = TempDir::new("repl-mesh-probe-link-gate-root");
                         seed_files(&root.path, &["docs/a.md"]);
                         std::os::unix::fs::symlink("docs", root.path.join("dlink")).unwrap();
@@ -48177,7 +48335,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-git-slash-gate");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let root = TempDir::new("repl-mesh-probe-git-slash-gate-root");
                     seed_files(&root.path, &[".git/HEAD", "vendor/dep/.git/HEAD"]);
                     publish_root(&ctx, &root.path);
@@ -48946,7 +49104,7 @@ mod tests {
 
                     // Mesh OFF: the no-slash nested-`.git` spellings wait behind the gate;
                     // the slash form does not.
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     for line in [
                         ".mesh files allow vendor/dep/.git/HEAD",
                         ".mesh files allow vendor/*/.git/HEAD",
@@ -49192,7 +49350,7 @@ mod tests {
 
                     // Mesh OFF: the slash form behind a glob is pure and fires before the
                     // gate; the no-slash form needs the root and waits behind it.
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     for line in [
                         format!(".mesh files allow */{dir}/"),
                         format!(".mesh files deny **/{dir}/"),
@@ -49649,7 +49807,7 @@ mod tests {
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-exact");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false, false]);
-                    let mut ctx = ctx_with(config, true);
+                    let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     let root = TempDir::new("repl-mesh-probe-on-preview-exact-root");
                     let many: Vec<String> = (0..LIST_PAGE_SIZE)
@@ -49709,61 +49867,8 @@ mod tests {
 
                 mod request_verb {
                     use super::*;
-                    use crate::mesh::access::{
-                        ACCESS_REASON_MAX_CHARS, access_reply, decode_access,
-                    };
-                    use crate::mesh::test_support::{
-                        ACCESS_PATH, AdmittedRequest, Handler, RefusalCode, Reply,
-                    };
-                    use async_trait::async_trait;
-                    use std::sync::atomic::{AtomicBool, Ordering};
-
-                    /// The stub's `/access`: keeps every request that reaches it and
-                    /// answers with the outcome set, or not at all while none is. A held
-                    /// stub answers only once released.
-                    #[derive(Default)]
-                    struct ScriptedAccess {
-                        answer: Mutex<Option<AccessOutcome>>,
-                        asked: Mutex<Vec<ValidAccess>>,
-                        held: AtomicBool,
-                        release: tokio::sync::Notify,
-                    }
-
-                    impl ScriptedAccess {
-                        fn answer(&self, outcome: AccessOutcome) {
-                            *self.answer.lock() = Some(outcome);
-                        }
-
-                        fn hold(&self) {
-                            self.held.store(true, Ordering::SeqCst);
-                        }
-
-                        fn release(&self) {
-                            self.release.notify_one();
-                        }
-
-                        fn asked(&self) -> Vec<ValidAccess> {
-                            self.asked.lock().clone()
-                        }
-                    }
-
-                    #[async_trait]
-                    impl Handler for ScriptedAccess {
-                        async fn handle(&self, request: AdmittedRequest) -> Reply {
-                            let Ok(access) = decode_access(&request.body) else {
-                                return Reply::Code(RefusalCode::InvalidData);
-                            };
-                            let id = access.id.clone();
-                            self.asked.lock().push(access);
-                            if self.held.load(Ordering::SeqCst) {
-                                self.release.notified().await;
-                            }
-                            match &*self.answer.lock() {
-                                Some(outcome) => Reply::Value(access_reply(&id, outcome)),
-                                None => Reply::Silent,
-                            }
-                        }
-                    }
+                    use crate::mesh::access::ACCESS_REASON_MAX_CHARS;
+                    use crate::mesh::test_support::{ACCESS_PATH, ScriptedAccess};
 
                     async fn fixture(tag: &str) -> (PeerFixture, Arc<ScriptedAccess>) {
                         let fx = PeerFixture::new(tag).await;
@@ -50965,7 +51070,7 @@ mod tests {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
                     run_async(async {
-                        let mut off = ctx_with(MeshConfig::default(), true);
+                        let mut off = test_ctx(CtxMode::Tools, MeshConfig::default());
                         assert_eq!(refusal(&mut off, ".mesh files grant a-1").await, MESH_OFF);
                         assert_eq!(refusal(&mut off, ".mesh files refuse a-1").await, MESH_OFF);
 
@@ -51621,7 +51726,7 @@ mod tests {
                         )
                         .await;
                         pair.introduce_b_to_a().await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(pair.node_a.clone()).unwrap();
                         let workspace = TempDir::new("repl-mesh-grant-standing-live-root");
                         fs::create_dir_all(workspace.path.join("docs")).unwrap();
@@ -53165,7 +53270,7 @@ mod tests {
                         let store_dir = store.path().parent().unwrap().to_path_buf();
                         let dest8 = fx.dest();
 
-                        let locked = ModeRestore::read_only(&store_dir);
+                        let locked = RestoreMode::read_only(&store_dir);
                         if fs::File::create(store_dir.join("probe-write-check")).is_ok() {
                             let _ = fs::remove_file(store_dir.join("probe-write-check"));
                             drop(locked);
@@ -53303,7 +53408,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-pending-sweep").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
@@ -53339,7 +53444,7 @@ mod tests {
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
 
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [
                                 format!("access request old-a from Stub / {} expired", fx.dest()),
                                 format!(
@@ -53357,7 +53462,7 @@ mod tests {
                         assert_eq!(fx.pending_ids(), ["p1"]);
 
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
-                        assert_eq!(idle.0.lock().len(), 2, "each expiry is announced once");
+                        assert_eq!(idle.texts().len(), 2, "each expiry is announced once");
                         assert!(out.contains(" . expires in 6d . id p1"), "{out}");
                         fx.stop().await;
                     });
@@ -53377,7 +53482,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-unswept").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
@@ -53474,7 +53579,7 @@ mod tests {
                                 }
                             });
                             assert_eq!(
-                                *idle.0.lock(),
+                                idle.texts(),
                                 expected_idle,
                                 "the expiry line is pushed once, before the refusal: {line}"
                             );
@@ -53512,7 +53617,7 @@ mod tests {
                             "{out}"
                         );
                         assert_eq!(
-                            idle.0.lock().len(),
+                            idle.texts().len(),
                             5,
                             "a fresh row's dismissal sweeps nothing more"
                         );
@@ -53537,7 +53642,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-dismiss-own-copy").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let dest8 = fx.dest();
@@ -53546,7 +53651,7 @@ mod tests {
                         out_of(&mut fx.ctx, ".mesh envoy dismiss p1").await.unwrap();
 
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [format!("you declined the question from {who}")],
                             "one idle line, saying what the human did"
                         );
@@ -53882,7 +53987,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-id-reused").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let question =
@@ -53929,9 +54034,9 @@ mod tests {
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
 
                         assert!(
-                            idle.0.lock().is_empty(),
+                            idle.texts().is_empty(),
                             "a direct store write pushes no line; the slot's filing paths announce the displaced row: {:?}",
-                            idle.0.lock()
+                            idle.texts()
                         );
                         let listed: Vec<&str> =
                             out.lines().filter(|line| line.contains(" . id ")).collect();
@@ -53975,7 +54080,7 @@ mod tests {
                         let out = pending_out(&mut fx.ctx, ".").await.unwrap();
 
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [format!(
                                 "question gone from Stub / {} expired unanswered",
                                 fx.dest()
@@ -54191,7 +54296,7 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let fx = PeerFixture::new("repl-mesh-access-race-before-node").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let race = |id: &str| {
@@ -54228,7 +54333,7 @@ mod tests {
                             "nothing was sent for a closed request"
                         );
                         assert!(fx.grants().is_empty(), "no grant was written");
-                        assert!(idle.0.lock().is_empty(), "nothing is announced here");
+                        assert!(idle.texts().is_empty(), "nothing is announced here");
                         assert!(fx.pending_ids().is_empty());
                         fx.stop().await;
                     });
@@ -54251,7 +54356,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-unsweepable").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let long_ago = SystemTime::now() - Duration::from_secs(8 * 86_400);
                         fx.file_at("old-a", InboundKind::Access, &["src/x.rs"], long_ago);
@@ -54259,7 +54364,7 @@ mod tests {
                         fx.file("a1", InboundKind::Access, &["src/y.rs"]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let store_dir = store.path().parent().unwrap().to_path_buf();
-                        let locked = ModeRestore::read_only(&store_dir);
+                        let locked = RestoreMode::read_only(&store_dir);
                         if fs::File::create(store_dir.join("probe-write-check")).is_ok() {
                             let _ = fs::remove_file(store_dir.join("probe-write-check"));
                             drop(locked);
@@ -54283,7 +54388,7 @@ mod tests {
                                 "no paths, notice or block is printed before the refusal: {line}"
                             );
                             assert!(
-                                idle.0.lock().is_empty(),
+                                idle.texts().is_empty(),
                                 "a sweep that removed nothing announces nothing: {line}"
                             );
                             assert!(
@@ -54308,7 +54413,7 @@ mod tests {
                             !out.contains("old-"),
                             "the expired rows never render: {out}"
                         );
-                        let mut lines = idle.0.lock().clone();
+                        let mut lines = idle.texts();
                         lines.sort();
                         assert_eq!(
                             lines,
@@ -54337,7 +54442,6 @@ mod tests {
                 #[serial]
                 fn a_peers_refused_reply_keeps_the_peer_side_clause_beside_this_nodes_own_dismissal()
                  {
-                    use crate::mesh::message::RawPeerMessage;
                     use crate::mesh::pending::{
                         PENDING_RECORD_VERSION, PendingRecord, PendingState,
                     };
@@ -54370,24 +54474,17 @@ mod tests {
                         };
                         let from_stub =
                             |content: &str, id: &str, asked: &str, disposition: Disposition| {
-                                PeerMessage::new(RawPeerMessage {
-                                    source_identity: fx.stub.identity_hex(),
-                                    source_destination: fx.stub.destination_hex(),
-                                    destination: fx.started.runtime.current_destination_hash(),
-                                    title: None,
-                                    content: content.to_string(),
-                                    fields: None,
-                                    timestamp: 1_790_000_000.0,
-                                    message_id: id.repeat(16),
-                                    in_reply_to: Some(asked.repeat(16)),
-                                    kind: PeerKind::Reply,
-                                    via: PeerVia::Direct,
-                                    thread: Some(asked.repeat(16)),
-                                    disposition: Some(disposition),
-                                    retry_after: None,
-                                    parts: Vec::new(),
-                                    dropped_parts: 0,
-                                })
+                                PeerMessage::fixture()
+                                    .with_source_identity(fx.stub.identity_hex())
+                                    .with_source_destination(fx.stub.destination_hex())
+                                    .with_destination(fx.started.runtime.current_destination_hash())
+                                    .with_content(content)
+                                    .with_timestamp(1_790_000_000.0)
+                                    .with_message_id(id.repeat(16))
+                                    .with_in_reply_to(Some(asked.repeat(16)))
+                                    .with_kind(PeerKind::Reply)
+                                    .with_thread(Some(asked.repeat(16)))
+                                    .with_disposition(Some(disposition))
                             };
                         asked("4e");
                         asked("5f");
@@ -54644,7 +54741,7 @@ mod tests {
                         fx.file(kept_id, InboundKind::Question, &[]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let store_dir = store.path().parent().unwrap().to_path_buf();
-                        let locked = ModeRestore::read_only(&store_dir);
+                        let locked = RestoreMode::read_only(&store_dir);
                         if fs::File::create(store_dir.join("probe-write-check")).is_ok() {
                             let _ = fs::remove_file(store_dir.join("probe-write-check"));
                             drop(locked);
@@ -54700,7 +54797,7 @@ mod tests {
                                 config.envoy_memory.enabled = true;
                             })
                             .await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         let id = "7a8b9c0d1e2f3a4b7a8b9c0d1e2f3a4b";
                         let id8 = &id[..8];
@@ -54770,7 +54867,7 @@ mod tests {
                         assert_eq!(fx.pending_ids(), [id], "the untold question stays filed");
                         assert!(fx.stub.seen().is_empty(), "nothing reached the mesh");
                         assert!(
-                            idle.0.lock().is_empty(),
+                            idle.texts().is_empty(),
                             "no `you declined` line for a refusal the asker never heard"
                         );
                         assert_eq!(
@@ -54797,7 +54894,7 @@ mod tests {
                         );
                         assert!(fx.pending_ids().is_empty(), "the silent retry took it");
                         assert!(fx.stub.seen().is_empty(), "and sent nothing");
-                        assert!(idle.0.lock().is_empty(), "and announced nothing");
+                        assert!(idle.texts().is_empty(), "and announced nothing");
                         assert_eq!(
                             turns_of(&memory),
                             vec![asked.clone()],
@@ -54838,7 +54935,7 @@ mod tests {
                         );
                         assert_eq!(fx.heard(), HUMAN_DECLINED);
                         assert_eq!(
-                            idle.0.lock().clone(),
+                            idle.texts(),
                             [format!("you declined the question from {}", fx.who())],
                             "one idle line, once the asker heard"
                         );
@@ -54873,7 +54970,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-dismiss-all-sweeps").await;
-                        let idle = Arc::new(Recording::default());
+                        let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
@@ -54928,7 +55025,7 @@ mod tests {
                             store.get("old-q").unwrap().is_some(),
                             "a refused line reaches no sweep"
                         );
-                        assert!(idle.0.lock().is_empty());
+                        assert!(idle.texts().is_empty());
 
                         // The dry run of `--all` sweeps first: one expiry line, the row is
                         // gone from the store, and the listing shows only the live question.
@@ -54941,7 +55038,7 @@ mod tests {
                             "the expired question is never listed: {out}"
                         );
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             std::slice::from_ref(&expiry),
                             "exactly one expiry line, pushed by the sweep at the top of --all"
                         );
@@ -54980,7 +55077,7 @@ mod tests {
                         );
                         drop(script);
                         assert_eq!(
-                            *idle.0.lock(),
+                            idle.texts(),
                             [
                                 expiry,
                                 format!(
@@ -55182,8 +55279,6 @@ mod tests {
                 #[serial]
                 fn messaging_follow_up_continues_a_sent_messages_thread_after_its_reply_closed_it()
                 {
-                    use crate::mesh::message::RawPeerMessage;
-
                     let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-closed");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
@@ -55191,28 +55286,21 @@ mod tests {
                         let mut fx = PeerFixture::new("repl-mesh-follow-up-closed").await;
                         let to = fx.stub.destination_hex();
                         let from_stub = |id: &str, in_reply_to: Option<&str>, thread: &str| {
-                            PeerMessage::new(RawPeerMessage {
-                                source_identity: fx.stub.identity_hex(),
-                                source_destination: fx.stub.destination_hex(),
-                                destination: fx.started.runtime.current_destination_hash(),
-                                title: None,
-                                content: "done".to_string(),
-                                fields: None,
-                                timestamp: 1_790_000_000.0,
-                                message_id: id.to_string(),
-                                in_reply_to: in_reply_to.map(str::to_string),
-                                kind: if in_reply_to.is_some() {
+                            PeerMessage::fixture()
+                                .with_source_identity(fx.stub.identity_hex())
+                                .with_source_destination(fx.stub.destination_hex())
+                                .with_destination(fx.started.runtime.current_destination_hash())
+                                .with_content("done")
+                                .with_timestamp(1_790_000_000.0)
+                                .with_message_id(id)
+                                .with_in_reply_to(in_reply_to.map(str::to_string))
+                                .with_kind(if in_reply_to.is_some() {
                                     PeerKind::Reply
                                 } else {
                                     PeerKind::Message
-                                },
-                                via: PeerVia::Direct,
-                                thread: Some(thread.to_string()),
-                                disposition: in_reply_to.map(|_| Disposition::Answered),
-                                retry_after: None,
-                                parts: Vec::new(),
-                                dropped_parts: 0,
-                            })
+                                })
+                                .with_thread(Some(thread.to_string()))
+                                .with_disposition(in_reply_to.map(|_| Disposition::Answered))
                         };
                         out_of(
                             &mut fx.ctx,
@@ -55317,8 +55405,6 @@ mod tests {
                 #[test]
                 #[serial]
                 fn messaging_follow_up_by_the_short_id_the_inbox_shows_continues_a_closed_thread() {
-                    use crate::mesh::message::RawPeerMessage;
-
                     let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-closed-short");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
@@ -55332,24 +55418,17 @@ mod tests {
                         .await
                         .unwrap();
                         let id = fx.stub.seen()[0].id.clone();
-                        let reply = PeerMessage::new(RawPeerMessage {
-                            source_identity: fx.stub.identity_hex(),
-                            source_destination: fx.stub.destination_hex(),
-                            destination: fx.started.runtime.current_destination_hash(),
-                            title: None,
-                            content: "done".to_string(),
-                            fields: None,
-                            timestamp: 1_790_000_000.0,
-                            message_id: "7e".repeat(16),
-                            in_reply_to: Some(id.clone()),
-                            kind: PeerKind::Reply,
-                            via: PeerVia::Direct,
-                            thread: Some(id.clone()),
-                            disposition: Some(Disposition::Answered),
-                            retry_after: None,
-                            parts: Vec::new(),
-                            dropped_parts: 0,
-                        });
+                        let reply = PeerMessage::fixture()
+                            .with_source_identity(fx.stub.identity_hex())
+                            .with_source_destination(fx.stub.destination_hex())
+                            .with_destination(fx.started.runtime.current_destination_hash())
+                            .with_content("done")
+                            .with_timestamp(1_790_000_000.0)
+                            .with_message_id("7e".repeat(16))
+                            .with_in_reply_to(Some(id.clone()))
+                            .with_kind(PeerKind::Reply)
+                            .with_thread(Some(id.clone()))
+                            .with_disposition(Some(Disposition::Answered));
                         fx.ctx.app.mesh.deliver_peer(reply);
                         assert!(
                             !fx.ctx.app.mesh.correlations().is_open(&id),
@@ -55422,24 +55501,17 @@ mod tests {
                             kind: crate::mesh::pending::CorrelationKind::Message,
                         })
                         .unwrap();
-                    PeerMessage::new(crate::mesh::message::RawPeerMessage {
-                        source_identity: identity,
-                        source_destination: destination,
-                        destination: fx.started.runtime.current_destination_hash(),
-                        title: None,
-                        content: "done".to_string(),
-                        fields: None,
-                        timestamp: 1_790_000_000.0,
-                        message_id: id.to_string(),
-                        in_reply_to: Some(asked.to_string()),
-                        kind: PeerKind::Reply,
-                        via: PeerVia::Direct,
-                        thread: Some(claimed.to_string()),
-                        disposition: Some(Disposition::Answered),
-                        retry_after: None,
-                        parts: Vec::new(),
-                        dropped_parts: 0,
-                    })
+                    PeerMessage::fixture()
+                        .with_source_identity(identity)
+                        .with_source_destination(destination)
+                        .with_destination(fx.started.runtime.current_destination_hash())
+                        .with_content("done")
+                        .with_timestamp(1_790_000_000.0)
+                        .with_message_id(id)
+                        .with_in_reply_to(Some(asked.to_string()))
+                        .with_kind(PeerKind::Reply)
+                        .with_thread(Some(claimed.to_string()))
+                        .with_disposition(Some(Disposition::Answered))
                 }
 
                 /// A thread sent before this session kept where each message went has
@@ -56666,7 +56738,8 @@ mod tests {
                         )
                         .await;
                         pair.introduce_b_to_a().await;
-                        let mut ctx = ctx_with(
+                        let mut ctx = test_ctx(
+                            CtxMode::Tools,
                             MeshConfig {
                                 fetch: MeshFetch {
                                     inline_max_bytes: 1024,
@@ -56674,7 +56747,6 @@ mod tests {
                                 },
                                 ..MeshConfig::default()
                             },
-                            true,
                         );
                         ctx.app.mesh.install(pair.node_a.clone()).unwrap();
                         let workspace = TempDir::new("repl-mesh-attach-fetch-once-root");
@@ -57252,7 +57324,8 @@ mod tests {
                         )
                         .await;
                         pair.introduce_b_to_a().await;
-                        let mut ctx = ctx_with(
+                        let mut ctx = test_ctx(
+                            CtxMode::Tools,
                             MeshConfig {
                                 fetch: MeshFetch {
                                     inline_max_bytes: 1024,
@@ -57260,7 +57333,6 @@ mod tests {
                                 },
                                 ..MeshConfig::default()
                             },
-                            true,
                         );
                         ctx.app.mesh.install(pair.node_a.clone()).unwrap();
                         let workspace = TempDir::new("repl-mesh-attach-link-fetch-root");
@@ -57554,7 +57626,8 @@ mod tests {
                         )
                         .await;
                         pair.introduce_b_to_a().await;
-                        let mut ctx = ctx_with(
+                        let mut ctx = test_ctx(
+                            CtxMode::Tools,
                             MeshConfig {
                                 fetch: MeshFetch {
                                     inline_max_bytes: 1024,
@@ -57562,7 +57635,6 @@ mod tests {
                                 },
                                 ..MeshConfig::default()
                             },
-                            true,
                         );
                         ctx.app.mesh.install(pair.node_a.clone()).unwrap();
                         let workspace = TempDir::new("repl-mesh-attach-peer-side-root");
@@ -57706,29 +57778,8 @@ mod tests {
                 use super::*;
                 use crate::mesh::card::build_card;
                 use crate::mesh::message::PEER_WIRE_VERSION;
-                use crate::mesh::test_support::{AdmittedRequest, FETCH_PATH, Handler, Reply};
-                use async_trait::async_trait;
+                use crate::mesh::test_support::{FETCH_PATH, ScriptedFetch};
                 use sha2::{Digest as _, Sha256};
-                use std::collections::VecDeque;
-
-                /// The `/fetch` provider of a scripted peer: answers each request with the
-                /// next queued reply and keeps the request bodies it heard.
-                #[derive(Default)]
-                struct ScriptedFetch {
-                    replies: Mutex<VecDeque<Value>>,
-                    heard: Mutex<Vec<Value>>,
-                }
-
-                #[async_trait]
-                impl Handler for ScriptedFetch {
-                    async fn handle(&self, request: AdmittedRequest) -> Reply {
-                        self.heard.lock().push(request.body);
-                        match self.replies.lock().pop_front() {
-                            Some(value) => Reply::Value(value),
-                            None => Reply::Silent,
-                        }
-                    }
-                }
 
                 /// A node trusting a stub peer that trusts it back, the stub serving
                 /// `/fetch` from a script unless `serves_files` is off.
@@ -57750,7 +57801,7 @@ mod tests {
                         }
                         let started = started_runtime_on(tag, stub.port()).await;
                         let runtime = started.runtime.clone();
-                        let ctx = ctx_with(MeshConfig::default(), true);
+                        let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(runtime.clone()).unwrap();
                         stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
                         stub.announce(Some("Stub")).await;
@@ -57785,11 +57836,11 @@ mod tests {
                                 .into_iter()
                                 .map(|(key, value)| (Value::from(key), value)),
                         );
-                        self.script.replies.lock().push_back(Value::Map(entries));
+                        self.script.queue(Value::Map(entries));
                     }
 
                     fn heard(&self) -> Vec<Value> {
-                        self.script.heard.lock().clone()
+                        self.script.heard()
                     }
 
                     fn dest(&self) -> String {
@@ -57876,10 +57927,7 @@ mod tests {
                             ),
                             (Value::from("mtime"), Value::F64(1_700_000_000.0)),
                         ]);
-                        fx.script
-                            .replies
-                            .lock()
-                            .push_back(page(vec![entry], Value::from("page-2")));
+                        fx.script.queue(page(vec![entry], Value::from("page-2")));
                         let to = fx.stub.destination_hex();
                         let who = fx.started.runtime.who_at(&to).to_string();
                         let named = format!("{who}{}", hash_after(&who, &to));
@@ -57924,10 +57972,7 @@ mod tests {
                             Some("docs/")
                         );
 
-                        fx.script
-                            .replies
-                            .lock()
-                            .push_back(page(Vec::new(), Value::Nil));
+                        fx.script.queue(page(Vec::new(), Value::Nil));
                         let out = out_of(&mut fx.ctx, &format!(".mesh files list {to}"))
                             .await
                             .unwrap();
@@ -57976,7 +58021,7 @@ mod tests {
                             .trust()
                             .set_session_alias(&fx.stub.identity_hex(), &to, Some("bob[work]"), &[])
                             .unwrap();
-                        fx.script.replies.lock().push_back(Value::Map(vec![
+                        fx.script.queue(Value::Map(vec![
                             (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
                             (Value::from("entries"), Value::Array(Vec::new())),
                             (Value::from("next"), Value::Nil),
@@ -58038,7 +58083,7 @@ mod tests {
                                 (Value::from("mtime"), Value::F64(1_700_000_000.0)),
                             ])
                         };
-                        fx.script.replies.lock().push_back(Value::Map(vec![
+                        fx.script.queue(Value::Map(vec![
                             (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
                             (
                                 Value::from("entries"),
@@ -58071,7 +58116,7 @@ mod tests {
                             "{out}"
                         );
 
-                        fx.script.replies.lock().push_back(Value::Map(vec![(
+                        fx.script.queue(Value::Map(vec![(
                             Value::from("v"),
                             Value::from(PEER_WIRE_VERSION),
                         )]));
@@ -59025,7 +59070,7 @@ mod tests {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
                     run_async(async {
-                        let mut off = ctx_with(MeshConfig::default(), true);
+                        let mut off = test_ctx(CtxMode::Tools, MeshConfig::default());
                         assert_eq!(
                             refusal(
                                 &mut off,
@@ -59290,7 +59335,7 @@ mod tests {
                 impl PurgeFixture {
                     async fn new(tag: &str) -> Self {
                         let started = started_runtime(tag).await;
-                        let ctx = ctx_with(MeshConfig::default(), true);
+                        let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let outside = TempDir::new(&format!("{tag}-outside"));
                         fs::write(outside.path.join("target.txt"), b"keep me").unwrap();
@@ -59510,7 +59555,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime(ROOT_TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let root = started.runtime.inbox_staging().root().to_path_buf();
                         let nothing = format!("Nothing is staged under {}.", root.display());
@@ -59542,7 +59587,7 @@ mod tests {
                     let _script = prompt_script::install(&[true]);
                     run_async(async {
                         let started = started_runtime(ROOT_TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let root = started.runtime.inbox_staging().root().to_path_buf();
                         let sibling = root.parent().unwrap().join("other-instance");
@@ -59582,7 +59627,7 @@ mod tests {
                 fn inbox_purge_files_argument_errors_come_before_the_mesh_gate() {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
-                    let mut ctx = off_ctx();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
                     assert_eq!(
                         err_of(&mut ctx, ".mesh messaging inbox --purge-files"),
@@ -59644,7 +59689,7 @@ mod tests {
                     let _script = prompt_script::install(&[true]);
                     run_async(async {
                         let started = started_runtime(ROOT_TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let instance_dir = started.runtime.inbox_staging().root().to_path_buf();
                         let inbox_root = instance_dir.parent().unwrap().to_path_buf();
@@ -59707,7 +59752,7 @@ mod tests {
                     });
                     run_async(async {
                         let started = started_runtime(ROOT_TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let root = started.runtime.inbox_staging().root().to_path_buf();
                         let outside = TempDir::new(&format!("{ROOT_TAG}-outside-dir"));
@@ -59770,8 +59815,6 @@ mod tests {
             use super::*;
             use crate::config::mesh_config::EnvoyMemoryConfig;
             use crate::mesh::envoy_sessions::{EnvoyRole, EnvoySessions, EnvoyTurn};
-            use crate::testing::EnvVarGuard;
-            use crate::utils::get_env_name;
             use std::collections::BTreeMap;
 
             const TAG: &str = "repl-mesh-memory-forget";
@@ -59852,7 +59895,7 @@ mod tests {
             #[serial]
             fn bare_memory_prints_the_usage_and_any_other_sub_command_is_refused_naming_forget() {
                 let _capture = capture::install();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
                 run_async(run(&mut ctx, ".mesh envoy memory")).unwrap();
                 assert_eq!(
@@ -59884,7 +59927,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime(TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let cache_dir = started.runtime.cache_dir().to_path_buf();
                         seed(&cache_dir);
@@ -59921,7 +59964,7 @@ mod tests {
                     let _script = prompt_script::install_non_interactive();
                     run_async(async {
                         let started = started_runtime(TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let cache_dir = started.runtime.cache_dir().to_path_buf();
                         seed(&cache_dir);
@@ -59976,7 +60019,7 @@ mod tests {
                     });
                     run_async(async {
                         let started = started_runtime(TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let cache_dir = started.runtime.cache_dir().to_path_buf();
                         seed(&cache_dir);
@@ -60002,7 +60045,7 @@ mod tests {
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let started = started_runtime(TAG).await;
-                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let cache_dir = started.runtime.cache_dir().to_path_buf();
                         seed(&cache_dir);
@@ -60082,21 +60125,21 @@ mod tests {
             #[test]
             #[serial]
             fn forget_reaches_the_records_on_disk_while_the_mesh_and_the_memory_are_off() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 assert!(ctx.app.mesh.get().is_none());
                 assert!(!ctx.app.config.mesh.envoy_memory.enabled);
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_A} --yes"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_A} --yes"),
+                    ))
+                    .unwrap();
 
                 assert_eq!(
                         out.lines().last(),
@@ -60120,13 +60163,12 @@ mod tests {
             #[test]
             #[serial]
             fn forget_accepts_a_prefix_of_a_remembered_identity_while_the_mesh_is_off() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 assert!(ctx.app.mesh.get().is_none());
 
                 let err = err_of(&mut ctx, ".mesh envoy memory forget 00000000 --yes");
@@ -60134,14 +60176,15 @@ mod tests {
                     err,
                     "User 00000000 has not been heard from: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
                 );
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(
-                        ".mesh envoy memory forget {} --yes",
-                        ID_B[..8].to_uppercase()
-                    ),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(
+                            ".mesh envoy memory forget {} --yes",
+                            ID_B[..8].to_uppercase()
+                        ),
+                    ))
+                    .unwrap();
                 assert_eq!(
                     out.lines().last(),
                     Some(
@@ -60165,13 +60208,13 @@ mod tests {
             #[test]
             #[serial]
             fn forget_runs_on_an_unvalidated_config_while_the_mesh_is_off() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = ctx_with(
+                let mut ctx = test_ctx(
+                    CtxMode::Tools,
                     MeshConfig {
                         enabled: false,
                         envoy_memory: EnvoyMemoryConfig {
@@ -60180,12 +60223,12 @@ mod tests {
                         },
                         ..MeshConfig::default()
                     },
-                    true,
                 );
                 assert!(ctx.app.mesh.get().is_none());
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                    .unwrap();
 
                 let [row_a, row_b] = all_rows();
                 assert_eq!(
@@ -60204,11 +60247,10 @@ mod tests {
             #[test]
             #[serial]
             fn forget_with_nothing_remembered_says_so_and_asks_nothing() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let short_a = short(ID_A);
 
                 for (line, expected) in [
@@ -60225,18 +60267,18 @@ mod tests {
                         format!("The envoy remembers no thread 'a-first' of user {short_a}."),
                     ),
                 ] {
-                    let out = run_async(out_of(&mut ctx, &line)).unwrap();
+                    let out = env.run(out_of(&mut ctx, &line)).unwrap();
                     assert_eq!(out, expected, "{line}");
                 }
                 assert_eq!(prompt_script::prompts_asked(), 0);
-                assert!(!guard.path.join("cache").exists(), "nothing is created");
+                assert!(!env.cache_dir().exists(), "nothing is created");
             }
 
             #[test]
             #[serial]
             fn forget_refuses_a_bad_identity_a_bad_thread_a_thread_with_all_and_both_flags() {
                 let _capture = capture::install();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let usage = render_verb_help("envoy", "memory");
 
                 assert_eq!(
@@ -60284,15 +60326,14 @@ mod tests {
             #[test]
             #[serial]
             fn forget_fails_closed_when_the_stores_directory_cannot_be_listed() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let _env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
                 fs::create_dir_all(stores.parent().unwrap()).unwrap();
                 fs::write(&stores, "not a directory").unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
                 for line in [
                     ".mesh envoy memory forget all --yes".to_string(),
@@ -60322,15 +60363,13 @@ mod tests {
             #[test]
             #[serial]
             fn info_while_off_prints_the_envoy_memory_config_rows_but_no_count_row() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
+                let env = MeshTestEnv::new(TAG).with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 assert!(ctx.app.mesh.get().is_none());
 
-                let out = run_async(out_of(&mut ctx, ".mesh config show")).unwrap();
+                let out = env.run(out_of(&mut ctx, ".mesh config show")).unwrap();
 
                 for key in [
                     "envoy_memory.enabled",
@@ -60374,10 +60413,9 @@ mod tests {
                 use crate::testing::{install_log_collector, warn_snapshot};
 
                 install_log_collector();
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
@@ -60389,7 +60427,7 @@ mod tests {
                     "version: 1\n",
                 )
                 .unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let emptied = |since: &[String]| -> Vec<String> {
                     warn_snapshot()
                         .into_iter()
@@ -60400,17 +60438,18 @@ mod tests {
 
                 // The narrower scopes leave the store and so have nothing to warn of.
                 let before = warn_snapshot();
-                run_async(out_of(
+                env.run(out_of(
                     &mut ctx,
                     &format!(".mesh envoy memory forget {ID_A} a-second --yes"),
                 ))
                 .unwrap();
-                run_async(out_of(
+                env.run(out_of(
                     &mut ctx,
                     &format!(".mesh envoy memory forget {ID_B} --yes"),
                 ))
                 .unwrap();
-                run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run")).unwrap();
+                env.run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                    .unwrap();
                 assert_eq!(
                     emptied(&before),
                     Vec::<String>::new(),
@@ -60423,8 +60462,9 @@ mod tests {
 
                 // `envoy memory forget all` empties it and says so once, naming the directory.
                 let before = warn_snapshot();
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert!(out.contains("1 store whose index cannot be read"), "{out}");
                 let logged = emptied(&before);
                 assert_eq!(
@@ -60451,8 +60491,9 @@ mod tests {
 
                 // Emptied, the directory is no longer a store: nothing more to warn of.
                 let before = warn_snapshot();
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert_eq!(out, "The envoy remembers nothing.");
                 assert_eq!(emptied(&before), Vec::<String>::new());
                 assert_eq!(prompt_script::prompts_asked(), 0);
@@ -60472,28 +60513,27 @@ mod tests {
                 #[test]
                 #[serial]
                 fn forget_does_not_claim_a_thread_forgotten_that_a_refusing_store_still_holds() {
-                    let guard = TestConfigDirGuard::new(TAG);
-                    let _cache =
-                        EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                    let _capture = capture::install();
-                    let _script = prompt_script::install(&[]);
+                    let env = MeshTestEnv::new(TAG)
+                        .with_script(prompt_script::install(&[]))
+                        .with_capture();
                     let cache_dir = MeshPaths::from_env().cache_dir;
                     seed(&cache_dir);
                     let second = cache_dir.join("mesh").join("envoy-sessions").join("inst-b");
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
-                    let locked = ModeRestore::read_only(&second);
+                    let locked = RestoreMode::read_only(&second);
                     if fs::File::create(second.join("probe-write-check")).is_ok() {
                         // A user that ignores directory modes (root) cannot stage the failure.
                         let _ = fs::remove_file(second.join("probe-write-check"));
                         return;
                     }
 
-                    let out = run_async(out_of(
-                        &mut ctx,
-                        &format!(".mesh envoy memory forget {ID_A} --yes"),
-                    ))
-                    .unwrap();
+                    let out = env
+                        .run(out_of(
+                            &mut ctx,
+                            &format!(".mesh envoy memory forget {ID_A} --yes"),
+                        ))
+                        .unwrap();
                     locked.restore();
 
                     // inst-a gave up both of A's threads; inst-b still holds `a-first`.
@@ -60517,11 +60557,12 @@ mod tests {
                     );
 
                     // The remedy, now that the store can be written, clears what was kept.
-                    let out = run_async(out_of(
-                        &mut ctx,
-                        &format!(".mesh envoy memory forget {ID_A} --yes"),
-                    ))
-                    .unwrap();
+                    let out = env
+                        .run(out_of(
+                            &mut ctx,
+                            &format!(".mesh envoy memory forget {ID_A} --yes"),
+                        ))
+                        .unwrap();
                     assert_eq!(
                         out.lines().last(),
                         Some(
@@ -60549,29 +60590,28 @@ mod tests {
                 #[serial]
                 fn forget_of_a_thread_and_of_all_name_what_a_refusing_store_kept_and_their_own_remedy()
                  {
-                    let guard = TestConfigDirGuard::new(TAG);
-                    let _cache =
-                        EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                    let _capture = capture::install();
-                    let _script = prompt_script::install(&[]);
+                    let env = MeshTestEnv::new(TAG)
+                        .with_script(prompt_script::install(&[]))
+                        .with_capture();
                     let cache_dir = MeshPaths::from_env().cache_dir;
                     seed(&cache_dir);
                     let second = cache_dir.join("mesh").join("envoy-sessions").join("inst-b");
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     let short_a = short(ID_A);
 
-                    let locked = ModeRestore::read_only(&second);
+                    let locked = RestoreMode::read_only(&second);
                     if fs::File::create(second.join("probe-write-check")).is_ok() {
                         // A user that ignores directory modes (root) cannot stage the failure.
                         let _ = fs::remove_file(second.join("probe-write-check"));
                         return;
                     }
 
-                    let out = run_async(out_of(
-                        &mut ctx,
-                        &format!(".mesh envoy memory forget {ID_A} a-first --dry-run"),
-                    ))
-                    .unwrap();
+                    let out = env
+                        .run(out_of(
+                            &mut ctx,
+                            &format!(".mesh envoy memory forget {ID_A} a-first --dry-run"),
+                        ))
+                        .unwrap();
                     assert_eq!(
                         out,
                         format!(
@@ -60581,11 +60621,12 @@ mod tests {
                     );
                     assert_eq!(remembered(&cache_dir), seeded());
 
-                    let out = run_async(out_of(
-                        &mut ctx,
-                        &format!(".mesh envoy memory forget {ID_A} a-first --yes"),
-                    ))
-                    .unwrap();
+                    let out = env
+                        .run(out_of(
+                            &mut ctx,
+                            &format!(".mesh envoy memory forget {ID_A} a-first --yes"),
+                        ))
+                        .unwrap();
                     assert_eq!(
                         out,
                         format!(
@@ -60601,8 +60642,9 @@ mod tests {
                     let first = EnvoySessions::open(&cache_dir, "inst-a", &enabled()).unwrap();
                     assert_eq!(first.stats().unwrap(), (1, 1), "inst-a gave up a-first");
 
-                    let out =
-                        run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                    let out = env
+                        .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                        .unwrap();
                     let [row_a, row_b] = all_rows();
                     assert_eq!(
                         out.lines().collect::<Vec<_>>(),
@@ -60624,8 +60666,9 @@ mod tests {
                     assert_eq!(first.stats().unwrap(), (0, 0));
                     locked.restore();
 
-                    let out =
-                        run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                    let out = env
+                        .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                        .unwrap();
                     assert_eq!(
                         out.lines().last(),
                         Some("Forgot 2 remembered conversations of 2 users."),
@@ -60643,10 +60686,9 @@ mod tests {
             #[serial]
             fn forget_all_drops_an_unindexed_record_file_that_a_dry_run_and_an_identity_scope_leave()
              {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let second = cache_dir.join("mesh").join("envoy-sessions").join("inst-b");
@@ -60654,10 +60696,11 @@ mod tests {
                 fs::write(&orphan, "version: 1\n").unwrap();
                 let notes = second.join("notes.txt");
                 fs::write(&notes, "keep").unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                    .unwrap();
                 assert_eq!(
                     out.lines().next(),
                     Some(
@@ -60667,11 +60710,12 @@ mod tests {
                 );
                 assert!(orphan.exists(), "a dry run changes nothing");
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_A} --yes"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_A} --yes"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                         out.lines().last(),
                         Some(
@@ -60688,8 +60732,9 @@ mod tests {
                     "one identity's scope reaches the records it is named on alone"
                 );
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert_eq!(
                     out.lines().last(),
                     Some(
@@ -60714,10 +60759,9 @@ mod tests {
             #[serial]
             fn a_store_whose_index_cannot_be_read_is_named_and_all_empties_it_unread_while_an_identity_scope_leaves_it()
              {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let third = cache_dir.join("mesh").join("envoy-sessions").join("inst-c");
@@ -60726,12 +60770,13 @@ mod tests {
                 fs::write(&index, "{not json").unwrap();
                 let record = third.join(format!("{}.yaml", "ad".repeat(16)));
                 fs::write(&record, "version: 1\n").unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let short_a = short(ID_A);
                 let note = "1 store whose index cannot be read is left as it is and may hold more; run .mesh envoy memory forget all to empty it.";
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                    .unwrap();
                 let [row_a, row_b] = all_rows();
                 assert_eq!(
                     out.lines().collect::<Vec<_>>(),
@@ -60744,11 +60789,12 @@ mod tests {
                     "the unreadable store is counted in the listing: {out}"
                 );
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_A} --dry-run"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_A} --dry-run"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                     out.lines().collect::<Vec<_>>(),
                     [
@@ -60762,11 +60808,12 @@ mod tests {
                     "an identity scope says what it cannot reach: {out}"
                 );
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_A} --yes"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_A} --yes"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                         out.lines().rev().take(2).collect::<Vec<_>>(),
                         [
@@ -60788,8 +60835,9 @@ mod tests {
                     BTreeMap::from([(ID_B.to_string(), vec!["b-first".to_string()])])
                 );
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert_eq!(
                     out.lines().last(),
                     Some(
@@ -60812,10 +60860,9 @@ mod tests {
             #[test]
             #[serial]
             fn forget_all_reaches_a_store_that_holds_only_a_record_file_no_index_names() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
                 let orphan_only = stores.join("inst-z");
@@ -60824,21 +60871,23 @@ mod tests {
                 fs::write(&orphan, "version: 1\n").unwrap();
                 let notes = orphan_only.join("notes.txt");
                 fs::write(&notes, "keep").unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_A} --dry-run"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_A} --dry-run"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                     out,
                     format!("The envoy remembers nothing of user {}.", short(ID_A)),
                     "a record no index names is nobody's conversation"
                 );
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                    .unwrap();
                 assert_eq!(
                     out.lines().collect::<Vec<_>>(),
                     [
@@ -60849,14 +60898,16 @@ mod tests {
                 );
                 assert!(orphan.exists());
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert_eq!(out, "Forgot 1 record file that no index names.");
                 assert!(!orphan.exists());
                 assert!(notes.exists(), "only record files are swept");
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert_eq!(
                     out, "The envoy remembers nothing.",
                     "a directory with neither index nor record file is no store"
@@ -60870,24 +60921,24 @@ mod tests {
             #[test]
             #[serial]
             fn forget_of_an_identity_nothing_is_remembered_of_names_the_store_it_could_not_read() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let third = cache_dir.join("mesh").join("envoy-sessions").join("inst-c");
                 fs::create_dir_all(&third).unwrap();
                 let index = third.join("index.json");
                 fs::write(&index, "{not json").unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let short_b = short(ID_B);
                 let note = "1 store whose index cannot be read is left as it is and may hold more; run .mesh envoy memory forget all to empty it.";
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_B} --dry-run"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_B} --dry-run"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                     out,
                     format!(
@@ -60895,11 +60946,12 @@ mod tests {
                     )
                 );
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_B} x --yes"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_B} x --yes"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                     out,
                     format!(
@@ -60919,10 +60971,9 @@ mod tests {
             #[test]
             #[serial]
             fn forget_all_empties_stores_that_are_only_unreadable_and_joins_three_subjects() {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 let stores = cache_dir.join("mesh").join("envoy-sessions");
                 let with_record = stores.join("inst-c");
@@ -60933,10 +60984,11 @@ mod tests {
                 let record = with_record.join(format!("{}.yaml", "ad".repeat(16)));
                 fs::write(&record, "version: 1\n").unwrap();
                 fs::write(index_only.join("index.json"), "").unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                    .unwrap();
                 assert_eq!(
                     out.lines().collect::<Vec<_>>(),
                     [
@@ -60951,8 +61003,9 @@ mod tests {
                     "{not json"
                 );
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert!(
                     out.starts_with("Forgot 2 stores whose index cannot be read"),
                     "the result names the emptied stores, not `remembers nothing`: {out}"
@@ -60969,8 +61022,9 @@ mod tests {
                     "the store directories themselves stay for the next write"
                 );
 
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 assert_eq!(
                     out, "The envoy remembers nothing.",
                     "an emptied directory is no longer a store"
@@ -60983,8 +61037,9 @@ mod tests {
                     .join(format!("{}.yaml", "de".repeat(16)));
                 fs::write(&orphan, "version: 1\n").unwrap();
                 fs::write(with_record.join("index.json"), "{not json").unwrap();
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                    .unwrap();
                 let [row_a, row_b] = all_rows();
                 assert_eq!(
                     out.lines().collect::<Vec<_>>(),
@@ -60996,8 +61051,9 @@ mod tests {
                     ],
                     "{out}"
                 );
-                let out =
-                    run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                let out = env
+                    .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                    .unwrap();
                 let last = out.lines().last().unwrap_or_default();
                 assert!(
                     last.starts_with(
@@ -61018,10 +61074,9 @@ mod tests {
             #[serial]
             fn forgetting_one_thread_leaves_an_unreadable_store_and_says_so_after_the_forgot_line()
             {
-                let guard = TestConfigDirGuard::new(TAG);
-                let _cache = EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let env = MeshTestEnv::new(TAG)
+                    .with_script(prompt_script::install(&[]))
+                    .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
                 let third = cache_dir.join("mesh").join("envoy-sessions").join("inst-c");
@@ -61030,15 +61085,16 @@ mod tests {
                 fs::write(&index, "{not json").unwrap();
                 let record = third.join(format!("{}.yaml", "ad".repeat(16)));
                 fs::write(&record, "version: 1\n").unwrap();
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 let short_a = short(ID_A);
                 let note = "1 store whose index cannot be read is left as it is and may hold more; run .mesh envoy memory forget all to empty it.";
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_A} a-first --dry-run"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_A} a-first --dry-run"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                     out.lines().collect::<Vec<_>>(),
                     [
@@ -61050,11 +61106,12 @@ mod tests {
                     "{out}"
                 );
 
-                let out = run_async(out_of(
-                    &mut ctx,
-                    &format!(".mesh envoy memory forget {ID_A} a-first --yes"),
-                ))
-                .unwrap();
+                let out = env
+                    .run(out_of(
+                        &mut ctx,
+                        &format!(".mesh envoy memory forget {ID_A} a-first --yes"),
+                    ))
+                    .unwrap();
                 assert_eq!(
                     out.lines().collect::<Vec<_>>(),
                     [
@@ -61089,17 +61146,15 @@ mod tests {
                 #[test]
                 #[serial]
                 fn forget_all_neither_lists_nor_empties_a_store_behind_a_symlink() {
-                    let guard = TestConfigDirGuard::new(TAG);
-                    let _cache =
-                        EnvVarGuard::set(get_env_name("cache_dir"), guard.path.join("cache"));
-                    let _capture = capture::install();
-                    let _script = prompt_script::install(&[]);
+                    let env = MeshTestEnv::new(TAG)
+                        .with_script(prompt_script::install(&[]))
+                        .with_capture();
                     let cache_dir = MeshPaths::from_env().cache_dir;
                     seed(&cache_dir);
                     let stores = cache_dir.join("mesh").join("envoy-sessions");
 
                     // A real store outside the stores directory, reached only through a link.
-                    let elsewhere = guard.path.join("elsewhere");
+                    let elsewhere = env.config.path.join("elsewhere");
                     let linked = EnvoySessions::open(&elsewhere, "linked", &enabled()).unwrap();
                     let now = SystemTime::now();
                     linked
@@ -61118,7 +61173,7 @@ mod tests {
                     assert!(target.join("index.json").is_file());
                     std::os::unix::fs::symlink(&target, stores.join("inst-link")).unwrap();
                     // And a link to a directory whose index is garbage.
-                    let broken = guard.path.join("broken");
+                    let broken = env.config.path.join("broken");
                     fs::create_dir_all(&broken).unwrap();
                     fs::write(broken.join("index.json"), "{not json").unwrap();
                     let broken_record = broken.join(format!("{}.yaml", "ad".repeat(16)));
@@ -61134,11 +61189,11 @@ mod tests {
                     };
                     let target_before = before(&target);
                     let broken_before = before(&broken);
-                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
 
-                    let out =
-                        run_async(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
-                            .unwrap();
+                    let out = env
+                        .run(out_of(&mut ctx, ".mesh envoy memory forget all --dry-run"))
+                        .unwrap();
                     let [row_a, row_b] = all_rows();
                     assert_eq!(
                         out.lines().collect::<Vec<_>>(),
@@ -61151,8 +61206,9 @@ mod tests {
                         "nothing behind a link is listed, as a conversation or as an unreadable store: {out}"
                     );
 
-                    let out =
-                        run_async(out_of(&mut ctx, ".mesh envoy memory forget all --yes")).unwrap();
+                    let out = env
+                        .run(out_of(&mut ctx, ".mesh envoy memory forget all --yes"))
+                        .unwrap();
                     assert_eq!(
                         out.lines().last(),
                         Some(

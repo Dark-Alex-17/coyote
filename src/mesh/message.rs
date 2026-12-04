@@ -12,6 +12,7 @@ use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::events::MeshEvent;
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::notify::NoticeText;
 use crate::mesh::peers::PeerRecord;
@@ -28,9 +29,8 @@ use crate::mesh::request::{
     OriginName, RefusalCode, RemoteRefusal, Reply, RequestError, RequestOptions, redact_hashes,
     refusal_remedy, request_remedy, short,
 };
-use crate::mesh::trust::{
-    Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore, same_hash,
-};
+use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     CappedText, age_text, canonical_hash, capped_peer_text, display_text, hex_lower,
@@ -42,7 +42,6 @@ use crate::supervisor::notification::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
@@ -134,6 +133,13 @@ pub(crate) enum PeerKind {
 }
 
 impl PeerKind {
+    const ALL: [PeerKind; 4] = [
+        PeerKind::Message,
+        PeerKind::Ask,
+        PeerKind::Reply,
+        PeerKind::Bulletin,
+    ];
+
     fn wire_name(self) -> &'static str {
         match self {
             Self::Message => "message",
@@ -144,9 +150,7 @@ impl PeerKind {
     }
 
     fn from_wire_name(name: &str) -> Option<Self> {
-        [Self::Message, Self::Ask, Self::Reply, Self::Bulletin]
-            .into_iter()
-            .find(|kind| kind.wire_name() == name)
+        Self::ALL.into_iter().find(|kind| kind.wire_name() == name)
     }
 
     pub(crate) fn verb(self) -> &'static str {
@@ -186,6 +190,13 @@ pub(crate) enum Disposition {
 }
 
 impl Disposition {
+    const ALL: [Disposition; 4] = [
+        Disposition::Answered,
+        Disposition::Escalated,
+        Disposition::Refused,
+        Disposition::BudgetExhausted,
+    ];
+
     pub(crate) fn wire_name(self) -> &'static str {
         match self {
             Self::Answered => "answered",
@@ -196,14 +207,9 @@ impl Disposition {
     }
 
     fn from_wire_name(name: &str) -> Option<Self> {
-        [
-            Self::Answered,
-            Self::Escalated,
-            Self::Refused,
-            Self::BudgetExhausted,
-        ]
-        .into_iter()
-        .find(|disposition| disposition.wire_name() == name)
+        Self::ALL
+            .into_iter()
+            .find(|disposition| disposition.wire_name() == name)
     }
 }
 
@@ -436,6 +442,103 @@ impl PeerMessage {
     }
 }
 
+#[cfg(test)]
+impl RawPeerMessage {
+    /// A direct message from the `cd` identity's `ab` instance to `01`, every value one
+    /// `PeerMessage::new` keeps as it is.
+    pub(crate) fn fixture() -> Self {
+        Self {
+            source_identity: "cd".repeat(16),
+            source_destination: "ab".repeat(16),
+            destination: "01".repeat(16),
+            title: None,
+            content: String::new(),
+            fields: None,
+            timestamp: 1_700_000_000.0,
+            message_id: "m1".repeat(16),
+            in_reply_to: None,
+            kind: PeerKind::Message,
+            via: PeerVia::Direct,
+            thread: None,
+            disposition: None,
+            retry_after: None,
+            parts: Vec::new(),
+            dropped_parts: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PeerMessage {
+    /// `RawPeerMessage::fixture` as it lands; the setters write fields as they are,
+    /// past the sanitiser.
+    pub(crate) fn fixture() -> Self {
+        Self::new(RawPeerMessage::fixture())
+    }
+
+    pub(crate) fn with_source_identity(mut self, source_identity: impl Into<String>) -> Self {
+        self.source_identity = source_identity.into();
+        self
+    }
+
+    pub(crate) fn with_source_destination(mut self, source_destination: impl Into<String>) -> Self {
+        self.source_destination = source_destination.into();
+        self
+    }
+
+    pub(crate) fn with_destination(mut self, destination: impl Into<String>) -> Self {
+        self.destination = destination.into();
+        self
+    }
+
+    pub(crate) fn with_content(mut self, content: impl Into<String>) -> Self {
+        self.content = content.into();
+        self
+    }
+
+    pub(crate) fn with_timestamp(mut self, timestamp: f64) -> Self {
+        self.timestamp = timestamp;
+        self
+    }
+
+    pub(crate) fn with_message_id(mut self, message_id: impl Into<String>) -> Self {
+        self.message_id = message_id.into();
+        self
+    }
+
+    pub(crate) fn with_in_reply_to(mut self, in_reply_to: Option<String>) -> Self {
+        self.in_reply_to = in_reply_to;
+        self
+    }
+
+    pub(crate) fn with_kind(mut self, kind: PeerKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_via(mut self, via: PeerVia) -> Self {
+        self.via = via;
+        self
+    }
+
+    pub(crate) fn with_thread(mut self, thread: Option<String>) -> Self {
+        self.thread = thread;
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_disposition(mut self, disposition: Option<Disposition>) -> Self {
+        self.disposition = disposition;
+        self
+    }
+
+    pub(crate) fn with_parts(mut self, parts: Vec<Part>) -> Self {
+        self.parts = parts;
+        self
+    }
+}
+
 /// `fields` as this node will keep or send it: every string cleaned, every object key
 /// cleaned, refused when it nests past `PEER_FIELDS_MAX_DEPTH` or serialises past
 /// `PEER_FIELDS_MAX_BYTES`.
@@ -612,13 +715,13 @@ fn decode_parts(value: &Value) -> (Vec<RawPart>, u32) {
     let mut parts = Vec::new();
     let mut dropped = 0u32;
     for item in items {
-        let Some(entries) = item.as_map() else {
+        let Some(part) = MapReader::of(item, Dupes::FirstWins) else {
             continue;
         };
-        let Some(kind) = entry(entries, "type").and_then(text_of) else {
+        let Some(kind) = part.text_lossy("type").and_then(Result::ok) else {
             continue;
         };
-        match decode_part(&kind, entries) {
+        match decode_part(&kind, part) {
             Some(Some(part)) => parts.push(part),
             Some(None) => dropped += 1,
             None => {}
@@ -629,35 +732,35 @@ fn decode_parts(value: &Value) -> (Vec<RawPart>, u32) {
 
 /// `None` for a `type` this build does not know; `Some(None)` for a known type whose
 /// fields do not decode.
-fn decode_part(kind: &str, entries: &[(Value, Value)]) -> Option<Option<RawPart>> {
+fn decode_part(kind: &str, part: MapReader<'_>) -> Option<Option<RawPart>> {
     Some(match kind {
-        "text" => entry(entries, "text")
-            .and_then(text_of)
+        "text" => part
+            .text_lossy("text")
+            .and_then(Result::ok)
             .map(|text| RawPart::Text { text }),
-        "data" => entry_or_nil(entries, "data")
+        // A `data` part's nil is its JSON null, not an absent value.
+        "data" => part
+            .raw_or_nil("data")
             .and_then(|data| json_from_rmpv(data, 1))
             .map(|data| RawPart::Data { data }),
-        "file" => decode_file_part(entries),
+        "file" => decode_file_part(part),
         _ => return None,
     })
 }
 
-fn decode_file_part(entries: &[(Value, Value)]) -> Option<RawPart> {
-    let name = entry(entries, "name").and_then(text_of)?;
-    let size = entry(entries, "size").and_then(Value::as_u64)?;
-    let Value::Binary(digest) = entry(entries, "sha256")? else {
-        return None;
-    };
-    let sha256 = <[u8; 32]>::try_from(digest.as_slice()).ok()?;
-    let bytes = match entry(entries, "bytes") {
+fn decode_file_part(part: MapReader<'_>) -> Option<RawPart> {
+    let name = part.text_lossy("name").and_then(Result::ok)?;
+    let size = part.u64("size").and_then(Result::ok)?;
+    let sha256 = part.bin_exact::<32>("sha256").and_then(Result::ok)?;
+    let bytes = match part.bin("bytes") {
         None => None,
-        Some(Value::Binary(bytes)) => Some(bytes.clone()),
-        Some(_) => return None,
+        Some(Ok(bytes)) => Some(bytes.to_vec()),
+        Some(Err(_)) => return None,
     };
-    let reference = match entry(entries, "ref") {
+    let reference = match part.map("ref") {
         None => None,
-        Some(Value::Map(reference)) => Some(entry(reference, "path").and_then(text_of)?),
-        Some(_) => return None,
+        Some(Ok(reference)) => Some(reference.text_lossy("path").and_then(Result::ok)?),
+        Some(Err(_)) => return None,
     };
     if bytes.is_some() == reference.is_some() {
         return None;
@@ -1044,32 +1147,6 @@ pub(crate) struct PeerBody {
     pub dropped_parts: u32,
 }
 
-/// A string or its bytes, since msgpack encoders differ on which they emit; bytes that
-/// are not UTF-8 are read lossily.
-fn text_of(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(String::from_utf8_lossy(text.as_bytes()).into_owned()),
-        Value::Binary(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-        _ => None,
-    }
-}
-
-fn entry<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
-    entries
-        .iter()
-        .find(|(name, _)| name.as_str() == Some(key))
-        .map(|(_, value)| value)
-        .filter(|value| !value.is_nil())
-}
-
-/// `entry` for a value that may legitimately be nil: a `data` part's JSON null.
-fn entry_or_nil<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
-    entries
-        .iter()
-        .find(|(name, _)| name.as_str() == Some(key))
-        .map(|(_, value)| value)
-}
-
 /// A message id as a peer may send one: non-empty, at most `PEER_ID_MAX_CHARS`, drawn from
 /// `[0-9A-Za-z_.:-]`. Our own ids are simple-form uuids; the alphabet leaves room for
 /// another scheme while keeping an id out of the text a peer can choose freely, since
@@ -1082,8 +1159,10 @@ pub(crate) fn is_wire_id(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
-fn kind_of(value: &Value) -> Option<PeerKind> {
-    text_of(value).and_then(|name| PeerKind::from_wire_name(&name))
+fn kind_of(body: MapReader<'_>) -> Option<PeerKind> {
+    body.text_lossy("kind")
+        .and_then(Result::ok)
+        .and_then(|name| PeerKind::from_wire_name(&name))
 }
 
 /// The optional keys beside the words, read the same way on both routes.
@@ -1100,22 +1179,23 @@ struct BodyExtras {
 /// disposition, `Answered` when it names none or one this build does not know; nothing
 /// else carries one, nor a `retry_after`. A `parts` that is not a list reads as no parts
 /// with one dropped.
-fn body_extras(entries: &[(Value, Value)], kind: PeerKind) -> BodyExtras {
-    let thread = entry(entries, "thread")
-        .and_then(text_of)
+fn body_extras(body: MapReader<'_>, kind: PeerKind) -> BodyExtras {
+    let thread = body
+        .text_lossy("thread")
+        .and_then(Result::ok)
         .filter(|id| is_wire_id(id));
     let is_reply = kind == PeerKind::Reply;
     let disposition = is_reply.then(|| {
-        entry(entries, "disposition")
-            .and_then(text_of)
+        body.text_lossy("disposition")
+            .and_then(Result::ok)
             .and_then(|name| Disposition::from_wire_name(&name))
             .unwrap_or_default()
     });
     let retry_after = is_reply
-        .then(|| entry(entries, "retry_after").and_then(Value::as_u64))
+        .then(|| body.u64("retry_after").and_then(Result::ok))
         .flatten()
         .and_then(|secs| u32::try_from(secs).ok());
-    let (parts, dropped_parts) = match entry(entries, "parts") {
+    let (parts, dropped_parts) = match body.get("parts") {
         None => (Vec::new(), 0),
         Some(value) => decode_parts(value),
     };
@@ -1133,21 +1213,20 @@ fn body_extras(entries: &[(Value, Value)], kind: PeerKind) -> BodyExtras {
 /// truncating for. Fields that nest too deeply are dropped and the message kept, and a
 /// bulletin's `in_reply_to` is read as absent once it has passed the id check.
 pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> {
-    let entries = body.as_map().ok_or("the body is not a map")?;
-    if entry(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
+    let body = MapReader::of(body, Dupes::FirstWins).ok_or("the body is not a map")?;
+    if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err("v is missing or not the supported version");
     }
-    let kind = entry(entries, "kind")
-        .and_then(kind_of)
-        .ok_or("kind is missing or unknown")?;
-    let id = entry(entries, "id")
-        .and_then(text_of)
+    let kind = kind_of(body).ok_or("kind is missing or unknown")?;
+    let id = body
+        .text_lossy("id")
+        .and_then(Result::ok)
         .filter(|id| is_wire_id(id))
         .ok_or("id is missing, blank, too long or outside the id alphabet")?;
-    let in_reply_to = match entry(entries, "in_reply_to") {
+    let in_reply_to = match body.text_lossy("in_reply_to") {
         None => None,
-        Some(value) => Some(
-            text_of(value)
+        Some(text) => Some(
+            text.ok()
                 .filter(|id| is_wire_id(id))
                 .ok_or("in_reply_to is not a message id")?,
         ),
@@ -1156,25 +1235,27 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
         return Err(REPLY_WITHOUT_IN_REPLY_TO);
     }
     let in_reply_to = in_reply_to.filter(|_| kind != PeerKind::Bulletin);
-    let title = match entry(entries, "title") {
+    let title = match body.text_lossy("title") {
         None => None,
-        Some(value) => Some(
-            text_of(value)
+        Some(text) => Some(
+            text.ok()
                 .filter(|title| title.chars().count() <= PEER_TITLE_MAX_CHARS)
                 .ok_or("title is not text or is too long")?,
         ),
     };
-    let content = entry(entries, "content")
-        .and_then(text_of)
+    let content = body
+        .text_lossy("content")
+        .and_then(Result::ok)
         .filter(|content| content.chars().count() <= PEER_CONTENT_MAX_CHARS)
         .ok_or("content is missing, not text or too long")?;
-    let fields = match entry(entries, "fields") {
+    let fields = match body.get("fields") {
         None => None,
         Some(value @ Value::Map(_)) => json_from_rmpv(value, 1),
         Some(_) => return Err("fields is not a map"),
     };
-    let timestamp = entry(entries, "ts")
-        .and_then(Value::as_f64)
+    let timestamp = body
+        .f64("ts")
+        .and_then(Result::ok)
         .filter(|ts| ts.is_finite());
     let BodyExtras {
         thread,
@@ -1182,7 +1263,7 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
         retry_after,
         parts,
         dropped_parts,
-    } = body_extras(entries, kind);
+    } = body_extras(body, kind);
     Ok(PeerBody {
         kind,
         id,
@@ -1226,20 +1307,15 @@ pub(crate) fn peer_lxmf_message(message: &OutboundPeer, origin: &OriginName) -> 
     if !message.parts.is_empty() {
         data.push((Value::from("parts"), encode_parts(&message.parts)));
     }
-    OutboundMessage {
-        title: message
+    typed_message(
+        message
             .title
             .as_ref()
             .map(|title| title.as_bytes().to_vec()),
-        content: message.content.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (
-                Value::from(FIELD_CUSTOM_TYPE),
-                Value::from(PEER_MESSAGE_TYPE),
-            ),
-            (Value::from(FIELD_CUSTOM_DATA), Value::Map(data)),
-        ])),
-    }
+        message.content.as_bytes().to_vec(),
+        PEER_MESSAGE_TYPE,
+        data,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1271,40 +1347,18 @@ pub(crate) struct LxmfPeer {
 /// cannot refuse a stored message back to its sender, so `PeerMessage::new` caps it
 /// rather than dropping the words.
 pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return PeerLxmf::NotAPeer;
+    let (name_hash, data) = match decode_typed(message, PEER_MESSAGE_TYPE) {
+        Typed::NotThisType => return PeerLxmf::NotAPeer,
+        Typed::Malformed(why) => return PeerLxmf::Malformed(why),
+        Typed::Payload { name_hash, data } => (name_hash, data),
     };
-    let field = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = field(FIELD_CUSTOM_TYPE) else {
-        return PeerLxmf::NotAPeer;
-    };
-    let is_peer = match kind {
-        Value::String(text) => text.as_str() == Some(PEER_MESSAGE_TYPE),
-        Value::Binary(bytes) => bytes == PEER_MESSAGE_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_peer {
-        return PeerLxmf::NotAPeer;
-    }
-    let Some(Value::Map(data)) = field(FIELD_CUSTOM_DATA) else {
-        return PeerLxmf::Malformed("custom data is missing or not a map");
-    };
-    let Some(Value::Binary(bytes)) = entry(data, "name_hash") else {
-        return PeerLxmf::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return PeerLxmf::Malformed("name_hash is not 10 bytes");
-    };
-    let Some(kind) = entry(data, "kind").and_then(kind_of) else {
+    let data = MapReader::new(data, Dupes::FirstWins);
+    let Some(kind) = kind_of(data) else {
         return PeerLxmf::Malformed("kind is missing or unknown");
     };
-    let Some(id) = entry(data, "id")
-        .and_then(text_of)
+    let Some(id) = data
+        .text_lossy("id")
+        .and_then(Result::ok)
         .filter(|id| !id.is_empty())
     else {
         return PeerLxmf::Malformed("id is missing or blank");
@@ -1312,9 +1366,9 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
     if !is_wire_id(&id) {
         return PeerLxmf::Malformed("id is too long or has characters outside the id alphabet");
     }
-    let in_reply_to = match entry(data, "in_reply_to").map(text_of) {
+    let in_reply_to = match data.text_lossy("in_reply_to") {
         None => None,
-        Some(Some(id)) if is_wire_id(&id) => Some(id),
+        Some(Ok(id)) if is_wire_id(&id) => Some(id),
         Some(_) => return PeerLxmf::Malformed("in_reply_to is not a message id"),
     };
     if kind == PeerKind::Reply && in_reply_to.is_none() {
@@ -1340,7 +1394,9 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
         in_reply_to,
         title: bytes_text(&message.title),
         content: bytes_text(&message.content).unwrap_or_default(),
-        fields: entry(data, "fields").and_then(|fields| json_from_rmpv(fields, 1)),
+        fields: data
+            .get("fields")
+            .and_then(|fields| json_from_rmpv(fields, 1)),
         thread,
         disposition,
         retry_after,
@@ -1360,11 +1416,11 @@ pub(crate) fn received_reply(id: &str) -> Value {
 /// `true` only for `received_reply(id)`: an echo, a dispatch error or an acknowledgement
 /// of some other id all count as not delivered.
 pub(crate) fn is_received_reply(value: &Value, id: &str) -> bool {
-    let Some(entries) = value.as_map() else {
+    let Some(reply) = MapReader::of(value, Dupes::FirstWins) else {
         return false;
     };
-    entry(entries, "received").and_then(Value::as_bool) == Some(true)
-        && entry(entries, "id").and_then(Value::as_str) == Some(id)
+    reply.bool("received").and_then(Result::ok) == Some(true)
+        && reply.str("id").and_then(Result::ok) == Some(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3409,8 +3465,9 @@ impl Handler for PeerMessageHandler {
 /// as a peer message is never a plain message, so a malformed or untrusted one is dropped
 /// rather than forwarded. As on the link and knock paths, an unknown or blocked signer is
 /// dropped before any record is consulted; past that gate the verdict is
-/// `authorize_origin`'s, so a message naming an instance bound to another identity marks
-/// the record and tells the human as a link request would, whichever way it is judged.
+/// `admit_stored_origin`'s, so a message naming an instance bound to another identity
+/// marks the record and tells the human as a link request would, whichever way it is
+/// judged.
 ///
 /// A sender over its hourly limit still has its message filed in the inbox, without an
 /// envoy run. Store-and-forward has no link to carry a refusal code back on, so the
@@ -3462,40 +3519,31 @@ impl InboundSink for PeerRouting<'_> {
             }
         };
         let kind = raw.kind;
-        let Ok(identity) = AddressHash::new_from_hex_string(&message.source_identity_hash) else {
-            debug!("Propagated peer message from {id8} dropped: the signer's hash is malformed");
-            return Delivery::Dropped;
+        let judgement = match self.trust.admit_stored_origin(
+            &message.source_identity_hash,
+            &name_hash,
+            SystemTime::now,
+        ) {
+            StoredOrigin::Malformed => {
+                debug!(
+                    "Propagated peer message from {id8} dropped: the signer's hash is malformed"
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Dropped(reason) => {
+                debug!(
+                    "Propagated {kind} from {id8} dropped: {} identity",
+                    reason.as_str()
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Judged(judgement) => judgement,
         };
-        let standing = match self.trust.identity_standing(&message.source_identity_hash) {
-            IdentityStanding::Trusted { .. } => None,
-            IdentityStanding::Unknown => Some("unknown"),
-            IdentityStanding::Blocked => Some("blocked"),
-        };
-        if let Some(standing) = standing {
-            debug!("Propagated {kind} from {id8} dropped: {standing} identity");
-            return Delivery::Dropped;
-        }
-        let now = SystemTime::now();
-        let OriginVerdict {
-            verdict,
-            destination,
-            collisions,
-        } = self.trust.authorize_origin_at(&identity, &name_hash, now);
-        raw.source_destination = destination.to_hex_string();
+        let now = judgement.now();
+        raw.source_destination = judgement.origin.destination.to_hex_string();
         let dest8 = short(&raw.source_destination).to_string();
-        if !collisions.is_empty() || verdict.rule == Rule::IdentityChanged {
-            let outcome = match verdict.decision {
-                Decision::Allow => KeyChangeOutcome::Served,
-                Decision::Refuse => KeyChangeOutcome::Refused,
-            };
-            self.trust.note_key_change(
-                &message.source_identity_hash,
-                &hex_lower(&name_hash),
-                outcome,
-                now,
-            );
-        }
-        if verdict.decision != Decision::Allow {
+        judgement.mark(&message.source_identity_hash, &hex_lower(&name_hash));
+        if judgement.origin.verdict.decision != Decision::Allow {
             debug!("Propagated {kind} from {id8} dropped: instance {dest8} is not trusted");
             return Delivery::Dropped;
         }
@@ -3978,6 +4026,7 @@ mod tests {
     use crate::mesh::test_support::{TempDir, TrustList};
     use crate::supervisor::notification::MESH_EVENTS_DROPPED_EVENT;
 
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use rns_transport::destination::link::LinkId;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
@@ -3996,19 +4045,9 @@ mod tests {
             source_identity: hash_of("identity"),
             source_destination: hash_of("instance"),
             destination: hash_of("me"),
-            title: None,
             content: content.to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
             message_id: "id-1".to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Message,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         }
     }
 
@@ -4039,6 +4078,30 @@ mod tests {
         let mut packed = Vec::new();
         rmpv::encode::write_value(&mut packed, value).unwrap();
         rmpv::decode::read_value(&mut Cursor::new(packed)).unwrap()
+    }
+
+    #[test]
+    fn new_keeps_every_raw_fixture_value_so_fixture_matches_new_of_raw_fixture() {
+        let raw = RawPeerMessage::fixture();
+        let msg = PeerMessage::fixture();
+        assert_eq!(PeerMessage::new(RawPeerMessage::fixture()), msg);
+        assert_eq!(msg.source_identity, raw.source_identity);
+        assert_eq!(msg.source_destination, raw.source_destination);
+        assert_eq!(msg.destination, raw.destination);
+        assert_eq!(msg.title, raw.title);
+        assert_eq!(msg.content, raw.content);
+        assert_eq!(msg.fields, raw.fields);
+        assert_eq!(msg.timestamp, raw.timestamp);
+        assert_eq!(msg.message_id, raw.message_id);
+        assert_eq!(msg.in_reply_to, raw.in_reply_to);
+        assert_eq!(msg.kind, raw.kind);
+        assert_eq!(msg.via, raw.via);
+        assert_eq!(msg.thread, raw.thread);
+        assert_eq!(msg.disposition, raw.disposition);
+        assert_eq!(msg.retry_after, raw.retry_after);
+        assert!(raw.parts.is_empty());
+        assert!(msg.parts.is_empty());
+        assert_eq!(msg.dropped_parts, 0);
     }
 
     #[test]
@@ -5083,6 +5146,196 @@ mod tests {
                 );
             }
             other => panic!("bulletin with in_reply_to: {other:?}"),
+        }
+    }
+
+    /// The type gate runs before the data gate and the data gate before the name hash;
+    /// at every level a repeated key is read as its first occurrence.
+    #[test]
+    fn lxmf_peer_gates_run_in_order_and_the_first_repeated_key_wins() {
+        use crate::mesh::access::ACCESS_TYPE;
+        use crate::mesh::test_support::non_utf8_str;
+
+        let fields = |entries: Vec<(Value, Value)>| Some(Value::Map(entries));
+        let kind = |value: Value| (Value::from(FIELD_CUSTOM_TYPE), value);
+        let data = |value: Value| (Value::from(FIELD_CUSTOM_DATA), value);
+        let name_hash = |value: Value| (Value::from("name_hash"), value);
+        let hash = |byte: u8, len: usize| Value::Binary(vec![byte; len]);
+        let body = |mut entries: Vec<(Value, Value)>| {
+            entries.push((Value::from("kind"), Value::from("bulletin")));
+            entries.push((Value::from("id"), Value::from("b-1")));
+            Value::Map(entries)
+        };
+        let typed = || kind(Value::from(PEER_MESSAGE_TYPE));
+        let good = || data(body(vec![name_hash(hash(5, NAME_HASH_LEN))]));
+        let hashes = |entries: Vec<(Value, Value)>| fields(vec![typed(), data(body(entries))]);
+        let accepted = |byte: u8| {
+            PeerLxmf::Peer(Box::new(LxmfPeer {
+                name_hash: [byte; NAME_HASH_LEN],
+                kind: PeerKind::Bulletin,
+                id: "b-1".into(),
+                in_reply_to: None,
+                title: None,
+                content: String::new(),
+                fields: None,
+                thread: None,
+                disposition: None,
+                retry_after: None,
+                parts: Vec::new(),
+                dropped_parts: 0,
+            }))
+        };
+        let no_data = "custom data is missing or not a map";
+        let not_binary = "name_hash is missing or not binary";
+        let not_ten = "name_hash is not 10 bytes";
+        let peer_then_invalid = [PEER_MESSAGE_TYPE.as_bytes(), &[0xff]].concat();
+        let invalid_then_peer = [&[0xff][..], PEER_MESSAGE_TYPE.as_bytes()].concat();
+
+        let cases = [
+            (Some(Value::Nil), PeerLxmf::NotAPeer),
+            (Some(Value::Array(vec![])), PeerLxmf::NotAPeer),
+            (fields(vec![good()]), PeerLxmf::NotAPeer),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![
+                    kind(Value::Binary(ACCESS_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from("coyote.other/1")), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (fields(vec![kind(Value::Nil), good()]), PeerLxmf::NotAPeer),
+            (
+                fields(vec![kind(Value::from(3)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&peer_then_invalid)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&invalid_then_peer)), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&[0xc3, 0x28])), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE))]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), typed(), good()]),
+                PeerLxmf::NotAPeer,
+            ),
+            (
+                fields(vec![typed(), kind(Value::from(ACCESS_TYPE)), good()]),
+                accepted(5),
+            ),
+            (fields(vec![typed(), good()]), accepted(5)),
+            (
+                fields(vec![
+                    kind(Value::Binary(PEER_MESSAGE_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                accepted(5),
+            ),
+            (
+                fields(vec![kind(Value::Binary(
+                    PEER_MESSAGE_TYPE.as_bytes().to_vec(),
+                ))]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::from(7))]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::Array(vec![]))]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::Nil), good()]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (
+                fields(vec![typed(), data(Value::from("x")), good()]),
+                PeerLxmf::Malformed(no_data),
+            ),
+            (fields(vec![typed(), good(), data(Value::Nil)]), accepted(5)),
+            (
+                hashes(vec![name_hash(Value::Nil)]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from("text"))]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from(7))]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![(
+                    Value::Binary(b"name_hash".to_vec()),
+                    hash(5, NAME_HASH_LEN),
+                )]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![
+                    name_hash(Value::Nil),
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                ]),
+                PeerLxmf::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN + 1))]),
+                PeerLxmf::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, 0))]),
+                PeerLxmf::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN - 1)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                PeerLxmf::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(Value::from("x")),
+                ]),
+                accepted(5),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                accepted(5),
+            ),
+        ];
+        for (fields, expected) in cases {
+            assert_eq!(
+                decode_peer_lxmf(&inbound(fields.clone(), None, None, &hash_of("s"))),
+                expected,
+                "{fields:?}"
+            );
         }
     }
 
@@ -6648,6 +6901,95 @@ mod tests {
         }
     }
 
+    /// The drops before the verdict each log their own line: a signer whose hash does not
+    /// parse is dropped as a malformed peer message, and a blocked identity's message is
+    /// dropped as blocked under its kind. Neither reaches the surface or the inner sink.
+    #[test]
+    fn a_stored_message_from_a_malformed_or_blocked_signer_is_dropped_with_its_own_line() {
+        crate::testing::install_log_collector();
+        let origin = OriginName([18u8; NAME_HASH_LEN]);
+        let malformed = "malformed-signer";
+        let blocked = hash_of("zq-blocked-sender");
+        let (trust, _tmp) = TrustList::default()
+            .block(&blocked)
+            .open("peer-routing-pre-verdict-drops");
+        let (surface, inner) = recorders();
+        let routing = PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: inner.as_ref(),
+        };
+        let stored = peer_lxmf_message(&outbound(PeerKind::Message, "dropped"), &origin);
+
+        for signer in [malformed, blocked.as_str()] {
+            let delivery = routing.deliver(inbound(
+                stored.fields.clone(),
+                None,
+                Some(stored.content.clone()),
+                signer,
+            ));
+            assert_eq!(delivery, Delivery::Dropped, "{signer}");
+        }
+
+        assert!(surface.delivered.lock().is_empty());
+        assert_eq!(surface.offered(), 0);
+        assert!(inner.messages.lock().is_empty());
+        let logs = crate::testing::debug_snapshot();
+        let expected = format!(
+            "Propagated peer message from {} dropped: the signer's hash is malformed",
+            &malformed[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+        let expected = format!(
+            "Propagated message from {} dropped: blocked identity",
+            &blocked[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+    }
+
+    /// The mark comes before the refusal returns: under collision protection a stored
+    /// message over a colliding record comes back dropped with the bound record already
+    /// marked, and the drop is logged as an untrusted instance.
+    #[test]
+    fn a_refused_stored_message_over_a_colliding_record_is_marked_and_then_dropped() {
+        crate::testing::install_log_collector();
+        let identity = hash_of("zq-marked-then-dropped");
+        let origin = OriginName([19u8; NAME_HASH_LEN]);
+        let (trust, _notes, bound, _tmp) =
+            colliding_routing("peer-routing-mark-then-drop", &identity, &origin);
+        trust.set_collision_protection(true);
+        let (surface, inner) = recorders();
+        let routing = PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: inner.as_ref(),
+        };
+        let stored = peer_lxmf_message(&outbound(PeerKind::Message, "refused"), &origin);
+
+        let delivery = routing.deliver(inbound(
+            stored.fields.clone(),
+            None,
+            Some(stored.content.clone()),
+            &identity,
+        ));
+
+        assert_eq!(delivery, Delivery::Dropped);
+        assert_eq!(mark_on(&trust, &bound), Some(identity.clone()));
+        assert!(surface.delivered.lock().is_empty());
+        assert_eq!(surface.offered(), 0);
+        let dest8 = &destination_address(
+            &origin.0,
+            &AddressHash::new_from_hex_string(&identity).unwrap(),
+        )
+        .to_hex_string()[..8];
+        let expected = format!(
+            "Propagated message from {} dropped: instance {dest8} is not trusted",
+            &identity[..8]
+        );
+        let logs = crate::testing::debug_snapshot();
+        assert!(logs.contains(&expected), "{logs:#?}");
+    }
+
     /// The store-and-forward twin of the link path's identity-changed refusal: an identity
     /// trusted for its own instance only, whose stored message names an instance bound to
     /// another identity, passes the standing gate, is refused by the verdict, marks the
@@ -6730,17 +7072,7 @@ mod tests {
     #[test]
     fn a_session_trusted_senders_stored_message_passes_the_standing_gate() {
         use crate::mesh::peers::{PeerSighting, PeerTable};
-        use crate::mesh::trust::{KnockProof, LiveMesh};
-
-        struct Heard(Arc<PeerTable>);
-        impl LiveMesh for Heard {
-            fn peers(&self) -> Option<Arc<PeerTable>> {
-                Some(self.0.clone())
-            }
-            fn knock(&self, _destination_hash: &str, _now: SystemTime) -> Option<KnockProof> {
-                None
-            }
-        }
+        use crate::mesh::test_support::MeshOn;
 
         let key = PrivateIdentity::new_from_rand(OsRng);
         let identity = key.address_hash().to_hex_string();
@@ -6774,7 +7106,11 @@ mod tests {
         let trust_path = crate::mesh::mesh_config_dir(&tmp.path).join("trust.yaml");
         let before = std::fs::read(&trust_path).unwrap();
         trust
-            .trust_destination_for_session(&Heard(peers), &destination, now)
+            .trust_destination_for_session(
+                &MeshOn(peers, Mutex::new(Vec::new())),
+                &destination,
+                now,
+            )
             .unwrap();
         assert_eq!(std::fs::read(&trust_path).unwrap(), before);
 
@@ -7898,6 +8234,79 @@ mod tests {
     }
 
     #[test]
+    fn kind_and_disposition_names_round_trip_and_match_case_sensitively() {
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
+        for kind in [
+            PeerKind::Message,
+            PeerKind::Ask,
+            PeerKind::Reply,
+            PeerKind::Bulletin,
+        ] {
+            match kind {
+                PeerKind::Message | PeerKind::Ask | PeerKind::Reply | PeerKind::Bulletin => {}
+            }
+            assert!(PeerKind::ALL.contains(&kind), "{kind:?} missing from ALL");
+        }
+        assert_eq!(PeerKind::ALL.len(), 4);
+        for kind in PeerKind::ALL {
+            assert_eq!(PeerKind::from_wire_name(kind.wire_name()), Some(kind));
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::String(kind.wire_name().to_string())
+            );
+        }
+        for disposition in [
+            Disposition::Answered,
+            Disposition::Escalated,
+            Disposition::Refused,
+            Disposition::BudgetExhausted,
+        ] {
+            match disposition {
+                Disposition::Answered
+                | Disposition::Escalated
+                | Disposition::Refused
+                | Disposition::BudgetExhausted => {}
+            }
+            assert!(
+                Disposition::ALL.contains(&disposition),
+                "{disposition:?} missing from ALL"
+            );
+        }
+        assert_eq!(Disposition::ALL.len(), 4);
+        for disposition in Disposition::ALL {
+            assert_eq!(
+                Disposition::from_wire_name(disposition.wire_name()),
+                Some(disposition)
+            );
+            assert_eq!(
+                serde_json::to_value(disposition).unwrap(),
+                serde_json::Value::String(disposition.wire_name().to_string())
+            );
+        }
+        for name in ["shout", "Ask", "ASK", ""] {
+            assert_eq!(PeerKind::from_wire_name(name), None, "{name}");
+            let body = body_entries(PeerKind::Message, |entries| {
+                set_entry(entries, "kind", Value::from(name));
+            });
+            assert_eq!(
+                from_request_body(&body).map(|_| ()),
+                Err("kind is missing or unknown"),
+                "{name}"
+            );
+        }
+        for name in ["shrugged", "Refused", "ESCALATED", "budget-exhausted"] {
+            assert_eq!(Disposition::from_wire_name(name), None, "{name}");
+            let body = body_entries(PeerKind::Reply, |entries| {
+                set_entry(entries, "in_reply_to", Value::from("q-1"));
+                set_entry(entries, "disposition", Value::from(name));
+            });
+            let decoded = from_request_body(&body).unwrap();
+            assert_eq!(decoded.disposition, Some(Disposition::Answered), "{name}");
+        }
+    }
+
+    #[test]
     fn a_disposition_on_a_non_reply_is_ignored() {
         let body = body_entries(PeerKind::Ask, |entries| {
             set_entry(entries, "disposition", Value::from("refused"));
@@ -7918,6 +8327,360 @@ mod tests {
         let decoded = from_request_body(&body).unwrap();
         assert_eq!(decoded.disposition, Some(Disposition::Refused));
         assert_eq!(decoded.retry_after, None);
+    }
+
+    /// `retry_after` is an unsigned integer that fits in 32 bits: `u32::MAX` itself is
+    /// kept, a negative number or a float reads as none.
+    #[test]
+    fn a_retry_after_is_kept_up_to_u32_max_and_only_as_an_unsigned_integer() {
+        for (sent, read) in [
+            (Value::from(u64::from(u32::MAX)), Some(u32::MAX)),
+            (Value::from(0u64), Some(0)),
+            (Value::from(-1i64), None),
+            (Value::F64(30.0), None),
+            (Value::from("30"), None),
+        ] {
+            let body = body_entries(PeerKind::Reply, |entries| {
+                set_entry(entries, "in_reply_to", Value::from("q-1"));
+                set_entry(entries, "retry_after", sent.clone());
+            });
+            let decoded = from_request_body(&body).unwrap();
+            assert_eq!(decoded.retry_after, read, "{sent:?}");
+        }
+    }
+
+    /// A key sent twice reads as its first occurrence on both routes, and a nil first
+    /// occurrence reads as absent and hides the later value.
+    #[test]
+    fn a_repeated_body_key_reads_as_its_first_occurrence_even_when_that_is_nil() {
+        let body = body_entries(PeerKind::Message, |entries| {
+            entries.push((Value::from("content"), Value::from("second")));
+            entries.push((Value::from("kind"), Value::from("bulletin")));
+            entries.push((Value::from("title"), Value::Nil));
+            entries.push((Value::from("title"), Value::from("hidden")));
+            entries.push((Value::from("thread"), Value::Nil));
+            entries.push((Value::from("thread"), Value::from("t-1")));
+        });
+        let decoded = from_request_body(&round_trip(&body)).unwrap();
+        assert_eq!(decoded.content, "hi");
+        assert_eq!(decoded.kind, PeerKind::Message);
+        assert_eq!(decoded.title, None);
+        assert_eq!(decoded.thread, None);
+
+        let hidden_content = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "content", Value::Nil);
+            entries.push((Value::from("content"), Value::from("hidden")));
+        });
+        assert_eq!(
+            from_request_body(&hidden_content).map(|body| body.content),
+            Err("content is missing, not text or too long")
+        );
+        let hidden_ts = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "ts", Value::Nil);
+            entries.push((Value::from("ts"), Value::F64(5.0)));
+        });
+        assert_eq!(
+            from_request_body(&hidden_ts).map(|body| body.timestamp),
+            Ok(None)
+        );
+        let hidden_version = body_entries(PeerKind::Message, |entries| {
+            entries.insert(0, (Value::from("v"), Value::Nil));
+        });
+        assert_eq!(
+            from_request_body(&hidden_version).map(|body| body.content),
+            Err("v is missing or not the supported version")
+        );
+        let reply_retry = body_entries(PeerKind::Reply, |entries| {
+            set_entry(entries, "in_reply_to", Value::from("q-1"));
+            set_entry(entries, "retry_after", Value::from(30u64));
+            entries.push((Value::from("retry_after"), Value::from(60u64)));
+            set_entry(entries, "disposition", Value::from("refused"));
+            entries.push((Value::from("disposition"), Value::from("declined")));
+        });
+        let decoded = from_request_body(&reply_retry).unwrap();
+        assert_eq!(decoded.retry_after, Some(30));
+        assert_eq!(decoded.disposition, Some(Disposition::Refused));
+
+        let mut first_id = String::new();
+        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+            first_id = data
+                .iter()
+                .find(|(key, _)| key.as_str() == Some("id"))
+                .and_then(|(_, id)| id.as_str())
+                .unwrap()
+                .to_string();
+            data.push((Value::from("id"), Value::from("second-id")));
+            data.push((Value::from("kind"), Value::from("bulletin")));
+        })) else {
+            panic!("a peer message");
+        };
+        assert_eq!(peer.id, first_id);
+        assert_eq!(peer.kind, PeerKind::Message);
+        assert_eq!(
+            decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "id", Value::Nil);
+                data.push((Value::from("id"), Value::from("later-id")));
+            })),
+            PeerLxmf::Malformed("id is missing or blank")
+        );
+    }
+
+    /// Text on the message route is a `str` or a `bin`, read lossily: a `str` whose bytes
+    /// are not UTF-8 is kept with replacement characters, not refused.
+    #[test]
+    fn body_text_is_str_or_bin_read_lossily_including_a_str_that_is_not_utf8() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "content", non_utf8_str(&[0xff, b'h', b'i']));
+            set_entry(entries, "title", Value::Binary(vec![b't', 0xfe]));
+            set_entry(entries, "thread", Value::Binary(b"t-1".to_vec()));
+        });
+        let decoded = from_request_body(&body).unwrap();
+        assert_eq!(decoded.content, "\u{FFFD}hi");
+        assert_eq!(decoded.title.as_deref(), Some("t\u{FFFD}"));
+        assert_eq!(decoded.thread.as_deref(), Some("t-1"));
+
+        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+            set_entry(data, "id", Value::Binary(b"lx-1".to_vec()));
+            set_entry(data, "kind", Value::Binary(b"ask".to_vec()));
+        })) else {
+            panic!("a peer message");
+        };
+        assert_eq!(peer.id, "lx-1");
+        assert_eq!(peer.kind, PeerKind::Ask);
+        assert_eq!(
+            decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "id", non_utf8_str(&[0xff, b'a']));
+            })),
+            PeerLxmf::Malformed("id is too long or has characters outside the id alphabet"),
+            "a str that is not UTF-8 is read, not taken as missing"
+        );
+    }
+
+    /// `ts` is any finite number, integers included; an infinity reads as absent.
+    #[test]
+    fn ts_reads_any_finite_number_and_an_infinity_as_absent() {
+        for (sent, read) in [
+            (Value::from(-3i64), Some(-3.0)),
+            (Value::from(7u64), Some(7.0)),
+            (Value::F32(1.5), Some(1.5)),
+            (Value::F64(f64::INFINITY), None),
+            (Value::F64(f64::NEG_INFINITY), None),
+            (Value::Binary(b"1".to_vec()), None),
+        ] {
+            let body = body_entries(PeerKind::Message, |entries| {
+                set_entry(entries, "ts", sent.clone());
+            });
+            assert_eq!(
+                from_request_body(&body).map(|body| body.timestamp),
+                Ok(read),
+                "{sent:?}"
+            );
+        }
+    }
+
+    /// Only string keys name a field; an integer key is skipped whatever it holds.
+    #[test]
+    fn integer_body_keys_name_nothing() {
+        let body = body_entries(PeerKind::Message, |entries| {
+            entries.retain(|(key, _)| key.as_str() != Some("content"));
+            entries.push((Value::from(0u64), Value::from("hi")));
+        });
+        assert_eq!(
+            from_request_body(&body).map(|body| body.content),
+            Err("content is missing, not text or too long")
+        );
+        let body = body_entries(PeerKind::Message, |entries| {
+            entries.insert(0, (Value::from(1u64), Value::from("title")));
+        });
+        assert_eq!(from_request_body(&body).map(|body| body.title), Ok(None));
+    }
+
+    fn decoded_parts(parts: Vec<Value>) -> (Vec<RawPart>, u32) {
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "parts", Value::Array(parts));
+        });
+        let decoded = from_request_body(&body).unwrap();
+        (decoded.parts, decoded.dropped_parts)
+    }
+
+    fn file_part(edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> Value {
+        let mut entries = vec![
+            (Value::from("type"), Value::from("file")),
+            (Value::from("name"), Value::from("a.bin")),
+            (Value::from("size"), Value::from(5u64)),
+            (Value::from("sha256"), Value::Binary(vec![9; 32])),
+            (
+                Value::from("ref"),
+                Value::Map(vec![(Value::from("path"), Value::from("shared/a.bin"))]),
+            ),
+        ];
+        edit(&mut entries);
+        Value::Map(entries)
+    }
+
+    /// Inside a part a repeated key reads as its first occurrence, a nil first occurrence
+    /// hides the rest, and a `data` part alone keeps a nil as JSON null.
+    #[test]
+    fn a_part_reads_its_first_repeated_key_and_a_data_part_keeps_nil_as_null() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        let (parts, dropped) = decoded_parts(vec![
+            Value::Map(vec![
+                (Value::from("type"), Value::from("text")),
+                (Value::from("type"), Value::from("sticker")),
+                (Value::from("text"), Value::from("first")),
+                (Value::from("text"), Value::from("second")),
+            ]),
+            Value::Map(vec![
+                (Value::from("type"), Value::from("data")),
+                (Value::from("data"), Value::Nil),
+                (Value::from("data"), Value::from(5u64)),
+            ]),
+            Value::Map(vec![
+                (Value::from("type"), Value::from("text")),
+                (Value::from("text"), Value::Nil),
+                (Value::from("text"), Value::from("hidden")),
+            ]),
+            Value::Map(vec![
+                (Value::from("type"), Value::Nil),
+                (Value::from("type"), Value::from("text")),
+                (Value::from("text"), Value::from("skipped")),
+            ]),
+            Value::Map(vec![
+                (Value::from(0u64), Value::from("text")),
+                (Value::from("text"), Value::from("no type")),
+            ]),
+        ]);
+        assert_eq!(
+            parts,
+            vec![
+                text_part("first"),
+                RawPart::Data {
+                    data: serde_json::Value::Null
+                },
+            ]
+        );
+        assert_eq!(dropped, 1, "only the text part whose text is nil counts");
+
+        let (parts, dropped) = decoded_parts(vec![Value::Map(vec![
+            (Value::from("type"), Value::Binary(b"text".to_vec())),
+            (Value::from("text"), non_utf8_str(&[0xff, b'x'])),
+        ])]);
+        assert_eq!((parts, dropped), (vec![text_part("\u{FFFD}x")], 0));
+    }
+
+    /// A file part's `sha256` is a `bin` of exactly 32 bytes; anything else drops the
+    /// part. Its `ref` map reads its first `path`, and a nil first `path` drops it.
+    #[test]
+    fn a_file_part_needs_a_32_byte_bin_digest_and_reads_its_ref_path_first_wins() {
+        let reference = |part: &RawPart| match part {
+            RawPart::File { reference, .. } => reference.clone(),
+            other => panic!("{other:?}"),
+        };
+        let (parts, dropped) = decoded_parts(vec![file_part(|_| {})]);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            parts.iter().map(reference).collect::<Vec<_>>(),
+            [Some("shared/a.bin".to_string())]
+        );
+
+        for wrong in [
+            Value::Binary(vec![9; 31]),
+            Value::Binary(vec![9; 33]),
+            Value::from("9".repeat(32)),
+            Value::Nil,
+        ] {
+            let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+                entries[3].1 = wrong.clone();
+            })]);
+            assert_eq!((parts.len(), dropped), (0, 1), "{wrong:?}");
+        }
+
+        let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+            entries.insert(3, (Value::from("sha256"), Value::Binary(vec![1; 31])));
+        })]);
+        assert_eq!((parts.len(), dropped), (0, 1), "the first digest is read");
+
+        let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+            entries[4].1 = Value::Map(vec![
+                (Value::from("path"), Value::Binary(b"shared/first".to_vec())),
+                (Value::from("path"), Value::from("shared/second")),
+            ]);
+        })]);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            parts.iter().map(reference).collect::<Vec<_>>(),
+            [Some("shared/first".to_string())]
+        );
+
+        let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+            entries[4].1 = Value::Map(vec![
+                (Value::from("path"), Value::Nil),
+                (Value::from("path"), Value::from("shared/hidden")),
+            ]);
+        })]);
+        assert_eq!((parts.len(), dropped), (0, 1));
+    }
+
+    /// The acknowledgement's `id` is a UTF-8 `str` only, `received` is a boolean only, and
+    /// each key reads as its first occurrence.
+    #[test]
+    fn received_reply_reads_a_strict_str_id_and_first_occurrences() {
+        let reply = |entries: Vec<(Value, Value)>| Value::Map(entries);
+        let received = |value: Value| (Value::from("received"), value);
+        let id = |value: Value| (Value::from("id"), value);
+        assert!(is_received_reply(
+            &reply(vec![received(Value::from(true)), id(Value::from("abc"))]),
+            "abc"
+        ));
+        for (what, entries) in [
+            (
+                "a bin id",
+                vec![
+                    received(Value::from(true)),
+                    id(Value::Binary(b"abc".to_vec())),
+                ],
+            ),
+            (
+                "an int received",
+                vec![received(Value::from(1u64)), id(Value::from("abc"))],
+            ),
+            (
+                "a false first received",
+                vec![
+                    received(Value::from(false)),
+                    received(Value::from(true)),
+                    id(Value::from("abc")),
+                ],
+            ),
+            (
+                "a nil first received",
+                vec![
+                    received(Value::Nil),
+                    received(Value::from(true)),
+                    id(Value::from("abc")),
+                ],
+            ),
+            (
+                "another first id",
+                vec![
+                    received(Value::from(true)),
+                    id(Value::from("abd")),
+                    id(Value::from("abc")),
+                ],
+            ),
+            (
+                "an integer key",
+                vec![
+                    (Value::from(0u64), Value::from(true)),
+                    id(Value::from("abc")),
+                ],
+            ),
+        ] {
+            assert!(!is_received_reply(&reply(entries), "abc"), "{what}");
+        }
     }
 
     #[test]

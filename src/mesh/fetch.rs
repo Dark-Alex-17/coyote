@@ -29,6 +29,7 @@ use crate::mesh::shares::{
     self, DEFAULT_LIST_WALK_BOUND, LIST_PAGE_SIZE, Listed, PeerRef, Served, ServedFile,
     ShareLocations, ShareSet, Via,
 };
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath, is_rule_id};
 use crate::mesh::{hex_lower, redact_hashes, rfc3339_utc, short};
 
@@ -621,19 +622,15 @@ fn status_reply(status: &str, extra: Vec<(&str, Value)>) -> Value {
 }
 
 fn decode_list(body: &Value) -> Result<ListRequest, &'static str> {
-    let entries = versioned_map(body)?;
-    let prefix = match field(entries, "prefix") {
+    let body = versioned_reader(body)?;
+    let prefix = match body.str("prefix") {
         None => None,
-        Some(value) => Some(
-            text_of(value)
-                .map(str::to_string)
-                .ok_or("prefix is not text")?,
-        ),
+        Some(text) => Some(text.ok().map(str::to_string).ok_or("prefix is not text")?),
     };
-    let cursor = match field(entries, "cursor") {
+    let cursor = match body.str("cursor") {
         None => None,
-        Some(value) => Some(
-            text_of(value)
+        Some(text) => Some(
+            text.ok()
                 .filter(|cursor| cursor.len() <= CURSOR_MAX_BYTES)
                 .map(str::to_string)
                 .ok_or("cursor is not text or is too long")?,
@@ -643,33 +640,36 @@ fn decode_list(body: &Value) -> Result<ListRequest, &'static str> {
 }
 
 fn decode_fetch(body: &Value) -> Result<FetchRequest, &'static str> {
-    let entries = versioned_map(body)?;
-    let path = field(entries, "path")
-        .and_then(text_of)
+    let body = versioned_reader(body)?;
+    let path = body
+        .str("path")
+        .and_then(Result::ok)
         .map(str::to_string)
         .ok_or("path is missing or not text")?;
-    let if_sha256 = match field(entries, "if_sha256") {
+    let if_sha256 = match body.bin_exact::<32>("if_sha256") {
         None => None,
-        Some(value) => Some(bin32_of(value).ok_or("if_sha256 is not a 32-byte hash")?),
+        Some(hash) => Some(hash.ok().ok_or("if_sha256 is not a 32-byte hash")?),
     };
     Ok(FetchRequest { path, if_sha256 })
 }
 
 pub(crate) fn versioned_map(body: &Value) -> Result<&[(Value, Value)], &'static str> {
-    let entries = body.as_map().ok_or("the body is not a map")?;
-    if field(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
-        return Err("v is missing or not the supported version");
-    }
-    Ok(entries)
+    versioned_reader(body).map(|body| body.entries())
 }
 
-/// The value under `key`, a nil counting as absent.
+/// A request body read first-occurrence-wins once its `v` is the supported version.
+fn versioned_reader(body: &Value) -> Result<MapReader<'_>, &'static str> {
+    let body = MapReader::of(body, Dupes::FirstWins).ok_or("the body is not a map")?;
+    if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
+        return Err("v is missing or not the supported version");
+    }
+    Ok(body)
+}
+
+/// The value under `key`, a nil counting as absent and the first occurrence of a repeated
+/// key winning.
 pub(crate) fn field<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
-    entries
-        .iter()
-        .find(|(name, _)| name.as_str() == Some(key))
-        .map(|(_, value)| value)
-        .filter(|value| !value.is_nil())
+    MapReader::new(entries, Dupes::FirstWins).get(key)
 }
 
 fn text_of(value: &Value) -> Option<&str> {
@@ -685,18 +685,6 @@ pub(crate) fn rule_of(value: &Value) -> Option<String> {
     } else {
         UNKNOWN_RULE.to_string()
     })
-}
-
-fn bin32_of(value: &Value) -> Option<[u8; 32]> {
-    bin_of(value).and_then(|bytes| bytes.try_into().ok())
-}
-
-/// Only a msgpack `bin`; `Value::as_slice` would take a string as well.
-fn bin_of(value: &Value) -> Option<&[u8]> {
-    match value {
-        Value::Binary(bytes) => Some(bytes),
-        _ => None,
-    }
 }
 
 /// The page's entries as wire values, cut where the next one would take the encoded
@@ -777,17 +765,19 @@ pub(crate) struct SharesPage {
 impl SharesPage {
     /// The page as the peer sent it, capped and with malformed entries skipped.
     pub(crate) fn from_value(value: &Value, dest8: &str) -> Result<Self, FetchError> {
-        let entries = value.as_map().ok_or(FetchError::Malformed("map"))?;
-        if field(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
+        let page = MapReader::of(value, Dupes::FirstWins).ok_or(FetchError::Malformed("map"))?;
+        if page.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
             return Err(FetchError::Malformed("v"));
         }
-        let listed = field(entries, "entries")
-            .and_then(Value::as_array)
+        let listed = page
+            .array("entries")
+            .and_then(Result::ok)
             .ok_or(FetchError::Malformed("entries"))?;
-        let next = match field(entries, "next") {
+        let next = match page.str("next") {
             None => None,
             Some(cursor) => Some(
-                text_of(cursor)
+                cursor
+                    .ok()
                     .filter(|cursor| cursor.len() <= CURSOR_MAX_BYTES)
                     .map(str::to_string)
                     .ok_or(FetchError::Malformed("next"))?,
@@ -811,14 +801,16 @@ impl SharesPage {
     }
 
     pub(crate) fn entry(value: &Value) -> Option<SharedEntry> {
-        let entries = value.as_map()?;
-        let path = field(entries, "path")
-            .and_then(text_of)
+        let entry = MapReader::of(value, Dupes::FirstWins)?;
+        let path = entry
+            .str("path")
+            .and_then(Result::ok)
             .filter(|path| path.len() <= WIRE_PATH_MAX_BYTES && WirePath::parse(path).is_ok())?;
-        let size = field(entries, "size").and_then(Value::as_u64)?;
-        let sha256 = field(entries, "sha256").and_then(bin32_of)?;
-        let mtime = field(entries, "mtime")
-            .and_then(Value::as_f64)
+        let size = entry.u64("size").and_then(Result::ok)?;
+        let sha256 = entry.bin_exact::<32>("sha256").and_then(Result::ok)?;
+        let mtime = entry
+            .f64("mtime")
+            .and_then(Result::ok)
             .filter(|mtime| mtime.is_finite())?;
         Some(SharedEntry {
             path: path.to_string(),
@@ -877,29 +869,33 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
     if DispatchError::from_value(value).is_some() {
         return Err(FetchError::NotServed);
     }
-    let entries = value.as_map().ok_or(FetchError::Malformed("map"))?;
-    if field(entries, "v").and_then(Value::as_u64) != Some(PEER_WIRE_VERSION) {
+    let reply = MapReader::of(value, Dupes::FirstWins).ok_or(FetchError::Malformed("map"))?;
+    if reply.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err(FetchError::Malformed("v"));
     }
-    let status = field(entries, "status")
-        .and_then(text_of)
+    let status = reply
+        .str("status")
+        .and_then(Result::ok)
         .ok_or(FetchError::Malformed("status"))?;
     match status {
         "ok" => {
-            let bytes = field(entries, "bytes")
-                .and_then(bin_of)
+            let bytes = reply
+                .bin("bytes")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("bytes"))?;
             if bytes.len() as u64 > MAX_FETCH_FILE_BYTES {
                 return Err(FetchError::Oversize { len: bytes.len() });
             }
-            let size = field(entries, "size")
-                .and_then(Value::as_u64)
+            let size = reply
+                .u64("size")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("size"))?;
             if size != bytes.len() as u64 {
                 return Err(FetchError::Malformed("size"));
             }
-            let sha256 = field(entries, "sha256")
-                .and_then(bin32_of)
+            let sha256 = reply
+                .bin_exact::<32>("sha256")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("sha256"))?;
             let digest: [u8; 32] = Sha256::digest(bytes).into();
             if digest != sha256 {
@@ -912,21 +908,24 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
             })
         }
         "not_modified" => {
-            let sha256 = field(entries, "sha256")
-                .and_then(bin32_of)
+            let sha256 = reply
+                .bin_exact::<32>("sha256")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("sha256"))?;
             Ok(FetchReply::NotModified { sha256 })
         }
         "not_shared" => Ok(FetchReply::NotShared),
         "invalid_path" => {
-            let rule = field(entries, "rule")
+            let rule = reply
+                .get("rule")
                 .and_then(rule_of)
                 .ok_or(FetchError::Malformed("rule"))?;
             Ok(FetchReply::InvalidPath { rule })
         }
         "too_large" => {
-            let limit = field(entries, "limit")
-                .and_then(Value::as_u64)
+            let limit = reply
+                .u64("limit")
+                .and_then(Result::ok)
                 .ok_or(FetchError::Malformed("limit"))?;
             Ok(FetchReply::TooLarge { limit })
         }
@@ -1944,7 +1943,7 @@ mod tests {
     use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
     use crate::mesh::mesh_config_dir;
     use crate::mesh::request::{FETCH_PATH, LIST_PATH, PathHash, RequestId, ResponseFrame};
-    use crate::mesh::test_support::TempDir;
+    use crate::mesh::test_support::{TempDir, map};
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
     #[cfg(unix)]
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
@@ -2127,15 +2126,6 @@ mod tests {
             path_hash: PathHash::of(path),
             body,
         }
-    }
-
-    fn map(entries: Vec<(&str, Value)>) -> Value {
-        Value::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| (Value::from(key), value))
-                .collect(),
-        )
     }
 
     fn fetch_body(path: &str, if_sha256: Option<[u8; 32]>) -> Value {
@@ -4080,6 +4070,247 @@ mod tests {
         for (id, _) in crate::mesh::wire_path::RULES {
             assert_eq!(rule_of(&Value::from(id)).as_deref(), Some(id));
         }
+    }
+
+    fn versioned_body(extra: Vec<(Value, Value)>) -> Value {
+        let mut entries = vec![(Value::from("v"), Value::from(PEER_WIRE_VERSION))];
+        entries.extend(extra);
+        Value::Map(entries)
+    }
+
+    /// A `/fetch` request reads each key's first occurrence, a nil first occurrence
+    /// hides the rest, and only a string key names a field.
+    #[test]
+    fn a_fetch_request_reads_first_occurrences_and_string_keys_only() {
+        let path =
+            |entries: Vec<(Value, Value)>| decode_fetch(&versioned_body(entries)).map(|f| f.path);
+        assert_eq!(
+            path(vec![
+                (Value::from("path"), Value::from("docs/a.md")),
+                (Value::from("path"), Value::from("docs/b.md")),
+            ]),
+            Ok("docs/a.md".to_string())
+        );
+        for entries in [
+            vec![
+                (Value::from("path"), Value::Nil),
+                (Value::from("path"), Value::from("docs/b.md")),
+            ],
+            vec![(Value::from(0u64), Value::from("docs/a.md"))],
+        ] {
+            assert_eq!(path(entries), Err("path is missing or not text"));
+        }
+        for version in [
+            vec![
+                Value::from(PEER_WIRE_VERSION + 1),
+                Value::from(PEER_WIRE_VERSION),
+            ],
+            vec![Value::Nil, Value::from(PEER_WIRE_VERSION)],
+            vec![Value::F64(1.0)],
+            vec![Value::from(-1i64)],
+        ] {
+            let mut entries: Vec<(Value, Value)> =
+                version.into_iter().map(|v| (Value::from("v"), v)).collect();
+            entries.push((Value::from("path"), Value::from("docs/a.md")));
+            assert_eq!(
+                decode_fetch(&Value::Map(entries)).map(|f| f.path),
+                Err("v is missing or not the supported version")
+            );
+        }
+        let first_version = Value::Map(vec![
+            (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
+            (Value::from("v"), Value::from(PEER_WIRE_VERSION + 1)),
+            (Value::from("path"), Value::from("docs/a.md")),
+        ]);
+        assert_eq!(
+            decode_fetch(&first_version).map(|f| f.path),
+            Ok("docs/a.md".to_string())
+        );
+    }
+
+    /// Text on the fetch routes is a UTF-8 `str` only: `bin`, or a `str` whose bytes are
+    /// not UTF-8, is not text.
+    #[test]
+    fn fetch_text_is_a_utf8_str_only() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        for wrong in [
+            Value::Binary(b"docs/a.md".to_vec()),
+            non_utf8_str(&[0xff, b'a']),
+        ] {
+            assert_eq!(
+                decode_fetch(&versioned_body(vec![(Value::from("path"), wrong.clone())]))
+                    .map(|f| f.path),
+                Err("path is missing or not text"),
+                "{wrong:?}"
+            );
+            assert_eq!(
+                decode_list(&versioned_body(vec![(
+                    Value::from("prefix"),
+                    wrong.clone()
+                )]))
+                .map(|l| l.prefix),
+                Err("prefix is not text"),
+                "{wrong:?}"
+            );
+            assert_eq!(
+                decode_list(&versioned_body(vec![(
+                    Value::from("cursor"),
+                    wrong.clone()
+                )]))
+                .map(|l| l.cursor),
+                Err("cursor is not text or is too long"),
+                "{wrong:?}"
+            );
+            let reply = status_reply("ok", vec![]);
+            let Value::Map(mut entries) = reply else {
+                unreachable!("a status reply is a map");
+            };
+            entries[1].1 = wrong.clone();
+            assert!(
+                matches!(
+                    read_fetch_reply(&Value::Map(entries)),
+                    Err(FetchError::Malformed("status"))
+                ),
+                "{wrong:?}"
+            );
+        }
+        let list = decode_list(&versioned_body(vec![
+            (Value::from("prefix"), Value::Nil),
+            (Value::from("prefix"), Value::from("docs/")),
+            (Value::from("cursor"), Value::from("c1")),
+            (Value::from("cursor"), Value::from("c2")),
+        ]))
+        .unwrap();
+        assert_eq!((list.prefix, list.cursor), (None, Some("c1".to_string())));
+    }
+
+    /// `if_sha256` is a `bin` of exactly 32 bytes; a nil reads as absent, and a `str`
+    /// or a `bin` of another length is refused with the one error.
+    #[test]
+    fn a_fetch_if_sha256_is_a_32_byte_bin_or_refused() {
+        let if_sha256 = |value: Value| {
+            decode_fetch(&versioned_body(vec![
+                (Value::from("path"), Value::from("docs/a.md")),
+                (Value::from("if_sha256"), value),
+            ]))
+            .map(|f| f.if_sha256)
+        };
+        assert_eq!(if_sha256(Value::Binary(vec![3; 32])), Ok(Some([3; 32])));
+        assert_eq!(if_sha256(Value::Nil), Ok(None));
+        for wrong in [
+            Value::Binary(vec![3; 31]),
+            Value::Binary(vec![3; 33]),
+            Value::from("3".repeat(32)),
+            Value::from(3u64),
+        ] {
+            assert_eq!(
+                if_sha256(wrong.clone()),
+                Err("if_sha256 is not a 32-byte hash"),
+                "{wrong:?}"
+            );
+        }
+    }
+
+    /// A listed entry and a fetch reply read `sha256` as a 32-byte `bin`, `bytes` as a
+    /// `bin`, and `mtime` as any finite number.
+    #[test]
+    fn listed_entries_and_fetch_replies_read_bins_and_numbers_strictly() {
+        let entry = |sha256: Value, mtime: Value| {
+            SharesPage::entry(&map(vec![
+                ("path", Value::from("docs/a.md")),
+                ("path", Value::from("docs/b.md")),
+                ("size", Value::from(1u64)),
+                ("sha256", sha256),
+                ("mtime", mtime),
+            ]))
+        };
+        assert_eq!(
+            entry(Value::Binary(vec![7; 32]), Value::from(4u64)),
+            Some(SharedEntry {
+                path: "docs/a.md".into(),
+                size: 1,
+                sha256: [7; 32],
+                mtime: 4.0,
+            })
+        );
+        for (sha256, mtime) in [
+            (Value::Binary(vec![7; 31]), Value::F64(1.0)),
+            (Value::from("7".repeat(32)), Value::F64(1.0)),
+            (Value::Binary(vec![7; 32]), Value::F64(f64::INFINITY)),
+            (Value::Binary(vec![7; 32]), Value::F64(f64::NAN)),
+        ] {
+            assert_eq!(
+                entry(sha256.clone(), mtime.clone()),
+                None,
+                "{sha256:?} {mtime:?}"
+            );
+        }
+
+        let bytes = b"hello".to_vec();
+        let ok = |bytes_value: Value, sha256: Value| {
+            read_fetch_reply(&status_reply(
+                "ok",
+                vec![
+                    ("bytes", bytes_value),
+                    ("size", Value::from(5u64)),
+                    ("sha256", sha256),
+                ],
+            ))
+        };
+        assert!(matches!(
+            ok(
+                Value::Binary(bytes.clone()),
+                Value::Binary(sha256_of(&bytes).to_vec())
+            ),
+            Ok(FetchReply::Ok { .. })
+        ));
+        assert!(matches!(
+            ok(
+                Value::from("hello"),
+                Value::Binary(sha256_of(&bytes).to_vec())
+            ),
+            Err(FetchError::Malformed("bytes"))
+        ));
+        assert!(matches!(
+            ok(
+                Value::Binary(bytes.clone()),
+                Value::Binary(sha256_of(&bytes)[..31].to_vec())
+            ),
+            Err(FetchError::Malformed("sha256"))
+        ));
+    }
+
+    /// The access decoders read through `versioned_map` and `field`: first occurrences
+    /// win, and `expires` is any number, an infinity included.
+    #[test]
+    fn access_responses_read_first_occurrences_and_any_number_as_expiry() {
+        use crate::mesh::access::{AccessOutcome, decode_access_response};
+
+        let granted = |extra: Vec<(&str, Value)>| {
+            let mut entries = vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("status", Value::from("granted")),
+            ];
+            entries.extend(extra);
+            decode_access_response(&map(entries), "a-1")
+        };
+        assert_eq!(
+            granted(vec![("expires", Value::F64(f64::INFINITY))]),
+            Ok(AccessOutcome::Granted {
+                expires: f64::INFINITY
+            })
+        );
+        assert_eq!(
+            granted(vec![
+                ("expires", Value::from(5u64)),
+                ("expires", Value::F64(9.0)),
+                ("id", Value::from("a-2")),
+                ("status", Value::from("pending")),
+            ]),
+            Ok(AccessOutcome::Granted { expires: 5.0 })
+        );
     }
 
     #[cfg(unix)]

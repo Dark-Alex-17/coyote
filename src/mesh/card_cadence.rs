@@ -5,6 +5,7 @@ use crate::mesh::card::{STATUS_MAX_CONCURRENCY, StatusError};
 use crate::mesh::card_refusals::{CardRefusals, load_card_refusals, save_card_refusals};
 use crate::mesh::message::Route;
 use crate::mesh::node::MeshRuntime;
+use crate::mesh::ordered_snapshot::OrderedSnapshot;
 use crate::mesh::request::{RequestOptions, short};
 use crate::mesh::trust::{
     Decision, SiblingTrustSink, TrustChanges, TrustGranted, TrustObserver, TrustRevoked,
@@ -12,9 +13,10 @@ use crate::mesh::trust::{
 
 use anyhow::Result;
 use log::debug;
-use parking_lot::{Mutex, MutexGuard};
+#[cfg(test)]
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -63,18 +65,46 @@ pub(crate) enum CardTrigger {
     Contacted,
 }
 
+impl CardTrigger {
+    /// Whether it asks a session that never served this node.
+    fn asks_unserved(self) -> bool {
+        match self {
+            Self::OwnerGranted | Self::Contacted | Self::Heard | Self::Reheard => true,
+            Self::Granted | Self::Answered => false,
+        }
+    }
+
+    /// Whether only its first time in a run counts.
+    fn is_first_hearing(self) -> bool {
+        match self {
+            Self::Heard | Self::Answered => true,
+            Self::Granted | Self::OwnerGranted | Self::Reheard | Self::Contacted => false,
+        }
+    }
+
+    /// Whether the interval defers it rather than dropping it.
+    fn defers_when_held(self) -> bool {
+        match self {
+            Self::Reheard | Self::OwnerGranted => true,
+            Self::Granted | Self::Heard | Self::Answered | Self::Contacted => false,
+        }
+    }
+
+    /// Whether admitting it may change the refusals, so it takes the write path.
+    fn writes_refusals(self) -> bool {
+        match self {
+            Self::Granted | Self::OwnerGranted | Self::Contacted => true,
+            Self::Heard | Self::Answered | Self::Reheard => false,
+        }
+    }
+}
+
 /// The bookkeeping behind the background card fetch: in memory for one run, but for the
 /// refusals, which are kept on disk when the cadence was loaded from a file.
 pub(crate) struct CardCadence {
-    state: Mutex<CadenceState>,
-    /// The file the refusals are written to on every change; `None` keeps them in
-    /// memory only.
-    refusals: Option<PathBuf>,
-    /// Taken before `state` by every change that may write the refusals and held
-    /// through the write, so the writes reach the disk in the order the changes were
-    /// made while none of them holds `state`, and a writer waiting its turn holds
-    /// nothing a reader needs.
-    write_lock: Mutex<()>,
+    /// Its path is the file the refusals are written to on every change of them; with
+    /// none they are kept in memory only. The rest of the state is never written.
+    state: OrderedSnapshot<CadenceState>,
     /// The node's one `STATUS_MAX_CONCURRENCY` cap, shared by the background fetches and
     /// a `mesh__peers` listing with its cards.
     permits: Arc<Semaphore>,
@@ -84,9 +114,6 @@ pub(crate) struct CardCadence {
     /// Added to the clock, so a test can let hours pass at once.
     #[cfg(test)]
     skew: Mutex<Duration>,
-    /// Whether `state` could be locked as each refusals write began.
-    #[cfg(test)]
-    state_free_at_save: Mutex<Vec<bool>>,
 }
 
 #[derive(Default)]
@@ -114,18 +141,23 @@ struct CadenceState {
     deferred: HashMap<String, (Instant, CardTrigger)>,
 }
 
+/// What `admit` made of a trigger: whether it lifted a stop, let the fetch go out, and
+/// left a fetch deferred.
+#[derive(Clone, Copy)]
+struct Admission {
+    lifted: bool,
+    admitted: bool,
+    deferred: bool,
+}
+
 impl Default for CardCadence {
     fn default() -> Self {
         Self {
-            state: Mutex::default(),
-            refusals: None,
-            write_lock: Mutex::new(()),
+            state: OrderedSnapshot::new(CadenceState::default(), None),
             permits: Arc::new(Semaphore::new(STATUS_MAX_CONCURRENCY)),
             deferred_changed: Arc::new(Notify::new()),
             #[cfg(test)]
             skew: Mutex::default(),
-            #[cfg(test)]
-            state_free_at_save: Mutex::default(),
         }
     }
 }
@@ -136,11 +168,13 @@ impl CardCadence {
     pub(crate) fn persisted(path: PathBuf) -> Result<Self> {
         let refused = load_card_refusals(&path)?;
         Ok(Self {
-            state: Mutex::new(CadenceState {
-                refused,
-                ..CadenceState::default()
-            }),
-            refusals: Some(path),
+            state: OrderedSnapshot::new(
+                CadenceState {
+                    refused,
+                    ..CadenceState::default()
+                },
+                Some(path),
+            ),
             ..Self::default()
         })
     }
@@ -184,16 +218,55 @@ impl CardCadence {
     /// deferred until the interval lapses, replacing any fetch deferred before it.
     pub(crate) fn admit(&self, destination: &str, trigger: CardTrigger, served: bool) -> bool {
         let now = self.now();
-        let order = (!matches!(
-            trigger,
-            CardTrigger::Heard | CardTrigger::Answered | CardTrigger::Reheard
-        ))
-        .then(|| self.write_lock.lock());
-        let mut state = self.state.lock();
+        let decide =
+            |state: &mut CadenceState| Self::admit_in(state, destination, trigger, served, now);
+        let outcome = if !trigger.writes_refusals() {
+            let outcome = self.state.update(decide);
+            if let Some(Admission { lifted, .. }) = outcome {
+                debug_assert!(
+                    !lifted,
+                    "a hearing lifted a stop, and an update does not write it"
+                );
+            }
+            outcome
+        } else {
+            self.state
+                .change(
+                    |state| {
+                        let outcome = decide(state);
+                        let refusals = outcome
+                            .is_some_and(|outcome| outcome.lifted)
+                            .then(|| state.refused.to_vec());
+                        (outcome, refusals)
+                    },
+                    write_refusals,
+                )
+                .0
+        };
+        let Some(Admission {
+            admitted, deferred, ..
+        }) = outcome
+        else {
+            return false;
+        };
+        if deferred && !admitted {
+            self.deferred_changed.notify_one();
+        }
+        admitted
+    }
+
+    /// `admit` on the state, `None` when a hearing is not the first of the run.
+    fn admit_in(
+        state: &mut CadenceState,
+        destination: &str,
+        trigger: CardTrigger,
+        served: bool,
+        now: Instant,
+    ) -> Option<Admission> {
         let lifted = match trigger {
             CardTrigger::Heard | CardTrigger::Answered => {
                 if !state.heard.insert(destination.to_string()) {
-                    return false;
+                    return None;
                 }
                 false
             }
@@ -204,7 +277,7 @@ impl CardCadence {
             CardTrigger::Granted | CardTrigger::OwnerGranted => state.refused.remove(destination),
             CardTrigger::Contacted => {
                 state.contacted.insert(destination.to_string(), now);
-                let skipped_lately = Self::skipped_lately(&state, destination, now);
+                let skipped_lately = Self::skipped_lately(state, destination, now);
                 let lifted = state.refused.remove(destination);
                 if lifted && !skipped_lately {
                     state.last_asked.remove(destination);
@@ -213,7 +286,7 @@ impl CardCadence {
                 lifted
             }
         };
-        let admitted = Self::admits(&mut state, destination, trigger, served, now);
+        let admitted = Self::admits(state, destination, trigger, served, now);
         // A path response held back only by the served gate leaves the first hearing to
         // the session's next announce, which asks it unserved.
         if trigger == CardTrigger::Answered
@@ -223,14 +296,11 @@ impl CardCadence {
         {
             state.heard.remove(destination);
         }
-        let deferred = state.deferred.contains_key(destination);
-        if lifted && let Some(order) = order {
-            self.save_refusals(order, state);
-        }
-        if deferred && !admitted {
-            self.deferred_changed.notify_one();
-        }
-        admitted
+        Some(Admission {
+            lifted,
+            admitted,
+            deferred: state.deferred.contains_key(destination),
+        })
     }
 
     /// The rest of `admit`, once any stop the trigger lifts is gone.
@@ -241,20 +311,13 @@ impl CardCadence {
         served: bool,
         now: Instant,
     ) -> bool {
-        let asks_unserved = matches!(
-            trigger,
-            CardTrigger::OwnerGranted
-                | CardTrigger::Contacted
-                | CardTrigger::Heard
-                | CardTrigger::Reheard
-        );
-        if (!served && !asks_unserved) || state.refused.contains(destination) {
+        if (!served && !trigger.asks_unserved()) || state.refused.contains(destination) {
             return false;
         }
         if let Some(last) = state.last_asked.get(destination).copied()
             && now.saturating_duration_since(last) < CARD_FETCH_MIN_INTERVAL
         {
-            if matches!(trigger, CardTrigger::Reheard | CardTrigger::OwnerGranted) {
+            if trigger.defers_when_held() {
                 state.deferred.insert(
                     destination.to_string(),
                     (last + CARD_FETCH_MIN_INTERVAL, trigger),
@@ -281,110 +344,164 @@ impl CardCadence {
     /// as a contact's skip is, and `true` says the caller may ask again at once.
     pub(crate) fn refused(&self, destination: &str) -> bool {
         let now = self.now();
-        let order = self.write_lock.lock();
-        let mut state = self.state.lock();
-        let contacted_since_asked = match (
-            state.contacted.get(destination),
-            state.last_asked.get(destination),
-        ) {
-            (Some(contacted), Some(asked)) => contacted > asked,
-            _ => false,
-        };
-        if contacted_since_asked && !Self::skipped_lately(&state, destination, now) {
-            state.last_asked.remove(destination);
-            state.contact_skipped.insert(destination.to_string(), now);
-            return true;
-        }
-        if state.refused.insert(destination.to_string()) {
-            state.deferred.remove(destination);
-            self.save_refusals(order, state);
-        }
-        false
+        self.state
+            .change(
+                |state| {
+                    let contacted_since_asked = match (
+                        state.contacted.get(destination),
+                        state.last_asked.get(destination),
+                    ) {
+                        (Some(contacted), Some(asked)) => contacted > asked,
+                        _ => false,
+                    };
+                    if contacted_since_asked && !Self::skipped_lately(state, destination, now) {
+                        state.last_asked.remove(destination);
+                        state.contact_skipped.insert(destination.to_string(), now);
+                        return (true, None);
+                    }
+                    if !state.refused.insert(destination.to_string()) {
+                        return (false, None);
+                    }
+                    state.deferred.remove(destination);
+                    (false, Some(state.refused.to_vec()))
+                },
+                write_refusals,
+            )
+            .0
     }
 
     /// The trust on the session's side may have changed (it sent this node a message,
     /// which it sends only to a session it trusts, though a held message may predate a
     /// later revoke) or the owner asked for its card by hand.
     pub(crate) fn lift(&self, destination: &str) {
-        let order = self.write_lock.lock();
-        let mut state = self.state.lock();
-        if state.refused.remove(destination) {
-            self.save_refusals(order, state);
-        }
+        self.state.change(
+            |state| {
+                let lifted = state.refused.remove(destination);
+                ((), lifted.then(|| state.refused.to_vec()))
+            },
+            write_refusals,
+        );
     }
 
     /// The owner forgot the session's user: the session starts out as one never asked,
     /// heard or refused, so trusting it again asks for its card at once.
     pub(crate) fn forget(&self, destination: &str) {
-        let order = self.write_lock.lock();
-        let mut state = self.state.lock();
-        state.heard.remove(destination);
-        state.last_asked.remove(destination);
-        state.contact_skipped.remove(destination);
-        state.contacted.remove(destination);
-        state.deferred.remove(destination);
-        if state.refused.remove(destination) {
-            self.save_refusals(order, state);
-        }
+        self.state.change(
+            |state| {
+                state.heard.remove(destination);
+                state.last_asked.remove(destination);
+                state.contact_skipped.remove(destination);
+                state.contacted.remove(destination);
+                state.deferred.remove(destination);
+                let lifted = state.refused.remove(destination);
+                ((), lifted.then(|| state.refused.to_vec()))
+            },
+            write_refusals,
+        );
     }
 
     /// Drops the stops of the sessions `known` says are gone, as from the peer table,
-    /// and writes the refusals when any went.
+    /// and writes the refusals when any went. Of every session `known` says is gone,
+    /// stopped or not, it also forgets without a write the asks and contact skips no
+    /// decision reads any more (see `ask_is_inert` and `skip_is_inert`). `known` is
+    /// called with the state let go; the re-check under the lock reuses this prune's
+    /// `now`, taken before `known` ran, so it can only find fewer entries inert.
     pub(crate) fn prune_refusals(&self, known: impl Fn(&str) -> bool) {
-        let held = self.state.lock().refused.to_vec();
+        let now = self.now();
+        let (held, inert) = self.state.read(|state| {
+            let inert: HashSet<String> = state
+                .last_asked
+                .keys()
+                .filter(|destination| Self::ask_is_inert(state, destination, now))
+                .chain(
+                    state
+                        .contact_skipped
+                        .keys()
+                        .filter(|destination| Self::skip_is_inert(state, destination, now)),
+                )
+                .cloned()
+                .collect();
+            (state.refused.to_vec(), inert)
+        });
         let gone: HashSet<String> = held
             .into_iter()
             .filter(|destination| !known(destination))
             .collect();
-        if gone.is_empty() {
-            return;
-        }
-        let order = self.write_lock.lock();
-        let mut state = self.state.lock();
-        if state
-            .refused
-            .retain(|destination| !gone.contains(destination))
-        {
-            debug!(
-                "Dropped the mesh card-fetch stops of {} sessions gone from the peer table",
-                gone.len()
+        if !gone.is_empty() {
+            self.state.change(
+                |state| {
+                    if !state
+                        .refused
+                        .retain(|destination| !gone.contains(destination))
+                    {
+                        return ((), None);
+                    }
+                    debug!(
+                        "Dropped the mesh card-fetch stops of {} sessions gone from the peer table",
+                        gone.len()
+                    );
+                    ((), Some(state.refused.to_vec()))
+                },
+                write_refusals,
             );
-            self.save_refusals(order, state);
+        }
+        let inert_gone: Vec<String> = inert
+            .into_iter()
+            .filter(|destination| !known(destination))
+            .collect();
+        if !inert_gone.is_empty() {
+            self.state.update(|state| {
+                for destination in &inert_gone {
+                    if Self::ask_is_inert(state, destination, now) {
+                        state.last_asked.remove(destination);
+                    }
+                    if Self::skip_is_inert(state, destination, now) {
+                        state.contact_skipped.remove(destination);
+                    }
+                }
+            });
         }
     }
 
-    /// Writes the refusals as `state` holds them: snapshotted under `state`, which is
-    /// let go before the write, with `order` (the caller's hold on `write_lock`, taken
-    /// before `state`) kept through it.
-    fn save_refusals(&self, order: MutexGuard<'_, ()>, state: MutexGuard<'_, CadenceState>) {
-        let Some(path) = &self.refusals else {
-            return;
-        };
-        let refused = state.refused.to_vec();
-        drop(state);
-        #[cfg(test)]
-        self.state_free_at_save
-            .lock()
-            .push(self.state.try_lock().is_some());
-        save_card_refusals(path, &refused);
-        drop(order);
+    /// Whether `destination`'s last ask is one no decision reads: `admits` looks at it
+    /// only inside the interval, but `refused` compares any age of it with a later
+    /// contact.
+    fn ask_is_inert(state: &CadenceState, destination: &str, now: Instant) -> bool {
+        state.last_asked.get(destination).is_some_and(|asked| {
+            now.saturating_duration_since(*asked) >= CARD_FETCH_MIN_INTERVAL
+                && state
+                    .contacted
+                    .get(destination)
+                    .is_none_or(|contacted| contacted <= asked)
+        })
+    }
+
+    /// Whether `destination`'s contact skip is past the interval `skipped_lately` looks
+    /// inside.
+    fn skip_is_inert(state: &CadenceState, destination: &str, now: Instant) -> bool {
+        state
+            .contact_skipped
+            .get(destination)
+            .is_some_and(|at| now.saturating_duration_since(*at) >= CARD_FETCH_MIN_INTERVAL)
     }
 
     /// The session served this node a card or a message: it has been heard in this run,
     /// so its announces prompt no fetch of their own.
     pub(crate) fn note_heard(&self, destination: &str) {
-        self.state.lock().heard.insert(destination.to_string());
+        self.state
+            .update(|state| state.heard.insert(destination.to_string()));
     }
 
     /// Whether `destination` has been heard in this run.
     pub(crate) fn heard_in_run(&self, destination: &str) -> bool {
-        self.state.lock().heard.contains(destination)
+        self.state.read(|state| state.heard.contains(destination))
     }
 
     /// An admitted fetch sent nothing (no path or no route was known), so the interval
     /// it took is given back: the next trigger may ask.
     pub(crate) fn unasked(&self, destination: &str) {
-        self.state.lock().last_asked.remove(destination);
+        self.state
+            .update(|state| state.last_asked.remove(destination));
     }
 
     /// `unasked` for a fetch that found no path or route; one prompted by a first hearing
@@ -392,54 +509,63 @@ impl CardCadence {
     /// counting as a second hearing that asks nothing.
     pub(crate) fn sent_nothing(&self, destination: &str, trigger: CardTrigger) {
         self.unasked(destination);
-        if matches!(trigger, CardTrigger::Heard | CardTrigger::Answered) {
+        if trigger.is_first_hearing() {
             self.forget_heard(destination);
         }
     }
 
     /// Whether the background fetch of `destination` is stopped.
     pub(crate) fn is_refused(&self, destination: &str) -> bool {
-        self.state.lock().refused.contains(destination)
+        self.state.read(|state| state.refused.contains(destination))
     }
 
     /// The session said it is leaving: a fetch deferred for it no longer goes out.
     pub(crate) fn drop_deferred(&self, destination: &str) {
-        self.state.lock().deferred.remove(destination);
+        self.state
+            .update(|state| state.deferred.remove(destination));
     }
 
     /// How long until the earliest deferred fetch is due, `None` when none is held.
     fn next_due_in(&self) -> Option<Duration> {
         let now = self.now();
-        self.state
-            .lock()
-            .deferred
-            .values()
-            .map(|(due_at, _)| due_at.saturating_duration_since(now))
-            .min()
+        self.state.read(|state| {
+            state
+                .deferred
+                .values()
+                .map(|(due_at, _)| due_at.saturating_duration_since(now))
+                .min()
+        })
     }
 
     /// Takes every deferred fetch that is due, with the trigger each fires as.
     pub(crate) fn take_due(&self) -> Vec<(String, CardTrigger)> {
         let now = self.now();
-        let mut state = self.state.lock();
-        let due: Vec<(String, CardTrigger)> = state
-            .deferred
-            .iter()
-            .filter(|(_, (due_at, _))| *due_at <= now)
-            .map(|(destination, (_, trigger))| (destination.clone(), *trigger))
-            .collect();
-        for (destination, _) in &due {
-            state.deferred.remove(destination);
-        }
-        due
+        self.state.update(|state| {
+            let due: Vec<(String, CardTrigger)> = state
+                .deferred
+                .iter()
+                .filter(|(_, (due_at, _))| *due_at <= now)
+                .map(|(destination, (_, trigger))| (destination.clone(), *trigger))
+                .collect();
+            for (destination, _) in &due {
+                state.deferred.remove(destination);
+            }
+            due
+        })
     }
 
     /// Forgets that `destination` was heard, as a new run starts out, so its next
     /// announce counts as a first hearing again: for a first hearing whose fetch sent
     /// nothing.
     pub(crate) fn forget_heard(&self, destination: &str) {
-        self.state.lock().heard.remove(destination);
+        self.state.update(|state| state.heard.remove(destination));
     }
+}
+
+/// The write `change` makes for the refusals: `save_card_refusals` on the list taken
+/// under the state.
+fn write_refusals(path: &Path, refused: Vec<String>) {
+    save_card_refusals(path, &refused);
 }
 
 /// The trust store's observer with the background card fetch in front: every grant is
@@ -749,6 +875,9 @@ impl MeshRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::ordered_snapshot::observations::{
+        arrivals_on, state_free_at_writes, wait_for_a_change_on,
+    };
 
     const D: &str = "dddddddddddddddddddddddddddddddd";
 
@@ -1143,7 +1272,7 @@ mod tests {
         cadence.admit(D, CardTrigger::Granted, true);
         assert!(!CardCadence::persisted(path.clone()).unwrap().is_refused(D));
 
-        assert_eq!(*cadence.state_free_at_save.lock(), [true, true]);
+        assert_eq!(state_free_at_writes(&path), [true, true]);
     }
 
     /// A change waiting for another's refusals write to finish holds nothing a reader
@@ -1154,11 +1283,13 @@ mod tests {
         let tmp = crate::mesh::test_support::TempDir::new("card-cadence-two-writers");
         let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
         let cadence = CardCadence::persisted(path.clone()).unwrap();
-        let first_write = cadence.write_lock.lock();
+        let wait = Duration::from_secs(2);
+        let since = arrivals_on(&path);
+        let first_write = cadence.state.order_for_test().lock();
         std::thread::scope(|scope| {
             let second = scope.spawn(|| cadence.refused(D));
-            std::thread::sleep(Duration::from_millis(200));
-            let reader_free = cadence.state.try_lock_for(Duration::from_secs(2)).is_some();
+            wait_for_a_change_on(&path, since, wait);
+            let reader_free = cadence.state.state_for_test().try_lock_for(wait).is_some();
             drop(first_write);
             assert!(
                 reader_free,
@@ -1166,8 +1297,57 @@ mod tests {
             );
             assert!(!second.join().unwrap());
         });
+        assert_eq!(state_free_at_writes(&path), [true]);
         assert!(CardCadence::persisted(path).unwrap().is_refused(D));
-        assert_eq!(*cadence.state_free_at_save.lock(), [true]);
+    }
+
+    /// A hearing changes nothing that is written, so it never queues behind a refusals
+    /// write.
+    #[test]
+    fn a_hearing_never_waits_on_a_refusals_write() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-hearing-unordered");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        let wait = Duration::from_secs(2);
+        let destinations = [D.to_string(), "e".repeat(32), "f".repeat(32)];
+        let triggers = [
+            CardTrigger::Heard,
+            CardTrigger::Answered,
+            CardTrigger::Reheard,
+        ];
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        let writing = cadence.state.order_for_test().lock();
+        let admitted: Vec<_> = std::thread::scope(|scope| {
+            for (destination, trigger) in destinations.iter().zip(triggers) {
+                let (cadence, admitted_tx) = (&cadence, admitted_tx.clone());
+                scope.spawn(move || {
+                    let admitted = cadence.admit(destination, trigger, true);
+                    admitted_tx.send((trigger, admitted)).unwrap();
+                });
+            }
+            let admitted = triggers
+                .iter()
+                .map(|_| admitted_rx.recv_timeout(wait))
+                .collect();
+            drop(writing);
+            admitted
+        });
+        assert!(
+            admitted
+                .iter()
+                .all(|admitted| matches!(admitted, Ok((_, true)))),
+            "a hearing waited on a refusals write: {admitted:?}"
+        );
+        assert!(
+            state_free_at_writes(&path).is_empty(),
+            "a hearing wrote the refusals"
+        );
+        cadence.refused(D);
+        assert_eq!(
+            state_free_at_writes(&path),
+            [true],
+            "a write is recorded under this path"
+        );
     }
 
     /// The stops of sessions no longer known are dropped, on disk too, and the others
@@ -1186,9 +1366,97 @@ mod tests {
         assert!(!cadence.is_refused(D));
         assert!(cadence.is_refused(&kept));
         assert_eq!(load_card_refusals(&path).unwrap().to_vec(), [kept.as_str()]);
-        let writes = cadence.state_free_at_save.lock().len();
+        let writes = state_free_at_writes(&path).len();
+        assert_eq!(
+            writes, 3,
+            "the two refusals and the prune are recorded under this path"
+        );
         cadence.prune_refusals(|_| true);
-        assert_eq!(cadence.state_free_at_save.lock().len(), writes);
+        assert_eq!(state_free_at_writes(&path).len(), writes);
+    }
+
+    #[test]
+    fn the_refusals_are_written_as_pretty_json() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-bytes");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+
+        cadence.refused(D);
+        cadence.refused("e-1");
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\n  \"version\": 1,\n  \"refused\": [\n    \"dddddddddddddddddddddddddddddddd\",\n    \"e-1\"\n  ]\n}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_refusals_written_by_the_cadence_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-owner-only");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+
+        cadence.refused(D);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// Only a change to the refusals writes them: a stop already held, a lift, forget,
+    /// grant or contact with no stop to drop, and a refusal outdated by a contact leave
+    /// the file alone.
+    #[test]
+    fn a_change_that_leaves_the_refusals_as_they_were_writes_nothing() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-unchanged");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        let other = "e".repeat(32);
+        cadence.refused(D);
+        std::fs::remove_file(&path).unwrap();
+
+        cadence.refused(D);
+        cadence.lift(&other);
+        cadence.forget(&other);
+        cadence.admit(&other, CardTrigger::Granted, true);
+        cadence.admit(&other, CardTrigger::Contacted, false);
+        cadence.admit(&other, CardTrigger::Heard, true);
+        cadence.admit(&other, CardTrigger::Reheard, true);
+        cadence.admit(&other, CardTrigger::Answered, true);
+        cadence.advance(Duration::from_secs(1));
+        cadence.admit(&other, CardTrigger::Contacted, false);
+        cadence.advance(Duration::from_secs(1));
+        assert!(cadence.refused(&other), "the contact outdates the refusal");
+        cadence.prune_refusals(|_| true);
+
+        assert!(!path.exists(), "nothing changed, so nothing is written");
+        assert!(cadence.is_refused(D));
+        assert!(!cadence.is_refused(&other));
+    }
+
+    /// A failed refusals write is only warned about; the stop holds for this run.
+    #[test]
+    fn a_failed_refusals_write_is_warned_about_and_the_stop_kept() {
+        crate::testing::install_log_collector();
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-write-fails");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+
+        cadence.refused(D);
+
+        assert!(cadence.is_refused(D));
+        let path_text = path.display().to_string();
+        let warns = crate::testing::warn_snapshot();
+        assert!(
+            warns.iter().any(|message| message.starts_with(&format!(
+                "Failed to persist mesh card-refusal list: Failed to write '{path_text}': "
+            ))),
+            "no warning names {path_text}; captured: {warns:#?}"
+        );
     }
 
     /// The stops are capped as the sent threads are: past the cap the oldest goes
@@ -1215,13 +1483,457 @@ mod tests {
             assert!(cadence.is_refused(&destination(index)), "{index}");
         }
     }
+
+    /// One call on a cadence for `D`, so two cadences can be driven alike.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Admit(CardTrigger, bool),
+        Refused,
+        TakeDue,
+        Advance(Duration),
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Admitted(bool),
+        Refused(bool),
+        Due(Vec<(String, CardTrigger)>),
+        Waited,
+    }
+
+    /// What `step` returned, and whether `D` is stopped after it.
+    fn apply(cadence: &CardCadence, step: Step) -> (Seen, bool) {
+        let seen = match step {
+            Step::Admit(trigger, served) => Seen::Admitted(cadence.admit(D, trigger, served)),
+            Step::Refused => Seen::Refused(cadence.refused(D)),
+            Step::TakeDue => {
+                let mut due = cadence.take_due();
+                due.sort_by(|a, b| a.0.cmp(&b.0));
+                Seen::Due(due)
+            }
+            Step::Advance(by) => {
+                cadence.advance(by);
+                Seen::Waited
+            }
+        };
+        (seen, cadence.is_refused(D))
+    }
+
+    /// Ends with an ask newer than the last contact, an older contact skip and a
+    /// deferred fetch, and no stop.
+    const ASKED_AFTER_CONTACT: &[Step] = &[
+        Step::Admit(CardTrigger::Heard, false),
+        Step::Advance(Duration::from_secs(30)),
+        Step::Admit(CardTrigger::Contacted, false),
+        Step::Admit(CardTrigger::Reheard, false),
+        Step::Admit(CardTrigger::OwnerGranted, false),
+        Step::Refused,
+        Step::Admit(CardTrigger::Granted, true),
+        Step::Advance(Duration::from_secs(10)),
+        Step::Admit(CardTrigger::Reheard, false),
+        Step::Advance(CARD_FETCH_MIN_INTERVAL),
+        Step::TakeDue,
+        Step::Admit(CardTrigger::Reheard, false),
+        Step::Advance(Duration::from_secs(5)),
+        Step::Admit(CardTrigger::OwnerGranted, false),
+    ];
+
+    /// Ends with a contact that came while the last ask was waiting for its answer.
+    const CONTACTED_DURING_ASK: &[Step] = &[
+        Step::Admit(CardTrigger::OwnerGranted, false),
+        Step::Advance(Duration::from_secs(1)),
+        Step::Admit(CardTrigger::Contacted, false),
+    ];
+
+    /// Comes back contacting, refusing and heard, across the interval of the last ask.
+    const RETURNS_CONTACTING: &[Step] = &[
+        Step::TakeDue,
+        Step::Admit(CardTrigger::Contacted, false),
+        Step::Refused,
+        Step::Admit(CardTrigger::Contacted, false),
+        Step::Admit(CardTrigger::Granted, true),
+        Step::Admit(CardTrigger::Reheard, false),
+        Step::Advance(Duration::from_secs(1)),
+        Step::TakeDue,
+        Step::Admit(CardTrigger::Heard, false),
+        Step::Admit(CardTrigger::Answered, true),
+        Step::Advance(CARD_FETCH_MIN_INTERVAL),
+        Step::TakeDue,
+        Step::Admit(CardTrigger::OwnerGranted, false),
+        Step::Refused,
+        Step::Admit(CardTrigger::Contacted, false),
+    ];
+
+    /// Comes back asked on a grant and refusing it.
+    const RETURNS_ASKED: &[Step] = &[
+        Step::Admit(CardTrigger::Granted, true),
+        Step::Admit(CardTrigger::Reheard, false),
+        Step::TakeDue,
+        Step::Refused,
+        Step::Admit(CardTrigger::Contacted, false),
+        Step::Admit(CardTrigger::Heard, false),
+    ];
+
+    /// Comes back refusing before anything asks it again.
+    const RETURNS_REFUSING: &[Step] = &[
+        Step::Refused,
+        Step::Admit(CardTrigger::Contacted, false),
+        Step::Refused,
+        Step::Admit(CardTrigger::Granted, true),
+        Step::Admit(CardTrigger::Reheard, false),
+    ];
+
+    /// Drives two cadences through `history`, lets `wait` pass, prunes one as if `D` had
+    /// left the peer table, then replays `replay` on both; returns what the unpruned one
+    /// saw, once it is known the pruned one saw the same, and what the pruned and the
+    /// unpruned one held for `D` right after the prune.
+    fn replay_after_a_prune(
+        history: &[Step],
+        wait: Duration,
+        replay: &[Step],
+    ) -> (Vec<(Seen, bool)>, Held, Held) {
+        let (pruned, kept) = (CardCadence::default(), CardCadence::default());
+        let drive = |steps: &[Step]| -> (Vec<_>, Vec<_>) {
+            steps
+                .iter()
+                .map(|&step| (apply(&pruned, step), apply(&kept, step)))
+                .unzip()
+        };
+        let (pruned_history, kept_history) = drive(history);
+        assert_eq!(pruned_history, kept_history);
+        assert!(!kept.is_refused(D), "the history leaves no stop to drop");
+        pruned.advance(wait);
+        kept.advance(wait);
+        pruned.prune_refusals(|_| false);
+        let (pruned_held, kept_held) = (held(&pruned, D), held(&kept, D));
+        let (pruned_seen, kept_seen) = drive(replay);
+        assert_eq!(pruned_seen, kept_seen);
+        (kept_seen, pruned_held, kept_held)
+    }
+
+    /// A session that left the peer table and comes back, within the interval of its
+    /// last ask, exactly at it or long after, meets the cadence as if no prune had run.
+    /// Once that ask is as old as the interval the prune has forgotten it, so the
+    /// replay runs on a cadence that lost it.
+    #[test]
+    fn a_returning_gone_session_is_asked_as_if_never_pruned() {
+        let last_ask_at_interval = CARD_FETCH_MIN_INTERVAL - Duration::from_secs(5);
+        for wait in [
+            Duration::from_secs(500),
+            last_ask_at_interval,
+            CARD_FETCH_MIN_INTERVAL,
+            CARD_FETCH_MIN_INTERVAL * 2,
+        ] {
+            for replay in [RETURNS_CONTACTING, RETURNS_ASKED, RETURNS_REFUSING] {
+                let (_, pruned, kept) = replay_after_a_prune(ASKED_AFTER_CONTACT, wait, replay);
+                assert_eq!(
+                    pruned.last_asked.is_none(),
+                    wait >= last_ask_at_interval,
+                    "{wait:?}"
+                );
+                assert!(kept.last_asked.is_some(), "{wait:?}");
+                let (_, pruned, _) = replay_after_a_prune(CONTACTED_DURING_ASK, wait, replay);
+                assert!(pruned.last_asked.is_some(), "{wait:?}");
+            }
+        }
+    }
+
+    /// A refusal of an ask a contact came during is out of date however long ago that
+    /// was, so a prune in between leaves it out of date.
+    #[test]
+    fn a_refusal_outdated_by_a_contact_stays_outdated_across_a_prune() {
+        let (seen, _, _) = replay_after_a_prune(
+            CONTACTED_DURING_ASK,
+            CARD_FETCH_MIN_INTERVAL * 2,
+            RETURNS_REFUSING,
+        );
+        assert_eq!(seen[0], (Seen::Refused(true), false));
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Held {
+        heard: bool,
+        last_asked: Option<Instant>,
+        contact_skipped: Option<Instant>,
+        contacted: Option<Instant>,
+        deferred: Option<(Instant, CardTrigger)>,
+    }
+
+    /// Everything the cadence holds for `destination` but its stop.
+    fn held(cadence: &CardCadence, destination: &str) -> Held {
+        cadence.state.read(|state| Held {
+            heard: state.heard.contains(destination),
+            last_asked: state.last_asked.get(destination).copied(),
+            contact_skipped: state.contact_skipped.get(destination).copied(),
+            contacted: state.contacted.get(destination).copied(),
+            deferred: state.deferred.get(destination).copied(),
+        })
+    }
+
+    /// A prune keeps what a gone session's return would still read: its ask and contact
+    /// skip inside the interval, its hearing, contact and deferred fetch. With no stop
+    /// to drop it writes nothing.
+    #[test]
+    fn a_prune_keeps_a_gone_sessions_recent_asks_and_writes_nothing() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-prune-keeps-recent");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        assert!(cadence.admit(D, CardTrigger::Heard, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(!cadence.admit(D, CardTrigger::Contacted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(cadence.refused(D));
+        assert!(cadence.admit(D, CardTrigger::Granted, true));
+        assert!(!cadence.admit(D, CardTrigger::Reheard, false));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL - Duration::from_secs(3));
+        let before = held(&cadence, D);
+        assert!(before.heard);
+        assert!(before.last_asked.is_some() && before.contact_skipped.is_some());
+        assert!(before.contacted.is_some() && before.deferred.is_some());
+        let arrivals = arrivals_on(&path);
+
+        cadence.prune_refusals(|_| false);
+
+        assert_eq!(held(&cadence, D), before);
+        assert!(!path.exists());
+        assert!(state_free_at_writes(&path).is_empty());
+        assert_eq!(arrivals_on(&path), arrivals);
+    }
+
+    /// `known` asks the peer table, which has a lock of its own, so the prune calls it
+    /// with the cadence let go.
+    #[test]
+    fn a_prune_asks_known_with_the_cadence_unlocked() {
+        let cadence = CardCadence::default();
+        cadence.refused(D);
+        let other = "e".repeat(32);
+        assert!(cadence.admit(&other, CardTrigger::Heard, false));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        let state_free = std::cell::RefCell::new(Vec::new());
+
+        cadence.prune_refusals(|_| {
+            state_free
+                .borrow_mut()
+                .push(cadence.state.state_for_test().try_lock().is_some());
+            false
+        });
+
+        let state_free = state_free.into_inner();
+        assert!(!state_free.is_empty());
+        assert!(state_free.iter().all(|free| *free), "{state_free:?}");
+    }
+
+    /// A prune forgets a gone session's ask and contact skip once the interval has
+    /// passed, as no decision reads them then, but keeps an ask a later contact came
+    /// during, which `refused` still reads, and everything of a session still known.
+    /// Nothing of this is written.
+    #[test]
+    fn a_prune_forgets_the_asks_of_a_gone_session_that_no_decision_reads() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-prune-inert");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        let (known, contacted_during_ask) = ("e".repeat(32), "f".repeat(32));
+        for destination in [D, known.as_str()] {
+            assert!(cadence.admit(destination, CardTrigger::Heard, false));
+            cadence.advance(Duration::from_secs(1));
+            assert!(!cadence.admit(destination, CardTrigger::Contacted, false));
+            cadence.advance(Duration::from_secs(1));
+            assert!(cadence.refused(destination));
+            assert!(cadence.admit(destination, CardTrigger::Granted, true));
+            assert!(!cadence.admit(destination, CardTrigger::Reheard, false));
+        }
+        assert!(cadence.admit(&contacted_during_ask, CardTrigger::OwnerGranted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(!cadence.admit(&contacted_during_ask, CardTrigger::Contacted, false));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        let (gone_before, known_before, contacted_before) = (
+            held(&cadence, D),
+            held(&cadence, &known),
+            held(&cadence, &contacted_during_ask),
+        );
+        assert!(gone_before.last_asked.is_some() && gone_before.contact_skipped.is_some());
+        let arrivals = arrivals_on(&path);
+
+        cadence.prune_refusals(|destination| destination == known);
+
+        assert_eq!(
+            held(&cadence, D),
+            Held {
+                last_asked: None,
+                contact_skipped: None,
+                ..gone_before
+            }
+        );
+        assert_eq!(held(&cadence, &known), known_before);
+        assert_eq!(held(&cadence, &contacted_during_ask), contacted_before);
+        assert!(contacted_before.last_asked.is_some());
+        assert!(!path.exists());
+        assert!(state_free_at_writes(&path).is_empty());
+        assert_eq!(arrivals_on(&path), arrivals);
+    }
+
+    /// One prune both drops a gone session's stop, with one write, and forgets the
+    /// asks no decision reads of it and of another gone session holding no stop.
+    #[test]
+    fn a_prune_drops_the_stops_and_forgets_the_inert_asks_of_gone_sessions_alike() {
+        let tmp = crate::mesh::test_support::TempDir::new("card-cadence-prune-both");
+        let path = crate::mesh::card_refusals::card_refusals_path(&tmp.path, "instance");
+        let cadence = CardCadence::persisted(path.clone()).unwrap();
+        let (only_asked, known) = ("e".repeat(32), "f".repeat(32));
+        assert!(cadence.admit(D, CardTrigger::Heard, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(!cadence.admit(D, CardTrigger::Contacted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(cadence.refused(D));
+        assert!(cadence.admit(D, CardTrigger::Granted, true));
+        assert!(!cadence.refused(D));
+        assert!(cadence.admit(&only_asked, CardTrigger::Heard, false));
+        cadence.refused(&known);
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        let gone_before = held(&cadence, D);
+        assert!(cadence.is_refused(D));
+        assert!(gone_before.last_asked.is_some() && gone_before.contact_skipped.is_some());
+        assert!(held(&cadence, &only_asked).last_asked.is_some());
+        let writes = state_free_at_writes(&path).len();
+
+        cadence.prune_refusals(|destination| destination == known);
+
+        assert!(!cadence.is_refused(D));
+        assert!(cadence.is_refused(&known));
+        assert_eq!(
+            held(&cadence, D),
+            Held {
+                last_asked: None,
+                contact_skipped: None,
+                ..gone_before
+            }
+        );
+        assert_eq!(held(&cadence, &only_asked).last_asked, None);
+        assert_eq!(state_free_at_writes(&path).len(), writes + 1);
+        assert_eq!(
+            load_card_refusals(&path).unwrap().to_vec(),
+            [known.as_str()]
+        );
+    }
+
+    /// An ask the prune read as inert but that was renewed while `known` ran, with the
+    /// cadence let go, is checked again under the lock and kept.
+    #[test]
+    fn a_prune_keeps_an_ask_renewed_while_it_asks_known() {
+        let cadence = CardCadence::default();
+        assert!(cadence.admit(D, CardTrigger::Heard, false));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        let before = held(&cadence, D);
+        assert!(!cadence.is_refused(D) && before.contacted.is_none());
+        let renewed = std::cell::Cell::new(None);
+        let asked = std::cell::Cell::new(false);
+
+        cadence.prune_refusals(|_| {
+            if !asked.replace(true) {
+                assert!(cadence.admit(D, CardTrigger::Reheard, false));
+                renewed.set(held(&cadence, D).last_asked);
+            }
+            false
+        });
+
+        let renewed = renewed.get();
+        assert!(renewed.is_some() && renewed != before.last_asked);
+        assert_eq!(held(&cadence, D).last_asked, renewed);
+    }
+
+    /// A contact skip the prune read as inert but that a contact lifting a stop set
+    /// afresh while `known` ran is checked again under the lock and kept.
+    #[test]
+    fn a_prune_keeps_a_contact_skip_renewed_while_it_asks_known() {
+        let cadence = CardCadence::default();
+        assert!(cadence.admit(D, CardTrigger::OwnerGranted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(!cadence.admit(D, CardTrigger::Contacted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(cadence.refused(D));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        assert!(cadence.admit(D, CardTrigger::Granted, true));
+        assert!(!cadence.refused(D));
+        assert!(cadence.is_refused(D));
+        let before = held(&cadence, D);
+        let renewed = std::cell::Cell::new(None);
+        let asked = std::cell::Cell::new(false);
+
+        cadence.prune_refusals(|_| {
+            if !asked.replace(true) {
+                cadence.admit(D, CardTrigger::Contacted, false);
+                renewed.set(held(&cadence, D).contact_skipped);
+            }
+            false
+        });
+
+        let renewed = renewed.get();
+        assert!(renewed.is_some() && renewed != before.contact_skipped);
+        assert_eq!(held(&cadence, D).contact_skipped, renewed);
+    }
+
+    const ALL_TRIGGERS: [CardTrigger; 6] = [
+        CardTrigger::Granted,
+        CardTrigger::OwnerGranted,
+        CardTrigger::Heard,
+        CardTrigger::Answered,
+        CardTrigger::Reheard,
+        CardTrigger::Contacted,
+    ];
+
+    /// Each trigger's index in `ALL_TRIGGERS`; a new variant fails to compile here until
+    /// it is given one. The test below fails unless the array holds every index from
+    /// zero exactly once, which catches a trigger listed twice or one swapped out, but
+    /// not a new variant given the next index and left out of the array.
+    fn position(trigger: CardTrigger) -> usize {
+        match trigger {
+            CardTrigger::Granted => 0,
+            CardTrigger::OwnerGranted => 1,
+            CardTrigger::Heard => 2,
+            CardTrigger::Answered => 3,
+            CardTrigger::Reheard => 4,
+            CardTrigger::Contacted => 5,
+        }
+    }
+
+    #[test]
+    fn all_triggers_names_every_trigger() {
+        let mut positions: Vec<usize> = ALL_TRIGGERS.into_iter().map(position).collect();
+        positions.sort_unstable();
+        assert_eq!(positions, (0..ALL_TRIGGERS.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn each_trigger_predicate_holds_for_its_triggers_only() {
+        use CardTrigger::{Answered, Contacted, Granted, Heard, OwnerGranted, Reheard};
+
+        let holds_for = |predicate: fn(CardTrigger) -> bool| -> Vec<CardTrigger> {
+            ALL_TRIGGERS
+                .into_iter()
+                .filter(|trigger| predicate(*trigger))
+                .collect()
+        };
+        assert_eq!(
+            holds_for(CardTrigger::asks_unserved),
+            [OwnerGranted, Heard, Reheard, Contacted]
+        );
+        assert_eq!(holds_for(CardTrigger::is_first_hearing), [Heard, Answered]);
+        assert_eq!(
+            holds_for(CardTrigger::defers_when_held),
+            [OwnerGranted, Reheard]
+        );
+        assert_eq!(
+            holds_for(CardTrigger::writes_refusals),
+            [Granted, OwnerGranted, Contacted]
+        );
+    }
 }
 
 #[cfg(test)]
 #[cfg(unix)]
 mod network {
     use super::*;
-    use crate::mesh::message::{PeerKind, PeerMessage, PeerSurface, PeerVia, RawPeerMessage};
+    use crate::mesh::message::{PeerMessage, PeerSurface, PeerVia};
     use crate::mesh::node::MeshSlot;
     use crate::mesh::request::STATUS_PATH;
     use crate::mesh::test_support::{
@@ -1414,24 +2126,14 @@ mod network {
         let asked = status_requests(a_rt);
         PeerSurface::deliver_peer(
             slot_a.as_ref(),
-            PeerMessage::new(RawPeerMessage {
-                source_identity: b_identity.clone(),
-                source_destination: b_dest.clone(),
-                destination: a_rt.current_destination_hash(),
-                title: None,
-                content: "sent before the revoke".to_string(),
-                fields: None,
-                timestamp: 1_790_000_000.0,
-                message_id: "4d".repeat(16),
-                in_reply_to: None,
-                kind: PeerKind::Message,
-                via: PeerVia::StoreAndForward,
-                thread: None,
-                disposition: None,
-                retry_after: None,
-                parts: Vec::new(),
-                dropped_parts: 0,
-            }),
+            PeerMessage::fixture()
+                .with_source_identity(b_identity.clone())
+                .with_source_destination(b_dest.clone())
+                .with_destination(a_rt.current_destination_hash())
+                .with_content("sent before the revoke")
+                .with_timestamp(1_790_000_000.0)
+                .with_message_id("4d".repeat(16))
+                .with_via(PeerVia::StoreAndForward),
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(

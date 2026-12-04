@@ -35,6 +35,14 @@ pub const DEFAULT_ENVOY_MEMORY_TTL_HOURS: u64 = 168;
 pub const DEFAULT_LOCAL_RNSD_PORT: u16 = 37428;
 /// The rnsd instance whose abstract socket a `local` entry dials when it names none.
 pub const DEFAULT_LOCAL_RNSD_INSTANCE: &str = "default";
+/// The refusal for a `local` entry that names a host.
+pub(crate) const LOCAL_TAKES_NO_HOST: &str =
+    "type 'local' takes no host; use port and instance to pick the local rnsd";
+/// The refusal for a `local` entry whose `instance` is blank.
+pub(crate) const LOCAL_EMPTY_INSTANCE: &str =
+    "type 'local' requires a non-empty instance when one is given";
+/// The refusal for a second `local` entry in `mesh.interfaces`.
+pub(crate) const LOCAL_LISTED_TWICE: &str = "mesh.interfaces lists local more than once; only one shared-instance client can be attached per process";
 /// Width of the label column in the `mesh:` section of `.info`: the longest key,
 /// `envoy_memory.prune_unused_after_days`, and the two spaces after it, so every value
 /// starts in one column.
@@ -356,9 +364,7 @@ impl MeshConfig {
             .filter(|interface| matches!(interface, MeshInterface::Local { .. }))
             .count();
         if local_count > 1 {
-            bail!(
-                "mesh.interfaces lists local more than once; only one shared-instance client can be attached per process"
-            );
+            bail!(LOCAL_LISTED_TWICE);
         }
         if let Some(about) = &self.about {
             let n = about.chars().count();
@@ -555,16 +561,14 @@ impl TryFrom<RawMeshInterface> for MeshInterface {
             }
             "local" => {
                 if host.is_some() {
-                    bail!(
-                        "type 'local' takes no host; use port and instance to pick the local rnsd"
-                    );
+                    bail!(LOCAL_TAKES_NO_HOST);
                 }
                 if port == Some(0) {
                     bail!("port 0 is out of range; use 1-65535");
                 }
                 let instance = instance.map(|name| name.trim().to_owned());
                 if instance.as_deref().is_some_and(str::is_empty) {
-                    bail!("type 'local' requires a non-empty instance when one is given");
+                    bail!(LOCAL_EMPTY_INSTANCE);
                 }
                 Ok(Self::Local { port, instance })
             }
@@ -2379,7 +2383,14 @@ mod tests {
 
     #[test]
     fn mesh_config_has_no_platform_conditional_code() {
-        let source = include_str!("mesh_config.rs");
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("config");
+        let production = crate::source_scan::module_text(&config, "mesh_config");
+        assert!(
+            production.contains("pub struct MeshConfig {"),
+            "the scan does not reach the MeshConfig declaration"
+        );
         for marker in [
             "cfg(target_os",
             "cfg(unix",
@@ -2387,8 +2398,11 @@ mod tests {
             "cfg!(",
             "target_family",
         ] {
-            let occurrences = source.matches(marker).count();
-            assert_eq!(occurrences, 1, "{marker} appears outside this test");
+            assert_eq!(
+                production.matches(marker).count(),
+                0,
+                "the mesh_config module's production code must be platform-neutral, but it spells {marker}"
+            );
         }
     }
 }
