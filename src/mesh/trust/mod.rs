@@ -675,6 +675,16 @@ pub(crate) struct TrustStore {
     lock_path: PathBuf,
     inner: Mutex<State>,
     observer: ArcSwapOption<Arc<dyn TrustObserver>>,
+    attachments: Attachments,
+    collision_protection: AtomicBool,
+    #[cfg(test)]
+    stats: AtomicUsize,
+    #[cfg(test)]
+    reads: AtomicUsize,
+}
+
+/// What a running node attaches to the store after it opens, each slot behind its own lock.
+struct Attachments {
     /// Where a key-change line goes; held weakly because the slot owns the runtime that
     /// owns this store.
     surface: Mutex<Option<Weak<dyn KnockSurface>>>,
@@ -689,11 +699,6 @@ pub(crate) struct TrustStore {
     /// The cache dir whose instance registry names your own sessions in the lines this
     /// store writes, once a node attached it.
     instance_registry: Mutex<Option<PathBuf>>,
-    collision_protection: AtomicBool,
-    #[cfg(test)]
-    stats: AtomicUsize,
-    #[cfg(test)]
-    reads: AtomicUsize,
 }
 
 impl fmt::Debug for TrustStore {
@@ -736,11 +741,13 @@ impl TrustStore {
                 ..State::default()
             }),
             observer: ArcSwapOption::empty(),
-            surface: Mutex::new(None),
-            presence: Mutex::new(None),
-            envoy_memory: Mutex::new(None),
-            sibling_trust: Mutex::new(None),
-            instance_registry: Mutex::new(None),
+            attachments: Attachments {
+                surface: Mutex::new(None),
+                presence: Mutex::new(None),
+                envoy_memory: Mutex::new(None),
+                sibling_trust: Mutex::new(None),
+                instance_registry: Mutex::new(None),
+            },
             collision_protection: AtomicBool::new(false),
             #[cfg(test)]
             stats: AtomicUsize::new(0),
@@ -780,31 +787,37 @@ impl TrustStore {
     /// Installs where `note_key_change` puts its one line per newly marked record. A mark
     /// made before this is called is on the record but was never surfaced.
     pub(crate) fn attach_surface(&self, surface: Weak<dyn KnockSurface>) {
-        *self.surface.lock() = Some(surface);
+        *self.attachments.surface.lock() = Some(surface);
     }
 
     /// Installs the presence cache `note_key_change` consults when no record collides, so
     /// the rotation of an identity trusted for all destinations is surfaced best effort.
     pub(crate) fn attach_presence(&self, presence: Weak<dyn InstancePresence>) {
-        *self.presence.lock() = Some(presence);
+        *self.attachments.presence.lock() = Some(presence);
     }
 
     /// Installs the envoy memory that `forget_identity` and `block_identity` tell to
     /// forget the identity's conversations.
     pub(crate) fn attach_envoy_memory(&self, sink: Weak<dyn EnvoyMemorySink>) {
-        *self.envoy_memory.lock() = Some(sink);
+        *self.attachments.envoy_memory.lock() = Some(sink);
     }
 
     /// Installs who hears the grants, revokes, forgets, blocks and unblocks another
     /// process on this config dir made, as a reload finds them.
     pub(crate) fn attach_sibling_trust(&self, sink: Arc<dyn SiblingTrustSink>) {
-        *self.sibling_trust.lock() = Some(sink);
+        *self.attachments.sibling_trust.lock() = Some(sink);
     }
 
     /// Called with the state lock released: the memory store takes its own locks and
     /// touches the disk.
     fn forget_envoy_memory(&self, identity: &str) {
-        let Some(sink) = self.envoy_memory.lock().as_ref().and_then(Weak::upgrade) else {
+        let Some(sink) = self
+            .attachments
+            .envoy_memory
+            .lock()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
             return;
         };
         sink.forget_identity(identity);
@@ -817,7 +830,12 @@ impl TrustStore {
         &self,
         identity: &str,
     ) -> Option<Result<RememberedOf, EnvoyMemoryError>> {
-        let sink = self.envoy_memory.lock().as_ref().and_then(Weak::upgrade)?;
+        let sink = self
+            .attachments
+            .envoy_memory
+            .lock()
+            .as_ref()
+            .and_then(Weak::upgrade)?;
         Some(sink.remembered_of(identity))
     }
 

@@ -12,7 +12,7 @@ impl TrustStore {
     /// Installs the cache dir whose instance registry names your own sessions in the
     /// key-change lines, as every other line names them.
     pub(crate) fn attach_instance_registry(&self, cache_dir: &Path) {
-        *self.instance_registry.lock() = Some(cache_dir.to_path_buf());
+        *self.attachments.instance_registry.lock() = Some(cache_dir.to_path_buf());
     }
 }
 
@@ -185,7 +185,7 @@ impl TrustStore {
     /// this config dir run under, once a node attached the instance registry.
     pub(super) fn owner_namer(&self) -> Namer {
         let own_identity = self.inner.lock().own_identity.clone();
-        let registry = self.instance_registry.lock().clone();
+        let registry = self.attachments.instance_registry.lock().clone();
         let own_sessions = registry
             .map(|cache_dir| instances::session_names(&cache_dir))
             .unwrap_or_default();

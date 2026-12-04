@@ -269,7 +269,7 @@ impl TrustStore {
 
     /// Called with the state lock released, as `forget_envoy_memory` is.
     pub(super) fn tell_sibling_trust(&self, changes: &TrustChanges) {
-        let Some(sink) = self.sibling_trust.lock().clone() else {
+        let Some(sink) = self.attachments.sibling_trust.lock().clone() else {
             return;
         };
         sink.trust_changed_elsewhere(changes);

@@ -243,7 +243,12 @@ impl TrustStore {
                 (destination.to_hex_string(), memo.holder.clone())
             }
             None => {
-                let presence = self.presence.lock().as_ref().and_then(Weak::upgrade)?;
+                let presence = self
+                    .attachments
+                    .presence
+                    .lock()
+                    .as_ref()
+                    .and_then(Weak::upgrade)?;
                 presence
                     .heard_rows(name_hash, now)
                     .into_iter()
@@ -329,7 +334,13 @@ impl TrustStore {
     }
 
     fn offer_line(&self, seen_identity: &str, destination_hash: &str, text: NoticeText) -> Offered {
-        let Some(surface) = self.surface.lock().as_ref().and_then(Weak::upgrade) else {
+        let Some(surface) = self
+            .attachments
+            .surface
+            .lock()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
             debug!(
                 "Mesh key change on destination {} was not surfaced: nothing is attached",
                 short(destination_hash)
