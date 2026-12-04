@@ -2246,6 +2246,21 @@ mod tests {
         assert!(text.contains("served: 0s ago"), "{text}");
     }
 
+    #[test]
+    fn human_rendering_labels_each_state_code_on_its_own_line() {
+        for (code, line) in [
+            (STATE_UNKNOWN, "state: unknown"),
+            (STATE_IDLE, "state: idle"),
+            (STATE_WORKING, "state: working"),
+            (7, "state: unknown (7)"),
+        ] {
+            let mut card = build_card(None, None, None, None, None, &[], now());
+            card.state.code = code;
+            let text = render_for_human(&card, now());
+            assert!(text.lines().any(|shown| shown == line), "{code}: {text}");
+        }
+    }
+
     /// The session and user a card advertises read as advertised, never as the bare
     /// `session` and `user` your own names for a session go by.
     #[test]

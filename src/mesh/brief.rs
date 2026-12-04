@@ -568,6 +568,34 @@ mod tests {
     }
 
     #[test]
+    fn brief_names_only_the_idle_and_working_states() {
+        for (code, line) in [
+            (STATE_UNKNOWN, None),
+            (STATE_IDLE, Some("State: idle")),
+            (STATE_WORKING, Some("State: working")),
+            (7, None),
+        ] {
+            let card = StatusCard {
+                state: CardState {
+                    code,
+                    since_secs: None,
+                },
+                ..card()
+            };
+            let section = render_card(&card).unwrap();
+            let shown: Vec<&str> = section
+                .lines()
+                .filter(|shown| shown.starts_with("State:"))
+                .collect();
+            assert_eq!(
+                shown,
+                line.into_iter().collect::<Vec<_>>(),
+                "{code}: {section}"
+            );
+        }
+    }
+
+    #[test]
     fn brief_is_capped() {
         let long_digest = Digest {
             text: "d".repeat(3 * DIGEST_MAX_CHARS),

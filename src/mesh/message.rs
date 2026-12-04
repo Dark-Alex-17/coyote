@@ -8244,6 +8244,49 @@ mod tests {
     }
 
     #[test]
+    fn kind_and_disposition_names_round_trip_and_match_case_sensitively() {
+        for kind in [
+            PeerKind::Message,
+            PeerKind::Ask,
+            PeerKind::Reply,
+            PeerKind::Bulletin,
+        ] {
+            assert_eq!(PeerKind::from_wire_name(kind.wire_name()), Some(kind));
+        }
+        for disposition in [
+            Disposition::Answered,
+            Disposition::Escalated,
+            Disposition::Refused,
+            Disposition::BudgetExhausted,
+        ] {
+            assert_eq!(
+                Disposition::from_wire_name(disposition.wire_name()),
+                Some(disposition)
+            );
+        }
+        for name in ["shout", "Ask", "ASK", ""] {
+            assert_eq!(PeerKind::from_wire_name(name), None, "{name}");
+            let body = body_entries(PeerKind::Message, |entries| {
+                set_entry(entries, "kind", Value::from(name));
+            });
+            assert_eq!(
+                from_request_body(&body).map(|_| ()),
+                Err("kind is missing or unknown"),
+                "{name}"
+            );
+        }
+        for name in ["shrugged", "Refused", "ESCALATED", "budget-exhausted"] {
+            assert_eq!(Disposition::from_wire_name(name), None, "{name}");
+            let body = body_entries(PeerKind::Reply, |entries| {
+                set_entry(entries, "in_reply_to", Value::from("q-1"));
+                set_entry(entries, "disposition", Value::from(name));
+            });
+            let decoded = from_request_body(&body).unwrap();
+            assert_eq!(decoded.disposition, Some(Disposition::Answered), "{name}");
+        }
+    }
+
+    #[test]
     fn a_disposition_on_a_non_reply_is_ignored() {
         let body = body_entries(PeerKind::Ask, |entries| {
             set_entry(entries, "disposition", Value::from("refused"));

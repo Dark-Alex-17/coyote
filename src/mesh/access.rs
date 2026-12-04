@@ -6063,6 +6063,30 @@ mod tests {
     }
 
     #[test]
+    fn reply_statuses_and_refusal_reasons_match_case_sensitively() {
+        for status in ["Pending", "GRANTED", "Refused", ""] {
+            assert_eq!(
+                decode_access_response(&reply_with(vec![("status", Value::from(status))]), "a-1"),
+                Err(AccessError::UnknownStatus),
+                "{status}"
+            );
+        }
+        for reason in ["Duplicate", "too-many-pending", "TOO_MANY_PENDING", ""] {
+            assert_eq!(
+                decode_access_response(
+                    &reply_with(vec![
+                        ("status", Value::from("refused")),
+                        ("reason", Value::from(reason)),
+                    ]),
+                    "a-1"
+                ),
+                Err(AccessError::UnknownStatus),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
     fn a_reply_whose_id_differs_is_malformed() {
         let wrong_id = Err(AccessError::Malformed("id is missing or not the one sent"));
         assert_eq!(

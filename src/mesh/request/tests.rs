@@ -64,6 +64,26 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
     );
 }
 
+/// A code reads by its integer value whatever width the decoder gave it; text that spells
+/// a code is still a body.
+#[test]
+fn refusal_codes_read_from_any_integer_width_but_not_from_text() {
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xf0u64)),
+        Some(RefusalCode::NoIdentity)
+    );
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xf0i64)),
+        Some(RefusalCode::NoIdentity)
+    );
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xfeu16)),
+        Some(RefusalCode::Timeout)
+    );
+    assert_eq!(RefusalCode::from_wire(&Value::from("240")), None);
+    assert_eq!(RefusalCode::from_wire(&Value::from("0xf0")), None);
+}
+
 /// Every refusal code has a next step, worded for the person reading it: plain ASCII,
 /// never the bare byte.
 #[test]
