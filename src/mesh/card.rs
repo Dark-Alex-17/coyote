@@ -1851,7 +1851,8 @@ mod tests {
     #[test]
     fn a_repeated_card_key_reads_as_its_first_occurrence_even_when_that_is_nil() {
         let value = Value::Map(vec![
-            (Value::from("v"), Value::from(1u64)),
+            (Value::from("v"), Value::from(STATUS_CARD_VERSION)),
+            (Value::from("v"), Value::from(STATUS_CARD_VERSION + 1)),
             (Value::from("objective"), Value::from("first")),
             (Value::from("objective"), Value::from("second")),
             (Value::from("display_name"), Value::Nil),
@@ -1896,7 +1897,7 @@ mod tests {
 
         let hidden_required = Value::Map(vec![
             (Value::from("v"), Value::Nil),
-            (Value::from("v"), Value::from(1u64)),
+            (Value::from("v"), Value::from(STATUS_CARD_VERSION)),
         ]);
         assert_eq!(
             StatusCard::from_value(&hidden_required),

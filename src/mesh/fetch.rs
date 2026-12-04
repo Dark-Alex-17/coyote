@@ -4101,8 +4101,11 @@ mod tests {
             assert_eq!(path(entries), Err("path is missing or not text"));
         }
         for version in [
-            vec![Value::from(2u64), Value::from(1u64)],
-            vec![Value::Nil, Value::from(1u64)],
+            vec![
+                Value::from(PEER_WIRE_VERSION + 1),
+                Value::from(PEER_WIRE_VERSION),
+            ],
+            vec![Value::Nil, Value::from(PEER_WIRE_VERSION)],
             vec![Value::F64(1.0)],
             vec![Value::from(-1i64)],
         ] {
@@ -4115,8 +4118,8 @@ mod tests {
             );
         }
         let first_version = Value::Map(vec![
-            (Value::from("v"), Value::from(1u64)),
-            (Value::from("v"), Value::from(2u64)),
+            (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
+            (Value::from("v"), Value::from(PEER_WIRE_VERSION + 1)),
             (Value::from("path"), Value::from("docs/a.md")),
         ]);
         assert_eq!(

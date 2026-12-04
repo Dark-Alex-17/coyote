@@ -1159,7 +1159,7 @@ pub(crate) fn is_wire_id(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
-fn kind_of(body: &MapReader<'_>) -> Option<PeerKind> {
+fn kind_of(body: MapReader<'_>) -> Option<PeerKind> {
     body.text_lossy("kind")
         .and_then(Result::ok)
         .and_then(|name| PeerKind::from_wire_name(&name))
@@ -1179,7 +1179,7 @@ struct BodyExtras {
 /// disposition, `Answered` when it names none or one this build does not know; nothing
 /// else carries one, nor a `retry_after`. A `parts` that is not a list reads as no parts
 /// with one dropped.
-fn body_extras(body: &MapReader<'_>, kind: PeerKind) -> BodyExtras {
+fn body_extras(body: MapReader<'_>, kind: PeerKind) -> BodyExtras {
     let thread = body
         .text_lossy("thread")
         .and_then(Result::ok)
@@ -1217,7 +1217,7 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
     if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err("v is missing or not the supported version");
     }
-    let kind = kind_of(&body).ok_or("kind is missing or unknown")?;
+    let kind = kind_of(body).ok_or("kind is missing or unknown")?;
     let id = body
         .text_lossy("id")
         .and_then(Result::ok)
@@ -1263,7 +1263,7 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
         retry_after,
         parts,
         dropped_parts,
-    } = body_extras(&body, kind);
+    } = body_extras(body, kind);
     Ok(PeerBody {
         kind,
         id,
@@ -1353,7 +1353,7 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
         Typed::Payload { name_hash, data } => (name_hash, data),
     };
     let data = MapReader::new(data, Dupes::FirstWins);
-    let Some(kind) = kind_of(&data) else {
+    let Some(kind) = kind_of(data) else {
         return PeerLxmf::Malformed("kind is missing or unknown");
     };
     let Some(id) = data
@@ -1381,7 +1381,7 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
         retry_after,
         parts,
         dropped_parts,
-    } = body_extras(&data, kind);
+    } = body_extras(data, kind);
     let bytes_text = |bytes: &Option<Vec<u8>>| {
         bytes
             .as_deref()
