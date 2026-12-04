@@ -168,7 +168,7 @@ pub(crate) struct TtyHandles {
 impl TtyHandles {
     /// The zero-sized token the loop builds, for a test. What it hands out
     /// still depends on whether `remember_tty` saved a terminal.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn for_test() -> Self {
         Self { _private: () }
     }
