@@ -1817,6 +1817,62 @@ mod tests {
         );
     }
 
+    /// An ask the prune read as inert but that was renewed while `known` ran, with the
+    /// cadence let go, is checked again under the lock and kept.
+    #[test]
+    fn a_prune_keeps_an_ask_renewed_while_it_asks_known() {
+        let cadence = CardCadence::default();
+        assert!(cadence.admit(D, CardTrigger::Heard, false));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        let before = held(&cadence, D);
+        assert!(!cadence.is_refused(D) && before.contacted.is_none());
+        let renewed = std::cell::Cell::new(None);
+        let asked = std::cell::Cell::new(false);
+
+        cadence.prune_refusals(|_| {
+            if !asked.replace(true) {
+                assert!(cadence.admit(D, CardTrigger::Reheard, false));
+                renewed.set(held(&cadence, D).last_asked);
+            }
+            false
+        });
+
+        let renewed = renewed.get();
+        assert!(renewed.is_some() && renewed != before.last_asked);
+        assert_eq!(held(&cadence, D).last_asked, renewed);
+    }
+
+    /// A contact skip the prune read as inert but that a contact lifting a stop set
+    /// afresh while `known` ran is checked again under the lock and kept.
+    #[test]
+    fn a_prune_keeps_a_contact_skip_renewed_while_it_asks_known() {
+        let cadence = CardCadence::default();
+        assert!(cadence.admit(D, CardTrigger::OwnerGranted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(!cadence.admit(D, CardTrigger::Contacted, false));
+        cadence.advance(Duration::from_secs(1));
+        assert!(cadence.refused(D));
+        cadence.advance(CARD_FETCH_MIN_INTERVAL);
+        assert!(cadence.admit(D, CardTrigger::Granted, true));
+        assert!(!cadence.refused(D));
+        assert!(cadence.is_refused(D));
+        let before = held(&cadence, D);
+        let renewed = std::cell::Cell::new(None);
+        let asked = std::cell::Cell::new(false);
+
+        cadence.prune_refusals(|_| {
+            if !asked.replace(true) {
+                cadence.admit(D, CardTrigger::Contacted, false);
+                renewed.set(held(&cadence, D).contact_skipped);
+            }
+            false
+        });
+
+        let renewed = renewed.get();
+        assert!(renewed.is_some() && renewed != before.contact_skipped);
+        assert_eq!(held(&cadence, D).contact_skipped, renewed);
+    }
+
     const ALL_TRIGGERS: [CardTrigger; 6] = [
         CardTrigger::Granted,
         CardTrigger::OwnerGranted,
