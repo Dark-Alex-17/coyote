@@ -1633,7 +1633,8 @@ mod tests {
                     "{wait:?}"
                 );
                 assert!(kept.last_asked.is_some(), "{wait:?}");
-                replay_after_a_prune(CONTACTED_DURING_ASK, wait, replay);
+                let (_, pruned, _) = replay_after_a_prune(CONTACTED_DURING_ASK, wait, replay);
+                assert!(pruned.last_asked.is_some(), "{wait:?}");
             }
         }
     }
@@ -1825,32 +1826,26 @@ mod tests {
         CardTrigger::Contacted,
     ];
 
+    /// Each trigger's index in `ALL_TRIGGERS`; a new variant fails to compile here until
+    /// it is given one. The test below fails unless the array holds every index from
+    /// zero exactly once, which catches a trigger listed twice or one swapped out, but
+    /// not a new variant given the next index and left out of the array.
+    fn position(trigger: CardTrigger) -> usize {
+        match trigger {
+            CardTrigger::Granted => 0,
+            CardTrigger::OwnerGranted => 1,
+            CardTrigger::Heard => 2,
+            CardTrigger::Answered => 3,
+            CardTrigger::Reheard => 4,
+            CardTrigger::Contacted => 5,
+        }
+    }
+
     #[test]
     fn all_triggers_names_every_trigger() {
-        // A new variant fails to compile here until this match names it, and the
-        // `contains` check below then fails until it is also added to `ALL_TRIGGERS`.
-        for trigger in [
-            CardTrigger::Granted,
-            CardTrigger::OwnerGranted,
-            CardTrigger::Heard,
-            CardTrigger::Answered,
-            CardTrigger::Reheard,
-            CardTrigger::Contacted,
-        ] {
-            match trigger {
-                CardTrigger::Granted
-                | CardTrigger::OwnerGranted
-                | CardTrigger::Heard
-                | CardTrigger::Answered
-                | CardTrigger::Reheard
-                | CardTrigger::Contacted => {}
-            }
-            assert!(
-                ALL_TRIGGERS.contains(&trigger),
-                "{trigger:?} missing from ALL_TRIGGERS"
-            );
-        }
-        assert_eq!(ALL_TRIGGERS.len(), 6);
+        let mut positions: Vec<usize> = ALL_TRIGGERS.into_iter().map(position).collect();
+        positions.sort_unstable();
+        assert_eq!(positions, (0..ALL_TRIGGERS.len()).collect::<Vec<_>>());
     }
 
     #[test]
