@@ -247,7 +247,7 @@ pub(crate) enum RefusalCode {
 }
 
 impl RefusalCode {
-    pub(crate) const ALL: [RefusalCode; 8] = [
+    pub(super) const ALL: [RefusalCode; 8] = [
         RefusalCode::NoIdentity,
         RefusalCode::NoAccess,
         RefusalCode::InvalidKey,

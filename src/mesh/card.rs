@@ -366,10 +366,11 @@ pub(crate) fn render_for_human(card: &StatusCard, now: SystemTime) -> String {
     if !card.caps.is_empty() {
         lines.push(format!("caps: {}", card.caps.join(", ")));
     }
-    let state = match (state_label(card.state.code), card.state.code) {
-        (Some(label), _) => label.to_string(),
-        (None, STATE_UNKNOWN) => "unknown".to_string(),
-        (None, code) => format!("unknown ({code})"),
+    let code = card.state.code;
+    let state = match state_label(code) {
+        Some(label) => label.to_string(),
+        None if code == STATE_UNKNOWN => "unknown".to_string(),
+        None => format!("unknown ({code})"),
     };
     lines.push(format!("state: {state}"));
     if let Some(since) = card.state.since_secs {

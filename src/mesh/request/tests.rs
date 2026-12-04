@@ -45,6 +45,26 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
         RefusalCode::Timeout,
     ];
     for code in codes {
+        // A new variant fails to compile here until this match names it, and the
+        // `contains` check below then fails until it is also added to `ALL`.
+        match code {
+            RefusalCode::NoIdentity
+            | RefusalCode::NoAccess
+            | RefusalCode::InvalidKey
+            | RefusalCode::InvalidData
+            | RefusalCode::InvalidStamp
+            | RefusalCode::Throttled
+            | RefusalCode::NotFound
+            | RefusalCode::Timeout => {}
+        }
+        assert!(
+            RefusalCode::ALL.contains(&code),
+            "{code:?} missing from ALL"
+        );
+        assert_eq!(RefusalCode::from_wire(&code.to_wire()), Some(code));
+    }
+    assert_eq!(RefusalCode::ALL.len(), 8);
+    for code in RefusalCode::ALL {
         assert_eq!(RefusalCode::from_wire(&code.to_wire()), Some(code));
     }
     assert_eq!(
@@ -82,6 +102,19 @@ fn refusal_codes_read_from_any_integer_width_but_not_from_text() {
     );
     assert_eq!(RefusalCode::from_wire(&Value::from("240")), None);
     assert_eq!(RefusalCode::from_wire(&Value::from("0xf0")), None);
+    for bytes in [&[0xcc, 0xfe][..], &[0xcd, 0x00, 0xfe][..]] {
+        let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        assert_eq!(
+            RefusalCode::from_wire(&value),
+            Some(RefusalCode::Timeout),
+            "{bytes:x?}"
+        );
+    }
+    let int16 = rmpv::decode::read_value(&mut &[0xd1, 0x00, 0xf0][..]).unwrap();
+    assert_eq!(
+        RefusalCode::from_wire(&int16),
+        Some(RefusalCode::NoIdentity)
+    );
 }
 
 /// Every refusal code has a next step, worded for the person reading it: plain ASCII,

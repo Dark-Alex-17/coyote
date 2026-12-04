@@ -110,7 +110,7 @@ impl AccessOutcome {
             Self::Granted { .. } => AccessStatus::Granted,
             Self::Refused(_) => AccessStatus::Refused,
         };
-        status.as_str()
+        status.wire_name()
     }
 }
 
@@ -129,7 +129,7 @@ impl AccessStatus {
         AccessStatus::Refused,
     ];
 
-    fn as_str(self) -> &'static str {
+    fn wire_name(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Granted => "granted",
@@ -137,8 +137,10 @@ impl AccessStatus {
         }
     }
 
-    fn from_wire(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|status| status.as_str() == name)
+    fn from_wire_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.wire_name() == name)
     }
 }
 
@@ -873,7 +875,7 @@ pub(crate) fn decode_access_response(
     let status = field(entries, "status")
         .and_then(Value::as_str)
         .ok_or(AccessError::Malformed("status is missing or not text"))?;
-    match AccessStatus::from_wire(status) {
+    match AccessStatus::from_wire_name(status) {
         Some(AccessStatus::Pending) => Ok(AccessOutcome::Pending),
         Some(AccessStatus::Granted) => {
             let expires = field(entries, "expires")
@@ -6168,6 +6170,49 @@ mod tests {
     }
 
     #[test]
+    fn every_reply_status_and_refusal_reason_is_in_its_table_and_reads_back() {
+        // A new variant fails to compile here until this match names it, and the
+        // `contains` check below then fails until it is also added to `ALL`.
+        for status in [
+            AccessStatus::Pending,
+            AccessStatus::Granted,
+            AccessStatus::Refused,
+        ] {
+            match status {
+                AccessStatus::Pending | AccessStatus::Granted | AccessStatus::Refused => {}
+            }
+            assert!(
+                AccessStatus::ALL.contains(&status),
+                "{status:?} missing from ALL"
+            );
+        }
+        assert_eq!(AccessStatus::ALL.len(), 3);
+        for status in AccessStatus::ALL {
+            assert_eq!(
+                AccessStatus::from_wire_name(status.wire_name()),
+                Some(status)
+            );
+        }
+
+        for refusal in [AccessRefusal::Duplicate, AccessRefusal::TooManyPending] {
+            match refusal {
+                AccessRefusal::Duplicate | AccessRefusal::TooManyPending => {}
+            }
+            assert!(
+                AccessRefusal::ALL.contains(&refusal),
+                "{refusal:?} missing from ALL"
+            );
+        }
+        assert_eq!(AccessRefusal::ALL.len(), 2);
+        for refusal in AccessRefusal::ALL {
+            assert_eq!(
+                AccessRefusal::from_wire_name(refusal.wire_name()),
+                Some(refusal)
+            );
+        }
+    }
+
+    #[test]
     fn a_reply_whose_id_differs_is_malformed() {
         let wrong_id = Err(AccessError::Malformed("id is missing or not the one sent"));
         assert_eq!(
@@ -6398,8 +6443,28 @@ mod tests {
 
     #[test]
     fn every_access_rule_displays_as_its_own_text_in_declaration_order() {
+        // A new variant fails to compile here until this match names it, and the
+        // `contains` check below then fails until it is also added to `ALL`.
+        for rule in [
+            AccessRule::IdNotWire,
+            AccessRule::TooManyPaths,
+            AccessRule::PathNotWire,
+            AccessRule::NoPaths,
+            AccessRule::ReasonTooLong,
+        ] {
+            match rule {
+                AccessRule::IdNotWire
+                | AccessRule::TooManyPaths
+                | AccessRule::PathNotWire
+                | AccessRule::NoPaths
+                | AccessRule::ReasonTooLong => {}
+            }
+            assert!(AccessRule::ALL.contains(&rule), "{rule:?} missing from ALL");
+        }
+        assert_eq!(AccessRule::ALL.len(), 5);
         for rule in AccessRule::ALL {
             assert_eq!(rule.to_string(), rule.as_str());
+            assert_eq!(remedy(rule.as_str()), rule.remedy());
         }
         let texts: Vec<&str> = AccessRule::ALL
             .into_iter()
