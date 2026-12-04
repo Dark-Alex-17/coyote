@@ -74,14 +74,6 @@ impl CardTrigger {
         }
     }
 
-    /// Whether it lifts a refusal stop before it is admitted.
-    fn lifts_stop(self) -> bool {
-        match self {
-            Self::Granted | Self::OwnerGranted | Self::Contacted => true,
-            Self::Heard | Self::Answered | Self::Reheard => false,
-        }
-    }
-
     /// Whether only its first time in a run counts.
     fn is_first_hearing(self) -> bool {
         match self {
@@ -271,13 +263,19 @@ impl CardCadence {
         served: bool,
         now: Instant,
     ) -> Option<Admission> {
-        let lifted = if trigger.is_first_hearing() {
-            if !state.heard.insert(destination.to_string()) {
-                return None;
+        let lifted = match trigger {
+            CardTrigger::Heard | CardTrigger::Answered => {
+                if !state.heard.insert(destination.to_string()) {
+                    return None;
+                }
+                false
             }
-            false
-        } else if trigger.lifts_stop() {
-            if trigger == CardTrigger::Contacted {
+            CardTrigger::Reheard => {
+                state.heard.insert(destination.to_string());
+                false
+            }
+            CardTrigger::Granted | CardTrigger::OwnerGranted => state.refused.remove(destination),
+            CardTrigger::Contacted => {
                 state.contacted.insert(destination.to_string(), now);
                 let skipped_lately = Self::skipped_lately(state, destination, now);
                 let lifted = state.refused.remove(destination);
@@ -286,12 +284,7 @@ impl CardCadence {
                     state.contact_skipped.insert(destination.to_string(), now);
                 }
                 lifted
-            } else {
-                state.refused.remove(destination)
             }
-        } else {
-            state.heard.insert(destination.to_string());
-            false
         };
         let admitted = Self::admits(state, destination, trigger, served, now);
         // A path response held back only by the served gate leaves the first hearing to
@@ -408,9 +401,11 @@ impl CardCadence {
     }
 
     /// Drops the stops of the sessions `known` says are gone, as from the peer table,
-    /// and writes the refusals when any went. Of those sessions it also forgets, without
-    /// a write, the asks and contact skips no decision reads any more (see
-    /// `ask_is_inert` and `skip_is_inert`). `known` is called with the state let go.
+    /// and writes the refusals when any went. Of every session `known` says is gone,
+    /// stopped or not, it also forgets without a write the asks and contact skips no
+    /// decision reads any more (see `ask_is_inert` and `skip_is_inert`). `known` is
+    /// called with the state let go; the re-check under the lock reuses this prune's
+    /// `now`, taken before `known` ran, so it can only find fewer entries inert.
     pub(crate) fn prune_refusals(&self, known: impl Fn(&str) -> bool) {
         let now = self.now();
         let (held, inert) = self.state.read(|state| {
@@ -1511,7 +1506,11 @@ mod tests {
         let seen = match step {
             Step::Admit(trigger, served) => Seen::Admitted(cadence.admit(D, trigger, served)),
             Step::Refused => Seen::Refused(cadence.refused(D)),
-            Step::TakeDue => Seen::Due(cadence.take_due()),
+            Step::TakeDue => {
+                let mut due = cadence.take_due();
+                due.sort_by(|a, b| a.0.cmp(&b.0));
+                Seen::Due(due)
+            }
             Step::Advance(by) => {
                 cadence.advance(by);
                 Seen::Waited
@@ -1917,10 +1916,6 @@ mod tests {
         assert_eq!(
             holds_for(CardTrigger::asks_unserved),
             [OwnerGranted, Heard, Reheard, Contacted]
-        );
-        assert_eq!(
-            holds_for(CardTrigger::lifts_stop),
-            [Granted, OwnerGranted, Contacted]
         );
         assert_eq!(holds_for(CardTrigger::is_first_hearing), [Heard, Answered]);
         assert_eq!(
