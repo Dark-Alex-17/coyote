@@ -665,14 +665,7 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend_child() {
         };
         assert!(output.contains("bang-first\nbang-second\n"), "{output:?}");
         assert_eq!(*fold, Some(true));
-        // The cell paints at most the last TOOL_OUTPUT_TAIL lines, under
-        // a note row once there are more.
-        let output_lines = output.trim_end().lines().count();
-        let cell_rows = if output_lines > TOOL_OUTPUT_TAIL {
-            TOOL_OUTPUT_TAIL + 1
-        } else {
-            output_lines
-        };
+        let cell_rows = printed_lines(output);
         harness.resize(200, 60);
         let rendered = harness.draw();
         let rows: Vec<&str> = rendered
@@ -877,6 +870,76 @@ fn command_output_keeps_its_columns_and_clips() {
     insta::assert_snapshot!("info_command_cell_100x30", &rendered);
     assert!(rendered.contains("\"model                         openai:test-model"));
     assert_eq!(duplicated_adjacent_rows(&rendered), 0);
+}
+
+/// The fold a `!` line's cell starts in once its turn ends: open while
+/// its output fits in the tail, closed past it, the closed row drawing
+/// the tail under its note.
+#[test]
+fn a_bang_line_starts_closed_only_past_the_tail() {
+    fn ended(lines: usize) -> Harness {
+        let mut harness = Harness::standalone(80, 40);
+        harness.app.begin_turn("!seq", true);
+        harness.app.end_turn(
+            true,
+            &TurnOutcome {
+                captured: (1..=lines).map(|n| format!("row {n:02}\n")).collect(),
+                ..TurnOutcome::default()
+            },
+        );
+        harness
+    }
+    fn fold(harness: &Harness) -> Option<bool> {
+        let Some(Cell::Command { fold, .. }) = harness.app.transcript.cells().last() else {
+            panic!("the `!` turn left no Command cell");
+        };
+        *fold
+    }
+
+    let mut boundary = ended(TOOL_OUTPUT_TAIL);
+    assert_eq!(fold(&boundary), Some(true));
+    let rendered = boundary.draw();
+    assert!(!rendered.contains("earlier line"), "{rendered}");
+    for n in 1..=TOOL_OUTPUT_TAIL {
+        assert!(rendered.contains(&format!("row {n:02}")), "{rendered}");
+    }
+
+    let mut long = ended(TOOL_OUTPUT_TAIL + 3);
+    assert_eq!(fold(&long), Some(false));
+    let rendered = long.draw();
+    let rows: Vec<&str> = rendered
+        .lines()
+        .map(|row| row.trim_matches('"').trim_end())
+        .collect();
+    let note = rows
+        .iter()
+        .position(|row| *row == "[... 3 earlier lines, click to expand]")
+        .unwrap_or_else(|| panic!("no note row:\n{rendered}"));
+    assert!(rows[note - 1].ends_with("> !seq"), "{rendered}");
+    assert_eq!(rows[note + 1], "row 04", "{rendered}");
+    assert_eq!(
+        rows[note + TOOL_OUTPUT_TAIL],
+        format!("row {:02}", TOOL_OUTPUT_TAIL + 3),
+        "{rendered}"
+    );
+
+    assert_eq!(fold(&ended(TOOL_OUTPUT_TAIL + 1)), Some(false));
+}
+
+/// A final line break does not start another line, a CRLF counts as one
+/// break, and a blank line is still a line.
+#[test]
+fn printed_lines_counts_the_lines_output_prints() {
+    for (output, lines) in [
+        ("", 0),
+        ("\n", 0),
+        ("a", 1),
+        ("a\n", 1),
+        ("a\r\nb\r\n", 2),
+        ("a\n  \n", 2),
+    ] {
+        assert_eq!(printed_lines(output), lines, "{output:?}");
+    }
 }
 
 #[test]

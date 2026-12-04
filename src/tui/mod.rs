@@ -66,7 +66,7 @@ use command_timing::Timing;
 use composer::Composer;
 use context::{CtxSnapshot, SAVED_SESSION_LINE, divider_text};
 use control::{ControlRequest, cancel_report, is_plain_session_id};
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 pub(crate) use debug_timing::job_kill_grace;
 use events::{Clock, FrameScheduler, TermInput};
 use help::Help;
@@ -85,7 +85,7 @@ use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use ratatui_textarea::TextArea;
@@ -135,6 +135,19 @@ const fn longer(a: Duration, b: Duration) -> Duration {
 }
 
 const TOOL_OUTPUT_TAIL: usize = 20;
+
+/// The lines `output` prints, a final line break not starting another;
+/// a `!` row whose output has more than `TOOL_OUTPUT_TAIL` of them folds
+/// to its tail.
+fn printed_lines(output: &str) -> usize {
+    let output = output.trim_end_matches(['\n', '\r']);
+    if output.is_empty() {
+        0
+    } else {
+        output.matches('\n').count() + 1
+    }
+}
+
 /// Most bytes of one call's output kept for the pager; past it the
 /// oldest go and the pager says how many.
 const FULL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -262,6 +275,15 @@ fn is_left_button(kind: MouseEventKind) -> bool {
             | MouseEventKind::Drag(MouseButton::Left)
             | MouseEventKind::Up(MouseButton::Left)
     )
+}
+
+/// The copy of text selected in the composer.
+fn copy_from_composer(text: String) -> Command {
+    Command::Copy {
+        text,
+        from: "the composer".to_string(),
+        dropped: 0,
+    }
 }
 
 /// The footer's right half: the usage line dimmed.
@@ -519,6 +541,9 @@ pub(crate) struct App {
     /// The rows the front prompt's origin received in the last frame,
     /// None until it has been drawn.
     origin_area: Option<Rect>,
+    /// Where the last frame drew the composer's text; None while a
+    /// question covers it.
+    composer_area: Option<Rect>,
     clock: Arc<dyn Clock>,
     /// What the throbber counts its frames from, fixed at start so the
     /// frame a given instant shows depends on the clock alone.
@@ -637,6 +662,7 @@ impl App {
         renderer.accent = theme.accent;
         let mut composer = Composer::new(config.command_prefix);
         composer.set_placeholder_style(theme.faded);
+        composer.set_selection_style(theme.selection);
         let history_file = history_file(&config, footer.session.as_deref());
         Ok(Self {
             transcript: Transcript::new(),
@@ -663,6 +689,7 @@ impl App {
             frame_area: None,
             question_area: None,
             origin_area: None,
+            composer_area: None,
             throbber_origin: clock.now(),
             wall_origin: chrono::Local::now(),
             welcome_sweep_from: None,
@@ -738,6 +765,7 @@ impl App {
         self.renderer.accent = theme.accent;
         self.renderer.forget_rich_blocks();
         self.composer.set_placeholder_style(theme.faded);
+        self.composer.set_selection_style(theme.selection);
         self.theme = theme;
         self.relayout_all();
     }
@@ -992,6 +1020,7 @@ impl App {
             question_pager: self
                 .pager()
                 .is_some_and(|pager| pager.question_id().is_some()),
+            composer_selection: self.composer.has_selection(),
         }
     }
 
@@ -1361,6 +1390,43 @@ impl App {
         None
     }
 
+    /// Whether a left-button event belongs to the composer: a press on
+    /// its text, or any event of a drag that such a press started.
+    fn composer_takes(&self, mouse: MouseEvent) -> bool {
+        match mouse.kind {
+            MouseEventKind::Down(_) => self
+                .composer_area
+                .is_some_and(|area| area.contains(Position::new(mouse.column, mouse.row))),
+            _ => self.composer.mouse_selecting(),
+        }
+    }
+
+    /// A left-button press, drag or release over the composer, selecting
+    /// with the composer's own cursor. The press clears any transcript
+    /// selection, and the release copies what was selected; a click with
+    /// no drag only moves the cursor.
+    fn select_in_composer(&mut self, mouse: MouseEvent) -> Option<Command> {
+        let area = self.composer_area;
+        let (column, row) = (mouse.column, mouse.row);
+        let mut copied = None;
+        match (mouse.kind, area) {
+            (MouseEventKind::Down(_), Some(area)) => {
+                self.selection.clear();
+                self.composer.press_at(area, column, row);
+            }
+            (MouseEventKind::Drag(_), Some(area)) => self.composer.drag_to(area, column, row),
+            (MouseEventKind::Up(_), _) => {
+                if let Some(area) = area {
+                    self.composer.drag_to(area, column, row);
+                }
+                copied = self.composer.release_mouse();
+            }
+            _ => {}
+        }
+        self.schedule_frame();
+        copied.map(copy_from_composer)
+    }
+
     /// A left-button press, drag or release over `region`. A press starts
     /// a selection (a second or third on one cell takes the word or the
     /// line), a drag moves its head and scrolls the region a line when
@@ -1601,7 +1667,35 @@ impl App {
                 None
             }
             TermInput::Mouse(mouse) => {
-                match self.layer() {
+                let layer = self.layer();
+                // A press or release the composer does not take ends a drag
+                // it started: an overlay opened while the button was down
+                // gets the release, which still copies the drag, and a
+                // release the terminal never sent is followed by a press
+                // somewhere else. Left latched, the composer would take
+                // every later drag. Such a press also drops the composer's
+                // selection, so Alt+C copies what the user picked last.
+                let to_composer =
+                    matches!(layer, Layer::Modal(_) | Layer::Band(_) | Layer::Composer)
+                        && self.composer_takes(mouse);
+                if !to_composer {
+                    match mouse.kind {
+                        MouseEventKind::Up(MouseButton::Left)
+                            if self.composer.mouse_selecting() =>
+                        {
+                            self.schedule_frame();
+                            return self.composer.release_mouse().map(copy_from_composer);
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if self.composer.has_selection() {
+                                self.schedule_frame();
+                            }
+                            self.composer.cancel_selection();
+                        }
+                        _ => {}
+                    }
+                }
+                match layer {
                     Layer::Overlay(OverlayKind::Pager(PagerMode::Browse))
                         if is_left_button(mouse.kind) =>
                     {
@@ -1664,6 +1758,9 @@ impl App {
                         }
                         MouseEventKind::ScrollUp => self.transcript.scroll_lines(-WHEEL_LINES),
                         MouseEventKind::ScrollDown => self.transcript.scroll_lines(WHEEL_LINES),
+                        kind if is_left_button(kind) && self.composer_takes(mouse) => {
+                            return self.select_in_composer(mouse);
+                        }
                         kind if is_left_button(kind) => {
                             return self.select_with_mouse(Region::Transcript, mouse);
                         }
@@ -1679,18 +1776,31 @@ impl App {
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         self.settle_welcome_sweep();
-        let cleared = self.selection.clear();
+        let esc = key.code == KeyCode::Esc && key.modifiers.is_empty();
+        // Like the composer's, a question field's selection takes the
+        // first Esc, so the typed answer survives; the next one cancels.
+        if esc
+            && self.overlay.is_none()
+            && self
+                .prompts
+                .front_mut()
+                .is_some_and(PendingPrompt::cancel_field_selection)
+        {
+            self.schedule_frame();
+            return None;
+        }
+        let composer_cleared = esc && self.composer.has_selection();
+        if composer_cleared {
+            self.composer.cancel_selection();
+        }
+        let cleared = self.selection.clear() || composer_cleared;
         if cleared {
             self.schedule_frame();
         }
         let action = keys::map_key(key, &self.key_context());
         // An Esc with nothing to do but clear the selection stops there;
         // one that would interrupt, cancel or close goes on to do it.
-        if cleared
-            && key.code == KeyCode::Esc
-            && key.modifiers.is_empty()
-            && matches!(action, Action::IdleEsc | Action::Nothing)
-        {
+        if cleared && esc && matches!(action, Action::IdleEsc | Action::Nothing) {
             return None;
         }
         // Every key pressed while no question is up re-arms the idle gate,
@@ -1763,10 +1873,11 @@ impl App {
                 self.drop_queued();
                 (!self.exiting).then_some(Command::Quit)
             }
-            Action::Suspend => Some(Command::Suspend),
-            Action::OpenEditor => Some(Command::OpenEditor),
+            Action::Suspend => (!self.exiting).then_some(Command::Suspend),
+            Action::OpenEditor => (!self.exiting).then_some(Command::OpenEditor),
             Action::ScheduleFrame => Some(Command::Redraw),
             Action::CopyToolOutput => self.copy_tool_output(),
+            Action::CopyComposerSelection => self.composer.selected_text().map(copy_from_composer),
             Action::ToggleRichView => {
                 self.toggle_rich_view();
                 None
@@ -1841,6 +1952,13 @@ impl App {
                 None
             }
             Action::ComposerInput(key) => {
+                // Normal mode's Backspace, Delete and bare arrows would
+                // otherwise delete or grow a mouse selection.
+                if self.vi_mode == Some(ViMode::Normal)
+                    && !key.modifiers.contains(KeyModifiers::SHIFT)
+                {
+                    self.composer.cancel_selection();
+                }
                 let deleted = self
                     .composer
                     .delete_placeholder(key, self.pasted_images.len());
@@ -1907,6 +2025,9 @@ impl App {
                 None
             }
             Action::ViInsert { append } => {
+                // The next typed character would replace a standing
+                // mouse selection, whichever key entered insert mode.
+                self.composer.cancel_selection();
                 if let Some(motion) = append {
                     self.composer.move_cursor_to_append(motion);
                 }
@@ -2911,6 +3032,15 @@ impl App {
 
         let modal_areas = match self.prompts.front_mut() {
             Some(prompt) => {
+                self.composer_area = None;
+                // Set on each frame rather than when the field opens, so
+                // it follows a theme change as the composer's does.
+                if let Some(field) = prompt.field.as_mut() {
+                    field.set_selection_style(self.theme.selection);
+                    // Dim as well as faded: a default reads as a hint,
+                    // not an answer, on terminals that ignore the colour.
+                    field.set_placeholder_style(self.theme.faded.add_modifier(Modifier::DIM));
+                }
                 let [_, origin, question, ..] = prompt.areas(bottom.intersection(area), area);
                 prompt.settle_question(question);
                 let locked =
@@ -2971,6 +3101,7 @@ impl App {
                         .markdown(self.config.tui_composer_markdown),
                     field,
                 );
+                self.composer_area = Some(composer::text_rect(field));
                 None
             }
         };

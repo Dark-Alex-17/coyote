@@ -101,6 +101,211 @@ fn a_drag_over_tool_output_copies_it_without_the_indent() {
     assert_eq!(harness.app.composer_text(), "");
 }
 
+/// A draft in the composer, drawn, with the row its first line sits on.
+fn drafted(harness: &mut Harness, draft: &str) -> u16 {
+    harness.app.set_composer_text(draft);
+    harness.draw();
+    let first = draft.lines().next().unwrap_or_default();
+    row_with(harness, first)
+}
+
+/// A drag over the composer's text selects it with the composer's own
+/// cursor and copies exactly what it covered, across a line break,
+/// leaving the draft and the highlight in place.
+#[test]
+fn a_drag_over_the_composer_copies_exactly_the_text_under_it() {
+    let mut harness = Harness::standalone(80, 24);
+    let row = drafted(&mut harness, "hello world\nsecond line");
+    assert_eq!(
+        left_drag(&mut harness, (6, row), (6, row + 1)),
+        copy("world\nsecond", "the composer")
+    );
+    assert_eq!(harness.app.composer_text(), "hello world\nsecond line");
+    assert!(harness.app.composer.has_selection());
+    assert_eq!(harness.app.selection.current(), None);
+}
+
+/// A release over an overlay that opened while the button was down in
+/// the composer still ends the composer's drag and copies what it
+/// selected, so the next press goes where it lands.
+#[test]
+fn a_release_over_an_overlay_ends_a_drag_in_the_composer() {
+    let mut harness = Harness::standalone(80, 24);
+    opened_tool(&mut harness, "alpha one\nbeta two\n");
+    let row = drafted(&mut harness, "draft");
+    mouse_at(
+        &mut harness,
+        MouseEventKind::Down(MouseButton::Left),
+        (0, row),
+    );
+    mouse_at(
+        &mut harness,
+        MouseEventKind::Drag(MouseButton::Left),
+        (3, row),
+    );
+    harness
+        .app
+        .push_overlay(Overlay::Todo(TodoPopup::default()));
+    harness.draw();
+    assert_eq!(
+        mouse_at(&mut harness, MouseEventKind::Up(MouseButton::Left), (40, 2),),
+        copy("dra", "the composer")
+    );
+    assert!(!harness.app.composer.mouse_selecting());
+    harness.app.pop_overlay();
+    harness.draw();
+    let alpha = row_with(&harness, "alpha one");
+    assert_eq!(
+        left_drag(&mut harness, (0, alpha), (5, alpha)),
+        selected("alph")
+    );
+}
+
+/// A press outside the composer after a release the terminal never
+/// sent ends the composer's drag, and the drag it starts selects the
+/// transcript rather than the draft.
+#[test]
+fn a_press_after_a_lost_release_goes_where_it_lands() {
+    let mut harness = Harness::standalone(80, 24);
+    opened_tool(&mut harness, "alpha one\nbeta two\n");
+    let row = drafted(&mut harness, "draft");
+    mouse_at(
+        &mut harness,
+        MouseEventKind::Down(MouseButton::Left),
+        (2, row),
+    );
+    assert!(harness.app.composer.mouse_selecting());
+    let alpha = row_with(&harness, "alpha one");
+    assert_eq!(
+        left_drag(&mut harness, (0, alpha), (5, alpha)),
+        selected("alph")
+    );
+    assert!(!harness.app.composer.mouse_selecting());
+}
+
+/// A plain click in the composer moves its cursor there and copies
+/// nothing, leaving no empty selection for the arrows to grow.
+#[test]
+fn a_click_in_the_composer_moves_the_cursor_and_copies_nothing() {
+    let mut harness = Harness::standalone(80, 24);
+    let row = drafted(&mut harness, "hello world");
+    assert_eq!(left_click(&mut harness, (5, row)), None);
+    assert!(!harness.app.composer.has_selection());
+    harness.type_text("X");
+    assert_eq!(harness.app.composer_text(), "helloX world");
+}
+
+/// A press in the composer drops a selection standing in the
+/// transcript.
+#[test]
+fn a_press_in_the_composer_clears_the_transcript_selection() {
+    let mut harness = Harness::standalone(80, 24);
+    opened_tool(&mut harness, "alpha one\nbeta two\n");
+    let alpha = row_with(&harness, "alpha one");
+    assert_eq!(
+        left_drag(&mut harness, (0, alpha), (5, alpha)),
+        selected("alph")
+    );
+    let row = drafted(&mut harness, "draft");
+    assert!(harness.app.selection.current().is_some());
+    mouse_at(
+        &mut harness,
+        MouseEventKind::Down(MouseButton::Left),
+        (2, row),
+    );
+    assert_eq!(harness.app.selection.current(), None);
+}
+
+/// A press in the transcript drops a selection standing in the
+/// composer, so Alt+C copies the tool output again.
+#[test]
+fn a_press_in_the_transcript_clears_the_composer_selection() {
+    let mut harness = Harness::standalone(80, 24);
+    opened_tool(&mut harness, "alpha one\n");
+    let row = drafted(&mut harness, "draft");
+    assert_eq!(
+        left_drag(&mut harness, (0, row), (3, row)),
+        copy("dra", "the composer")
+    );
+    let alpha = row_with(&harness, "alpha one");
+    mouse_at(
+        &mut harness,
+        MouseEventKind::Down(MouseButton::Left),
+        (0, alpha),
+    );
+    assert!(!harness.app.composer.has_selection());
+    assert_eq!(
+        harness.app.handle_key(alt_char('c')),
+        copy("alpha one\n", "fs_read")
+    );
+}
+
+/// A press on the tasks pop-up drops a selection standing in the
+/// composer, so Alt+C copies the tool output once the pop-up closes.
+#[test]
+fn a_press_on_the_tasks_popup_clears_the_composer_selection() {
+    let mut harness = Harness::standalone(80, 24);
+    opened_tool(&mut harness, "alpha one\n");
+    let row = drafted(&mut harness, "draft");
+    assert_eq!(
+        left_drag(&mut harness, (0, row), (3, row)),
+        copy("dra", "the composer")
+    );
+    harness
+        .app
+        .push_overlay(Overlay::Tasks(RosterState::new(Vec::new())));
+    harness.draw();
+    mouse_at(
+        &mut harness,
+        MouseEventKind::Down(MouseButton::Left),
+        (40, 10),
+    );
+    assert!(!harness.app.composer.has_selection());
+    harness.app.pop_overlay();
+    assert_eq!(
+        harness.app.handle_key(alt_char('c')),
+        copy("alpha one\n", "fs_read")
+    );
+}
+
+/// A drag over a draft taller than the field, scrolled to its end,
+/// copies the lines drawn under the drag rather than the draft's first.
+#[test]
+fn a_drag_over_a_scrolled_composer_copies_what_is_drawn_there() {
+    let mut harness = Harness::standalone(80, 24);
+    let draft: Vec<String> = (1..=30).map(|n| format!("line {n:02}")).collect();
+    harness.app.set_composer_text(&draft.join("\n"));
+    let frame = harness.draw();
+    assert!(
+        !frame.contains("line 01"),
+        "the field did not scroll:\n{frame}"
+    );
+    let last = row_with(&harness, "line 30");
+    let before = row_with(&harness, "line 29");
+    assert_eq!(
+        left_drag(&mut harness, (0, before), (7, last)),
+        copy("line 29\nline 30", "the composer")
+    );
+}
+
+/// Alt+C copies a selection made in the composer with Shift+Left, ahead
+/// of any tool call's output.
+#[test]
+fn alt_c_copies_a_shift_arrow_selection_in_the_composer() {
+    let mut harness = Harness::standalone(80, 24);
+    opened_tool(&mut harness, "alpha one\n");
+    harness.app.set_composer_text("hello");
+    for _ in 0..2 {
+        harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+    }
+    assert_eq!(
+        harness.app.handle_key(alt_char('c')),
+        copy("lo", "the composer")
+    );
+}
+
 /// The copy goes out as an OSC 52 request when there is no system
 /// clipboard, the text whole.
 #[test]
@@ -317,6 +522,34 @@ fn a_selection_is_drawn_on_its_background_until_a_key_clears_it() {
     );
 }
 
+/// A selection in the composer is drawn on the theme's selection
+/// background, as the transcript's is, and keeps it once the draft is
+/// cleared and replaced.
+#[test]
+fn a_composer_selection_is_drawn_on_the_themes_background() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.set_no_color(false);
+    let selection = harness.app.theme.selection.bg.unwrap();
+    let check = |harness: &mut Harness| {
+        harness.draw();
+        let row = row_with(harness, "hello world");
+        left_drag(harness, (0, row), (5, row));
+        harness.draw();
+        let buffer = harness.terminal.backend().buffer();
+        for x in 0..5 {
+            assert_eq!(buffer[(x, row)].bg, selection, "column {x}");
+        }
+        assert_ne!(buffer[(5, row)].bg, selection, "column 5");
+    };
+    harness.app.set_composer_text("hello world");
+    check(&mut harness);
+    harness.app.composer.clear();
+    harness.type_text("hello world");
+    check(&mut harness);
+    harness.app.set_composer_text("hello world");
+    check(&mut harness);
+}
+
 /// An Esc pressed over a selection during a turn clears it and still
 /// interrupts the turn: one press, not two.
 #[test]
@@ -347,6 +580,106 @@ fn esc_with_only_a_selection_just_clears_it() {
     assert!(harness.app.selection.current().is_some());
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert_eq!(harness.app.selection.current(), None);
+    assert_eq!(
+        harness.app.last_esc, None,
+        "the Esc counted towards a rewind"
+    );
+}
+
+/// A composer draft in vi normal mode with `wor` dragged over, the
+/// cursor left on the `l` after it.
+fn vi_dragged() -> Harness {
+    let mut harness = vi_harness();
+    let row = drafted(&mut harness, "hello world");
+    assert_eq!(harness.press(KeyCode::Esc), None);
+    assert_eq!(harness.app.vi_mode, Some(ViMode::Normal));
+    assert_eq!(
+        left_drag(&mut harness, (6, row), (9, row)),
+        copy("wor", "the composer")
+    );
+    harness
+}
+
+/// A normal-mode motion after a drag moves the cursor from where the
+/// drag ended and drops the selection rather than growing it.
+#[test]
+fn a_vi_motion_after_a_composer_drag_moves_the_cursor_without_selecting() {
+    let mut harness = vi_dragged();
+    harness.type_text("l");
+    assert!(!harness.app.composer.has_selection());
+    harness.type_text("x");
+    assert_eq!(harness.app.composer_text(), "hello worl");
+}
+
+/// `x` after a drag deletes the one character under the cursor, not the
+/// dragged text.
+#[test]
+fn a_vi_x_after_a_composer_drag_deletes_one_character() {
+    let mut harness = vi_dragged();
+    harness.type_text("x");
+    assert_eq!(harness.app.composer_text(), "hello word");
+    assert!(!harness.app.composer.has_selection());
+}
+
+/// `i` after a drag inserts at the cursor and keeps the dragged text.
+#[test]
+fn a_vi_i_after_a_composer_drag_inserts_without_replacing() {
+    let mut harness = vi_dragged();
+    harness.type_text("iX");
+    assert_eq!(harness.app.composer_text(), "hello worXld");
+}
+
+/// `a` after a drag inserts after the cursor and keeps the dragged text.
+#[test]
+fn a_vi_a_after_a_composer_drag_appends_without_replacing() {
+    let mut harness = vi_dragged();
+    harness.type_text("aX");
+    assert_eq!(harness.app.composer_text(), "hello worlXd");
+}
+
+/// `dd` after a drag deletes the cursor's line, as with no selection.
+#[test]
+fn a_vi_dd_after_a_composer_drag_deletes_the_line() {
+    let mut harness = vi_dragged();
+    harness.type_text("dd");
+    assert_eq!(harness.app.composer_text(), "");
+    assert!(!harness.app.composer.has_selection());
+}
+
+/// Backspace in normal mode after a drag deletes the one character
+/// before the cursor, not the dragged text.
+#[test]
+fn a_vi_backspace_after_a_composer_drag_deletes_one_character() {
+    let mut harness = vi_dragged();
+    assert_eq!(harness.press(KeyCode::Backspace), None);
+    assert_eq!(harness.app.composer_text(), "hello wold");
+    assert!(!harness.app.composer.has_selection());
+}
+
+/// A bare arrow in normal mode after a drag moves the cursor and drops
+/// the selection rather than growing it.
+#[test]
+fn a_vi_arrow_after_a_composer_drag_moves_the_cursor_without_selecting() {
+    let mut harness = vi_dragged();
+    assert_eq!(harness.press(KeyCode::Left), None);
+    assert!(!harness.app.composer.has_selection());
+    harness.type_text("x");
+    assert_eq!(harness.app.composer_text(), "hello wold");
+}
+
+/// An Esc over a selection in the composer clears it and leaves the
+/// draft alone.
+#[test]
+fn esc_with_only_a_composer_selection_just_clears_it() {
+    let mut harness = Harness::standalone(80, 24);
+    let row = drafted(&mut harness, "draft");
+    assert_eq!(
+        left_drag(&mut harness, (0, row), (3, row)),
+        copy("dra", "the composer")
+    );
+    assert_eq!(harness.press(KeyCode::Esc), None);
+    assert!(!harness.app.composer.has_selection());
+    assert_eq!(harness.app.composer_text(), "draft");
     assert_eq!(
         harness.app.last_esc, None,
         "the Esc counted towards a rewind"

@@ -84,7 +84,6 @@ impl PendingPrompt {
                 // replaces it rather than appending to it.
                 if let Some(default) = input_default_text(&req) {
                     field.set_placeholder_text(render::plain_text(&default).replace('\n', " "));
-                    field.set_placeholder_style(DIM);
                 }
                 Some(field)
             }
@@ -208,6 +207,19 @@ impl PendingPrompt {
 
     pub(super) fn open_custom_field(&mut self) {
         self.field = Some(new_field(false));
+    }
+
+    /// Drops the field's selection, reporting whether any text was
+    /// selected.
+    pub(super) fn cancel_field_selection(&mut self) -> bool {
+        let Some(field) = self.field.as_mut() else {
+            return false;
+        };
+        let selected = field
+            .selection_range()
+            .is_some_and(|(start, end)| start != end);
+        field.cancel_selection();
+        selected
     }
 
     /// What the field holds as an answer, by the kind that opened it: a

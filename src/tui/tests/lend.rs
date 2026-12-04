@@ -17,7 +17,7 @@ fn test_lender() -> (OwnerGuard, Arc<std::sync::atomic::AtomicUsize>) {
         while let Some(msg) = rx.blocking_recv() {
             if let UiMsg::LendTerminal(LendJob(job)) = msg {
                 counter.fetch_add(1, Ordering::SeqCst);
-                job(&TtyHandles { _private: () });
+                job(&TtyHandles::for_test());
             }
         }
     });
@@ -56,6 +56,10 @@ fn the_tty_duplicate_is_taken_once_and_outlives_owner_changes() {
     drop(OwnerGuard::tui_for_test());
     remember_tty();
     assert_eq!(tty_out_fd_for_test(), first);
+    assert_eq!(
+        TtyHandles::for_test().has_terminal(),
+        tty_out_fd_for_test().is_some()
+    );
 }
 
 /// The loop's own guard makes the UI the owner with an open inbox, and

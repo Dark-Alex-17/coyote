@@ -1,9 +1,13 @@
 use super::*;
 use crate::config::ExitedSession;
+#[cfg(unix)]
+use crate::testing::{capture_stdout_and_stderr, read_all};
+#[cfg(unix)]
+use crate::tui::lend::remember_tty;
 use crate::tui::run_loop::{
-    AfterTurn, ImmediateCommands, Join, TYPEAHEAD_LIMIT, Task, cancel_command, finish_turn,
-    flush_typeahead, join_unattended, purge_turn_queue, queue_or_hold_back, quit_abort,
-    restore_held_back, saved_session_line, unqueue_held,
+    AfterTurn, ImmediateCommands, Join, TYPEAHEAD_LIMIT, Task, cancel_command, editor_can_open,
+    editor_waits_notice, finish_turn, flush_typeahead, join_unattended, purge_turn_queue,
+    queue_or_hold_back, quit_abort, restore_held_back, saved_session_line, unqueue_held,
 };
 #[cfg(unix)]
 use crate::tui::run_loop::{Termination, edit_in_editor};
@@ -171,6 +175,7 @@ async fn discard_pending_keeps_a_latched_sigterm() {
 /// stays as it was, and the temp directory is gone either way, even
 /// when the editor left files of its own in it.
 #[test]
+#[serial]
 #[cfg(unix)]
 fn a_failing_editor_leaves_the_text_as_it_was() {
     use std::os::unix::fs::PermissionsExt;
@@ -189,7 +194,8 @@ fn a_failing_editor_leaves_the_text_as_it_was() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let edited = edit_in_editor(script.to_str().unwrap(), "draft").unwrap();
+    let edited =
+        edit_in_editor(script.to_str().unwrap(), "draft", &TtyHandles::for_test()).unwrap();
     std::fs::remove_file(&script).unwrap();
     let dir = std::fs::read_to_string(&recorded).unwrap();
     std::fs::remove_file(&recorded).unwrap();
@@ -205,7 +211,7 @@ fn a_failing_editor_leaves_the_text_as_it_was() {
         "the editor's temp directory was left behind: {}",
         dir.display()
     );
-    let gone = edit_in_editor("true", "kept\n").unwrap();
+    let gone = edit_in_editor("true", "kept\n", &TtyHandles::for_test()).unwrap();
     assert_eq!(gone, "kept");
 }
 
@@ -213,6 +219,7 @@ fn a_failing_editor_leaves_the_text_as_it_was() {
 /// an editor that saves by write-then-rename (its new file in its own
 /// mode) still leaves nothing another user can read.
 #[test]
+#[serial]
 #[cfg(unix)]
 fn the_editor_buffer_sits_in_a_private_directory() {
     use std::os::unix::fs::PermissionsExt;
@@ -225,10 +232,95 @@ fn the_editor_buffer_sits_in_a_private_directory() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let modes = edit_in_editor(script.to_str().unwrap(), "x").unwrap();
+    let modes = edit_in_editor(script.to_str().unwrap(), "x", &TtyHandles::for_test()).unwrap();
     std::fs::remove_file(&script).unwrap();
     let modes: Vec<&str> = modes.split_whitespace().collect();
     assert_eq!(modes, ["700", "600"], "{modes:?}");
+}
+
+/// Ctrl+O asks the loop for the editor between turns and during one,
+/// which decides whether there is a terminal to give it; a session
+/// that is ending opens nothing, and does not suspend on Ctrl+Z either.
+#[test]
+fn ctrl_o_asks_for_the_editor_unless_the_session_is_ending() {
+    let mut harness = Harness::standalone(80, 24);
+    assert_eq!(
+        harness.app.handle_key(ctrl(KeyCode::Char('o'))),
+        Some(Command::OpenEditor)
+    );
+    harness.app.begin_turn("look", false);
+    assert_eq!(
+        harness.app.handle_key(ctrl(KeyCode::Char('o'))),
+        Some(Command::OpenEditor)
+    );
+
+    let mut exiting = Harness::standalone(80, 24);
+    exiting.app.begin_exit();
+    assert_eq!(exiting.app.handle_key(ctrl(KeyCode::Char('o'))), None);
+    assert_eq!(exiting.app.handle_key(ctrl(KeyCode::Char('z'))), None);
+
+    let mut idle = Harness::standalone(80, 24);
+    assert_eq!(
+        idle.app.handle_key(ctrl(KeyCode::Char('z'))),
+        Some(Command::Suspend)
+    );
+}
+
+/// The editor opens between turns whatever the handles hold, and during
+/// a turn only with a saved terminal to give it.
+#[test]
+fn mid_turn_the_editor_needs_a_terminal() {
+    assert!(editor_can_open(false, false));
+    assert!(editor_can_open(false, true));
+    assert!(editor_can_open(true, true));
+    assert!(!editor_can_open(true, false));
+}
+
+/// When the editor cannot open mid-turn, the loop's notice says it can
+/// once the turn ends.
+#[test]
+fn the_editor_notice_says_to_wait_for_the_turn() {
+    let mut harness = Harness::standalone(100, 24);
+    harness.app.handle_msg(editor_waits_notice());
+    let screen = harness.draw();
+    assert!(
+        screen.contains("The editor can open once the turn ends"),
+        "{screen}"
+    );
+}
+
+/// With fds 1 and 2 on a turn's capture pipe, the editor writes to the
+/// saved terminal instead, and the draft still comes back.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn the_editor_writes_to_the_terminal_not_the_capture() {
+    use std::os::unix::fs::PermissionsExt;
+    remember_tty();
+    let tty = TtyHandles::for_test();
+    if !tty.has_terminal() {
+        eprintln!("skipped: fd 1 is closed in this process, so there is no terminal to save");
+        return;
+    }
+    let script = crate::utils::temp_file("-editor-", ".sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         echo '[test] editor-marker-out (expected on the terminal)'\n\
+         echo '[test] editor-marker-err (expected on the terminal)' >&2\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (saved, mut reader) = capture_stdout_and_stderr();
+    let edited = edit_in_editor(script.to_str().unwrap(), "draft", &tty);
+    drop(saved);
+    let captured = read_all(&mut reader);
+    std::fs::remove_file(&script).unwrap();
+
+    assert_eq!(edited.unwrap(), "draft");
+    assert!(!captured.contains("editor-marker"), "{captured:?}");
 }
 
 /// A terminal that never goes quiet cannot hold the loop after the

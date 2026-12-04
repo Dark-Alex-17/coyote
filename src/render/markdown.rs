@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock};
 use syntect::highlighting::{Color as SyntectColor, FontStyle, Style, Theme, ThemeItem};
 use syntect::parsing::SyntaxSet;
 use syntect::{easy::HighlightLines, parsing::SyntaxReference};
+use unicode_width::UnicodeWidthChar;
 
 /// Comes from <https://github.com/sharkdp/bat/raw/5e77ca37e89c873e4490b42ff556370dc5c6ba4f/assets/syntaxes.bin>
 const SYNTAXES: &[u8] = include_bytes!("../../assets/syntaxes.bin");
@@ -1218,7 +1219,14 @@ impl MarkdownRender {
     fn wrap_line(&self, line: String, is_code: bool) -> String {
         if let Some(width) = self.wrap_width {
             if is_code && !self.options.wrap_code {
-                return line;
+                // A terminal soft-wraps a long code line by itself, but the
+                // TUI, which asks for marked soft breaks, would clip it, so
+                // it gets the terminal's break by column.
+                return if self.soft_breaks {
+                    break_at_columns(&line, width as usize)
+                } else {
+                    line
+                };
             }
             wrap(&line, width as usize, self.soft_breaks)
         } else {
@@ -1261,6 +1269,76 @@ fn wrap(text: &str, width: usize, soft_breaks: bool) -> String {
             }
         }
         out.push_str(piece);
+    }
+    out
+}
+
+/// Byte length of the escape sequence at the start of `text`: a CSI up to
+/// its final byte, or an OSC up to BEL or ST. Anything else counts as the
+/// ESC alone.
+fn escape_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    match bytes.get(1) {
+        Some(b'[') => bytes[2..]
+            .iter()
+            .position(|b| (0x40..=0x7e).contains(b))
+            .map_or(bytes.len(), |at| at + 3),
+        Some(b']') => {
+            let mut i = 2;
+            while i < bytes.len() {
+                match bytes[i] {
+                    0x07 => return i + 1,
+                    0x1b if bytes.get(i + 1) == Some(&b'\\') => return i + 2,
+                    _ => i += 1,
+                }
+            }
+            bytes.len()
+        }
+        _ => 1,
+    }
+}
+
+/// Breaks `text` into rows of at most `width` columns, wherever the column
+/// runs out, the way a terminal soft-wraps. Escape sequences take no
+/// column and are never split; one between two characters goes with the
+/// character after it. Each row reopens the SGR state the row before left
+/// open, and each row after the first is led by [`SOFT_BREAK_WORD`].
+fn break_at_columns(text: &str, width: usize) -> String {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut pending = String::new();
+    let mut used = 0;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '\x1b' {
+            let len = escape_len(rest);
+            pending.push_str(&rest[..len]);
+            rest = &rest[len..];
+            continue;
+        }
+        let columns = c.width().unwrap_or(0);
+        if used + columns > width && used > 0 {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push_str(&std::mem::take(&mut pending));
+        row.push(c);
+        used += columns;
+        rest = &rest[c.len_utf8()..];
+    }
+    row.push_str(&pending);
+    rows.push(row);
+    if rows.len() == 1 {
+        return rows.swap_remove(0);
+    }
+    let mut out = String::with_capacity(text.len() + rows.len() * 8);
+    for (i, row) in reflow_ansi_state(rows).into_iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+            out.push(SOFT_BREAK_WORD);
+        }
+        out.push_str(&row);
     }
     out
 }
@@ -1541,6 +1619,59 @@ mod tests {
         assert!(
             rows[1..].iter().all(|row| row.starts_with(SOFT_BREAK_WORD)),
             "{wrapped:?}"
+        );
+    }
+
+    /// A line is broken wherever the column runs out, each row after the
+    /// first marked as a break inside a word; one that fits is unchanged.
+    #[test]
+    fn breaking_at_columns_cuts_where_the_width_runs_out() {
+        let w = SOFT_BREAK_WORD;
+        assert_eq!(
+            break_at_columns("abcdefgh", 3),
+            format!("abc\n{w}def\n{w}gh")
+        );
+        assert_eq!(break_at_columns("abc", 3), "abc");
+        assert_eq!(
+            break_at_columns("\u{65e5}\u{672c}\u{8a9e}", 4),
+            format!("\u{65e5}\u{672c}\n{w}\u{8a9e}")
+        );
+        assert_eq!(break_at_columns("ab", 0), format!("a\n{w}b"));
+    }
+
+    /// Escapes take no column and are never split: a colour open at a
+    /// break is closed on its row and reopened on the next, and a
+    /// hyperlink's OSC sequences come through whole.
+    #[test]
+    fn breaking_at_columns_keeps_escape_sequences_whole() {
+        let w = SOFT_BREAK_WORD;
+        assert_eq!(
+            break_at_columns("\x1b[31mabcd\x1b[39mef", 3),
+            format!("\x1b[31mabc\x1b[0m\n{w}\x1b[31md\x1b[39mef")
+        );
+        assert_eq!(
+            break_at_columns("\x1b]8;;http://x\x1b\\abcd\x1b]8;;\x1b\\", 2),
+            format!("\x1b]8;;http://x\x1b\\ab\n{w}cd\x1b]8;;\x1b\\")
+        );
+    }
+
+    /// With `wrap_code` off a long code line is broken by column only when
+    /// soft breaks are marked; otherwise it is left for the terminal.
+    #[test]
+    fn a_long_code_line_breaks_by_column_only_when_soft_breaks_are_marked() {
+        let source = format!("```\n{}\n```", "x".repeat(25));
+        let mut render = MarkdownRender::init(RenderOptions::default()).unwrap();
+        render.set_wrap_width(Some(10));
+        let output = render.render(&source);
+        assert!(output.contains(&"x".repeat(25)), "{output:?}");
+        let mut render = MarkdownRender::init(RenderOptions::default()).unwrap();
+        render.set_wrap_width(Some(10));
+        render.mark_soft_breaks();
+        let w = SOFT_BREAK_WORD;
+        let x = "x".repeat(10);
+        assert_eq!(
+            render.render(&source),
+            format!("```\n{x}\n{w}{x}\n{w}xxxxx\n```")
         );
     }
 

@@ -603,6 +603,23 @@ fn exit_leaving_the_task_behind(screen: &mut Screen, unfinished: Unfinished) -> 
     std::process::exit(0)
 }
 
+/// Whether the editor may open now: always between turns, and during
+/// one only with a saved terminal to give it, since fds 1 and 2 are then
+/// on the turn's capture pipe.
+pub(super) fn editor_can_open(turn_running: bool, has_terminal: bool) -> bool {
+    !turn_running || has_terminal
+}
+
+/// What Ctrl+O shows instead of the editor when `editor_can_open` says no.
+pub(super) fn editor_waits_notice() -> UiMsg {
+    UiMsg::Notice {
+        kind: NoticeKind::ToolWarning,
+        text: "The editor can open once the turn ends: there is no terminal to give it while \
+               the turn captures the output."
+            .to_string(),
+    }
+}
+
 /// Hands `text` to `editor` (resolved the way the REPL resolves its buffer
 /// editor) through a private temp file inside a freshly created private
 /// directory, and returns what came back. The directory, not only the
@@ -612,7 +629,18 @@ fn exit_leaving_the_task_behind(screen: &mut Screen, unfinished: Unfinished) -> 
 /// user can pre-plant a file or symlink at the path. An editor that
 /// exits non-zero (or is killed) leaves the text as it was; the directory
 /// and whatever the editor left in it are removed on every path.
-pub(super) fn edit_in_editor(editor: &str, text: &str) -> std::io::Result<String> {
+///
+/// The editor's stdout and stderr are `tty`'s: the saved terminal
+/// descriptor when `tty.has_terminal()`, otherwise fds 1 and 2 as
+/// inherited, which a running turn has on its capture pipe, so the loop
+/// opens the editor mid-turn only when `editor_can_open` says so.
+pub(super) fn edit_in_editor(
+    editor: &str,
+    text: &str,
+    tty: &TtyHandles,
+) -> std::io::Result<String> {
+    let stdout = tty.stdio()?;
+    let stderr = tty.stdio()?;
     let dir = crate::utils::temp_file("-tui-edit-", "");
     #[cfg(unix)]
     let dir_options = {
@@ -640,7 +668,12 @@ pub(super) fn edit_in_editor(editor: &str, text: &str) -> std::io::Result<String
         let _ = std::fs::remove_dir_all(&dir);
         return Err(err);
     }
-    let status = std::process::Command::new(editor).arg(&path).status();
+    let status = std::process::Command::new(editor)
+        .arg(&path)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(stdout)
+        .stderr(stderr)
+        .status();
     let edited = std::fs::read_to_string(&path);
     let _ = std::fs::remove_dir_all(&dir);
     let status = status?;
@@ -1214,11 +1247,15 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     }
                     Some(Command::OpenEditor) => {
                         let text = app.composer_text();
+                        let tty = TtyHandles { _private: () };
                         match app.config.editor() {
+                            Ok(_) if !editor_can_open(task.is_some(), tty.has_terminal()) => {
+                                app.handle_msg(editor_waits_notice())
+                            }
                             Ok(editor) => {
                                 let edited =
                                     with_terminal_released(screen, stream, termination, || {
-                                        edit_in_editor(&editor, &text)
+                                        edit_in_editor(&editor, &text, &tty)
                                     })
                                     .await;
                                 match edited {
