@@ -27,7 +27,8 @@ pub(crate) const STATE_IDLE: u64 = 1;
 pub(crate) const STATE_WORKING: u64 = 2;
 
 /// The word a known state code is shown as. `STATE_UNKNOWN` has none, like any code this
-/// reader does not know; each rendering decides what such a code shows.
+/// reader does not know; each rendering decides what such a code shows. A new `STATE_*`
+/// code needs a word here.
 pub(crate) fn state_label(code: u64) -> Option<&'static str> {
     match code {
         STATE_IDLE => Some("idle"),

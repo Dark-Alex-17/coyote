@@ -45,8 +45,8 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
         RefusalCode::Timeout,
     ];
     for code in codes {
-        // A new variant fails to compile here until this match names it, and the
-        // `contains` check below then fails until it is also added to `ALL`.
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
         match code {
             RefusalCode::NoIdentity
             | RefusalCode::NoAccess
@@ -61,7 +61,6 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
             RefusalCode::ALL.contains(&code),
             "{code:?} missing from ALL"
         );
-        assert_eq!(RefusalCode::from_wire(&code.to_wire()), Some(code));
     }
     assert_eq!(RefusalCode::ALL.len(), 8);
     for code in RefusalCode::ALL {

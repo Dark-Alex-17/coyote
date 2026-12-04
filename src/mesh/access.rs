@@ -6171,8 +6171,8 @@ mod tests {
 
     #[test]
     fn every_reply_status_and_refusal_reason_is_in_its_table_and_reads_back() {
-        // A new variant fails to compile here until this match names it, and the
-        // `contains` check below then fails until it is also added to `ALL`.
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
         for status in [
             AccessStatus::Pending,
             AccessStatus::Granted,
@@ -6443,8 +6443,8 @@ mod tests {
 
     #[test]
     fn every_access_rule_displays_as_its_own_text_in_declaration_order() {
-        // A new variant fails to compile here until this match names it, and the
-        // `contains` check below then fails until it is also added to `ALL`.
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
         for rule in [
             AccessRule::IdNotWire,
             AccessRule::TooManyPaths,

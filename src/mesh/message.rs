@@ -8252,8 +8252,8 @@ mod tests {
 
     #[test]
     fn kind_and_disposition_names_round_trip_and_match_case_sensitively() {
-        // A new variant fails to compile here until this match names it, and the
-        // `contains` check below then fails until it is also added to `ALL`.
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
         for kind in [
             PeerKind::Message,
             PeerKind::Ask,
@@ -8264,7 +8264,6 @@ mod tests {
                 PeerKind::Message | PeerKind::Ask | PeerKind::Reply | PeerKind::Bulletin => {}
             }
             assert!(PeerKind::ALL.contains(&kind), "{kind:?} missing from ALL");
-            assert_eq!(PeerKind::from_wire_name(kind.wire_name()), Some(kind));
         }
         assert_eq!(PeerKind::ALL.len(), 4);
         for kind in PeerKind::ALL {
@@ -8285,10 +8284,6 @@ mod tests {
             assert!(
                 Disposition::ALL.contains(&disposition),
                 "{disposition:?} missing from ALL"
-            );
-            assert_eq!(
-                Disposition::from_wire_name(disposition.wire_name()),
-                Some(disposition)
             );
         }
         assert_eq!(Disposition::ALL.len(), 4);
