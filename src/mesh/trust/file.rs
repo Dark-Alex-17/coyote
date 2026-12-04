@@ -66,9 +66,10 @@ impl<'de> Deserialize<'de> for Stamp {
     }
 }
 
-/// The trust list as it sits on disk: this module reads and writes that shape and
-/// refuses a file it cannot read. The fields are `pub(super)` so the store can work on
-/// them; keeping their in-memory invariants is the store's job.
+/// The trust list as it sits on disk: this module declares that shape and its header,
+/// parses it and refuses a file it cannot read; the store writes it. Every section is
+/// `pub(super)` so the store can edit it, but `version` is not, so only a load or
+/// `Default` sets it. Keeping the in-memory invariants is the store's job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TrustFile {
