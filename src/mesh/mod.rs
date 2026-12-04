@@ -49,6 +49,7 @@ pub(crate) mod shares;
 pub(crate) mod snapshot;
 pub(crate) mod trust;
 mod upstream;
+mod wire;
 #[cfg(test)]
 mod wire_golden;
 pub(crate) mod wire_path;
