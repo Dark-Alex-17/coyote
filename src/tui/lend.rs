@@ -48,10 +48,15 @@ static OWNER: Mutex<Owner> = Mutex::new(Owner::Shell);
 #[cfg(unix)]
 static TTY_OUT: OnceLock<Option<std::os::fd::OwnedFd>> = OnceLock::new();
 
+#[cfg(unix)]
+fn saved_tty() -> Option<&'static std::os::fd::OwnedFd> {
+    TTY_OUT.get()?.as_ref()
+}
+
 #[cfg(all(test, unix))]
 pub(super) fn tty_out_fd_for_test() -> Option<std::os::fd::RawFd> {
     use std::os::fd::AsRawFd;
-    TTY_OUT.get()?.as_ref().map(AsRawFd::as_raw_fd)
+    saved_tty().map(AsRawFd::as_raw_fd)
 }
 
 pub(crate) fn owner() -> Owner {
@@ -161,12 +166,29 @@ pub(crate) struct TtyHandles {
 }
 
 impl TtyHandles {
+    /// The zero-sized token the loop builds, for a test. What it hands out
+    /// still depends on whether `remember_tty` saved a terminal.
+    #[cfg(all(test, unix))]
+    pub(super) fn for_test() -> Self {
+        Self { _private: () }
+    }
+
+    /// Whether `stdio` hands out the saved terminal descriptor rather
+    /// than fds 1 and 2, which a running turn has on its capture pipe.
+    pub(super) fn has_terminal(&self) -> bool {
+        #[cfg(unix)]
+        let saved = saved_tty().is_some();
+        #[cfg(not(unix))]
+        let saved = false;
+        saved
+    }
+
     /// A handle on the terminal for a child's stdout or stderr: the saved
     /// terminal descriptor where there is one, the inherited descriptor
     /// otherwise.
     pub(crate) fn stdio(&self) -> std::io::Result<Stdio> {
         #[cfg(unix)]
-        if let Some(Some(tty)) = TTY_OUT.get() {
+        if let Some(tty) = saved_tty() {
             return tty.try_clone().map(Stdio::from);
         }
         Ok(Stdio::inherit())

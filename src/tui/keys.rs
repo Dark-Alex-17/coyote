@@ -157,6 +157,9 @@ pub(crate) struct KeyContext {
     /// Whether the pager shows the front question; it leaves only by
     /// closing, back to the question, so the threads pop-up stays shut.
     pub(crate) question_pager: bool,
+    /// Whether the composer has text selected, with the mouse or
+    /// Shift+Left/Right; Alt+C then copies it.
+    pub(crate) composer_selection: bool,
 }
 
 impl KeyContext {
@@ -207,6 +210,8 @@ pub(crate) enum Action {
     ScheduleFrame,
     /// Put the focused tool row's whole output on the clipboard.
     CopyToolOutput,
+    /// Put the composer's selected text on the clipboard.
+    CopyComposerSelection,
     /// Show the replies' rich blocks and math as source, or drawn again.
     ToggleRichView,
     /// Read the clipboard into the composer: its text, or a placeholder
@@ -492,10 +497,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Alt+Up",
             "Take the newest queued line back to edit",
         ),
+        row(Composer, "Ctrl+O", "Edit the line in $VISUAL or $EDITOR"),
         row(
             Composer,
-            "Ctrl+O",
-            "Edit the line in $VISUAL or $EDITOR, between turns",
+            "Alt+C",
+            "Copy the composer's selection instead, when it has one",
         ),
         row(
             Composer,
@@ -868,6 +874,9 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
     // modal.
     match code {
         KeyCode::Char('x') if ctrl => return Action::ToggleTodo,
+        KeyCode::Char('c') if alt && !ctrl && modal.is_none() && ctx.composer_selection => {
+            return Action::CopyComposerSelection;
+        }
         KeyCode::Char('c') if alt && !ctrl => return Action::CopyToolOutput,
         KeyCode::Char('m') if alt && !ctrl => return Action::ToggleRichView,
         KeyCode::PageUp if alt => return Action::TodoPage(-1),
@@ -1007,8 +1016,6 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Esc if ctx.vi == Some(ViMode::Insert) => Action::ViNormal,
             KeyCode::Esc if ctx.composer_empty => Action::IdleEsc,
             KeyCode::Esc => Action::Nothing,
-            // The editor would inherit fds 1 and 2 on the turn's capture pipe.
-            KeyCode::Char('o') if ctrl && ctx.turn_running => Action::Nothing,
             KeyCode::Char('o') if ctrl => Action::OpenEditor,
             KeyCode::Char('r') if ctrl => Action::OpenHistorySearch,
             KeyCode::Char('v') if ctrl => Action::PasteImage,
@@ -1278,6 +1285,7 @@ mod tests {
         overlay: None,
         child_thread: false,
         question_pager: false,
+        composer_selection: false,
     };
 
     #[test]
@@ -1487,7 +1495,7 @@ mod tests {
             (ctrl('j'), IDLE, Action::InsertNewline),
             (ctrl('z'), IDLE, Action::Suspend),
             (ctrl('o'), IDLE, Action::OpenEditor),
-            (ctrl('o'), running, Action::Nothing),
+            (ctrl('o'), running, Action::OpenEditor),
             (ctrl('l'), IDLE, Action::ScheduleFrame),
         ];
         for (key, ctx, expected) in cases {
@@ -2811,6 +2819,10 @@ mod tests {
         focused: true,
         ..IDLE
     };
+    const SELECTED: KeyContext = KeyContext {
+        composer_selection: true,
+        ..TYPING
+    };
     const VI_INSERT: KeyContext = KeyContext {
         vi: Some(ViMode::Insert),
         ..IDLE
@@ -2966,6 +2978,7 @@ mod tests {
                     MULTI_LINE,
                     SCROLLED,
                     FOCUSED,
+                    SELECTED,
                     VI_INSERT,
                     VI_INSERT_TYPING,
                 ],
@@ -3150,6 +3163,15 @@ mod tests {
                 H::Composer,
                 "Ctrl+O",
                 vec![(ctrl('o'), IDLE, Action::OpenEditor)],
+            ),
+            (
+                H::Composer,
+                "Alt+C",
+                vec![(
+                    alt(KeyCode::Char('c')),
+                    SELECTED,
+                    Action::CopyComposerSelection,
+                )],
             ),
             (
                 H::Composer,
@@ -4623,6 +4645,35 @@ mod tests {
         }
         assert_eq!(map_key(alt_c, &CHILD_BROWSE), Action::CopyToolOutput);
         assert_eq!(map_key(alt_c, &FIND), Action::PagerFindChar('c'));
+    }
+
+    /// Alt+C copies a selection in the composer ahead of any tool call,
+    /// mid-turn too, but not from under a question, which has the keys.
+    #[test]
+    fn alt_c_copies_the_composers_selection_first() {
+        let alt_c = press(KeyCode::Char('c'), KeyModifiers::ALT);
+        for ctx in [
+            SELECTED,
+            KeyContext {
+                focused: true,
+                ..SELECTED
+            },
+            KeyContext {
+                turn_running: true,
+                ..SELECTED
+            },
+        ] {
+            assert_eq!(
+                map_key(alt_c, &ctx),
+                Action::CopyComposerSelection,
+                "{ctx:?}"
+            );
+        }
+        let under_question = KeyContext {
+            composer_selection: true,
+            ..CONFIRM
+        };
+        assert_eq!(map_key(alt_c, &under_question), Action::CopyToolOutput);
     }
 
     /// Alt+X opens the todo pop-up from the composer and its bands, as

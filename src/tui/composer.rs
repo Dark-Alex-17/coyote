@@ -17,7 +17,7 @@ use crate::repl::{
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Widget};
 use ratatui_textarea::{CursorMove, DataCursor, TextArea, WrapMode};
@@ -45,14 +45,23 @@ pub(super) struct Composer {
     prefix: CommandPrefix,
     /// The theme's faded style, set each time the App builds a theme.
     placeholder_style: Style,
+    /// The theme's selection style, set alongside the faded one.
+    selection_style: Style,
+    /// Whether a left-button press in the field started the selection
+    /// the mouse is dragging.
+    mouse_selecting: bool,
 }
 
 impl Composer {
     pub(super) fn new(prefix: CommandPrefix) -> Self {
+        // The no-colour theme's selection, until the App sets its theme's.
+        let selection_style = Style::new().add_modifier(Modifier::REVERSED);
         Self {
-            textarea: Self::textarea(Vec::new(), prefix, DIM),
+            textarea: Self::textarea(Vec::new(), prefix, DIM, selection_style),
             prefix,
             placeholder_style: DIM,
+            selection_style,
+            mouse_selecting: false,
         }
     }
 
@@ -60,18 +69,25 @@ impl Composer {
         lines: Vec<String>,
         prefix: CommandPrefix,
         placeholder_style: Style,
+        selection_style: Style,
     ) -> TextArea<'static> {
         let mut textarea = TextArea::new(lines);
         textarea.set_cursor_line_style(Style::new());
         textarea.set_wrap_mode(WrapMode::WordOrGlyph);
         textarea.set_placeholder_text(placeholder(prefix));
         textarea.set_placeholder_style(placeholder_style);
+        textarea.set_selection_style(selection_style);
         textarea
     }
 
     pub(super) fn set_placeholder_style(&mut self, style: Style) {
         self.placeholder_style = style;
         self.textarea.set_placeholder_style(style);
+    }
+
+    pub(super) fn set_selection_style(&mut self, style: Style) {
+        self.selection_style = style;
+        self.textarea.set_selection_style(style);
     }
 
     pub(super) fn set_command_prefix(&mut self, prefix: CommandPrefix) {
@@ -89,13 +105,21 @@ impl Composer {
             text.split('\n').map(str::to_string).collect(),
             self.prefix,
             self.placeholder_style,
+            self.selection_style,
         );
         self.textarea.move_cursor(CursorMove::Bottom);
         self.textarea.move_cursor(CursorMove::End);
+        self.mouse_selecting = false;
     }
 
     pub(super) fn clear(&mut self) {
-        self.textarea = Self::textarea(Vec::new(), self.prefix, self.placeholder_style);
+        self.textarea = Self::textarea(
+            Vec::new(),
+            self.prefix,
+            self.placeholder_style,
+            self.selection_style,
+        );
+        self.mouse_selecting = false;
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -176,8 +200,10 @@ impl Composer {
 
     /// A normal-mode motion: `l` and `$` stop on the last character
     /// instead of the column after it, and `j`/`k` landing on a shorter
-    /// line are pulled back onto its last character.
+    /// line are pulled back onto its last character. A mouse selection
+    /// is dropped first: the textarea would grow it as if Shift were held.
     pub(super) fn move_cursor(&mut self, motion: ViMotion) {
+        self.cancel_selection();
         match motion {
             ViMotion::Forward => {
                 let (col, len) = self.cursor_in_line();
@@ -194,8 +220,10 @@ impl Composer {
     }
 
     /// Where `a` and `A` start inserting: after the current character or
-    /// after the last one, never on the next line.
+    /// after the last one, never on the next line. A mouse selection is
+    /// dropped first: the textarea would grow it as if Shift were held.
     pub(super) fn move_cursor_to_append(&mut self, motion: ViMotion) {
+        self.cancel_selection();
         match motion {
             ViMotion::Forward => {
                 let (col, len) = self.cursor_in_line();
@@ -222,7 +250,10 @@ impl Composer {
 
     /// Normal mode's `x`: the character under the cursor, or the last
     /// one when the cursor sits past it; an empty line keeps its break.
+    /// A mouse selection is dropped first, or the textarea would delete
+    /// all of it.
     pub(super) fn delete_next_char(&mut self) {
+        self.cancel_selection();
         if self.cursor_in_line().1 == 0 {
             return;
         }
@@ -233,8 +264,11 @@ impl Composer {
 
     /// Deletes the cursor's line and the line break after it, so the
     /// lines below move up; the last line takes the break before it
-    /// instead, leaving the cursor at the head of the new last line.
+    /// instead, leaving the cursor at the head of the new last line. A
+    /// mouse selection is dropped first, or the textarea would delete all
+    /// of it.
     pub(super) fn delete_line(&mut self) {
+        self.cancel_selection();
         let row = self.textarea.cursor().0;
         let last = row + 1 == self.textarea.lines().len();
         self.textarea.move_cursor(CursorMove::Head);
@@ -249,6 +283,91 @@ impl Composer {
         } else {
             self.textarea.delete_next_char();
         }
+    }
+
+    /// Whether a mouse press in the field started a selection the button
+    /// has not let go of yet.
+    pub(super) fn mouse_selecting(&self) -> bool {
+        self.mouse_selecting
+    }
+
+    /// A left-button press at screen cell `(column, row)`: moves the
+    /// cursor to the character drawn there and starts a selection from
+    /// it. `area` is where the field's text was last drawn.
+    pub(super) fn press_at(&mut self, area: Rect, column: u16, row: u16) {
+        self.textarea.cancel_selection();
+        self.jump_to(area, column, row);
+        self.textarea.start_selection();
+        self.mouse_selecting = true;
+    }
+
+    /// A left-button drag to `(column, row)`: moves the selection's head
+    /// there.
+    pub(super) fn drag_to(&mut self, area: Rect, column: u16, row: u16) {
+        self.jump_to(area, column, row);
+    }
+
+    /// The left button let go: the selected text, or None after a plain
+    /// click, which leaves no selection behind to grow under the arrows.
+    pub(super) fn release_mouse(&mut self) -> Option<String> {
+        self.mouse_selecting = false;
+        let text = self.selected_text();
+        if text.is_none() {
+            self.textarea.cancel_selection();
+        }
+        text
+    }
+
+    fn jump_to(&mut self, area: Rect, column: u16, row: u16) {
+        let (top_row, top_col) = self.textarea.scroll_offset();
+        let DataCursor(line, at) = self.textarea.screen_to_data(
+            usize::from(top_row) + usize::from(row.saturating_sub(area.y)),
+            usize::from(top_col) + usize::from(column.saturating_sub(area.x)),
+        );
+        let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        self.textarea
+            .move_cursor(CursorMove::Jump(clamp(line), clamp(at)));
+    }
+
+    pub(super) fn cancel_selection(&mut self) {
+        self.textarea.cancel_selection();
+        self.mouse_selecting = false;
+    }
+
+    /// Whether any text is selected.
+    pub(super) fn has_selection(&self) -> bool {
+        self.textarea
+            .selection_range()
+            .is_some_and(|(start, end)| start != end)
+    }
+
+    /// The text the selection covers, None when there is no selection or
+    /// it is empty. Read from the lines rather than through the
+    /// textarea's own copy, which would drop the highlight.
+    pub(super) fn selected_text(&self) -> Option<String> {
+        let (start, end) = self
+            .textarea
+            .selection_range()
+            .filter(|(start, end)| start != end)?;
+        let lines = self.textarea.lines();
+        let text = (start.0..=end.0)
+            .map(|index| {
+                let line = &lines[index];
+                let from = if index == start.0 {
+                    byte_offset(line, start.1)
+                } else {
+                    0
+                };
+                let to = if index == end.0 {
+                    byte_offset(line, end.1)
+                } else {
+                    line.len()
+                };
+                &line[from..to]
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(text)
     }
 
     /// Rows the field takes in a frame `width` wide: its text rows as
@@ -614,6 +733,16 @@ fn mark_style(styles: &ComposerMarkdown, mark: Mark) -> Style {
     }
 }
 
+/// The field's rules, above and below its text.
+fn rules() -> Block<'static> {
+    Block::new().borders(Borders::TOP | Borders::BOTTOM)
+}
+
+/// Where the field draws its text inside `area`, between the rules.
+pub(super) fn text_rect(area: Rect) -> Rect {
+    rules().inner(area)
+}
+
 impl Widget for ComposerView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let area = area.intersection(*buf.area());
@@ -621,9 +750,7 @@ impl Widget for ComposerView<'_> {
             return;
         }
         let (style, label) = self.theme.composer_rule(self.state);
-        let mut rule = Block::new()
-            .borders(Borders::TOP | Borders::BOTTOM)
-            .border_style(style);
+        let mut rule = rules().border_style(style);
         let lead = self.vi_normal.then_some(NORMAL_TAG);
         if let Some(lead) = lead {
             rule = rule.title(lead);
@@ -638,7 +765,7 @@ impl Widget for ComposerView<'_> {
         if let Some(label) = label {
             rule = rule.title(Line::styled(label, style).right_aligned());
         }
-        let inner = rule.inner(area);
+        let inner = text_rect(area);
         rule.render(area, buf);
         if inner.is_empty() {
             return;
@@ -677,6 +804,7 @@ mod tests {
         let theme = Theme::fallback(no_color);
         let mut composer = Composer::new(prefix);
         composer.set_placeholder_style(theme.faded);
+        composer.set_selection_style(theme.selection);
         composer.set_text(text);
         let mut buf = Buffer::empty(AREA);
         composer
@@ -928,6 +1056,28 @@ mod tests {
         composer.delete_next_char();
         assert_eq!(composer.text(), "one tw");
         assert_eq!(composer.textarea.cursor(), (0, 5));
+    }
+
+    /// Dropping the draft or its selection also ends a drag in progress,
+    /// so the latch never outlives the selection it tracks.
+    #[test]
+    fn the_mouse_latch_ends_with_the_selection_or_the_draft() {
+        let resets: [fn(&mut Composer); 6] = [
+            Composer::cancel_selection,
+            Composer::clear,
+            |composer| composer.set_text("other"),
+            Composer::delete_next_char,
+            Composer::delete_line,
+            |composer| composer.move_cursor(ViMotion::Forward),
+        ];
+        for reset in resets {
+            let mut composer = Composer::new(CommandPrefix::Dot);
+            composer.set_text("draft");
+            composer.press_at(AREA, 0, 0);
+            assert!(composer.mouse_selecting());
+            reset(&mut composer);
+            assert!(!composer.mouse_selecting());
+        }
     }
 
     #[test]
