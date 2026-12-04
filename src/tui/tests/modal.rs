@@ -735,6 +735,16 @@ fn an_input_field_draws_its_placeholder_and_selection_in_the_theme() {
         .map(|x| buffer[(x, y)].symbol())
         .collect();
     assert_eq!(selected, "beta");
+    // The first Esc only drops the selection; the typed answer stays.
+    assert_eq!(harness.press(KeyCode::Esc), None);
+    let frame = harness.draw();
+    assert!(frame.contains("alpha beta"), "{frame}");
+    let (x, y) = cell_of(&harness, "alpha beta");
+    let buffer = harness.terminal.backend().buffer();
+    assert!(
+        (x..x + 10).all(|x| buffer[(x, y)].bg != selection),
+        "the selection is still drawn"
+    );
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }

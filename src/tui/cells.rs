@@ -792,23 +792,26 @@ fn header_args(arrow: &str, name: &str, state: &str, short: &str, width: u16) ->
     fit_to_row(short, reserved, width)
 }
 
-/// `text` cut to `budget` columns, `...` included, so a wide character
-/// counts for the two cells it takes on the row.
+/// `text` cut to `budget` columns, `...` included when the budget has
+/// room for it, so a wide character counts for the two cells it takes
+/// on the row.
 fn cut_to(text: &str, budget: usize) -> String {
     if text.width() <= budget {
         return text.to_string();
     }
+    let ellipsis = if budget < 3 { "" } else { "..." };
+    let room = budget - ellipsis.len();
     let mut short = String::new();
     let mut used = 0;
     for c in text.chars() {
         let columns = c.width().unwrap_or(0);
-        if used + columns > budget.saturating_sub(3) {
+        if used + columns > room {
             break;
         }
         short.push(c);
         used += columns;
     }
-    short.push_str("...");
+    short.push_str(ellipsis);
     short
 }
 
@@ -3602,6 +3605,38 @@ mod tests {
         assert_eq!(narrow, "[... 1 earlier line]");
         let cramped = cell.lines(12, &mut renderer)[1].to_string();
         assert_eq!(cramped, "[... 1 ea...");
+        for width in 0..=3 {
+            let note = cell.lines(width, &mut renderer)[1].to_string();
+            assert!(
+                note.width() <= usize::from(width),
+                "{note:?} overflows {width} columns"
+            );
+        }
+    }
+
+    /// A closed `!` row's note is drawn dim.
+    #[test]
+    fn a_closed_bang_rows_note_is_dim() {
+        let mut renderer = renderer();
+        let mut cell = Cell::command("!seq 21");
+        if let Cell::Command {
+            output: kept, fold, ..
+        } = &mut cell
+        {
+            *kept = (1..=TOOL_OUTPUT_TAIL + 1)
+                .map(|n| format!("{n}\n"))
+                .collect();
+            *fold = Some(false);
+        }
+        let lines = cell.lines(80, &mut renderer);
+        let note = &lines[1];
+        assert_eq!(note.to_string(), "[... 1 earlier line, click to expand]");
+        assert!(
+            note.spans
+                .iter()
+                .all(|span| span.style.add_modifier.contains(Modifier::DIM)),
+            "{note:?}"
+        );
     }
 
     /// Any other command's cell stays as it was: never folded, never

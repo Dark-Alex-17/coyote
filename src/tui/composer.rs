@@ -198,8 +198,10 @@ impl Composer {
 
     /// A normal-mode motion: `l` and `$` stop on the last character
     /// instead of the column after it, and `j`/`k` landing on a shorter
-    /// line are pulled back onto its last character.
+    /// line are pulled back onto its last character. A mouse selection
+    /// is dropped first: the textarea would grow it as if Shift were held.
     pub(super) fn move_cursor(&mut self, motion: ViMotion) {
+        self.textarea.cancel_selection();
         match motion {
             ViMotion::Forward => {
                 let (col, len) = self.cursor_in_line();
@@ -218,6 +220,7 @@ impl Composer {
     /// Where `a` and `A` start inserting: after the current character or
     /// after the last one, never on the next line.
     pub(super) fn move_cursor_to_append(&mut self, motion: ViMotion) {
+        self.textarea.cancel_selection();
         match motion {
             ViMotion::Forward => {
                 let (col, len) = self.cursor_in_line();
@@ -244,7 +247,10 @@ impl Composer {
 
     /// Normal mode's `x`: the character under the cursor, or the last
     /// one when the cursor sits past it; an empty line keeps its break.
+    /// A mouse selection is dropped first, or the textarea would delete
+    /// all of it.
     pub(super) fn delete_next_char(&mut self) {
+        self.textarea.cancel_selection();
         if self.cursor_in_line().1 == 0 {
             return;
         }
@@ -257,6 +263,7 @@ impl Composer {
     /// lines below move up; the last line takes the break before it
     /// instead, leaving the cursor at the head of the new last line.
     pub(super) fn delete_line(&mut self) {
+        self.textarea.cancel_selection();
         let row = self.textarea.cursor().0;
         let last = row + 1 == self.textarea.lines().len();
         self.textarea.move_cursor(CursorMove::Head);

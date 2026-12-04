@@ -586,6 +586,41 @@ fn esc_with_only_a_selection_just_clears_it() {
     );
 }
 
+/// A composer draft in vi normal mode with `wor` dragged over, the
+/// cursor left on the `l` after it.
+fn vi_dragged() -> Harness {
+    let mut harness = vi_harness();
+    let row = drafted(&mut harness, "hello world");
+    assert_eq!(harness.press(KeyCode::Esc), None);
+    assert_eq!(harness.app.vi_mode, Some(ViMode::Normal));
+    assert_eq!(
+        left_drag(&mut harness, (6, row), (9, row)),
+        copy("wor", "the composer")
+    );
+    harness
+}
+
+/// A normal-mode motion after a drag moves the cursor from where the
+/// drag ended and drops the selection rather than growing it.
+#[test]
+fn a_vi_motion_after_a_composer_drag_moves_the_cursor_without_selecting() {
+    let mut harness = vi_dragged();
+    harness.type_text("l");
+    assert!(!harness.app.composer.has_selection());
+    harness.type_text("x");
+    assert_eq!(harness.app.composer_text(), "hello worl");
+}
+
+/// `x` after a drag deletes the one character under the cursor, not the
+/// dragged text.
+#[test]
+fn a_vi_x_after_a_composer_drag_deletes_one_character() {
+    let mut harness = vi_dragged();
+    harness.type_text("x");
+    assert_eq!(harness.app.composer_text(), "hello word");
+    assert!(!harness.app.composer.has_selection());
+}
+
 /// An Esc over a selection in the composer clears it and leaves the
 /// draft alone.
 #[test]

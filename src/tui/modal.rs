@@ -209,6 +209,19 @@ impl PendingPrompt {
         self.field = Some(new_field(false));
     }
 
+    /// Drops the field's selection, reporting whether any text was
+    /// selected.
+    pub(super) fn cancel_field_selection(&mut self) -> bool {
+        let Some(field) = self.field.as_mut() else {
+            return false;
+        };
+        let selected = field
+            .selection_range()
+            .is_some_and(|(start, end)| start != end);
+        field.cancel_selection();
+        selected
+    }
+
     /// What the field holds as an answer, by the kind that opened it: a
     /// select's custom text is a selection, the others are text; an
     /// input left empty answers with its default.

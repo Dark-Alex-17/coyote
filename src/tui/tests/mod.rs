@@ -922,6 +922,24 @@ fn a_bang_line_starts_closed_only_past_the_tail() {
         format!("row {:02}", TOOL_OUTPUT_TAIL + 3),
         "{rendered}"
     );
+
+    assert_eq!(fold(&ended(TOOL_OUTPUT_TAIL + 1)), Some(false));
+}
+
+/// A final line break does not start another line, a CRLF counts as one
+/// break, and a blank line is still a line.
+#[test]
+fn printed_lines_counts_the_lines_output_prints() {
+    for (output, lines) in [
+        ("", 0),
+        ("\n", 0),
+        ("a", 1),
+        ("a\n", 1),
+        ("a\r\nb\r\n", 2),
+        ("a\n  \n", 2),
+    ] {
+        assert_eq!(printed_lines(output), lines, "{output:?}");
+    }
 }
 
 #[test]

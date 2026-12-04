@@ -1777,6 +1777,18 @@ impl App {
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         self.settle_welcome_sweep();
         let esc = key.code == KeyCode::Esc && key.modifiers.is_empty();
+        // Like the composer's, a question field's selection takes the
+        // first Esc, so the typed answer survives; the next one cancels.
+        if esc
+            && self.overlay.is_none()
+            && self
+                .prompts
+                .front_mut()
+                .is_some_and(PendingPrompt::cancel_field_selection)
+        {
+            self.schedule_frame();
+            return None;
+        }
         let composer_cleared = esc && self.composer.has_selection();
         if composer_cleared {
             self.composer.cancel_selection();
