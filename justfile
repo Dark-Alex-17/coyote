@@ -2,10 +2,11 @@
 default:
     @just --list
 
-# Run all tests
+# Run all tests under nextest, which applies the pty group's cap and retry
+# from `.config/nextest.toml`
 [group: 'test']
 test:
-	cargo test --all
+	cargo nextest run --all
 
 # Run the unit tests and every suite outside the pty group. The unit tests
 # run in one process with `cargo test`, which is several times quicker than

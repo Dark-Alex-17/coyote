@@ -11,22 +11,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, iter, process};
 
 use super::fake_llm::{FakeLlm, Reply};
-use super::pty::{Pty, detached, strip_ansi};
+use super::pty::{Pty, detached, spawn_child, strip_ansi};
 
 /// The default bound for a pty wait, sized for a loaded host. One case it
 /// covers is the keyboard-enhancement probe's two-second wait in a test
 /// that leaves it unanswered (`Pty::leave_keyboard_probe_unanswered`).
 pub const PTY_DEADLINE: Duration = Duration::from_secs(20);
-/// A pseudo-terminal never answers a cursor-position query, and the plain
-/// REPL sends three before each prompt reads a key (its own row resync,
-/// then reedline's anchor and drift checks), each waiting out crossterm's
-/// 2 s. The first prompt also pays the background-colour probe, so it
-/// lands about 12 s after spawn on a loaded host, and the next prompt
-/// 6 s after a command's output. Keys typed in that gap meet a cooked
-/// terminal, which turns their Enter into a line feed that reedline
-/// takes as a newline in the buffer, so a test types only once the
-/// prompt is drawn (see [`wait_for_repl_prompt`]).
-pub const REPL_PROMPT_DEADLINE: Duration = Duration::from_secs(45);
+/// The plain REPL sends three cursor-position queries before each prompt
+/// reads a key (its own row resync, then reedline's anchor and drift
+/// checks). [`Pty`] answers them, and [`base_env`] pins the theme so the
+/// background-colour probe never runs, so a prompt waits on nothing the
+/// terminal owes it. Keys typed before it is drawn still meet a cooked
+/// terminal, which turns their Enter into a line feed that reedline takes
+/// as a newline in the buffer, so a test types only once the prompt is
+/// drawn (see [`wait_for_repl_prompt`]).
+pub const REPL_PROMPT_DEADLINE: Duration = PTY_DEADLINE;
 /// Hotkeys on a modal count only once both the last keystroke and the
 /// modal's appearance are at least the hotkey gate old. Every spawn of a
 /// debug binary runs with the gate shortened to [`TEST_HOTKEY_IDLE_MS`],
@@ -53,6 +52,10 @@ pub const FULL_HOTKEY_GAP: Duration = Duration::from_millis(1200);
 /// roster; not a settled row's duration), so a test can read minutes
 /// without waiting one out.
 pub const ELAPSED_OFFSET_ENV: &str = "COYOTE_TUI_ELAPSED_OFFSET_SECS";
+/// A debug binary's hook shortening, in milliseconds, how long a cancelled
+/// job may take to exit after each signal before the next one; the
+/// product waits five seconds.
+pub const JOB_KILL_GRACE_ENV: &str = "COYOTE_JOB_KILL_GRACE_MS";
 
 pub struct TempDirGuard(pub PathBuf);
 
@@ -167,9 +170,11 @@ pub fn wait_wrapper_with_stdout_to(path: &Path) -> String {
 /// A job-control wrapper that behaves like the user's shell: the binary
 /// runs as the foreground job in its own process group; when it stops the
 /// wrapper regains the terminal, says so, reports the tty flags it sees,
-/// and after a moment resumes the job with `fg` as a user would. (`fg`
-/// must keep its own stdout: redirecting it stops bash handing the tty
-/// over.) A non-interactive bash 3.2 (macOS's `/bin/bash`) never sees its
+/// and resumes the job with `fg` as a user would once the test calls
+/// [`open_resume_gate`], or after 20 s so a test that never does still
+/// ends. The gate stays open, so later stops resume at once. (`fg` must
+/// keep its own stdout: redirecting it stops bash handing the tty over.)
+/// A non-interactive bash 3.2 (macOS's `/bin/bash`) never sees its
 /// foreground job stop and waits on it for good, so under bash 3 the
 /// wrapper first re-runs itself as an interactive shell.
 pub const JOB_CONTROL_WRAPPER: &str = "if [ \"${BASH_VERSINFO[0]}\" -lt 4 ] && [ -z \"${_JOB_CONTROL_SHELL:-}\" ]; then \
@@ -177,7 +182,23 @@ pub const JOB_CONTROL_WRAPPER: &str = "if [ \"${BASH_VERSINFO[0]}\" -lt 4 ] && [
      set -m; '{coyote}'{args} <{stdin}; rc=$?; \
      while [ -n \"$(jobs -s)\" ]; do echo; echo job-stopped; \
      echo \"stopped-tty-flags: $(stty -a </dev/tty | tr -s '\\n\\t' '  ')\"; echo stopped-probe-done; \
-     sleep 1; fg %1; rc=$?; done; {report}";
+     n=0; while [ ! -e \"$JOB_CONTROL_RESUME_GATE\" ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; \
+     fg %1; rc=$?; done; {report}";
+
+/// The variable naming the file whose existence lets
+/// [`JOB_CONTROL_WRAPPER`] resume a stopped job.
+const RESUME_GATE_ENV: &str = "JOB_CONTROL_RESUME_GATE";
+
+fn resume_gate(dir: &Path) -> PathBuf {
+    dir.join("job-control-resume-gate")
+}
+
+/// Lets [`JOB_CONTROL_WRAPPER`] under `dir` run `fg` on a stopped job.
+/// A test that acts while the job is stopped opens it after acting; any
+/// other test opens it right after the spawn.
+pub fn open_resume_gate(dir: &Path) {
+    fs::write(resume_gate(dir), b"").unwrap();
+}
 
 /// The build's own binary; every spawn goes through [`spawn_binary_under`]
 /// (on a pty) or [`ttyless_command`] (with no terminal at all).
@@ -198,15 +219,15 @@ pub fn spawn_repl_under(dir: &Path, extra_env: &[(&str, &str)], wrapper: &str, s
 }
 
 /// Waits for the plain REPL to draw `prompt` at or after raw offset
-/// `since`, then settles so reedline is reading keys in raw mode, and
-/// returns the raw offset after the settle. `since` must be no later than
-/// the start of the output that precedes the prompt, or a prompt read in
-/// the same chunk as that output is skipped; it must also be past the echo
-/// of the typed line, which repaints the prompt text with every key.
+/// `since`, then lets the output go quiet so reedline is reading keys in
+/// raw mode, and returns the raw offset after that. `since` must be no
+/// later than the start of the output that precedes the prompt, or a
+/// prompt read in the same chunk as that output is skipped; it must also be
+/// past the echo of the typed line, which repaints the prompt with every key.
 pub fn wait_for_repl_prompt(pty: &mut Pty, prompt: &str, since: usize) -> usize {
     pty.wait_for_after(prompt, since, REPL_PROMPT_DEADLINE)
         .unwrap_or_else(|err| panic!("the REPL prompt {prompt:?} was not drawn: {err}"));
-    pty.read_for(Duration::from_millis(300));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(300));
     pty.raw().len()
 }
 
@@ -224,6 +245,35 @@ pub fn spawn_binary_under(
     stdin: &str,
     args: &str,
 ) -> Pty {
+    Pty::spawn(binary_command_under(
+        binary, dir, extra_env, wrapper, stdin, args,
+    ))
+    .unwrap()
+}
+
+/// [`spawn_with_args`] without [`THEME_ENV`], for a test of the binary's
+/// own theme detection; `extra_env` may still set the variable.
+pub fn spawn_with_args_detecting_theme(
+    dir: &Path,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> Pty {
+    let args: String = args.iter().map(|arg| format!(" {arg}")).collect();
+    let mut cmd = binary_command_under(built_binary(), dir, &[], WAIT_WRAPPER, "/dev/tty", &args);
+    cmd.env_remove(THEME_ENV.0);
+    assert_env_stays_under_dir(extra_env);
+    cmd.envs(extra_env.iter().copied());
+    Pty::spawn(cmd).unwrap()
+}
+
+fn binary_command_under(
+    binary: &Path,
+    dir: &Path,
+    extra_env: &[(&str, &str)],
+    wrapper: &str,
+    stdin: &str,
+    args: &str,
+) -> Command {
     let mut cmd = Command::new("bash");
     cmd.arg("-c").arg(
         wrapper
@@ -233,9 +283,10 @@ pub fn spawn_binary_under(
             .replace("{report}", TTY_REPORT),
     );
     base_env(&mut cmd, dir);
+    cmd.env(RESUME_GATE_ENV, resume_gate(dir));
     assert_env_stays_under_dir(extra_env);
     cmd.envs(extra_env.iter().copied());
-    Pty::spawn(cmd).unwrap()
+    cmd
 }
 
 /// `extra_env` may add to the shared environment but never move the
@@ -253,10 +304,16 @@ fn assert_env_stays_under_dir(extra_env: &[(&str, &str)]) {
     );
 }
 
+/// The theme variable [`base_env`] sets. With highlighting on and no theme
+/// configured, the binary otherwise asks the terminal for its background
+/// colour and waits out a reply the pty never sends; a test of that
+/// detection removes it.
+pub const THEME_ENV: (&str, &str) = ("COYOTE_THEME", "dark");
+
 /// The environment every spawn of the binary shares: working dir, config
 /// and cache dirs and `HOME` all under `dir`, the fixture bin first on
-/// `PATH`, the hotkey gate shortened, and no inherited `COYOTE_*` or color
-/// variables.
+/// `PATH`, the hotkey gate shortened, the theme pinned by [`THEME_ENV`],
+/// and no other inherited `COYOTE_*` or color variables.
 pub fn base_env(cmd: &mut Command, dir: &Path) {
     let fixture_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
     let path = env::join_paths(
@@ -273,6 +330,7 @@ pub fn base_env(cmd: &mut Command, dir: &Path) {
         .env("COYOTE_CACHE_DIR", dir.join("cache"))
         .env("HOME", dir.join("home"))
         .env(HOTKEY_IDLE_ENV, TEST_HOTKEY_IDLE_MS)
+        .env(THEME_ENV.0, THEME_ENV.1)
         .env("TERM", "xterm-256color")
         .env("PATH", path)
         .env_remove("IS_SANDBOX")
@@ -299,12 +357,14 @@ pub fn ttyless_command(binary: &Path, dir: &Path) -> Command {
 /// returning how it exited: for a run whose only job is its side effect
 /// (seeding the built-in assets before a file walk).
 pub fn run_ttyless_status(binary: &Path, dir: &Path, args: &[&str]) -> ExitStatus {
-    ttyless_command(binary, dir)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
+    spawn_child(
+        ttyless_command(binary, dir)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .and_then(|mut child| child.wait())
+    .unwrap()
 }
 
 /// [`run_ttyless_binary`] returning the exit status itself, for a check
@@ -366,7 +426,7 @@ fn run_ttyless_until_exit(
         .envs(extra_env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+    let mut child = spawn_child(&mut cmd).unwrap();
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
     let deadline = std::time::Instant::now() + PTY_DEADLINE;
@@ -591,7 +651,8 @@ pub fn wait_for_re_entry(pty: &mut Pty, from: usize) -> usize {
         .expect("bracketed paste was not re-enabled on re-entry");
     // Raw mode is re-applied a few syscalls after the mode sequences are
     // written; keys sent inside that window are still cooked (echoed,
-    // CR->NL). A person cannot type that fast, so settle first.
+    // CR->NL). That writes nothing, so a quiet spell cannot show it is
+    // done; a person cannot type that fast, so wait the window out.
     pty.read_for(Duration::from_millis(300));
     re_entered
 }
@@ -600,23 +661,21 @@ pub fn wait_for_re_entry(pty: &mut Pty, from: usize) -> usize {
 /// waiting for something else to change: the hint, the model and the
 /// session tokens.
 pub fn assert_repainted_after(pty: &mut Pty, re_entered: usize, what: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let repainted = strip_ansi(&String::from_utf8_lossy(&pty.raw()[re_entered..]));
-        let missing: Vec<&str> = ["Type a prompt", "dryrun:dry-model", "no session"]
-            .into_iter()
-            .filter(|token| !repainted.contains(token))
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "after {what} the screen was not repainted; still missing {missing:?}. \
-             Printable bytes since re-entry: {repainted:?}"
-        );
-        pty.read_for(Duration::from_millis(200));
-    }
+    const CHROME: [&str; 3] = ["Type a prompt", "dryrun:dry-model", "no session"];
+    pty.read_until(re_entered, Duration::from_secs(5), |raw| {
+        let repainted = stripped(raw);
+        CHROME.iter().all(|token| repainted.contains(token))
+    });
+    let repainted = since(pty, re_entered);
+    let missing: Vec<&str> = CHROME
+        .into_iter()
+        .filter(|token| !repainted.contains(token))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "after {what} the screen was not repainted; still missing {missing:?}. \
+         Printable bytes since re-entry: {repainted:?}"
+    );
 }
 
 pub fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -787,7 +846,7 @@ pub fn open_and_dirty_a_session(pty: &mut Pty) {
     pty.send(b".session\r").unwrap();
     pty.wait_for("temp", PTY_DEADLINE).unwrap();
     pty.send(b".set skills_enabled false\r").unwrap();
-    pty.read_for(Duration::from_millis(800));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
 }
 
 /// The dry-run config with its only client pointed at `fake` instead, so a
@@ -843,17 +902,24 @@ pub fn write_tool(dir: &Path, file: &str, body: &str) {
     fs::write(tools.join(file), body).unwrap();
 }
 
-/// Pumps the pty until `path` exists, so the child's output never backs up
-/// while the test waits on a side effect.
+/// Pumps the pty until `path` exists and is not empty, so the child's
+/// output never backs up while the test waits on a side effect. A shell
+/// `>` creates the file before it writes, so an existing but empty file
+/// may be a write still under way; fixture markers write a word for this.
+/// A fixture whose file the test reads back (an answer it recorded)
+/// writes `<path>.part` and renames it to `path`, so the file appears
+/// whole and a read right after this returns never sees half a value.
 pub fn wait_for_file(pty: &mut Pty, path: &Path, what: &str) {
+    let written = || fs::metadata(path).is_ok_and(|meta| meta.len() > 0);
     let deadline = std::time::Instant::now() + PTY_DEADLINE;
-    while !path.exists() {
-        let text = pty.read_for(Duration::from_millis(100));
+    while !written() {
         assert!(
             std::time::Instant::now() < deadline,
-            "{what} ({}) never appeared:\n{text}",
-            path.display()
+            "{what} ({}) never appeared with content:\n{text}",
+            path.display(),
+            text = pty.transcript()
         );
+        pty.read_until(pty.raw().len(), Duration::from_millis(100), |_| written());
     }
 }
 
@@ -861,19 +927,13 @@ pub fn wait_for_file(pty: &mut Pty, path: &Path, what: &str) {
 /// squeezed out (a rendered markdown cell may wrap it), returning the
 /// transcript.
 pub fn wait_for_squeezed(pty: &mut Pty, marker: &str, what: &str) -> String {
-    let deadline = std::time::Instant::now() + PTY_DEADLINE;
-    let wanted: String = marker.chars().filter(|c| !c.is_whitespace()).collect();
-    loop {
-        let text = pty.read_for(Duration::from_millis(200));
-        let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        if squeezed.contains(&wanted) {
-            return text;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{what} never appeared:\n{text}"
-        );
-    }
+    let wanted = squeezed(marker);
+    let shown = pty.read_until(0, PTY_DEADLINE, |raw| {
+        squeezed(&stripped(raw)).contains(&wanted)
+    });
+    let text = pty.transcript();
+    assert!(shown, "{what} never appeared:\n{text}");
+    text
 }
 
 /// A confirm tool that also records the answer it got at `out`, so a
@@ -893,7 +953,8 @@ pub const RECORDING_CONFIRM_TOOL: &str = "#!/usr/bin/env bash\n\
     \x20   local out v\n\
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
     \x20   v=\"$(confirm \"Really do it? q9d-q\")\"\n\
-    \x20   printf '%s' \"${v:-cancelled}\" > \"$out\"\n\
+    \x20   printf '%s' \"${v:-cancelled}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture confirm: ${v:-cancelled} q9d-r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -1017,11 +1078,13 @@ pub fn painted_after(
     let deadline = Instant::now() + PTY_DEADLINE;
     let mut next_repaint = Instant::now() + STREAM_REPAINT_AFTER;
     loop {
-        pty.read_for(Duration::from_millis(200));
-        let stream = since(pty, from);
-        if shows(&stream) {
-            return Ok(stream);
+        let window = next_repaint
+            .min(deadline)
+            .saturating_duration_since(Instant::now());
+        if pty.read_until(from, window, |raw| shows(&stripped(raw))) {
+            return Ok(since(pty, from));
         }
+        let stream = since(pty, from);
         if Instant::now() >= next_repaint {
             let frame = repainted_in_place(pty);
             if shows(&frame) {
@@ -1046,23 +1109,18 @@ pub fn wait_for_painted_after(pty: &mut Pty, needle: &str, from: usize, what: &s
 }
 
 /// Esc on the modal, then a repaint forced by a resize so the frame can
-/// be checked for the modal's legend being gone. The size alternates
-/// between two values from call to call: a resize to the size the pty
+/// be checked for the modal's legend being gone. The height flips between
+/// two values from whatever it is now: a resize to the size the pty
 /// already has is a no-op, and then no repaint follows.
 pub fn esc_cancels_the_modal(pty: &mut Pty, command: &str) {
-    static TOGGLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pty.read_for(HOTKEY_GAP);
     let pressed_at = pty.raw().len();
     pty.send(b"\x1b").unwrap();
-    pty.read_for(Duration::from_millis(800));
-    let rows = if TOGGLE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed) {
-        60
-    } else {
-        59
-    };
-    let resized_at = pty.raw().len();
-    pty.resize(rows, 110).unwrap();
-    read_repaint(pty, resized_at, Duration::from_millis(800));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
+    let rows = if pty.rows().unwrap() == 59 { 60 } else { 59 };
+    let resized_at = read_repaint(pty, Duration::from_millis(800), |pty| {
+        pty.resize(rows, 110).unwrap();
+    });
     let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[pressed_at..]));
     assert!(
         pty.raw().len() > resized_at,
@@ -1086,21 +1144,17 @@ pub fn open_session_after_a_turn(dir: &Path, name: &str) -> (Pty, FakeLlm) {
     pty.wait_for("no session", PTY_DEADLINE).unwrap();
     pty.send(b"first question xk3\r").unwrap();
     wait_for_squeezed(&mut pty, "fixture first reply xk3", "the first reply");
-    pty.read_for(Duration::from_millis(500));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
     let asked_at = pty.raw().len();
     pty.send(format!(".session {name}\r").as_bytes()).unwrap();
-    let deadline = std::time::Instant::now() + PTY_DEADLINE;
-    loop {
-        pty.read_for(Duration::from_millis(200));
-        let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[asked_at..]));
-        if squeezed(&since).contains("incorporatesthelastquestionandanswer") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "`.session` after a turn did not ask about the last exchange within {PTY_DEADLINE:?}:\n{since}"
-        );
-    }
+    let asked = pty.read_until(asked_at, PTY_DEADLINE, |raw| {
+        squeezed(&stripped(raw)).contains("incorporatesthelastquestionandanswer")
+    });
+    assert!(
+        asked,
+        "`.session` after a turn did not ask about the last exchange within {PTY_DEADLINE:?}:\n{}",
+        since(&pty, asked_at)
+    );
     pty.read_for(HOTKEY_GAP);
     (pty, fake)
 }
@@ -1112,11 +1166,12 @@ pub fn open_session_after_a_turn(dir: &Path, name: &str) -> (Pty, FakeLlm) {
 /// skips the cells the old footer shared, and the whole table then fits.)
 pub fn answer_and_expect_session(mut pty: Pty, key: &[u8], name: &str, empty: bool) {
     pty.send(key).unwrap();
-    pty.read_for(Duration::from_millis(800));
-    let grown_at = pty.raw().len();
-    pty.resize(120, 120).unwrap();
-    read_repaint(&mut pty, grown_at, Duration::from_millis(800));
-    let grown = strip_ansi(&String::from_utf8_lossy(&pty.raw()[grown_at..]));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
+    // The quiet read can end before the answer is handled, and a frame
+    // painted then still shows the old footer: repaint until one names the
+    // session, and let the assert below show the last frame if none does.
+    let grown_at = repaint_until(&mut pty, 120, 120, |frame| squeezed(frame).contains(name));
+    let grown = since(&pty, grown_at);
     assert!(
         squeezed(&grown).contains(name),
         "the footer does not name `{name}` after answering the modal with {key:?}:\n{grown}"
@@ -1125,7 +1180,7 @@ pub fn answer_and_expect_session(mut pty: Pty, key: &[u8], name: &str, empty: bo
     pty.send(b".info session\r").unwrap();
     pty.wait_for_after("total_tokens", info_at, PTY_DEADLINE)
         .expect("`.info session` never rendered after the modal was answered");
-    pty.read_for(Duration::from_millis(800));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
     let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[info_at..]));
     assert_eq!(
         squeezed(&since).contains("total_tokens0"),
@@ -1250,26 +1305,28 @@ pub fn recording_editor(dir: &Path, launched: &Path) -> String {
 /// shut out so signing, hook paths or a default branch name cannot leak
 /// into the fixture repo.
 pub fn git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "user.email=tests@example.invalid",
-            "-c",
-            "user.name=tests",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .status()
-        .unwrap();
+    let status = spawn_child(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.email=tests@example.invalid",
+                "-c",
+                "user.name=tests",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null()),
+    )
+    .and_then(|mut child| child.wait())
+    .unwrap();
     assert!(
         status.success(),
         "git {args:?} failed in {}",
@@ -1352,10 +1409,10 @@ pub fn assert_ui_alive_then_quit(pty: &mut Pty, after: &str) -> String {
 /// resize; the painter only repaints changed cells, so a frame read
 /// straight after a key may be a partial diff.
 pub fn repainted_frame(pty: &mut Pty, rows: u16, cols: u16) -> String {
-    pty.read_for(Duration::from_millis(500));
-    let from = pty.raw().len();
-    pty.resize(rows, cols).unwrap();
-    read_repaint(pty, from, Duration::from_millis(800));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+    let from = read_repaint(pty, Duration::from_millis(800), |pty| {
+        pty.resize(rows, cols).unwrap();
+    });
     strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..]))
 }
 
@@ -1364,19 +1421,44 @@ pub fn repainted_frame(pty: &mut Pty, rows: u16, cols: u16) -> String {
 /// window, which would otherwise read an empty frame.
 pub const REPAINT_START_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Reads until the child writes anything past `from`, or until
-/// [`REPAINT_START_DEADLINE`] lapses, then for `settle`, so a repaint that
-/// starts late is still read whole.
-pub fn read_repaint(pty: &mut Pty, from: usize, settle: Duration) {
-    let deadline = Instant::now() + REPAINT_START_DEADLINE;
-    while pty.raw().len() == from && Instant::now() < deadline {
-        pty.read_for(Duration::from_millis(50));
-    }
-    pty.read_for(settle);
+/// How long the UI must write nothing before a settle takes it as done
+/// with the last key or command: well past the gap between two writes of
+/// one repaint, and longer than the throbber's 100 ms tick.
+pub const SETTLE_QUIET: Duration = Duration::from_millis(150);
+
+/// A full clear: Ctrl+L writes it just before the frame it schedules, and
+/// a resize inside the frame it paints.
+const CLEAR: &[u8] = b"\x1b[2J";
+/// The end of a synchronized-update frame; the UI paints every frame as
+/// one.
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+/// Whether `raw` holds a whole full repaint: a clear, then the end of the
+/// frame painted with it. Every frame after a clear paints every cell.
+fn holds_full_repaint(raw: &[u8]) -> bool {
+    find(raw, CLEAR, 0).is_some_and(|clear| find(raw, SYNC_END, clear).is_some())
 }
 
-/// How long [`ctrl_l_frame`] drains a UI that never goes quiet, such as
-/// one with a throbber, before it sends Ctrl+L anyway.
+/// Drains output already in flight, then runs `ask` (a resize or Ctrl+L)
+/// and reads until the child writes anything after it, or until
+/// [`REPAINT_START_DEADLINE`] lapses, then until the full repaint it asked
+/// for is whole, for at most `settle`: a repaint that starts late is still
+/// read whole, and one drawn some other way is read for the whole of
+/// `settle`. Returns the raw offset taken just before `ask`.
+pub fn read_repaint(pty: &mut Pty, settle: Duration, ask: impl FnOnce(&mut Pty)) -> usize {
+    // Drained until 20 ms bring nothing, so a clear still in flight from an
+    // earlier repaint lands before `from` and is not taken for this one.
+    pty.drain(Duration::from_millis(20), DRAIN_QUIET_CAP);
+    let from = pty.raw().len();
+    ask(pty);
+    pty.read_until(from, REPAINT_START_DEADLINE, |raw| !raw.is_empty());
+    pty.read_until(from, settle, holds_full_repaint);
+    from
+}
+
+/// How long [`ctrl_l_frame`] and [`read_repaint`] drain a UI that never
+/// goes quiet, such as one streaming a reply, before they ask for the
+/// repaint anyway.
 const DRAIN_QUIET_CAP: Duration = Duration::from_secs(2);
 
 /// Sends Ctrl+L and reads until the full repaint it asks for is written:
@@ -1390,33 +1472,16 @@ const DRAIN_QUIET_CAP: Duration = Duration::from_secs(2);
 /// diff frames after the result, or pass a frame it painted before the
 /// clear for the repaint.
 pub fn ctrl_l_frame(pty: &mut Pty) -> String {
-    const CLEAR: &[u8] = b"\x1b[2J";
-    const SYNC_END: &[u8] = b"\x1b[?2026l";
-    // Drained until a slice brings nothing, so a clear still in flight from
-    // an earlier repaint lands before `at` and is not taken for this one.
-    let drain_deadline = Instant::now() + DRAIN_QUIET_CAP;
-    let drain_capped = loop {
-        let before = pty.raw().len();
-        pty.read_for(Duration::from_millis(20));
-        if pty.raw().len() == before {
-            break false;
-        }
-        if Instant::now() >= drain_deadline {
-            break true;
-        }
-    };
+    // Drained until 20 ms bring nothing, so a clear still in flight from an
+    // earlier repaint lands before `at` and is not taken for this one.
+    let drain_capped = !pty.drain(Duration::from_millis(20), DRAIN_QUIET_CAP);
     let at = pty.raw().len();
     pty.send(b"\x0c").unwrap();
-    let frame_deadline = Instant::now() + PTY_DEADLINE;
-    loop {
-        let raw = pty.raw();
-        let frame =
-            find(raw, CLEAR, at).and_then(|clear| Some((clear, find(raw, SYNC_END, clear)?)));
-        if let Some((clear, end)) = frame {
-            return String::from_utf8_lossy(&raw[clear..end + SYNC_END.len()]).into_owned();
-        }
-        assert!(
-            Instant::now() < frame_deadline,
+    pty.read_until(at, PTY_DEADLINE, holds_full_repaint);
+    let raw = pty.raw();
+    let frame = find(raw, CLEAR, at).and_then(|clear| Some((clear, find(raw, SYNC_END, clear)?)));
+    let Some((clear, end)) = frame else {
+        panic!(
             "Ctrl+L painted no closed frame within {PTY_DEADLINE:?} (the drain before it \
              {} its {DRAIN_QUIET_CAP:?} cap); read since it:\n{:?}",
             if drain_capped {
@@ -1426,8 +1491,8 @@ pub fn ctrl_l_frame(pty: &mut Pty) -> String {
             },
             String::from_utf8_lossy(&raw[at..])
         );
-        pty.read_for(Duration::from_millis(20));
-    }
+    };
+    String::from_utf8_lossy(&raw[clear..end + SYNC_END.len()]).into_owned()
 }
 
 /// How long [`painted_after`] reads the stream alone before it also reads
@@ -1446,13 +1511,12 @@ pub fn repainted_in_place(pty: &mut Pty) -> String {
 /// starts after instead of the frame.
 pub fn repaint_in_place(pty: &mut Pty) -> usize {
     let (rows, cols) = pty.size().unwrap();
-    let grown = pty.raw().len();
-    pty.resize(rows + 1, cols).unwrap();
-    read_repaint(pty, grown, Duration::from_millis(300));
-    let from = pty.raw().len();
-    pty.resize(rows, cols).unwrap();
-    read_repaint(pty, from, Duration::from_millis(800));
-    from
+    read_repaint(pty, Duration::from_millis(300), |pty| {
+        pty.resize(rows + 1, cols).unwrap();
+    });
+    read_repaint(pty, Duration::from_millis(800), |pty| {
+        pty.resize(rows, cols).unwrap();
+    })
 }
 
 /// A full repaint at 100 columns: the height flips between 30 and 32 rows
@@ -1553,13 +1617,18 @@ pub fn alive(pid: i32) -> bool {
 /// Whether `pid` is still a `sleep`; a recorded pid that has exited may
 /// since belong to some other process.
 pub fn still_sleeping(pid: i32) -> bool {
-    Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .is_ok_and(|out| {
-            let comm = String::from_utf8_lossy(&out.stdout);
-            Path::new(comm.trim()).file_name() == Some("sleep".as_ref())
-        })
+    spawn_child(
+        Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .and_then(process::Child::wait_with_output)
+    .is_ok_and(|out| {
+        let comm = String::from_utf8_lossy(&out.stdout);
+        Path::new(comm.trim()).file_name() == Some("sleep".as_ref())
+    })
 }
 
 /// Kills the recorded sleepers when the test ends, so a failed assertion
@@ -1602,8 +1671,9 @@ pub fn open_the_init_rag_modal(dir: &Path, name: &str) -> (Pty, usize) {
     let mut pty = spawn_tui(dir, &[]);
 
     pty.wait_for("no session", PTY_DEADLINE).unwrap();
-    pty.resize(40, 120).unwrap();
-    pty.read_for(Duration::from_millis(300));
+    read_repaint(&mut pty, Duration::from_millis(300), |pty| {
+        pty.resize(40, 120).unwrap();
+    });
     let before = pty.raw().len();
     let command = format!(".agent {name}");
     pty.send(format!("{command}\r").as_bytes()).unwrap();
@@ -1715,7 +1785,7 @@ pub const SLEEP_TOOL: &str = "#!/usr/bin/env bash\n\
     main() {\n\
     \x20   local marker\n\
     \x20   marker=\"$(jq -r '.marker' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"${marker}-started\"\n\
+    \x20   echo started > \"${marker}-started\"\n\
     \x20   for _ in $(seq 1 160); do\n\
     \x20       [ -e \"${marker}-release\" ] && break\n\
     \x20       sleep 0.05\n\
@@ -1731,9 +1801,12 @@ pub fn sleep_call(marker: &Path) -> Reply {
 }
 
 pub fn since(pty: &Pty, from: usize) -> String {
-    strip_ansi(&String::from_utf8_lossy(
-        &pty.raw()[from.min(pty.raw().len())..],
-    ))
+    stripped(&pty.raw()[from.min(pty.raw().len())..])
+}
+
+/// The printable text of raw terminal output.
+pub fn stripped(raw: &[u8]) -> String {
+    strip_ansi(&String::from_utf8_lossy(raw))
 }
 
 /// Forces a full repaint by resizing and returns the raw offset it starts
@@ -1744,15 +1817,13 @@ pub fn repaint(pty: &mut Pty, rows: u16, cols: u16) -> usize {
     if pty.size().is_ok_and(|size| size == (rows, cols)) {
         return repaint_in_place(pty);
     }
-    let at = pty.raw().len();
-    pty.resize(rows, cols).unwrap();
-    read_repaint(pty, at, REPAINT_SETTLE);
-    at
+    read_repaint(pty, REPAINT_SETTLE, |pty| pty.resize(rows, cols).unwrap())
 }
 
 /// [`repaint`] and the stripped frame it painted. Unlike
-/// [`repainted_frame`] nothing is read before the resize, and the frame
-/// is read for [`REPAINT_SETTLE`] once it starts.
+/// [`repainted_frame`] no settle is read before the resize, only output
+/// already in flight, and the frame is read for at most
+/// [`REPAINT_SETTLE`] once it starts.
 pub fn repainted_frame_after_resize(pty: &mut Pty, rows: u16, cols: u16) -> String {
     let at = repaint(pty, rows, cols);
     since(pty, at)
@@ -1763,6 +1834,8 @@ pub fn repainted_frame_after_resize(pty: &mut Pty, rows: u16, cols: u16) -> Stri
 /// returns the raw offset the last frame starts after. One repaint can
 /// come back short on a loaded runner, and a resize to the size the pty
 /// already has paints nothing, so a single read is not a frame.
+/// It never asserts `shows`: the caller checks the frame past the offset.
+#[must_use]
 pub fn repaint_until(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> usize {
     let deadline = Instant::now() + PTY_DEADLINE;
     let mut at = repaint(pty, rows, cols);
@@ -1774,6 +1847,7 @@ pub fn repaint_until(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -
 
 /// [`repaint_until`] for a frame holding every one of `markers`, whitespace
 /// squeezed out on both sides.
+#[must_use]
 pub fn repaint_showing(pty: &mut Pty, rows: u16, cols: u16, markers: &[&str]) -> usize {
     repaint_until(pty, rows, cols, |frame| {
         let flat = squeezed(frame);
@@ -1910,19 +1984,17 @@ pub fn next_frame(pty: &mut Pty, toggle: &mut bool) -> String {
 }
 
 pub fn wait_for_squeezed_after(pty: &mut Pty, marker: &str, from: usize, what: &str) -> String {
-    let deadline = std::time::Instant::now() + PTY_DEADLINE;
     let wanted = squeezed(marker);
-    loop {
-        let last_read = pty.read_for(Duration::from_millis(200));
-        let text = since(pty, from);
-        if squeezed(&text).contains(&wanted) {
-            return text;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{what}: {marker:?} never appeared on screen; searched since offset {from}:\n{text}\nlast read:\n{last_read}"
-        );
-    }
+    let shown = pty.read_until(from, PTY_DEADLINE, |raw| {
+        squeezed(&stripped(raw)).contains(&wanted)
+    });
+    let text = since(pty, from);
+    assert!(
+        shown,
+        "{what}: {marker:?} never appeared on screen; searched since offset {from}:\n{text}\nlast read:\n{}",
+        pty.transcript()
+    );
+    text
 }
 
 /// Repaints with Ctrl+L until the `pending:` strip is gone (a queued line
@@ -1930,7 +2002,6 @@ pub fn wait_for_squeezed_after(pty: &mut Pty, marker: &str, from: usize, what: &
 pub fn wait_until_no_pending(pty: &mut Pty) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
-        pty.read_for(Duration::from_millis(300));
         let repainted = strip_ansi(&ctrl_l_frame(pty));
         if !repainted.contains("pending:") {
             return;
@@ -1938,6 +2009,23 @@ pub fn wait_until_no_pending(pty: &mut Pty) {
         assert!(
             std::time::Instant::now() < deadline,
             "the queue strip outlived the turn:\n{repainted}"
+        );
+        pty.read_for(Duration::from_millis(300));
+    }
+}
+
+/// Repaints in place until no turn is running (the status row's `Esc to
+/// interrupt` is gone), panicking with `what` at [`PTY_DEADLINE`].
+pub fn wait_until_no_turn_runs(pty: &mut Pty, what: &str) {
+    let deadline = Instant::now() + PTY_DEADLINE;
+    loop {
+        let frame = repainted_in_place(pty);
+        if !frame.contains("Esc to interrupt") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a turn was still running {PTY_DEADLINE:?} after {what}:\n{frame}"
         );
     }
 }
@@ -1960,16 +2048,23 @@ pub fn wait_until_idle(pty: &mut Pty, what: &str) {
     }
 }
 
-/// Quit from a composer that may hold a draft: Ctrl+C clears a draft (or
-/// quits an idle empty composer); Ctrl+D follows if still up.
+/// Quit from a composer that may hold a draft of any number of lines, or
+/// sit under an overlay: [`clear_any_draft`] sends Ctrl+C, which drops the
+/// whole draft and closes what it opened, only when a repainted frame
+/// lacks the placeholder, so it never meets the idle empty composer it
+/// would quit. The Ctrl+D after it, in a write of its own, meets an empty
+/// composer and quits, unless a band left the placeholder in view: the
+/// band takes that Ctrl+D as close, and a second one quits. Only that
+/// case waits out the gap.
 pub fn quit_clearing_any_draft(pty: &mut Pty) -> String {
+    clear_any_draft(pty);
     let pressed_at = pty.raw().len();
-    pty.send(CTRL_C).unwrap();
+    pty.send(CTRL_D).unwrap();
     if pty
         .wait_for_after("tty-probe-done", pressed_at, FULL_HOTKEY_GAP)
         .is_err()
     {
-        pty.send(CTRL_D).unwrap();
+        let _ = pty.send(CTRL_D);
     }
     let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
     assert_eq!(exit_code(&transcript), 0, "{transcript}");
@@ -1987,22 +2082,24 @@ pub fn quit_and_check(pty: &mut Pty) -> String {
 /// dirty: the draft is cleared, and a save question is answered no.
 pub fn quit_declining_save(pty: &mut Pty) -> String {
     clear_any_draft(pty);
+    let mut from = pty.raw().len();
     pty.send(CTRL_D).unwrap();
     let deadline = std::time::Instant::now() + PTY_DEADLINE;
     loop {
-        let text = pty.read_for(Duration::from_millis(300));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let moved = pty.read_until(from, remaining, |raw| {
+            let text = stripped(raw);
+            text.contains("tty-probe-done") || text.contains("Save session?")
+        });
+        let text = pty.transcript();
         if text.contains("tty-probe-done") {
             assert_eq!(exit_code(&text), 0, "{text}");
             return text;
         }
-        if text.contains("Save session?") {
-            pty.read_for(HOTKEY_GAP);
-            pty.send(b"n").unwrap();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the session did not end:\n{text}"
-        );
+        assert!(moved, "the session did not end:\n{text}");
+        pty.read_for(HOTKEY_GAP);
+        from = pty.raw().len();
+        pty.send(b"n").unwrap();
     }
 }
 
@@ -2039,14 +2136,14 @@ pub fn shows_placeholder(flat: &str) -> bool {
 
 /// Clears a prefilled draft without risking the idle-empty Ctrl+C quit.
 /// The frame is read after a real resize (a width the tests never park
-/// on, alternating so two calls in a row both repaint).
+/// on, flipped from the pty's current width so two calls in a row both
+/// repaint).
 pub fn clear_any_draft(pty: &mut Pty) {
-    static TOGGLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let odd = TOGGLE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-    let frame = repainted_frame_after_resize(pty, 60, if odd { 98 } else { 99 });
+    let cols = if pty.size().unwrap().1 == 98 { 99 } else { 98 };
+    let frame = repainted_frame_after_resize(pty, 60, cols);
     if !shows_placeholder(&squeezed(&frame)) {
         pty.send(CTRL_C).unwrap();
-        pty.read_for(Duration::from_millis(500));
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
     }
 }
 
@@ -2080,33 +2177,87 @@ pub fn picker_frame(pty: &mut Pty, picker_at: usize, cols: u16) -> String {
 }
 
 /// Runs a dry-run exchange and waits for its user cell, led by the bar.
+/// Returns once the turn has ended, so an idle-only key works next.
 /// Every caller runs coloured, so a user cell drawn with the `NO_COLOR`
 /// `> ` gutter is a regression and times out here.
 pub fn dry_run_exchange(pty: &mut Pty, prompt: &str) {
     let at = pty.raw().len();
     pty.send(format!("{prompt}\r").as_bytes()).unwrap();
     let cell = squeezed(&format!("\u{258E} {prompt}"));
-    let deadline = std::time::Instant::now() + PTY_DEADLINE;
+    let shown = pty.read_until(at, PTY_DEADLINE, |raw| {
+        squeezed(&stripped(raw)).contains(&cell)
+    });
+    assert!(
+        shown,
+        "the exchange's user cell for {prompt:?} never appeared:\n{}",
+        squeezed(&since(pty, at))
+    );
+    wait_until_no_turn_runs(pty, &format!("the exchange {prompt:?}"));
+}
+
+/// Submits `prompt` to the dry-run model and returns once its turn has
+/// ended. First Enter must be seen handled: the stream since the send
+/// shows the user cell or the status row's `Esc to interrupt`. Nothing is
+/// resized for [`KEY_RESEND_AFTER`] after a send, since a key that
+/// reaches the UI while it handles a resize can be dropped. After that a
+/// repaint in place reads the composer, which is pinned to the bottom and
+/// so visible at any height: while it still holds the prompt, Enter is
+/// sent again (Enter on an empty composer sends nothing, so a late first
+/// Enter cannot submit twice); once the prompt was seen typed and has left
+/// it, Enter was handled. Then repaints in place must show the
+/// placeholder and no running turn. The prompt itself need not be on
+/// screen at the end: on a short terminal the reply can push all of it
+/// out of view.
+pub fn submit_and_settle(pty: &mut Pty, prompt: &str, what: &str) {
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+    let at = pty.raw().len();
+    pty.send(format!("{prompt}\r").as_bytes()).unwrap();
+    let mut waiting_since = Instant::now();
+    let cell = squeezed(&format!("\u{258E} {prompt}"));
+    let typed = squeezed(prompt);
+    let handled = |flat: &str| flat.contains(&cell) || flat.contains("Esctointerrupt");
+    let deadline = Instant::now() + PTY_DEADLINE;
     loop {
-        pty.read_for(Duration::from_millis(200));
-        let text = squeezed(&since(pty, at));
-        if text.contains(&cell) {
+        let window = (waiting_since + KEY_RESEND_AFTER)
+            .min(deadline)
+            .saturating_duration_since(Instant::now());
+        if pty.read_until(at, window, |raw| handled(&squeezed(&stripped(raw)))) {
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "the exchange's user cell for {prompt:?} never appeared:\n{text}"
+            Instant::now() < deadline,
+            "{what}: {prompt:?} was never handled within {PTY_DEADLINE:?}:\n{}",
+            since(pty, at)
+        );
+        let frame = repainted_in_place(pty);
+        if squeezed(&composer_row(&frame)).contains(&typed) {
+            pty.send(b"\r").unwrap();
+        } else if handled(&squeezed(&frame)) || squeezed(&since(pty, at)).contains(&typed) {
+            break;
+        }
+        waiting_since = Instant::now();
+    }
+    let deadline = Instant::now() + PTY_DEADLINE;
+    loop {
+        let frame = repainted_in_place(pty);
+        if shows_placeholder(&squeezed(&frame)) && !frame.contains("Esc to interrupt") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {prompt:?} had no finished turn within {PTY_DEADLINE:?}:\n{frame}\nstream since the send:\n{:?}",
+            String::from_utf8_lossy(&pty.raw()[at..])
         );
     }
-    pty.read_for(Duration::from_millis(2500));
 }
 
-/// Runs an exchange against the fake model and waits for its reply.
+/// Runs an exchange against the fake model and waits for its reply and
+/// the end of the turn.
 pub fn fake_exchange(pty: &mut Pty, prompt: &str, reply: &str) {
     let at = pty.raw().len();
     pty.send(format!("{prompt}\r").as_bytes()).unwrap();
     wait_for_squeezed_after(pty, reply, at, &format!("the reply to `{prompt}`"));
-    pty.read_for(Duration::from_millis(1200));
+    wait_until_no_turn_runs(pty, &format!("the reply to `{prompt}`"));
 }
 
 /// `.session <name>` on the idle composer. After an exchange the REPL
@@ -2115,9 +2266,9 @@ pub fn fake_exchange(pty: &mut Pty, prompt: &str, reply: &str) {
 /// a fully repainted footer carries the name (an incremental repaint
 /// skips the cells the old footer shared with the new one) and the
 /// composer is idle again; the footer can take the name a frame before
-/// the composer settles.
+/// the composer settles. Each pass resizes to a width flipped from the
+/// pty's current one, so every pass repaints.
 pub fn start_session(pty: &mut Pty, name: &str) {
-    static TOGGLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let at = pty.raw().len();
     pty.send(format!(".session {name}\r").as_bytes()).unwrap();
     let deadline = std::time::Instant::now() + PTY_DEADLINE;
@@ -2125,16 +2276,20 @@ pub fn start_session(pty: &mut Pty, name: &str) {
     let token = squeezed(&format!("{name} . agents"));
     let mut answered = false;
     loop {
-        pty.read_for(Duration::from_millis(300));
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(300));
         let text = squeezed(&since(pty, at));
         if !answered && text.contains(&question) {
             pty.read_for(HOTKEY_GAP);
             pty.send(b"n").unwrap();
             answered = true;
-            pty.read_for(Duration::from_millis(800));
+            pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
         }
-        let odd = TOGGLE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-        let frame = repainted_frame_after_resize(pty, 60, if odd { 100 } else { 101 });
+        let cols = if pty.size().unwrap().1 == 100 {
+            101
+        } else {
+            100
+        };
+        let frame = repainted_frame_after_resize(pty, 60, cols);
         let flat = squeezed(&frame);
         let named = flat.contains(&token);
         if named && !flat.contains(&question) && shows_placeholder(&flat) {
@@ -2152,7 +2307,7 @@ pub fn start_session(pty: &mut Pty, name: &str) {
             );
         }
     }
-    pty.read_for(Duration::from_millis(400));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(400));
 }
 
 /// The UI is idle again and its composer takes keys: a draft no earlier
@@ -2162,20 +2317,12 @@ pub fn start_session(pty: &mut Pty, name: &str) {
 /// draft. Callers time how long a turn held the UI by when this returns,
 /// hence the wait for no busy status row first. An editor that emptied
 /// the line can leave the composer without its placeholder, so neither
-/// wait looks for it.
+/// wait looks for it. Ctrl+U goes out again if the draft is still there
+/// after [`KEY_RESEND_AFTER`], since the repaints that check for it
+/// resize and a key landing during a resize can be dropped.
 pub fn assert_composer_takes_keys(pty: &mut Pty, after: usize, what: &str) {
     static DRAFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let deadline = Instant::now() + PTY_DEADLINE;
-    loop {
-        let frame = repainted_in_place(pty);
-        if !frame.contains("Esc to interrupt") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "a turn was still running {PTY_DEADLINE:?} after {what}:\n{frame}"
-        );
-    }
+    wait_until_no_turn_runs(pty, what);
     let draft = format!(
         "composerdraft{}",
         DRAFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -2189,6 +2336,7 @@ pub fn assert_composer_takes_keys(pty: &mut Pty, after: usize, what: &str) {
         &format!("keys were not handled after {what}"),
     );
     pty.send(b"\x15").unwrap();
+    let mut sent_at = Instant::now();
     let deadline = Instant::now() + PTY_DEADLINE;
     loop {
         let frame = repainted_in_place(pty);
@@ -2199,6 +2347,10 @@ pub fn assert_composer_takes_keys(pty: &mut Pty, after: usize, what: &str) {
             Instant::now() < deadline,
             "Ctrl+U did not clear the draft typed after {what}:\n{frame}"
         );
+        if sent_at.elapsed() >= KEY_RESEND_AFTER {
+            pty.send(b"\x15").unwrap();
+            sent_at = Instant::now();
+        }
     }
 }
 
@@ -2218,7 +2370,7 @@ pub fn assert_composer_takes_fresh_keys(pty: &mut Pty, what: &str) {
         at,
         &format!("keys were not handled after {what}"),
     );
-    pty.read_for(Duration::from_millis(300));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(300));
 }
 
 /// Waits for the terminal to be handed away and taken back: alt-screen
@@ -2233,15 +2385,18 @@ pub fn wait_for_lend_and_return(pty: &mut Pty, from: usize, what: &str) -> usize
         .unwrap_or_else(|e| panic!("after {what} the alternate screen was not re-entered: {e}"));
     pty.wait_for_raw(PASTE_ON, re_entered, PTY_DEADLINE)
         .unwrap_or_else(|e| panic!("after {what} bracketed paste was not re-enabled: {e}"));
+    // Raw mode is re-applied after the mode sequences and writes nothing,
+    // so no quiet spell shows it is back: keys sent too soon are cooked.
     pty.read_for(Duration::from_millis(300));
     re_entered
 }
 
 /// Sends one key and lets the parser see it alone (Esc must not be
-/// glued to the next byte).
+/// glued to the next byte), reading until the UI has gone quiet after
+/// drawing it, or for the whole 250 ms when it draws nothing.
 pub fn key(pty: &mut Pty, bytes: &[u8]) {
     pty.send(bytes).unwrap();
-    pty.read_for(Duration::from_millis(250));
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(250));
 }
 
 /// Files under `dir` (outside the cache) carrying `name` in their path.

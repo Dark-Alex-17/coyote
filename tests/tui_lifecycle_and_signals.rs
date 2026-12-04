@@ -21,16 +21,12 @@ mod binary_lifecycle {
     //! modal live in `binary` in `tui_tools.rs`; the command menus' modals, the plain
     //! REPL's type-ahead and the runs with no human to ask live in
     //! `binary_menus` in `tui_modals.rs`.
-    //! The cases run one at a time: each spawn forks a session leader and takes
-    //! a controlling tty, and a fork landing between another test's `openpty`
-    //! and its `exec` has failed the spawn with a garbled errno.
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
 
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// Also the one place a REPL command's `print!` output is seen through the
     /// fd capture: in-process tests never see it, because libtest diverts
@@ -43,7 +39,6 @@ mod binary_lifecycle {
     /// screen is left nothing of it may leak to the terminal the shell gets
     /// back: what is left after the leave is the wrapper's own report.
     #[test]
-    #[serial]
     fn a_command_prints_into_the_transcript_and_ctrl_d_leaves_the_tty_cooked() {
         let dir = fresh_config_dir("ctrl-d");
         let _guard = TempDirGuard(dir.clone());
@@ -98,7 +93,6 @@ mod binary_lifecycle {
     /// The TUI treats SIGTERM as an orderly quit and exits 0 (the REPL's
     /// default disposition would be 143).
     #[test]
-    #[serial]
     fn sigterm_leaves_the_tty_cooked() {
         signal_leaves_the_tty_cooked("sigterm", libc::SIGTERM);
     }
@@ -106,7 +100,6 @@ mod binary_lifecycle {
     /// Raw mode turns Ctrl+C into a key, so a SIGINT that does arrive is a
     /// `kill -INT` from outside and gets the same orderly quit as SIGTERM.
     #[test]
-    #[serial]
     fn sigint_leaves_the_tty_cooked() {
         signal_leaves_the_tty_cooked("sigint", libc::SIGINT);
     }
@@ -135,7 +128,6 @@ mod binary_lifecycle {
     /// hook: the alternate screen must be left BEFORE the panic message is
     /// printed, or the message lands on a screen that is about to vanish.
     #[test]
-    #[serial]
     #[cfg_attr(
         not(debug_assertions),
         ignore = "the panic hook is compiled out of release builds"
@@ -172,7 +164,6 @@ mod binary_lifecycle {
     /// on the restored terminal after the alternate screen is left, and the
     /// process exits non-zero with the terminal restored.
     #[test]
-    #[serial]
     #[cfg_attr(
         not(debug_assertions),
         ignore = "the exit-panic hook is compiled out of release builds"
@@ -216,7 +207,6 @@ mod binary_lifecycle {
     /// Without a tty on stdin the TUI refuses to start, says why on the
     /// terminal it does have, and exits 1.
     #[test]
-    #[serial]
     fn without_a_tty_on_stdin_the_tui_refuses_to_start() {
         let dir = fresh_config_dir("no-tty");
         let _guard = TempDirGuard(dir.clone());
@@ -246,7 +236,6 @@ mod binary_lifecycle {
     /// after alt-screen entry and popped before leaving it, and the support
     /// probe is sent before the reader starts.
     #[test]
-    #[serial]
     fn enter_and_leave_sequences_mirror_around_the_alternate_screen() {
         let dir = fresh_config_dir("mirror");
         let _guard = TempDirGuard(dir.clone());
@@ -295,7 +284,6 @@ mod binary_lifecycle {
 
     /// SIGHUP runs the same leave path as SIGTERM.
     #[test]
-    #[serial]
     fn sighup_leaves_the_tty_cooked() {
         signal_leaves_the_tty_cooked("sighup", libc::SIGHUP);
     }
@@ -309,7 +297,6 @@ mod binary_lifecycle {
     /// mode on for its own duration, and a process that dies inside it
     /// leaves the line discipline as the probe had it.
     #[test]
-    #[serial]
     fn sighup_during_the_startup_probe_kills_the_process() {
         let dir = fresh_config_dir("sighup-probe");
         let _guard = TempDirGuard(dir.clone());
@@ -391,18 +378,19 @@ mod binary_lifecycle {
     /// raw mode and key handling restored, and the usual clean exit still
     /// works afterwards.
     #[test]
-    #[serial]
     fn ctrl_z_hands_the_terminal_to_the_shell_and_fg_takes_it_back() {
         let dir = fresh_config_dir("ctrl-z");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config(&dir);
         let mut pty = spawn_tui_under(&dir, &[], JOB_CONTROL_WRAPPER, "/dev/tty");
+        open_resume_gate(&dir);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         let before_suspend = pty.raw().len();
         let stopped_marker = suspend_and_check_handback_with_cursor(&mut pty, before_suspend);
 
-        // The wrapper resumes the job with `fg` after a second.
+        // The gate is already open, so the wrapper resumes the job with
+        // `fg` as soon as it has reported.
         wait_for_re_entry(&mut pty, stopped_marker);
         pty.send(b".info\r").unwrap();
         pty.wait_for("log_path", PTY_DEADLINE)
@@ -426,7 +414,6 @@ mod binary_lifecycle {
     /// terminal, not to the composer: whatever is still queued when `fg`
     /// brings the UI back is dropped, the same as typeahead after an editor.
     #[test]
-    #[serial]
     fn keys_typed_while_stopped_do_not_reach_the_composer_after_fg() {
         let dir = fresh_config_dir("ctrl-z-typeahead");
         let _guard = TempDirGuard(dir.clone());
@@ -436,9 +423,10 @@ mod binary_lifecycle {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         let before_suspend = pty.raw().len();
         let stopped_marker = suspend_and_check_handback_with_cursor(&mut pty, before_suspend);
-        // The wrapper sleeps a second before `fg`; these bytes sit in the tty
-        // queue until the UI is back in raw mode.
+        // The wrapper holds `fg` until the gate opens, so these bytes sit
+        // in the tty queue while the job is stopped.
         pty.send(b"stopped-typeahead-w2q").unwrap();
+        open_resume_gate(&dir);
 
         let re_entered = wait_for_re_entry(&mut pty, stopped_marker);
         assert_repainted_after(&mut pty, re_entered, "fg");
@@ -462,12 +450,12 @@ mod binary_lifecycle {
     /// After `fg` the UI must repaint its screen on its own, not come back
     /// blank until some later change touches enough cells.
     #[test]
-    #[serial]
     fn resuming_after_ctrl_z_repaints_the_screen() {
         let dir = fresh_config_dir("ctrl-z-repaint");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config(&dir);
         let mut pty = spawn_tui_under(&dir, &[], JOB_CONTROL_WRAPPER, "/dev/tty");
+        open_resume_gate(&dir);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         let before_suspend = pty.raw().len();
@@ -485,7 +473,6 @@ mod binary_lifecycle {
     /// (alternate screen left) and come back to a repainted screen that still
     /// takes keys.
     #[test]
-    #[serial]
     fn an_editor_shell_out_comes_back_to_a_repainted_screen() {
         let dir = fresh_config_dir("editor");
         let _guard = TempDirGuard(dir.clone());
@@ -515,7 +502,6 @@ mod binary_lifecycle {
     /// own starting point before taking the terminal again, so what Ctrl+D
     /// restores at the end is the user's shell state, not the editor's.
     #[test]
-    #[serial]
     fn an_editor_that_changes_the_tty_modes_does_not_decide_what_exit_restores() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -552,7 +538,6 @@ mod binary_lifecycle {
     /// comes back through the file into the composer, once; none of it is
     /// replayed into the composer as typeahead or submitted as a prompt.
     #[test]
-    #[serial]
     fn keys_typed_while_the_editor_runs_reach_the_editor_not_the_composer() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -609,7 +594,6 @@ mod binary_lifecycle {
     /// job-control wrapper, which keeps the shell out of that group the way a
     /// user's shell is.
     #[test]
-    #[serial]
     fn a_ctrl_c_meant_for_the_editor_does_not_end_the_session() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -632,6 +616,7 @@ mod binary_lifecycle {
             JOB_CONTROL_WRAPPER,
             "/dev/tty",
         );
+        open_resume_gate(&dir);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         let before = pty.raw().len();
@@ -665,7 +650,6 @@ mod binary_lifecycle {
     /// once the editor returns the UI quits on it, orderly, with the tty
     /// cooked.
     #[test]
-    #[serial]
     fn a_sigterm_during_the_editor_quits_once_the_editor_returns() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -729,7 +713,6 @@ mod binary_lifecycle {
     /// the rendered reply lands in the transcript while the UI stays live
     /// enough to take Ctrl+D afterwards.
     #[test]
-    #[serial]
     fn a_typed_prompt_gets_a_dry_run_reply_in_the_transcript() {
         let dir = fresh_config_dir("reply");
         let _guard = TempDirGuard(dir.clone());
@@ -767,7 +750,6 @@ mod binary_lifecycle {
     /// (The REPL behaves the same way on this path: dry-run turns are never
     /// recorded, so the session is dirtied through a setting instead.)
     #[test]
-    #[serial]
     fn exit_session_shows_the_save_modal_and_saves_on_y() {
         let dir = fresh_config_dir("exit-session");
         let _guard = TempDirGuard(dir.clone());
@@ -813,7 +795,6 @@ mod binary_lifecycle {
     /// `NO_COLOR` is honoured without stripping bold or underline. The
     /// rendered markdown reply is the colourful part of a dry run.
     #[test]
-    #[serial]
     fn no_color_paints_no_colour_but_keeps_bold_or_underline() {
         let dir = fresh_config_dir("no-color");
         let _guard = TempDirGuard(dir.clone());
@@ -842,7 +823,6 @@ mod binary_lifecycle {
     /// truecolor. `spawn_tui` removes `COLORTERM`, so no RGB SGR may reach the
     /// terminal.
     #[test]
-    #[serial]
     fn without_colorterm_no_rgb_colour_reaches_the_terminal() {
         let dir = fresh_config_dir("no-truecolor");
         let _guard = TempDirGuard(dir.clone());
@@ -874,7 +854,6 @@ mod binary_lifecycle {
     /// nothing of the alternate screen reaches the file, and the exit code
     /// is 1.
     #[test]
-    #[serial]
     fn without_a_tty_on_stdout_the_tui_refuses_to_start() {
         let dir = fresh_config_dir("no-tty-stdout");
         let _guard = TempDirGuard(dir.clone());
@@ -940,7 +919,6 @@ mod binary_lifecycle {
 
     /// The terminal went away with the "Save session?" modal up.
     #[test]
-    #[serial]
     fn sighup_while_the_save_modal_is_open_still_exits_and_leaves_the_screen() {
         signal_during_the_save_modal("sighup-modal", libc::SIGHUP);
     }
@@ -950,7 +928,6 @@ mod binary_lifecycle {
     /// as the REPL's default disposition would drop it, and that is still an
     /// orderly exit.
     #[test]
-    #[serial]
     fn sigterm_while_the_save_modal_is_open_still_exits_and_leaves_the_screen() {
         signal_during_the_save_modal("sigterm-modal", libc::SIGTERM);
     }
@@ -959,7 +936,6 @@ mod binary_lifecycle {
     /// the chrome repainted at the new size, and the UI keeps taking keys
     /// afterwards.
     #[test]
-    #[serial]
     fn a_window_resize_repaints_the_screen_and_keys_still_work() {
         let dir = fresh_config_dir("resize");
         let _guard = TempDirGuard(dir.clone());
@@ -990,7 +966,6 @@ mod binary_lifecycle {
     /// coyote), so the marker is awaited with a bounded deadline the way
     /// `macro_bracketing` awaits its markers.
     #[test]
-    #[serial]
     fn ctrl_d_under_an_agent_fires_the_completed_hook_before_exit() {
         let dir = fresh_config_dir("hook-drain");
         let _guard = TempDirGuard(dir.clone());
@@ -1053,7 +1028,6 @@ mod binary_lifecycle {
     /// REPL's hint lands in the transcript as the error, the UI stays up and
     /// takes the next command, and Ctrl+D still leaves the tty cooked.
     #[test]
-    #[serial]
     fn an_unknown_command_shows_the_hint_and_the_ui_keeps_taking_keys() {
         let dir = fresh_config_dir("unknown-command");
         let _guard = TempDirGuard(dir.clone());
@@ -1078,7 +1052,6 @@ mod binary_lifecycle {
     /// `.exit` leaves exactly as Ctrl+D does: alternate screen left once,
     /// exit 0, tty cooked.
     #[test]
-    #[serial]
     fn an_empty_enter_starts_no_turn_and_dot_exit_leaves_like_ctrl_d() {
         let dir = fresh_config_dir("empty-enter-dot-exit");
         let _guard = TempDirGuard(dir.clone());
@@ -1112,7 +1085,6 @@ mod binary_lifecycle {
     /// terminal still there the question is the modal, `y` asks for a name,
     /// and the named session is on disk when the process has left.
     #[test]
-    #[serial]
     fn ctrl_d_on_a_dirty_session_asks_to_save_and_y_writes_it_before_leaving() {
         let dir = fresh_config_dir("ctrl-d-dirty");
         let _guard = TempDirGuard(dir.clone());
@@ -1145,7 +1117,6 @@ mod binary_lifecycle {
     /// `n` on the "Save session?" modal closes the session without asking for
     /// a name or writing a file; the UI is still live afterwards.
     #[test]
-    #[serial]
     fn declining_the_save_modal_closes_the_session_without_a_file() {
         let dir = fresh_config_dir("decline-save");
         let _guard = TempDirGuard(dir.clone());
@@ -1188,7 +1159,6 @@ mod binary_lifecycle {
     /// Bracketed paste is on while the screen is up, so a paste holding a
     /// newline reaches the composer as text and is not submitted as a prompt.
     #[test]
-    #[serial]
     fn a_bracketed_paste_with_a_newline_lands_in_the_composer_unsubmitted() {
         let dir = fresh_config_dir("paste");
         let _guard = TempDirGuard(dir.clone());
@@ -1235,7 +1205,6 @@ mod binary_lifecycle {
     /// `exit()` is idempotent and the composer is inert once teardown runs: a
     /// second Ctrl+D on its heels changes nothing. One leave, exit 0.
     #[test]
-    #[serial]
     fn a_second_ctrl_d_during_teardown_changes_nothing() {
         let dir = fresh_config_dir("double-ctrl-d");
         let _guard = TempDirGuard(dir.clone());
@@ -1261,7 +1230,6 @@ mod binary_lifecycle {
     /// the normal screen after the leave: no transcript, and no log line,
     /// warning or error about the missing directories either.
     #[test]
-    #[serial]
     fn a_cold_start_with_no_cache_dir_comes_up_and_leaves_clean() {
         let dir = fresh_config_dir("cold-start");
         let _guard = TempDirGuard(dir.clone());
@@ -1301,23 +1269,18 @@ mod binary_exit {
     //! with a saved session, and a bounded, clean exit while a roster cancel
     //! still waits out a job's kill grace. Each case runs the binary on a
     //! pseudo-terminal under a bash wrapper that reports the exit code and
-    //! `stty -a` afterwards, so the module is unix-only. The cases run one at
-    //! a time: each spawn forks a session leader and takes a controlling tty,
-    //! and a fork landing between another test's `openpty` and its `exec` has
-    //! failed the spawn with a garbled errno.
+    //! `stty -a` afterwards, so the module is unix-only.
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// A sessionless run leaves nothing on the normal screen: after a turn,
     /// Ctrl+D leaves the alternate screen and the wrapper's report follows
     /// with only whitespace before it.
     #[test]
-    #[serial]
     fn a_sessionless_exit_prints_nothing_on_the_normal_screen() {
         let dir = fresh_config_dir("exit-sessionless");
         let _guard = TempDirGuard(dir.clone());
@@ -1346,7 +1309,6 @@ mod binary_exit {
     /// on the normal screen: the session's name and how to resume it, in
     /// place of the REPL's own save confirmation.
     #[test]
-    #[serial]
     fn a_saved_session_exit_prints_only_the_resume_line() {
         let dir = fresh_config_dir("exit-saved-session");
         let _guard = TempDirGuard(dir.clone());
@@ -1379,7 +1341,6 @@ mod binary_exit {
     /// An agent's session is filed under the agent's own sessions dir, which
     /// `coyote -s` alone does not search, so its resume line names the agent.
     #[test]
-    #[serial]
     fn an_agent_session_exit_names_the_agent_in_the_resume_line() {
         let dir = fresh_config_dir("exit-agent-session");
         let _guard = TempDirGuard(dir.clone());
@@ -1440,9 +1401,11 @@ mod binary_exit {
 
     /// `x` on a job that ignores SIGTERM starts a cancel that has to sit
     /// through the kill grace; the user leaves at once. The exit is bounded,
-    /// exits 0 and restores the terminal.
+    /// exits 0 and restores the terminal. The grace is cut to two seconds,
+    /// still well past the gap between `x` and the Ctrl+D, so the exit
+    /// still lands inside the cancel. A nodebug build ignores the hook and
+    /// keeps the full five seconds, which only makes the cancel longer.
     #[test]
-    #[serial]
     fn leaving_during_a_slow_roster_cancel_is_bounded_and_clean() {
         let dir = fresh_config_dir("roster-slow-cancel-exit");
         let _guard = TempDirGuard(dir.clone());
@@ -1466,7 +1429,7 @@ mod binary_exit {
         );
         write_tool(&dir, "fixture_stubborn.sh", &term_ignoring_tool(&job_pid));
         write_tool(&dir, "fixture_block.sh", &sleeping_tool(&blocker_pid));
-        let mut pty = spawn_tui(&dir, &[]);
+        let mut pty = spawn_tui(&dir, &[(JOB_KILL_GRACE_ENV, "2000")]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.send(b"start the stubborn one s5w\r").unwrap();
@@ -1530,7 +1493,6 @@ mod suspend_and_signals {
     use super::common::fake_llm::{Chunk, FakeLlm, HOLD_LIMIT, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     fn write_fake_llm_config_saving(dir: &Path, fake: &FakeLlm, extra: &str, save_session: bool) {
         let vault_pass = dir.join("vault-pass");
@@ -1574,7 +1536,7 @@ mod suspend_and_signals {
     main() {\n\
     \x20   local marker\n\
     \x20   marker=\"$(jq -r '.marker' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"${marker}-started\"\n\
+    \x20   echo started > \"${marker}-started\"\n\
     \x20   for _ in $(seq 1 160); do\n\
     \x20       [ -e \"${marker}-release\" ] && break\n\
     \x20       sleep 0.05\n\
@@ -1650,7 +1612,6 @@ mod suspend_and_signals {
     /// second carrying the draft, the strip is gone and the composer is
     /// empty.
     #[test]
-    #[serial]
     fn enter_on_a_draft_while_a_tool_sleeps_queues_it_and_the_model_gets_it_next_round() {
         let dir = fresh_config_dir("enter-mid-tool");
         let _guard = TempDirGuard(dir.clone());
@@ -1726,9 +1687,9 @@ mod suspend_and_signals {
         // Ctrl+L repaints the whole screen, so what follows is the current
         // frame alone: no strip, the mid-turn cell in the transcript, and no
         // draft left in the field.
-        let repaint_at = pty.raw().len();
-        pty.send(b"\x0c").unwrap();
-        read_repaint(&mut pty, repaint_at, Duration::from_millis(600));
+        let repaint_at = read_repaint(&mut pty, Duration::from_millis(600), |pty| {
+            pty.send(b"\x0c").unwrap();
+        });
         let repainted = since(&pty, repaint_at);
         assert!(
             !repainted.contains("pending:"),
@@ -1764,7 +1725,6 @@ mod suspend_and_signals {
     /// Within the deadline the UI either takes `.info` again (cancelled exit)
     /// or has left the alternate screen with exit 0 and a cooked tty.
     #[test]
-    #[serial]
     fn esc_on_the_save_session_modal_neither_hangs_nor_panics() {
         let dir = fresh_config_dir("esc-save-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -1867,7 +1827,6 @@ mod suspend_and_signals {
     /// partial reply still there; the stream then finishes into the same
     /// transcript and the usual clean exit follows.
     #[test]
-    #[serial]
     fn ctrl_z_mid_stream_hands_the_terminal_back_and_the_reply_finishes_after_fg() {
         let dir = fresh_config_dir("ctrl-z-mid-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -1879,6 +1838,7 @@ mod suspend_and_signals {
         ])]);
         write_fake_llm_config_with(&dir, &fake, "");
         let mut pty = spawn_tui_under_wrapper(&dir, &[], JOB_CONTROL_WRAPPER);
+        open_resume_gate(&dir);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.send(b"stream and hold\r").unwrap();
@@ -1938,7 +1898,6 @@ mod suspend_and_signals {
     /// return the repaint addresses no column past 60 and the edited draft
     /// is in the composer.
     #[test]
-    #[serial]
     fn a_resize_during_the_editor_shell_out_repaints_at_the_new_width_on_return() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2002,7 +1961,6 @@ mod suspend_and_signals {
     /// Resized from 100 to 60 columns while the job is stopped under Ctrl-Z;
     /// after `fg` the repaint addresses no column past 60 and keys work.
     #[test]
-    #[serial]
     fn a_resize_while_stopped_under_ctrl_z_is_painted_at_the_new_width_after_fg() {
         let dir = fresh_config_dir("ctrl-z-resize");
         let _guard = TempDirGuard(dir.clone());
@@ -2013,6 +1971,7 @@ mod suspend_and_signals {
         let before_suspend = pty.raw().len();
         let stopped_marker = suspend_and_check_handback(&mut pty, before_suspend);
         pty.resize(40, 60).unwrap();
+        open_resume_gate(&dir);
 
         let re_entered = wait_for_re_entry(&mut pty, stopped_marker);
         assert_chrome_repainted_after(
@@ -2053,7 +2012,6 @@ mod suspend_and_signals {
     /// the exit is orderly and well inside the cancel wait, the loader is
     /// gone, and the model was never called.
     #[test]
-    #[serial]
     fn sigterm_during_a_slow_file_loader_kills_it_and_leaves_the_tty_cooked() {
         let dir = fresh_config_dir("sigterm-loader");
         let _guard = TempDirGuard(dir.clone());
@@ -2137,7 +2095,6 @@ mod suspend_and_signals {
     /// session the exit autosaves (one is open, under `save_session: true`)
     /// does not carry it either. The process still leaves cleanly.
     #[test]
-    #[serial]
     fn sigterm_with_a_queued_line_does_not_hand_it_to_the_model() {
         let dir = fresh_config_dir("sigterm-queued");
         let _guard = TempDirGuard(dir.clone());
@@ -2181,9 +2138,9 @@ mod suspend_and_signals {
         );
         // A full repaint: the incremental frame can carry a torn cell diff
         // of the strip's text, so the queued line is read from a fresh one.
-        let repaint_at = pty.raw().len();
-        pty.resize(24, 81).unwrap();
-        read_repaint(&mut pty, repaint_at, Duration::from_millis(600));
+        let repaint_at = read_repaint(&mut pty, Duration::from_millis(600), |pty| {
+            pty.resize(24, 81).unwrap();
+        });
         let mid = squeezed(&since(&pty, repaint_at));
         assert!(
             mid.contains("queued-r12-q"),
@@ -2244,7 +2201,6 @@ mod suspend_and_signals {
     /// does not quit, Ctrl+D on the empty composer quits with the flags
     /// popped before the alternate screen is left.
     #[test]
-    #[serial]
     fn kitty_encoded_control_chords_drive_the_composer_like_their_legacy_bytes() {
         let dir = fresh_config_dir("kitty-chords");
         let _guard = TempDirGuard(dir.clone());
@@ -2368,7 +2324,6 @@ mod suspend_and_signals {
     /// Enter sends it all as one prompt and the dry-run echo of the last line
     /// comes back in the transcript.
     #[test]
-    #[serial]
     fn a_large_multi_line_paste_lands_whole_and_enter_sends_it_as_one_prompt() {
         let dir = fresh_config_dir("large-paste");
         let _guard = TempDirGuard(dir.clone());
@@ -2444,14 +2399,12 @@ mod cold_start {
     //! usage pattern the lifecycle suite does not pin: malformed input bytes,
     //! wide graphemes, over-width drafts, repeated commands, resize bursts and
     //! a cold start on a tiny terminal. Unix-only for the same reasons as the
-    //! lifecycle suite; cases run one at a time because each takes a
-    //! controlling tty.
+    //! lifecycle suite.
     use std::path::Path;
     use std::time::Duration;
 
-    use super::common::pty::{Pty, strip_ansi};
+    use super::common::pty::{AllPtySlots, Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     fn spawn_tui_bare(dir: &Path) -> Pty {
         spawn_tui(dir, &[])
@@ -2480,7 +2433,6 @@ mod cold_start {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn malformed_input_bytes_neither_panic_the_ui_nor_leave_it_deaf() {
         let dir = fresh_config_dir("garbage");
         let _guard = TempDirGuard(dir.clone());
@@ -2531,7 +2483,6 @@ mod cold_start {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn wide_graphemes_typed_into_the_composer_come_back_in_the_rendered_reply() {
         let dir = fresh_config_dir("wide");
         let _guard = TempDirGuard(dir.clone());
@@ -2561,12 +2512,12 @@ mod cold_start {
             "the composed character did not survive the round trip:\n{since}"
         );
 
+        wait_until_no_turn_runs(&mut pty, "a wide-grapheme prompt");
         pty.read_for(HOTKEY_GAP);
         quit_and_check_left_once(pty, "after a wide-grapheme prompt");
     }
 
     #[test]
-    #[serial]
     fn a_draft_longer_than_the_row_submits_and_its_reply_renders() {
         let dir = fresh_config_dir("long-draft");
         let _guard = TempDirGuard(dir.clone());
@@ -2594,6 +2545,7 @@ mod cold_start {
             "the over-width draft was truncated on its way to the transcript:\n{since}"
         );
 
+        wait_until_no_turn_runs(&mut pty, "an over-width draft");
         pty.read_for(HOTKEY_GAP);
         quit_and_check_left_once(pty, "after an over-width draft");
     }
@@ -2605,7 +2557,6 @@ mod cold_start {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn two_dot_info_turns_yield_two_tables_and_the_ui_stays_live() {
         let dir = fresh_config_dir("info-twice");
         let _guard = TempDirGuard(dir.clone());
@@ -2647,9 +2598,13 @@ mod cold_start {
     // first frame (started inside a small split) comes up and leaves clean too.
     // ---------------------------------------------------------------------
 
+    /// Its repaint bound holds only on a quiet host, so it runs with no other
+    /// pty test beside it: `.config/nextest.toml` isolates it through an
+    /// override that matches its exact path, so renaming or moving it means
+    /// updating that filter.
     #[test]
-    #[serial]
     fn a_burst_of_resizes_leaves_the_ui_live_and_painted_once_per_size_at_most() {
+        let _alone = AllPtySlots::acquire();
         let dir = fresh_config_dir("resize-burst");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config_with(&dir, "");
@@ -2703,7 +2658,6 @@ mod cold_start {
     }
 
     #[test]
-    #[serial]
     fn a_cold_start_on_a_tiny_terminal_comes_up_and_leaves_clean() {
         let dir = fresh_config_dir("tiny-start");
         let _guard = TempDirGuard(dir.clone());
@@ -2746,7 +2700,6 @@ mod interrupt_and_paste {
     use super::common::fake_llm::{Chunk, FakeLlm, HOLD_LIMIT, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// The fake-LLM config; `save_session` is written only when `prompt_free`
     /// is set, so a dirty session asks "Save session?" on the way out otherwise.
@@ -2798,9 +2751,10 @@ mod interrupt_and_paste {
     main() {\n\
     \x20   local out v\n\
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"$out.asked\"\n\
+    \x20   echo asked > \"$out.asked\"\n\
     \x20   v=\"$(confirm \"Really do it? k4q\")\"\n\
-    \x20   printf '%s' \"${v:-cancelled}\" > \"$out\"\n\
+    \x20   printf '%s' \"${v:-cancelled}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture confirm: ${v:-cancelled} k4r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -2817,7 +2771,7 @@ mod interrupt_and_paste {
     main() {\n\
     \x20   local marker\n\
     \x20   marker=\"$(jq -r '.marker' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"${marker}-started\"\n\
+    \x20   echo started > \"${marker}-started\"\n\
     \x20   for _ in $(seq 1 600); do\n\
     \x20       [ -e \"${marker}-release\" ] && break\n\
     \x20       sleep 0.05\n\
@@ -2871,7 +2825,6 @@ mod interrupt_and_paste {
     /// hook must still fire exactly once: the earlier interrupt is the turn's,
     /// not the quit's.
     #[test]
-    #[serial]
     fn an_idle_quit_after_an_esc_interrupted_turn_still_fires_agent_completed() {
         let dir = fresh_config_dir("idle-quit-after-esc-hook");
         let _guard = TempDirGuard(dir.clone());
@@ -2954,7 +2907,6 @@ mod interrupt_and_paste {
     /// "Save session?" question is still asked (an exit that thought itself
     /// interrupted would skip or fail it), `y` names and writes the file.
     #[test]
-    #[serial]
     fn an_idle_quit_after_an_esc_interrupted_turn_still_asks_to_save_the_session() {
         let dir = fresh_config_dir("idle-quit-after-esc-save");
         let _guard = TempDirGuard(dir.clone());
@@ -3023,7 +2975,6 @@ mod interrupt_and_paste {
     /// answer, the turn does not move on), and the same `y` answers once the
     /// modal has been up for the idle gap.
     #[test]
-    #[serial]
     fn a_hotkey_typed_as_the_confirm_modal_appears_is_dropped_until_it_has_been_up_a_second() {
         let dir = fresh_config_dir("modal-appearance-gate");
         let _guard = TempDirGuard(dir.clone());
@@ -3112,7 +3063,6 @@ mod interrupt_and_paste {
     /// nothing: the alternate screen is entered once and left once, the exit
     /// is still the orderly 0 and the tty comes back cooked.
     #[test]
-    #[serial]
     fn a_second_sigterm_during_teardown_changes_nothing() {
         let dir = fresh_config_dir("double-sigterm");
         let _guard = TempDirGuard(dir.clone());
@@ -3156,7 +3106,6 @@ mod interrupt_and_paste {
     /// screen left exactly once. The REPL's teardown is what the UI mirrors,
     /// and an aborted tool is killed rather than awaited.
     #[test]
-    #[serial]
     fn ctrl_d_while_a_tool_sleeps_quits_in_bounded_time_and_leaves_the_tty_cooked() {
         let dir = fresh_config_dir("ctrl-d-during-tool");
         let _guard = TempDirGuard(dir.clone());
@@ -3229,7 +3178,6 @@ mod interrupt_and_paste {
     /// drawn on exactly one row: no duplicated rows from the re-wrap, and
     /// nothing of the reply lost.
     #[test]
-    #[serial]
     fn a_resize_mid_stream_leaves_no_duplicated_reply_rows() {
         let dir = fresh_config_dir("resize-mid-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -3381,7 +3329,6 @@ mod interrupt_and_paste {
     }
 
     #[test]
-    #[serial]
     fn a_crlf_paste_is_one_line_break_and_enter_sends_both_lines() {
         let dir = fresh_config_dir("paste-crlf");
         let _guard = TempDirGuard(dir.clone());
@@ -3435,7 +3382,6 @@ mod interrupt_and_paste {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn dot_undo_after_a_dry_run_turn_keeps_the_ui_live() {
         let dir = fresh_config_dir("undo");
         let _guard = TempDirGuard(dir.clone());

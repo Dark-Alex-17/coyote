@@ -12,7 +12,7 @@ mod palette_and_rewind {
     //! the terminal lender and the prompt modals: the built binary on a
     //! pseudo-terminal, a scripted fake model where a tool call is needed, and
     //! the real `prompt-utils.sh` helpers as the prompt channel's client.
-    //! Unix-only and serial like its sibling pty modules.
+    //! Unix-only like its sibling pty modules.
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
@@ -21,7 +21,6 @@ mod palette_and_rewind {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// A tool that asks through one prompt helper and records what the helper
     /// printed (or `cancelled` when it printed nothing, the fail-closed path).
@@ -41,7 +40,8 @@ mod palette_and_rewind {
          \x20   local out v\n\
          \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
          \x20   v=\"$({call})\"\n\
-         \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out\"\n\
+         \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out.part\"\n\
+         \x20   mv \"$out.part\" \"$out\"\n\
          \x20   echo \"fixture prompt answered z2r\" >> \"$LLM_OUTPUT\"\n\
          }}\n"
         )
@@ -59,7 +59,7 @@ mod palette_and_rewind {
     main() {\n\
     \x20   local marker\n\
     \x20   marker=\"$(jq -r '.marker' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"${marker}-started\"\n\
+    \x20   echo started > \"${marker}-started\"\n\
     \x20   for _ in $(seq 1 160); do\n\
     \x20       [ -e \"${marker}-release\" ] && break\n\
     \x20       sleep 0.05\n\
@@ -90,7 +90,6 @@ mod palette_and_rewind {
     /// `!true` lines in one session both come back to a composer that
     /// takes keys, and only the final exit leaves the alternate screen.
     #[test]
-    #[serial]
     fn two_bang_lines_in_one_session_both_return_to_the_composer() {
         let dir = fresh_config_dir("bang-twice");
         let _guard = TempDirGuard(dir.clone());
@@ -120,7 +119,6 @@ mod palette_and_rewind {
     /// `.edit config` with `EDITOR=true` returns to the composer, and a
     /// captured `!true` straight after the lend returns too.
     #[test]
-    #[serial]
     fn dot_edit_then_a_bang_line_both_return_to_the_composer() {
         let dir = fresh_config_dir("edit-then-bang");
         let _guard = TempDirGuard(dir.clone());
@@ -163,7 +161,6 @@ mod palette_and_rewind {
     /// second has passed since the modal appeared is accepted even though a
     /// keystroke landed 300 ms earlier.
     #[test]
-    #[serial]
     fn enter_on_an_input_modal_settles_from_appearance_not_from_typing() {
         let dir = fresh_config_dir("input-settle");
         let _guard = TempDirGuard(dir.clone());
@@ -219,7 +216,6 @@ mod palette_and_rewind {
     /// nothing. Esc on a tool's Input request leaves the tool with nothing
     /// (the fixture records `cancelled`) and the turn still finishes.
     #[test]
-    #[serial]
     fn esc_on_a_tools_input_request_cancels_and_the_tool_fails_closed() {
         let dir = fresh_config_dir("input-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -251,7 +247,6 @@ mod palette_and_rewind {
 
     /// Same contract for a Select request: Esc cancels, helper prints nothing.
     #[test]
-    #[serial]
     fn esc_on_a_tools_select_request_cancels_and_the_tool_fails_closed() {
         let dir = fresh_config_dir("select-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -285,7 +280,6 @@ mod palette_and_rewind {
     /// Down then Enter sends row 1. Arrow keys plus Enter is the keyboard
     /// path the digit shortcut does not exercise.
     #[test]
-    #[serial]
     fn down_then_enter_on_a_tools_select_request_sends_the_second_row() {
         let dir = fresh_config_dir("select-arrows");
         let _guard = TempDirGuard(dir.clone());
@@ -326,7 +320,6 @@ mod palette_and_rewind {
     /// sleeps show `pending: 2`, the turn is not moved on, and once released
     /// the session finishes cleanly with both lines gone from the field.
     #[test]
-    #[serial]
     fn two_drafts_while_a_tool_sleeps_show_pending_two_and_drain_after_release() {
         let dir = fresh_config_dir("pending-two");
         let _guard = TempDirGuard(dir.clone());
@@ -386,9 +379,9 @@ mod palette_and_rewind {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             pty.read_for(Duration::from_millis(300));
-            let repaint_at = pty.raw().len();
-            pty.send(b"\x0c").unwrap();
-            read_repaint(&mut pty, repaint_at, Duration::from_millis(500));
+            let repaint_at = read_repaint(&mut pty, Duration::from_millis(500), |pty| {
+                pty.send(b"\x0c").unwrap();
+            });
             let repainted = since(&pty, repaint_at);
             if !repainted.contains("pending:") {
                 break;
@@ -617,7 +610,6 @@ mod palette_and_rewind {
     /// in `src/tui/bottom_pane.rs`; this one runs the whole path through
     /// the real REPL menu and the painted band.
     #[test]
-    #[serial]
     fn palette_set_equals_the_repl_completer_set_under_dot() {
         assert_palette_matches_completer("", '.', "palette-dot");
     }
@@ -626,7 +618,6 @@ mod palette_and_rewind {
     /// a cold start, before any command has run, and still after one has
     /// (`.info tools` itself works cold, so the commands are available).
     #[test]
-    #[serial]
     fn tool_verbs_are_offered_by_the_palette_cold_and_warm() {
         let dir = fresh_config_dir("palette-warm");
         let _guard = TempDirGuard(dir.clone());
@@ -685,7 +676,6 @@ mod palette_and_rewind {
     /// Enter straight after, on the highlight, must not index the old range
     /// into the shorter line: the UI stays up and the composer takes keys.
     #[test]
-    #[serial]
     fn the_editor_shrinking_the_line_under_an_open_palette_does_not_crash_enter() {
         let dir = fresh_config_dir("palette-editor-shrink");
         let _guard = TempDirGuard(dir.clone());
@@ -724,7 +714,6 @@ mod palette_and_rewind {
     /// Two dry-run exchanges, Esc Esc, Down (second row = two exchanges
     /// back), Enter: both exchanges leave the transcript.
     #[test]
-    #[serial]
     fn esc_esc_then_the_second_row_rewinds_two_exchanges() {
         let dir = fresh_config_dir("rewind-two");
         let _guard = TempDirGuard(dir.clone());
@@ -785,7 +774,6 @@ mod palette_and_rewind {
     /// after choosing the newest row the composer holds that prompt again,
     /// the way `.undo` restores the prompt in the REPL.
     #[test]
-    #[serial]
     fn choosing_a_rewind_row_prefills_the_composer_with_that_prompt() {
         let dir = fresh_config_dir("rewind-prefill");
         let _guard = TempDirGuard(dir.clone());
@@ -835,8 +823,7 @@ mod rewind_macros_and_queue_drain {
     //! macro's row, the palette rebuilt after an editor shortens the line
     //! (Tab and Enter), and the vi layer's cursor clamp at the end of a line.
     //! The built binary on a pseudo-terminal, a scripted fake model where a
-    //! turn has to be held open. Unix-only and serial like its sibling pty
-    //! modules.
+    //! turn has to be held open. Unix-only like its sibling pty modules.
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -844,7 +831,6 @@ mod rewind_macros_and_queue_drain {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// Writes an `$EDITOR` that replaces the buffer it is handed with `text`
     /// (an empty `text` empties the buffer) and returns the editor's path.
@@ -873,7 +859,6 @@ mod rewind_macros_and_queue_drain {
     /// the `UserMessage` on the turn queue, and the stale entry made the
     /// reconcile walk drop the line queued in the next turn.
     #[test]
-    #[serial]
     fn ctrl_c_during_a_tool_round_drops_the_queued_line_from_the_turn_queue_too() {
         let dir = fresh_config_dir("ctrl-c-drains-queue");
         let _guard = TempDirGuard(dir.clone());
@@ -984,7 +969,6 @@ mod rewind_macros_and_queue_drain {
     /// composer takes keys. Esc with a turn running is the interrupt; the
     /// tool's own exit status must not resume the turn.
     #[test]
-    #[serial]
     fn esc_during_a_tool_round_ends_the_turn_even_when_the_tool_finishes_on_its_own() {
         let dir = fresh_config_dir("esc-tool-finishes");
         let _guard = TempDirGuard(dir.clone());
@@ -1040,7 +1024,6 @@ mod rewind_macros_and_queue_drain {
     /// once the strip's preview is gone. Under NO_COLOR the marker is the
     /// only distinction left.
     #[test]
-    #[serial]
     fn a_line_sent_mid_turn_is_committed_to_the_transcript_when_the_model_reads_it() {
         let dir = fresh_config_dir("mid-turn-cell");
         let _guard = TempDirGuard(dir.clone());
@@ -1111,7 +1094,6 @@ mod rewind_macros_and_queue_drain {
     /// the macro's exchanges stay and the UI is live afterwards. Both macro
     /// invocations are one macro turn.
     #[test]
-    #[serial]
     fn the_rewind_picker_stops_at_a_macro_row_with_a_notice_and_pops_the_newer_exchange() {
         let mut misses: Vec<String> = Vec::new();
         for invocation in MACRO_INVOCATIONS {
@@ -1227,7 +1209,6 @@ mod rewind_macros_and_queue_drain {
     /// transcript still shows is in the request, and the popped one is not.
     /// Run for both ways of invoking the macro.
     #[test]
-    #[serial]
     fn rewinding_past_a_macro_row_keeps_the_session_in_step_with_the_transcript() {
         let mut misses: Vec<String> = Vec::new();
         for invocation in MACRO_INVOCATIONS {
@@ -1369,7 +1350,6 @@ mod rewind_macros_and_queue_drain {
     /// line to `.i`, then Tab and Enter: the UI stays up both times, twice in
     /// one session, and a fresh `.` still opens the palette afterwards.
     #[test]
-    #[serial]
     fn tab_and_enter_on_a_palette_outlived_by_an_editor_shortened_line_do_not_crash_twice() {
         let dir = fresh_config_dir("stale-palette-tab");
         let _guard = TempDirGuard(dir.clone());
@@ -1435,7 +1415,6 @@ mod rewind_macros_and_queue_drain {
     /// The editor empties the line under an open palette: Tab, then Enter on
     /// the empty composer, neither crashes; the placeholder is back.
     #[test]
-    #[serial]
     fn tab_and_enter_after_an_editor_empties_the_line_under_a_palette_do_not_crash() {
         let dir = fresh_config_dir("stale-palette-empty");
         let _guard = TempDirGuard(dir.clone());
@@ -1483,7 +1462,6 @@ mod rewind_macros_and_queue_drain {
     /// after it; `A` still appends; Enter submits exactly the edited text.
     /// Every step is observed before the verdict.
     #[test]
-    #[serial]
     fn vi_normal_mode_keeps_the_cursor_on_the_last_character_at_the_end_of_a_line() {
         let dir = fresh_config_dir("vi-eol-clamp");
         let _guard = TempDirGuard(dir.clone());
@@ -1586,7 +1564,7 @@ mod hidden_verbs_history_and_barriers {
     //! command's grandchild dies on Esc while its shell still leads the
     //! group; Ctrl+D during a turn drops the queued lines. The built binary
     //! on a pseudo-terminal, a scripted fake model where a turn has to be
-    //! held open. Unix-only and serial like its sibling pty modules.
+    //! held open. Unix-only like its sibling pty modules.
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -1594,7 +1572,6 @@ mod hidden_verbs_history_and_barriers {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// The verbs the palette left out while their prompts still refused
     /// under the UI, each paired with a typed head that narrows the palette
@@ -1768,7 +1745,6 @@ mod hidden_verbs_history_and_barriers {
     /// `formerly_hidden_verbs_are_rows_for_their_heads_in_every_state` in
     /// `src/tui/bottom_pane.rs`; this one drives the real state changes.
     #[test]
-    #[serial]
     fn formerly_hidden_verbs_are_listed_in_the_palette_cold_and_warm_under_dot() {
         assert_formerly_hidden_verbs_are_listed("", '.', "listed-warm-dot");
     }
@@ -1779,7 +1755,6 @@ mod hidden_verbs_history_and_barriers {
     /// anything to ask), never a hang or a crash, and the composer takes
     /// keys afterwards. (`.install`/`.update` reach the network.)
     #[test]
-    #[serial]
     fn a_formerly_hidden_verb_typed_in_full_still_runs_and_the_ui_survives() {
         let dir = fresh_config_dir("listed-typed");
         let _guard = TempDirGuard(dir.clone());
@@ -1829,7 +1804,6 @@ mod hidden_verbs_history_and_barriers {
     /// recall without a band too. The palette returns with the next real
     /// edit.
     #[test]
-    #[serial]
     fn walking_the_history_with_up_down_and_ctrl_r_never_reopens_the_palette() {
         let dir = fresh_config_dir("history-walk");
         let _guard = TempDirGuard(dir.clone());
@@ -1972,7 +1946,6 @@ mod hidden_verbs_history_and_barriers {
     /// without the macro-stop notice, and choosing `before` pops both
     /// exchanges and prefills `before`.
     #[test]
-    #[serial]
     fn macro_enable_is_not_a_rewind_stop_and_two_rows_pop_two_exchanges() {
         let dir = fresh_config_dir("rewind-macro-enable");
         let _guard = TempDirGuard(dir.clone());
@@ -2061,7 +2034,6 @@ mod hidden_verbs_history_and_barriers {
     /// cannot crash it, no macro-internal prompt is offered or prefilled, the
     /// macro's exchanges stay, and the composer takes keys afterwards.
     #[test]
-    #[serial]
     fn esc_esc_with_nothing_above_the_macro_turn_does_not_crash_or_pop() {
         let dir = fresh_config_dir("rewind-only-macro");
         let _guard = TempDirGuard(dir.clone());
@@ -2144,7 +2116,6 @@ mod hidden_verbs_history_and_barriers {
     /// shell's group within two seconds of Esc: the exited shell is kept a
     /// zombie until then, so its pid still names the group it led.
     #[test]
-    #[serial]
     fn a_backtick_document_commands_grandchild_dies_on_esc_even_after_its_shell_exited() {
         let dir = fresh_config_dir("backtick-grandchild");
         let _guard = TempDirGuard(dir.clone());
@@ -2223,7 +2194,6 @@ mod hidden_verbs_history_and_barriers {
     /// cleanly (exit 0, terminal restored) within the deadline, and the
     /// queued line never opens a request of its own on the way out.
     #[test]
-    #[serial]
     fn ctrl_d_during_a_tool_round_quits_without_sending_the_queued_line() {
         let dir = fresh_config_dir("ctrl-d-queued");
         let _guard = TempDirGuard(dir.clone());
@@ -2298,15 +2268,13 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     //! swaps it with the newest queued line instead of wiping it; Ctrl+D
     //! purges the turn queue even when the tool finishes right behind it.
     //! The built binary on a pseudo-terminal, a scripted fake model where a
-    //! turn has to be held open. Unix-only and serial like its sibling pty
-    //! modules.
+    //! turn has to be held open. Unix-only like its sibling pty modules.
     use std::fs;
     use std::time::{Duration, Instant};
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// A tool that asks through one of the prompt helpers (`call` is the
     /// helper invocation) and records the answer it got at `out`.
@@ -2326,7 +2294,8 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
          \x20   local out v\n\
          \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
          \x20   v=\"$({call})\"\n\
-         \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out\"\n\
+         \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out.part\"\n\
+         \x20   mv \"$out.part\" \"$out\"\n\
          \x20   echo \"fixture prompt answered k7p\" >> \"$LLM_OUTPUT\"\n\
          }}\n"
         )
@@ -2428,7 +2397,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// its mid-turn cell and reply, keeps the older exchange, and prefills
     /// the opener.
     #[test]
-    #[serial]
     fn a_mid_turn_cell_has_a_faded_marker_and_is_neither_a_rewind_row_nor_a_barrier() {
         let dir = fresh_config_dir("mid-turn-rewind");
         let _guard = TempDirGuard(dir.clone());
@@ -2590,7 +2558,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// line off and puts the line in the composer; the second takes the
     /// prompt and its tool row off and puts the prompt in the composer.
     #[test]
-    #[serial]
     fn slash_undo_takes_a_tool_turn_off_the_screen_it_drew_below_a_left_session() {
         let dir = fresh_config_dir("slash-undo-tool-turn");
         let _guard = TempDirGuard(dir.clone());
@@ -2710,7 +2677,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// prompt stays on screen and the line comes back to the composer. The
     /// second `.undo` takes back the prompt.
     #[test]
-    #[serial]
     fn undo_after_a_mid_turn_line_takes_back_only_that_line_first() {
         let dir = fresh_config_dir("mid-turn-undo");
         let _guard = TempDirGuard(dir.clone());
@@ -2795,7 +2761,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// not `before`; choosing `after-one` pops two exchanges, keeps `before`
     /// and the macro's cells, and prefills `after-one`.
     #[test]
-    #[serial]
     fn disabling_a_macro_after_it_ran_does_not_move_the_rewind_barrier() {
         let dir = fresh_config_dir("barrier-disable-after");
         let _guard = TempDirGuard(dir.clone());
@@ -2893,7 +2858,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// notice, and re-enabling later changes nothing retroactively. Choosing
     /// `before` pops both exchanges and prefills `before`.
     #[test]
-    #[serial]
     fn a_disabled_macro_typed_later_commits_no_barrier_and_enabling_it_is_not_retroactive() {
         let dir = fresh_config_dir("barrier-disable-before");
         let _guard = TempDirGuard(dir.clone());
@@ -2979,7 +2943,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// the gates have passed, Space ticks the highlighted row and Enter
     /// sends exactly that row to the tool.
     #[test]
-    #[serial]
     fn typeahead_space_as_a_checkbox_modal_appears_ticks_nothing() {
         let dir = fresh_config_dir("checkbox-typeahead");
         let _guard = TempDirGuard(dir.clone());
@@ -3083,7 +3046,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// the draft (`draft-b`) in the composer, which Enter sends as the next
     /// prompt.
     #[test]
-    #[serial]
     fn alt_up_over_a_draft_swaps_it_with_the_newest_queued_line() {
         let dir = fresh_config_dir("alt-up-swap");
         let _guard = TempDirGuard(dir.clone());
@@ -3237,7 +3199,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
     /// ends cleanly within the deadline and the queued line reaches no
     /// request body; no scripted reply behind the quit streams.
     #[test]
-    #[serial]
     fn ctrl_d_purges_the_turn_queue_even_when_the_tool_is_released_right_after() {
         let dir = fresh_config_dir("ctrl-d-release");
         let _guard = TempDirGuard(dir.clone());
@@ -3306,13 +3267,12 @@ mod sent_line_failed_macro_and_sigterm {
     //! is not); SIGTERM with queued lines drops them even when the tool is
     //! released in the same instant. The built binary on a pseudo-terminal,
     //! a scripted fake model where a tool round or a session is needed.
-    //! Unix-only and serial like its sibling pty modules.
+    //! Unix-only like its sibling pty modules.
     use std::fs;
     use std::time::{Duration, Instant};
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     // ---------------------------------------------------------------------
     // A line the model received leaves the strip while the turn still runs,
@@ -3328,7 +3288,6 @@ mod sent_line_failed_macro_and_sigterm {
     /// (not a sent one) into the composer, Enter re-queues it, and releasing
     /// B sends it; three requests in all.
     #[test]
-    #[serial]
     fn a_sent_line_leaves_the_strip_mid_turn_and_alt_up_never_pops_it() {
         let dir = fresh_config_dir("sent-strip");
         let _guard = TempDirGuard(dir.clone());
@@ -3537,7 +3496,6 @@ mod sent_line_failed_macro_and_sigterm {
     /// notice; Enter pops `after` only; `inside` and `before` stay on the
     /// transcript and in the next request.
     #[test]
-    #[serial]
     fn a_macro_that_recorded_an_exchange_is_a_barrier_even_when_a_later_step_failed() {
         let dir = fresh_config_dir("failed-macro-barrier");
         let _guard = TempDirGuard(dir.clone());
@@ -3664,7 +3622,6 @@ mod sent_line_failed_macro_and_sigterm {
     /// `after` AND `before`: a macro that neither succeeded nor recorded an
     /// exchange cuts nothing.
     #[test]
-    #[serial]
     fn a_macro_that_failed_before_any_exchange_is_not_a_barrier() {
         let dir = fresh_config_dir("empty-failed-macro");
         let _guard = TempDirGuard(dir.clone());
@@ -3733,7 +3690,6 @@ mod sent_line_failed_macro_and_sigterm {
     /// the process leaves cleanly within the deadline, neither line reaches a
     /// request body, and the scripted reply behind the exit never streams.
     #[test]
-    #[serial]
     fn sigterm_purges_the_turn_queue_even_when_the_tool_is_released_right_after() {
         let dir = fresh_config_dir("sigterm-release");
         let _guard = TempDirGuard(dir.clone());
@@ -3810,16 +3766,15 @@ mod success_gated_barriers_band_close_and_headless_create {
     //! `--headless --macro` refuses `.role <new>` and `.macro <new>` without
     //! creating a role or macro file or launching an editor. The built binary
     //! on a pseudo-terminal, a scripted fake model where a session has to
-    //! record exchanges. Unix-only and serial like its sibling pty modules.
+    //! record exchanges. Unix-only like its sibling pty modules.
     use std::fs;
     use std::path::Path;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     use super::common::fake_llm::{FakeLlm, Reply};
-    use super::common::pty::Pty;
+    use super::common::pty::{Pty, spawn_child};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// The stop notice names what cut the list ("the last macro turn", "the
     /// last session command"); the prefix is the contract.
@@ -3861,7 +3816,6 @@ mod success_gated_barriers_band_close_and_headless_create {
     /// next request carries neither popped exchange (session and transcript
     /// in step).
     #[test]
-    #[serial]
     fn a_failed_dot_session_inside_a_session_is_not_a_rewind_barrier() {
         let dir = fresh_config_dir("failed-session");
         let _guard = TempDirGuard(dir.clone());
@@ -3983,7 +3937,6 @@ mod success_gated_barriers_band_close_and_headless_create {
     /// the notice; choosing it pops one exchange, keeps `before`, prefills
     /// `after`, and the next request still carries `before` but not `after`.
     #[test]
-    #[serial]
     fn editing_the_session_is_a_rewind_barrier() {
         let dir = fresh_config_dir("edit-session-barrier");
         let _guard = TempDirGuard(dir.clone());
@@ -4102,7 +4055,6 @@ mod success_gated_barriers_band_close_and_headless_create {
     /// runs), `after`: nothing was edited, so the picker offers both prompts
     /// with no notice and choosing `before` pops both.
     #[test]
-    #[serial]
     fn a_failed_edit_session_outside_a_session_is_not_a_rewind_barrier() {
         let dir = fresh_config_dir("edit-session-failed");
         let _guard = TempDirGuard(dir.clone());
@@ -4288,7 +4240,6 @@ mod success_gated_barriers_band_close_and_headless_create {
     /// Ctrl+C and Ctrl+D over the history-search band and the rewind picker:
     /// four spawns, each closes the band then quits on the repeat.
     #[test]
-    #[serial]
     fn ctrl_c_and_ctrl_d_close_an_open_band_before_they_quit() {
         let mut misses: Vec<String> = Vec::new();
         for (band, key, key_name) in [
@@ -4324,7 +4275,7 @@ mod success_gated_barriers_band_close_and_headless_create {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
+        let mut child = spawn_child(&mut cmd).unwrap();
         let deadline = Instant::now() + PTY_DEADLINE;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -4346,7 +4297,6 @@ mod success_gated_barriers_band_close_and_headless_create {
     /// no editor, the creation gate's refusal. Macro `mkmacro` = `.macro
     /// m8-macro`: the same for a macro.
     #[test]
-    #[serial]
     fn a_headless_macro_cannot_create_a_role_or_a_macro() {
         let dir = fresh_config_dir("headless-create");
         let _guard = TempDirGuard(dir.clone());
@@ -4426,13 +4376,12 @@ mod zombie_hold_editor_parity_and_creation_barriers {
     //! editor (no request made) is not a rewind barrier yet its file exists;
     //! `.role <new>` writes the role file with the editor's content and `n`
     //! creates nothing. The built binary on a pseudo-terminal with the
-    //! dry-run model. Unix-only and serial like its sibling pty modules.
+    //! dry-run model. Unix-only like its sibling pty modules.
     use std::fs;
     use std::time::{Duration, Instant};
 
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// [`quit_clearing_any_draft`], then checks the terminal came back and
     /// nothing panicked on the way.
@@ -4497,7 +4446,6 @@ mod zombie_hold_editor_parity_and_creation_barriers {
     /// it) with a live blocker; the blocker dies, the other sleeper's fate
     /// is reported, not asserted.
     #[test]
-    #[serial]
     fn a_no_wait_orphan_dies_on_esc_and_on_ctrl_c_while_its_shell_is_unreaped() {
         let dir = fresh_config_dir("zombie-hold");
         let _guard = TempDirGuard(dir.clone());
@@ -4689,7 +4637,6 @@ mod zombie_hold_editor_parity_and_creation_barriers {
     /// exactly one report naming the exit status 3, and the two reports are
     /// the same text.
     #[test]
-    #[serial]
     fn ctrl_o_and_dot_edit_report_a_modifying_editor_that_exits_3_identically() {
         const EDITOR: &str = "#!/bin/sh\nprintf ' edited-by-script\\n' >> \"$1\"\nexit 3\n";
         let (from_ctrl_o, ctrl_o_frame) =
@@ -4763,7 +4710,6 @@ mod zombie_hold_editor_parity_and_creation_barriers {
     /// macro turn" notice; choosing `before-create` pops both and prefills
     /// it.
     #[test]
-    #[serial]
     fn creating_a_macro_in_the_editor_is_not_a_rewind_barrier_and_writes_its_file() {
         let dir = fresh_config_dir("macro-create-barrier");
         let _guard = TempDirGuard(dir.clone());
@@ -4859,7 +4805,6 @@ mod zombie_hold_editor_parity_and_creation_barriers {
     /// carries the marker; no editor report is shown; the UI takes keys and
     /// quits cleanly.
     #[test]
-    #[serial]
     fn dot_role_new_writes_the_role_file_with_the_editors_content_and_n_creates_nothing() {
         let dir = fresh_config_dir("role-create");
         let _guard = TempDirGuard(dir.clone());

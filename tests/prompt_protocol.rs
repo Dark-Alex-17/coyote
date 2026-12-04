@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, iter, process, thread};
 
 use common::fake_llm::{FakeLlm, Reply};
-use common::pty::Pty;
+use common::pty::{Pty, spawn_child};
 
 const HELPER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -187,6 +187,7 @@ fn confirm_without_channel_reads_the_controlling_terminal() {
         .env_remove("COYOTE_UI")
         .env("TERM", "xterm");
     let mut pty = Pty::spawn(cmd).unwrap();
+    pty.leave_cursor_position_query_unanswered();
     pty.wait_for("(y/N)", PTY_DEADLINE).unwrap();
     pty.send(b"\x1b[5;1R").unwrap();
     pty.send(b"y").unwrap();
@@ -261,6 +262,7 @@ fn bash_confirm_without_channel_shows_a_command_in_full() {
         .env_remove("COYOTE_UI")
         .env("TERM", "xterm");
     let mut pty = Pty::spawn(cmd).unwrap();
+    pty.leave_cursor_position_query_unanswered();
     let shown = pty
         .wait_for("gone-x7x (y/N)", PTY_DEADLINE)
         .expect("the command was cut short");
@@ -606,6 +608,7 @@ fn outside_the_tui_bash_confirm_without_channel_still_asks_the_terminal() {
         .env("COYOTE_UI", "repl")
         .env("TERM", "xterm");
     let mut pty = Pty::spawn(cmd).unwrap();
+    pty.leave_cursor_position_query_unanswered();
     pty.wait_for("(y/N)", PTY_DEADLINE).unwrap();
     pty.send(b"\x1b[5;1R").unwrap();
     pty.send(b"n").unwrap();
@@ -1490,11 +1493,15 @@ fn ts_runtime() -> Option<&'static str> {
     let probe = dir.join("probe.ts");
     fs::write(&probe, "const n: number = 1;\nconsole.log(n);\n").unwrap();
     let run_probe = || {
-        Command::new("node")
-            .arg(&probe)
-            .env("NODE_NO_WARNINGS", "1")
-            .stdin(Stdio::null())
-            .output()
+        spawn_child(
+            Command::new("node")
+                .arg(&probe)
+                .env("NODE_NO_WARNINGS", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .and_then(process::Child::wait_with_output)
     };
     let clean = |out: &std::io::Result<Output>| {
         out.as_ref()
@@ -1643,7 +1650,7 @@ fn run_coyote(dir: &Path, args: &[&str]) -> Output {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = common::pty::detached(&mut cmd).spawn().unwrap();
+    let mut child = spawn_child(common::pty::detached(&mut cmd)).unwrap();
     let pid = child.id();
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());

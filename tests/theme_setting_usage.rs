@@ -6,8 +6,7 @@
 //! not answer. Each case runs the binary on a pseudo-terminal through the
 //! shared harness (highlighting, and with it the theme, is off when stdout
 //! is not a terminal) with the config and cache directories under a scratch
-//! directory and checks that it exits 0. Unix-only; the cases run one at a
-//! time for the same fork/openpty reason as the other pty suites.
+//! directory and checks that it exits 0. Unix-only.
 #![cfg(unix)]
 
 mod common;
@@ -15,17 +14,17 @@ mod common;
 use std::time::Duration;
 
 use common::tui_harness::{
-    TempDirGuard, exit_code, fresh_config_dir, spawn_with_args, write_config,
+    TempDirGuard, exit_code, fresh_config_dir, spawn_with_args_detecting_theme, write_config,
 };
-use serial_test::serial;
 
 /// Runs `coyote --info` on a pty with `extra_config` appended to the dry-run
-/// config and `envs` added, and returns the value of its `theme` row.
+/// config and `envs` added, and returns the value of its `theme` row. The
+/// harness's own theme variable is left out, so only `envs` sets one.
 fn info_theme(extra_config: &str, envs: &[(&str, &str)]) -> String {
     let dir = fresh_config_dir("theme-setting");
     let _guard = TempDirGuard(dir.clone());
     write_config(&dir, extra_config);
-    let mut pty = spawn_with_args(&dir, envs, &["--info"]);
+    let mut pty = spawn_with_args_detecting_theme(&dir, envs, &["--info"]);
     let text = pty
         .wait_for("tty-probe-done", Duration::from_secs(30))
         .unwrap();
@@ -39,21 +38,18 @@ fn info_theme(extra_config: &str, envs: &[(&str, &str)]) -> String {
 }
 
 #[test]
-#[serial]
 fn config_theme_light_or_dark_picks_one() {
     assert_eq!(info_theme("theme: light\n", &[]), "light");
     assert_eq!(info_theme("theme: dark\n", &[]), "dark");
 }
 
 #[test]
-#[serial]
 fn coyote_theme_sets_the_theme_when_the_config_leaves_it_null() {
     assert_eq!(info_theme("", &[("COYOTE_THEME", "light")]), "light");
     assert_eq!(info_theme("", &[("COYOTE_THEME", "dark")]), "dark");
 }
 
 #[test]
-#[serial]
 fn a_config_theme_wins_over_coyote_theme() {
     assert_eq!(
         info_theme("theme: light\n", &[("COYOTE_THEME", "dark")]),
@@ -74,7 +70,8 @@ const BLACK: &[u8] = b"rgb:0000/0000/0000";
 /// with `extra_config` and `envs`, answers the terminal color queries
 /// with `background` (and the contrasting foreground) when it is given,
 /// and returns the foreground SGR sequences the highlighted block was
-/// painted with: the fingerprint of the theme in use.
+/// painted with: the fingerprint of the theme in use. The harness's own
+/// theme variable is left out, so a null `theme` detects one.
 fn code_block_colors(
     extra_config: &str,
     envs: &[(&str, &str)],
@@ -83,7 +80,7 @@ fn code_block_colors(
     let dir = fresh_config_dir("theme-render");
     let _guard = TempDirGuard(dir.clone());
     write_config(&dir, extra_config);
-    let mut pty = spawn_with_args(
+    let mut pty = spawn_with_args_detecting_theme(
         &dir,
         envs,
         &["'```rust\nfn main() { let x = \"hi\"; }\n```'"],
@@ -121,7 +118,6 @@ fn code_block_colors(
 }
 
 #[test]
-#[serial]
 fn a_null_theme_follows_the_terminal_background_and_falls_back_to_dark() {
     let light = code_block_colors("theme: light\n", &[], None);
     let dark = code_block_colors("theme: dark\n", &[], None);

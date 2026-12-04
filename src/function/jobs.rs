@@ -19,6 +19,7 @@ use crate::mcp::{
 };
 use crate::supervisor::notification::job_notification;
 use crate::supervisor::{JobHandle, JobResult, JobState, JobStatus, Supervisor, TaskKind};
+use crate::tui::job_kill_grace;
 use crate::utils::fs::TempFileGuard;
 use crate::utils::{
     create_abort_signal, latch_user_interrupt, muted_warning_text, temp_file, wait_abort_signal,
@@ -345,9 +346,12 @@ pub fn job_function_declarations() -> Vec<FunctionDeclaration> {
         },
         FunctionDeclaration {
             name: format!("{JOB_FUNCTION_PREFIX}cancel"),
-            description: "Cancel a background job: kills its process (SIGTERM, then SIGKILL after a 5s grace) and \
-                          discards the handle. Returns any partial output captured so far. The id cannot be used \
-                          afterwards.".to_string(),
+            description: format!(
+                "Cancel a background job: kills its process (SIGTERM, then SIGKILL after a {:?} grace) and \
+                 discards the handle. Returns any partial output captured so far. The id cannot be used \
+                 afterwards.",
+                job_kill_grace()
+            ),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),
                 properties: Some(IndexMap::from([(
@@ -841,7 +845,7 @@ async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
     // Ctrl-C/exit teardown SIGTERMs the group without escalating, so a
     // TERM-ignoring process would hang this join forever. Bound it and
     // escalate to a group SIGKILL, gated on the pgid still being set.
-    let joined = match time::timeout(JOB_KILL_GRACE, &mut handle.join_handle).await {
+    let joined = match time::timeout(job_kill_grace(), &mut handle.join_handle).await {
         Ok(joined) => joined,
         Err(_) => {
             #[cfg(unix)]
@@ -849,7 +853,7 @@ async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
                 unsafe { libc::killpg(pgid, libc::SIGKILL) };
             }
 
-            match time::timeout(JOB_KILL_GRACE, &mut handle.join_handle).await {
+            match time::timeout(job_kill_grace(), &mut handle.join_handle).await {
                 Ok(joined) => joined,
                 Err(_) => {
                     handle.join_handle.abort();
@@ -1162,7 +1166,7 @@ async fn kill_job_with_grace(handle: &mut JobHandle) {
         let pgid = handle.state.lock().pgid;
         if let Some(pgid) = pgid {
             unsafe { libc::killpg(pgid, libc::SIGTERM) };
-            if time::timeout(JOB_KILL_GRACE, &mut handle.join_handle)
+            if time::timeout(job_kill_grace(), &mut handle.join_handle)
                 .await
                 .is_ok()
             {
@@ -1174,7 +1178,7 @@ async fn kill_job_with_grace(handle: &mut JobHandle) {
         }
     }
     handle.join_handle.abort();
-    let _ = time::timeout(JOB_KILL_GRACE, &mut handle.join_handle).await;
+    let _ = time::timeout(job_kill_grace(), &mut handle.join_handle).await;
 }
 
 /// Cancel and deregister the named jobs, if still registered. Used by graph
@@ -1640,7 +1644,7 @@ async fn kill_expired_job(child: &mut tokio::process::Child, state: &Arc<Mutex<J
         let pgid = state.lock().pgid;
         if let Some(pgid) = pgid {
             unsafe { libc::killpg(pgid, libc::SIGTERM) };
-            if time::timeout(JOB_KILL_GRACE, child.wait()).await.is_err() {
+            if time::timeout(job_kill_grace(), child.wait()).await.is_err() {
                 unsafe { libc::killpg(pgid, libc::SIGKILL) };
                 let _ = child.wait().await;
             }
@@ -3057,8 +3061,9 @@ mod tests {
     /// Besides completion and a pending escalation, the target's own cancel
     /// is the only exit a spawned child's collect has. The fixture task ends
     /// on its abort signal the way a killed process job does; an unresponsive
-    /// task would instead sit through both `JOB_KILL_GRACE` joins before
-    /// being aborted.
+    /// task would instead sit through both `job_kill_grace()` joins (the
+    /// constant, unless a debug build's hook shortens it) before being
+    /// aborted.
     #[test]
     fn handle_collect_in_a_child_returns_on_the_target_cancel() {
         run_async(async {

@@ -4,8 +4,7 @@
 //! both. Each "editor" is a script that records its own name and exits, so
 //! the check is which one ran. The REPL runs on a pseudo-terminal through
 //! the shared harness with the config and cache directories under a
-//! scratch directory. Unix-only; the cases run one at a time for the same
-//! fork/openpty reason as the other pty suites.
+//! scratch directory. Unix-only.
 #![cfg(unix)]
 
 mod common;
@@ -20,7 +19,6 @@ use common::tui_harness::{
     PTY_DEADLINE, TempDirGuard, WAIT_WRAPPER, exit_code, fresh_config_dir, spawn_repl_under,
     wait_for_repl_prompt, write_config,
 };
-use serial_test::serial;
 
 const EDITORS: [&str; 3] = ["visual", "editor", "configured"];
 
@@ -95,19 +93,16 @@ fn editors_run(config_editor: bool, visual: bool, editor: bool) -> Vec<String> {
 }
 
 #[test]
-#[serial]
 fn a_null_editor_opens_visual_before_editor() {
     assert_eq!(editors_run(false, true, true), ["visual"]);
 }
 
 #[test]
-#[serial]
 fn a_null_editor_falls_back_to_editor_without_visual() {
     assert_eq!(editors_run(false, false, true), ["editor"]);
 }
 
 #[test]
-#[serial]
 fn a_configured_editor_wins_over_visual_and_editor() {
     assert_eq!(editors_run(true, true, true), ["configured"]);
 }

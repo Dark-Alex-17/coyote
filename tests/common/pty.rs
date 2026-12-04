@@ -1,4 +1,6 @@
 use std::process::Command;
+#[cfg(unix)]
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// Detaches the child from the test runner's controlling terminal, so its
 /// `/dev/tty` probe fails and terminal-size lookups fall through to
@@ -25,11 +27,173 @@ pub fn detached(cmd: &mut Command) -> &mut Command {
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
 }
 
+/// Held across every child spawn in the test process. A fork landing
+/// between another test's `openpty` and its `exec` has failed that spawn
+/// with a garbled errno, and a pair opened while another thread forks can
+/// leak a side into the wrong child before close-on-exec is set on it.
+/// [`Pty::spawn`] holds it from `openpty` until the child has exec'd;
+/// every other spawn takes it through [`spawn_child`].
+#[cfg(unix)]
+pub fn spawn_lock() -> MutexGuard<'static, ()> {
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+    SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Spawns `cmd` under [`spawn_lock`]. The lock is released once the child
+/// has exec'd, so a caller waits for it outside the lock.
+#[cfg(unix)]
+pub fn spawn_child(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let _spawning = spawn_lock();
+    cmd.spawn()
+}
+
+/// How many threads of one test process may drive a pty at once: the cap
+/// `.config/nextest.toml` puts on its `pty` group, for runs under
+/// `cargo test`. nextest gives every test a process of its own, where the
+/// cap never binds.
+#[cfg(unix)]
+const PTY_SLOTS: usize = 8;
+
+/// How long a slot acquire waits before it panics: three times the
+/// harness's 20 s pty deadline. `cargo test` has no per-test timeout, so
+/// without a cap a slot never freed would hang the whole run. A
+/// [`PtySlot`] counts it from the last slot freed, since behind an
+/// [`AllPtySlots`] it waits out the drain and the exclusive test too.
+#[cfg(unix)]
+const SLOT_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `draining` is set while an [`AllPtySlots::acquire`] waits, so the
+/// slots freed meanwhile go to it instead of back to waiting tests.
+#[cfg(unix)]
+struct SlotState {
+    free: usize,
+    draining: bool,
+}
+
+#[cfg(unix)]
+static SLOT_STATE: Mutex<SlotState> = Mutex::new(SlotState {
+    free: PTY_SLOTS,
+    draining: false,
+});
+#[cfg(unix)]
+static PTY_SLOT_FREED: Condvar = Condvar::new();
+
+#[cfg(unix)]
+fn slot_state() -> MutexGuard<'static, SlotState> {
+    SLOT_STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+thread_local! {
+    static HOLDS_PTY_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One of the [`PTY_SLOTS`], held by the first live [`Pty`] of a test
+/// thread. Later ones on the same thread take none, so a test driving two
+/// terminals cannot wait on a slot it holds itself.
+///
+/// The bookkeeping is per thread, so it holds only while a test drives
+/// its terminals from one thread: a [`Pty`] must be dropped on the thread
+/// that spawned it, and a test that spawns from helper threads takes one
+/// slot per thread.
+#[cfg(unix)]
+struct PtySlot;
+
+#[cfg(unix)]
+impl PtySlot {
+    fn acquire() -> Option<PtySlot> {
+        if HOLDS_PTY_SLOT.get() {
+            return None;
+        }
+        let mut state = slot_state();
+        while state.draining || state.free == 0 {
+            let waited;
+            (state, waited) = PTY_SLOT_FREED
+                .wait_timeout(state, SLOT_WAIT_CAP)
+                .unwrap_or_else(PoisonError::into_inner);
+            if waited.timed_out() && (state.draining || state.free == 0) {
+                let held = PTY_SLOTS - state.free;
+                let draining = state.draining;
+                drop(state);
+                panic!(
+                    "PtySlot: no pty slot freed for {SLOT_WAIT_CAP:?} \
+                     ({held} of {PTY_SLOTS} held, all-slots drain pending: {draining})"
+                );
+            }
+        }
+        state.free -= 1;
+        HOLDS_PTY_SLOT.set(true);
+        Some(PtySlot)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PtySlot {
+    fn drop(&mut self) {
+        slot_state().free += 1;
+        PTY_SLOT_FREED.notify_all();
+        HOLDS_PTY_SLOT.set(false);
+    }
+}
+
+/// Every one of the [`PTY_SLOTS`] at once, for a test that loads the
+/// whole host and must not run beside another pty test of its process
+/// under `cargo test`. Its [`Pty`]s take no slot of their own. Take it
+/// before the thread spawns any [`Pty`] and drop it on the same thread.
+/// While it waits, no other test takes a freed slot, so the running ones
+/// drain and it cannot starve.
+/// Under nextest the test's `threads-required` override in
+/// `.config/nextest.toml` keeps the other processes away instead.
+#[cfg(unix)]
+pub struct AllPtySlots;
+
+#[cfg(unix)]
+impl AllPtySlots {
+    pub fn acquire() -> AllPtySlots {
+        assert!(
+            !HOLDS_PTY_SLOT.get(),
+            "AllPtySlots taken on a thread that already holds a pty slot"
+        );
+        let (mut state, waited) = PTY_SLOT_FREED
+            .wait_timeout_while(slot_state(), SLOT_WAIT_CAP, |state| state.draining)
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            drop(state);
+            panic!("AllPtySlots: another all-slots acquire still pending after {SLOT_WAIT_CAP:?}");
+        }
+        state.draining = true;
+        let (mut state, waited) = PTY_SLOT_FREED
+            .wait_timeout_while(state, SLOT_WAIT_CAP, |state| state.free < PTY_SLOTS)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.draining = false;
+        if waited.timed_out() {
+            let held = PTY_SLOTS - state.free;
+            drop(state);
+            PTY_SLOT_FREED.notify_all();
+            panic!(
+                "AllPtySlots: {held} of {PTY_SLOTS} pty slots still held after {SLOT_WAIT_CAP:?}"
+            );
+        }
+        state.free = 0;
+        HOLDS_PTY_SLOT.set(true);
+        AllPtySlots
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AllPtySlots {
+    fn drop(&mut self) {
+        slot_state().free = PTY_SLOTS;
+        PTY_SLOT_FREED.notify_all();
+        HOLDS_PTY_SLOT.set(false);
+    }
+}
+
 /// A child running with a pseudo-terminal as its controlling tty and as
 /// all three standard streams; the test holds the master side. Like a
 /// terminal without the kitty keyboard protocol, it answers crossterm's
 /// keyboard-enhancement probe with device attributes alone, unless the
-/// test opts out.
+/// test opts out, and it answers every cursor-position query.
 #[cfg(unix)]
 pub struct Pty {
     master: std::fs::File,
@@ -37,6 +201,11 @@ pub struct Pty {
     raw: Vec<u8>,
     answers_keyboard_probe: bool,
     keyboard_probe_answered: usize,
+    answers_cursor_position_query: bool,
+    cursor_position_query_answered: usize,
+    /// Fields drop after `Drop::drop` and in declaration order, so the slot
+    /// frees only once the child is reaped and the master closed.
+    _slot: Option<PtySlot>,
 }
 
 /// crossterm's keyboard-enhancement probe: the flags query, then a
@@ -47,6 +216,13 @@ const KEYBOARD_PROBE: &[u8] = b"\x1b[?u\x1b[c";
 /// of it: crossterm reads that as no keyboard-enhancement support.
 #[cfg(unix)]
 const KEYBOARD_PROBE_REPLY: &[u8] = b"\x1b[?62;22c";
+/// A cursor-position query (DSR 6). The reply puts the cursor on the
+/// bottom row, the guess reedline and the stream painter fall back to,
+/// and in the column an `ESC [ <n> G` right before the query moved it to
+/// (else the first): the cursor resync moves to a sentinel column and
+/// counts only a reply that names it.
+#[cfg(unix)]
+const CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
 
 #[cfg(unix)]
 impl Pty {
@@ -55,6 +231,8 @@ impl Pty {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
 
+        let slot = PtySlot::acquire();
+        let spawning = spawn_lock();
         let (master, slave) = open_pair(40, 100)?;
         let slave_fd = slave.as_raw_fd();
         // SAFETY: the hook calls only libc functions that are plain
@@ -118,12 +296,16 @@ impl Pty {
         }
         let child = cmd.spawn()?;
         drop(slave);
+        drop(spawning);
         Ok(Pty {
             master: std::fs::File::from(master),
             child,
             raw: Vec::new(),
             answers_keyboard_probe: true,
             keyboard_probe_answered: 0,
+            answers_cursor_position_query: true,
+            cursor_position_query_answered: 0,
+            _slot: slot,
         })
     }
 
@@ -132,6 +314,12 @@ impl Pty {
     /// before the first wait.
     pub fn leave_keyboard_probe_unanswered(&mut self) {
         self.answers_keyboard_probe = false;
+    }
+
+    /// Stops the automatic reply to cursor-position queries, for a test
+    /// that answers them itself. Call it before the first wait.
+    pub fn leave_cursor_position_query_unanswered(&mut self) {
+        self.answers_cursor_position_query = false;
     }
 
     /// Reads the master until the stripped transcript contains `needle` and
@@ -147,7 +335,7 @@ impl Pty {
             if text.contains(needle) {
                 return Ok(text);
             }
-            self.pump(deadline, timeout, needle, &text)?;
+            self.pump(deadline, timeout, needle)?;
         }
     }
 
@@ -168,8 +356,7 @@ impl Pty {
             if since.contains(needle) {
                 return Ok(since);
             }
-            let text = strip_ansi(&String::from_utf8_lossy(&self.raw));
-            self.pump(deadline, timeout, needle, &text)?;
+            self.pump(deadline, timeout, needle)?;
         }
     }
 
@@ -188,29 +375,108 @@ impl Pty {
             if let Some(at) = find_bytes(&self.raw[from.min(self.raw.len())..], needle) {
                 return Ok(from + at);
             }
-            let text = strip_ansi(&String::from_utf8_lossy(&self.raw));
             let shown = String::from_utf8_lossy(needle).into_owned();
-            self.pump(deadline, timeout, &shown, &text)?;
+            self.pump(deadline, timeout, &shown)?;
         }
     }
 
     /// Reads whatever the child writes during `window` and returns the
     /// stripped transcript so far. For settling after an action whose
-    /// completion has no marker of its own.
+    /// completion has no marker of its own, where the output may never go
+    /// quiet; [`Pty::read_until_quiet`] ends sooner when it does.
     pub fn read_for(&mut self, window: std::time::Duration) -> String {
         let deadline = std::time::Instant::now() + window;
+        while std::time::Instant::now() < deadline
+            && self.pump(deadline, window, "the settle window").is_ok()
+        {}
+        self.transcript()
+    }
+
+    /// Reads until the child, having written at least one byte since the
+    /// call, has then written nothing for `quiet`, or until `cap` has
+    /// passed, and returns the stripped transcript so far. The settle for
+    /// an action whose effect has no marker of its own but ends in a
+    /// repaint: it stops once the output does, which on an idle UI is long
+    /// before a fixed window would. The quiet clock starts at the first
+    /// byte, so an action that draws nothing still waits the whole `cap`,
+    /// and `quiet` has to outlast any gap the action leaves in its output
+    /// before it is done.
+    pub fn read_until_quiet(
+        &mut self,
+        quiet: std::time::Duration,
+        cap: std::time::Duration,
+    ) -> String {
+        self.read_quiet(quiet, cap, None);
+        self.transcript()
+    }
+
+    /// Reads until the child has written nothing for `quiet`, counted from
+    /// the call, or until `cap` has passed: drains output already in flight
+    /// before the test acts, where silence from the start is the answer.
+    /// Returns whether the output went quiet (or the child hung up) before
+    /// `cap`.
+    pub fn drain(&mut self, quiet: std::time::Duration, cap: std::time::Duration) -> bool {
+        self.read_quiet(quiet, cap, Some(std::time::Instant::now()))
+    }
+
+    /// Reads until `quiet` has passed since `last_byte` or the latest byte
+    /// after it, or until `cap`; with no `last_byte` the quiet clock waits
+    /// for the first byte. Returns whether it stopped on a quiet spell or a
+    /// hang-up rather than at `cap`.
+    fn read_quiet(
+        &mut self,
+        quiet: std::time::Duration,
+        cap: std::time::Duration,
+        mut last_byte: Option<std::time::Instant>,
+    ) -> bool {
+        let cap_at = std::time::Instant::now() + cap;
         loop {
-            let text = strip_ansi(&String::from_utf8_lossy(&self.raw));
-            if std::time::Instant::now() >= deadline {
-                return text;
+            let quiet_at = last_byte.map(|at| at + quiet);
+            let now = std::time::Instant::now();
+            if quiet_at.is_some_and(|at| now >= at) {
+                return true;
             }
-            if self
-                .pump(deadline, window, "the settle window", &text)
-                .is_err()
-            {
-                return strip_ansi(&String::from_utf8_lossy(&self.raw));
+            if now >= cap_at {
+                return false;
+            }
+            let until = quiet_at.map_or(cap_at, |at| at.min(cap_at));
+            let before = self.raw.len();
+            match self.pump(until, quiet, "the quiet window") {
+                Err(err) if err.kind() != std::io::ErrorKind::TimedOut => return true,
+                _ => {}
+            }
+            if self.raw.len() > before {
+                last_byte = Some(std::time::Instant::now());
             }
         }
+    }
+
+    /// Reads for up to `window` until `done` holds for the raw bytes the
+    /// child wrote at or after offset `from`, checking after every read,
+    /// and returns whether it held. Unlike `wait_for`, running out of time
+    /// is not an error: the caller decides what a miss means.
+    pub fn read_until(
+        &mut self,
+        from: usize,
+        window: std::time::Duration,
+        mut done: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + window;
+        loop {
+            if done(&self.raw[from.min(self.raw.len())..]) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline
+                || self.pump(deadline, window, "the read window").is_err()
+            {
+                return done(&self.raw[from.min(self.raw.len())..]);
+            }
+        }
+    }
+
+    /// The stripped transcript so far.
+    pub fn transcript(&self) -> String {
+        strip_ansi(&String::from_utf8_lossy(&self.raw))
     }
 
     /// Every byte the child has written to the terminal so far, escapes
@@ -225,16 +491,16 @@ impl Pty {
         self.master.as_raw_fd()
     }
 
-    /// One poll-and-read step, answering any keyboard-enhancement probe it
-    /// read; errors with the stripped transcript when the deadline passes
-    /// or the slave side hangs up. `needle` only names what the caller was
-    /// waiting for in that message.
+    /// One poll-and-read step, answering any keyboard-enhancement probe or
+    /// cursor-position query it read; errors with the stripped transcript
+    /// when the deadline passes or the slave side hangs up. `needle` only
+    /// names what the caller was waiting for in that message. The message
+    /// is built only on an error: stripping a long transcript is costly.
     fn pump(
         &mut self,
         deadline: std::time::Instant,
         timeout: std::time::Duration,
         needle: &str,
-        text: &str,
     ) -> std::io::Result<()> {
         use std::io::Read;
         use std::os::fd::AsRawFd;
@@ -244,7 +510,10 @@ impl Pty {
         if remaining.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("{needle:?} did not appear within {timeout:?}:\n{text}"),
+                format!(
+                    "{needle:?} did not appear within {timeout:?}:\n{}",
+                    self.transcript()
+                ),
             ));
         }
         let mut pfd = libc::pollfd {
@@ -266,14 +535,21 @@ impl Pty {
             return Ok(());
         }
         match self.master.read(&mut buf) {
-            Ok(0) => Err(closed_early(needle, text)),
+            Ok(0) => Err(closed_early(needle, &self.transcript())),
             Ok(n) => {
                 self.raw.extend_from_slice(&buf[..n]);
-                self.answer_keyboard_probe()
-                    .map_err(|_| closed_early(needle, text))
+                match self
+                    .answer_keyboard_probe()
+                    .and_then(|()| self.answer_cursor_position_query())
+                {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(closed_early(needle, &self.transcript())),
+                }
             }
             // Linux reports a hung-up slave as EIO rather than EOF.
-            Err(err) if err.raw_os_error() == Some(libc::EIO) => Err(closed_early(needle, text)),
+            Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                Err(closed_early(needle, &self.transcript()))
+            }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(()),
             Err(err) => Err(err),
         }
@@ -286,6 +562,23 @@ impl Pty {
         while let Some(at) = find_bytes(&self.raw[self.keyboard_probe_answered..], KEYBOARD_PROBE) {
             self.keyboard_probe_answered += at + KEYBOARD_PROBE.len();
             self.send(KEYBOARD_PROBE_REPLY)?;
+        }
+        Ok(())
+    }
+
+    fn answer_cursor_position_query(&mut self) -> std::io::Result<()> {
+        if !self.answers_cursor_position_query {
+            return Ok(());
+        }
+        while let Some(at) = find_bytes(
+            &self.raw[self.cursor_position_query_answered..],
+            CURSOR_POSITION_QUERY,
+        ) {
+            let start = self.cursor_position_query_answered + at;
+            self.cursor_position_query_answered = start + CURSOR_POSITION_QUERY.len();
+            let col = column_moved_to(&self.raw[..start]).unwrap_or(1);
+            let row = self.rows()?;
+            self.send(format!("\x1b[{row};{col}R").as_bytes())?;
         }
         Ok(())
     }
@@ -355,9 +648,14 @@ impl Pty {
     /// pid is the group id its descendants inherit.
     pub fn diagnostics(&self) -> String {
         let group = self.child.id().to_string();
-        let ps = match Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,command="])
-            .output()
+        let ps = match spawn_child(
+            Command::new("ps")
+                .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,command="])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .and_then(std::process::Child::wait_with_output)
         {
             Ok(out) => String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -366,11 +664,16 @@ impl Pty {
                 .join("\n"),
             Err(err) => format!("ps failed: {err}"),
         };
-        let stty = match self
-            .master
-            .try_clone()
-            .and_then(|master| Command::new("stty").arg("-a").stdin(master).output())
-        {
+        let stty = match self.master.try_clone().and_then(|master| {
+            spawn_child(
+                Command::new("stty")
+                    .arg("-a")
+                    .stdin(master)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped()),
+            )
+            .and_then(std::process::Child::wait_with_output)
+        }) {
             Ok(out) => format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -512,6 +815,24 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return Some(0);
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The 1-based column of the `ESC [ <n> G` that `bytes` ends with, if any.
+#[cfg(unix)]
+fn column_moved_to(bytes: &[u8]) -> Option<u16> {
+    let params = bytes.strip_suffix(b"G")?;
+    let digits = params
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let (head, digits) = params.split_at(params.len() - digits);
+    head.strip_suffix(b"\x1b[")?;
+    if digits.is_empty() {
+        return Some(1);
+    }
+    let col: u16 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(col.max(1))
 }
 
 /// Drops CSI, OSC and two-byte escape sequences, leaving the printable

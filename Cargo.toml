@@ -193,6 +193,37 @@ opt-level = "z"
 # without debug assertions; tests/binary_harness_pins.rs pins this.
 debug-assertions = false
 
+# The pty tests launch the debug binary hundreds of times, and each launch
+# decodes the bundled syntaxes and themes and parses YAML config. These
+# crates run that work, so they are optimized even in dev builds; the
+# coyote crate itself keeps the plain dev profile and its debug assertions.
+[profile.dev.package.syntect]
+opt-level = 3
+
+[profile.dev.package.onig]
+opt-level = 3
+
+[profile.dev.package.onig_sys]
+opt-level = 3
+
+[profile.dev.package.bincode]
+opt-level = 3
+
+[profile.dev.package.serde_yaml]
+opt-level = 3
+
+[profile.dev.package.unsafe-libyaml]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
 # A dev build without debug assertions, for the unit test proving the
 # debug-only test hooks are compiled out; far cheaper than `--release`,
 # and without debug info since nothing ever runs it under a debugger.

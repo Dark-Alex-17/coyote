@@ -67,6 +67,7 @@ use composer::Composer;
 use context::{CtxSnapshot, SAVED_SESSION_LINE, divider_text};
 use control::{ControlRequest, cancel_report, is_plain_session_id};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+pub(crate) use debug_timing::job_kill_grace;
 use events::{Clock, FrameScheduler, TermInput};
 use help::Help;
 use history::ComposerHistory;

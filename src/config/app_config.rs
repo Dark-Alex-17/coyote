@@ -11,7 +11,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
-use syntect::highlighting::ThemeSet;
+use std::sync::LazyLock;
+use syntect::highlighting::{Theme, ThemeSet};
 use terminal_colorsaurus::{ColorScheme, QueryOptions, color_scheme};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +125,17 @@ pub struct AppConfig {
     pub sync_models_ttl_hours: u64,
 
     pub clients: Vec<ClientConfig>,
+}
+
+/// The builtin themes, decoded once per process; `render_options` runs
+/// at startup and again for each UI that builds a renderer.
+static DARK_THEME: LazyLock<Result<Theme, String>> =
+    LazyLock::new(|| decode_bin(super::DARK_THEME).map_err(|err| format!("{err:#}")));
+static LIGHT_THEME: LazyLock<Result<Theme, String>> =
+    LazyLock::new(|| decode_bin(super::LIGHT_THEME).map_err(|err| format!("{err:#}")));
+
+fn builtin_theme(theme: &'static LazyLock<Result<Theme, String>>) -> Result<Theme> {
+    LazyLock::force(theme).clone().map_err(|err| anyhow!(err))
 }
 
 impl Default for AppConfig {
@@ -477,9 +489,9 @@ impl AppConfig {
                 Some(theme)
             } else {
                 let theme = if self.light_theme() {
-                    decode_bin(super::LIGHT_THEME).context("Invalid builtin light theme")?
+                    builtin_theme(&LIGHT_THEME).context("Invalid builtin light theme")?
                 } else {
-                    decode_bin(super::DARK_THEME).context("Invalid builtin dark theme")?
+                    builtin_theme(&DARK_THEME).context("Invalid builtin dark theme")?
                 };
                 Some(theme)
             }

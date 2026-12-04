@@ -62,17 +62,20 @@ CI runs the suite with [cargo-nextest](https://nexte.st) in two steps:
 `cargo nextest run --all --profile ci-pty -E 'group(pty)'` for the suites that drive the binary on a pseudo-terminal.
 Those suites form the `pty` test group (see `.config/nextest.toml`), and a failing test from it gets one retry. The
 `ci-pty` profile runs two of them at a time; locally the group runs eight at a time, which suits a many-core host, so on
-a smaller one pass `--test-threads N` or use `just test-pty <area>`. `cargo test` still works locally.
+a smaller one pass `--test-threads N` or use `just test-pty <area>`. `just test` runs the whole suite under nextest
+(`cargo nextest run --all`). `cargo test` still works locally, without the retry.
 
 For a quicker loop, `just test-fast` runs the unit tests and every suite outside the `pty` group, and
 `just test-pty <area>` runs only the pty suites whose binary name contains `<area>`, for example `just test-pty modals`
-or `just test-pty tui_tools`. Both need `cargo-nextest`.
+or `just test-pty tui_tools`. All three recipes, `just test` included, need `cargo-nextest`: install it with
+`cargo install cargo-nextest --locked` (or `cargo binstall cargo-nextest`).
 
-A debug build of Coyote reads two variables that exist only for those suites: `COYOTE_TUI_HOTKEY_IDLE_MS` replaces the
+A debug build of Coyote reads three variables that exist only for those suites: `COYOTE_TUI_HOTKEY_IDLE_MS` replaces the
 one-second hotkey gate on modals (the pty harness sets it short, and a test that pins the gate passes `1000`), and
 `COYOTE_TUI_ELAPSED_OFFSET_SECS` adds whole seconds to the elapsed times redrawn on every frame (running rows, the
-Working status, the roster), not to a settled row's duration. A build without debug assertions ignores both; CI's
-Linux leg proves it with `cargo test --profile nodebug --bin coyote debug_timing`.
+Working status, the roster), not to a settled row's duration. `COYOTE_JOB_KILL_GRACE_MS` shortens how long a cancelled
+job may take to exit after each signal (five seconds by default, never longer). A build without debug assertions ignores
+all three; CI's Linux leg proves it with `cargo test --profile nodebug --bin coyote debug_timing`.
 
 ### Windows cross-check
 The `cfg(windows)` code can be type-checked and linted from a Linux host through the gnu target.

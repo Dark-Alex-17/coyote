@@ -1,12 +1,12 @@
 //! Real-process checks of the pty harness itself (`tests/common/pty.rs`):
 //! the child a spawn drives inherits no descriptor the test runner holds,
 //! both halves of the pair are close-on-exec from the moment they are
-//! opened, and the harness answers the keyboard-enhancement probe and no
-//! other query. The children are `sh` and `bash`; no coyote binary is involved,
-//! so the file pins no config or cache dir. The cases run one at a time:
-//! each spawn forks a session leader and takes a controlling tty, and a
-//! fork landing between another test's `openpty` and its `exec` has
-//! failed the spawn with a garbled errno.
+//! opened, and the harness answers the keyboard-enhancement probe and
+//! cursor-position queries but not the parts of the probe on their own.
+//! The children are `sh` and `bash`; no coyote binary is involved, so the
+//! file pins no config or cache dir. The cases run one at a time: the
+//! fd-leak case relies on descriptor numbers that a concurrent case's
+//! opens would shift.
 //! Next to them, two source scans: every non-exempt `tui_*.rs` suite
 //! imports the shared pty harness rather than a copy of it, and none of
 //! them declares an item that shadows one the harness exports.
@@ -19,7 +19,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
-use common::pty::Pty;
+use common::pty::{Pty, spawn_lock};
 use common::source_scan::read;
 use serial_test::serial;
 
@@ -126,7 +126,10 @@ fn has_cloexec(fd: std::os::fd::RawFd) -> bool {
 fn the_pty_pair_is_close_on_exec_on_both_sides() {
     use std::os::fd::AsRawFd;
 
-    let (master, slave) = common::pty::open_pair(40, 100).unwrap();
+    let (master, slave) = {
+        let _spawning = spawn_lock();
+        common::pty::open_pair(40, 100).unwrap()
+    };
     assert!(has_cloexec(master.as_raw_fd()), "master lacks FD_CLOEXEC");
     assert!(has_cloexec(slave.as_raw_fd()), "slave lacks FD_CLOEXEC");
     drop((master, slave));
@@ -143,12 +146,12 @@ fn the_pty_pair_is_close_on_exec_on_both_sides() {
 
 /// The harness answers crossterm's keyboard-enhancement probe, the flags
 /// query followed by a device-attributes query, with device attributes
-/// alone, and answers nothing else: neither a bare device-attributes
-/// query nor a lone flags query. The child reads in raw mode with a one
-/// second read timeout and reports what came back after each query.
+/// alone, and answers neither a bare device-attributes query nor a lone
+/// flags query. The child reads in raw mode with a one second read
+/// timeout and reports what came back after each query.
 #[test]
 #[serial]
-fn the_harness_answers_only_the_keyboard_probe() {
+fn the_harness_answers_the_keyboard_probe_but_not_its_parts() {
     let script = r#"stty raw -echo min 0 time 10
 printf '\033[?u\033[c'
 printf 'probe=%s|' "$(dd bs=1 count=9 2>/dev/null | od -An -tx1 | tr -d ' \n')"
@@ -172,6 +175,32 @@ printf 'replies-done'"#;
     assert!(
         transcript.contains("flags=0|"),
         "a lone flags query got a reply:\n{transcript}"
+    );
+}
+
+/// The harness answers each cursor-position query once, on the bottom
+/// row and in the column an `ESC [ <n> G` right before the query moved
+/// the cursor to, else the first.
+#[test]
+#[serial]
+fn the_harness_answers_each_cursor_position_query_once() {
+    let script = r#"stty raw -echo min 0 time 10
+printf '\033[6n'
+printf 'plain=%s|' "$(dd bs=1 count=16 2>/dev/null | tr -d '\033')"
+printf '\033[12G\033[6n'
+printf 'moved=%s|' "$(dd bs=1 count=16 2>/dev/null | tr -d '\033')"
+printf 'replies-done'"#;
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(script);
+    let mut pty = Pty::spawn(cmd).unwrap();
+    let transcript = pty.wait_for("replies-done", PTY_DEADLINE).unwrap();
+    assert!(
+        transcript.contains("plain=[40;1R|"),
+        "a bare query did not get the bottom row and first column:\n{transcript}"
+    );
+    assert!(
+        transcript.contains("moved=[40;12R|"),
+        "a query after a column move did not get that column:\n{transcript}"
     );
 }
 

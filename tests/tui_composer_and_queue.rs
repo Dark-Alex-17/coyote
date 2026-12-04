@@ -12,8 +12,8 @@ mod queue_vi_and_headless {
     //! Black-box pins for the bottom pane's queue across an agent switch, the
     //! vi layer, Ctrl+R, backtick document commands and the headless
     //! prompter's refusal: the built binary on a pseudo-terminal and a
-    //! scripted fake model where a turn has to be held open. Unix-only and
-    //! serial like its sibling pty modules.
+    //! scripted fake model where a turn has to be held open. Unix-only like
+    //! its sibling pty modules.
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -21,8 +21,8 @@ mod queue_vi_and_headless {
     use std::time::{Duration, Instant};
 
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+    use super::common::pty::spawn_child;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// An agent with nothing to ask for, so `.agent <name>` switches at once.
     fn write_plain_agent(dir: &Path, name: &str) {
@@ -74,7 +74,6 @@ mod queue_vi_and_headless {
     /// target: the carried-over lines went onto the old context's queue and
     /// were silently dropped after the `.agent` turn.
     #[test]
-    #[serial]
     fn a_text_line_queued_behind_a_dot_agent_command_still_reaches_the_model() {
         let dir = fresh_config_dir("queue-across-agent");
         let _guard = TempDirGuard(dir.clone());
@@ -167,7 +166,6 @@ mod queue_vi_and_headless {
     /// output lands while the turn is still held, and it never joins the
     /// queue.
     #[test]
-    #[serial]
     fn a_dot_info_typed_mid_stream_runs_at_once() {
         let dir = fresh_config_dir("info-mid-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -224,7 +222,6 @@ mod queue_vi_and_headless {
     /// confirmed for the next turn, without joining the queue; once the
     /// turn ends the session has it.
     #[test]
-    #[serial]
     fn a_dot_set_typed_mid_stream_applies_from_the_next_turn() {
         let dir = fresh_config_dir("set-mid-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -283,7 +280,6 @@ mod queue_vi_and_headless {
     /// and a bad `.set` is refused at once: neither joins the queue, and
     /// the refused value never reaches the session.
     #[test]
-    #[serial]
     fn a_dot_help_and_a_bad_dot_set_mid_stream_answer_at_once() {
         let dir = fresh_config_dir("help-badset-mid-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -359,7 +355,6 @@ mod queue_vi_and_headless {
     /// waits for the turn: the `pending:` strip shows it until the turn
     /// ends.
     #[test]
-    #[serial]
     fn a_dot_model_typed_mid_stream_waits_for_the_turn() {
         let dir = fresh_config_dir("model-mid-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -404,7 +399,6 @@ mod queue_vi_and_headless {
     /// and no stdin text `--headless` bails before the macro runs, so the
     /// step's echo is asserted too.
     #[test]
-    #[serial]
     fn a_headless_macro_save_role_on_a_temp_role_writes_no_role_file() {
         let dir = fresh_config_dir("headless-save-role");
         let _guard = TempDirGuard(dir.clone());
@@ -427,7 +421,7 @@ mod queue_vi_and_headless {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
+        let mut child = spawn_child(&mut cmd).unwrap();
         let deadline = Instant::now() + PTY_DEADLINE;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -478,7 +472,6 @@ mod queue_vi_and_headless {
     /// submitting it; Ctrl+R then Esc leaves the composer as it was. The
     /// history file the pane writes is mode 0600.
     #[test]
-    #[serial]
     fn ctrl_r_recalls_an_earlier_prompt_into_the_composer_and_esc_backs_out() {
         let dir = fresh_config_dir("ctrl-r");
         let _guard = TempDirGuard(dir.clone());
@@ -494,7 +487,7 @@ mod queue_vi_and_headless {
             first_at,
             "the exchange",
         );
-        pty.read_for(Duration::from_millis(2500));
+        wait_until_no_turn_runs(&mut pty, "the exchange");
         let second_at = pty.raw().len();
         pty.send(b"bravo-history-kq7\r").unwrap();
         wait_for_squeezed_after(
@@ -503,7 +496,7 @@ mod queue_vi_and_headless {
             second_at,
             "the second exchange",
         );
-        pty.read_for(Duration::from_millis(2500));
+        wait_until_no_turn_runs(&mut pty, "the second exchange");
 
         // Ctrl+R, Esc: nothing inserted, UI live.
         let search_at = pty.raw().len();
@@ -580,7 +573,6 @@ mod queue_vi_and_headless {
     /// returns to insert. Every step is observed before the verdict so one
     /// motion's miss does not hide the others.
     #[test]
-    #[serial]
     fn vi_keybindings_edit_the_composer_in_normal_mode() {
         let dir = fresh_config_dir("vi-layer");
         let _guard = TempDirGuard(dir.clone());
@@ -671,7 +663,6 @@ mod queue_vi_and_headless {
     /// the sleeper, which wrote its own pid for the check, does not outlive
     /// the session.
     #[test]
-    #[serial]
     fn backtick_document_commands_never_read_the_tty_and_esc_aborts_them() {
         let dir = fresh_config_dir("backtick-doc");
         let _guard = TempDirGuard(dir.clone());
@@ -708,7 +699,14 @@ mod queue_vi_and_headless {
             .parse()
             .unwrap();
         let mut sleepers = SleeperPids(vec![pid]);
-        pty.read_for(Duration::from_millis(1500));
+        repainted_frame_showing(
+            &mut pty,
+            "Esc to interrupt",
+            "the backtick `sleep` turn never showed as running",
+        );
+        // The repaint above is whole, but a key landing while the UI still
+        // handles a resize can be dropped, so the stream goes quiet first.
+        pty.drain(Duration::from_millis(20), Duration::from_secs(2));
         pty.send(b"\x1b").unwrap();
         let esc_at = Instant::now();
         assert_composer_takes_keys(&mut pty, sleep_at, "Esc on `.file `sleep``");
@@ -735,7 +733,6 @@ mod queue_vi_and_headless {
     /// A macro in the config dir is offered as a `.macro` argument on a cold
     /// start, before any command has run.
     #[test]
-    #[serial]
     fn the_palette_offers_a_config_dir_macro_as_a_dot_macro_argument_cold() {
         let dir = fresh_config_dir("macro-args");
         let _guard = TempDirGuard(dir.clone());
@@ -754,11 +751,10 @@ mod queue_vi_and_headless {
         pty.resize(60, 140).unwrap();
         pty.read_for(Duration::from_millis(500));
 
-        let typed_at = pty.raw().len();
         pty.send(b".macro ").unwrap();
         pty.read_for(Duration::from_millis(600));
-        repaint_showing(&mut pty, 60, 141, &["cold-macro-kq7"]);
-        let frame = since(&pty, typed_at);
+        let shown_at = repaint_showing(&mut pty, 60, 141, &["cold-macro-kq7"]);
+        let frame = since(&pty, shown_at);
         assert!(
             squeezed(&frame).contains("cold-macro-kq7"),
             "`.macro ` on a cold start does not offer the config dir's macro:\n{frame}"
@@ -783,7 +779,6 @@ mod queue_vi_and_headless {
     /// `user_message` status long before the job could finish, and the job
     /// keeps running.
     #[test]
-    #[serial]
     fn a_line_sent_during_a_job_wait_reaches_the_model_and_the_job_keeps_running() {
         let dir = fresh_config_dir("wait-user-message");
         let _guard = TempDirGuard(dir.clone());
@@ -854,7 +849,6 @@ mod queue_vi_and_headless {
     /// the turn and sends the held line at once, as the next turn, rather
     /// than dropping it.
     #[test]
-    #[serial]
     fn esc_sends_a_line_held_behind_a_running_tool() {
         let dir = fresh_config_dir("esc-sends-held");
         let _guard = TempDirGuard(dir.clone());
@@ -924,12 +918,11 @@ mod readline_and_text_field_keys {
     //! `?` is typed rather than opening the key help, F1-F12 type nothing, and
     //! Ctrl+X shows the todo panel without eating the field's text or closing
     //! the question. Each case runs the binary on a pseudo-terminal, so the
-    //! module is unix-only, and the cases run one at a time.
+    //! module is unix-only.
     use std::time::Duration;
 
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// A row only the key help shows.
     const HELP_MARK: &str = "Suspend to the shell";
@@ -987,7 +980,6 @@ mod readline_and_text_field_keys {
     }
 
     #[test]
-    #[serial]
     fn readline_chords_edit_the_composer() {
         let dir = fresh_config_dir("readline-chords");
         let _guard = TempDirGuard(dir.clone());
@@ -1058,7 +1050,6 @@ mod readline_and_text_field_keys {
     }
 
     #[test]
-    #[serial]
     fn in_a_text_field_question_mark_types_ctrl_x_shows_the_todo_and_function_keys_do_nothing() {
         let dir = fresh_config_dir("text-field-keys");
         let _guard = TempDirGuard(dir.clone());
@@ -1120,12 +1111,11 @@ mod key_help_and_chords {
     //! the history search band opens no help; under a Select modal Ctrl+X
     //! shows the todo panel while Alt+T, Ctrl+G, `?` and the function keys do
     //! nothing. Each case runs the binary on a pseudo-terminal, so the module
-    //! is unix-only, and the cases run one at a time.
+    //! is unix-only.
     use std::time::Duration;
 
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const CTRL_E: &[u8] = b"\x05";
     const HOME: &[u8] = b"\x1b[H";
@@ -1192,7 +1182,6 @@ mod key_help_and_chords {
     }
 
     #[test]
-    #[serial]
     fn function_keys_do_nothing_on_the_empty_composer() {
         let (_guard, mut pty) = boot("fkeys", "");
         for key in FUNCTION_KEYS {
@@ -1224,7 +1213,6 @@ mod key_help_and_chords {
     }
 
     #[test]
-    #[serial]
     fn alt_t_toggles_the_roster_and_question_mark_over_it_opens_no_help() {
         let (_guard, mut pty) = boot("roster-toggle", "");
         pty.send(ALT_T).unwrap();
@@ -1249,7 +1237,6 @@ mod key_help_and_chords {
     }
 
     #[test]
-    #[serial]
     fn ctrl_x_keeps_the_composer_text_and_ctrl_e_is_still_end_of_line() {
         let (_guard, mut pty) = boot("ctrl-x-text", "");
         pty.send(b"bc").unwrap();
@@ -1287,7 +1274,6 @@ mod key_help_and_chords {
     }
 
     #[test]
-    #[serial]
     fn the_plain_repl_does_not_know_dot_keys() {
         let dir = fresh_config_dir("repl-keys");
         let _guard = TempDirGuard(dir.clone());
@@ -1336,7 +1322,6 @@ mod key_help_and_chords {
     /// no key help, the key help stays up, and the pager stays up (Ctrl+X in
     /// the pager does nothing either). None of them is taken for an Esc.
     #[test]
-    #[serial]
     fn function_keys_leave_the_roster_the_key_help_and_the_pager_as_they_are() {
         let (_guard, mut pty) = boot("fkeys-over", "");
 
@@ -1389,7 +1374,6 @@ mod key_help_and_chords {
     /// `?` with the composer empty but the history search band open is a
     /// search character, not the key help.
     #[test]
-    #[serial]
     fn question_mark_in_the_history_search_band_opens_no_help() {
         let (_guard, mut pty) = boot("search-help", "");
         pty.send(CTRL_R).unwrap();
@@ -1415,7 +1399,6 @@ mod key_help_and_chords {
     /// Ctrl+G does nothing either, and Ctrl+X still shows the todo panel
     /// beside the question.
     #[test]
-    #[serial]
     fn under_a_select_modal_ctrl_x_shows_the_todo_and_alt_t_and_question_mark_do_nothing() {
         let dir = fresh_config_dir("modal-chords");
         let _guard = TempDirGuard(dir.clone());
@@ -1471,13 +1454,11 @@ mod key_help_discovery {
     //! held with a modifier (Shift+F1, Ctrl+F2, Alt+F4, Ctrl+F5, Shift+F12)
     //! do nothing and leave no escape debris, and the idle tasks pop-up
     //! shows its title, holds the keys typed over it and closes. Each case
-    //! runs the binary on a pseudo-terminal, so the module is unix-only, and
-    //! the cases run one at a time.
+    //! runs the binary on a pseudo-terminal, so the module is unix-only.
     use std::time::Duration;
 
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// A row only the key help shows.
     const HELP_MARK: &str = "Suspend to the shell";
@@ -1514,7 +1495,6 @@ mod key_help_discovery {
     }
 
     #[test]
-    #[serial]
     fn function_keys_held_with_a_modifier_do_nothing_either() {
         let (_guard, mut pty) = boot("discovery-modified-fkeys", "");
         // Shift+F1, Ctrl+F2, Alt+F4, Ctrl+F5 and Shift+F12 as xterm sends
@@ -1559,7 +1539,6 @@ mod key_help_discovery {
     /// transcript with its title and way out; it takes the keys typed
     /// while it is up, and Esc or a second Alt+T closes it.
     #[test]
-    #[serial]
     fn the_idle_tasks_popup_shows_its_title_holds_focus_and_closes() {
         let (_guard, mut pty) = boot("discovery-tasks-popup", "");
         pty.read_for(HOTKEY_GAP);
@@ -1612,16 +1591,15 @@ mod editor_status_history_reset_and_bare_agent {
     //! headless creation gate for `.role <new>` / `.macro <new>` speaks one
     //! sentence skeleton shared with the headless prompter's refusal. The
     //! built binary on a pseudo-terminal, a scripted fake model where a tool
-    //! round is needed. Unix-only and serial like its sibling pty modules.
+    //! round is needed. Unix-only like its sibling pty modules.
     use std::fs;
     use std::path::Path;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     use super::common::fake_llm::{FakeLlm, Reply};
-    use super::common::pty::Pty;
+    use super::common::pty::{Pty, spawn_child};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const UP: &[u8] = b"\x1b[A";
 
@@ -1722,7 +1700,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// composer names the editor and its exit status 3. The same command
     /// with an editor that exits 0 leaves NO such line.
     #[test]
-    #[serial]
     fn dot_edit_with_a_failing_editor_is_reported_and_a_clean_one_is_not() {
         let mut misses: Vec<String> = Vec::new();
 
@@ -1757,7 +1734,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// Ctrl+O into an `$EDITOR` that exits 3 leaves the line `.edit config`
     /// leaves, word for word, and a clean editor leaves none.
     #[test]
-    #[serial]
     fn ctrl_o_with_a_failing_editor_is_reported_the_way_dot_edit_is() {
         const FAILING_EDITOR: &str = "#!/bin/sh\nexit 3\n";
         let (from_ctrl_o, ctrl_o_frame) =
@@ -1790,7 +1766,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// and Ctrl+N walks forward to the newer again and then to the empty
     /// draft past it, as Up and Down do.
     #[test]
-    #[serial]
     fn ctrl_p_and_ctrl_n_walk_the_history_back_and_forth() {
         const CTRL_P: &[u8] = b"\x10";
         const CTRL_N: &[u8] = b"\x0e";
@@ -1832,7 +1807,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// not `h1`. Back at `h1` again, Ctrl+R `h2` Enter recalls `h2` with no
     /// palette; the next Up is `h3`.
     #[test]
-    #[serial]
     fn clearing_the_composer_or_accepting_a_ctrl_r_match_restarts_the_history_walk() {
         let dir = fresh_config_dir("history-reset");
         let _guard = TempDirGuard(dir.clone());
@@ -1926,7 +1900,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// Enter on the top row pops `h3` and prefills it. The walk restarted:
     /// Up Up reaches `h2` (a stale cursor would sit at `h1`).
     #[test]
-    #[serial]
     fn prefilling_from_the_rewind_picker_restarts_the_history_walk() {
         let dir = fresh_config_dir("history-prefill");
         let _guard = TempDirGuard(dir.clone());
@@ -1997,7 +1970,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// released: the held `h2` rides the next request, the taken-back `q`
     /// does not.
     #[test]
-    #[serial]
     fn taking_a_queued_line_back_restarts_the_history_walk() {
         let dir = fresh_config_dir("history-unqueue");
         let _guard = TempDirGuard(dir.clone());
@@ -2122,7 +2094,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// `before` pops both exchanges and prefills `before`; the composer then
     /// runs another exchange.
     #[test]
-    #[serial]
     fn a_bare_dot_agent_usage_print_is_not_a_rewind_barrier() {
         let dir = fresh_config_dir("bare-agent");
         let _guard = TempDirGuard(dir.clone());
@@ -2218,7 +2189,7 @@ mod editor_status_history_reset_and_bare_agent {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
+        let mut child = spawn_child(&mut cmd).unwrap();
         let deadline = Instant::now() + PTY_DEADLINE;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -2269,7 +2240,6 @@ mod editor_status_history_reset_and_bare_agent {
     /// and the name), and that skeleton shares a run of at least six words
     /// with the headless prompter's refusal for `.save role`.
     #[test]
-    #[serial]
     fn headless_creation_refusals_share_one_sentence_with_the_prompters() {
         let dir = fresh_config_dir("headless-sentence");
         let _guard = TempDirGuard(dir.clone());
@@ -2351,11 +2321,10 @@ mod chart_hint {
     //! request over two turns and across a resumed session, while `--repl`
     //! and an `-e` run under the same config never send it, even when they
     //! resume a session the TUI saved. No saved session file holds it. The
-    //! built binary against a fake model; the pty cases are unix-only and
-    //! serial like their sibling modules.
+    //! built binary against a fake model; the pty cases are unix-only like
+    //! their sibling modules.
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const CONFIG: &str = "ui: tui\ntui_chart_hint: true\n";
     const HINT: &str = "Charts: reply with a ```chart block of YAML";
@@ -2376,7 +2345,6 @@ mod chart_hint {
     }
 
     #[test]
-    #[serial]
     fn the_tui_sends_the_chart_hint_once_per_request() {
         let dir = fresh_config_dir("chart-hint-tui");
         let _guard = TempDirGuard(dir.clone());
@@ -2395,7 +2363,6 @@ mod chart_hint {
     }
 
     #[test]
-    #[serial]
     fn the_plain_repl_never_sends_the_chart_hint() {
         let dir = fresh_config_dir("chart-hint-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -2416,7 +2383,6 @@ mod chart_hint {
     }
 
     #[test]
-    #[serial]
     fn an_execute_run_never_sends_the_chart_hint() {
         let dir = fresh_config_dir("chart-hint-execute");
         let _guard = TempDirGuard(dir.clone());
@@ -2431,7 +2397,6 @@ mod chart_hint {
     /// Without the key the full-screen UI sends no hint; the environment
     /// variable alone turns it on.
     #[test]
-    #[serial]
     fn the_hint_is_off_by_default_and_on_through_the_environment() {
         for (env, expected) in [(None, 0), (Some("true"), 1)] {
             let dir = fresh_config_dir("chart-hint-env");
@@ -2452,7 +2417,6 @@ mod chart_hint {
     /// A named session saved and resumed under the TUI sends the hint once
     /// per request, not once per run.
     #[test]
-    #[serial]
     fn a_resumed_tui_session_sends_the_hint_once() {
         let dir = fresh_config_dir("chart-hint-resume");
         let _guard = TempDirGuard(dir.clone());
@@ -2483,7 +2447,6 @@ mod chart_hint {
     /// The same saved session resumed under `--repl` does not carry the
     /// hint into the REPL.
     #[test]
-    #[serial]
     fn a_tui_session_resumed_in_the_repl_does_not_send_the_hint() {
         let dir = fresh_config_dir("chart-hint-resume-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -2520,7 +2483,6 @@ mod chart_hint {
     /// A session the REPL started and the TUI resumes sends the hint, since
     /// it is added to each request rather than stored with the session.
     #[test]
-    #[serial]
     fn a_repl_session_resumed_in_the_tui_sends_the_hint_and_never_stores_it() {
         let dir = fresh_config_dir("chart-hint-repl-to-tui");
         let _guard = TempDirGuard(dir.clone());

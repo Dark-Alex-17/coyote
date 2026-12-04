@@ -21,10 +21,7 @@ mod binary_menus {
     //! the plain REPL or the full-screen UI from the `ui:` key and `--tui` /
     //! `--repl`, never from `COYOTE_UI`. Each case runs the binary on a
     //! pseudo-terminal under a bash wrapper that reports the exit code and
-    //! `stty -a` afterwards, so the module is unix-only. The cases run one at a time:
-    //! each spawn forks a session leader and takes a controlling tty, and a
-    //! fork landing between another test's `openpty` and its `exec` has
-    //! failed the spawn with a garbled errno.
+    //! `stty -a` afterwards, so the module is unix-only.
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -32,7 +29,6 @@ mod binary_menus {
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     // ---------------------------------------------------------------------
     // The modals a command's questions become under the UI (a secret's
@@ -140,7 +136,6 @@ mod binary_menus {
     /// `.save role` on a temp role asks `Role name:` in a modal and writes the
     /// role file under that name.
     #[test]
-    #[serial]
     fn dot_save_role_on_a_temp_role_asks_for_the_name_in_the_modal() {
         let dir = fresh_config_dir("save-role-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -188,7 +183,6 @@ mod binary_menus {
     /// `.vault add <name>` asks for the secret's value; under the UI the
     /// question is the Password modal, and Esc leaves the vault untouched.
     #[test]
-    #[serial]
     fn dot_vault_add_asks_for_the_value_in_the_password_modal() {
         assert_asks_in_the_modal_and_esc_cancels(
             &ModalFlow {
@@ -205,7 +199,6 @@ mod binary_menus {
     /// under the UI the first question is the Select modal listing the
     /// configured embedding models, and Esc leaves no rag behind.
     #[test]
-    #[serial]
     fn dot_rag_for_a_new_rag_asks_for_the_embedding_model_in_the_select_modal() {
         assert_asks_in_the_modal_and_esc_cancels(
             &ModalFlow {
@@ -224,7 +217,6 @@ mod binary_menus {
     /// the binary untouched, no network round trip made and no write probe
     /// left behind, and the UI keeps taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_update_on_a_cargo_install_asks_in_the_confirm_modal_and_n_cancels() {
         let dir = fresh_config_dir("update-confirm-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -320,7 +312,6 @@ mod binary_menus {
     /// value, and no raw prompt and no released terminal are seen on the
     /// way.
     #[test]
-    #[serial]
     fn dot_agent_needing_a_variable_asks_in_the_input_modal_and_enter_answers_it() {
         let dir = fresh_config_dir("agent-variable-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -425,9 +416,10 @@ mod binary_menus {
     main() {\n\
     \x20   local out v\n\
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"$out.asked\"\n\
+    \x20   echo asked > \"$out.asked\"\n\
     \x20   v=\"$(confirm \"Really do it? q9d-q\")\"\n\
-    \x20   printf '%s' \"${v:-cancelled}\" > \"$out\"\n\
+    \x20   printf '%s' \"${v:-cancelled}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture confirm: ${v:-cancelled} q9d-r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -481,7 +473,6 @@ mod binary_menus {
     /// tool gets no answer). Once the window is tall enough the whole
     /// question and the approving keys are painted and `y` answers it.
     #[test]
-    #[serial]
     fn a_three_line_confirm_on_a_five_row_screen_refuses_y_until_the_terminal_is_enlarged() {
         let dir = fresh_config_dir("confirm-squeezed-5-rows");
         let _guard = TempDirGuard(dir.clone());
@@ -577,7 +568,6 @@ mod binary_menus {
     /// with the model's follow-up, and the UI is still taking keys. (A tiny
     /// frame has no transcript rows; the window is grown to read the reply.)
     #[test]
-    #[serial]
     fn a_one_line_confirm_fits_a_five_row_screen_and_y_answers_it() {
         let dir = fresh_config_dir("confirm-fits-5-rows");
         let _guard = TempDirGuard(dir.clone());
@@ -675,7 +665,6 @@ mod binary_menus {
     /// Esc - as painted text or as a live escape - is the REPL's colouring
     /// leaking through.
     #[test]
-    #[serial]
     fn esc_on_a_held_stream_shows_the_interrupted_notice_as_plain_words() {
         let dir = fresh_config_dir("esc-notice-plain");
         let _guard = TempDirGuard(dir.clone());
@@ -737,7 +726,6 @@ mod binary_menus {
     /// hides text it was given, never forwards the conceal attribute to the
     /// terminal, and never paints the sequence as text.
     #[test]
-    #[serial]
     fn a_reply_with_concealed_text_shows_it_and_sends_no_conceal_to_the_tty() {
         let dir = fresh_config_dir("conceal-visible");
         let _guard = TempDirGuard(dir.clone());
@@ -806,7 +794,6 @@ mod binary_menus {
 
     /// `n` to the incorporate question seats the named session, empty.
     #[test]
-    #[serial]
     fn dot_session_after_a_turn_asks_in_the_modal_and_n_seats_the_session() {
         let dir = fresh_config_dir("session-after-turn-n");
         let _guard = TempDirGuard(dir.clone());
@@ -816,7 +803,6 @@ mod binary_menus {
 
     /// `y` to the incorporate question seats the named session holding the exchange.
     #[test]
-    #[serial]
     fn dot_session_after_a_turn_asks_in_the_modal_and_y_seats_the_session() {
         let dir = fresh_config_dir("session-after-turn-y");
         let _guard = TempDirGuard(dir.clone());
@@ -892,7 +878,6 @@ mod binary_menus {
     }
 
     #[test]
-    #[serial]
     fn a_tools_confirm_question_in_the_plain_repl_drops_a_y_typed_ahead_of_it() {
         assert_tool_confirm_drops_typeahead_and_enter_answers_no(
             "tool-confirm-typeahead-repl",
@@ -901,7 +886,6 @@ mod binary_menus {
     }
 
     #[test]
-    #[serial]
     fn a_tools_confirm_question_in_the_plain_repl_with_stdin_from_dev_null_drops_a_y_typed_ahead_of_it()
      {
         assert_tool_confirm_drops_typeahead_and_enter_answers_no(
@@ -916,7 +900,6 @@ mod binary_menus {
     /// with its `(y/N)` legend and nothing is reinstalled; the next bare Enter
     /// then takes the `No` default.
     #[test]
-    #[serial]
     fn dot_install_macros_in_the_plain_repl_drains_a_y_typed_ahead_of_its_confirm() {
         let dir = fresh_config_dir("install-builtins-typeahead-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1020,7 +1003,6 @@ mod binary_menus {
     /// run exits non-zero before any document is loaded, and nothing is
     /// written under the agent directory or `rags/`.
     #[test]
-    #[serial]
     fn a_tty_less_graph_agent_with_an_unbuilt_rag_node_is_refused_naming_the_node() {
         let dir = fresh_config_dir("ttyless-graph-rag-node");
         let _guard = TempDirGuard(dir.clone());
@@ -1095,7 +1077,6 @@ mod binary_menus {
     /// prints neither the question nor a notice, builds no rag, and the log
     /// carries exactly one `[DEBUG]` line naming the agent and the skip.
     #[test]
-    #[serial]
     fn a_run_with_nobody_to_ask_about_rag_logs_the_skip_at_debug_and_prints_nothing() {
         // No terminal at all.
         let dir = fresh_config_dir("rag-skip-debug-ttyless");
@@ -1192,7 +1173,6 @@ mod binary_menus {
     /// does not hang), reports every missing variable by name with its
     /// description in one message, and exits non-zero.
     #[test]
-    #[serial]
     fn a_tty_less_agent_with_missing_required_variables_lists_them_instead_of_asking() {
         let dir = fresh_config_dir("ttyless-agent-variables");
         let _guard = TempDirGuard(dir.clone());
@@ -1257,7 +1237,6 @@ mod binary_menus {
     /// `--force`, exits non-zero, never asks `Update anyway?`, and the binary
     /// is untouched.
     #[test]
-    #[serial]
     fn update_with_a_piped_stdout_and_a_tty_on_stdin_is_refused_in_the_shared_shape() {
         let dir = fresh_config_dir("update-piped-stdout");
         let _guard = TempDirGuard(dir.clone());
@@ -1311,7 +1290,6 @@ mod binary_menus {
     /// (`This field is required.`) instead of being taken, the next answer
     /// is taken, and `.info agent` carries it.
     #[test]
-    #[serial]
     fn dot_agent_needing_a_variable_in_the_plain_repl_reasks_a_blank_answer_with_the_reason() {
         let dir = fresh_config_dir("agent-variable-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1376,7 +1354,6 @@ mod binary_menus {
     /// rag is removed, so the file and its contents are still there
     /// afterwards, nothing new is written and the macro does not go on.
     #[test]
-    #[serial]
     fn a_tty_less_bare_dot_rag_is_refused_before_the_temp_rag_is_removed() {
         let dir = fresh_config_dir("ttyless-rag-temp");
         let _guard = TempDirGuard(dir.clone());
@@ -1428,7 +1405,6 @@ mod binary_menus {
     /// stops the run with nothing written; an agent with documents asks
     /// `init RAG?` and `n` starts it without one, reaching the model.
     #[test]
-    #[serial]
     fn agents_with_a_tty_on_stdout_but_a_piped_stdin_ask_their_rag_questions_on_the_terminal() {
         let dir = fresh_config_dir("agents-piped-stdin");
         let _guard = TempDirGuard(dir.clone());
@@ -1516,7 +1492,6 @@ mod binary_menus {
     /// startup install, which only adds missing files, leaves the directory
     /// alone) and each edit survives the refused run.
     #[test]
-    #[serial]
     fn a_tty_less_install_builtins_is_refused_in_the_shared_shape_and_touches_no_file() {
         let dir = fresh_config_dir("ttyless-install-builtins");
         let _guard = TempDirGuard(dir.clone());
@@ -1579,7 +1554,6 @@ mod binary_menus {
     /// `.vault get <name>` afterwards prints exactly the value that was typed
     /// into the modal. Then the UI keeps taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_vault_add_answered_in_the_password_modal_stores_the_value_without_echoing_it() {
         let dir = fresh_config_dir("vault-add-modal-answered");
         let _guard = TempDirGuard(dir.clone());
@@ -1635,7 +1609,6 @@ mod binary_menus {
     /// an empty secret; the typed value is masked; and `.vault get` prints
     /// the value back. `.exit` then leaves the tty cooked.
     #[test]
-    #[serial]
     fn dot_vault_add_in_the_plain_repl_asks_once_reasks_on_empty_and_stores_the_value() {
         let dir = fresh_config_dir("vault-add-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1785,7 +1758,6 @@ mod binary_menus {
     /// says `1 replaced, 1 kept`, the terminal is never released, and the UI
     /// keeps taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_install_with_conflicting_local_files_asks_each_in_a_closed_select_modal_and_the_digits_decide()
      {
         let dir = fresh_config_dir("install-file-conflict-tui");
@@ -1892,7 +1864,6 @@ mod binary_menus {
     /// and the Down arrow then Enter picks `replace` for the second; the
     /// report and both files agree. `.exit` leaves the tty cooked.
     #[test]
-    #[serial]
     fn dot_install_with_conflicting_local_files_in_the_plain_repl_asks_with_inquire() {
         let dir = fresh_config_dir("install-file-conflict-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1997,7 +1968,6 @@ mod binary_menus {
     /// `--add-secret` with no terminal is refused in the same shape, with
     /// nothing but a terminal as the remedy, and writes no vault file.
     #[test]
-    #[serial]
     fn every_tty_less_refusal_has_one_shape_and_names_its_flag() {
         let dir = fresh_config_dir("ttyless-refusal-shape");
         let _guard = TempDirGuard(dir.clone());
@@ -2096,7 +2066,6 @@ mod binary_menus {
     /// notice, the merged mcp.json and the bundle record land, the vault
     /// gains no file, and the run exits 0.
     #[test]
-    #[serial]
     fn a_tty_less_install_of_a_bundle_with_secrets_defers_them_all_and_still_lands_the_bundle() {
         let dir = fresh_config_dir("ttyless-install-defers-secrets");
         let _guard = TempDirGuard(dir.clone());
@@ -2172,7 +2141,6 @@ mod binary_menus {
     /// piped value unstored; `--install` fed `replace-all` on a pipe paints
     /// the conflict menu and Esc aborts with the local roles untouched.
     #[test]
-    #[serial]
     fn cli_menus_with_a_tty_on_stdout_but_a_piped_stdin_ask_on_the_terminal() {
         let dir = fresh_config_dir("cli-menus-piped-stdin");
         let _guard = TempDirGuard(dir.clone());
@@ -2280,7 +2248,6 @@ mod binary_menus {
     /// keeps taking commands and `.exit` leaves with the tty restored; no
     /// rag, vault file or role changes, and the installed bundle stays.
     #[test]
-    #[serial]
     fn a_plain_repl_on_a_tty_with_stdin_from_dev_null_asks_its_wizards_on_the_terminal() {
         let dir = fresh_config_dir("repl-wizards-stdin-null");
         let _guard = TempDirGuard(dir.clone());
@@ -2328,10 +2295,10 @@ mod binary_menus {
             pty.send(format!("{command}\r").as_bytes()).unwrap();
             pty.wait_for_after(&question, from, PTY_DEADLINE)
                 .unwrap_or_else(|err| panic!("`{command}` did not ask `{question}`: {err}"));
-            pty.read_for(Duration::from_millis(500));
+            pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
             cancelled = pty.raw().len();
             pty.send(b"\x1b").unwrap();
-            pty.read_for(Duration::from_millis(1000));
+            wait_for_repl_prompt(&mut pty, ")> ", cancelled);
             let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..]));
             assert!(
                 !since.contains("Re-run in a terminal"),
@@ -2375,7 +2342,6 @@ mod binary_menus {
     /// locally edited bundled macro is back to the asset's bytes; the run
     /// says what it reinstalled.
     #[test]
-    #[serial]
     fn a_tty_less_install_builtins_with_yes_reinstalls_every_bundled_file_without_asking() {
         let dir = fresh_config_dir("ttyless-install-builtins-yes");
         let _guard = TempDirGuard(dir.clone());
@@ -2430,7 +2396,6 @@ mod binary_menus {
     /// without the placeholder succeeds, so the refusal is the secret's, not
     /// the vault's.
     #[test]
-    #[serial]
     fn a_tty_less_mcp_add_needing_a_vault_secret_is_refused_naming_add_secret_before_any_question()
     {
         let dir = fresh_config_dir("ttyless-mcp-add-secret");
@@ -2532,7 +2497,6 @@ mod binary_menus {
     /// With a terminal on stdout but stdin from /dev/null there is someone to
     /// ask: the question is painted and `n` leaves with nothing written.
     #[test]
-    #[serial]
     fn a_first_run_with_no_human_refuses_to_create_the_config_file_and_a_piped_stdin_still_asks() {
         let dir = fresh_config_dir("first-run-no-human");
         let _guard = TempDirGuard(dir.clone());
@@ -2641,7 +2605,6 @@ mod binary_menus {
     /// and still leaves the edit alone. The flag's help carries the sentence
     /// that says so.
     #[test]
-    #[serial]
     fn install_builtins_hooks_with_yes_asks_nothing_and_keeps_a_local_edit_without_a_terminal() {
         let dir = fresh_config_dir("hooks-yes-ttyless");
         let _guard = TempDirGuard(dir.clone());
@@ -2708,7 +2671,6 @@ mod binary_menus {
     /// be asked) asks none either: no `Continue?`, no per-file keep/replace
     /// menu, exit 0, the local edit kept and the terminal left clean.
     #[test]
-    #[serial]
     fn install_builtins_hooks_with_yes_on_a_terminal_asks_no_question_and_keeps_the_edit() {
         let dir = fresh_config_dir("hooks-yes-tty");
         let _guard = TempDirGuard(dir.clone());
@@ -2771,7 +2733,8 @@ mod binary_menus {
     \x20       if printf '%s' \"$reply\" | jq -e --arg id \"$id\" '.id == $id' >/dev/null 2>&1; then break; fi\n\
     \x20   done\n\
     \x20   v=\"$(printf '%s' \"$reply\" | jq -r 'if (.answer | type) == \"string\" then .answer else \"cancelled\" end')\"\n\
-    \x20   printf '%s' \"$v\" > \"$out\"\n\
+    \x20   printf '%s' \"$v\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture chunk: $v q1k-r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -2780,7 +2743,6 @@ mod binary_menus {
     /// Enter on the untouched field answers the string `1000`, and on the
     /// next call typing `5` answers `5` (the placeholder is not prepended).
     #[test]
-    #[serial]
     fn a_tools_input_question_with_a_numeric_default_shows_it_dim_and_enter_answers_it_under_the_ui()
      {
         let dir = fresh_config_dir("tool-input-numeric-default");
@@ -2861,7 +2823,6 @@ mod binary_menus {
     /// not go on to its next step, and the previous temp rag is still on disk
     /// with its bytes untouched (it is removed only after a successful init).
     #[test]
-    #[serial]
     fn a_headless_macro_bare_dot_rag_on_a_terminal_is_refused_with_the_typed_select_and_keeps_the_temp_rag()
      {
         let dir = fresh_config_dir("headless-rag-temp-tty");
@@ -2928,7 +2889,6 @@ mod binary_menus {
     /// /dev/null asks instead, and Enter takes the `No` default with mcp.json
     /// untouched.
     #[test]
-    #[serial]
     fn tty_less_mcp_remove_and_re_add_of_an_existing_server_are_refused_and_leave_mcp_json_alone() {
         let dir = fresh_config_dir("ttyless-mcp-remove-overwrite");
         let _guard = TempDirGuard(dir.clone());
@@ -3021,7 +2981,6 @@ mod binary_menus {
     /// `coyote --add-secret <SECRET>`), exits non-zero and leaves mcp.json
     /// byte-for-byte as it was.
     #[test]
-    #[serial]
     fn a_tty_less_mcp_add_with_a_secret_and_mcp_force_is_refused_before_touching_mcp_json() {
         let dir = fresh_config_dir("ttyless-mcp-add-secret-force");
         let _guard = TempDirGuard(dir.clone());
@@ -3108,7 +3067,6 @@ mod binary_menus {
     /// non-zero and asks nothing. Naming the client skips the pick (the run
     /// then fails on its unreachable host, not on a refusal).
     #[test]
-    #[serial]
     fn tty_less_authenticate_with_two_oauth_clients_is_refused_naming_both_and_the_flag_remedy() {
         let dir = fresh_config_dir("ttyless-authenticate-pick");
         let _guard = TempDirGuard(dir.clone());
@@ -3167,7 +3125,6 @@ mod binary_menus {
     /// `--install-builtins x --yes` (not a category): both exit 2 before the
     /// config dir is touched, so a typo cannot install anything.
     #[test]
-    #[serial]
     fn install_builtins_help_sentence_and_the_clap_errors_around_install_with_yes() {
         let dir = fresh_config_dir("install-builtins-help-clap");
         let _guard = TempDirGuard(dir.clone());
@@ -3221,7 +3178,6 @@ mod binary_menus {
     /// no cancelled-question note (no question was asked). The record keeps
     /// the kept items, so the bundle is reported partially uninstalled.
     #[test]
-    #[serial]
     fn a_tty_less_uninstall_with_yes_keeps_every_modified_item_and_prints_no_question_note() {
         let dir = fresh_config_dir("ttyless-uninstall-yes-modified");
         let _guard = TempDirGuard(dir.clone());
@@ -3323,7 +3279,6 @@ mod binary_menus {
     /// ` or pass --yes.`, the exit code is non-zero, no `Uninstall bundle?`
     /// is painted, and every owned file and the record stay.
     #[test]
-    #[serial]
     fn a_tty_less_uninstall_refusal_ends_with_the_yes_remedy() {
         let dir = fresh_config_dir("ttyless-uninstall-remedy");
         let _guard = TempDirGuard(dir.clone());
@@ -3410,7 +3365,6 @@ mod binary_menus {
         }
 
         #[test]
-        #[serial]
         fn the_tui_flag_starts_the_full_screen_ui() {
             let dir = fresh_config_dir("tui-flag");
             let _guard = TempDirGuard(dir.clone());
@@ -3421,7 +3375,6 @@ mod binary_menus {
         }
 
         #[test]
-        #[serial]
         fn a_tui_config_key_starts_the_full_screen_ui() {
             let dir = fresh_config_dir("tui-key");
             let _guard = TempDirGuard(dir.clone());
@@ -3436,7 +3389,6 @@ mod binary_menus {
         /// `ui: repl` under `COYOTE_UI=tui` still gets the plain REPL, which
         /// never touches the alternate screen.
         #[test]
-        #[serial]
         fn coyote_ui_in_the_environment_does_not_choose_the_shell() {
             for env_value in ["repl", "headless"] {
                 let dir = fresh_config_dir(&format!("env-ignored-{env_value}"));
@@ -3459,7 +3411,6 @@ mod binary_menus {
         }
 
         #[test]
-        #[serial]
         fn a_repl_config_key_starts_the_plain_repl() {
             let dir = fresh_config_dir("repl-key");
             let _guard = TempDirGuard(dir.clone());
@@ -3470,7 +3421,6 @@ mod binary_menus {
         }
 
         #[test]
-        #[serial]
         fn the_repl_flag_starts_the_plain_repl() {
             let dir = fresh_config_dir("repl-flag-default");
             let _guard = TempDirGuard(dir.clone());
@@ -3481,7 +3431,6 @@ mod binary_menus {
         }
 
         #[test]
-        #[serial]
         fn the_repl_flag_beats_a_tui_config_key() {
             let dir = fresh_config_dir("repl-flag");
             let _guard = TempDirGuard(dir.clone());
@@ -3502,7 +3451,6 @@ mod binary_menus {
         /// writes nothing to the file, and never opens `/dev/tty` behind the
         /// redirect to paint there instead.
         #[test]
-        #[serial]
         fn the_full_screen_ui_refuses_a_redirected_stdout_with_a_tty_on_stdin() {
             let dir = fresh_config_dir("tui-stdout-redirect");
             let _guard = TempDirGuard(dir.clone());
@@ -3556,7 +3504,6 @@ mod binary_menus {
         /// the default is the full-screen UI only when stdin and stdout are
         /// both ttys, and the REPL refuses it with its own `No TTY for REPL`.
         #[test]
-        #[serial]
         fn no_preference_with_a_redirected_stdout_takes_the_repl_refusal() {
             let dir = fresh_config_dir("default-stdout-redirect");
             let _guard = TempDirGuard(dir.clone());
@@ -3591,7 +3538,6 @@ mod binary_menus {
         }
 
         #[test]
-        #[serial]
         fn an_interactive_start_with_no_preference_is_the_full_screen_ui() {
             let dir = fresh_config_dir("no-ui-preference");
             let _guard = TempDirGuard(dir.clone());
@@ -3605,7 +3551,6 @@ mod binary_menus {
         /// key: `.set ui tui` is refused as an unknown key, the session stays
         /// on the normal screen, and the REPL keeps running.
         #[test]
-        #[serial]
         fn the_ui_key_is_not_a_dot_set_key_in_the_repl() {
             let dir = fresh_config_dir("set-ui-key");
             let _guard = TempDirGuard(dir.clone());
@@ -3644,7 +3589,6 @@ mod binary_menus {
     /// --install-force (installs), or with --yes (updates).`; the run exits
     /// non-zero and neither the local roles nor the local mcp.json change.
     #[test]
-    #[serial]
     fn a_tty_less_cli_install_at_a_role_or_mcp_conflict_ends_with_the_install_force_and_yes_remedy()
     {
         let dir = fresh_config_dir("ttyless-install-remedy-cli");
@@ -3725,7 +3669,6 @@ mod binary_menus {
     /// the terminal rather than refused, Esc keeps the local server with
     /// its definition unchanged, and the REPL goes on to `.exit` cleanly.
     #[test]
-    #[serial]
     fn a_plain_repl_dot_install_at_an_mcp_conflict_with_stdin_from_dev_null_asks_and_esc_keeps_local()
      {
         let dir = fresh_config_dir("repl-install-mcp-remedy");
@@ -3743,10 +3686,10 @@ mod binary_menus {
         pty.send(b".install ./bundle-src\r").unwrap();
         pty.wait_for_after("Conflict on MCP server", from, PTY_DEADLINE)
             .unwrap_or_else(|err| panic!("`.install` at an MCP conflict did not ask: {err}"));
-        pty.read_for(Duration::from_millis(500));
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
         let cancelled = pty.raw().len();
         pty.send(b"\x1b").unwrap();
-        pty.read_for(Duration::from_millis(1500));
+        wait_for_repl_prompt(&mut pty, ")> ", cancelled);
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..]));
         assert!(
             refusal_shape(&since).is_none(),
@@ -3773,7 +3716,6 @@ mod binary_menus {
     /// (role installed, merge report says kept local), the macro goes on to
     /// its `.info` step and the run exits 0.
     #[test]
-    #[serial]
     fn a_headless_macro_dot_install_at_an_mcp_conflict_keeps_the_local_server_saying_nobody_could_be_asked()
      {
         let dir = fresh_config_dir("headless-install-mcp-conflict");
@@ -3854,7 +3796,6 @@ mod binary_menus {
     /// before anything is written: exit non-zero, mcp.json byte-for-byte as
     /// before, the tty left cooked.
     #[test]
-    #[serial]
     fn a_piped_stdin_forced_mcp_add_with_a_secret_on_a_terminal_asks_and_n_leaves_mcp_json_alone() {
         let dir = fresh_config_dir("piped-mcp-add-secret-force");
         let _guard = TempDirGuard(dir.clone());
@@ -3919,7 +3860,6 @@ mod binary_menus {
     /// write probe against the real Secret Manager, so the case stops at the
     /// re-ask.)
     #[test]
-    #[serial]
     fn a_blank_answer_in_the_first_run_vault_provider_wizard_is_reasked_with_this_field_is_required()
      {
         let dir = fresh_config_dir("first-run-provider-blank");
@@ -3993,7 +3933,6 @@ mod binary_menus {
     /// server's URL points nowhere, so reaching discovery would surface as a
     /// connection error instead.
     #[test]
-    #[serial]
     fn a_tty_less_auth_mcp_is_refused_in_the_shared_shape() {
         let dir = fresh_config_dir("ttyless-auth-mcp");
         let _guard = TempDirGuard(dir.clone());
@@ -4034,7 +3973,6 @@ mod binary_menus {
     /// active (`.info agent` has no agent to show), the terminal is never
     /// released and the UI stays live.
     #[test]
-    #[serial]
     fn esc_on_the_init_rag_modal_cancels_the_agent_with_the_canceled_by_user_error() {
         let dir = fresh_config_dir("agent-init-rag-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -4048,10 +3986,15 @@ mod binary_menus {
             CANCELED_BY_USER,
             "the cancel error after Esc on `init RAG?`",
         );
-        pty.read_for(Duration::from_millis(800));
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
         let info_at = pty.raw().len();
         pty.send(b".info agent\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        wait_for_painted_after(
+            &mut pty,
+            "No agent",
+            info_at,
+            "`.info agent` after Esc on `init RAG?` did not report that no agent is active",
+        );
         let info = strip_ansi(&String::from_utf8_lossy(&pty.raw()[info_at..]));
         assert!(
             !squeezed(&info).contains("name:docs-agent-e1r"),
@@ -4079,7 +4022,6 @@ mod binary_menus {
     /// agent the same way: the cancel error is printed, the prompt comes
     /// back without the agent in it, and no rag is written.
     #[test]
-    #[serial]
     fn esc_on_init_rag_in_the_plain_repl_cancels_the_agent_with_the_canceled_by_user_error() {
         let dir = fresh_config_dir("agent-init-rag-esc-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -4131,7 +4073,6 @@ mod binary_menus {
     /// non-zero without the non-interactive refusal and leaves the tty
     /// cooked.
     #[test]
-    #[serial]
     fn auth_mcp_on_a_terminal_with_stdin_from_dev_null_goes_past_the_terminal_gate() {
         let dir = fresh_config_dir("auth-mcp-piped-stdin");
         let _guard = TempDirGuard(dir.clone());
@@ -4176,10 +4117,7 @@ mod binary_wizards {
     //! leaves in `binary_exit` in `tui_lifecycle_and_signals.rs`).
     //! Each case runs the binary
     //! on a pseudo-terminal under a bash wrapper that reports the exit code
-    //! and `stty -a` afterwards, so the module is unix-only. The cases run one
-    //! at a time: each spawn forks a session leader and takes a controlling
-    //! tty, and a fork landing between another test's `openpty` and its
-    //! `exec` has failed the spawn with a garbled errno.
+    //! and `stty -a` afterwards, so the module is unix-only.
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
@@ -4187,7 +4125,6 @@ mod binary_wizards {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     // ---------------------------------------------------------------------------
     // Bundle installs that reference secrets, and document loaders that are
@@ -4209,13 +4146,23 @@ mod binary_wizards {
         what: &str,
     ) -> String {
         let deadline = std::time::Instant::now() + PTY_DEADLINE;
+        let wanted = squeezed(marker);
         let mut pending: Vec<(&str, u8)> = answers.to_vec();
         let mut answered_at = from;
         let mut width = 140;
         loop {
-            pty.read_for(Duration::from_millis(200));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            pty.read_until(from, remaining, |raw| {
+                let recent = squeezed(&strip_ansi(&String::from_utf8_lossy(
+                    &raw[answered_at - from..],
+                )));
+                squeezed(&strip_ansi(&String::from_utf8_lossy(raw))).contains(&wanted)
+                    || pending
+                        .iter()
+                        .any(|(question, _)| recent.contains(question))
+            });
             let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..]));
-            if squeezed(&since).contains(&squeezed(marker)) {
+            if squeezed(&since).contains(&wanted) {
                 return since;
             }
             let recent = squeezed(&strip_ansi(&String::from_utf8_lossy(
@@ -4228,7 +4175,7 @@ mod binary_wizards {
                 let (_, key) = pending.remove(index);
                 pty.read_for(HOTKEY_GAP);
                 pty.send(&[key]).unwrap();
-                pty.read_for(Duration::from_millis(500));
+                pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
                 answered_at = pty.raw().len();
                 width = if width == 140 { 139 } else { 140 };
                 pty.resize(60, width).unwrap();
@@ -4272,7 +4219,6 @@ mod binary_wizards {
     /// modal (`keep` keeps it), the secrets are declined again, the update
     /// completes, names the new secret, and keeps the edited file.
     #[test]
-    #[serial]
     fn dot_install_of_a_bundle_with_secrets_defers_every_secret_the_user_declines() {
         let dir = fresh_config_dir("install-bundle-secrets");
         let _guard = TempDirGuard(dir.clone());
@@ -4439,7 +4385,6 @@ mod binary_wizards {
     /// the wizard goes on to the API provider pick. Ctrl+C there leaves
     /// without writing a config file and with the tty restored.
     #[test]
-    #[serial]
     fn the_first_run_wizard_creates_the_password_file_at_the_chosen_path_and_says_so() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -4532,7 +4477,6 @@ mod binary_wizards {
     /// file (the unmodified one is removed), the report still prints, one
     /// note says the question was cancelled, and the UI stays live.
     #[test]
-    #[serial]
     fn esc_on_the_uninstall_modified_file_select_modal_keeps_the_file_and_says_so() {
         let dir = fresh_config_dir("uninstall-esc-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -4737,14 +4681,12 @@ mod binary_wizards {
 
     /// File-branch loader (`cmd $1 $2`).
     #[test]
-    #[serial]
     fn esc_interrupts_a_slow_file_loader_and_kills_it() {
         esc_interrupts_a_slow_loader("esc-slow-file-loader", true);
     }
 
     /// Stdout-branch loader (`cmd $1`).
     #[test]
-    #[serial]
     fn esc_interrupts_a_slow_stdout_loader_and_kills_it() {
         esc_interrupts_a_slow_loader("esc-slow-stdout-loader", false);
     }
@@ -4827,14 +4769,12 @@ mod binary_wizards {
 
     /// File-branch loader killed after writing `$2`.
     #[test]
-    #[serial]
     fn a_signal_killed_file_loader_is_reported_as_a_failure_not_ingested() {
         a_signal_killed_loader_is_a_failure("dying-file-loader", true);
     }
 
     /// Stdout-branch loader killed after writing its stdout.
     #[test]
-    #[serial]
     fn a_signal_killed_stdout_loader_is_reported_as_a_failure_not_ingested() {
         a_signal_killed_loader_is_a_failure("dying-stdout-loader", false);
     }
@@ -4852,7 +4792,6 @@ mod binary_wizards {
     /// `.session <name>` asked again and answered with `n` seats the session
     /// empty.
     #[test]
-    #[serial]
     fn esc_on_the_incorporate_question_opens_no_session_and_the_next_n_seats_it_empty() {
         let dir = fresh_config_dir("session-after-turn-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -4865,9 +4804,9 @@ mod binary_wizards {
         pty.read_for(Duration::from_millis(800));
         // A different size from the one `answer_and_expect_session` grows to,
         // so both repaints are forced.
-        let resized_at = pty.raw().len();
-        pty.resize(60, 110).unwrap();
-        read_repaint(&mut pty, resized_at, Duration::from_millis(800));
+        read_repaint(&mut pty, Duration::from_millis(800), |pty| {
+            pty.resize(60, 110).unwrap();
+        });
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[pressed_at..]));
         assert!(
             squeezed(&since).contains("nosession"),
@@ -4921,7 +4860,6 @@ mod binary_wizards {
     /// byte-identical, the terminal is never released, and the UI keeps
     /// taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_rag_without_a_name_asks_in_the_select_modal_and_keeps_the_temp_rag_until_it_answers() {
         let dir = fresh_config_dir("modal-rag-temp");
         let _guard = TempDirGuard(dir.clone());
@@ -4974,7 +4912,6 @@ mod binary_wizards {
     /// command exits 0. No tighter wall-clock bound is asserted: a loaded
     /// runner stretches it.
     #[test]
-    #[serial]
     fn a_stdout_loader_reading_stdin_returns_in_command_mode_on_a_tty() {
         let dir = fresh_config_dir("loader-stdin-cmd");
         let _guard = TempDirGuard(dir.clone());
@@ -5016,7 +4953,6 @@ mod binary_wizards {
     /// never painted as text, a full repaint keeps the word, and nothing of
     /// it reaches the normal screen after Ctrl+D.
     #[test]
-    #[serial]
     fn a_reply_concealed_with_a_leading_zero_shows_it_and_sends_no_conceal_to_the_tty() {
         let dir = fresh_config_dir("conceal-zero-visible");
         let _guard = TempDirGuard(dir.clone());
@@ -5094,30 +5030,35 @@ mod binary_wizards {
     }
 
     /// A tool that leaves a background job writing to its stdout after the
-    /// tool itself (and its turn) finished.
-    const LINGERING_TOOL: &str = "#!/usr/bin/env bash\n\
+    /// tool itself (and its turn) finished, two seconds past the tool
+    /// output's two-second drain grace; the job writes `done` after its
+    /// last write.
+    fn lingering_tool(done: &Path) -> String {
+        format!(
+            "#!/usr/bin/env bash\n\
     \n\
     # @describe Finish at once, leaving a job that prints later.\n\
     \n\
     # @env LLM_OUTPUT=/dev/stdout The output path\n\
     \n\
-    main() {\n\
-    \x20   ( sleep 4; echo 'late-line-one-k7a'; sleep 0.3; echo 'late-line-two-k7b'; sleep 0.3; echo 'late-line-three-k7c' ) &\n\
+    main() {{\n\
+    \x20   ( sleep 4; echo 'late-line-one-k7a'; sleep 0.3; echo 'late-line-two-k7b'; sleep 0.3; echo 'late-line-three-k7c'; echo done > '{}' ) &\n\
     \x20   echo 'fixture lingering started k7s' >> \"$LLM_OUTPUT\"\n\
-    }\n";
+    }}\n",
+            done.display()
+        )
+    }
 
     /// A tool whose background job keeps writing after the turn ended does
     /// not disturb the UI: the turn completes, the UI stays live and leaves
     /// clean. The job's writes arrive after the tool's output pump was
     /// detached (the drain grace is two seconds), so the binary drops them
-    /// rather than attributing them to a finished tool; should any of them
-    /// be shown, they share one trailing cell (adjacent rows, no blank cell
-    /// gap between the lines) rather than a cell per pipe read, as the
-    /// `out_of_turn_tool_output_shares_one_bounded_cell` unit test pins
-    /// in-process.
+    /// rather than attributing them to a finished tool, and none of them is
+    /// painted. Out-of-turn output that does arrive shares one trailing
+    /// cell, which the `out_of_turn_tool_output_shares_one_bounded_cell`
+    /// unit test pins in-process.
     #[test]
-    #[serial]
-    fn a_tool_leaving_a_lingering_writer_behind_keeps_the_ui_live_and_folds_its_output() {
+    fn a_tool_leaving_a_lingering_writer_behind_keeps_the_ui_live_and_drops_its_late_output() {
         let dir = fresh_config_dir("tool-late-output");
         let _guard = TempDirGuard(dir.clone());
         let fake = FakeLlm::start(vec![
@@ -5128,7 +5069,8 @@ mod binary_wizards {
             Reply::Text("fixture done after lingering k7d".to_string()),
         ]);
         write_fake_llm_config(&dir, &fake);
-        write_tool(&dir, "fixture_lingering.sh", LINGERING_TOOL);
+        let done = dir.join("lingering.done");
+        write_tool(&dir, "fixture_lingering.sh", &lingering_tool(&done));
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
@@ -5140,28 +5082,19 @@ mod binary_wizards {
             "the reply after the tool",
         );
         assert_eq!(fake.served(), 2);
-        // Outlive the job's writes, pumping the pty.
-        pty.read_for(Duration::from_millis(6000));
+        wait_for_file(&mut pty, &done, "the lingering job's last write");
+        // The job's lines are in the pipe; a paint of them would follow
+        // within a frame or two, well inside the cap.
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(1000));
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[submitted_at..]));
         let one = painted_at(pty.raw(), b"late-line-one-k7a", submitted_at);
         let two = painted_at(pty.raw(), b"late-line-two-k7b", submitted_at);
         let three = painted_at(pty.raw(), b"late-line-three-k7c", submitted_at);
-        if let (Some(&(row_one, col_one)), Some(&(row_two, col_two))) = (one.last(), two.last()) {
-            assert_eq!(
-                (row_two, col_two),
-                (row_one + 1, col_one),
-                "the late lines did not share one cell:\n{since}"
-            );
-        }
-        if let (Some(&(row_two, col_two)), Some(&(row_three, col_three))) =
-            (two.last(), three.last())
-        {
-            assert_eq!(
-                (row_three, col_three),
-                (row_two + 1, col_two),
-                "the late lines did not share one cell:\n{since}"
-            );
-        }
+        assert!(
+            one.is_empty() && two.is_empty() && three.is_empty(),
+            "the lingering job's writes after the drain grace were painted (rows and columns \
+             {one:?}, {two:?}, {three:?}):\n{since}"
+        );
         assert!(
             !since.contains("exit="),
             "the lingering job's output quit the UI:\n{since}"
@@ -5201,7 +5134,6 @@ mod binary_wizards {
     /// the model exactly once, and `.exit` then leaves the tty cooked. No
     /// tighter wall-clock bound is asserted: a loaded runner stretches it.
     #[test]
-    #[serial]
     fn dot_file_through_a_file_loader_reading_stdin_returns_at_once_in_the_plain_repl() {
         let dir = fresh_config_dir("file-loader-stdin-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -5299,7 +5231,6 @@ mod binary_wizards {
     /// terminal, and the words sit in order. The dry-run echo of the same
     /// line is drawn plain as well, and the UI leaves clean.
     #[test]
-    #[serial]
     fn a_pasted_user_line_with_escapes_and_a_zero_width_space_is_drawn_as_plain_words() {
         let dir = fresh_config_dir("scrub-user-line");
         let _guard = TempDirGuard(dir.clone());
@@ -5319,8 +5250,12 @@ mod binary_wizards {
         pty.send(b"\r").unwrap();
         wait_for_squeezed(&mut pty, "Working", "the turn");
         // The dry-run reply echoes the line; let it land after the working
-        // row so both the User cell and the reply are on screen.
-        pty.read_for(Duration::from_millis(2500));
+        // row so both the User cell and the reply are on screen, and let the
+        // frame drawing the second finish.
+        pty.read_until(submitted_at, PTY_DEADLINE, |raw| {
+            count(raw, b"end-q3u") >= 2
+        });
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(2500));
         assert_escaped_words_drawn_plain(
             &pty,
             submitted_at,
@@ -5350,7 +5285,6 @@ mod binary_wizards {
     /// terminators reach it as bare escapes: each cuts its string short and
     /// takes the character it introduces, as on a terminal.
     #[test]
-    #[serial]
     fn an_error_notice_echoing_escapes_and_a_zero_width_space_is_drawn_as_plain_words() {
         let dir = fresh_config_dir("scrub-error-notice");
         let _guard = TempDirGuard(dir.clone());
@@ -5441,7 +5375,6 @@ mod binary_wizards {
     /// footer goes back to "no session", the UI keeps taking keys, and
     /// nothing of the line leaks to the normal screen after Ctrl+D.
     #[test]
-    #[serial]
     fn dot_exit_session_saving_on_y_says_saved_on_a_divider_over_a_fresh_view() {
         let dir = fresh_config_dir("exit-session-saved-line");
         let _guard = TempDirGuard(dir.clone());
@@ -5481,9 +5414,9 @@ mod binary_wizards {
         );
         // What the view holds is read off one full repaint: the stream
         // before it holds cell diffs from several frames.
-        let repaint_at = pty.raw().len();
-        pty.resize(24, 81).unwrap();
-        read_repaint(&mut pty, repaint_at, Duration::from_millis(600));
+        let repaint_at = read_repaint(&mut pty, Duration::from_millis(600), |pty| {
+            pty.resize(24, 81).unwrap();
+        });
         let repaint = &pty.raw()[repaint_at..];
         assert!(
             !painted_at(repaint, b"saved", 0).is_empty(),
@@ -5523,7 +5456,6 @@ mod binary_wizards {
     /// resume it, in place of the REPL's `Saved the session to '<path>'`
     /// line, with the tty cooked and the file written.
     #[test]
-    #[serial]
     fn dot_exit_saving_the_session_on_y_leaves_the_resume_line_on_the_normal_screen() {
         let dir = fresh_config_dir("exit-saved-line");
         let _guard = TempDirGuard(dir.clone());
@@ -5569,7 +5501,6 @@ mod binary_wizards {
     /// the new value and no longer the old one. The secret is seeded through
     /// the same modal by `.vault add`.
     #[test]
-    #[serial]
     fn dot_vault_update_asks_in_the_password_modal_and_the_new_value_replaces_the_old() {
         let dir = fresh_config_dir("vault-update-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -5640,7 +5571,6 @@ mod binary_wizards {
     /// answer flowed back); Esc there leaves no rag or kit behind and the
     /// terminal was never released.
     #[test]
-    #[serial]
     fn dot_rag_attach_asks_for_the_driver_in_a_closed_select_modal_then_the_host_input() {
         let dir = fresh_config_dir("rag-attach-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -5699,7 +5629,6 @@ mod binary_wizards {
     /// `No files were changed.` and the category directory is untouched;
     /// asked again, `y` reinstalls and reports it.
     #[test]
-    #[serial]
     fn dot_install_of_a_builtin_category_asks_continue_in_the_confirm_modal() {
         let dir = fresh_config_dir("install-builtins-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -5813,7 +5742,6 @@ mod binary_wizards {
     /// custom row), `1` keeps it, the unmodified file is deleted, and the
     /// bundle is reported partially uninstalled with its record kept.
     #[test]
-    #[serial]
     fn dot_uninstall_asks_in_the_confirm_modal_and_a_modified_file_in_the_select_modal() {
         let dir = fresh_config_dir("uninstall-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -5954,7 +5882,6 @@ mod binary_wizards {
     /// non-interactive run and `--yes`) with every owned file left in place
     /// and the record kept; `--uninstall --yes` then removes them.
     #[test]
-    #[serial]
     fn a_tty_less_uninstall_without_yes_is_refused_and_keeps_the_bundle() {
         let dir = fresh_config_dir("ttyless-uninstall");
         let _guard = TempDirGuard(dir.clone());
@@ -6048,7 +5975,6 @@ mod binary_wizards {
     /// accepted chunk size (1/20th of it), so the next modal shows which value
     /// was taken: `25` for 500, `50025` for 1000500.
     #[test]
-    #[serial]
     fn dot_rag_chunk_size_typed_into_the_input_modal_replaces_the_default_like_the_plain_repl() {
         let dir = fresh_config_dir("rag-input-default-typed");
         let _guard = TempDirGuard(dir.clone());
@@ -6108,7 +6034,6 @@ mod binary_wizards {
     /// the default as `(1000)`, `500` typed over it is the answer, and the
     /// next question's default is `(25)`.
     #[test]
-    #[serial]
     fn dot_rag_chunk_size_typed_in_the_plain_repl_replaces_the_default() {
         let dir = fresh_config_dir("rag-input-default-typed-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -6211,7 +6136,6 @@ mod binary_wizards {
     /// `Kept the obsolete files: the question was cancelled.`, the terminal
     /// is never released, and the UI keeps taking keys.
     #[test]
-    #[serial]
     fn esc_on_the_obsolete_file_select_modal_keeps_the_file_and_says_the_question_was_cancelled() {
         let dir = fresh_config_dir("obsolete-esc-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -6284,7 +6208,6 @@ mod binary_wizards {
     /// inquire Select; Esc cancels it, the file is kept, the summary and
     /// the one note line follow, and the REPL goes on taking commands.
     #[test]
-    #[serial]
     fn esc_on_the_obsolete_file_select_in_the_plain_repl_keeps_the_file_and_says_so() {
         let dir = fresh_config_dir("obsolete-esc-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -6356,7 +6279,6 @@ mod binary_wizards {
     /// reason (`Must be an integer.`), the way the plain REPL re-asks; Esc
     /// then leaves nothing on disk.
     #[test]
-    #[serial]
     fn dot_rag_ignores_a_digit_past_the_closed_select_and_reasks_a_non_integer_chunk_size_in_the_modal()
      {
         let dir = fresh_config_dir("rag-closed-select-and-reask");
@@ -6429,7 +6351,6 @@ mod binary_wizards {
     /// `y` lands depends on timing (dropped by the modal's idle gate, or typed
     /// into the composer before the modal opened); either way it is not an answer.
     #[test]
-    #[serial]
     fn dot_update_y_typed_ahead_with_the_command_does_not_accept_the_confirm_modal() {
         let dir = fresh_config_dir("update-typeahead-y");
         let _guard = TempDirGuard(dir.clone());
@@ -6452,7 +6373,9 @@ mod binary_wizards {
         pty.send(b".update\ry").unwrap();
         wait_for_the_modal(&mut pty, before, ".update", &["Updateanyway?", "y=yes"]);
 
-        pty.read_for(Duration::from_millis(2500));
+        // Long enough for the typed-ahead `y` to have been taken once the
+        // full one-second gate lapsed, had it been held back for it.
+        pty.read_for(Duration::from_millis(1500));
         let frame = repainted_frame(&mut pty, 58, 140);
         let flat = squeezed(&frame);
         assert!(
@@ -6499,7 +6422,6 @@ mod binary_wizards {
     /// default too, exactly as the plain REPL's `(1000)` does. Esc on the
     /// overlay question leaves nothing on disk both times.
     #[test]
-    #[serial]
     fn dot_rag_enter_on_the_empty_chunk_size_modal_takes_the_dim_placeholder_default() {
         let dir = fresh_config_dir("rag-input-empty-default");
         let _guard = TempDirGuard(dir.clone());
@@ -6571,7 +6493,6 @@ mod binary_wizards {
     /// `A response is required.`), the terminal is never released, and Esc
     /// then leaves no vault file behind.
     #[test]
-    #[serial]
     fn dot_vault_add_with_an_empty_password_modal_is_reasked_and_esc_stores_nothing() {
         let dir = fresh_config_dir("vault-add-empty-reask");
         let _guard = TempDirGuard(dir.clone());
@@ -6651,7 +6572,6 @@ mod binary_wizards {
     /// by `.install <bundle>` (an update from the same source), `n` on A and
     /// Esc on B leaves C unasked and all three listed once more.
     #[test]
-    #[serial]
     fn esc_on_a_vault_secret_modal_defers_that_and_every_later_secret_and_keeps_the_install() {
         let dir = fresh_config_dir("install-esc-defers-secrets");
         let _guard = TempDirGuard(dir.clone());
@@ -6789,7 +6709,6 @@ mod binary_wizards {
     /// summary counts `deleted=2 kept=0` files and `removed=0 kept=1`
     /// servers, the bundle is partially uninstalled and the UI stays live.
     #[test]
-    #[serial]
     fn delete_all_on_the_uninstall_file_modal_does_not_carry_into_the_mcp_server_modal() {
         let dir = fresh_config_dir("uninstall-delete-all-mcp");
         let _guard = TempDirGuard(dir.clone());
@@ -6891,7 +6810,6 @@ mod binary_wizards {
     /// no server modal, no kept note (an answer was given), two `kept
     /// modified file` lines, the server kept and the summary saying so.
     #[test]
-    #[serial]
     fn keep_all_on_the_uninstall_file_modal_carries_into_the_mcp_server_loop_without_asking() {
         let dir = fresh_config_dir("uninstall-keep-all-mcp");
         let _guard = TempDirGuard(dir.clone());
@@ -7133,7 +7051,6 @@ mod binary_wizards {
     /// no password file is written, and no new file anywhere under the
     /// config dir holds the typed password.
     #[test]
-    #[serial]
     fn esc_inside_the_vault_wizard_of_a_bundle_secret_defers_the_rest_and_writes_no_password_file()
     {
         let dir = fresh_config_dir("install-esc-inside-vault-wizard");
@@ -7265,7 +7182,6 @@ mod binary_wizards {
     /// cancelled.`, nothing is refused, the terminal is never released and
     /// the UI stays live.
     #[test]
-    #[serial]
     fn esc_on_the_mcp_conflict_select_modal_keeps_the_local_server_and_says_the_question_was_cancelled()
      {
         let dir = fresh_config_dir("install-mcp-conflict-esc");
@@ -7364,7 +7280,6 @@ mod modal_extremes_and_editor_failure {
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// Asks one yes/no question through the prompt protocol, records its
     /// own pid at `<out>.pid` first and the answer at `<out>` afterwards.
@@ -7383,7 +7298,8 @@ mod modal_extremes_and_editor_failure {
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
     \x20   echo $$ > \"${out}.pid\"\n\
     \x20   v=\"$(confirm \"Really do it? m6q\")\"\n\
-    \x20   printf '%s' \"${v:-cancelled}\" > \"$out\"\n\
+    \x20   printf '%s' \"${v:-cancelled}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture confirm: ${v:-cancelled} m6r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -7485,12 +7401,12 @@ mod modal_extremes_and_editor_failure {
     /// screen); `y` then answers it, the tool reads a yes, the turn finishes
     /// and the exit is clean with exactly one re-entry.
     #[test]
-    #[serial]
     fn ctrl_z_under_a_tools_confirm_modal_hands_the_terminal_back_and_fg_redraws_the_question() {
         let dir = fresh_config_dir("ctrl-z-confirm");
         let _guard = TempDirGuard(dir.clone());
         let fake = confirm_fixture(&dir);
         let mut pty = spawn_tui_under_wrapper(&dir, &[], JOB_CONTROL_WRAPPER);
+        open_resume_gate(&dir);
 
         let out = open_confirm_modal(&mut pty, &dir);
         pty.read_for(Duration::from_millis(300));
@@ -7546,7 +7462,6 @@ mod modal_extremes_and_editor_failure {
     /// comes back cooked, the exit is orderly and bounded, and the tool that
     /// was blocked on the prompt channel is gone rather than orphaned.
     #[test]
-    #[serial]
     fn two_sigterms_under_a_tools_confirm_modal_leave_once_and_take_the_tool_along() {
         let dir = fresh_config_dir("sigterm-confirm");
         let _guard = TempDirGuard(dir.clone());
@@ -7604,7 +7519,6 @@ mod modal_extremes_and_editor_failure {
     /// own), the question is drawn again at full size, and `y` still answers
     /// it so the tool and the turn complete.
     #[test]
-    #[serial]
     fn a_confirm_modal_survives_one_row_one_column_and_one_cell_windows_and_y_still_answers() {
         let dir = fresh_config_dir("confirm-extremes");
         let _guard = TempDirGuard(dir.clone());
@@ -7665,7 +7579,6 @@ mod modal_extremes_and_editor_failure {
     /// stays up while the deltas keep arriving into a one-cell buffer, the
     /// released tail lands once the window is back, and the exit is clean.
     #[test]
-    #[serial]
     fn a_held_stream_survives_one_row_one_column_and_one_cell_windows() {
         let dir = fresh_config_dir("stream-extremes");
         let _guard = TempDirGuard(dir.clone());
@@ -7773,7 +7686,6 @@ mod modal_extremes_and_editor_failure {
     /// re-enters and repaints, the draft typed before Ctrl-O is still in the
     /// composer, keys work and the exit is clean.
     #[test]
-    #[serial]
     fn an_editor_that_exits_non_zero_brings_the_draft_back_and_the_ui_stays_live() {
         let dir = fresh_config_dir("editor-fails");
         let _guard = TempDirGuard(dir.clone());
@@ -7821,7 +7733,6 @@ mod modal_extremes_and_editor_failure {
     /// intact, keys work, enters and leaves of the alternate screen pair up,
     /// and the exit is clean.
     #[test]
-    #[serial]
     fn ctrl_o_without_any_resolvable_editor_refuses_on_screen_and_keeps_the_draft() {
         let dir = fresh_config_dir("editor-missing");
         let _guard = TempDirGuard(dir.clone());
@@ -7867,7 +7778,6 @@ mod modal_extremes_and_editor_failure {
     /// An editor that is killed by a signal while it holds the terminal: the
     /// UI re-enters, the draft is back, keys work and the exit is clean.
     #[test]
-    #[serial]
     fn an_editor_killed_by_a_signal_brings_the_draft_back_and_the_ui_stays_live() {
         let dir = fresh_config_dir("editor-killed");
         let _guard = TempDirGuard(dir.clone());
@@ -7899,7 +7809,7 @@ mod tall_question_with_an_answer_area {
     //! question scrolls, the answering key does nothing until the
     //! question's end has been shown, and the arrows still belong to the
     //! list. A width change before the end starts the question again from
-    //! its top. Unix-only and serial like the other pty cases.
+    //! its top. Unix-only like the other pty cases.
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -7907,7 +7817,6 @@ mod tall_question_with_an_answer_area {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const ROWS: u16 = 20;
     const COLS: u16 = 40;
@@ -7942,7 +7851,8 @@ mod tall_question_with_an_answer_area {
              \x20   local out v\n\
              \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
              \x20   v=\"$({helper_call})\"\n\
-             \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out\"\n\
+             \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out.part\"\n\
+             \x20   mv \"$out.part\" \"$out\"\n\
              \x20   echo \"fixture answered: ${{v:-cancelled}}\" >> \"$LLM_OUTPUT\"\n\
              }}\n"
         )
@@ -8030,7 +7940,6 @@ mod tall_question_with_an_answer_area {
     /// `Shift+Down` scrolls the question, and at its end `Enter` chooses
     /// the row `Down` moved to.
     #[test]
-    #[serial]
     fn a_tall_select_keeps_its_options_and_answers_only_once_read() {
         const TALL_ROWS: u16 = 30;
         const WIDE_COLS: u16 = 80;
@@ -8108,7 +8017,6 @@ mod tall_question_with_an_answer_area {
     /// sends nothing until `PageDown` has shown the end, and then sends
     /// the typed text; the field stays on screen with the tail.
     #[test]
-    #[serial]
     fn a_tall_input_keeps_its_field_and_sends_only_once_read() {
         let dir = fresh_config_dir("tall-input");
         let _guard = TempDirGuard(dir.clone());
@@ -8158,7 +8066,6 @@ mod tall_question_with_an_answer_area {
     /// A width change before the end has been read starts the question
     /// again from its top and leaves it locked.
     #[test]
-    #[serial]
     fn a_width_change_before_the_end_restarts_from_the_top_still_locked() {
         let dir = fresh_config_dir("tall-rewrap");
         let _guard = TempDirGuard(dir.clone());

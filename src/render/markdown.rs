@@ -847,12 +847,18 @@ impl MarkdownRender {
         Self::with_syntax_set(options, Self::syntax_set()?)
     }
 
-    /// The syntaxes `init` decodes for each renderer, for callers that
-    /// make many renderers and share one set between them.
+    /// The bundled syntaxes, decoded on first use and shared by every
+    /// renderer in the process.
     pub fn syntax_set() -> Result<Arc<SyntaxSet>> {
-        decode_bin(SYNTAXES)
-            .map(Arc::new)
-            .with_context(|| "MarkdownRender: invalid syntaxes binary")
+        static SYNTAX_SET: LazyLock<Result<Arc<SyntaxSet>, String>> = LazyLock::new(|| {
+            decode_bin(SYNTAXES)
+                .map(Arc::new)
+                .map_err(|err| format!("{err:#}"))
+        });
+        SYNTAX_SET
+            .clone()
+            .map_err(|err| anyhow!(err))
+            .context("MarkdownRender: invalid syntaxes binary")
     }
 
     pub fn with_syntax_set(options: RenderOptions, syntax_set: Arc<SyntaxSet>) -> Result<Self> {

@@ -15,7 +15,6 @@ mod mid_turn_commands {
 
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     fn temperature_of(body: &str) -> Option<f64> {
         let json: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -26,7 +25,6 @@ mod mid_turn_commands {
     /// turn ends, the setting is in place before the queued line goes out,
     /// so the queued line's request carries it and the held turn's did not.
     #[test]
-    #[serial]
     fn a_dot_set_typed_after_a_queued_line_reaches_that_lines_request() {
         let dir = fresh_config_dir("set-before-queued");
         let _guard = TempDirGuard(dir.clone());
@@ -84,7 +82,6 @@ mod mid_turn_commands {
     /// `.edit config` typed while the model streams opens the editor at
     /// once, before the turn ends, and never joins the queue.
     #[test]
-    #[serial]
     fn a_dot_edit_config_typed_mid_stream_opens_the_editor_at_once() {
         let dir = fresh_config_dir("edit-mid-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -140,7 +137,6 @@ mod mid_turn_commands {
     /// a turn: it shows in the `pending:` strip and is not confirmed for
     /// the next turn.
     #[test]
-    #[serial]
     fn a_side_effecting_dot_set_typed_mid_stream_is_queued() {
         let dir = fresh_config_dir("set-queued-key");
         let _guard = TempDirGuard(dir.clone());
@@ -185,7 +181,6 @@ mod macro_run_on_a_terminal {
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const UI_RECORD_TOOL: &str = "#!/usr/bin/env bash\n\
     \n\
@@ -197,7 +192,8 @@ mod macro_run_on_a_terminal {
     main() {\n\
     \x20   local out\n\
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   printf '%s' \"${COYOTE_UI:-unset}\" > \"$out\"\n\
+    \x20   printf '%s' \"${COYOTE_UI:-unset}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture recorded ui m3q\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -226,7 +222,6 @@ mod macro_run_on_a_terminal {
     /// No `ui` key: a bare run on this terminal would be the TUI, but the
     /// macro's tool is told `repl`.
     #[test]
-    #[serial]
     fn a_macro_run_on_a_tty_tells_its_tool_the_repl_by_default() {
         let seen = ui_seen_by_a_macro_tool("probe-macro-ui-default", "");
         assert_eq!(
@@ -237,7 +232,6 @@ mod macro_run_on_a_terminal {
 
     /// `ui: tui` in the config does not make a macro run the TUI's.
     #[test]
-    #[serial]
     fn a_macro_run_on_a_tty_tells_its_tool_the_repl_under_ui_tui() {
         let seen = ui_seen_by_a_macro_tool("probe-macro-ui-key", "ui: tui\n");
         assert_eq!(
@@ -250,7 +244,7 @@ mod macro_run_on_a_terminal {
 mod welcome_and_footer {
     //! The welcome wordmark at each width and under NO_COLOR.
     use super::common::tui_harness::*;
-    use serial_test::serial;
+    use super::welcome_sweep::{sweep_settled_at, white_in};
 
     /// Two rows of the small "coyote" wordmark, squeezed of spaces.
     const MARK_ROWS: [&str; 2] = [r"/_/_\||/_\_/-_)", r"\__\___/\_,\___/\__\___|"];
@@ -275,7 +269,6 @@ mod welcome_and_footer {
     /// below that down to 40x20, and neither on a terminal narrower than
     /// the small one, keeping the version under each and on its own.
     #[test]
-    #[serial]
     fn the_welcome_wordmark_narrows_to_the_small_one_and_then_leaves() {
         let dir = fresh_config_dir("welcome-logo");
         let _guard = TempDirGuard(dir.clone());
@@ -330,9 +323,9 @@ mod welcome_and_footer {
 
     /// The wordmark's startup animation repaints the screen for a few
     /// seconds and then stops: an idle TUI writes nothing more to the
-    /// terminal.
+    /// terminal. The quiet span is measured from the sweep's settled
+    /// paint, so it holds on a host that runs the sweep late.
     #[test]
-    #[serial]
     fn the_welcome_sweep_runs_at_startup_and_then_goes_quiet() {
         let dir = fresh_config_dir("welcome-sweep");
         let _guard = TempDirGuard(dir.clone());
@@ -343,19 +336,30 @@ mod welcome_and_footer {
         let booted = pty.raw().len();
         pty.read_for(std::time::Duration::from_millis(400));
         let painted = pty.raw().len() - booted;
-        pty.read_for(std::time::Duration::from_millis(3500));
-        let quiet_from = pty.raw().len();
-        pty.read_for(std::time::Duration::from_millis(1500));
-        let after = pty.raw().len() - quiet_from;
         assert!(
             painted > 0,
             "the sweep repainted nothing after the first frame"
         );
-        assert_eq!(
-            after,
-            0,
+        let settled = pty.read_until(booted, PTY_DEADLINE, |raw| {
+            sweep_settled_at(raw, 0).is_some()
+        });
+        assert!(
+            settled,
+            "the sweep never painted the settled wordmark after its band: {:?}",
+            String::from_utf8_lossy(&pty.raw()[booted..])
+        );
+        let settled_at = booted + sweep_settled_at(&pty.raw()[booted..], 0).unwrap();
+        pty.read_for(std::time::Duration::from_millis(1500));
+        let after = &pty.raw()[settled_at..];
+        assert!(
+            !white_in(after),
+            "the sweep painted its band again after it settled: {:?}",
+            String::from_utf8_lossy(after)
+        );
+        assert!(
+            after.is_empty(),
             "the idle TUI kept writing after the sweep: {:?}",
-            String::from_utf8_lossy(&pty.raw()[quiet_from..])
+            String::from_utf8_lossy(after)
         );
         quit_and_check(&mut pty);
     }
@@ -363,7 +367,6 @@ mod welcome_and_footer {
     /// Under NO_COLOR the welcome screen, wordmark included, carries no
     /// foreground or background color.
     #[test]
-    #[serial]
     fn no_color_draws_the_welcome_coyote_without_color() {
         let dir = fresh_config_dir("welcome-no-color");
         let _guard = TempDirGuard(dir.clone());
@@ -407,7 +410,6 @@ mod main_screen_popups_and_chrome {
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const ALT_S: &[u8] = b"\x1bs";
     const ALT_X: &[u8] = b"\x1bx";
@@ -446,7 +448,6 @@ mod main_screen_popups_and_chrome {
     /// goes back to the composer, which then quits on Ctrl+D (a pop-up
     /// still open would take the Ctrl+D as close instead).
     #[test]
-    #[serial]
     fn alt_s_on_the_main_screen_opens_the_threads_popup_and_esc_goes_back() {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-s", "");
         let idle = frame_where(&mut pty, |f| f.contains("Alt+S=threads"));
@@ -487,7 +488,6 @@ mod main_screen_popups_and_chrome {
     /// Alt+X opens the todo pop-up, titled `Todo`, over the main screen;
     /// Esc closes it and the composer has the keyboard again.
     #[test]
-    #[serial]
     fn alt_x_opens_the_todo_popup_and_esc_goes_back() {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-x", "");
         pty.send(ALT_X).unwrap();
@@ -511,7 +511,6 @@ mod main_screen_popups_and_chrome {
 
     /// Alt+X is also a close key for the todo pop-up it opened.
     #[test]
-    #[serial]
     fn alt_x_again_closes_the_todo_popup() {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-x-toggle", "");
         pty.send(ALT_X).unwrap();
@@ -537,7 +536,6 @@ mod main_screen_popups_and_chrome {
     /// composer; q, Tab and Ctrl+C each close it back to the composer, and
     /// Ctrl+C there does not quit the app.
     #[test]
-    #[serial]
     fn the_threads_popup_ignores_ctrl_p_and_closes_on_q_tab_and_ctrl_c() {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-s-keys", "");
         for (name, close) in [("q", &b"q"[..]), ("Tab", &b"\t"[..]), ("Ctrl+C", CTRL_C)] {
@@ -575,7 +573,6 @@ mod main_screen_popups_and_chrome {
     /// model streams (also with a line typed mid-turn), and is back once
     /// the reply is in.
     #[test]
-    #[serial]
     fn your_turn_shows_on_boot_goes_during_the_turn_and_comes_back_after() {
         let dir = fresh_config_dir("probe-your-turn");
         let _guard = TempDirGuard(dir.clone());
@@ -638,7 +635,6 @@ mod main_screen_popups_and_chrome {
     /// `left session` divider over a fresh view that no longer holds the
     /// line sent inside the session.
     #[test]
-    #[serial]
     fn entering_and_leaving_a_session_draws_dividers_and_clears_the_view() {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-ctx-session", "");
         let at = pty.raw().len();
@@ -691,7 +687,6 @@ mod main_screen_popups_and_chrome {
     /// conversation on screen: the divider says what it was saved as and
     /// the line sent before the save is still drawn, with no redraw.
     #[test]
-    #[serial]
     fn saving_a_temp_session_under_a_name_keeps_the_conversation_on_screen() {
         for (prefix, sigil) in [("dot", "."), ("slash", "/")] {
             let (mut pty, _guard, _dir) = boot_dry_run(
@@ -729,7 +724,6 @@ mod main_screen_popups_and_chrome {
     /// prompt shows it with no session (`probe-role`), and an `entered
     /// role` divider; `.exit role` draws `left role` and drops the label.
     #[test]
-    #[serial]
     fn entering_and_leaving_a_role_draws_dividers_and_labels_the_composer() {
         let dir = fresh_config_dir("probe-ctx-role");
         let _guard = TempDirGuard(dir.clone());
@@ -773,7 +767,6 @@ mod main_screen_popups_and_chrome {
     /// macro named `aaa-probe` sorts after every built-in, though it would
     /// come first in a plain A-Z of all rows.
     #[test]
-    #[serial]
     fn the_palette_lists_built_ins_before_a_macro_that_sorts_first() {
         let dir = fresh_config_dir("probe-palette-order");
         let _guard = TempDirGuard(dir.clone());
@@ -814,12 +807,10 @@ mod footer_usage {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// Once the first reply of a session is in, the footer row shows the
     /// session's tokens and the context percentage, counting that reply.
     #[test]
-    #[serial]
     fn the_footer_shows_the_session_tokens_and_percent_after_the_first_reply() {
         let dir = fresh_config_dir("footer-usage");
         let _guard = TempDirGuard(dir.clone());
@@ -891,7 +882,6 @@ mod footer_usage {
     /// session's spend and its tokens with the context percentage, in the
     /// REPL right prompt's order and format.
     #[test]
-    #[serial]
     fn a_priced_turn_puts_cache_spend_and_context_on_the_footer() {
         let dir = fresh_config_dir("footer-priced");
         let _guard = TempDirGuard(dir.clone());
@@ -921,7 +911,6 @@ mod footer_usage {
     /// Without a session the right prompt has no spend or tokens to show,
     /// as in the REPL, but the cached reads of the last reply still show.
     #[test]
-    #[serial]
     fn without_a_session_the_footer_still_shows_the_cached_reads() {
         let dir = fresh_config_dir("footer-priced-nosession");
         let _guard = TempDirGuard(dir.clone());
@@ -946,7 +935,6 @@ mod elapsed_format {
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const SLOW_TOOL: &str = "#!/usr/bin/env bash\n\
     \n\
@@ -965,7 +953,6 @@ mod elapsed_format {
     /// Past a minute, the running tool row and the Working status both
     /// count in `<m>m <s>s`, never in bare seconds such as `61s`.
     #[test]
-    #[serial]
     fn a_turn_past_a_minute_reads_minutes_and_seconds() {
         let dir = fresh_config_dir("elapsed-minute");
         let _guard = TempDirGuard(dir.clone());
@@ -1034,7 +1021,6 @@ mod elapsed_format {
     /// While a tool runs, the status row is the Working style with a
     /// seconds count, not a `Running <tool>` line.
     #[test]
-    #[serial]
     fn a_running_tool_shows_working_not_running_the_tool() {
         let dir = fresh_config_dir("working-status");
         let _guard = TempDirGuard(dir.clone());
@@ -1091,7 +1077,6 @@ mod welcome_sweep {
 
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// Whether an SGR parameter list sets a white or bright-white
     /// foreground, in any of the spellings a backend may use. The
@@ -1118,8 +1103,129 @@ mod welcome_sweep {
         false
     }
 
-    fn white_in(raw: &[u8]) -> bool {
+    pub(super) fn white_in(raw: &[u8]) -> bool {
         sgr_params(raw).iter().any(|p| sets_white(p))
+    }
+
+    /// Whether the foreground is white after one SGR parameter list, given
+    /// whether it was before; the spellings are those of [`sets_white`].
+    fn white_after(params: &[u16], mut white: bool) -> bool {
+        let mut i = 0;
+        while i < params.len() {
+            match params[i] {
+                38 => match params.get(i + 1) {
+                    Some(5) => {
+                        white = matches!(params.get(i + 2), Some(15 | 7));
+                        i += 3;
+                    }
+                    Some(2) => {
+                        white = false;
+                        i += 5;
+                    }
+                    _ => i += 1,
+                },
+                48 | 58 => match params.get(i + 1) {
+                    Some(5) => i += 3,
+                    Some(2) => i += 5,
+                    _ => i += 1,
+                },
+                37 | 97 => {
+                    white = true;
+                    i += 1;
+                }
+                0 | 30..=36 | 39 | 90..=96 => {
+                    white = false;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        white
+    }
+
+    /// Every cell one frame writes, as its 1-based (row, column) and
+    /// whether it is drawn with a white foreground. The wordmark's glyphs
+    /// are one column wide each.
+    fn painted_cells(frame: &[u8]) -> Vec<((u16, u16), bool)> {
+        let text = String::from_utf8_lossy(frame);
+        let mut cells = Vec::new();
+        let (mut row, mut column) = (0u16, 0u16);
+        let mut white = false;
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                cells.push(((row, column), white));
+                column += 1;
+                continue;
+            }
+            if chars.next() != Some('[') {
+                continue;
+            }
+            let mut params = String::new();
+            let mut final_byte = None;
+            for c in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&c) {
+                    final_byte = Some(c);
+                    break;
+                }
+                params.push(c);
+            }
+            match final_byte {
+                Some('H') => {
+                    if let Some((r, c)) = params.split_once(';')
+                        && let (Ok(r), Ok(c)) = (r.parse(), c.parse())
+                    {
+                        (row, column) = (r, c);
+                    }
+                }
+                Some('m') => {
+                    let list: Vec<u16> = if params.is_empty() {
+                        vec![0]
+                    } else {
+                        params
+                            .split([';', ':'])
+                            .map(|p| p.parse().unwrap_or(u16::MAX))
+                            .collect()
+                    };
+                    white = white_after(&list, white);
+                }
+                _ => {}
+            }
+        }
+        cells
+    }
+
+    /// Where the sweep's settled paint ends in `raw`, searched from
+    /// `from`: the end of the frame that turns the last cell the band
+    /// painted white back to its settled colour. The band trails off the
+    /// wordmark's right edge, so its last frames paint no white at all;
+    /// only the cells it left white say whether it is still on screen.
+    /// The rules are white too, so a full paint (the only kind that draws
+    /// them) is not read as band.
+    pub(super) fn sweep_settled_at(raw: &[u8], from: usize) -> Option<usize> {
+        const SYNC_START: &[u8] = b"\x1b[?2026h";
+        const SYNC_END: &[u8] = b"\x1b[?2026l";
+        let mut band = std::collections::HashSet::new();
+        let mut banded = false;
+        let mut at = from;
+        while let Some(start) = find(raw, SYNC_START, at) {
+            let end = find(raw, SYNC_END, start)? + SYNC_END.len();
+            let frame = &raw[start..end];
+            let full_paint = stripped(frame).contains('\u{2500}');
+            for (cell, white) in painted_cells(frame) {
+                if white && !full_paint {
+                    band.insert(cell);
+                    banded = true;
+                } else {
+                    band.remove(&cell);
+                }
+            }
+            if banded && band.is_empty() {
+                return Some(end);
+            }
+            at = end;
+        }
+        None
     }
 
     /// The primary device-attributes query a terminal answers at once.
@@ -1185,19 +1291,38 @@ mod welcome_sweep {
     /// On start, with a terminal that answers its probes, the wordmark is
     /// repainted several times with a white band once it has built in
     /// (long enough to be seen, about three seconds in all), and then the
-    /// band is gone and the screen goes still.
+    /// band is gone and the screen goes still. The end is the settled
+    /// paint itself, so a slow host that paints it late still has the
+    /// whole quiet second measured from it.
     #[test]
-    #[serial]
     fn the_sweep_paints_a_moving_band_for_a_moment_and_ends() {
         let dir = fresh_config_dir("sweep-moves");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config(&dir);
         let mut pty = spawn_tui(&dir, &[]);
         let (shown, first, mut answered) = boot(&mut pty);
-        let seen = slices(&mut pty, shown, Duration::from_millis(4000), &mut answered);
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + PTY_DEADLINE;
+        let settled_at = loop {
+            seen.extend(slices(
+                &mut pty,
+                shown,
+                Duration::from_millis(100),
+                &mut answered,
+            ));
+            if let Some(end) = sweep_settled_at(pty.raw(), first) {
+                break end;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the sweep never painted the settled wordmark after its band: {:?}",
+                String::from_utf8_lossy(&pty.raw()[first..])
+            );
+        };
         let frames: Vec<Duration> = std::iter::once((Duration::ZERO, first, seen[0].1))
             .chain(seen.iter().copied())
-            .filter(|(_, from, to)| white_in(&pty.raw()[*from..*to]))
+            .filter(|(_, from, _)| *from < settled_at)
+            .filter(|(_, from, to)| white_in(&pty.raw()[*from..(*to).min(settled_at)]))
             .map(|(at, _, _)| at)
             .collect();
         assert!(
@@ -1214,12 +1339,23 @@ mod welcome_sweep {
             last <= Duration::from_millis(3500),
             "the band was still painted {last:?} after the first frame"
         );
-        let quiet_from = pty.raw().len();
-        pty.read_for(Duration::from_millis(1000));
+        slices(
+            &mut pty,
+            Instant::now(),
+            Duration::from_millis(1000),
+            &mut answered,
+        );
+        let after = &pty.raw()[settled_at..];
+        assert!(
+            !white_in(after),
+            "the band was painted again after the settled wordmark: {:?}",
+            String::from_utf8_lossy(after)
+        );
         assert_eq!(
             pty.raw().len(),
-            quiet_from,
-            "the screen kept changing after the sweep"
+            settled_at,
+            "the screen kept changing after the sweep: {:?}",
+            String::from_utf8_lossy(after)
         );
         let settled = repaint(&mut pty, 40, 101);
         // The rules under the transcript are white too, so only the rows
@@ -1236,7 +1372,6 @@ mod welcome_sweep {
     /// Under NO_COLOR the sweep does not run: from the first frame on the
     /// idle screen is still, and no frame carries the band.
     #[test]
-    #[serial]
     fn no_color_starts_still() {
         let dir = fresh_config_dir("sweep-no-color");
         let _guard = TempDirGuard(dir.clone());
@@ -1307,7 +1442,6 @@ mod welcome_sweep {
     }
 
     #[test]
-    #[serial]
     fn the_first_key_settles_the_sweep() {
         let dir = fresh_config_dir("sweep-key");
         let _guard = TempDirGuard(dir.clone());
@@ -1318,7 +1452,6 @@ mod welcome_sweep {
     }
 
     #[test]
-    #[serial]
     fn a_click_settles_the_sweep() {
         let dir = fresh_config_dir("sweep-click");
         let _guard = TempDirGuard(dir.clone());
@@ -1331,7 +1464,6 @@ mod welcome_sweep {
     /// At 40x20 the welcome is the small wordmark with the version under
     /// it, and nothing else: no model, no hints.
     #[test]
-    #[serial]
     fn forty_by_twenty_keeps_the_small_wordmark_and_the_version() {
         let dir = fresh_config_dir("sweep-40x20");
         let _guard = TempDirGuard(dir.clone());
@@ -1370,7 +1502,6 @@ mod welcome_sweep {
     }
 
     #[test]
-    #[serial]
     fn a_paste_settles_the_sweep() {
         let dir = fresh_config_dir("sweep-paste");
         let _guard = TempDirGuard(dir.clone());
@@ -1383,7 +1514,6 @@ mod welcome_sweep {
     /// A resize while the band moves does not settle it: the band is
     /// still painted well after the resize's own repaint.
     #[test]
-    #[serial]
     fn a_resize_does_not_settle_the_sweep() {
         let dir = fresh_config_dir("sweep-resize");
         let _guard = TempDirGuard(dir.clone());
@@ -1429,7 +1559,6 @@ mod welcome_sweep {
     /// right part, and once the animation has run the whole wordmark is
     /// there, bold and not dim.
     #[test]
-    #[serial]
     fn the_wordmark_builds_in_and_settles_bold() {
         let full_row = "██╔════╝██╔═══██╗╚██╗██╔╝██╔═══██╗╚══██╔══╝██╔════╝";
         let dir = fresh_config_dir("sweep-reveal");
@@ -1492,7 +1621,6 @@ mod welcome_sweep {
     /// height the version shows, the wide wordmark from 80x16 up, and no
     /// wordmark at all at 80x12.
     #[test]
-    #[serial]
     fn a_short_terminal_drops_the_wordmark_before_the_version() {
         let dir = fresh_config_dir("sweep-short");
         let _guard = TempDirGuard(dir.clone());
@@ -1543,7 +1671,6 @@ mod wait_race {
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     fn quick_tool(done: &std::path::Path) -> String {
         format!(
@@ -1555,7 +1682,7 @@ mod wait_race {
              \n\
              main() {{\n\
              \x20   echo \"own result r8k\" >> \"$LLM_OUTPUT\"\n\
-             \x20   touch \"{}\"\n\
+             \x20   echo done > \"{}\"\n\
              }}\n",
             done.display()
         )
@@ -1566,7 +1693,6 @@ mod wait_race {
     /// job ready rather than `user_message`, and the same request carries
     /// the line, sent once.
     #[test]
-    #[serial]
     fn a_wait_on_a_finished_job_reports_it_ready_with_a_line_waiting() {
         let dir = fresh_config_dir("wait-race-ready");
         let _guard = TempDirGuard(dir.clone());
@@ -1630,10 +1756,8 @@ mod mouse {
     use std::time::Duration;
 
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     #[test]
-    #[serial]
     fn the_mouse_reports_come_back_after_a_lent_editor() {
         let dir = fresh_config_dir("mouse-after-lend");
         let _guard = TempDirGuard(dir.clone());
@@ -1674,7 +1798,6 @@ mod session_undo_and_rename {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// The messages of a request body, as (role, text, tool_call ids,
     /// tool_call_id) rows.
@@ -1713,7 +1836,6 @@ mod session_undo_and_rename {
     /// user prompt after the kept opener, with nothing of the reply that
     /// followed the line and every tool call still answered by its result.
     #[test]
-    #[serial]
     fn a_resent_line_after_undo_reaches_the_model_once_without_the_undone_reply() {
         let dir = fresh_config_dir("probe-undo-resend");
         let _guard = TempDirGuard(dir.clone());
@@ -1845,7 +1967,6 @@ mod session_undo_and_rename {
     /// re-save under its own name keeps the view too; a later `.exit
     /// session` leaves under the new name and clears the view.
     #[test]
-    #[serial]
     fn renaming_a_named_session_keeps_the_view_and_a_later_leave_clears_it() {
         let dir = fresh_config_dir("probe-rename-named");
         let _guard = TempDirGuard(dir.clone());
@@ -1934,7 +2055,6 @@ mod session_undo_and_rename {
     /// next reaches the model after the kept exchange only: session and
     /// transcript stay in step on an undo into restored history.
     #[test]
-    #[serial]
     fn undo_into_a_session_resumed_in_app_keeps_the_model_in_step_with_the_screen() {
         let dir = fresh_config_dir("probe-undo-resumed-in-app");
         let _guard = TempDirGuard(dir.clone());
@@ -2027,7 +2147,6 @@ mod surfaces_hints_and_anchored_wordmark {
 
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
@@ -2068,7 +2187,6 @@ mod surfaces_hints_and_anchored_wordmark {
     /// chrome shade, faded text (the composer's placeholder) in its own
     /// colour; the light theme mirrors the lightness.
     #[test]
-    #[serial]
     fn each_theme_draws_the_ruled_surface_shades_on_a_truecolor_terminal() {
         for (theme, base, raised, chrome, faded) in [
             (
@@ -2115,7 +2233,6 @@ mod surfaces_hints_and_anchored_wordmark {
     /// NO_COLOR on a truecolor terminal fills no region: no background
     /// colour is set anywhere on the main screen.
     #[test]
-    #[serial]
     fn no_color_on_a_truecolor_terminal_fills_no_surface() {
         let (mut pty, _guard) = boot(
             "probe-surfaces-no-color",
@@ -2144,7 +2261,6 @@ mod surfaces_hints_and_anchored_wordmark {
     /// (`Alt+S = threads`, never `Alt+S = thr` or a bare `Alt+S`), and at
     /// 80 columns all four show in order.
     #[test]
-    #[serial]
     fn the_idle_hints_are_whole_at_every_width() {
         let (mut pty, _guard) = boot("probe-hints-widths", "", &[]);
         let full = repaint_until(&mut pty, 24, 80, |f| squeezed(f).contains("Ctrl+X=todo"));
@@ -2208,7 +2324,6 @@ mod surfaces_hints_and_anchored_wordmark {
     /// diff paints in between never draw the wordmark or the version
     /// anywhere else.
     #[test]
-    #[serial]
     fn the_welcome_wordmark_keeps_its_rows_while_the_palette_comes_and_goes() {
         let (mut pty, _guard) = boot("probe-wordmark-anchor", "", &[("NO_COLOR", "1")]);
         let at = repaint_until(&mut pty, 40, 101, |f| f.contains(VERSION));
@@ -2267,7 +2382,6 @@ mod drained_undo_and_unsaved_exit {
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// A tool sleeps while two lines are typed, so both ride the request
     /// after its result. The first `.undo` takes both lines and the reply
@@ -2275,7 +2389,6 @@ mod drained_undo_and_unsaved_exit {
     /// lines back in the composer; the second takes the opener back. A line
     /// sent next reaches the model with none of the undone text.
     #[test]
-    #[serial]
     fn one_undo_takes_back_two_lines_sent_in_one_drain_then_the_opener() {
         let dir = fresh_config_dir("probe-undo-drain");
         let _guard = TempDirGuard(dir.clone());
@@ -2373,7 +2486,6 @@ mod drained_undo_and_unsaved_exit {
     /// Ctrl+D asks nothing, writes no session file, and the normal screen
     /// holds no resume note naming it.
     #[test]
-    #[serial]
     fn an_unsaved_named_session_exit_prints_no_resume_note() {
         let dir = fresh_config_dir("probe-exit-unsaved");
         let _guard = TempDirGuard(dir.clone());
@@ -2421,7 +2533,6 @@ mod tall_question_at_80x12 {
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// A confirm question of exactly 60 short lines, `q7z-line-01` to
     /// `q7z-line-60`.
@@ -2448,7 +2559,6 @@ mod tall_question_at_80x12 {
     }
 
     #[test]
-    #[serial]
     fn a_sixty_line_confirm_at_80x12_counts_its_lines_and_answers_once_paged_to_the_end() {
         let dir = fresh_config_dir("probe-tall-80x12");
         let _guard = TempDirGuard(dir.clone());
@@ -2548,7 +2658,6 @@ mod chart_hint_shape {
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const CONFIG: &str = "ui: tui\ntui_chart_hint: true\n";
     const BUDGET: usize = 220;
@@ -2602,7 +2711,6 @@ mod chart_hint_shape {
     }
 
     #[test]
-    #[serial]
     fn the_hint_is_one_short_system_line_once_per_request_across_a_tool_turn() {
         let dir = fresh_config_dir("probe-hint-tool-turn");
         let _guard = TempDirGuard(dir.clone());
@@ -2654,7 +2762,6 @@ mod chart_hint_shape {
     }
 
     #[test]
-    #[serial]
     fn a_roles_prompt_is_kept_and_gets_the_hint_once() {
         let dir = fresh_config_dir("probe-hint-role");
         let _guard = TempDirGuard(dir.clone());
@@ -2697,7 +2804,6 @@ mod prompt_look_math_and_placeholders {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const BAR: char = '\u{258E}';
 
@@ -2900,7 +3006,6 @@ mod prompt_look_math_and_placeholders {
     }
 
     #[test]
-    #[serial]
     fn a_sent_line_has_a_bar_and_a_full_width_tint_at_80_and_40_and_in_the_transcript_view() {
         let (mut pty, _fake, _guard) = exchange(false);
         let wide = frame(&mut pty, 24, 80, &["probe-reply-q4w"]);
@@ -2937,7 +3042,6 @@ mod prompt_look_math_and_placeholders {
     }
 
     #[test]
-    #[serial]
     fn under_no_color_a_sent_line_leads_with_an_ascii_gutter_and_no_colour() {
         let (mut pty, _fake, _guard) = exchange(true);
         for (rows, cols, expected) in [(24u16, 80u16, 1usize), (20, 40, 2)] {
@@ -2968,7 +3072,6 @@ mod prompt_look_math_and_placeholders {
                               m7q it costs $5 and $10 at $HOME and `$y^2$` today.";
 
     #[test]
-    #[serial]
     fn inline_math_in_a_reply_is_written_out_in_unicode_and_prices_stay_text() {
         let dir = fresh_config_dir("probe-inline-math");
         let _guard = TempDirGuard(dir.clone());
@@ -3009,7 +3112,6 @@ mod prompt_look_math_and_placeholders {
     }
 
     #[test]
-    #[serial]
     fn a_typed_image_placeholder_with_no_image_stays_plain_in_composer_and_transcript() {
         let dir = fresh_config_dir("probe-fake-image");
         let _guard = TempDirGuard(dir.clone());
@@ -3052,7 +3154,6 @@ mod prompt_look_math_and_placeholders {
     /// `.session <name>` draws each saved user line with a coloured bar on
     /// a full-width tint at normal brightness, and its replies off it.
     #[test]
-    #[serial]
     fn restored_history_draws_saved_user_lines_with_the_bar_and_tint() {
         let dir = fresh_config_dir("probe-look-restored");
         let _guard = TempDirGuard(dir.clone());
@@ -3118,7 +3219,6 @@ mod prompt_look_math_and_placeholders {
     /// content; `$PATH` and escaped dollars stay text; display math is
     /// still laid out over several rows.
     #[test]
-    #[serial]
     fn inline_math_edge_cases_and_display_math_keep_their_spec_shapes() {
         let dir = fresh_config_dir("probe-inline-math-edges");
         let _guard = TempDirGuard(dir.clone());
@@ -3179,7 +3279,6 @@ mod prompt_look_math_and_placeholders {
     /// is sent, it is drawn like any other sent line: a coloured bar on a
     /// full-width tint, its text no longer in the faded colour.
     #[test]
-    #[serial]
     fn a_queued_line_stays_faded_until_sent_then_takes_the_prompt_look() {
         use super::common::fake_llm::Chunk;
         let dir = fresh_config_dir("probe-look-queued");
@@ -3280,7 +3379,6 @@ mod first_run_command_prefix {
 
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const TEMPLATE: &str = include_str!("../assets/config-template.yaml");
 
@@ -3373,7 +3471,6 @@ mod first_run_command_prefix {
     }
 
     #[test]
-    #[serial]
     fn the_repl_first_run_writes_slash_when_slash_is_picked() {
         let dir = fresh_config_dir("probe-prefix-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -3382,7 +3479,6 @@ mod first_run_command_prefix {
     }
 
     #[test]
-    #[serial]
     fn the_tui_first_run_writes_both_when_both_is_picked() {
         let dir = fresh_config_dir("probe-prefix-tui");
         let _guard = TempDirGuard(dir.clone());
@@ -3391,7 +3487,6 @@ mod first_run_command_prefix {
     }
 
     #[test]
-    #[serial]
     fn enter_on_the_prefix_pick_keeps_dot() {
         let dir = fresh_config_dir("probe-prefix-dot");
         let _guard = TempDirGuard(dir.clone());
@@ -3402,7 +3497,6 @@ mod first_run_command_prefix {
     /// With no terminal, a first run asks nothing (no command-prefix
     /// question either) and writes no config, in both wizard flavours.
     #[test]
-    #[serial]
     fn a_first_run_with_no_terminal_never_asks_for_the_prefix() {
         for (scenario, env) in [
             ("probe-prefix-ttyless", &[][..]),
@@ -3431,7 +3525,6 @@ mod chart_hint_never_stored {
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const CONFIG: &str = "ui: tui\ntui_chart_hint: true\n";
 
@@ -3456,7 +3549,6 @@ mod chart_hint_never_stored {
     }
 
     #[test]
-    #[serial]
     fn a_saved_session_holds_no_hint_and_a_resumed_one_sends_it_once() {
         let dir = fresh_config_dir("probe-hint-stored");
         let _guard = TempDirGuard(dir.clone());

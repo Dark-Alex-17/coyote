@@ -305,7 +305,17 @@ fn every_graph_session_harness_spawn_pins_path_and_scrubs_the_memory_root_overri
 fn the_ci_test_steps_split_every_binary_on_the_pty_group_and_the_group_lists_every_harness_user() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let nextest = read(&root.join(".config/nextest.toml"));
-    let pty_binaries: Vec<&str> = nextest
+    let pty_overrides: Vec<&str> = nextest
+        .split("[[profile.default.overrides]]")
+        .skip(1)
+        .filter(|block| block.contains("test-group = \"pty\""))
+        .collect();
+    assert_eq!(
+        pty_overrides.len(),
+        1,
+        ".config/nextest.toml must assign the pty group in exactly one override"
+    );
+    let pty_binaries: Vec<&str> = pty_overrides[0]
         .split("binary(")
         .skip(1)
         .filter_map(|rest| rest.split_once(')').map(|(name, _)| name))
@@ -346,6 +356,81 @@ fn the_ci_test_steps_split_every_binary_on_the_pty_group_and_the_group_lists_eve
     assert!(
         pty_step.contains("if: success() || failure()"),
         "the pty step must run whether or not the main test step passed"
+    );
+}
+
+/// An override filter naming an exact test path matches nothing once that
+/// test is renamed or moved, and nextest says nothing about it, so the test
+/// it isolates would quietly run beside the others again.
+#[test]
+fn every_exact_test_path_in_a_nextest_override_names_a_test_that_exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let nextest = read(&root.join(".config/nextest.toml"));
+    let mut checked = 0;
+    for block in nextest.split("[[profile.default.overrides]]").skip(1) {
+        let filters: String = block
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut pieces = filters.split("test(=");
+        let mut before = pieces.next().unwrap_or_default();
+        for rest in pieces {
+            let (path, _) = rest
+                .split_once(')')
+                .expect("a `test(=` filter in .config/nextest.toml is closed");
+            let binary = before
+                .rsplit_once("binary(")
+                .and_then(|(_, name)| name.split_once(')'))
+                .map(|(name, _)| name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        ".config/nextest.toml filters `test(={path})` with no binary() before it"
+                    )
+                });
+            let source = read(&root.join("tests").join(format!("{binary}.rs")));
+            let segments: Vec<&str> = path.split("::").collect();
+            let (name, modules) = segments.split_last().expect("a test path has a name");
+            for module in modules {
+                assert!(
+                    source.contains(&format!("mod {module} {{")),
+                    ".config/nextest.toml filters `test(={path})` but tests/{binary}.rs has no \
+                     `mod {module}`"
+                );
+            }
+            assert!(
+                source.contains(&format!("fn {name}(")),
+                ".config/nextest.toml filters `test(={path})` but tests/{binary}.rs has no \
+                 `fn {name}(`"
+            );
+            checked += 1;
+            before = rest;
+        }
+    }
+    assert!(
+        checked >= 2,
+        "expected the two run-alone tests in .config/nextest.toml, found {checked} exact paths"
+    );
+}
+
+/// The pty harness caps the threads of a `cargo test` process that drive a
+/// pty at once, the cap nextest's `pty` group applies across processes, so
+/// both runners give a pty test the same neighbours.
+#[test]
+fn the_harness_pty_slot_count_equals_the_nextest_pty_group_cap() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let harness = read(&root.join("tests/common/pty.rs"));
+    let slots = harness
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("const PTY_SLOTS: usize = "))
+        .and_then(|rest| rest.strip_suffix(';'))
+        .expect("tests/common/pty.rs declares `const PTY_SLOTS: usize = N;`");
+    let nextest = read(&root.join(".config/nextest.toml"));
+    let group = format!("pty = {{ max-threads = {slots} }}");
+    assert!(
+        table_lines(&nextest, "[test-groups]").contains(&group.as_str()),
+        ".config/nextest.toml [test-groups] must set `{group}` to match PTY_SLOTS in \
+         tests/common/pty.rs"
     );
 }
 

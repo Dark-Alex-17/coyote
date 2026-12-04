@@ -10,7 +10,7 @@ mod common;
 use std::time::Duration;
 
 use common::pty::Pty;
-use common::tui_harness::{LEAVE_ALT, PTY_DEADLINE, assert_tty_restored, find, since};
+use common::tui_harness::{LEAVE_ALT, PTY_DEADLINE, assert_tty_restored, find, stripped};
 
 /// Ctrl+C closes an open overlay or interrupts a turn, and on an idle
 /// empty composer leaves too, so a send after the UI already left is
@@ -19,17 +19,19 @@ use common::tui_harness::{LEAVE_ALT, PTY_DEADLINE, assert_tty_restored, find, si
 /// (since `start`): a Ctrl+C that reaches the wrapper shell kills it before
 /// it reports the exit.
 fn quit_since(pty: &mut Pty, start: usize) -> String {
+    let leaving =
+        |raw: &[u8]| stripped(raw).contains("Leaving") || find(raw, LEAVE_ALT, 0).is_some();
     for (key, settle) in [
         (&b"\x03"[..], 800),
         (b"\x03", 500),
         (b"\x1b", 300),
         (b"\x04", 0),
     ] {
-        if since(pty, start).contains("Leaving") || find(pty.raw(), LEAVE_ALT, start).is_some() {
+        if leaving(&pty.raw()[start..]) {
             break;
         }
         let _ = pty.send(key);
-        pty.read_for(Duration::from_millis(settle));
+        pty.read_until(start, Duration::from_millis(settle), leaving);
     }
     let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
     assert!(!transcript.contains("panicked"), "{transcript}");
@@ -42,8 +44,7 @@ mod transcript {
     //! first-time user in the scrollback, exercised on a pseudo-terminal from
     //! a cold start (fresh config and cache dirs, a dry-run model, or the
     //! scripted endpoint when a turn has to be recorded). Unix-only for the
-    //! same reasons as the lifecycle suite; cases run one at a time because
-    //! each takes a controlling tty.
+    //! same reasons as the lifecycle suite.
     //!
     //! Covered here and nowhere else in `tests/`:
     //! - the welcome wordmark leaves for the first reply, not for typing,
@@ -102,7 +103,6 @@ mod transcript {
     use super::common::fake_llm::{Chunk, FakeLlm, HOLD_LIMIT, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     const PAGE_UP: &[u8] = b"\x1b[5~";
     const PAGE_DOWN: &[u8] = b"\x1b[6~";
@@ -242,7 +242,6 @@ mod transcript {
     const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
     #[test]
-    #[serial]
     fn the_welcome_wordmark_leaves_after_the_first_reply() {
         let dir = fresh_config_dir("welcome");
         let _guard = TempDirGuard(dir.clone());
@@ -283,7 +282,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn the_welcome_shows_only_the_version_and_survives_typing() {
         let (_guard, mut pty) = boot("welcome-typing", &[]);
 
@@ -315,8 +313,13 @@ mod transcript {
 
         let before = pty.raw().len();
         pty.send(b"\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "typed-but-not-sent", before, "the first prompt");
-        pty.read_for(Duration::from_millis(500));
+        wait_for_squeezed_after(
+            &mut pty,
+            "\u{258E} typed-but-not-sent",
+            before,
+            "the first prompt",
+        );
+        wait_until_no_turn_runs(&mut pty, "the first prompt");
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
             !frame.contains(WORDMARK_ROW),
@@ -331,13 +334,12 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn the_welcome_wordmark_has_no_colour_under_no_color() {
         let (_guard, mut pty) = boot("welcome-no-color", &[("NO_COLOR", "1")]);
 
-        let at = pty.raw().len();
-        pty.send(CTRL_L).unwrap();
-        read_repaint(&mut pty, at, Duration::from_secs(1));
+        let at = read_repaint(&mut pty, Duration::from_secs(1), |pty| {
+            pty.send(CTRL_L).unwrap();
+        });
         let raw = &pty.raw()[at..];
         let text = strip_ansi(&String::from_utf8_lossy(raw));
         assert!(
@@ -361,7 +363,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn undo_removes_the_last_exchange_and_keeps_the_one_before() {
         let fake = FakeLlm::start(vec![
             Reply::Text("reply-alpha-xx".to_string()),
@@ -445,7 +446,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn shift_up_raises_the_chip_and_page_down_walks_back_to_the_bottom() {
         let (_guard, mut pty) = boot("shift-up", &[]);
         overflow_a_short_terminal(&mut pty);
@@ -487,7 +487,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn the_mouse_wheel_raises_the_chip_and_end_clears_it() {
         let (_guard, mut pty) = boot("wheel", &[]);
         overflow_a_short_terminal(&mut pty);
@@ -524,7 +523,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn shift_g_follows_the_bottom_only_from_an_empty_composer() {
         let (_guard, mut pty) = boot("shift-g", &[]);
         overflow_a_short_terminal(&mut pty);
@@ -573,7 +571,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_streamed_think_span_never_shows_in_the_assistant_cell() {
         let fake = FakeLlm::start(vec![Reply::Streamed(vec![
             Chunk::Reasoning("weighing the options v4w".to_string()),
@@ -636,7 +633,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn long_tool_args_are_cut_short_in_the_folded_header() {
         let dir = fresh_config_dir("short-args");
         let _guard = TempDirGuard(dir.clone());
@@ -688,7 +684,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_bookkeeping_call_takes_one_line() {
         let dir = fresh_config_dir("bookkeeping");
         let _guard = TempDirGuard(dir.clone());
@@ -747,7 +742,6 @@ mod transcript {
     }\n";
 
     #[test]
-    #[serial]
     fn a_mouse_click_on_the_folded_tool_row_opens_it() {
         let dir = fresh_config_dir("click");
         let _guard = TempDirGuard(dir.clone());
@@ -840,7 +834,6 @@ mod transcript {
     const ALT_M: &[u8] = b"\x1bm";
 
     #[test]
-    #[serial]
     fn mouse_capture_stays_on_and_reports_drags() {
         let (_guard, mut pty) = boot("mouse-toggle", &[]);
         let raw = String::from_utf8_lossy(pty.raw()).into_owned();
@@ -879,7 +872,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_mermaid_reply_is_drawn_and_alt_m_shows_its_source() {
         let reply =
             "Flow:\n```mermaid\nflowchart LR\n    A[Start] --> B[Ship]\n```\nmermaid-end-marker";
@@ -922,7 +914,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_chart_reply_is_drawn_and_alt_m_shows_its_source() {
         let reply = "Bars:\n```chart\ntype: bar\ntitle: Langs\nbars:\n  - {label: rust, value: 7}\n  \
                      - {label: go, value: 4}\n```\nchart-end-marker";
@@ -965,7 +956,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_math_reply_is_drawn_and_alt_m_shows_its_source() {
         let reply = "Math:\n$$\\frac{a+b}{c}$$\nwhere $x^2$ holds\nmath-end-marker";
         let fake = FakeLlm::start(vec![Reply::Text(reply.to_string())]);
@@ -1010,7 +1000,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_resize_rewraps_without_duplicating_rows() {
         let (_guard, mut pty) = boot("rewrap", &[]);
         pty.resize(70, 100).unwrap();
@@ -1018,12 +1007,12 @@ mod transcript {
 
         let filler = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor";
         for n in 1..=2 {
-            let before = pty.raw().len();
             let marker = format!("rewrapmark{n:02}");
-            pty.send(format!("{marker} {filler} {filler}\r").as_bytes())
-                .unwrap();
-            wait_for_squeezed_after(&mut pty, &marker, before, "a long prompt");
-            pty.read_for(Duration::from_millis(400));
+            submit_and_settle(
+                &mut pty,
+                &format!("{marker} {filler} {filler}"),
+                "a long prompt",
+            );
         }
         pty.read_for(Duration::from_millis(500));
 
@@ -1138,7 +1127,7 @@ mod transcript {
     main() {\n\
     \x20   local marker\n\
     \x20   marker=\"$(jq -r '.marker' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"${marker}-started\"\n\
+    \x20   echo started > \"${marker}-started\"\n\
     \x20   echo \"boom-error-q8x\" >&2\n\
     \x20   exit 1\n\
     }\n";
@@ -1152,7 +1141,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_finished_tool_row_is_one_folded_line_that_opens_on_enter_when_focused() {
         let dir = fresh_config_dir("tool-focus");
         let _guard = TempDirGuard(dir.clone());
@@ -1272,7 +1260,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_failed_tool_row_says_failed_and_keeps_the_error_for_the_opened_row() {
         let dir = fresh_config_dir("erroring");
         let _guard = TempDirGuard(dir.clone());
@@ -1347,7 +1334,6 @@ mod transcript {
     }
 
     #[test]
-    #[serial]
     fn cells_landing_while_scrolled_up_count_on_the_follow_chip_until_end() {
         let dir = fresh_config_dir("scrolled-landing");
         let _guard = TempDirGuard(dir.clone());
@@ -1378,7 +1364,7 @@ mod transcript {
                 before,
                 "a filler reply",
             );
-            pty.read_for(Duration::from_millis(300));
+            wait_until_no_turn_runs(&mut pty, "a filler reply");
         }
 
         pty.send(b"call the sleep tool\r").unwrap();
@@ -1439,7 +1425,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn todo_calls_take_no_transcript_row_and_fill_the_todo_panel() {
         let dir = fresh_config_dir("todo-hidden");
         let _guard = TempDirGuard(dir.clone());
@@ -1500,7 +1485,6 @@ mod transcript {
     /// Alt+PgDn pages it and the top border then counts the lines above,
     /// and a wheel notch over the panel moves it back a line.
     #[test]
-    #[serial]
     fn a_long_todo_list_scrolls_with_alt_page_down_and_the_wheel() {
         const ALT_PAGE_DOWN: &[u8] = b"\x1b[6;3~";
         const WHEEL_UP_OVER_THE_PANEL: &[u8] = b"\x1b[<64;85;4M";
@@ -1562,7 +1546,6 @@ mod transcript {
     /// Alt+PgUp undoes Alt+PgDn on an open todo panel: the first items are
     /// back on screen and the top border no longer counts lines above.
     #[test]
-    #[serial]
     fn alt_page_up_scrolls_a_paged_todo_list_back_to_its_top() {
         const ALT_PAGE_DOWN: &[u8] = b"\x1b[6;3~";
         const ALT_PAGE_UP: &[u8] = b"\x1b[5;3~";
@@ -1611,7 +1594,6 @@ mod transcript {
     /// it is not held for the turn's end, the tool keeps running, and the
     /// model is not asked again.
     #[test]
-    #[serial]
     fn dot_threads_mid_turn_opens_the_picker_at_once() {
         const PICKER: &str = THREADS_HINT;
         let dir = fresh_config_dir("threads-mid-turn");
@@ -1673,7 +1655,6 @@ mod transcript {
     /// the TUI, shows its newest reply within a bounded time, and the top
     /// of the transcript view is the session's very first message.
     #[test]
-    #[serial]
     fn dot_session_on_a_large_session_is_bounded_and_reaches_the_first_message() {
         const EXCHANGES: usize = 2_500;
         let dir = fresh_config_dir("big-dot-session");
@@ -1740,7 +1721,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn the_thinking_status_row_is_live_during_a_held_reasoning_delta() {
         let dir_for_release = fresh_config_dir("thinking-release");
         let _release_guard = TempDirGuard(dir_for_release.clone());
@@ -1801,7 +1781,6 @@ mod transcript {
     /// under it come up within a bounded time, and the top of the
     /// transcript view is the very first message.
     #[test]
-    #[serial]
     fn a_large_session_resumed_at_launch_shows_its_whole_history() {
         const EXCHANGES: usize = 2_500;
         let dir = fresh_config_dir("big-session");
@@ -1865,7 +1844,6 @@ mod transcript {
     /// frame, the `.undo` line with it, and hands its prompt back to the
     /// composer, as for an exchange made in this run.
     #[test]
-    #[serial]
     fn undo_after_resuming_a_session_takes_each_restored_exchange_off_the_screen() {
         let dir = fresh_config_dir("undo-resumed");
         let _guard = TempDirGuard(dir.clone());
@@ -1932,7 +1910,6 @@ mod transcript {
     /// rows, the oldest message included, rather than as the command's
     /// printed output.
     #[test]
-    #[serial]
     fn dot_session_shows_the_resumed_history_as_rows() {
         let dir = fresh_config_dir("dot-session-history");
         let _guard = TempDirGuard(dir.clone());
@@ -1970,7 +1947,6 @@ mod transcript {
     /// thread picker over the main screen straight away, and so does `t` in
     /// the tasks pop-up; Esc on the picker goes back to where it was opened.
     #[test]
-    #[serial]
     fn dot_threads_and_t_in_the_tasks_popup_open_the_thread_picker() {
         const PICKER: &str = THREADS_HINT;
         let (_guard, mut pty) = boot("threads-cmd", &[]);
@@ -2023,7 +1999,6 @@ mod transcript {
     }
 
     #[test]
-    #[serial]
     fn ctrl_x_shows_and_hides_the_todo_panel() {
         let (_guard, mut pty) = boot("ctrl-x", &[]);
 
@@ -2065,11 +2040,7 @@ mod transcript {
         pty.resize(14, 100).unwrap();
         pty.read_for(Duration::from_millis(500));
         for n in 1..=5 {
-            let before = pty.raw().len();
-            let marker = format!("fillerline{n:02}");
-            pty.send(format!("{marker}\r").as_bytes()).unwrap();
-            wait_for_squeezed_after(pty, &marker, before, "a filler prompt");
-            pty.read_for(Duration::from_millis(300));
+            submit_and_settle(pty, &format!("fillerline{n:02}"), "a filler prompt");
         }
         let frame = ctrl_l_repaint(pty);
         assert!(
@@ -2079,7 +2050,6 @@ mod transcript {
     }
 
     #[test]
-    #[serial]
     fn follow_chip_appears_on_scroll_up_and_clears_on_end() {
         let (_guard, mut pty) = boot("follow-chip", &[]);
         overflow_a_short_terminal(&mut pty);
@@ -2107,15 +2077,7 @@ mod transcript {
 
         pty.send(PAGE_UP).unwrap();
         pty.read_for(Duration::from_millis(500));
-        let before = pty.raw().len();
-        pty.send(b"latemarker\r").unwrap();
-        wait_for_squeezed_after(
-            &mut pty,
-            "latemarker",
-            before,
-            "a prompt sent while scrolled up",
-        );
-        pty.read_for(Duration::from_millis(500));
+        submit_and_settle(&mut pty, "latemarker", "a prompt sent while scrolled up");
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
             !frame.contains("End=follow"),
@@ -2148,7 +2110,7 @@ mod transcript {
     main() {\n\
     \x20   local marker\n\
     \x20   marker=\"$(jq -r '.marker' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"${marker}-started\"\n\
+    \x20   echo started > \"${marker}-started\"\n\
     \x20   for _ in $(seq 1 160); do\n\
     \x20       [ -e \"${marker}-release\" ] && break\n\
     \x20       sleep 0.05\n\
@@ -2165,7 +2127,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_tool_call_is_one_cell_that_finishes_in_place() {
         let dir = fresh_config_dir("tool-cell");
         let _guard = TempDirGuard(dir.clone());
@@ -2227,7 +2188,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn undo_with_nothing_to_undo_leaves_the_ui_alive() {
         let (_guard, mut pty) = boot("undo-empty", &[]);
 
@@ -2236,15 +2196,11 @@ mod transcript {
         pty.send(b".undo\r").unwrap();
         pty.read_for(Duration::from_secs(1));
 
-        let before = pty.raw().len();
-        pty.send(b"still-alive-marker\r").unwrap();
-        wait_for_squeezed_after(
+        submit_and_settle(
             &mut pty,
             "still-alive-marker",
-            before,
             "a prompt after a refused .undo",
         );
-        pty.read_for(Duration::from_millis(500));
 
         quit(pty);
     }
@@ -2264,7 +2220,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn tiny_terminal_sizes_clamp_the_welcome_and_todo_panel() {
         let (_guard, mut pty) = boot("tiny", &[]);
 
@@ -2328,15 +2283,14 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn emoji_and_vs16_prompts_echo_whole() {
         let (_guard, mut pty) = boot("emoji", &[]);
 
-        let before = pty.raw().len();
-        pty.send("\u{2714}\u{FE0F} check \u{1F44D} emoji-marker-v5\r".as_bytes())
-            .unwrap();
-        wait_for_squeezed_after(&mut pty, "emoji-marker-v5", before, "the emoji prompt");
-        pty.read_for(Duration::from_millis(500));
+        submit_and_settle(
+            &mut pty,
+            "\u{2714}\u{FE0F} check \u{1F44D} emoji-marker-v5",
+            "the emoji prompt",
+        );
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
             frame.contains('\u{2714}') && frame.contains('\u{1F44D}'),
@@ -2359,7 +2313,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn undoing_the_only_exchange_stops_at_the_command_cell_before_it() {
         let fake = FakeLlm::start(vec![Reply::Text("reply-solo-zz".to_string())]);
         let (_guard, mut pty) = boot_with_fake("undo-to-empty", &fake);
@@ -2415,7 +2368,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn shift_g_types_the_letter_while_the_view_follows_the_bottom() {
         let (_guard, mut pty) = boot("shift-g-unscrolled", &[]);
         overflow_a_short_terminal(&mut pty);
@@ -2477,7 +2429,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn an_open_think_span_stays_hidden_until_its_late_close_arrives() {
         let dir_for_release = fresh_config_dir("late-think-release");
         let _release_guard = TempDirGuard(dir_for_release.clone());
@@ -2539,7 +2490,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_reasoning_only_reply_leaves_no_think_span_behind() {
         let fake = FakeLlm::start(vec![
             Reply::Streamed(vec![Chunk::Reasoning(
@@ -2600,7 +2550,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn esc_with_a_focused_row_interrupts_the_running_turn_first() {
         let dir = fresh_config_dir("esc-focus-running");
         let _guard = TempDirGuard(dir.clone());
@@ -2709,7 +2658,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn view_keys_work_under_a_tools_confirm_modal() {
         let dir = fresh_config_dir("confirm-view-keys");
         let _guard = TempDirGuard(dir.clone());
@@ -2740,7 +2688,7 @@ mod transcript {
                 before,
                 "a filler reply",
             );
-            pty.read_for(Duration::from_millis(300));
+            wait_until_no_turn_runs(&mut pty, "a filler reply");
         }
 
         pty.send(b"call the confirm tool\r").unwrap();
@@ -2825,7 +2773,6 @@ mod transcript {
     }
 
     #[test]
-    #[serial]
     fn view_keys_work_under_the_input_modal() {
         let dir = fresh_config_dir("input-view-keys");
         let _guard = TempDirGuard(dir.clone());
@@ -2892,7 +2839,6 @@ mod transcript {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn a_folded_tool_header_keeps_its_status_at_forty_columns() {
         let dir = fresh_config_dir("forty-cols");
         let _guard = TempDirGuard(dir.clone());
@@ -2965,8 +2911,7 @@ mod binary_threads {
     //! talk to separate fake models, so the order of their requests is fixed.
     //! The pager's own keys over one tool's whole output (scrolling a long
     //! one, CRLF line endings, runs of CRs before an LF, an output over the
-    //! per-call cap) live here too. Unix-only, as the pty it drives is; the
-    //! cases run one at a time.
+    //! per-call cap) live here too. Unix-only, as the pty it drives is.
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -2975,7 +2920,6 @@ mod binary_threads {
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
     use super::quit_since;
-    use serial_test::serial;
 
     /// A config with two openai-compatible clients: `fake` for the root agent
     /// and `kidfake` for the child, each on its own fake model.
@@ -3063,7 +3007,7 @@ mod binary_threads {
          \n\
          main() {{\n\
          \x20   for _ in $(seq 1 300); do [ -e \"{after}\" ] && break; sleep 0.2; done\n\
-         \x20   sleep 1\n\
+         \x20   sleep 0.5\n\
          \x20   echo $$ > \"{started}\"\n\
          \x20   for _ in $(seq 1 300); do [ -e \"{gate}\" ] && break; sleep 0.2; done\n\
          \x20   echo \"{said}\" >> \"$LLM_OUTPUT\"\n\
@@ -3175,7 +3119,10 @@ mod binary_threads {
                 "kid gate open k2g",
             ),
         );
-        let log = std::env::temp_dir().join(format!("coyote-probe-threads-{name}.log"));
+        let log = std::env::temp_dir().join(format!(
+            "{}.log",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
         let _ = fs::remove_file(&log);
         Scene {
             log,
@@ -3223,17 +3170,42 @@ mod binary_threads {
         ]
     }
 
+    /// `.agent boss` on the idle composer, returning once the UI has said
+    /// the agent is entered and stopped drawing, so the next line is a new
+    /// turn rather than one queued behind the command.
+    fn engage_boss(pty: &mut Pty) {
+        let at = pty.raw().len();
+        pty.send(b".agent boss\r").unwrap();
+        wait_for_squeezed_after(pty, "entered agent boss", at, "`.agent boss`");
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(2500));
+    }
+
     /// Engages `boss` with `.agent` after the UI is up, so the roster has to
     /// follow the supervisor the engage installs, then starts the turn that
     /// spawns the kid and waits for both gate tools to run.
     fn engage_and_spawn(pty: &mut Pty, scene: &Scene) {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".agent boss\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        engage_boss(pty);
         pty.send(b"go boss\r").unwrap();
         wait_for_file(pty, &scene.kid_started, "the kid's mark tool");
         wait_for_file(pty, &scene.root_started, "the root's mark tool");
-        pty.read_for(Duration::from_millis(800));
+        // The spawn, the mark, then the request held on the root gate: the
+        // third request is the root waiting in its own turn.
+        assert!(
+            wait_served(pty, &scene.boss, 3),
+            "the root never sent the request held on its gate:\n{}",
+            pty.transcript()
+        );
+    }
+
+    /// Pumps the pty until `fake` has taken `count` requests, and says
+    /// whether it did within [`PTY_DEADLINE`].
+    fn wait_served(pty: &mut Pty, fake: &FakeLlm, count: usize) -> bool {
+        let deadline = Instant::now() + PTY_DEADLINE;
+        while fake.served() < count && Instant::now() < deadline {
+            pty.read_until(0, Duration::from_millis(50), |_| fake.served() >= count);
+        }
+        fake.served() >= count
     }
 
     /// Repaints until `pred` holds on a frame or `within` passes.
@@ -3273,9 +3245,12 @@ mod binary_threads {
         let _ = fs::write(&scene.kid_gate, "");
         let _ = fs::write(&scene.root_gate, "");
         // Let the turn wind down (the turn-end reminders run out against the
-        // fake's fallback reply), then interrupt anything left and leave.
+        // fake's fallback reply) for up to three seconds, then interrupt
+        // anything left and leave.
         let start = pty.raw().len();
-        pty.read_for(Duration::from_millis(3000));
+        frame_until(pty, Duration::from_secs(3), |f| {
+            !f.contains("Esc to interrupt")
+        });
         quit_since(pty, start)
     }
 
@@ -3306,7 +3281,6 @@ mod binary_threads {
     /// reach the composer and the screen answers a resize, so the roster and
     /// the pager can be used to watch the child at all.
     #[test]
-    #[serial]
     fn the_ui_keeps_drawing_while_a_child_agent_runs_a_tool() {
         let scene = scene("thr-live", kid_in_a_blocking_tool, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3342,7 +3316,6 @@ mod binary_threads {
     /// After `.agent boss` the roster follows the supervisor the engage
     /// installed: Alt+T mid-turn lists the spawned kid as running.
     #[test]
-    #[serial]
     fn alt_t_after_dot_agent_engage_lists_the_spawned_child_as_running() {
         let scene = scene("thr-roster", kid_mark_then_held, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3363,7 +3336,6 @@ mod binary_threads {
     /// `x` on the kid's roster row cancels it: the kid never gets to its
     /// final reply and the roster stops listing it as running.
     #[test]
-    #[serial]
     fn x_on_a_running_child_agent_row_cancels_it() {
         let scene = scene("thr-cancel", kid_mark_then_held, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3418,7 +3390,6 @@ mod binary_threads {
     /// `o` on the kid's row opens its thread over the tasks pop-up, and `q`
     /// on the thread brings the pop-up back, title and way out in sight.
     #[test]
-    #[serial]
     fn closing_the_kids_thread_returns_to_the_tasks_popup() {
         let scene = scene("thr-return", kid_mark_then_held, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3459,7 +3430,6 @@ mod binary_threads {
     /// plain `o` as Enter: on the kid's row it opens the kid's thread.
     /// Ctrl+O there opens nothing and leaves the pop-up up.
     #[test]
-    #[serial]
     fn o_in_the_threads_popup_opens_the_highlighted_childs_thread() {
         let scene = scene("thr-o-opens", kid_mark_then_held, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3513,7 +3483,6 @@ mod binary_threads {
     /// the kid's transcript, and when the kid goes on and flushes its session
     /// the open view shows the new reply with no key pressed.
     #[test]
-    #[serial]
     fn on_the_first_spawning_turn_the_picker_lists_the_running_child_and_rereads_it() {
         let scene = scene("thr-picker", kid_mark_then_held, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3581,7 +3550,6 @@ mod binary_threads {
     /// named after the tool; opening the gate turns the row ok with no
     /// key pressed.
     #[test]
-    #[serial]
     fn the_kids_thread_shows_its_running_tool_row_live_and_then_ok() {
         let scene = scene("thr-live-row", kid_in_a_blocking_tool, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3635,7 +3603,6 @@ mod binary_threads {
     /// fake model gives every call one id, so the gated call heads the
     /// thread in the mark call's place.
     #[test]
-    #[serial]
     fn the_kids_thread_opens_a_finished_call_on_its_saved_output() {
         let scene = scene("thr-open-row", kid_in_a_blocking_tool, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3730,7 +3697,6 @@ mod binary_threads {
     /// arrow, a click elsewhere on the header, and Ctrl+Up / Ctrl+Down to
     /// focus a row and Enter.
     #[test]
-    #[serial]
     fn every_fold_gesture_opens_and_closes_a_thread_row_live_and_saved() {
         let scene = scene("thr-gestures", kid_in_a_blocking_tool, "");
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
@@ -3880,7 +3846,6 @@ mod binary_threads {
     /// the calls under them and a count of them in the header; the running
     /// node's row is open on its call, live, and closes on Enter.
     #[test]
-    #[serial]
     fn a_graph_kids_thread_shows_a_row_per_node_with_its_calls_folded_under() {
         let scene = scene(
             "thr-graph-nodes",
@@ -4040,7 +4005,6 @@ mod binary_threads {
     /// the waiter node is open on its call while it runs, and stays open
     /// when it ends with its one call.
     #[test]
-    #[serial]
     fn every_fold_gesture_folds_a_graph_kids_node_row_live_and_saved() {
         let scene = scene(
             "thr-node-gestures",
@@ -4172,18 +4136,18 @@ mod binary_threads {
             "kid_gate.sh",
             &mark_tool(&dir.join("kid.gated"), "kid gate k2g"),
         );
-        let log = std::env::temp_dir().join(format!("coyote-probe-threads-{name}.log"));
+        let log = std::env::temp_dir().join(format!(
+            "{}.log",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
         let _ = fs::remove_file(&log);
         (dir, boss, kid, log)
     }
 
     /// Waits until the boss's turn is over and the composer is idle.
     fn wait_idle_after(pty: &mut Pty, boss: &FakeLlm, served: usize) {
-        let deadline = Instant::now() + PTY_DEADLINE;
-        while boss.served() < served && Instant::now() < deadline {
-            pty.read_for(Duration::from_millis(200));
-        }
-        pty.read_for(Duration::from_millis(2500));
+        wait_served(pty, boss, served);
+        wait_until_idle(pty, "the boss's turn");
     }
 
     /// After a turn that spawned the kid, back at the idle composer, the
@@ -4191,7 +4155,6 @@ mod binary_threads {
     /// parse, and then a sidecar that does not parse, degrade without a
     /// panic and the UI keeps taking keys.
     #[test]
-    #[serial]
     fn a_malformed_child_session_file_degrades_without_a_panic() {
         let (dir, boss, _kid, log) = scene_with(
             "thr-malformed",
@@ -4201,8 +4164,7 @@ mod binary_threads {
         let _guard = TempDirGuard(dir.clone());
         let mut pty = spawn_tui(&dir, &[("COYOTE_LOG_PATH", log.to_str().unwrap())]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".agent boss\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        engage_boss(&mut pty);
         pty.send(b"go boss\r").unwrap();
         wait_idle_after(&mut pty, &boss, 5);
 
@@ -4296,7 +4258,6 @@ mod binary_threads {
     /// the picker lists the new kid as running mid-turn, and its open view
     /// picks up its final reply when it flushes.
     #[test]
-    #[serial]
     fn on_a_later_turn_the_picker_lists_a_running_child_and_rereads_it() {
         let gate_dir = fresh_config_dir("thr-second-gate");
         let _gate_guard = TempDirGuard(gate_dir.clone());
@@ -4330,8 +4291,7 @@ mod binary_threads {
         let _guard = TempDirGuard(dir.clone());
         let mut pty = spawn_tui(&dir, &[("COYOTE_LOG_PATH", log.to_str().unwrap())]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".agent boss\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        engage_boss(&mut pty);
         pty.send(b"go boss\r").unwrap();
         wait_idle_after(&mut pty, &boss, 5);
         pty.send(b"again boss\r").unwrap();
@@ -4406,7 +4366,6 @@ mod binary_threads {
     /// roster as an `ask` row, Enter answers it, and the answer reaches the
     /// kid, which goes on to its final reply.
     #[test]
-    #[serial]
     fn a_childs_question_shows_on_the_roster_and_the_answer_reaches_it() {
         let scene = scene(
             "thr-escalate",
@@ -4423,8 +4382,7 @@ mod binary_threads {
         );
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".agent boss\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        engage_boss(&mut pty);
         pty.send(b"go boss\r").unwrap();
         wait_for_file(&mut pty, &scene.root_started, "the root's mark tool");
         let deadline = Instant::now() + PTY_DEADLINE;
@@ -4505,7 +4463,6 @@ mod binary_threads {
     /// exit 0, the terminal restored and nothing of the pager or the
     /// transcript left on the normal screen.
     #[test]
-    #[serial]
     fn sigterm_with_the_pager_open_leaves_cleanly() {
         let dir = fresh_config_dir("thr-sigterm-pager");
         let _guard = TempDirGuard(dir.clone());
@@ -4541,7 +4498,6 @@ mod binary_threads {
     /// open, and pressing pager keys at each size, never panics; the pager is
     /// still up at a normal size again and Ctrl+D leaves cleanly.
     #[test]
-    #[serial]
     fn shrinking_the_terminal_with_the_pager_open_keeps_the_ui_up() {
         let dir = fresh_config_dir("thr-tiny-pager");
         let _guard = TempDirGuard(dir.clone());
@@ -4634,7 +4590,6 @@ mod binary_threads {
     /// PgDn comes back, `g` goes to the top, `j` scrolls down a line at a time
     /// and `k` back up, and `q` closes it with the composer taking keys.
     #[test]
-    #[serial]
     fn the_pager_scroll_keys_move_through_a_long_output() {
         let dir = fresh_config_dir("pager-scroll");
         let _guard = TempDirGuard(dir.clone());
@@ -4738,7 +4693,6 @@ mod binary_threads {
     /// lines: every line whole and no carriage return reaching the terminal
     /// from the pager's text.
     #[test]
-    #[serial]
     fn crlf_line_endings_show_in_the_pager_as_whole_lines() {
         let dir = fresh_config_dir("pager-crlf");
         let _guard = TempDirGuard(dir.clone());
@@ -4767,9 +4721,9 @@ mod binary_threads {
         let mut frame = String::new();
         for rows in [31, 33, 31, 33, 31] {
             pty.read_for(Duration::from_millis(300));
-            let from = pty.raw().len();
-            pty.resize(rows, 100).unwrap();
-            read_repaint(&mut pty, from, Duration::from_millis(900));
+            let from = read_repaint(&mut pty, Duration::from_millis(900), |pty| {
+                pty.resize(rows, 100).unwrap();
+            });
             let raw = pty.raw()[from..].to_vec();
             assert!(
                 !raw.contains(&b'\r'),
@@ -4823,7 +4777,6 @@ mod binary_threads {
     /// question, the kid stops waiting (but keeps running), and only then the
     /// user answers. The answer is not delivered and the UI says so.
     #[test]
-    #[serial]
     fn answering_a_question_whose_asker_timed_out_says_not_delivered() {
         let scene = scene(
             "thr-withdrawn",
@@ -4855,18 +4808,19 @@ mod binary_threads {
         .unwrap();
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".agent boss\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        engage_boss(&mut pty);
         pty.send(b"go boss\r").unwrap();
         wait_for_file(&mut pty, &scene.root_started, "the root's mark tool");
-        let deadline = Instant::now() + PTY_DEADLINE;
-        while scene.kid.served() < 1 && Instant::now() < deadline {
-            pty.read_for(Duration::from_millis(200));
-        }
+        wait_served(&mut pty, &scene.kid, 1);
         let modal = open_question_row(&mut pty, "w4q");
-        // Outlast the kid's timeout with the modal up.
-        pty.read_for(Duration::from_secs(12));
-        let (_, mid) = frame_until(&mut pty, Duration::from_secs(1), |_| false);
+        // Outlast the kid's timeout with the modal up: its second request
+        // is the one it makes once it has stopped waiting.
+        assert!(
+            wait_served(&mut pty, &scene.kid, 2),
+            "the kid never stopped waiting for its answer:\n{}",
+            pty.transcript()
+        );
+        let mid = flipped_frame(&mut pty);
         pty.send(b"y").unwrap();
         pty.read_for(HOTKEY_GAP);
         pty.send(b"\r").unwrap();
@@ -4977,8 +4931,7 @@ mod binary_threads {
     /// least once.
     fn start_boss_until_the_grandkid_asks(pty: &mut Pty, scene: &Scene, gk: &FakeLlm) {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".agent boss\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        engage_boss(pty);
         pty.send(b"go boss\r").unwrap();
         wait_for_file(pty, &scene.root_started, "the root's mark tool");
         let deadline = Instant::now() + PTY_DEADLINE;
@@ -5012,7 +4965,6 @@ mod binary_threads {
     /// the roster takes the grandchild's question off the roster too, since
     /// the subtree that would receive the answer is gone.
     #[test]
-    #[serial]
     fn cancelling_the_parent_drops_the_grandchilds_question() {
         let (scene, gk) = grandkid_scene(
             "thr-gk-ask",
@@ -5051,11 +5003,10 @@ mod binary_threads {
     /// The grandchild's question would come only after its parent was
     /// cancelled; the question never lands on the roster as one to answer.
     #[test]
-    #[serial]
     fn a_grandchild_question_after_its_parent_is_cancelled_is_not_listed() {
-        let gk_gate_holder =
-            std::env::temp_dir().join(format!("thr-gk-gate-{}", std::process::id()));
-        let _ = fs::remove_file(&gk_gate_holder);
+        let gate_dir = fresh_config_dir("thr-gk-gate");
+        let _gate_guard = TempDirGuard(gate_dir.clone());
+        let gk_gate_holder = gate_dir.join("gk.gate");
         let (scene, gk) = grandkid_scene(
             "thr-gk-late",
             vec![
@@ -5075,6 +5026,9 @@ mod binary_threads {
         repainted_frame_showing(&mut pty, TASKS_HINT, "Alt+T did not open the roster");
         cancel_the_kid_from_the_roster(&mut pty);
         fs::write(&gk_gate_holder, "").unwrap();
+        // Nothing marks the question as dropped, so the roster is watched
+        // for as long as the fake's reply would take to land as a question
+        // on a live grandchild, with room to spare.
         let (listed, frame) = frame_until(&mut pty, Duration::from_secs(10), |frame| {
             frame.rfind(TASKS_HINT).is_some() && squeezed(roster_band(frame)).contains("l8q")
         });
@@ -5109,7 +5063,6 @@ mod binary_threads {
     /// tail, so the first line is gone), and the find still works over the
     /// kept text.
     #[test]
-    #[serial]
     fn an_output_over_the_cap_pages_with_a_visible_note() {
         let dir = fresh_config_dir("pager-huge");
         let _guard = TempDirGuard(dir.clone());
@@ -5175,7 +5128,6 @@ mod binary_threads {
     /// before anyone answers: its question row goes with it, since nobody is
     /// left to receive the answer.
     #[test]
-    #[serial]
     fn a_cancelled_askers_question_leaves_the_roster() {
         let scene = scene(
             "thr-dead-ask",
@@ -5192,8 +5144,7 @@ mod binary_threads {
         );
         let mut pty = spawn_tui(&scene.dir, &scene.log_env());
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".agent boss\r").unwrap();
-        pty.read_for(Duration::from_millis(2500));
+        engage_boss(&mut pty);
         pty.send(b"go boss\r").unwrap();
         wait_for_file(&mut pty, &scene.root_started, "the root's mark tool");
         let deadline = Instant::now() + PTY_DEADLINE;
@@ -5266,7 +5217,6 @@ mod binary_threads {
     /// Runs of CRs before an LF show in the pager as plain whole lines, one
     /// after the other with no blank line between them and no CR repainted.
     #[test]
-    #[serial]
     fn cr_runs_before_lf_show_as_consecutive_lines_in_the_pager() {
         let dir = fresh_config_dir("pager-crrun");
         let _guard = TempDirGuard(dir.clone());
@@ -5295,9 +5245,9 @@ mod binary_threads {
         let mut raw = Vec::new();
         for rows in [31, 33, 31, 33, 31] {
             pty.read_for(Duration::from_millis(300));
-            let from = pty.raw().len();
-            pty.resize(rows, 100).unwrap();
-            read_repaint(&mut pty, from, Duration::from_millis(900));
+            let from = read_repaint(&mut pty, Duration::from_millis(900), |pty| {
+                pty.resize(rows, 100).unwrap();
+            });
             raw = pty.raw()[from..].to_vec();
             assert!(
                 !raw.contains(&b'\r'),
@@ -5345,8 +5295,7 @@ mod footer_counts_help_popup_completion_and_scroll {
     //! an agent's argument rows carry a kind column; a wheel notch and
     //! Shift+Up scroll the transcript one row, and mouse reporting never asks
     //! for any-motion tracking. Each case runs the binary on a
-    //! pseudo-terminal, so the module is unix-only, and the cases run one at a
-    //! time.
+    //! pseudo-terminal, so the module is unix-only.
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -5355,7 +5304,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
     use super::quit_since;
-    use serial_test::serial;
 
     const HELP_MARK: &str = "Suspend to the shell";
     const PAGE_DOWN: &[u8] = b"\x1b[6~";
@@ -5472,7 +5420,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     /// The engaged agent spawns a child, and that child spawns its own: while
     /// both run the footer counts two agents, not zero.
     #[test]
-    #[serial]
     fn the_footer_counts_a_spawned_agent_and_the_agent_it_spawns() {
         let dir = fresh_config_dir("footer-agents");
         let _guard = TempDirGuard(dir.clone());
@@ -5550,7 +5497,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     /// `jobs 1` while it runs, and it stays counted after the turn that
     /// started it is interrupted.
     #[test]
-    #[serial]
     fn the_footer_counts_a_background_job_of_the_plain_session() {
         let dir = fresh_config_dir("footer-jobs");
         let _guard = TempDirGuard(dir.clone());
@@ -5622,7 +5568,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     }
 
     #[test]
-    #[serial]
     fn the_key_help_is_a_pop_up_over_the_viewport_with_the_new_names() {
         let (_guard, mut pty) = boot("help-popup", "");
         pty.send(b".keys\r").unwrap();
@@ -5692,7 +5637,6 @@ mod footer_counts_help_popup_completion_and_scroll {
 
     /// No status hint in Vim mode calls it "vi normal".
     #[test]
-    #[serial]
     fn vim_mode_hints_use_the_new_name() {
         let (_guard, mut pty) = boot("vim-hint", "keybindings: vi\n");
         pty.send(b"\x1b").unwrap();
@@ -5710,7 +5654,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     // ---------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn ctrl_u_cuts_only_the_cursor_line_back_to_its_start() {
         let (_guard, mut pty) = boot("ctrl-u-lines", "");
         pty.send(b"one").unwrap();
@@ -5755,7 +5698,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     /// `.ag` then Tab then Enter leaves the agent command in the composer;
     /// `/ag` does the same under `command_prefix: slash`.
     #[test]
-    #[serial]
     fn tab_completes_the_agent_command_under_either_prefix_in_the_tui() {
         for (prefix, extra) in [(".", ""), ("/", "command_prefix: slash\n")] {
             let (_guard, mut pty) = boot("tab-agent", extra);
@@ -5776,7 +5718,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     }
 
     #[test]
-    #[serial]
     fn the_agent_argument_rows_carry_a_kind_column_in_the_tui() {
         let dir = fresh_config_dir("agent-kind-tui");
         let _guard = TempDirGuard(dir.clone());
@@ -5809,7 +5750,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     }
 
     #[test]
-    #[serial]
     fn the_repl_completes_dot_ag_to_the_agent_command_and_shows_kinds() {
         let dir = fresh_config_dir("repl-agent");
         let _guard = TempDirGuard(dir.clone());
@@ -5899,9 +5839,9 @@ mod footer_counts_help_popup_completion_and_scroll {
     /// A full repaint without a resize, so the scroll position is untouched.
     fn redrawn(pty: &mut Pty) -> Vec<u32> {
         pty.read_for(Duration::from_millis(400));
-        let from = pty.raw().len();
-        pty.send(CTRL_L).unwrap();
-        read_repaint(pty, from, Duration::from_millis(600));
+        let from = read_repaint(pty, Duration::from_millis(600), |pty| {
+            pty.send(CTRL_L).unwrap();
+        });
         let frame = strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..]));
         let rows = visible_rows(&frame);
         assert!(
@@ -5912,7 +5852,6 @@ mod footer_counts_help_popup_completion_and_scroll {
     }
 
     #[test]
-    #[serial]
     fn a_wheel_notch_and_shift_up_scroll_the_transcript_one_row() {
         let dir = fresh_config_dir("wheel-step");
         let _guard = TempDirGuard(dir.clone());
@@ -5925,7 +5864,9 @@ mod footer_counts_help_popup_completion_and_scroll {
             find(pty.raw(), b"\x1b[?1003h", 0).is_none(),
             "the UI turned on any-motion mouse tracking"
         );
-        pty.resize(30, 100).unwrap();
+        read_repaint(&mut pty, Duration::from_millis(800), |pty| {
+            pty.resize(30, 100).unwrap();
+        });
         pty.send(b"print the rows\r").unwrap();
         pty.wait_for("row-150", PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(1500));
@@ -5969,8 +5910,7 @@ mod popup_colours_scroll_hold_and_child_jobs {
     //! wheel notch down scrolls back one row; a view scrolled up holds still
     //! while the reply below it keeps streaming; and the footer's `jobs` count
     //! follows a background job a spawned sub-agent starts. Each case runs the
-    //! binary on a pseudo-terminal, so the module is unix-only, and the cases
-    //! run one at a time.
+    //! binary on a pseudo-terminal, so the module is unix-only.
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -5979,7 +5919,6 @@ mod popup_colours_scroll_hold_and_child_jobs {
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
     use super::quit_since;
-    use serial_test::serial;
 
     const CTRL_L: &[u8] = b"\x0c";
     const END: &[u8] = b"\x1b[F";
@@ -6064,7 +6003,6 @@ mod popup_colours_scroll_hold_and_child_jobs {
     }
 
     #[test]
-    #[serial]
     fn the_command_popup_paints_names_and_descriptions_in_distinct_repl_colours() {
         let (_guard, pty, from) = type_dot_ag(&[]);
         let raw = pty.raw().to_vec();
@@ -6086,7 +6024,6 @@ mod popup_colours_scroll_hold_and_child_jobs {
     }
 
     #[test]
-    #[serial]
     fn no_color_leaves_the_command_popup_uncoloured() {
         let (_guard, pty, from) = type_dot_ag(&[("NO_COLOR", "1")]);
         let raw = pty.raw().to_vec();
@@ -6127,9 +6064,9 @@ mod popup_colours_scroll_hold_and_child_jobs {
     /// A full repaint, which leaves the scroll position alone.
     fn repaint_keeping_scroll(pty: &mut Pty) -> String {
         pty.read_for(Duration::from_millis(400));
-        let from = pty.raw().len();
-        pty.send(CTRL_L).unwrap();
-        read_repaint(pty, from, Duration::from_millis(600));
+        let from = read_repaint(pty, Duration::from_millis(600), |pty| {
+            pty.send(CTRL_L).unwrap();
+        });
         strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..]))
     }
 
@@ -6147,7 +6084,6 @@ mod popup_colours_scroll_hold_and_child_jobs {
     }
 
     #[test]
-    #[serial]
     fn a_wheel_notch_down_scrolls_back_one_row() {
         let dir = fresh_config_dir("wheel-down");
         let _guard = TempDirGuard(dir.clone());
@@ -6155,7 +6091,9 @@ mod popup_colours_scroll_hold_and_child_jobs {
         write_fake_llm_config(&dir, &fake);
         let mut pty = spawn_tui(&dir, &[]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.resize(30, 100).unwrap();
+        read_repaint(&mut pty, Duration::from_millis(800), |pty| {
+            pty.resize(30, 100).unwrap();
+        });
         pty.send(b"print the rows\r").unwrap();
         pty.wait_for("row-150", PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(1500));
@@ -6182,7 +6120,6 @@ mod popup_colours_scroll_hold_and_child_jobs {
     }
 
     #[test]
-    #[serial]
     fn a_view_scrolled_up_holds_still_while_the_reply_keeps_streaming() {
         let dir = fresh_config_dir("scroll-hold");
         let _guard = TempDirGuard(dir.clone());
@@ -6196,7 +6133,9 @@ mod popup_colours_scroll_hold_and_child_jobs {
         write_fake_llm_config(&dir, &fake);
         let mut pty = spawn_tui(&dir, &[]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.resize(30, 100).unwrap();
+        read_repaint(&mut pty, Duration::from_millis(800), |pty| {
+            pty.resize(30, 100).unwrap();
+        });
         pty.send(b"print the rows\r").unwrap();
         pty.wait_for("row-120", PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(800));
@@ -6264,7 +6203,6 @@ mod popup_colours_scroll_hold_and_child_jobs {
     }
 
     #[test]
-    #[serial]
     fn the_footer_counts_a_background_job_a_spawned_agent_starts() {
         let dir = fresh_config_dir("child-job");
         let _guard = TempDirGuard(dir.clone());
@@ -6373,15 +6311,13 @@ mod scroll_bursts_and_cell_boundaries {
     //! to the newest output; and scrolling a notch at a time through a
     //! transcript of several turns never jumps more than one row, even where
     //! one reply ends and the next prompt begins. Each case runs the binary on
-    //! a pseudo-terminal, so the module is unix-only, and the cases run one at a
-    //! time.
+    //! a pseudo-terminal, so the module is unix-only.
     use std::time::Duration;
 
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
     use super::quit_since;
-    use serial_test::serial;
 
     const CTRL_L: &[u8] = b"\x0c";
     const WHEEL_UP: &[u8] = b"\x1b[<64;20;5M";
@@ -6411,9 +6347,9 @@ mod scroll_bursts_and_cell_boundaries {
     /// leaves the scroll position alone.
     fn span(pty: &mut Pty) -> (u32, u32) {
         pty.read_for(Duration::from_millis(300));
-        let from = pty.raw().len();
-        pty.send(CTRL_L).unwrap();
-        read_repaint(pty, from, Duration::from_millis(500));
+        let from = read_repaint(pty, Duration::from_millis(500), |pty| {
+            pty.send(CTRL_L).unwrap();
+        });
         let frame = strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..]));
         let rows = visible_rows(&frame);
         assert!(
@@ -6428,7 +6364,6 @@ mod scroll_bursts_and_cell_boundaries {
     }
 
     #[test]
-    #[serial]
     fn a_burst_of_wheel_notches_scrolls_one_row_each_and_end_returns() {
         let dir = fresh_config_dir("wheel-burst");
         let _guard = TempDirGuard(dir.clone());
@@ -6436,7 +6371,9 @@ mod scroll_bursts_and_cell_boundaries {
         write_fake_llm_config(&dir, &fake);
         let mut pty = spawn_tui(&dir, &[]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.resize(30, 100).unwrap();
+        read_repaint(&mut pty, Duration::from_millis(800), |pty| {
+            pty.resize(30, 100).unwrap();
+        });
         pty.send(b"print the rows\r").unwrap();
         pty.wait_for("row-150", PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(1500));
@@ -6461,7 +6398,6 @@ mod scroll_bursts_and_cell_boundaries {
     }
 
     #[test]
-    #[serial]
     fn notch_by_notch_scrolling_across_turns_never_jumps() {
         let dir = fresh_config_dir("wheel-cells");
         let _guard = TempDirGuard(dir.clone());
@@ -6474,7 +6410,9 @@ mod scroll_bursts_and_cell_boundaries {
         write_fake_llm_config(&dir, &fake);
         let mut pty = spawn_tui(&dir, &[]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.resize(30, 100).unwrap();
+        read_repaint(&mut pty, Duration::from_millis(800), |pty| {
+            pty.resize(30, 100).unwrap();
+        });
         for (n, last) in [
             (1, "row-012"),
             (2, "row-024"),

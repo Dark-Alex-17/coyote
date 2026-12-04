@@ -23,10 +23,7 @@ mod binary_tools {
     //! checked in `binary_exit` in `tui_lifecycle_and_signals.rs`.
     //! Each case runs the binary on a pseudo-terminal under a bash wrapper
     //! that reports the exit code and `stty -a` afterwards, so the module is
-    //! unix-only. The cases run one at a time: each spawn forks a session
-    //! leader and takes a controlling tty, and a fork landing between another
-    //! test's `openpty` and its `exec` has failed the spawn with a garbled
-    //! errno.
+    //! unix-only.
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -34,7 +31,6 @@ mod binary_tools {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     // ---------------------------------------------------------------------------
     // A tool question carrying invisible format characters, a reply in palette
@@ -70,7 +66,6 @@ mod binary_tools {
     /// answers the tool as a yes, and nothing of them is left on the normal
     /// screen after the UI leaves.
     #[test]
-    #[serial]
     fn a_tools_confirm_question_with_format_characters_shows_them_spelled_out() {
         let dir = fresh_config_dir("tool-confirm-format-chars");
         let _guard = TempDirGuard(dir.clone());
@@ -138,7 +133,6 @@ mod binary_tools {
     /// what reaches the terminal, and nothing conceals. The `8` inside an
     /// extended colour is a colour argument, not the conceal attribute.
     #[test]
-    #[serial]
     fn a_reply_in_palette_grey_is_painted_as_colour_not_stripped_as_conceal() {
         let dir = fresh_config_dir("palette-grey");
         let _guard = TempDirGuard(dir.clone());
@@ -241,7 +235,6 @@ mod binary_tools {
     /// exactly as it was, the terminal is never released, and the UI keeps
     /// taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_rebuild_rag_with_a_failing_document_asks_continue_in_the_confirm_modal_and_n_aborts() {
         let dir = fresh_config_dir("rebuild-rag-failed-doc");
         let _guard = TempDirGuard(dir.clone());
@@ -331,7 +324,6 @@ mod binary_tools {
     /// reports `No RAG files` instead of the abort, the rag file is left as
     /// it was, and the UI keeps taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_rebuild_rag_with_a_failing_document_and_y_goes_on_to_report_the_empty_corpus() {
         let dir = fresh_config_dir("rebuild-rag-failed-doc-y");
         let _guard = TempDirGuard(dir.clone());
@@ -392,7 +384,6 @@ mod binary_tools {
     /// refusal, the local server definition is untouched, the UI keeps
     /// taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_install_with_a_conflicting_mcp_server_asks_in_the_select_modal_and_keep_local_keeps_it()
     {
         let dir = fresh_config_dir("install-mcp-conflict-tui");
@@ -508,7 +499,6 @@ mod binary_tools {
     /// REPL's, which is not what stands in the way), the command fails, and
     /// the local server definition is untouched.
     #[test]
-    #[serial]
     fn an_install_with_stdout_redirected_and_a_conflicting_mcp_server_is_refused_naming_a_terminal()
     {
         let dir = fresh_config_dir("install-mcp-conflict-stdout-file");
@@ -584,7 +574,8 @@ mod binary_tools {
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
     \x20   v=\"$(list \"Pick one entry q7l-q\" alpha-q7l beta-q7l gamma-q7l)\" || rc=$?\n\
     \x20   printf '%s' \"$rc\" > \"$out-rc\"\n\
-    \x20   printf '%s' \"${v:-cancelled}\" > \"$out\"\n\
+    \x20   printf '%s' \"${v:-cancelled}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture picked: ${v:-cancelled} q7l-r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -615,7 +606,6 @@ mod binary_tools {
     /// second entry, not on the only one starting with that letter), the
     /// index flows back to the tool and the turn completes.
     #[test]
-    #[serial]
     fn a_tools_list_question_in_the_plain_repl_is_an_open_select_keeping_the_arrow_help() {
         let dir = fresh_config_dir("tool-list-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -686,7 +676,6 @@ mod binary_tools {
     /// on a second call text typed on the custom row flows back to the tool
     /// verbatim.
     #[test]
-    #[serial]
     fn a_tools_list_question_under_the_ui_takes_typed_text_from_the_custom_row() {
         let dir = fresh_config_dir("tool-list-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -790,7 +779,6 @@ mod binary_tools {
     /// `No` default: `Aborted. No files were changed.` and the category
     /// directory is untouched.
     #[test]
-    #[serial]
     fn dot_install_of_a_builtin_category_in_the_plain_repl_confirms_on_enter_not_on_a_bare_key() {
         let dir = fresh_config_dir("install-builtins-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -887,7 +875,6 @@ mod binary_tools {
     /// bash tool verbatim (the helper prints it as is and exits 2) and the
     /// model sees it in the tool's output.
     #[test]
-    #[serial]
     fn a_tools_list_question_in_the_plain_repl_opens_custom_response_and_passes_the_typed_text_verbatim()
      {
         let dir = fresh_config_dir("tool-list-repl-custom");
@@ -982,7 +969,6 @@ def run(out: str) -> str:
     /// custom row, and text typed there comes back from `select` as a `str`
     /// holding exactly that text (an index is an `int`).
     #[test]
-    #[serial]
     fn a_python_tools_select_under_the_ui_returns_the_typed_custom_text_as_a_str() {
         let dir = fresh_config_dir("tool-py-select-custom");
         let _guard = TempDirGuard(dir.clone());
@@ -1090,7 +1076,6 @@ def run(out: str) -> str:
     /// Under the UI: Esc on the first of two MCP conflict modals keeps both
     /// servers local with one note and never raises the second modal.
     #[test]
-    #[serial]
     fn esc_on_the_first_of_two_mcp_conflict_modals_keeps_both_local_with_one_note() {
         let dir = fresh_config_dir("install-two-mcp-conflicts-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -1145,7 +1130,6 @@ def run(out: str) -> str:
     /// In the plain REPL: Esc on the first of two inquire conflict selects
     /// keeps both servers local with one note and never asks the second.
     #[test]
-    #[serial]
     fn esc_on_the_first_of_two_mcp_conflicts_in_the_plain_repl_keeps_both_local_with_one_note() {
         let dir = fresh_config_dir("install-two-mcp-conflicts-esc-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1222,7 +1206,8 @@ def run(out: str) -> str:
     \x20       if printf '%s' \"$reply\" | jq -e --arg id \"$id\" '.id == $id' >/dev/null 2>&1; then break; fi\n\
     \x20   done\n\
     \x20   v=\"$(printf '%s' \"$reply\" | jq -r 'if (.answer | type) == \"string\" then \"[\" + .answer + \"]\" else \"cancelled\" end')\"\n\
-    \x20   printf '%s' \"$v\" > \"$out\"\n\
+    \x20   printf '%s' \"$v\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture label: $v e0d-r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -1244,7 +1229,6 @@ def run(out: str) -> str:
     /// shows no `(...)` default hint after the question, and typed text is
     /// the answer.
     #[test]
-    #[serial]
     fn a_tools_input_question_with_an_empty_default_shows_no_default_hint_in_the_plain_repl() {
         let dir = fresh_config_dir("tool-input-empty-default-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1293,7 +1277,6 @@ def run(out: str) -> str:
     /// painted in the Input modal, and Enter on the untouched field answers
     /// the empty string (nothing substituted for it).
     #[test]
-    #[serial]
     fn a_tools_input_question_with_an_empty_default_paints_no_placeholder_under_the_ui() {
         let dir = fresh_config_dir("tool-input-empty-default-tui");
         let _guard = TempDirGuard(dir.clone());
@@ -1347,7 +1330,8 @@ def run(out: str) -> str:
     \x20   local out v\n\
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
     \x20   v=\"$(checkbox \"Tick entries c3b-q\" alpha-c3b beta-c3b)\"\n\
-    \x20   printf '%s' \"${v:-cancelled}\" > \"$out\"\n\
+    \x20   printf '%s' \"${v:-cancelled}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture ticked: ${v:-cancelled} c3b-r\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
@@ -1355,7 +1339,6 @@ def run(out: str) -> str:
     /// in the plain REPL and under the UI, lists the entries with no
     /// `Other (custom)` row.
     #[test]
-    #[serial]
     fn a_tools_checkbox_question_stays_closed_with_no_custom_row_in_either_interface() {
         for ui in ["repl", "tui"] {
             let dir = fresh_config_dir(&format!("tool-checkbox-closed-{ui}"));
@@ -1441,7 +1424,6 @@ def run(out: str) -> str:
     /// never released); `n` starts the agent without RAG: `.info agent`
     /// renders for it, no rag is written, and the UI leaves clean on Ctrl+D.
     #[test]
-    #[serial]
     fn dot_agent_with_documents_asks_init_rag_in_the_confirm_modal_and_n_starts_it_without_rag() {
         let dir = fresh_config_dir("agent-init-rag-n");
         let _guard = TempDirGuard(dir.clone());
@@ -1502,7 +1484,6 @@ def run(out: str) -> str:
     /// the Select modal listing both configured models; Esc there cancels,
     /// the UI keeps taking keys and leaves clean.
     #[test]
-    #[serial]
     fn dot_agent_with_documents_y_on_the_init_rag_modal_moves_on_to_the_embedding_select_modal() {
         let dir = fresh_config_dir("agent-init-rag-y");
         let _guard = TempDirGuard(dir.clone());
@@ -1545,7 +1526,6 @@ def run(out: str) -> str:
     /// the prompter routing left the REPL's behaviour in place. `n` starts
     /// the agent without RAG and nothing is written.
     #[test]
-    #[serial]
     fn dot_agent_with_documents_in_the_plain_repl_asks_init_rag_with_inquire() {
         let dir = fresh_config_dir("agent-init-rag-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1600,7 +1580,6 @@ def run(out: str) -> str:
     /// reply lands in the file, exit 0, no rag written and no alternate
     /// screen.
     #[test]
-    #[serial]
     fn headless_agent_with_documents_starts_without_rag_silently() {
         let dir = fresh_config_dir("agent-init-rag-headless");
         let _guard = TempDirGuard(dir.clone());
@@ -1658,7 +1637,6 @@ def run(out: str) -> str:
     /// knowledge base), writes nothing for the secret or the rag, and the
     /// macro does not go on to its next step.
     #[test]
-    #[serial]
     fn a_tty_less_macro_step_that_would_ask_is_refused_and_writes_nothing() {
         for (scenario, step, footprints, action_prefix) in [
             (
@@ -1738,7 +1716,6 @@ def run(out: str) -> str:
     /// and the terminal was never released. The UI then keeps taking keys
     /// and leaves clean.
     #[test]
-    #[serial]
     fn dot_rag_wizard_moves_on_after_the_select_modal_and_the_chunk_size_input_shows_its_default() {
         let dir = fresh_config_dir("rag-wizard-answered");
         let _guard = TempDirGuard(dir.clone());
@@ -1838,7 +1815,6 @@ def run(out: str) -> str:
     /// written. Pins that the routing through the prompter left the REPL's
     /// inquire behaviour in place.
     #[test]
-    #[serial]
     fn dot_rag_for_a_new_rag_in_the_plain_repl_asks_with_inquire_and_esc_writes_nothing() {
         let dir = fresh_config_dir("rag-create-repl");
         let _guard = TempDirGuard(dir.clone());
@@ -1939,7 +1915,6 @@ def run(out: str) -> str:
     /// A typed `1` on the custom row is the user's own text, not index 1: the
     /// helper prints `1` and exits 2, so the tool can tell it from a pick.
     #[test]
-    #[serial]
     fn a_typed_one_on_the_lists_custom_row_reaches_the_tool_as_text_with_status_two() {
         let (answer, status, transcript) =
             list_custom_answer_under_the_ui("tool-list-typed-one", b"1");
@@ -1953,7 +1928,6 @@ def run(out: str) -> str:
     /// Typing an offered entry's exact text counts as choosing it: the helper
     /// prints that entry's index and exits 0.
     #[test]
-    #[serial]
     fn typing_an_offered_entrys_exact_text_on_the_custom_row_chooses_that_entry() {
         let (answer, status, transcript) =
             list_custom_answer_under_the_ui("tool-list-typed-entry", b"beta-q7l");
@@ -1967,7 +1941,6 @@ def run(out: str) -> str:
     /// A whitespace-only answer on the custom row is a cancel: the helper
     /// prints nothing and exits 1.
     #[test]
-    #[serial]
     fn a_blank_answer_on_the_lists_custom_row_cancels_with_status_one() {
         let (answer, status, transcript) =
             list_custom_answer_under_the_ui("tool-list-typed-blank", b"   ");
@@ -1984,7 +1957,6 @@ def run(out: str) -> str:
     /// The same blank answer in the plain REPL's `Custom response:` prompt
     /// cancels the same way.
     #[test]
-    #[serial]
     fn a_blank_custom_response_in_the_plain_repl_cancels_the_list_with_status_one() {
         let dir = fresh_config_dir("tool-list-repl-blank");
         let _guard = TempDirGuard(dir.clone());
@@ -2033,7 +2005,6 @@ def run(out: str) -> str:
 
     /// The Python helper's `select` returns `None` for a blank custom answer.
     #[test]
-    #[serial]
     fn a_python_tools_select_returns_none_for_a_blank_custom_answer() {
         let dir = fresh_config_dir("tool-py-select-blank");
         let _guard = TempDirGuard(dir.clone());
@@ -2104,7 +2075,6 @@ def run(out: str) -> str:
     /// the lines its row in the transcript dropped included, and `q` closes
     /// it with the UI still taking keys.
     #[test]
-    #[serial]
     fn ctrl_t_pages_a_tools_whole_output_and_q_closes_the_pager() {
         let dir = fresh_config_dir("pager");
         let _guard = TempDirGuard(dir.clone());
@@ -2177,7 +2147,6 @@ def run(out: str) -> str:
     /// screen, Tab lists the root thread, Esc goes back to the pager, and Esc
     /// again gives the screen back.
     #[test]
-    #[serial]
     fn the_pager_finds_a_line_and_tab_lists_the_root_thread() {
         let dir = fresh_config_dir("pager-find");
         let _guard = TempDirGuard(dir.clone());
@@ -2260,7 +2229,6 @@ def run(out: str) -> str:
     /// row cancels it, so its process goes away and the row stops saying
     /// running.
     #[test]
-    #[serial]
     fn alt_t_lists_a_job_left_running_and_x_cancels_it() {
         let dir = fresh_config_dir("roster-cancel");
         let _guard = TempDirGuard(dir.clone());
@@ -2352,7 +2320,6 @@ def run(out: str) -> str:
     /// scroll keys, a find with no match, Tab and Esc. The UI stays up, the
     /// composer takes keys afterwards and Ctrl+D leaves with exit 0.
     #[test]
-    #[serial]
     fn ctrl_t_and_every_pager_key_on_an_empty_transcript_keep_the_ui_up() {
         let dir = fresh_config_dir("pager-empty");
         let _guard = TempDirGuard(dir.clone());
@@ -2407,7 +2374,6 @@ def run(out: str) -> str:
     /// Alt+T with no task and no question shows the empty roster; `x` and `o`
     /// on it change nothing, Esc closes it and the composer takes keys.
     #[test]
-    #[serial]
     fn alt_t_with_nothing_running_shows_the_empty_roster_and_x_and_o_are_harmless() {
         let dir = fresh_config_dir("roster-empty");
         let _guard = TempDirGuard(dir.clone());
@@ -2455,7 +2421,6 @@ def run(out: str) -> str:
     /// takes keys, a `?` after text among them, while the status row stops
     /// offering it.
     #[test]
-    #[serial]
     fn question_mark_opens_the_key_help_the_status_row_names_and_esc_closes_it() {
         let dir = fresh_config_dir("key-help");
         let _guard = TempDirGuard(dir.clone());
@@ -2518,9 +2483,7 @@ mod bottom_pane {
     //! and command colours as the terminal sees them, and the three prompt
     //! modals a tool can ask for through the prompt channel (select, checkbox,
     //! password). Colours and backgrounds are read from the raw escape stream,
-    //! so the module runs the binary on a pseudo-terminal and is unix-only. The
-    //! cases run one at a time: each spawn forks a session leader and takes a
-    //! controlling tty.
+    //! so the module runs the binary on a pseudo-terminal and is unix-only.
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -2528,7 +2491,6 @@ mod bottom_pane {
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     /// The last `CSI r;c H` before `at`: its offset and the position it set.
     fn cursor_position_before(haystack: &[u8], at: usize) -> Option<(usize, u16, u16)> {
@@ -2628,7 +2590,8 @@ mod bottom_pane {
          \x20   local out v\n\
          \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
          \x20   v=\"$({call})\"\n\
-         \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out\"\n\
+         \x20   printf '%s' \"${{v:-cancelled}}\" > \"$out.part\"\n\
+         \x20   mv \"$out.part\" \"$out\"\n\
          \x20   echo \"fixture prompt answered z2r\" >> \"$LLM_OUTPUT\"\n\
          }}\n"
         )
@@ -2660,7 +2623,6 @@ mod bottom_pane {
     /// command has run, under either prefix. The full completer parity is
     /// pinned by the unit tests of the shared table.
     #[test]
-    #[serial]
     fn the_cold_start_palette_lists_the_tool_verbs_under_either_prefix() {
         for (prefix, typed, rows) in [
             ("slash", "/tool", ["/tool enable", "/tool disable"]),
@@ -2707,7 +2669,6 @@ mod bottom_pane {
     /// different one. The screen is made tall enough for the `.info` table
     /// so the `> .info` header is still on screen to compare against.
     #[test]
-    #[serial]
     fn the_composer_rows_carry_a_background_distinct_from_the_transcript_rows() {
         let dir = fresh_config_dir("field-bg");
         let _guard = TempDirGuard(dir.clone());
@@ -2783,7 +2744,6 @@ mod bottom_pane {
     /// jumps to that row and, once the idle gate has passed, accepts it. The
     /// helper hands the tool the option's index.
     #[test]
-    #[serial]
     fn a_tools_select_request_is_the_modal_and_a_digit_picks_the_row() {
         let dir = fresh_config_dir("tool-select");
         let _guard = TempDirGuard(dir.clone());
@@ -2816,7 +2776,6 @@ mod bottom_pane {
     /// move it, Enter sends the ticked set; the helper hands the tool the
     /// checked indices.
     #[test]
-    #[serial]
     fn a_tools_checkbox_request_ticks_rows_and_sends_them() {
         let dir = fresh_config_dir("tool-checkbox");
         let _guard = TempDirGuard(dir.clone());
@@ -2855,7 +2814,6 @@ mod bottom_pane {
     /// the screen shows a run of mask characters and never the text, which
     /// still reaches the tool whole on Enter.
     #[test]
-    #[serial]
     fn a_tools_password_request_masks_the_field_and_sends_the_text() {
         let dir = fresh_config_dir("tool-password");
         let _guard = TempDirGuard(dir.clone());
@@ -2910,7 +2868,6 @@ mod bottom_pane {
     /// opens the palette, whose rows also spell the command, so the band is
     /// closed with Esc before the frame is searched for the field's copy.
     #[test]
-    #[serial]
     fn a_typed_command_is_painted_green_and_an_unknown_one_red() {
         let dir = fresh_config_dir("command-colours");
         let _guard = TempDirGuard(dir.clone());
@@ -2963,7 +2920,6 @@ mod bottom_pane {
     /// Esc with the palette up closes the band and nothing else: the typed
     /// prefix stays in the field and no turn is interrupted.
     #[test]
-    #[serial]
     fn esc_closes_the_palette_without_interrupting_or_clearing_focus() {
         let dir = fresh_config_dir("palette-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -3034,7 +2990,6 @@ mod bottom_pane {
     /// the line sits as a user cell between the two replies, and the
     /// preview is gone.
     #[test]
-    #[serial]
     fn a_queued_prompt_the_model_never_got_becomes_the_next_prompt() {
         let dir = fresh_config_dir("queued-next-prompt");
         let _guard = TempDirGuard(dir.clone());
@@ -3088,7 +3043,6 @@ mod bottom_pane {
     /// runs as a turn of its own once the reply ends, its header and output
     /// after the reply, with no second request.
     #[test]
-    #[serial]
     fn a_queued_command_runs_as_its_own_turn_after_the_reply() {
         let dir = fresh_config_dir("queued-command");
         let _guard = TempDirGuard(dir.clone());
@@ -3146,18 +3100,14 @@ mod binary {
     //! menus' modals, the plain REPL's
     //! type-ahead and the runs with no human to ask live in
     //! `binary_menus` in `tui_modals.rs`.
-    //! The cases run one at a time: each spawn forks a session leader and takes
-    //! a controlling tty, and a fork landing between another test's `openpty`
-    //! and its `exec` has failed the spawn with a garbled errno.
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::Duration;
 
     use super::common::fake_llm::{Chunk, FakeLlm, HOLD_LIMIT, Reply};
-    use super::common::pty::{Pty, strip_ansi};
+    use super::common::pty::{AllPtySlots, Pty, spawn_child, strip_ansi};
     use super::common::tui_harness::*;
-    use serial_test::serial;
 
     // ---------------------------------------------------------------------
     // Scenarios driven by a scripted model: a real tool call in the
@@ -3177,7 +3127,7 @@ mod binary {
     main() {\n\
     \x20   local marker\n\
     \x20   marker=\"$(jq -r '.marker' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   : > \"${marker}-started\"\n\
+    \x20   echo started > \"${marker}-started\"\n\
     \x20   for _ in $(seq 1 160); do\n\
     \x20       [ -e \"${marker}-release\" ] && break\n\
     \x20       sleep 0.05\n\
@@ -3198,7 +3148,6 @@ mod binary {
     /// `sigterm_during_a_running_tool_still_leaves_the_tty_cooked` is the
     /// cooperating twin.
     #[test]
-    #[serial]
     #[cfg_attr(
         not(debug_assertions),
         ignore = "the stubborn-turn hook is compiled out of release builds"
@@ -3250,7 +3199,6 @@ mod binary {
     /// it finish, the model's follow-up reply lands in the transcript, and no
     /// raw protocol line reaches the screen.
     #[test]
-    #[serial]
     fn a_tools_confirm_request_is_the_modal_and_y_lets_the_tool_finish() {
         let dir = fresh_config_dir("tool-confirm");
         let _guard = TempDirGuard(dir.clone());
@@ -3297,7 +3245,6 @@ mod binary {
     /// released the turn finishes, and Enter then submits the typed-ahead text
     /// as the next turn (it was neither lost nor swallowed).
     #[test]
-    #[serial]
     fn typing_while_a_tool_sleeps_reaches_the_composer_and_submits_afterwards() {
         let dir = fresh_config_dir("tool-sleep-keys");
         let _guard = TempDirGuard(dir.clone());
@@ -3372,7 +3319,6 @@ mod binary {
     /// `sigterm_during_a_turn_that_ignores_the_abort_leaves_it_behind_in_bounded_time`
     /// pins.
     #[test]
-    #[serial]
     fn sigterm_during_a_running_tool_still_leaves_the_tty_cooked() {
         let dir = fresh_config_dir("sigterm-tool");
         let _guard = TempDirGuard(dir.clone());
@@ -3422,7 +3368,6 @@ mod binary {
     /// the first turn's cells are still there, so the transcript grows rather
     /// than being replaced.
     #[test]
-    #[serial]
     fn a_second_turn_renders_after_the_first_without_losing_it() {
         let dir = fresh_config_dir("two-turns");
         let _guard = TempDirGuard(dir.clone());
@@ -3456,7 +3401,6 @@ mod binary {
     /// run. The UI comes up, Ctrl+D leaves cleanly, and nothing of the
     /// alternate screen lands in the stderr file.
     #[test]
-    #[serial]
     fn stderr_redirected_to_a_file_is_not_a_tty_refusal() {
         let dir = fresh_config_dir("stderr-file");
         let _guard = TempDirGuard(dir.clone());
@@ -3492,7 +3436,6 @@ mod binary {
     /// A window dragged down to almost nothing and back: no panic, the chrome
     /// returns at full size and keys still work.
     #[test]
-    #[serial]
     fn a_tiny_window_does_not_crash_the_ui_and_growing_back_repaints() {
         let dir = fresh_config_dir("tiny-resize");
         let _guard = TempDirGuard(dir.clone());
@@ -3533,7 +3476,6 @@ mod binary {
     /// yet), and the second delta joins it once released. The whole reply
     /// must not wait for the stream to end before it is painted.
     #[test]
-    #[serial]
     fn a_streamed_reply_is_painted_before_the_stream_ends() {
         let dir = fresh_config_dir("paced-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -3585,7 +3527,6 @@ mod binary {
     /// terminal and nothing afterwards (a guard drop, the normal leave path)
     /// leaves the alternate screen or disables bracketed paste a second time.
     #[test]
-    #[serial]
     #[cfg_attr(
         not(debug_assertions),
         ignore = "the panic hook is compiled out of release builds"
@@ -3632,7 +3573,6 @@ mod binary {
     /// reasoning text and the status row stops ticking (it repaints once a
     /// second while it lives).
     #[test]
-    #[serial]
     fn a_reasoning_stream_keeps_the_turn_busy_until_the_answer_is_sent() {
         let dir = fresh_config_dir("reasoning-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -3711,7 +3651,6 @@ mod binary {
     /// comes after the alternate screen is entered and the last end before it
     /// is left.
     #[test]
-    #[serial]
     fn every_frame_on_the_tty_is_wrapped_in_a_synchronized_update() {
         let dir = fresh_config_dir("sync-updates");
         let _guard = TempDirGuard(dir.clone());
@@ -3785,7 +3724,6 @@ mod binary {
     /// rest of the reply never lands, a fresh turn gets its own request, and
     /// the UI leaves cleanly.
     #[test]
-    #[serial]
     fn esc_interrupts_a_held_stream_and_the_ui_keeps_taking_keys() {
         let dir = fresh_config_dir("esc-interrupt");
         let _guard = TempDirGuard(dir.clone());
@@ -3863,13 +3801,13 @@ mod binary {
     main() {\n\
     \x20   local out\n\
     \x20   out=\"$(jq -r '.out' <<< \"$LLM_TOOL_RAW_JSON\")\"\n\
-    \x20   printf '%s' \"${COYOTE_UI:-unset}\" > \"$out\"\n\
+    \x20   printf '%s' \"${COYOTE_UI:-unset}\" > \"$out.part\"\n\
+    \x20   mv \"$out.part\" \"$out\"\n\
     \x20   echo \"fixture recorded ui w7e\" >> \"$LLM_OUTPUT\"\n\
     }\n";
 
     /// Tools run from the full-screen UI are told `COYOTE_UI=tui`.
     #[test]
-    #[serial]
     fn a_tool_run_from_the_tui_sees_coyote_ui_tui() {
         let dir = fresh_config_dir("tool-ui-env");
         let _guard = TempDirGuard(dir.clone());
@@ -3901,7 +3839,6 @@ mod binary {
     /// (the tool reads `0`, not a cancellation), the turn still finishes with
     /// the model's follow-up, and the UI keeps taking keys afterwards.
     #[test]
-    #[serial]
     fn declining_a_tools_confirm_with_n_gives_the_tool_a_no_and_the_turn_still_finishes() {
         let dir = fresh_config_dir("tool-confirm-no");
         let _guard = TempDirGuard(dir.clone());
@@ -3953,7 +3890,6 @@ mod binary {
     /// composer (`KeyEventKind::Press` only) while a kitty-encoded press
     /// still does.
     #[test]
-    #[serial]
     fn a_terminal_answering_the_keyboard_probe_gets_flags_pushed_and_releases_are_ignored() {
         let dir = fresh_config_dir("kitty-flags");
         let _guard = TempDirGuard(dir.clone());
@@ -4041,7 +3977,6 @@ mod binary {
     /// transcript as a rendered cell, the busy status row clears, and the UI
     /// keeps taking keys afterwards.
     #[test]
-    #[serial]
     fn a_non_streamed_reply_lands_in_the_transcript_and_the_ui_stays_live() {
         let dir = fresh_config_dir("no-stream");
         let _guard = TempDirGuard(dir.clone());
@@ -4100,7 +4035,6 @@ mod binary {
     /// text in the transcript, no OSC 8 introducer reaches the tty and no
     /// fragment of one (`]8;;`) is painted as visible text.
     #[test]
-    #[serial]
     fn a_reply_with_a_link_shows_its_text_and_leaks_no_osc_8() {
         let dir = fresh_config_dir("osc8-link");
         let _guard = TempDirGuard(dir.clone());
@@ -4160,7 +4094,6 @@ mod binary {
     /// Ctrl+C on an idle, empty composer quits exactly as Ctrl+D does: the
     /// alternate screen is left once, the process exits 0, the tty is cooked.
     #[test]
-    #[serial]
     fn ctrl_c_on_an_idle_empty_composer_quits_like_ctrl_d() {
         let dir = fresh_config_dir("ctrl-c-idle-empty");
         let _guard = TempDirGuard(dir.clone());
@@ -4186,7 +4119,6 @@ mod binary {
     /// starts no turn and the model sees no request), and the composer still
     /// takes a command.
     #[test]
-    #[serial]
     fn ctrl_c_with_a_draft_clears_the_composer_and_does_not_quit() {
         let dir = fresh_config_dir("ctrl-c-draft");
         let _guard = TempDirGuard(dir.clone());
@@ -4247,7 +4179,6 @@ mod binary {
     /// stays up and the draft stays put; once Ctrl+C has cleared it, Ctrl+D
     /// leaves as usual.
     #[test]
-    #[serial]
     fn ctrl_d_with_a_draft_does_not_quit() {
         let dir = fresh_config_dir("ctrl-d-draft");
         let _guard = TempDirGuard(dir.clone());
@@ -4290,7 +4221,6 @@ mod binary {
     /// NOT exit, the rest of the reply never lands, and the next command is
     /// handled well before the model would have let go.
     #[test]
-    #[serial]
     fn ctrl_c_during_a_held_stream_interrupts_the_turn_and_the_ui_stays_up() {
         let dir = fresh_config_dir("ctrl-c-interrupt");
         let _guard = TempDirGuard(dir.clone());
@@ -4361,7 +4291,6 @@ mod binary {
     /// partial text already streamed is kept, both survive a full repaint
     /// once the UI is idle again, and the rest of the reply never arrives.
     #[test]
-    #[serial]
     fn esc_mid_stream_leaves_an_interrupted_cell_in_the_transcript() {
         let dir = fresh_config_dir("esc-interrupted-cell");
         let _guard = TempDirGuard(dir.clone());
@@ -4439,7 +4368,6 @@ mod binary {
     /// REPL's Ctrl+C does there: an "Aborted." error cell, no partial text
     /// kept, and the UI stays up and keeps taking keys.
     #[test]
-    #[serial]
     fn esc_mid_stream_without_a_session_shows_the_aborted_error_and_stays_up() {
         let dir = fresh_config_dir("esc-aborted-no-session");
         let _guard = TempDirGuard(dir.clone());
@@ -4487,7 +4415,6 @@ mod binary {
     /// A lone Esc on an idle, empty composer is not a quit: the UI stays on
     /// the alternate screen and keeps taking keys.
     #[test]
-    #[serial]
     fn esc_on_an_idle_empty_composer_does_not_quit() {
         let dir = fresh_config_dir("esc-idle");
         let _guard = TempDirGuard(dir.clone());
@@ -4537,7 +4464,6 @@ mod binary {
     /// Two turns in one session, so the second modal is also proof the UI
     /// re-arms after the first.
     #[test]
-    #[serial]
     fn uppercase_y_and_n_answer_a_tools_confirm_like_their_lowercase_twins() {
         let dir = fresh_config_dir("tool-confirm-upper");
         let _guard = TempDirGuard(dir.clone());
@@ -4602,7 +4528,6 @@ mod binary {
     /// wrapped, not clipped: every character of it is on screen when the
     /// modal is up, and `y` still answers it.
     #[test]
-    #[serial]
     fn a_long_confirm_question_is_fully_visible_on_a_forty_column_screen() {
         let dir = fresh_config_dir("tool-confirm-narrow");
         let _guard = TempDirGuard(dir.clone());
@@ -4670,7 +4595,6 @@ mod binary {
     /// screen, so the rows checked are its last ones, on a screen taller
     /// than the default so they all fit above the composer.
     #[test]
-    #[serial]
     fn a_fenced_dot_command_runs_as_a_command_and_not_as_a_prompt() {
         let dir = fresh_config_dir("fenced-command");
         let _guard = TempDirGuard(dir.clone());
@@ -4721,7 +4645,6 @@ mod binary {
     /// painted rather than cut off. The probe agent makes sure one row is
     /// far wider than the screen whatever agents the install ships.
     #[test]
-    #[serial]
     fn a_dot_list_table_wraps_its_cells_to_fit_a_narrow_screen() {
         let dir = fresh_config_dir("list-wrap");
         let _guard = TempDirGuard(dir.clone());
@@ -4768,7 +4691,6 @@ mod binary {
     /// editor is handed the skill file's path, the file exists afterwards,
     /// and the UI comes back repainted and taking keys.
     #[test]
-    #[serial]
     fn dot_skill_scaffolds_the_file_and_opens_it_on_the_lent_terminal() {
         let dir = fresh_config_dir("skill-editor");
         let _guard = TempDirGuard(dir.clone());
@@ -5058,7 +4980,6 @@ mod binary {
     /// window is enlarged the whole question is visible, the marker is
     /// gone, the full hint is back and `y` answers it.
     #[test]
-    #[serial]
     fn a_clipped_confirm_question_refuses_y_until_the_terminal_is_enlarged() {
         let dir = fresh_config_dir("confirm-clipped-y");
         let _guard = TempDirGuard(dir.clone());
@@ -5104,7 +5025,6 @@ mod binary {
     /// has been on screen the full hint is back and `y` answers it, with
     /// the terminal no larger than before.
     #[test]
-    #[serial]
     fn a_clipped_confirm_question_is_answered_once_paged_to_its_end() {
         let dir = fresh_config_dir("confirm-clipped-paged");
         let _guard = TempDirGuard(dir.clone());
@@ -5154,7 +5074,6 @@ mod binary {
     /// on its first page with `q` the question stays locked; once the pager
     /// has shown its end, `q` brings back the full hint and `y` answers it.
     #[test]
-    #[serial]
     fn a_clipped_confirm_question_is_answered_once_read_in_the_pager() {
         let dir = fresh_config_dir("confirm-clipped-pager");
         let _guard = TempDirGuard(dir.clone());
@@ -5192,7 +5111,6 @@ mod binary {
     /// `Down` scrolls the question a line at a time; once its end has been
     /// on screen `y` answers it.
     #[test]
-    #[serial]
     fn a_clipped_confirm_question_is_answered_once_arrowed_to_its_end() {
         let dir = fresh_config_dir("confirm-clipped-arrow");
         let _guard = TempDirGuard(dir.clone());
@@ -5205,7 +5123,6 @@ mod binary {
     /// The wheel over the question scrolls the question, not the
     /// transcript behind it; once its end has been on screen `y` answers it.
     #[test]
-    #[serial]
     fn a_clipped_confirm_question_is_answered_once_wheeled_to_its_end() {
         let dir = fresh_config_dir("confirm-clipped-wheel");
         let _guard = TempDirGuard(dir.clone());
@@ -5223,7 +5140,6 @@ mod binary {
     /// Having been read is never taken back: a question paged to its end
     /// stays answerable when the terminal then shrinks and clips it again.
     #[test]
-    #[serial]
     fn shrinking_after_paging_to_the_end_does_not_relock() {
         let dir = fresh_config_dir("confirm-clipped-shrink");
         let _guard = TempDirGuard(dir.clone());
@@ -5246,7 +5162,6 @@ mod binary {
     /// `Esc` in the question pager only closes the pager: the question is
     /// not cancelled, and once the pager showed its end it counts as read.
     #[test]
-    #[serial]
     fn esc_from_the_question_pager_returns_without_cancelling() {
         let dir = fresh_config_dir("confirm-clipped-pager-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -5266,7 +5181,6 @@ mod binary {
     /// Esc still cancels a clipped confirm: the tool reads no yes, the turn
     /// finishes with the model's follow-up and the UI keeps taking keys.
     #[test]
-    #[serial]
     fn esc_still_cancels_a_clipped_confirm_question() {
         let dir = fresh_config_dir("confirm-clipped-esc");
         let _guard = TempDirGuard(dir.clone());
@@ -5313,7 +5227,6 @@ mod binary {
     /// new role's file in `$EDITOR` on the lent terminal, and the UI comes
     /// back taking keys.
     #[test]
-    #[serial]
     fn dot_role_for_a_new_role_asks_in_the_modal_and_opens_the_editor_on_y() {
         let dir = fresh_config_dir("role-modal");
         let _guard = TempDirGuard(dir.clone());
@@ -5372,7 +5285,6 @@ mod binary {
     /// its yaml in `$EDITOR` on the lent terminal; the UI comes back taking
     /// keys.
     #[test]
-    #[serial]
     fn dot_edit_session_opens_the_editor_on_the_lent_terminal() {
         let dir = fresh_config_dir("edit-session-editor");
         let _guard = TempDirGuard(dir.clone());
@@ -5430,7 +5342,6 @@ mod binary {
     /// cover a failing line, a bare `!`, a write to /dev/tty, multiline
     /// output and the context of the next prompt.
     #[test]
-    #[serial]
     fn a_bang_shell_line_shows_its_output_in_the_transcript_and_never_reaches_the_model() {
         let (_guard, fake, mut pty) = bang_session("bang-shell", "fixture must not be served b4s");
         let before = pty.raw().len();
@@ -5462,7 +5373,6 @@ mod binary {
 
     /// A failing `!` line shows its exit code under its output.
     #[test]
-    #[serial]
     fn a_failing_bang_line_shows_its_exit_code() {
         let (_guard, fake, mut pty) = bang_session("bang-exit", "fixture must not be served e3x");
         let exit_at = pty.raw().len();
@@ -5479,7 +5389,6 @@ mod binary {
 
     /// A bare `!` names its usage instead of running a shell.
     #[test]
-    #[serial]
     fn a_bare_bang_shows_its_usage() {
         let (_guard, fake, mut pty) = bang_session("bang-bare", "fixture must not be served u5g");
         let usage_at = pty.raw().len();
@@ -5497,7 +5406,6 @@ mod binary {
     /// A `!` line has no controlling terminal, so what it writes to
     /// /dev/tty goes nowhere instead of over the alternate screen.
     #[test]
-    #[serial]
     fn a_bang_line_cannot_write_to_the_terminal() {
         let (_guard, fake, mut pty) = bang_session("bang-tty", "fixture must not be served t7y");
         let tty_at = pty.raw().len();
@@ -5525,7 +5433,6 @@ mod binary {
     /// A `!` line's lines show as consecutive rows of its own cell, under
     /// its echo row, with the alternate screen never left.
     #[test]
-    #[serial]
     fn a_multiline_bang_line_shows_its_lines_in_order_under_its_echo_row() {
         let (_guard, fake, mut pty) = bang_session("bang-lines", "fixture must not be served m2l");
         let before = pty.raw().len();
@@ -5573,7 +5480,6 @@ mod binary {
     /// What a `!` line prints stays in the transcript: neither the line
     /// nor its output is in the request of the prompt sent after it.
     #[test]
-    #[serial]
     fn a_bang_lines_output_is_not_in_the_next_prompts_context() {
         let (_guard, fake, mut pty) = bang_session("bang-context", "fixture answered c8n");
         let bang_at = pty.raw().len();
@@ -5657,16 +5563,17 @@ mod binary {
             let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
             let children = (0..cores * 2)
                 .filter_map(|_| {
-                    Command::new("sh")
-                        .arg("-c")
-                        // Counted, so a loop that outlives its test (a killed
-                        // harness) still burns out on its own within a minute.
-                        .arg("i=0; while [ $i -lt 40000000 ]; do i=$((i+1)); done")
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                        .ok()
+                    spawn_child(
+                        Command::new("sh")
+                            .arg("-c")
+                            // Counted, so a loop that outlives its test (a killed
+                            // harness) still burns out on its own within a minute.
+                            .arg("i=0; while [ $i -lt 40000000 ]; do i=$((i+1)); done")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null()),
+                    )
+                    .ok()
                 })
                 .collect();
             CpuLoad(children)
@@ -5687,9 +5594,11 @@ mod binary {
     /// rather than calling the pipe quiet early and routing the table into a
     /// later notice a row lower. Three cold starts, each on a fresh screen so
     /// the row placement is unambiguous.
+    /// `.config/nextest.toml` runs it alone through an override that matches
+    /// its exact path, so renaming or moving it means updating that filter.
     #[test]
-    #[serial]
     fn dot_info_lands_in_its_command_cell_under_cpu_load() {
+        let _alone = AllPtySlots::acquire();
         let load = CpuLoad::start();
         for round in 0..3 {
             let dir = fresh_config_dir(&format!("info-under-load-{round}"));
