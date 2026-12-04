@@ -132,6 +132,13 @@ pub(crate) enum PeerKind {
 }
 
 impl PeerKind {
+    const ALL: [PeerKind; 4] = [
+        PeerKind::Message,
+        PeerKind::Ask,
+        PeerKind::Reply,
+        PeerKind::Bulletin,
+    ];
+
     fn wire_name(self) -> &'static str {
         match self {
             Self::Message => "message",
@@ -142,9 +149,7 @@ impl PeerKind {
     }
 
     fn from_wire_name(name: &str) -> Option<Self> {
-        [Self::Message, Self::Ask, Self::Reply, Self::Bulletin]
-            .into_iter()
-            .find(|kind| kind.wire_name() == name)
+        Self::ALL.into_iter().find(|kind| kind.wire_name() == name)
     }
 
     pub(crate) fn verb(self) -> &'static str {
@@ -184,6 +189,13 @@ pub(crate) enum Disposition {
 }
 
 impl Disposition {
+    const ALL: [Disposition; 4] = [
+        Disposition::Answered,
+        Disposition::Escalated,
+        Disposition::Refused,
+        Disposition::BudgetExhausted,
+    ];
+
     pub(crate) fn wire_name(self) -> &'static str {
         match self {
             Self::Answered => "answered",
@@ -194,14 +206,9 @@ impl Disposition {
     }
 
     fn from_wire_name(name: &str) -> Option<Self> {
-        [
-            Self::Answered,
-            Self::Escalated,
-            Self::Refused,
-            Self::BudgetExhausted,
-        ]
-        .into_iter()
-        .find(|disposition| disposition.wire_name() == name)
+        Self::ALL
+            .into_iter()
+            .find(|disposition| disposition.wire_name() == name)
     }
 }
 
@@ -8241,6 +8248,79 @@ mod tests {
         });
         let decoded = from_request_body(&body).unwrap();
         assert_eq!(decoded.disposition, Some(Disposition::Answered));
+    }
+
+    #[test]
+    fn kind_and_disposition_names_round_trip_and_match_case_sensitively() {
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
+        for kind in [
+            PeerKind::Message,
+            PeerKind::Ask,
+            PeerKind::Reply,
+            PeerKind::Bulletin,
+        ] {
+            match kind {
+                PeerKind::Message | PeerKind::Ask | PeerKind::Reply | PeerKind::Bulletin => {}
+            }
+            assert!(PeerKind::ALL.contains(&kind), "{kind:?} missing from ALL");
+        }
+        assert_eq!(PeerKind::ALL.len(), 4);
+        for kind in PeerKind::ALL {
+            assert_eq!(PeerKind::from_wire_name(kind.wire_name()), Some(kind));
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::String(kind.wire_name().to_string())
+            );
+        }
+        for disposition in [
+            Disposition::Answered,
+            Disposition::Escalated,
+            Disposition::Refused,
+            Disposition::BudgetExhausted,
+        ] {
+            match disposition {
+                Disposition::Answered
+                | Disposition::Escalated
+                | Disposition::Refused
+                | Disposition::BudgetExhausted => {}
+            }
+            assert!(
+                Disposition::ALL.contains(&disposition),
+                "{disposition:?} missing from ALL"
+            );
+        }
+        assert_eq!(Disposition::ALL.len(), 4);
+        for disposition in Disposition::ALL {
+            assert_eq!(
+                Disposition::from_wire_name(disposition.wire_name()),
+                Some(disposition)
+            );
+            assert_eq!(
+                serde_json::to_value(disposition).unwrap(),
+                serde_json::Value::String(disposition.wire_name().to_string())
+            );
+        }
+        for name in ["shout", "Ask", "ASK", ""] {
+            assert_eq!(PeerKind::from_wire_name(name), None, "{name}");
+            let body = body_entries(PeerKind::Message, |entries| {
+                set_entry(entries, "kind", Value::from(name));
+            });
+            assert_eq!(
+                from_request_body(&body).map(|_| ()),
+                Err("kind is missing or unknown"),
+                "{name}"
+            );
+        }
+        for name in ["shrugged", "Refused", "ESCALATED", "budget-exhausted"] {
+            assert_eq!(Disposition::from_wire_name(name), None, "{name}");
+            let body = body_entries(PeerKind::Reply, |entries| {
+                set_entry(entries, "in_reply_to", Value::from("q-1"));
+                set_entry(entries, "disposition", Value::from(name));
+            });
+            let decoded = from_request_body(&body).unwrap();
+            assert_eq!(decoded.disposition, Some(Disposition::Answered), "{name}");
+        }
     }
 
     #[test]

@@ -45,6 +45,25 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
         RefusalCode::Timeout,
     ];
     for code in codes {
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
+        match code {
+            RefusalCode::NoIdentity
+            | RefusalCode::NoAccess
+            | RefusalCode::InvalidKey
+            | RefusalCode::InvalidData
+            | RefusalCode::InvalidStamp
+            | RefusalCode::Throttled
+            | RefusalCode::NotFound
+            | RefusalCode::Timeout => {}
+        }
+        assert!(
+            RefusalCode::ALL.contains(&code),
+            "{code:?} missing from ALL"
+        );
+    }
+    assert_eq!(RefusalCode::ALL.len(), 8);
+    for code in RefusalCode::ALL {
         assert_eq!(RefusalCode::from_wire(&code.to_wire()), Some(code));
     }
     assert_eq!(
@@ -53,6 +72,15 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
         "LXMPeer.ERROR_NO_IDENTITY packs as msgpack uint8"
     );
     assert_eq!(packed(RefusalCode::NoAccess.to_wire()), vec![0xcc, 0xf1]);
+    assert_eq!(packed(RefusalCode::InvalidKey.to_wire()), vec![0xcc, 0xf3]);
+    assert_eq!(packed(RefusalCode::InvalidData.to_wire()), vec![0xcc, 0xf4]);
+    assert_eq!(
+        packed(RefusalCode::InvalidStamp.to_wire()),
+        vec![0xcc, 0xf5]
+    );
+    assert_eq!(packed(RefusalCode::Throttled.to_wire()), vec![0xcc, 0xf6]);
+    assert_eq!(packed(RefusalCode::NotFound.to_wire()), vec![0xcc, 0xfd]);
+    assert_eq!(packed(RefusalCode::Timeout.to_wire()), vec![0xcc, 0xfe]);
     assert_eq!(RefusalCode::from_wire(&Value::from(0xf2)), None);
     assert_eq!(RefusalCode::from_wire(&Value::from(1)), None);
     assert_eq!(RefusalCode::from_wire(&Value::from(-0xf0)), None);
@@ -61,6 +89,39 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
     assert_ne!(
         RequestError::Refused(RefusalCode::NoIdentity),
         RequestError::Refused(RefusalCode::NoAccess)
+    );
+}
+
+/// A code reads by its integer value whatever width the decoder gave it; text that spells
+/// a code is still a body.
+#[test]
+fn refusal_codes_read_from_any_integer_width_but_not_from_text() {
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xf0u64)),
+        Some(RefusalCode::NoIdentity)
+    );
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xf0i64)),
+        Some(RefusalCode::NoIdentity)
+    );
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xfeu16)),
+        Some(RefusalCode::Timeout)
+    );
+    assert_eq!(RefusalCode::from_wire(&Value::from("240")), None);
+    assert_eq!(RefusalCode::from_wire(&Value::from("0xf0")), None);
+    for bytes in [&[0xcc, 0xfe][..], &[0xcd, 0x00, 0xfe][..]] {
+        let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        assert_eq!(
+            RefusalCode::from_wire(&value),
+            Some(RefusalCode::Timeout),
+            "{bytes:x?}"
+        );
+    }
+    let int16 = rmpv::decode::read_value(&mut &[0xd1, 0x00, 0xf0][..]).unwrap();
+    assert_eq!(
+        RefusalCode::from_wire(&int16),
+        Some(RefusalCode::NoIdentity)
     );
 }
 

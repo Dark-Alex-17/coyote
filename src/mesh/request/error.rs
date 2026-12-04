@@ -247,21 +247,22 @@ pub(crate) enum RefusalCode {
 }
 
 impl RefusalCode {
+    pub(super) const ALL: [RefusalCode; 8] = [
+        RefusalCode::NoIdentity,
+        RefusalCode::NoAccess,
+        RefusalCode::InvalidKey,
+        RefusalCode::InvalidData,
+        RefusalCode::InvalidStamp,
+        RefusalCode::Throttled,
+        RefusalCode::NotFound,
+        RefusalCode::Timeout,
+    ];
+
     /// `Some` when `value` is an integer equal to one of the codes; any other value,
     /// including other integers, is a body.
     pub(crate) fn from_wire(value: &rmpv::Value) -> Option<Self> {
-        let code = match value.as_u64()? {
-            0xf0 => Self::NoIdentity,
-            0xf1 => Self::NoAccess,
-            0xf3 => Self::InvalidKey,
-            0xf4 => Self::InvalidData,
-            0xf5 => Self::InvalidStamp,
-            0xf6 => Self::Throttled,
-            0xfd => Self::NotFound,
-            0xfe => Self::Timeout,
-            _ => return None,
-        };
-        Some(code)
+        let code = value.as_u64()?;
+        Self::ALL.into_iter().find(|c| *c as u64 == code)
     }
 
     pub(crate) fn to_wire(self) -> rmpv::Value {

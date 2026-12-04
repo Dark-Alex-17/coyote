@@ -26,6 +26,17 @@ pub(crate) const STATE_UNKNOWN: u64 = 0;
 pub(crate) const STATE_IDLE: u64 = 1;
 pub(crate) const STATE_WORKING: u64 = 2;
 
+/// The word a known state code is shown as. `STATE_UNKNOWN` has none, like any code this
+/// reader does not know; each rendering decides what such a code shows. A new `STATE_*`
+/// code needs a word here.
+pub(crate) fn state_label(code: u64) -> Option<&'static str> {
+    match code {
+        STATE_IDLE => Some("idle"),
+        STATE_WORKING => Some("working"),
+        _ => None,
+    }
+}
+
 /// Caps on the text the card carries, in characters, applied on the serving side.
 /// `DISPLAY_NAME_MAX_CHARS` is the peer-facing cap; announces enforce a separate 64-byte
 /// limit (`MAX_DISPLAY_NAME_BYTES`) at startup.
@@ -356,11 +367,11 @@ pub(crate) fn render_for_human(card: &StatusCard, now: SystemTime) -> String {
     if !card.caps.is_empty() {
         lines.push(format!("caps: {}", card.caps.join(", ")));
     }
-    let state = match card.state.code {
-        STATE_IDLE => "idle".to_string(),
-        STATE_WORKING => "working".to_string(),
-        STATE_UNKNOWN => "unknown".to_string(),
-        code => format!("unknown ({code})"),
+    let code = card.state.code;
+    let state = match state_label(code) {
+        Some(label) => label.to_string(),
+        None if code == STATE_UNKNOWN => "unknown".to_string(),
+        None => format!("unknown ({code})"),
     };
     lines.push(format!("state: {state}"));
     if let Some(since) = card.state.since_secs {
@@ -2244,6 +2255,21 @@ mod tests {
         assert!(!text.contains("since:"), "{text}");
         assert!(!text.contains("repo:"), "{text}");
         assert!(text.contains("served: 0s ago"), "{text}");
+    }
+
+    #[test]
+    fn human_rendering_labels_each_state_code_on_its_own_line() {
+        for (code, line) in [
+            (STATE_UNKNOWN, "state: unknown"),
+            (STATE_IDLE, "state: idle"),
+            (STATE_WORKING, "state: working"),
+            (7, "state: unknown (7)"),
+        ] {
+            let mut card = build_card(None, None, None, None, None, &[], now());
+            card.state.code = code;
+            let text = render_for_human(&card, now());
+            assert!(text.lines().any(|shown| shown == line), "{code}: {text}");
+        }
     }
 
     /// The session and user a card advertises read as advertised, never as the bare

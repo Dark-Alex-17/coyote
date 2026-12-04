@@ -5,8 +5,8 @@ use crate::mesh::access::{
     AccessRequestOutcome,
 };
 use crate::mesh::card::{
-    ADVERTISED_SESSION_LABEL, ADVERTISED_USER_LABEL, DISPLAY_NAME_MAX_CHARS, STATE_IDLE,
-    STATE_UNKNOWN, STATE_WORKING, STATUS_MAX_CONCURRENCY, StatusCard, StatusError,
+    ADVERTISED_SESSION_LABEL, ADVERTISED_USER_LABEL, DISPLAY_NAME_MAX_CHARS,
+    STATUS_MAX_CONCURRENCY, StatusCard, StatusError, state_label,
 };
 use crate::mesh::fetch::{
     FetchError as FileFetchError, Fetched, GONE_COPY_TAIL, NotSharedReason, SharesPage,
@@ -1012,12 +1012,7 @@ fn named_send_error(err: &SendError, naming: &Naming, identity: Option<&str>) ->
 /// `advertised session:` and `advertised user:` inside the block: `session` and `user`
 /// on a row are always your own words.
 fn card_value(card: &StatusCard, destination: &str) -> Value {
-    let state_name = match card.state.code {
-        STATE_UNKNOWN => "unknown",
-        STATE_IDLE => "idle",
-        STATE_WORKING => "working",
-        _ => "unknown",
-    };
+    let state_name = state_label(card.state.code).unwrap_or("unknown");
     let mut lines = Vec::new();
     if let Some(session) = &card.session {
         lines.push(format!("{ADVERTISED_SESSION_LABEL}{session}"));
@@ -2767,7 +2762,7 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, WorkingMode, mesh_tools_available};
     use crate::function::{ToolCall, ToolResult, drain_live_notifications, merge_system_channel};
-    use crate::mesh::card::{CardRepo, CardState, CardTodo};
+    use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_IDLE, STATE_WORKING};
     use crate::mesh::hex_lower;
     use crate::mesh::message::{
         Disposition, PEER_INBOX_CAPACITY, Part, PeerMessage, PeerVia, RawPart, RawPeerMessage,
@@ -3852,6 +3847,30 @@ mod tests {
             card_value(&max, &hex_lower(&[0xab; 16]))["state"]["code"].as_u64(),
             Some(u64::MAX)
         );
+    }
+
+    #[test]
+    fn card_value_names_the_known_state_codes_and_calls_the_rest_unknown() {
+        for (code, name) in [(0, "unknown"), (1, "idle"), (2, "working"), (7, "unknown")] {
+            let card = StatusCard {
+                display_name: None,
+                session: None,
+                person_name: None,
+                objective: None,
+                state: CardState {
+                    code,
+                    since_secs: None,
+                },
+                repo: None,
+                todo: None,
+                about: None,
+                caps: Vec::new(),
+                snapshot_age_secs: None,
+                served_at_secs: 1,
+            };
+            let value = card_value(&card, &hex_lower(&[0xab; 16]));
+            assert_eq!(value["state"]["name"], name, "code {code}: {value}");
+        }
     }
 
     #[test]
