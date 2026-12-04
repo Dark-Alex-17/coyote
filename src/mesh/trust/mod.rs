@@ -4376,11 +4376,18 @@ mod tests {
             "claimed == expected",
             "== Some(destination_address(",
         ];
-        let mut hits = Vec::new();
-        for path in ["trust", "message"]
+        let files: Vec<PathBuf> = ["trust", "message"]
             .into_iter()
             .flat_map(|module| source_scan::module_files(&mesh, module))
-        {
+            .collect();
+        for split in ["trust/mod.rs", "trust/file.rs"] {
+            assert!(
+                files.iter().any(|path| path.ends_with(split)),
+                "the scan skipped src/mesh/{split}"
+            );
+        }
+        let mut hits = Vec::new();
+        for path in files {
             let production = source_scan::production_code(&path);
             let lines: Vec<&str> = production.iter().map(|line| line.trim()).collect();
             for (index, line) in lines.iter().enumerate() {

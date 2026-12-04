@@ -12255,6 +12255,8 @@ const OTHER_LABEL: &str = "this node";
             "access.rs",
             "knock.rs",
             "idle.rs",
+            "trust/mod.rs",
+            "trust/file.rs",
         ] {
             assert!(
                 mesh_sources.iter().any(|(path, _)| path.ends_with(kept)),
