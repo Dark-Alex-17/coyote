@@ -169,6 +169,15 @@ pub(in crate::config) const DEFAULT_SPAWN_INSTRUCTIONS: &str = indoc! {"
     consuming them. It does not reclaim anything, so you must still collect or cancel every
     agent; after a timeout, wait again or do other work.
 
+    ### When the user messages you mid-turn
+
+    The user can type while you work. Their message arrives with your next tool result, and
+    `agent__collect`/`agent__wait` return early with `status: user_message`. Answer it in text
+    in your very next response, then keep working in that same response (for example, call
+    `agent__collect` again). Your thinking is not shown to the user, so the answer must be
+    response text. Text written alongside tool calls is shown to the user and does not end
+    your turn, so replying never abandons your agents.
+
     ### Parallel Spawning (DEFAULT for multi-agent work)
 
     When a task needs multiple agents, **spawn them all at once**, then collect:
@@ -239,6 +248,9 @@ pub(in crate::config) const DEFAULT_JOB_INSTRUCTIONS: &str = indoc! {"
     alone: it blocks until any of them (default: every job you started) finishes or `timeout_secs`
     passes, and names the ids to collect, consuming nothing. It does not reclaim anything, so you
     must still collect or cancel every job; after a timeout, wait again or do other work.
+    If a collect or wait returns `status: user_message`, reply to the user in response text
+    (your thinking is not shown) and call it again in the same response; replying does not end
+    your turn.
     Collected results over 50,000 chars are tail-capped; collecting is consume-once, so when you
     need the complete output pass `full_result: true` (or have the command write to a file).
     Collect or cancel every job you started before ending your turn. In graph LLM nodes, jobs are
@@ -353,6 +365,9 @@ mod tests {
             "consuming nothing",
             "still collect or cancel every job",
             "after a timeout, wait again or do other work",
+            "If a collect or wait returns `status: user_message`, reply to the user in response \
+             text (your thinking is not shown) and call it again in the same response; replying \
+             does not end your turn.",
         ] {
             assert!(
                 job_wait.contains(clause),
@@ -381,6 +396,33 @@ mod tests {
                 agent_wait.contains(clause),
                 "the spawn instructions lost {clause:?}"
             );
+        }
+    }
+
+    #[test]
+    fn spawn_instructions_teach_replying_to_a_mid_turn_message_after_the_pending_agents_rule() {
+        let pending = DEFAULT_SPAWN_INSTRUCTIONS
+            .find("### CRITICAL: Never end your turn with pending agents")
+            .unwrap();
+        let mid_turn = DEFAULT_SPAWN_INSTRUCTIONS
+            .find("### When the user messages you mid-turn")
+            .unwrap();
+        let parallel = DEFAULT_SPAWN_INSTRUCTIONS
+            .find("### Parallel Spawning")
+            .unwrap();
+        assert!(pending < mid_turn && mid_turn < parallel);
+        let section = DEFAULT_SPAWN_INSTRUCTIONS[mid_turn..parallel]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for clause in [
+            "`status: user_message`",
+            "Answer it in text in your very next response, then keep working in that same \
+             response (for example, call `agent__collect` again).",
+            "Your thinking is not shown to the user, so the answer must be response text.",
+            "replying never abandons your agents",
+        ] {
+            assert!(section.contains(clause), "{section}");
         }
     }
 

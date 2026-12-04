@@ -511,6 +511,10 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
     } = data;
 
     let messages_len = messages.len();
+    // A model that refuses any user message after tool messages gets no
+    // trailing user message at all: it loses the round's images and sees the
+    // mid-turn text only in the tool output's notification copy.
+    let user_after_tool = model.accepts_user_after_tool();
     let messages: Vec<Value> =
         messages
             .into_iter()
@@ -547,11 +551,24 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
                                 assistant_message["content"] = strip_think_tag(&text).into();
                             }
                             let mut messages = vec![assistant_message];
-                            let images_message = openai_chat_tool_images_message(&tool_results);
+                            let images_message = if user_after_tool {
+                                let user_text = tool_results
+                                    .iter()
+                                    .filter_map(ToolResult::user_turn_text)
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                openai_chat_tool_images_message(
+                                    &tool_results,
+                                    Some(user_text).filter(|text| !text.is_empty()),
+                                )
+                            } else {
+                                log_dropped_user_turn(model, &tool_results);
+                                None
+                            };
                             for tool_result in tool_results {
                                 messages.push(json!({
                                     "role": "tool",
-                                    "content": tool_result.output.to_string(),
+                                    "content": openai_chat_tool_content(&tool_result, user_after_tool),
                                     "tool_call_id": tool_result.call.id,
                                 }));
                             }
@@ -580,13 +597,20 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
                             if let Some(round_text) = round_text {
                                 assistant_message["content"] = strip_think_tag(&round_text).into();
                             }
-                            let images_message =
-                                openai_chat_tool_images_message(std::slice::from_ref(&tool_result));
+                            let images_message = if user_after_tool {
+                                openai_chat_tool_images_message(
+                                    std::slice::from_ref(&tool_result),
+                                    tool_result.user_turn_text(),
+                                )
+                            } else {
+                                log_dropped_user_turn(model, std::slice::from_ref(&tool_result));
+                                None
+                            };
                             let mut messages = vec![
                                 assistant_message,
                                 json!({
                                     "role": "tool",
-                                    "content": tool_result.output.to_string(),
+                                    "content": openai_chat_tool_content(&tool_result, user_after_tool),
                                     "tool_call_id": tool_result.call.id,
                                 })
                             ];
@@ -665,10 +689,24 @@ pub fn openai_request_stream_usage(body: &mut Value, stream: bool) {
     }
 }
 
+// With no trailing user message to carry them, a result's images are
+// replaced by a note in its text-only tool content.
+fn openai_chat_tool_content(tool_result: &ToolResult, user_after_tool: bool) -> String {
+    let output = tool_result.output.to_string();
+    match dropped_images_note(tool_result).filter(|_| !user_after_tool) {
+        Some(note) => format!("{output}\n\n{note}"),
+        None => output,
+    }
+}
+
 // Chat `role: tool` content is text-only, so a round's images travel in one
-// user message placed after its tool messages.
-fn openai_chat_tool_images_message(tool_results: &[ToolResult]) -> Option<Value> {
-    let parts: Vec<Value> = tool_results
+// user message placed after its tool messages. The user's mid-turn text is
+// that message's last part, so the round never gets two user messages.
+fn openai_chat_tool_images_message(
+    tool_results: &[ToolResult],
+    user_text: Option<String>,
+) -> Option<Value> {
+    let mut parts: Vec<Value> = tool_results
         .iter()
         .flat_map(|tool_result| {
             let call = format!(
@@ -690,6 +728,7 @@ fn openai_chat_tool_images_message(tool_results: &[ToolResult]) -> Option<Value>
                 .collect::<Vec<_>>()
         })
         .collect();
+    parts.extend(user_text.map(|text| json!({ "type": "text", "text": text })));
     if parts.is_empty() {
         None
     } else {
@@ -811,6 +850,7 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
     } = data;
 
     let messages_len = messages.len();
+    let user_after_tool = model.accepts_user_after_tool();
     let input: Vec<Value> = messages
         .into_iter()
         .enumerate()
@@ -870,6 +910,12 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
                             "call_id": tool_result.call.id,
                             "output": openai_responses_tool_output(&tool_result),
                         }));
+                        if user_after_tool && let Some(text) = tool_result.user_turn_text() {
+                            items.push(json!({
+                                "role": MessageRole::User,
+                                "content": [{ "type": "input_text", "text": text }],
+                            }));
+                        }
                         items
                     })
                     .collect(),
@@ -1258,6 +1304,10 @@ mod tests {
     }
 
     fn build_chat_body(tool_results: Vec<ToolResult>, sequence: bool) -> Value {
+        build_chat_body_for(&Model::new("openai", "gpt-test"), tool_results, sequence)
+    }
+
+    fn build_chat_body_for(model: &Model, tool_results: Vec<ToolResult>, sequence: bool) -> Value {
         let data = ChatCompletionsData {
             messages: vec![
                 Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
@@ -1279,7 +1329,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
         };
-        openai_build_chat_completions_body(data, &Model::new("openai", "gpt-test"))
+        openai_build_chat_completions_body(data, model)
     }
 
     fn tool_call_json(id: &str) -> Value {
@@ -1416,11 +1466,16 @@ mod tests {
         result.user_messages = vec!["see [Image #1]".into()];
         result.user_images = vec!["/tmp/shot.png".into()];
         result.user_message_images = vec![vec!["/tmp/shot.png".into()]];
+        let user_text = result.user_turn_text().unwrap();
         let body = build_chat_body(vec![result], false);
 
         let mut images =
             image_message_json(&[("call_A", "/tmp/tool.png"), ("call_A", "/tmp/shot.png")]);
         images["content"][2]["text"] = json!("Image #1 from the user's message sent mid-turn");
+        images["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "text", "text": user_text }));
         assert_eq!(
             body["messages"],
             json!([
@@ -1431,6 +1486,138 @@ mod tests {
             ]),
             "body: {body}"
         );
+    }
+
+    fn chat_user_message_result(id: &str, message: &str) -> ToolResult {
+        let mut result = chat_tool_result(id, vec![]);
+        result.user_messages = vec![message.into()];
+        result
+    }
+
+    #[test]
+    fn chat_non_sequence_sends_user_turn_text_after_the_tool_messages() {
+        let result = chat_user_message_result("call_A", "hi");
+        let user_text = result.user_turn_text().unwrap();
+        let body = build_chat_body(vec![result], false);
+
+        assert_eq!(
+            body["messages"],
+            json!([
+                { "role": "user", "content": "hello" },
+                { "role": "assistant", "tool_calls": [tool_call_json("call_A")] },
+                tool_message_json("call_A"),
+                { "role": "user", "content": [{ "type": "text", "text": user_text }] },
+            ]),
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn chat_sequence_sends_user_turn_text_after_its_tool_message() {
+        let first = chat_user_message_result("call_A", "hi");
+        let user_text = first.user_turn_text().unwrap();
+        let body = build_chat_body(vec![first, chat_tool_result("call_B", vec![])], true);
+
+        assert_eq!(
+            body["messages"],
+            json!([
+                { "role": "user", "content": "hello" },
+                { "role": "assistant", "tool_calls": [tool_call_json("call_A")] },
+                tool_message_json("call_A"),
+                { "role": "user", "content": [{ "type": "text", "text": user_text }] },
+                { "role": "assistant", "tool_calls": [tool_call_json("call_B")] },
+                tool_message_json("call_B"),
+            ]),
+            "body: {body}"
+        );
+    }
+
+    /// Matches the instruction `merge_system_channel` gives such a model:
+    /// its images may not have been sent. The tool message notes how many.
+    #[test]
+    fn chat_mistral_model_gets_no_trailing_user_message() {
+        for model in [
+            Model::new("openrouter", "mistralai/mistral-large"),
+            Model::new("mistral", "deepseek-v3"),
+            Model::refusing_user_after_tool("openai", "gpt-test"),
+        ] {
+            let mut result = chat_tool_result("call_A", vec![png("/tmp/shot.png")]);
+            result.user_messages = vec!["see [Image #1]".into()];
+            result.user_images = vec!["/tmp/shot.png".into()];
+            result.user_message_images = vec![vec!["/tmp/shot.png".into()]];
+            let body = build_chat_body_for(&model, vec![result], false);
+
+            let mut tool_message = tool_message_json("call_A");
+            tool_message["content"] = json!(
+                "\"ok\"\n\n[1 image(s) from this tool result could not be sent to this model.]"
+            );
+            assert_eq!(
+                body["messages"],
+                json!([
+                    { "role": "user", "content": "hello" },
+                    { "role": "assistant", "tool_calls": [tool_call_json("call_A")] },
+                    tool_message,
+                ]),
+                "{}: {body}",
+                model.id()
+            );
+        }
+    }
+
+    #[test]
+    fn chat_sequence_mistral_model_gets_no_trailing_user_message() {
+        let first = chat_tool_result("call_A", vec![png("/tmp/a.png"), png("/tmp/a2.png")]);
+        let second = chat_user_message_result("call_B", "hi").with_attachments(vec![png("/tmp/b.png")]);
+        let third = chat_tool_result("call_C", vec![]);
+        let body = build_chat_body_for(
+            &Model::new("mistral", "codestral-2501"),
+            vec![first, second, third],
+            true,
+        );
+
+        let noted = |id: &str, images: usize| {
+            let mut message = tool_message_json(id);
+            message["content"] = json!(format!(
+                "\"ok\"\n\n[{images} image(s) from this tool result could not be sent to this model.]"
+            ));
+            message
+        };
+        assert_eq!(
+            body["messages"],
+            json!([
+                { "role": "user", "content": "hello" },
+                { "role": "assistant", "tool_calls": [tool_call_json("call_A")] },
+                noted("call_A", 2),
+                { "role": "assistant", "tool_calls": [tool_call_json("call_B")] },
+                noted("call_B", 1),
+                { "role": "assistant", "tool_calls": [tool_call_json("call_C")] },
+                tool_message_json("call_C"),
+            ]),
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn chat_notes_no_dropped_images_for_a_model_that_accepts_the_trailing_message() {
+        for sequence in [false, true] {
+            let result = chat_tool_result("call_A", vec![png("/tmp/a.png")]);
+            let body = build_chat_body_for(
+                &Model::new("openai-compatible", "pixtral-12b"),
+                vec![result],
+                sequence,
+            );
+
+            assert_eq!(
+                body["messages"],
+                json!([
+                    { "role": "user", "content": "hello" },
+                    { "role": "assistant", "tool_calls": [tool_call_json("call_A")] },
+                    tool_message_json("call_A"),
+                    image_message_json(&[("call_A", "/tmp/a.png")]),
+                ]),
+                "sequence {sequence}: {body}"
+            );
+        }
     }
 
     #[test]
@@ -1498,6 +1685,14 @@ mod tests {
         tool_results: Vec<ToolResult>,
         functions: Option<Vec<FunctionDeclaration>>,
     ) -> Value {
+        build_responses_body_for(&Model::new("openai", "gpt-test"), tool_results, functions)
+    }
+
+    fn build_responses_body_for(
+        model: &Model,
+        tool_results: Vec<ToolResult>,
+        functions: Option<Vec<FunctionDeclaration>>,
+    ) -> Value {
         let data = ChatCompletionsData {
             messages: vec![
                 Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
@@ -1519,7 +1714,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
         };
-        openai_build_responses_body(data, &Model::new("openai", "gpt-test"))
+        openai_build_responses_body(data, model)
     }
 
     #[test]
@@ -1651,6 +1846,39 @@ mod tests {
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[3]["type"], "function_call_output", "body: {body}");
         assert_eq!(input[3]["output"], json!("\"ok\""), "body: {body}");
+    }
+
+    #[test]
+    fn responses_sends_user_turn_text_after_its_function_call_output() {
+        let mut result = responses_tool_result("call_A", None, vec![]);
+        result.user_messages = vec!["hi".into()];
+        let user_text = result.user_turn_text().unwrap();
+        let body = build_responses_body(vec![result], None);
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 5, "body: {body}");
+        assert_eq!(input[3]["type"], "function_call_output", "body: {body}");
+        assert_eq!(
+            input[4],
+            json!({ "role": "user", "content": [{ "type": "input_text", "text": user_text }] }),
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn responses_sends_no_user_turn_text_to_a_model_that_refuses_it() {
+        for model in [
+            Model::new("openrouter", "mistralai/mistral-large"),
+            Model::refusing_user_after_tool("openai", "gpt-test"),
+        ] {
+            let mut result = responses_tool_result("call_A", None, vec![]);
+            result.user_messages = vec!["hi".into()];
+            let body = build_responses_body_for(&model, vec![result], None);
+
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 4, "body: {body}");
+            assert_eq!(input[3]["type"], "function_call_output", "body: {body}");
+        }
     }
 
     #[test]

@@ -402,6 +402,7 @@ pub fn gemini_build_chat_completions_body(
     let system_message = extract_system_message(&mut messages);
 
     let mut network_image_urls = vec![];
+    let user_after_tool = model.accepts_user_after_tool();
     let contents: Vec<Value> = messages
         .into_iter()
         .flat_map(|message| {
@@ -465,8 +466,30 @@ pub fn gemini_build_chat_completions_body(
                                     })
                             })
                             .collect();
+                        // Every round merges into the one turn pair below, so
+                        // earlier rounds' messages ride with the last one's and
+                        // only the newest carry the reply instruction.
+                        let user_texts: Vec<String> = if user_after_tool {
+                            let newest =
+                                tool_results.iter().rposition(|r| !r.user_messages.is_empty());
+                            tool_results
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, result)| {
+                                    if Some(i) == newest {
+                                        result.user_turn_text()
+                                    } else {
+                                        result.user_turn_record()
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            log_dropped_user_turn(model, &tool_results);
+                            vec![]
+                        };
                         let function_parts: Vec<Value> = tool_results.into_iter().map(|tool_result| {
-                            json!({
+                            let note = dropped_images_note(&tool_result).filter(|_| !user_after_tool);
+                            let mut part = json!({
                                 "functionResponse": {
                                     "name": tool_result.call.name,
                                     "response": {
@@ -474,7 +497,11 @@ pub fn gemini_build_chat_completions_body(
                                         "content": tool_result.output,
                                     }
                                 }
-                            })
+                            });
+                            if let Some(note) = note {
+                                part["functionResponse"]["response"]["note"] = note.into();
+                            }
+                            part
                         }).collect();
                         // Empty tool_results (reachable via deserialized sessions) must not emit an empty pair.
                         if function_parts.is_empty() {
@@ -485,9 +512,16 @@ pub fn gemini_build_chat_completions_body(
                                 json!({ "role": "user", "parts": function_parts }),
                             ];
                             // Gemini rejects image parts inside the function-response turn,
-                            // so tool images follow it in their own user turn.
-                            if !image_parts.is_empty() {
-                                turns.push(json!({ "role": "user", "parts": image_parts }));
+                            // so tool images follow it in their own user turn, with the
+                            // user's mid-turn text last. A model that refuses a user turn
+                            // after tool results gets no trailing turn at all, so it
+                            // loses the images (each response notes how many) and sees
+                            // the mid-turn text only in the tool output's notification copy.
+                            let mut trailing_parts = image_parts;
+                            trailing_parts
+                                .extend(user_texts.into_iter().map(|text| json!({ "text": text })));
+                            if user_after_tool && !trailing_parts.is_empty() {
+                                turns.push(json!({ "role": "user", "parts": trailing_parts }));
                             }
                             turns
                         }
@@ -664,6 +698,7 @@ fn strip_model_version(name: &str) -> &str {
 mod tests {
     use super::*;
     use crate::function::{ImageAttachment, ToolCall, ToolResult};
+    use crate::supervisor::notification::MID_TURN_REPLY_RULE;
 
     #[test]
     fn gemini_empty_tool_results_emits_no_messages() {
@@ -718,6 +753,10 @@ mod tests {
     }
 
     fn gemini_body_for(tool_results: Vec<ToolResult>) -> Value {
+        gemini_body_with(&Model::new("vertexai", "gemini-test"), tool_results)
+    }
+
+    fn gemini_body_with(model: &Model, tool_results: Vec<ToolResult>) -> Value {
         let data = ChatCompletionsData {
             messages: vec![
                 Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
@@ -739,7 +778,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
         };
-        gemini_build_chat_completions_body(data, &Model::new("vertexai", "gemini-test")).unwrap()
+        gemini_build_chat_completions_body(data, model).unwrap()
     }
 
     fn fs_read_result(id: &str) -> ToolResult {
@@ -809,6 +848,7 @@ mod tests {
         result.user_messages = vec!["see [Image #1]".into()];
         result.user_images = vec!["/tmp/shot.png".into()];
         result.user_message_images = vec![vec!["/tmp/shot.png".into()]];
+        let user_text = result.user_turn_text().unwrap();
 
         let body = gemini_body_for(vec![result]);
 
@@ -826,10 +866,113 @@ mod tests {
                     { "inline_data": { "mime_type": "image/png", "data": "dG9vbA==" } },
                     { "text": "Image #1 from the user's message sent mid-turn" },
                     { "inline_data": { "mime_type": "image/png", "data": "aGVsbG8=" } },
+                    { "text": user_text },
                 ],
             }),
             "body: {body}"
         );
+    }
+
+    #[test]
+    fn gemini_sends_user_turn_text_in_its_own_turn_without_images() {
+        let mut result = fs_read_result("call_A");
+        result.user_messages = vec!["hi".into()];
+        let user_text = result.user_turn_text().unwrap();
+
+        let body = gemini_body_for(vec![fs_read_result("call_B"), result]);
+
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 4, "body: {body}");
+        assert_eq!(
+            contents[2]["parts"],
+            json!([function_response_json(), function_response_json()]),
+            "body: {body}"
+        );
+        assert_eq!(
+            contents[3],
+            json!({ "role": "user", "parts": [{ "text": user_text }] }),
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn gemini_carries_an_earlier_rounds_user_text_as_a_record_before_the_last() {
+        let mut earlier = fs_read_result("call_A");
+        earlier.user_messages = vec!["earlier-line".into()];
+        let mut later = fs_read_result("call_B");
+        later.user_messages = vec!["later-line".into()];
+        let record = earlier.user_turn_record().unwrap();
+        let reply_now = later.user_turn_text().unwrap();
+
+        let body = gemini_body_for(vec![earlier, later]);
+
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 4, "body: {body}");
+        assert_eq!(
+            contents[3],
+            json!({ "role": "user", "parts": [{ "text": record }, { "text": reply_now }] }),
+            "body: {body}"
+        );
+        assert!(record.contains("earlier-line") && !record.contains("Reply to"));
+        assert!(reply_now.contains("later-line") && reply_now.contains("Reply to it"));
+    }
+
+    #[test]
+    fn gemini_gives_the_reply_instruction_to_the_newest_result_with_messages() {
+        let mut with_message = fs_read_result("call_A");
+        with_message.user_messages = vec!["hi".into()];
+
+        let body = gemini_body_for(vec![with_message, fs_read_result("call_B")]);
+
+        let parts = body["contents"][3]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1, "body: {body}");
+        assert!(
+            parts[0]["text"].as_str().unwrap().contains(MID_TURN_REPLY_RULE),
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn gemini_sends_no_trailing_turn_to_a_model_that_refuses_it() {
+        for model in [
+            Model::new("vertexai", "mistral-large"),
+            Model::refusing_user_after_tool("vertexai", "gemini-test"),
+        ] {
+            let mut result = fs_read_result("call_A").with_attachments(vec![ImageAttachment {
+                source: "/tmp/shot.png".into(),
+                mime_type: "image/png".into(),
+                data: "aGVsbG8=".into(),
+            }]);
+            result.user_messages = vec!["hi".into()];
+
+            let body = gemini_body_with(&model, vec![result, fs_read_result("call_B")]);
+
+            let contents = body["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 3, "body: {body}");
+            let mut noted = function_response_json();
+            noted["functionResponse"]["response"]["note"] =
+                json!("[1 image(s) from this tool result could not be sent to this model.]");
+            assert_eq!(
+                contents[2]["parts"],
+                json!([noted, function_response_json()]),
+                "body: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_notes_no_dropped_images_for_a_model_that_accepts_the_trailing_turn() {
+        let result = fs_read_result("call_A").with_attachments(vec![ImageAttachment {
+            source: "/tmp/shot.png".into(),
+            mime_type: "image/png".into(),
+            data: "aGVsbG8=".into(),
+        }]);
+
+        let body = gemini_body_for(vec![result]);
+
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 4, "body: {body}");
+        assert_eq!(contents[2]["parts"], json!([function_response_json()]), "body: {body}");
     }
 
     #[test]

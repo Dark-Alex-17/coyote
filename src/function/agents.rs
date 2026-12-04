@@ -15,7 +15,9 @@ use crate::events::{AgentOutcome, Event, Origin};
 use crate::hooks::{self, HookEvent, ResolvedHook};
 use crate::mcp::is_auth_required_error;
 use crate::supervisor::mailbox::{Envelope, EnvelopePayload, Inbox, PeerRegistry, graph_agent_id};
-use crate::supervisor::notification::{SystemNotification, agent_notification};
+use crate::supervisor::notification::{
+    MID_TURN_REPLY_RULE, SystemNotification, agent_notification,
+};
 use crate::supervisor::{AgentExitStatus, AgentHandle, AgentResult, Supervisor, TaskKind};
 use crate::utils::fs::{refuse_symlinked_dir, write_private_atomic};
 use crate::utils::process::ProcessStamp;
@@ -3004,7 +3006,7 @@ async fn handle_collect(ctx: &mut RequestContext, args: &Value) -> Result<Value>
             "status": "user_message",
             "id": id,
             "session_id": session_id,
-            "message": format!("agent__collect stopped waiting because the user sent a message (in system_notifications); agent '{id}' is still running in the background. Answer the user, then collect it again later."),
+            "message": format!("agent__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Agent '{id}' is still running in the background: after your reply, call agent__collect on it again in the same response."),
         })
     };
 
@@ -3293,7 +3295,7 @@ async fn handle_wait(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
                 "ready": [],
                 "running": running,
                 "unknown": unknown,
-                "message": "The wait stopped because the user sent a message (in system_notifications); the watched agents are still running in the background. Answer the user, then wait again later.",
+                "message": format!("agent__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched agents are still running in the background: after your reply, wait again in the same response."),
             });
         }
 
@@ -18318,6 +18320,12 @@ mod tests {
                 .unwrap();
             assert_eq!(result["status"], "user_message");
             assert_eq!(result["running"], json!(["slow"]));
+            assert!(
+                result["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(MID_TURN_REPLY_RULE)
+            );
 
             let result = time::timeout(
                 Duration::from_secs(2),
@@ -18332,6 +18340,12 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("still running")
+            );
+            assert!(
+                result["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(MID_TURN_REPLY_RULE)
             );
 
             {

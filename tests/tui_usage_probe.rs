@@ -1691,7 +1691,7 @@ mod wait_race {
     /// The job finishes, a line is sent while the model is still deciding
     /// to wait, and then the model calls `job__wait`: the wait reports the
     /// job ready rather than `user_message`, and the same request carries
-    /// the line, sent once.
+    /// the line twice: the notification copy and the user turn.
     #[test]
     fn a_wait_on_a_finished_job_reports_it_ready_with_a_line_waiting() {
         let dir = fresh_config_dir("wait-race-ready");
@@ -1743,8 +1743,21 @@ mod wait_race {
         );
         assert_eq!(
             after_wait.matches("sent with it r8k").count(),
-            1,
-            "the line did not reach the model once with the result: {after_wait}"
+            MID_TURN_COPIES,
+            "the line did not reach the model as the result's notification copy plus the \
+             user turn after it: {after_wait}"
+        );
+        let rows = messages(after_wait);
+        let drained = rows
+            .iter()
+            .rposition(|r| r.0 == "tool" && r.1.contains("sent with it r8k"));
+        let next = drained.and_then(|at| rows.get(at + 1));
+        assert!(
+            next.is_some_and(|r| r.0 == "user"
+                && r.1.contains("[The user sent you")
+                && r.1.contains("sent with it r8k")),
+            "the message after the drained tool result is not a mid-turn user turn carrying the line \
+             (got {next:?}): {after_wait}"
         );
         quit_clearing_any_draft(&mut pty);
     }
@@ -1798,38 +1811,6 @@ mod session_undo_and_rename {
     use super::common::fake_llm::{FakeLlm, Reply};
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
-
-    /// The messages of a request body, as (role, text, tool_call ids,
-    /// tool_call_id) rows.
-    fn messages(body: &str) -> Vec<(String, String, Vec<String>, Option<String>)> {
-        let json: serde_json::Value = serde_json::from_str(body).expect("a JSON request body");
-        json["messages"]
-            .as_array()
-            .expect("a messages array")
-            .iter()
-            .map(|m| {
-                let text = match &m["content"] {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let calls = m["tool_calls"]
-                    .as_array()
-                    .map(|calls| {
-                        calls
-                            .iter()
-                            .filter_map(|c| c["id"].as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (
-                    m["role"].as_str().unwrap_or_default().to_string(),
-                    text,
-                    calls,
-                    m["tool_call_id"].as_str().map(str::to_string),
-                )
-            })
-            .collect()
-    }
 
     /// After a tool turn that took a line mid-turn, one `.undo` puts the line
     /// back in the composer; sending it again goes to the model once, as a
@@ -2670,7 +2651,7 @@ mod chart_hint_shape {
         }\n";
 
     /// Every message of a request as (role, content text).
-    fn messages(body: &str) -> Vec<(String, String)> {
+    fn role_texts(body: &str) -> Vec<(String, String)> {
         let json: serde_json::Value = serde_json::from_str(body).unwrap();
         json["messages"]
             .as_array()
@@ -2689,7 +2670,7 @@ mod chart_hint_shape {
     /// The one hint line of a request: asserts it is present once, only in
     /// the system message, and hands it back.
     fn the_hint(body: &str) -> String {
-        let lines: Vec<(String, String)> = messages(body)
+        let lines: Vec<(String, String)> = role_texts(body)
             .into_iter()
             .flat_map(|(role, text)| {
                 text.lines()
@@ -2779,7 +2760,7 @@ mod chart_hint_shape {
         let bodies = fake.bodies();
         assert_eq!(bodies.len(), 1, "{bodies:#?}");
         the_hint(&bodies[0]);
-        let system: Vec<String> = messages(&bodies[0])
+        let system: Vec<String> = role_texts(&bodies[0])
             .into_iter()
             .filter(|(role, _)| role == "system")
             .map(|(_, text)| text)
@@ -3528,7 +3509,7 @@ mod chart_hint_never_stored {
 
     const CONFIG: &str = "ui: tui\ntui_chart_hint: true\n";
 
-    fn messages(body: &str) -> Vec<(String, String)> {
+    fn role_texts(body: &str) -> Vec<(String, String)> {
         let json: serde_json::Value = serde_json::from_str(body).unwrap();
         json["messages"]
             .as_array()
@@ -3607,7 +3588,7 @@ mod chart_hint_never_stored {
         assert_eq!(bodies.len(), 3, "{bodies:#?}");
         for (n, body) in bodies.iter().enumerate() {
             assert_eq!(hint_count(body), 1, "request {n} hint count:\n{body}");
-            let systems: Vec<_> = messages(body)
+            let systems: Vec<_> = role_texts(body)
                 .into_iter()
                 .filter(|(role, _)| role == "system")
                 .collect();

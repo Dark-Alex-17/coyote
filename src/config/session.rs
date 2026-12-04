@@ -3239,6 +3239,48 @@ last_run:
         assert_eq!(calls.tool_results[0].output, json!({"output": "ok"}));
     }
 
+    /// The serializers send a result's mid-turn messages again as a user
+    /// turn after its round, so an undone message must leave none behind.
+    #[test]
+    fn undoing_a_mid_turn_message_leaves_no_user_turn_text() {
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![
+                    round("list", json!("files")),
+                    round_with(
+                        "read",
+                        json!({
+                            "output": "ok",
+                            "system_notifications": [mid_turn("stop there")],
+                            "notification_instruction": "read it",
+                        }),
+                        &["stop there"],
+                    ),
+                ],
+                String::new(),
+            )),
+        ));
+        session
+            .messages
+            .push(text(MessageRole::Assistant, "stopped"));
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("stop there"));
+        let MessageContent::ToolCalls(calls) = &session.messages[1].content else {
+            panic!("{:?}", session.messages);
+        };
+        assert!(
+            calls
+                .tool_results
+                .iter()
+                .all(|result| result.user_turn_text().is_none()),
+            "{:?}",
+            calls.tool_results
+        );
+    }
+
     /// The images a mid-turn line brought go with it; the tool's own
     /// image stays on the result.
     #[test]

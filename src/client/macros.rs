@@ -51,26 +51,45 @@ macro_rules! register_client {
 
                 pub fn list_models(local_config: &$config) -> Vec<Model> {
                     let client_name = Self::name(local_config);
-                    let find_catalog = || $crate::client::ALL_PROVIDER_MODELS.iter().find(|v| {
-                        v.provider == $name ||
-                            ($name == OpenAICompatibleClient::NAME
-                                && local_config.name.as_ref().map(|name| name.starts_with(&v.provider)).unwrap_or_default())
-                    });
+                    let provider = Self::provider(local_config);
+                    let find_catalog = || Self::find_catalog(local_config);
                     if local_config.models.is_empty() {
                         match find_catalog() {
-                            Some(v) => Model::from_config(client_name, &v.models),
+                            Some(v) => Model::from_provider_config(client_name, provider, &v.models),
                             None => vec![],
                         }
                     } else if local_config.extend_models {
                         match find_catalog() {
-                            Some(v) => Model::from_config(
+                            Some(v) => Model::from_provider_config(
                                 client_name,
+                                provider,
                                 &$crate::client::catalog::extend_catalog_models(&v.models, &local_config.models),
                             ),
-                            None => Model::from_config(client_name, &local_config.models),
+                            None => Model::from_provider_config(client_name, provider, &local_config.models),
                         }
                     } else {
-                        Model::from_config(client_name, &local_config.models)
+                        Model::from_provider_config(client_name, provider, &local_config.models)
+                    }
+                }
+
+                fn find_catalog(local_config: &$config) -> Option<&'static $crate::client::ProviderModels> {
+                    $crate::client::ALL_PROVIDER_MODELS.iter().find(|v| {
+                        v.provider == $name ||
+                            ($name == OpenAICompatibleClient::NAME
+                                && local_config.name.as_ref().map(|name| name.starts_with(&v.provider)).unwrap_or_default())
+                    })
+                }
+
+                /// The provider the catalog resolves this client to: the client
+                /// type, or for openai-compatible the provider its name starts
+                /// with, falling back to the client name.
+                pub fn provider(local_config: &$config) -> &str {
+                    if $name == OpenAICompatibleClient::NAME {
+                        Self::find_catalog(local_config)
+                            .map(|v| v.provider.as_str())
+                            .unwrap_or_else(|| Self::name(local_config))
+                    } else {
+                        $name
                     }
                 }
 
@@ -121,6 +140,13 @@ macro_rules! register_client {
                     .collect()
             });
             names.iter().collect()
+        }
+
+        pub fn client_provider<'a>(config: &'a $crate::config::AppConfig, client_name: &str) -> Option<&'a str> {
+            config.clients.iter().find_map(|v| match v {
+                $(ClientConfig::$config(c) if $client::name(c) == client_name => Some($client::provider(c)),)+
+                _ => None,
+            })
         }
 
         static ALL_MODELS: std::sync::OnceLock<Vec<$crate::client::Model>> = std::sync::OnceLock::new();

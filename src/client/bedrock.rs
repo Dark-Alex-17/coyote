@@ -400,6 +400,11 @@ fn build_chat_completions_body(
     let system_message = extract_system_message(&mut messages);
 
     let mut network_image_urls = vec![];
+    // Claude on Converse accepts text blocks after the toolResult blocks of
+    // the same user message, and a separate user message would break
+    // Converse's role alternation. Other Converse models reject text mixed
+    // with tool results, so they rely on the copy in the tool output.
+    let user_after_tool = is_anthropic_model(model) && model.accepts_user_after_tool();
 
     let messages_len = messages.len();
     let messages: Vec<Value> = messages
@@ -459,6 +464,7 @@ fn build_chat_completions_body(
                     sequence,
                     round_starts,
                 }) => {
+                    let user_text_block = |text: String| json!({ "text": text });
                     if !sequence {
                         let mut assistant_parts = vec![];
                         let mut user_parts = vec![];
@@ -496,6 +502,14 @@ fn build_chat_completions_body(
                                 }
                             }));
                         }
+                        if user_after_tool {
+                            user_parts.extend(
+                                tool_results
+                                    .iter()
+                                    .filter_map(ToolResult::user_turn_text)
+                                    .map(user_text_block),
+                            );
+                        }
                         // Empty tool_results (reachable via deserialized sessions) must not emit an empty pair.
                         if assistant_parts.is_empty() {
                             vec![]
@@ -519,6 +533,7 @@ fn build_chat_completions_body(
                         let mut messages = vec![];
                         let mut assistant_parts: Vec<Value> = vec![];
                         let mut user_parts: Vec<Value> = vec![];
+                        let mut pending_user_text: Vec<String> = vec![];
                         let mut chunk_ids: HashSet<&str> = HashSet::new();
                         for (index, tool_result) in tool_results.iter().enumerate() {
                             let id_collision = tool_result
@@ -534,6 +549,7 @@ fn build_chat_completions_body(
                                 messages.push(
                                     json!({ "role": "assistant", "content": assistant_parts }),
                                 );
+                                user_parts.extend(pending_user_text.drain(..).map(user_text_block));
                                 messages.push(json!({ "role": "user", "content": user_parts }));
                                 assistant_parts = vec![];
                                 user_parts = vec![];
@@ -574,10 +590,14 @@ fn build_chat_completions_body(
                                     "content": bedrock_tool_result_blocks(tool_result)
                                 }
                             }));
+                            if user_after_tool {
+                                pending_user_text.extend(tool_result.user_turn_text());
+                            }
                         }
                         if !assistant_parts.is_empty() {
                             messages
                                 .push(json!({ "role": "assistant", "content": assistant_parts }));
+                            user_parts.extend(pending_user_text.drain(..).map(user_text_block));
                             messages.push(json!({ "role": "user", "content": user_parts }));
                         }
                         messages
@@ -659,7 +679,9 @@ fn build_chat_completions_body(
 }
 
 /// Converse rejects cachePoint blocks for models that don't support them
-/// (e.g. openai.gpt-*), so caching is only applied to Anthropic models.
+/// (e.g. openai.gpt-*), and text blocks mixed with toolResult blocks for
+/// non-Claude models, so both cache points and the user's mid-turn text are
+/// only sent to Anthropic models.
 fn is_anthropic_model(model: &Model) -> bool {
     let name = model.real_name();
     name.contains("anthropic.") || name.contains("claude")
@@ -1030,6 +1052,25 @@ mod tests {
     }
 
     fn build_body_with(tool_results: Vec<ToolResult>, text: &str, sequence: bool) -> Value {
+        build_body_for(&Model::new("bedrock", "test"), tool_results, text, sequence, vec![], false)
+    }
+
+    fn build_body(tool_results: Vec<ToolResult>) -> Value {
+        build_body_with(tool_results, "", true)
+    }
+
+    fn build_body_rounds(tool_results: Vec<ToolResult>, round_starts: Vec<usize>) -> Value {
+        build_body_for(&Model::new("bedrock", "test"), tool_results, "", true, round_starts, false)
+    }
+
+    fn build_body_for(
+        model: &Model,
+        tool_results: Vec<ToolResult>,
+        text: &str,
+        sequence: bool,
+        round_starts: Vec<usize>,
+        prompt_cache: bool,
+    ) -> Value {
         let data = ChatCompletionsData {
             messages: vec![
                 Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
@@ -1039,35 +1080,6 @@ mod tests {
                         tool_results,
                         text: text.to_string(),
                         sequence,
-                        round_starts: vec![],
-                    }),
-                ),
-            ],
-            temperature: None,
-            top_p: None,
-            reasoning_effort: None,
-            functions: None,
-            stream: false,
-            prompt_cache_ttl: None,
-            structured_output: None,
-        };
-        build_chat_completions_body(data, &Model::new("bedrock", "test"), false).unwrap()
-    }
-
-    fn build_body(tool_results: Vec<ToolResult>) -> Value {
-        build_body_with(tool_results, "", true)
-    }
-
-    fn build_body_rounds(tool_results: Vec<ToolResult>, round_starts: Vec<usize>) -> Value {
-        let data = ChatCompletionsData {
-            messages: vec![
-                Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
-                Message::new(
-                    MessageRole::Assistant,
-                    MessageContent::ToolCalls(MessageContentToolCalls {
-                        tool_results,
-                        text: String::new(),
-                        sequence: true,
                         round_starts,
                     }),
                 ),
@@ -1080,7 +1092,8 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
         };
-        build_chat_completions_body(data, &Model::new("bedrock", "test"), false).unwrap()
+        build_chat_completions_body(data, model, prompt_cache)
+            .unwrap()
     }
 
     fn tool_result_content_block(output: Value) -> Value {
@@ -1827,5 +1840,90 @@ mod tests {
             body.to_string(),
             r#"{"inferenceConfig":{},"messages":[{"role":"user","content":[{"text":"hello"}]}]}"#
         );
+    }
+
+    fn user_message_result(id: &str, message: &str) -> ToolResult {
+        let mut result = sequence_tool_result(id, None);
+        result.user_messages = vec![message.into()];
+        result
+    }
+
+    fn block_kinds(message: &Value) -> Vec<&str> {
+        message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| {
+                block
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .next()
+                    .unwrap()
+                    .as_str()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_model_gets_user_turn_text_before_the_cache_point() {
+        let last = user_message_result("tool_B", "hi");
+        let expected = last.user_turn_text().unwrap();
+        let body = build_body_for(
+            &Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            vec![sequence_tool_result("tool_A", None), last],
+            "",
+            false,
+            vec![],
+            true,
+        );
+
+        let user = &body["messages"][2];
+        assert_eq!(
+            block_kinds(user),
+            ["toolResult", "toolResult", "text", "cachePoint"],
+            "body: {body}"
+        );
+        assert_eq!(user["content"][2]["text"], expected);
+    }
+
+    #[test]
+    fn non_anthropic_or_flagged_model_gets_no_user_turn_text() {
+        for model in [
+            Model::new("bedrock", "amazon.nova-pro-v1:0"),
+            Model::refusing_user_after_tool("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+        ] {
+            let body = build_body_for(
+                &model,
+                vec![user_message_result("tool_A", "hi")],
+                "",
+                false,
+                vec![],
+                false,
+            );
+
+            assert_eq!(block_kinds(&body["messages"][2]), ["toolResult"], "body: {body}");
+        }
+    }
+
+    #[test]
+    fn sequence_puts_user_turn_text_in_its_own_round_only() {
+        let body = build_body_for(
+            &Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            vec![
+                user_message_result("tool_A", "hi"),
+                sequence_tool_result("tool_B", None),
+                sequence_tool_result("tool_C", None),
+            ],
+            "",
+            true,
+            vec![2],
+            false,
+        );
+
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5, "body: {body}");
+        assert_eq!(block_kinds(&messages[2]), ["toolResult", "toolResult", "text"]);
+        assert_eq!(block_kinds(&messages[4]), ["toolResult"]);
     }
 }

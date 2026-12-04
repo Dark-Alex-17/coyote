@@ -611,6 +611,7 @@ pub(crate) fn overlay_hand_owned(hand: ModelData, api: ModelData) -> ModelData {
             .or(api.default_reasoning_effort),
         no_stream: hand.no_stream || api.no_stream,
         no_system_message: hand.no_system_message || api.no_system_message,
+        no_user_after_tool: hand.no_user_after_tool || api.no_user_after_tool,
         system_prompt_prefix: hand.system_prompt_prefix.or(api.system_prompt_prefix),
         max_tokens_per_chunk: hand.max_tokens_per_chunk.or(api.max_tokens_per_chunk),
         default_chunk_size: hand.default_chunk_size.or(api.default_chunk_size),
@@ -969,6 +970,7 @@ mod tests {
             "reasoning_levels",
             "no_stream",
             "no_system_message",
+            "no_user_after_tool",
         ];
         let raw: serde_yaml::Value = serde_yaml::from_str(QUIRKS_YAML).unwrap();
         for provider in raw.as_sequence().unwrap() {
