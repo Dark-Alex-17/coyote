@@ -1865,6 +1865,143 @@ mod tests {
         }
     }
 
+    /// A key sent twice reads as its first occurrence, in the card and in its sub-maps,
+    /// and a nil first occurrence hides a later value rather than falling through to it.
+    #[test]
+    fn a_repeated_card_key_reads_as_its_first_occurrence_even_when_that_is_nil() {
+        let value = Value::Map(vec![
+            (Value::from("v"), Value::from(1u64)),
+            (Value::from("objective"), Value::from("first")),
+            (Value::from("objective"), Value::from("second")),
+            (Value::from("display_name"), Value::Nil),
+            (Value::from("display_name"), Value::from("hidden")),
+            (Value::from("about"), Value::Nil),
+            (Value::from("about"), Value::from("hidden")),
+            (
+                Value::from("state"),
+                Value::Map(vec![
+                    (Value::from("code"), Value::from(STATE_IDLE)),
+                    (Value::from("code"), Value::from(STATE_WORKING)),
+                    (Value::from("since_secs"), Value::Nil),
+                    (Value::from("since_secs"), Value::from(9u64)),
+                ]),
+            ),
+            (Value::from("state"), Value::from("not a map")),
+            (
+                Value::from("todo"),
+                Value::Map(vec![
+                    (Value::from("done"), Value::from(1u64)),
+                    (Value::from("done"), Value::from(2u64)),
+                    (Value::from("total"), Value::from(3u64)),
+                ]),
+            ),
+            (Value::from("caps"), Value::Nil),
+            (
+                Value::from("caps"),
+                Value::Array(vec![Value::from("fetch")]),
+            ),
+            (Value::from("served_at_secs"), Value::from(5u64)),
+            (Value::from("served_at_secs"), Value::from("late")),
+        ]);
+        let card = StatusCard::from_value(&value).unwrap();
+        assert_eq!(card.objective.as_deref(), Some("first"));
+        assert_eq!(card.display_name, None);
+        assert_eq!(card.about, None);
+        assert_eq!(card.state.code, STATE_IDLE);
+        assert_eq!(card.state.since_secs, None);
+        assert_eq!(card.todo.map(|todo| todo.done), Some(1));
+        assert!(card.caps.is_empty(), "{:?}", card.caps);
+        assert_eq!(card.served_at_secs, 5);
+
+        let hidden_required = Value::Map(vec![
+            (Value::from("v"), Value::Nil),
+            (Value::from("v"), Value::from(1u64)),
+        ]);
+        assert_eq!(
+            StatusCard::from_value(&hidden_required),
+            Err(malformed("`v` is missing"))
+        );
+    }
+
+    /// A card string is a msgpack `str` holding UTF-8 and nothing else: `bin`, or a `str`
+    /// whose bytes are not UTF-8, is not a string to a required-type key.
+    #[test]
+    fn card_text_is_a_utf8_str_only() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        for wrong in [
+            Value::Binary(b"objective".to_vec()),
+            non_utf8_str(&[0xff, b'o', b'k']),
+        ] {
+            assert_eq!(
+                StatusCard::from_value(&card_with("objective", wrong.clone())),
+                Err(malformed("`objective` is not a string")),
+                "{wrong:?}"
+            );
+            let repo = Value::Map(vec![(Value::from("name"), wrong.clone())]);
+            assert_eq!(
+                StatusCard::from_value(&card_with("repo", repo)),
+                Err(malformed("`name` is not a string")),
+                "{wrong:?}"
+            );
+            let card = StatusCard::from_value(&card_with("session", wrong.clone())).unwrap();
+            assert_eq!(card.session, None, "{wrong:?}");
+        }
+    }
+
+    /// Only string keys name a field; an integer key is skipped whatever it holds.
+    #[test]
+    fn integer_card_keys_name_nothing() {
+        let value = Value::Map(vec![
+            (Value::from(0u64), Value::from("objective")),
+            (Value::from("v"), Value::from(1u64)),
+            (
+                Value::from("state"),
+                Value::Map(vec![
+                    (Value::from(1u64), Value::from(STATE_WORKING)),
+                    (Value::from("code"), Value::from(STATE_IDLE)),
+                ]),
+            ),
+            (Value::from(2u64), Value::from(5u64)),
+        ]);
+        assert_eq!(
+            StatusCard::from_value(&value),
+            Err(malformed("`served_at_secs` is missing"))
+        );
+        let Value::Map(mut entries) = value else {
+            unreachable!("the fixture is a map");
+        };
+        entries.push((Value::from("served_at_secs"), Value::from(5u64)));
+        let card = StatusCard::from_value(&Value::Map(entries)).unwrap();
+        assert_eq!(card.objective, None);
+        assert_eq!(card.state.code, STATE_IDLE);
+    }
+
+    /// A count is an unsigned integer: a negative one or a float is malformed, and one
+    /// past `u32::MAX` saturates. `v` is read the same way.
+    #[test]
+    fn card_numbers_are_unsigned_integers_and_todo_counts_saturate() {
+        for wrong in [Value::from(-1i64), Value::F64(1.0), Value::from("1")] {
+            assert_eq!(
+                StatusCard::from_value(&with_version(
+                    &build_card(None, None, None, None, None, &[], now()),
+                    wrong.clone()
+                )),
+                Err(malformed("`v` is not a non-negative integer")),
+                "{wrong:?}"
+            );
+        }
+        let card = StatusCard::from_value(&card_with(
+            "todo",
+            todo_map(Value::from(u64::from(u32::MAX) + 1), Value::from(0u64)),
+        ))
+        .unwrap();
+        assert_eq!(
+            card.todo.map(|todo| (todo.done, todo.total)),
+            Some((u32::MAX, 0))
+        );
+    }
+
     /// A `v: 1` reader that did not know `about` and `caps` would have ignored them, so a
     /// malformed one may not refuse the card now; the rest reads as if they were absent.
     #[test]

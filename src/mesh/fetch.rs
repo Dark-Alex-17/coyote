@@ -4073,6 +4073,244 @@ mod tests {
         }
     }
 
+    fn versioned_body(extra: Vec<(Value, Value)>) -> Value {
+        let mut entries = vec![(Value::from("v"), Value::from(PEER_WIRE_VERSION))];
+        entries.extend(extra);
+        Value::Map(entries)
+    }
+
+    /// A `/fetch` request reads each key's first occurrence, a nil first occurrence
+    /// hides the rest, and only a string key names a field.
+    #[test]
+    fn a_fetch_request_reads_first_occurrences_and_string_keys_only() {
+        let path =
+            |entries: Vec<(Value, Value)>| decode_fetch(&versioned_body(entries)).map(|f| f.path);
+        assert_eq!(
+            path(vec![
+                (Value::from("path"), Value::from("docs/a.md")),
+                (Value::from("path"), Value::from("docs/b.md")),
+            ]),
+            Ok("docs/a.md".to_string())
+        );
+        for entries in [
+            vec![
+                (Value::from("path"), Value::Nil),
+                (Value::from("path"), Value::from("docs/b.md")),
+            ],
+            vec![(Value::from(0u64), Value::from("docs/a.md"))],
+        ] {
+            assert_eq!(path(entries), Err("path is missing or not text"));
+        }
+        for version in [
+            vec![Value::from(2u64), Value::from(1u64)],
+            vec![Value::Nil, Value::from(1u64)],
+            vec![Value::F64(1.0)],
+            vec![Value::from(-1i64)],
+        ] {
+            let mut entries: Vec<(Value, Value)> =
+                version.into_iter().map(|v| (Value::from("v"), v)).collect();
+            entries.push((Value::from("path"), Value::from("docs/a.md")));
+            assert_eq!(
+                decode_fetch(&Value::Map(entries)).map(|f| f.path),
+                Err("v is missing or not the supported version")
+            );
+        }
+        let first_version = Value::Map(vec![
+            (Value::from("v"), Value::from(1u64)),
+            (Value::from("v"), Value::from(2u64)),
+            (Value::from("path"), Value::from("docs/a.md")),
+        ]);
+        assert_eq!(
+            decode_fetch(&first_version).map(|f| f.path),
+            Ok("docs/a.md".to_string())
+        );
+    }
+
+    /// Text on the fetch routes is a UTF-8 `str` only: `bin`, or a `str` whose bytes are
+    /// not UTF-8, is not text.
+    #[test]
+    fn fetch_text_is_a_utf8_str_only() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        for wrong in [
+            Value::Binary(b"docs/a.md".to_vec()),
+            non_utf8_str(&[0xff, b'a']),
+        ] {
+            assert_eq!(
+                decode_fetch(&versioned_body(vec![(Value::from("path"), wrong.clone())]))
+                    .map(|f| f.path),
+                Err("path is missing or not text"),
+                "{wrong:?}"
+            );
+            assert_eq!(
+                decode_list(&versioned_body(vec![(
+                    Value::from("prefix"),
+                    wrong.clone()
+                )]))
+                .map(|l| l.prefix),
+                Err("prefix is not text"),
+                "{wrong:?}"
+            );
+            assert_eq!(
+                decode_list(&versioned_body(vec![(
+                    Value::from("cursor"),
+                    wrong.clone()
+                )]))
+                .map(|l| l.cursor),
+                Err("cursor is not text or is too long"),
+                "{wrong:?}"
+            );
+            let reply = status_reply("ok", vec![]);
+            let Value::Map(mut entries) = reply else {
+                unreachable!("a status reply is a map");
+            };
+            entries[1].1 = wrong.clone();
+            assert!(
+                matches!(
+                    read_fetch_reply(&Value::Map(entries)),
+                    Err(FetchError::Malformed("status"))
+                ),
+                "{wrong:?}"
+            );
+        }
+        let list = decode_list(&versioned_body(vec![
+            (Value::from("prefix"), Value::Nil),
+            (Value::from("prefix"), Value::from("docs/")),
+            (Value::from("cursor"), Value::from("c1")),
+            (Value::from("cursor"), Value::from("c2")),
+        ]))
+        .unwrap();
+        assert_eq!((list.prefix, list.cursor), (None, Some("c1".to_string())));
+    }
+
+    /// `if_sha256` is a `bin` of exactly 32 bytes; a nil reads as absent, and a `str`
+    /// or a `bin` of another length is refused with the one error.
+    #[test]
+    fn a_fetch_if_sha256_is_a_32_byte_bin_or_refused() {
+        let if_sha256 = |value: Value| {
+            decode_fetch(&versioned_body(vec![
+                (Value::from("path"), Value::from("docs/a.md")),
+                (Value::from("if_sha256"), value),
+            ]))
+            .map(|f| f.if_sha256)
+        };
+        assert_eq!(if_sha256(Value::Binary(vec![3; 32])), Ok(Some([3; 32])));
+        assert_eq!(if_sha256(Value::Nil), Ok(None));
+        for wrong in [
+            Value::Binary(vec![3; 31]),
+            Value::Binary(vec![3; 33]),
+            Value::from("3".repeat(32)),
+            Value::from(3u64),
+        ] {
+            assert_eq!(
+                if_sha256(wrong.clone()),
+                Err("if_sha256 is not a 32-byte hash"),
+                "{wrong:?}"
+            );
+        }
+    }
+
+    /// A listed entry and a fetch reply read `sha256` as a 32-byte `bin`, `bytes` as a
+    /// `bin`, and `mtime` as any finite number.
+    #[test]
+    fn listed_entries_and_fetch_replies_read_bins_and_numbers_strictly() {
+        let entry = |sha256: Value, mtime: Value| {
+            SharesPage::entry(&map(vec![
+                ("path", Value::from("docs/a.md")),
+                ("path", Value::from("docs/b.md")),
+                ("size", Value::from(1u64)),
+                ("sha256", sha256),
+                ("mtime", mtime),
+            ]))
+        };
+        assert_eq!(
+            entry(Value::Binary(vec![7; 32]), Value::from(4u64)),
+            Some(SharedEntry {
+                path: "docs/a.md".into(),
+                size: 1,
+                sha256: [7; 32],
+                mtime: 4.0,
+            })
+        );
+        for (sha256, mtime) in [
+            (Value::Binary(vec![7; 31]), Value::F64(1.0)),
+            (Value::from("7".repeat(32)), Value::F64(1.0)),
+            (Value::Binary(vec![7; 32]), Value::F64(f64::INFINITY)),
+            (Value::Binary(vec![7; 32]), Value::F64(f64::NAN)),
+        ] {
+            assert_eq!(
+                entry(sha256.clone(), mtime.clone()),
+                None,
+                "{sha256:?} {mtime:?}"
+            );
+        }
+
+        let bytes = b"hello".to_vec();
+        let ok = |bytes_value: Value, sha256: Value| {
+            read_fetch_reply(&status_reply(
+                "ok",
+                vec![
+                    ("bytes", bytes_value),
+                    ("size", Value::from(5u64)),
+                    ("sha256", sha256),
+                ],
+            ))
+        };
+        assert!(matches!(
+            ok(
+                Value::Binary(bytes.clone()),
+                Value::Binary(sha256_of(&bytes).to_vec())
+            ),
+            Ok(FetchReply::Ok { .. })
+        ));
+        assert!(matches!(
+            ok(
+                Value::from("hello"),
+                Value::Binary(sha256_of(&bytes).to_vec())
+            ),
+            Err(FetchError::Malformed("bytes"))
+        ));
+        assert!(matches!(
+            ok(
+                Value::Binary(bytes.clone()),
+                Value::Binary(sha256_of(&bytes)[..31].to_vec())
+            ),
+            Err(FetchError::Malformed("sha256"))
+        ));
+    }
+
+    /// The access decoders read through `versioned_map` and `field`: first occurrences
+    /// win, and `expires` is any number, an infinity included.
+    #[test]
+    fn access_responses_read_first_occurrences_and_any_number_as_expiry() {
+        use crate::mesh::access::{AccessOutcome, decode_access_response};
+
+        let granted = |extra: Vec<(&str, Value)>| {
+            let mut entries = vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("status", Value::from("granted")),
+            ];
+            entries.extend(extra);
+            decode_access_response(&map(entries), "a-1")
+        };
+        assert_eq!(
+            granted(vec![("expires", Value::F64(f64::INFINITY))]),
+            Ok(AccessOutcome::Granted {
+                expires: f64::INFINITY
+            })
+        );
+        assert_eq!(
+            granted(vec![
+                ("expires", Value::from(5u64)),
+                ("expires", Value::F64(9.0)),
+                ("id", Value::from("a-2")),
+                ("status", Value::from("pending")),
+            ]),
+            Ok(AccessOutcome::Granted { expires: 5.0 })
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_peers_listing_page_is_capped_and_its_unreadable_entries_are_skipped() {

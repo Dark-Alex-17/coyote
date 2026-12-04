@@ -8346,6 +8346,360 @@ mod tests {
         assert_eq!(decoded.retry_after, None);
     }
 
+    /// `retry_after` is an unsigned integer that fits in 32 bits: `u32::MAX` itself is
+    /// kept, a negative number or a float reads as none.
+    #[test]
+    fn a_retry_after_is_kept_up_to_u32_max_and_only_as_an_unsigned_integer() {
+        for (sent, read) in [
+            (Value::from(u64::from(u32::MAX)), Some(u32::MAX)),
+            (Value::from(0u64), Some(0)),
+            (Value::from(-1i64), None),
+            (Value::F64(30.0), None),
+            (Value::from("30"), None),
+        ] {
+            let body = body_entries(PeerKind::Reply, |entries| {
+                set_entry(entries, "in_reply_to", Value::from("q-1"));
+                set_entry(entries, "retry_after", sent.clone());
+            });
+            let decoded = from_request_body(&body).unwrap();
+            assert_eq!(decoded.retry_after, read, "{sent:?}");
+        }
+    }
+
+    /// A key sent twice reads as its first occurrence on both routes, and a nil first
+    /// occurrence reads as absent and hides the later value.
+    #[test]
+    fn a_repeated_body_key_reads_as_its_first_occurrence_even_when_that_is_nil() {
+        let body = body_entries(PeerKind::Message, |entries| {
+            entries.push((Value::from("content"), Value::from("second")));
+            entries.push((Value::from("kind"), Value::from("bulletin")));
+            entries.push((Value::from("title"), Value::Nil));
+            entries.push((Value::from("title"), Value::from("hidden")));
+            entries.push((Value::from("thread"), Value::Nil));
+            entries.push((Value::from("thread"), Value::from("t-1")));
+        });
+        let decoded = from_request_body(&round_trip(&body)).unwrap();
+        assert_eq!(decoded.content, "hi");
+        assert_eq!(decoded.kind, PeerKind::Message);
+        assert_eq!(decoded.title, None);
+        assert_eq!(decoded.thread, None);
+
+        let hidden_content = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "content", Value::Nil);
+            entries.push((Value::from("content"), Value::from("hidden")));
+        });
+        assert_eq!(
+            from_request_body(&hidden_content).map(|body| body.content),
+            Err("content is missing, not text or too long")
+        );
+        let hidden_ts = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "ts", Value::Nil);
+            entries.push((Value::from("ts"), Value::F64(5.0)));
+        });
+        assert_eq!(
+            from_request_body(&hidden_ts).map(|body| body.timestamp),
+            Ok(None)
+        );
+        let hidden_version = body_entries(PeerKind::Message, |entries| {
+            entries.insert(0, (Value::from("v"), Value::Nil));
+        });
+        assert_eq!(
+            from_request_body(&hidden_version).map(|body| body.content),
+            Err("v is missing or not the supported version")
+        );
+        let reply_retry = body_entries(PeerKind::Reply, |entries| {
+            set_entry(entries, "in_reply_to", Value::from("q-1"));
+            set_entry(entries, "retry_after", Value::from(30u64));
+            entries.push((Value::from("retry_after"), Value::from(60u64)));
+            set_entry(entries, "disposition", Value::from("refused"));
+            entries.push((Value::from("disposition"), Value::from("declined")));
+        });
+        let decoded = from_request_body(&reply_retry).unwrap();
+        assert_eq!(decoded.retry_after, Some(30));
+        assert_eq!(decoded.disposition, Some(Disposition::Refused));
+
+        let mut first_id = String::new();
+        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+            first_id = data
+                .iter()
+                .find(|(key, _)| key.as_str() == Some("id"))
+                .and_then(|(_, id)| id.as_str())
+                .unwrap()
+                .to_string();
+            data.push((Value::from("id"), Value::from("second-id")));
+            data.push((Value::from("kind"), Value::from("bulletin")));
+        })) else {
+            panic!("a peer message");
+        };
+        assert_eq!(peer.id, first_id);
+        assert_eq!(peer.kind, PeerKind::Message);
+        assert_eq!(
+            decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "id", Value::Nil);
+                data.push((Value::from("id"), Value::from("later-id")));
+            })),
+            PeerLxmf::Malformed("id is missing or blank")
+        );
+    }
+
+    /// Text on the message route is a `str` or a `bin`, read lossily: a `str` whose bytes
+    /// are not UTF-8 is kept with replacement characters, not refused.
+    #[test]
+    fn body_text_is_str_or_bin_read_lossily_including_a_str_that_is_not_utf8() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "content", non_utf8_str(&[0xff, b'h', b'i']));
+            set_entry(entries, "title", Value::Binary(vec![b't', 0xfe]));
+            set_entry(entries, "thread", Value::Binary(b"t-1".to_vec()));
+        });
+        let decoded = from_request_body(&body).unwrap();
+        assert_eq!(decoded.content, "\u{FFFD}hi");
+        assert_eq!(decoded.title.as_deref(), Some("t\u{FFFD}"));
+        assert_eq!(decoded.thread.as_deref(), Some("t-1"));
+
+        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+            set_entry(data, "id", Value::Binary(b"lx-1".to_vec()));
+            set_entry(data, "kind", Value::Binary(b"ask".to_vec()));
+        })) else {
+            panic!("a peer message");
+        };
+        assert_eq!(peer.id, "lx-1");
+        assert_eq!(peer.kind, PeerKind::Ask);
+        assert_eq!(
+            decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "id", non_utf8_str(&[0xff, b'a']));
+            })),
+            PeerLxmf::Malformed("id is too long or has characters outside the id alphabet"),
+            "a str that is not UTF-8 is read, not taken as missing"
+        );
+    }
+
+    /// `ts` is any finite number, integers included; an infinity reads as absent.
+    #[test]
+    fn ts_reads_any_finite_number_and_an_infinity_as_absent() {
+        for (sent, read) in [
+            (Value::from(-3i64), Some(-3.0)),
+            (Value::from(7u64), Some(7.0)),
+            (Value::F32(1.5), Some(1.5)),
+            (Value::F64(f64::INFINITY), None),
+            (Value::F64(f64::NEG_INFINITY), None),
+            (Value::Binary(b"1".to_vec()), None),
+        ] {
+            let body = body_entries(PeerKind::Message, |entries| {
+                set_entry(entries, "ts", sent.clone());
+            });
+            assert_eq!(
+                from_request_body(&body).map(|body| body.timestamp),
+                Ok(read),
+                "{sent:?}"
+            );
+        }
+    }
+
+    /// Only string keys name a field; an integer key is skipped whatever it holds.
+    #[test]
+    fn integer_body_keys_name_nothing() {
+        let body = body_entries(PeerKind::Message, |entries| {
+            entries.retain(|(key, _)| key.as_str() != Some("content"));
+            entries.push((Value::from(0u64), Value::from("hi")));
+        });
+        assert_eq!(
+            from_request_body(&body).map(|body| body.content),
+            Err("content is missing, not text or too long")
+        );
+        let body = body_entries(PeerKind::Message, |entries| {
+            entries.insert(0, (Value::from(1u64), Value::from("title")));
+        });
+        assert_eq!(from_request_body(&body).map(|body| body.title), Ok(None));
+    }
+
+    fn decoded_parts(parts: Vec<Value>) -> (Vec<RawPart>, u32) {
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "parts", Value::Array(parts));
+        });
+        let decoded = from_request_body(&body).unwrap();
+        (decoded.parts, decoded.dropped_parts)
+    }
+
+    fn file_part(edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> Value {
+        let mut entries = vec![
+            (Value::from("type"), Value::from("file")),
+            (Value::from("name"), Value::from("a.bin")),
+            (Value::from("size"), Value::from(5u64)),
+            (Value::from("sha256"), Value::Binary(vec![9; 32])),
+            (
+                Value::from("ref"),
+                Value::Map(vec![(Value::from("path"), Value::from("shared/a.bin"))]),
+            ),
+        ];
+        edit(&mut entries);
+        Value::Map(entries)
+    }
+
+    /// Inside a part a repeated key reads as its first occurrence, a nil first occurrence
+    /// hides the rest, and a `data` part alone keeps a nil as JSON null.
+    #[test]
+    fn a_part_reads_its_first_repeated_key_and_a_data_part_keeps_nil_as_null() {
+        use crate::mesh::test_support::non_utf8_str;
+
+        let (parts, dropped) = decoded_parts(vec![
+            Value::Map(vec![
+                (Value::from("type"), Value::from("text")),
+                (Value::from("type"), Value::from("sticker")),
+                (Value::from("text"), Value::from("first")),
+                (Value::from("text"), Value::from("second")),
+            ]),
+            Value::Map(vec![
+                (Value::from("type"), Value::from("data")),
+                (Value::from("data"), Value::Nil),
+                (Value::from("data"), Value::from(5u64)),
+            ]),
+            Value::Map(vec![
+                (Value::from("type"), Value::from("text")),
+                (Value::from("text"), Value::Nil),
+                (Value::from("text"), Value::from("hidden")),
+            ]),
+            Value::Map(vec![
+                (Value::from("type"), Value::Nil),
+                (Value::from("type"), Value::from("text")),
+                (Value::from("text"), Value::from("skipped")),
+            ]),
+            Value::Map(vec![
+                (Value::from(0u64), Value::from("text")),
+                (Value::from("text"), Value::from("no type")),
+            ]),
+        ]);
+        assert_eq!(
+            parts,
+            vec![
+                text_part("first"),
+                RawPart::Data {
+                    data: serde_json::Value::Null
+                },
+            ]
+        );
+        assert_eq!(dropped, 1, "only the text part whose text is nil counts");
+
+        let (parts, dropped) = decoded_parts(vec![Value::Map(vec![
+            (Value::from("type"), Value::Binary(b"text".to_vec())),
+            (Value::from("text"), non_utf8_str(&[0xff, b'x'])),
+        ])]);
+        assert_eq!((parts, dropped), (vec![text_part("\u{FFFD}x")], 0));
+    }
+
+    /// A file part's `sha256` is a `bin` of exactly 32 bytes; anything else drops the
+    /// part. Its `ref` map reads its first `path`, and a nil first `path` drops it.
+    #[test]
+    fn a_file_part_needs_a_32_byte_bin_digest_and_reads_its_ref_path_first_wins() {
+        let reference = |part: &RawPart| match part {
+            RawPart::File { reference, .. } => reference.clone(),
+            other => panic!("{other:?}"),
+        };
+        let (parts, dropped) = decoded_parts(vec![file_part(|_| {})]);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            parts.iter().map(reference).collect::<Vec<_>>(),
+            [Some("shared/a.bin".to_string())]
+        );
+
+        for wrong in [
+            Value::Binary(vec![9; 31]),
+            Value::Binary(vec![9; 33]),
+            Value::from("9".repeat(32)),
+            Value::Nil,
+        ] {
+            let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+                entries[3].1 = wrong.clone();
+            })]);
+            assert_eq!((parts.len(), dropped), (0, 1), "{wrong:?}");
+        }
+
+        let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+            entries.insert(3, (Value::from("sha256"), Value::Binary(vec![1; 31])));
+        })]);
+        assert_eq!((parts.len(), dropped), (0, 1), "the first digest is read");
+
+        let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+            entries[4].1 = Value::Map(vec![
+                (Value::from("path"), Value::Binary(b"shared/first".to_vec())),
+                (Value::from("path"), Value::from("shared/second")),
+            ]);
+        })]);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            parts.iter().map(reference).collect::<Vec<_>>(),
+            [Some("shared/first".to_string())]
+        );
+
+        let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+            entries[4].1 = Value::Map(vec![
+                (Value::from("path"), Value::Nil),
+                (Value::from("path"), Value::from("shared/hidden")),
+            ]);
+        })]);
+        assert_eq!((parts.len(), dropped), (0, 1));
+    }
+
+    /// The acknowledgement's `id` is a UTF-8 `str` only, `received` is a boolean only, and
+    /// each key reads as its first occurrence.
+    #[test]
+    fn received_reply_reads_a_strict_str_id_and_first_occurrences() {
+        let reply = |entries: Vec<(Value, Value)>| Value::Map(entries);
+        let received = |value: Value| (Value::from("received"), value);
+        let id = |value: Value| (Value::from("id"), value);
+        assert!(is_received_reply(
+            &reply(vec![received(Value::from(true)), id(Value::from("abc"))]),
+            "abc"
+        ));
+        for (what, entries) in [
+            (
+                "a bin id",
+                vec![
+                    received(Value::from(true)),
+                    id(Value::Binary(b"abc".to_vec())),
+                ],
+            ),
+            (
+                "an int received",
+                vec![received(Value::from(1u64)), id(Value::from("abc"))],
+            ),
+            (
+                "a false first received",
+                vec![
+                    received(Value::from(false)),
+                    received(Value::from(true)),
+                    id(Value::from("abc")),
+                ],
+            ),
+            (
+                "a nil first received",
+                vec![
+                    received(Value::Nil),
+                    received(Value::from(true)),
+                    id(Value::from("abc")),
+                ],
+            ),
+            (
+                "another first id",
+                vec![
+                    received(Value::from(true)),
+                    id(Value::from("abd")),
+                    id(Value::from("abc")),
+                ],
+            ),
+            (
+                "an integer key",
+                vec![
+                    (Value::from(0u64), Value::from(true)),
+                    id(Value::from("abc")),
+                ],
+            ),
+        ] {
+            assert!(!is_received_reply(&reply(entries), "abc"), "{what}");
+        }
+    }
+
     #[test]
     fn a_staged_part_serialises_its_path_and_never_bytes() {
         let tmp = TempDir::new("message-staged-json");
