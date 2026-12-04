@@ -59,8 +59,10 @@ fn register_stuck_agent(ctx: &mut RequestContext) {
 /// A background agent that ignores cancellation costs the exit its
 /// `EXIT_CANCEL_WAIT`, not the session save: the wait on the exit
 /// work outlasts the wait inside it, so `exit_session` still runs and
-/// the session reaches disk. Under a wait equal to the inner one the
-/// save would be lost to the bounded exit.
+/// the session reaches disk. Under a wait that does not outlast the
+/// inner one the save is lost to the bounded exit. That case waits
+/// clearly less than the inner one, since two equal deadlines can
+/// fire in the same timer tick and either side may win.
 #[test]
 #[serial]
 fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
@@ -68,12 +70,16 @@ fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
         let _guard = TestConfigDirGuard::new("tui-exit-save");
         std::fs::create_dir_all(crate::config::paths::local_dir("sessions")).unwrap();
         let abort = create_abort_signal();
-        let mut saved_under_equal_wait = None;
-        // The roomy wait first: the equal wait leaves its exit work
+        let mut saved_under_short_wait = None;
+        // The roomy wait first: the short wait leaves its exit work
         // running past the test, under a session name of its own.
         for (name, wait, expect_saved) in [
             ("exit-save-roomy-e6w", EXIT_TEARDOWN_WAIT, true),
-            ("exit-save-equal-e6w", EXIT_CANCEL_WAIT, false),
+            (
+                "exit-save-short-e6w",
+                EXIT_CANCEL_WAIT.saturating_sub(Duration::from_secs(2)),
+                false,
+            ),
         ] {
             let mut ctx = chat_ctx();
             let app = Arc::clone(&ctx.app.config);
@@ -103,11 +109,12 @@ fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
                     assert!(matches!(joined, Join::Finished((_, Ok(()), _))));
                     assert!(saved, "the session was not saved before the exit returned");
                 }
-                false => saved_under_equal_wait = Some((matches!(joined, Join::TimedOut), saved)),
+                false => saved_under_short_wait = Some((matches!(joined, Join::TimedOut), saved)),
             }
         }
-        // The equal wait is the shape the bug had: it gives up first.
-        assert_eq!(saved_under_equal_wait, Some((true, false)));
+        // A wait that does not outlast the inner one is the shape the
+        // bug had: it gives up before the save.
+        assert_eq!(saved_under_short_wait, Some((true, false)));
     });
 }
 
