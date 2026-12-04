@@ -203,7 +203,7 @@ impl Composer {
     /// line are pulled back onto its last character. A mouse selection
     /// is dropped first: the textarea would grow it as if Shift were held.
     pub(super) fn move_cursor(&mut self, motion: ViMotion) {
-        self.textarea.cancel_selection();
+        self.cancel_selection();
         match motion {
             ViMotion::Forward => {
                 let (col, len) = self.cursor_in_line();
@@ -223,7 +223,7 @@ impl Composer {
     /// after the last one, never on the next line. A mouse selection is
     /// dropped first: the textarea would grow it as if Shift were held.
     pub(super) fn move_cursor_to_append(&mut self, motion: ViMotion) {
-        self.textarea.cancel_selection();
+        self.cancel_selection();
         match motion {
             ViMotion::Forward => {
                 let (col, len) = self.cursor_in_line();
@@ -253,7 +253,7 @@ impl Composer {
     /// A mouse selection is dropped first, or the textarea would delete
     /// all of it.
     pub(super) fn delete_next_char(&mut self) {
-        self.textarea.cancel_selection();
+        self.cancel_selection();
         if self.cursor_in_line().1 == 0 {
             return;
         }
@@ -268,7 +268,7 @@ impl Composer {
     /// mouse selection is dropped first, or the textarea would delete all
     /// of it.
     pub(super) fn delete_line(&mut self) {
-        self.textarea.cancel_selection();
+        self.cancel_selection();
         let row = self.textarea.cursor().0;
         let last = row + 1 == self.textarea.lines().len();
         self.textarea.move_cursor(CursorMove::Head);
@@ -1062,10 +1062,13 @@ mod tests {
     /// so the latch never outlives the selection it tracks.
     #[test]
     fn the_mouse_latch_ends_with_the_selection_or_the_draft() {
-        let resets: [fn(&mut Composer); 3] = [
+        let resets: [fn(&mut Composer); 6] = [
             Composer::cancel_selection,
             Composer::clear,
             |composer| composer.set_text("other"),
+            Composer::delete_next_char,
+            Composer::delete_line,
+            |composer| composer.move_cursor(ViMotion::Forward),
         ];
         for reset in resets {
             let mut composer = Composer::new(CommandPrefix::Dot);

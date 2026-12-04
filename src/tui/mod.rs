@@ -66,7 +66,7 @@ use command_timing::Timing;
 use composer::Composer;
 use context::{CtxSnapshot, SAVED_SESSION_LINE, divider_text};
 use control::{ControlRequest, cancel_report, is_plain_session_id};
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use events::{Clock, FrameScheduler, TermInput};
 use help::Help;
 use history::ComposerHistory;
@@ -1951,6 +1951,13 @@ impl App {
                 None
             }
             Action::ComposerInput(key) => {
+                // Normal mode's Backspace, Delete and bare arrows would
+                // otherwise delete or grow a mouse selection.
+                if self.vi_mode == Some(ViMode::Normal)
+                    && !key.modifiers.contains(KeyModifiers::SHIFT)
+                {
+                    self.composer.cancel_selection();
+                }
                 let deleted = self
                     .composer
                     .delete_placeholder(key, self.pasted_images.len());
