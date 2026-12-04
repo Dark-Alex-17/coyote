@@ -599,6 +599,59 @@ mod tests {
     }
 
     #[test]
+    fn unknown_path_counts_a_non_str_keyed_entry_against_its_exact_shape() {
+        let hash = PathHash::of(STATUS_PATH).to_string();
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("path_hash"), Value::from(hash.as_str())),
+            (Value::from(7), Value::from("extra")),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_first_error_key_that_is_not_text_is_not_read_past() {
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from(7)),
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_nil_first_path_is_not_read_past() {
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::Nil),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_repeated_error_key_is_read_as_its_first_occurrence() {
+        let no_provider_first = Value::Map(vec![
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(
+            DispatchError::from_value(&no_provider_first),
+            Some(DispatchError::NoProvider {
+                path: STATUS_PATH.to_string()
+            })
+        );
+
+        let unknown_path_first = Value::Map(vec![
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&unknown_path_first), None);
+    }
+
+    #[test]
     fn well_formed_dispatch_errors_round_trip() {
         for error in [
             DispatchError::NoProvider {

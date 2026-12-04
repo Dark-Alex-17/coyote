@@ -129,6 +129,7 @@ fn u16_of(value: &Value) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::test_support::map;
 
     #[test]
     fn protocol_version_constants_are_pinned() {
@@ -205,6 +206,79 @@ mod tests {
                 None,
                 "{value:?} must not read as a version refusal"
             );
+        }
+    }
+
+    #[test]
+    fn a_nil_found_counts_as_present_and_wins_over_a_later_found() {
+        let value = map(vec![
+            ("refusal", Value::from("unsupported_version")),
+            ("found", Value::Nil),
+            ("found", Value::from(1u16)),
+            ("min", Value::from(1u16)),
+            ("max", Value::from(1u16)),
+        ]);
+        assert_eq!(
+            VersionRefusal::from_value(&value),
+            Some(VersionRefusal {
+                found: None,
+                min: 1,
+                max: 1
+            })
+        );
+    }
+
+    #[test]
+    fn a_repeated_min_is_read_as_its_first_occurrence() {
+        let value = map(vec![
+            ("refusal", Value::from("unsupported_version")),
+            ("found", Value::from(2u16)),
+            ("min", Value::from(1u16)),
+            ("min", Value::from(0u16)),
+            ("max", Value::from(1u16)),
+        ]);
+        assert_eq!(
+            VersionRefusal::from_value(&value).map(|refusal| refusal.min),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_refusal_without_found_or_with_an_out_of_range_or_wrongly_typed_key_is_not_one() {
+        let refusal = || ("refusal", Value::from("unsupported_version"));
+        let found = || ("found", Value::from(2u16));
+        let min = || ("min", Value::from(1u16));
+        let max = || ("max", Value::from(1u16));
+        let rejected = [
+            map(vec![refusal(), min(), max()]),
+            map(vec![
+                refusal(),
+                ("found", Value::from(70_000u32)),
+                min(),
+                max(),
+            ]),
+            map(vec![
+                ("refusal", Value::Binary(b"unsupported_version".to_vec())),
+                found(),
+                min(),
+                max(),
+            ]),
+            map(vec![refusal(), found(), ("min", Value::Nil), max()]),
+            map(vec![
+                refusal(),
+                found(),
+                ("min", Value::from(70_000u32)),
+                max(),
+            ]),
+            map(vec![
+                refusal(),
+                found(),
+                min(),
+                ("max", Value::from(70_000u32)),
+            ]),
+        ];
+        for value in rejected {
+            assert_eq!(VersionRefusal::from_value(&value), None, "{value:?}");
         }
     }
 

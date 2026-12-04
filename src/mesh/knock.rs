@@ -1264,6 +1264,27 @@ mod tests {
     }
 
     #[test]
+    fn the_intro_is_read_from_its_first_occurrence_and_only_as_a_str() {
+        let intro = |value: Value| (Value::from("intro"), value);
+        assert_eq!(
+            intro_from_request_body(Some(&Value::Map(vec![
+                intro(Value::from("first")),
+                intro(Value::from("second")),
+            ])))
+            .as_deref(),
+            Some("first")
+        );
+        for entries in [
+            vec![intro(Value::Binary(b"hello".to_vec()))],
+            vec![intro(Value::Nil), intro(Value::from("hello"))],
+            vec![intro(Value::from(7)), intro(Value::from("hello"))],
+        ] {
+            let body = Value::Map(entries);
+            assert_eq!(intro_from_request_body(Some(&body)), None, "{body:?}");
+        }
+    }
+
+    #[test]
     fn lxmf_knock_round_trips_and_names_the_senders_own_instance() {
         let origin = OriginName([7u8; NAME_HASH_LEN]);
         let intro = KnockIntro::new("let me in").unwrap();

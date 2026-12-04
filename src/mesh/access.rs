@@ -2355,6 +2355,57 @@ mod tests {
     }
 
     #[test]
+    fn a_nil_reason_reads_as_none_and_a_non_text_one_is_refused() {
+        let with_reason = |reason: Value| {
+            map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+                ("reason", reason),
+            ])
+        };
+        assert_eq!(
+            decode_access(&with_reason(Value::Nil)),
+            validate_access("a-1", strings(&["src/x.rs"]), "")
+        );
+        assert_eq!(
+            decode_access(&with_reason(Value::from(7))),
+            Err("reason is not text")
+        );
+    }
+
+    #[test]
+    fn an_access_body_reads_the_first_id_and_paths_and_a_nil_first_id_as_missing() {
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("id", Value::from("a-2")),
+                ("paths", list(&["src/x.rs"])),
+                ("paths", list(&["docs/y.md"])),
+            ])),
+            validate_access("a-1", strings(&["src/x.rs"]), "")
+        );
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::Nil),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+            ])),
+            Err("id is missing or not text")
+        );
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("paths", Value::Array(vec![Value::from(7)])),
+            ])),
+            Err("a path is not text")
+        );
+    }
+
+    #[test]
     fn duplicate_paths_within_one_request_collapse_before_the_count() {
         let mut padded: Vec<String> = (0..15).map(|n| format!("src/{n}.rs")).collect();
         padded.push("src/0.rs".to_string());
@@ -5272,6 +5323,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stored_access_request_reads_the_first_id_and_paths_and_a_nil_first_id_as_missing() {
+        let origin = OriginName([7u8; NAME_HASH_LEN]);
+        let stored = |entries: Vec<(&str, Value)>| {
+            let mut data = vec![("name_hash", Value::Binary(origin.0.to_vec()))];
+            data.extend(entries);
+            decode_access_message(&fetched(
+                &typed(Value::from(ACCESS_TYPE), map(data)),
+                &identity(),
+            ))
+        };
+        assert_eq!(
+            stored(vec![
+                ("id", Value::from("a-1")),
+                ("id", Value::from("a-2")),
+                ("paths", list(&["src/x.rs"])),
+                ("paths", list(&["docs/y.md"])),
+            ]),
+            AccessMessage::Access {
+                name_hash: origin.0,
+                request: validate_access("a-1", strings(&["src/x.rs"]), "need the struct").unwrap(),
+            }
+        );
+        assert_eq!(
+            stored(vec![
+                ("id", Value::Nil),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+            ]),
+            AccessMessage::Malformed("id is missing or not text")
+        );
+        assert_eq!(
+            stored(vec![
+                ("id", Value::from("a-1")),
+                (
+                    "paths",
+                    Value::Array(vec![Value::from("src/x.rs"), Value::Nil])
+                ),
+            ]),
+            AccessMessage::Malformed("a path is not text")
+        );
+    }
+
     struct Admitted {
         identity: String,
         destination: String,
@@ -6272,6 +6366,73 @@ mod tests {
             decode_access_response(&Value::from("pending"), "a-1"),
             Err(AccessError::Malformed("the body is not a map"))
         );
+    }
+
+    #[test]
+    fn a_granted_reply_takes_any_float_expires_without_a_finite_check() {
+        let granted = |expires: f64| {
+            decode_access_response(
+                &reply_with(vec![
+                    ("status", Value::from("granted")),
+                    ("expires", Value::from(expires)),
+                ]),
+                "a-1",
+            )
+        };
+        assert_eq!(
+            granted(f64::INFINITY),
+            Ok(AccessOutcome::Granted {
+                expires: f64::INFINITY
+            })
+        );
+        let nan = granted(f64::NAN);
+        assert!(
+            matches!(nan, Ok(AccessOutcome::Granted { expires }) if expires.is_nan()),
+            "{nan:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_reads_the_first_id_and_a_nil_first_id_as_missing() {
+        assert_eq!(
+            decode_access_response(
+                &reply_with(vec![
+                    ("id", Value::from("a-2")),
+                    ("status", Value::from("pending")),
+                ]),
+                "a-1"
+            ),
+            Ok(AccessOutcome::Pending)
+        );
+        assert_eq!(
+            decode_access_response(
+                &map(vec![
+                    ("v", Value::from(PEER_WIRE_VERSION)),
+                    ("id", Value::Nil),
+                    ("id", Value::from("a-1")),
+                    ("status", Value::from("pending")),
+                ]),
+                "a-1"
+            ),
+            Err(AccessError::Malformed("id is missing or not the one sent"))
+        );
+    }
+
+    #[test]
+    fn a_refused_reply_whose_first_reason_is_not_text_is_an_unknown_status() {
+        for reasons in [
+            vec![Value::from(7)],
+            vec![Value::Nil, Value::from("duplicate")],
+            vec![Value::from(7), Value::from("duplicate")],
+        ] {
+            let mut entries = vec![("status", Value::from("refused"))];
+            entries.extend(reasons.iter().cloned().map(|reason| ("reason", reason)));
+            assert_eq!(
+                decode_access_response(&reply_with(entries), "a-1"),
+                Err(AccessError::UnknownStatus),
+                "{reasons:?}"
+            );
+        }
     }
 
     #[test]
