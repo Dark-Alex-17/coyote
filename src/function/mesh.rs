@@ -3855,6 +3855,30 @@ mod tests {
     }
 
     #[test]
+    fn card_value_names_the_known_state_codes_and_calls_the_rest_unknown() {
+        for (code, name) in [(0, "unknown"), (1, "idle"), (2, "working"), (7, "unknown")] {
+            let card = StatusCard {
+                display_name: None,
+                session: None,
+                person_name: None,
+                objective: None,
+                state: CardState {
+                    code,
+                    since_secs: None,
+                },
+                repo: None,
+                todo: None,
+                about: None,
+                caps: Vec::new(),
+                snapshot_age_secs: None,
+                served_at_secs: 1,
+            };
+            let value = card_value(&card, &hex_lower(&[0xab; 16]));
+            assert_eq!(value["state"]["name"], name, "code {code}: {value}");
+        }
+    }
+
+    #[test]
     fn mesh_tools_available_needs_enabled_config_and_an_installed_slot() {
         let empty = MeshSlot::default();
         let mut enabled = AppConfig::default();

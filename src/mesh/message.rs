@@ -8268,6 +8268,10 @@ mod tests {
         assert_eq!(PeerKind::ALL.len(), 4);
         for kind in PeerKind::ALL {
             assert_eq!(PeerKind::from_wire_name(kind.wire_name()), Some(kind));
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::String(kind.wire_name().to_string())
+            );
         }
         for disposition in [
             Disposition::Answered,
@@ -8291,6 +8295,10 @@ mod tests {
             assert_eq!(
                 Disposition::from_wire_name(disposition.wire_name()),
                 Some(disposition)
+            );
+            assert_eq!(
+                serde_json::to_value(disposition).unwrap(),
+                serde_json::Value::String(disposition.wire_name().to_string())
             );
         }
         for name in ["shout", "Ask", "ASK", ""] {

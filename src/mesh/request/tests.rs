@@ -72,6 +72,15 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
         "LXMPeer.ERROR_NO_IDENTITY packs as msgpack uint8"
     );
     assert_eq!(packed(RefusalCode::NoAccess.to_wire()), vec![0xcc, 0xf1]);
+    assert_eq!(packed(RefusalCode::InvalidKey.to_wire()), vec![0xcc, 0xf3]);
+    assert_eq!(packed(RefusalCode::InvalidData.to_wire()), vec![0xcc, 0xf4]);
+    assert_eq!(
+        packed(RefusalCode::InvalidStamp.to_wire()),
+        vec![0xcc, 0xf5]
+    );
+    assert_eq!(packed(RefusalCode::Throttled.to_wire()), vec![0xcc, 0xf6]);
+    assert_eq!(packed(RefusalCode::NotFound.to_wire()), vec![0xcc, 0xfd]);
+    assert_eq!(packed(RefusalCode::Timeout.to_wire()), vec![0xcc, 0xfe]);
     assert_eq!(RefusalCode::from_wire(&Value::from(0xf2)), None);
     assert_eq!(RefusalCode::from_wire(&Value::from(1)), None);
     assert_eq!(RefusalCode::from_wire(&Value::from(-0xf0)), None);
