@@ -233,6 +233,19 @@ pub(crate) fn map(entries: Vec<(&str, Value)>) -> Value {
     )
 }
 
+/// A msgpack str whose bytes are not UTF-8, as a decoder reads one off the wire: no
+/// constructor builds it, so it is decoded from a str8 header over `bytes`.
+pub(crate) fn non_utf8_str(bytes: &[u8]) -> Value {
+    let mut packed = vec![0xd9, u8::try_from(bytes.len()).unwrap()];
+    packed.extend_from_slice(bytes);
+    let value = rmpv::decode::read_value(&mut packed.as_slice()).unwrap();
+    assert!(
+        matches!(&value, Value::String(text) if text.as_str().is_none()),
+        "{value:?}"
+    );
+    value
+}
+
 /// The `LiveMesh` of a mesh that is off: no peer table.
 pub(crate) struct MeshOff;
 
