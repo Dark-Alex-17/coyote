@@ -7,7 +7,10 @@ use super::run_now::{CommandOutput, run_now};
 use super::sink::UiMsg;
 use super::thread_tree::{ThreadNode, ThreadTree};
 use super::threads::Threads;
-use super::{App, CONTROL_TASK_WAIT, Overlay, TurnStatus, cells, pager, render};
+use super::{
+    App, CONTROL_TASK_WAIT, Overlay, TOOL_OUTPUT_TAIL, TurnStatus, cells, pager, printed_lines,
+    render,
+};
 use crate::config::RequestContext;
 use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
 use crate::events::NoticeKind;
@@ -422,7 +425,9 @@ impl App {
             *output = outcome.captured.clone();
             *opened = turn.requested;
             if is_shell_line(name) && !output.trim().is_empty() {
-                *fold = Some(true);
+                // Output longer than the closed row's tail starts closed,
+                // so it shows that tail rather than flooding the screen.
+                *fold = Some(printed_lines(output) <= TOOL_OUTPUT_TAIL);
             }
             // A command that failed before asking the model changed
             // nothing the picker has to stop at; a macro that failed at a

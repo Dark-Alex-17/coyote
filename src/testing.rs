@@ -524,6 +524,9 @@ pub(crate) fn posix_shell() -> bool {
 #[cfg(unix)]
 pub(crate) struct SavedStdout {
     fd: OwnedFd,
+    /// The original fd 2 and the `io::stderr()` lock, when fd 2 was
+    /// captured too.
+    stderr: Option<(OwnedFd, io::StderrLock<'static>)>,
     _lock: io::StdoutLock<'static>,
 }
 
@@ -535,7 +538,25 @@ impl Drop for SavedStdout {
             unsafe { libc::dup2(self.fd.as_raw_fd(), libc::STDOUT_FILENO) },
             -1
         );
+        if let Some((fd, _)) = &self.stderr {
+            // SAFETY: as above.
+            assert_ne!(
+                unsafe { libc::dup2(fd.as_raw_fd(), libc::STDERR_FILENO) },
+                -1
+            );
+        }
     }
+}
+
+/// A close-on-exec copy of `fd`, so a child spawned during a capture
+/// does not hold the original open.
+#[cfg(unix)]
+fn dup_cloexec(fd: libc::c_int) -> OwnedFd {
+    // SAFETY: fcntl with F_DUPFD_CLOEXEC takes no pointers; the result is checked.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    assert_ne!(copy, -1);
+    // SAFETY: `copy` was just created by fcntl and nothing else owns it.
+    unsafe { OwnedFd::from_raw_fd(copy) }
 }
 
 /// Points fd 1 at a fresh pipe; the reader sees EOF once the guard
@@ -549,14 +570,28 @@ impl Drop for SavedStdout {
 /// captures would race each other's `dup2`.
 #[cfg(unix)]
 pub(crate) fn capture_stdout() -> (SavedStdout, File) {
+    capture(false)
+}
+
+/// `capture_stdout` with fd 2 on the same pipe, also restored when the
+/// guard drops; the guard holds the `io::stderr()` lock as well.
+#[cfg(unix)]
+pub(crate) fn capture_stdout_and_stderr() -> (SavedStdout, File) {
+    capture(true)
+}
+
+#[cfg(unix)]
+fn capture(stderr: bool) -> (SavedStdout, File) {
     let mut lock = io::stdout().lock();
     lock.flush().unwrap();
-    // SAFETY: fcntl with F_DUPFD_CLOEXEC takes no pointers; the result is checked.
-    let saved = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
-    assert_ne!(saved, -1);
-    // SAFETY: `saved` was just created by fcntl and nothing else owns it.
+    let stderr = stderr.then(|| {
+        let mut lock = io::stderr().lock();
+        lock.flush().unwrap();
+        (dup_cloexec(libc::STDERR_FILENO), lock)
+    });
     let saved = SavedStdout {
-        fd: unsafe { OwnedFd::from_raw_fd(saved) },
+        fd: dup_cloexec(libc::STDOUT_FILENO),
+        stderr,
         _lock: lock,
     };
 
@@ -576,6 +611,13 @@ pub(crate) fn capture_stdout() -> (SavedStdout, File) {
         unsafe { libc::dup2(writer.as_raw_fd(), libc::STDOUT_FILENO) },
         -1
     );
+    if saved.stderr.is_some() {
+        // SAFETY: as above.
+        assert_ne!(
+            unsafe { libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) },
+            -1
+        );
+    }
     drop(writer);
     (saved, reader)
 }

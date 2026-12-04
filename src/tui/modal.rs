@@ -84,7 +84,6 @@ impl PendingPrompt {
                 // replaces it rather than appending to it.
                 if let Some(default) = input_default_text(&req) {
                     field.set_placeholder_text(render::plain_text(&default).replace('\n', " "));
-                    field.set_placeholder_style(DIM);
                 }
                 Some(field)
             }

@@ -1,12 +1,14 @@
 //! The transcript's entries, kept as source so any width can render them,
 //! and the rules for how a tool, job or agent row collapses to one line.
 
+use super::child_live::call_summary;
 use super::render::{self, RenderCache, Renderer};
 use super::rich::CopyRegion;
 use super::theme::{SWEEP_HIGHLIGHT, ToolHeaderStyles, notice_style};
 use super::throbber::{self, Tick};
 use super::{
     ChromeKind, DIM, FULL_OUTPUT_LIMIT, LATE_OUTPUT_LIMIT, TOOL_OUTPUT_TAIL, chrome_style,
+    printed_lines,
 };
 use crate::events::NoticeKind;
 use ratatui::style::{Modifier, Style};
@@ -782,6 +784,14 @@ fn fit_to_row(text: &str, reserved: usize, width: u16) -> String {
     cut_to(text, budget)
 }
 
+/// The arguments a tool header `width` wide shows between `arrow name(`
+/// and `)  state`, cut from `short` to fit. An open row whose header
+/// says less than the whole arguments repeats the call in full.
+fn header_args(arrow: &str, name: &str, state: &str, short: &str, width: u16) -> String {
+    let reserved = arrow.width() + name.width() + "()  ".len() + state.width();
+    fit_to_row(short, reserved, width)
+}
+
 /// `text` cut to `budget` columns, `...` included, so a wide character
 /// counts for the two cells it takes on the row.
 fn cut_to(text: &str, budget: usize) -> String {
@@ -792,7 +802,7 @@ fn cut_to(text: &str, budget: usize) -> String {
     let mut used = 0;
     for c in text.chars() {
         let columns = c.width().unwrap_or(0);
-        if used + columns > budget - 3 {
+        if used + columns > budget.saturating_sub(3) {
             break;
         }
         short.push(c);
@@ -1395,7 +1405,9 @@ impl Cell {
                         Span::styled(header, faded),
                     ])];
                     if open {
-                        lines.extend(shell_output_tail(output));
+                        lines.extend(render::preformatted_lines(output));
+                    } else {
+                        lines.extend(shell_output_tail(output, width));
                     }
                     return lines;
                 }
@@ -1433,8 +1445,7 @@ impl Cell {
                 // narration below it is what the user approves, so that
                 // wraps and is shown whole. The error in the header is
                 // the tool's own text, so it is scrubbed.
-                let reserved = arrow.width() + name.width() + "()  ".len() + state.width();
-                let args = fit_to_row(args, reserved, width);
+                let args = header_args(arrow, name, &state, args, width);
                 let state_style = if matches!(status, ToolStatus::Failed { .. }) {
                     styles.failed
                 } else {
@@ -1646,8 +1657,9 @@ impl Cell {
     /// The row as a child's thread shows it: folded as in the transcript,
     /// or open on everything its call printed, or, for a node, on a line
     /// per call with its own state and fold. The call line under a tool
-    /// row's header is left out when the header already shows the
-    /// arguments whole, since a child's call has no narration of its own.
+    /// row's or an open node call's header is left out when the header
+    /// already shows the arguments whole, since a child's call has no
+    /// narration of its own.
     pub(super) fn thread_row(&mut self, width: u16, renderer: &mut Renderer) -> ThreadRow {
         let mut lines = self.lines(width, renderer);
         if !self.expanded() {
@@ -1659,6 +1671,7 @@ impl Cell {
         let mut calls = Vec::new();
         let body = match self {
             Cell::Tool {
+                name,
                 args,
                 narrated_args,
                 summary,
@@ -1667,7 +1680,8 @@ impl Cell {
                 ..
             } => {
                 let mut body = Vec::new();
-                if narrated_args != args {
+                let state = tool_state(status, tick);
+                if header_args(EXPANDED_ARROW, name, &state, args, width) != *narrated_args {
                     body = render::hard_wrap(vec![render::styled_line(summary)], body_width);
                 }
                 if let ToolStatus::Failed { error, .. } = status {
@@ -1686,14 +1700,21 @@ impl Cell {
                 }
                 let output_width = body_width.saturating_sub(BODY_INDENT.len() as u16).max(1);
                 for (index, call) in row.calls.iter_mut().enumerate() {
-                    if let Some(line) = folded_call_line(call, tick, &styles, body_width) {
+                    let mut args_cut = false;
+                    if let Some((line, cut)) = folded_call_line(call, tick, &styles, body_width) {
                         calls.push((index, 1 + body.len()));
                         body.push(line);
+                        args_cut = cut;
                     }
                     if !call.expanded || !call.foldable() {
                         continue;
                     }
                     let mut output = Vec::new();
+                    if args_cut {
+                        let summary = call_summary(&call.name, call.args.as_ref());
+                        output =
+                            render::hard_wrap(vec![render::styled_line(&summary)], output_width);
+                    }
                     if let Some(ToolStatus::Failed { error, .. }) = &call.status {
                         output.extend(dim_wrapped(render::preformatted_lines(error), output_width));
                     }
@@ -1818,13 +1839,14 @@ impl ThreadRow {
 /// A call folded under a node, as a line of the node's open row `width`
 /// wide: the header a tool row of the same call has, fold arrow,
 /// `name(args)` and state, in the same colours and cut. None for a call
-/// that tracks no state, as under a job or agent row.
+/// that tracks no state, as under a job or agent row; with the line,
+/// whether its arguments were cut.
 fn folded_call_line(
     call: &FoldedCall,
     tick: Option<Tick>,
     styles: &ToolHeaderStyles,
     width: u16,
-) -> Option<Line<'static>> {
+) -> Option<(Line<'static>, bool)> {
     let status = call.status.as_ref()?;
     let arrow = match (call.foldable(), call.expanded) {
         (false, _) => "  ",
@@ -1833,9 +1855,11 @@ fn folded_call_line(
     };
     let name = render::plain_text(&call.name);
     let state = tool_state(status, tick);
-    let args = call.short_args();
-    let reserved = arrow.width() + name.width() + "()  ".len() + state.width();
-    let args = fit_to_row(&args, reserved, width);
+    let whole = render::plain_text(&call.args.as_ref().map(Value::to_string).unwrap_or_default())
+        .trim()
+        .to_string();
+    let args = header_args(arrow, &name, &state, &short_args(&whole), width);
+    let cut = args != whole;
     let state_style = if matches!(status, ToolStatus::Failed { .. }) {
         styles.failed
     } else {
@@ -1847,7 +1871,7 @@ fn folded_call_line(
         Span::styled(render::plain_text(&format!("({args})  ")), styles.muted),
     ];
     spans.extend(state_spans(&state, state_style, styles.throbber));
-    Some(Line::from(spans))
+    Some((Line::from(spans), cut))
 }
 
 /// The state word of a job row and the whole error of a failed one.
@@ -1946,17 +1970,27 @@ fn output_lines(lines: &[String]) -> Vec<Line<'static>> {
     render::preformatted_lines(&lines.join("\n"))
 }
 
-/// The last `TOOL_OUTPUT_TAIL` lines of a `!` line's output, under a
-/// note of how many came before them; the pager shows them all. The cut
-/// is made before parsing, so a long output costs only its tail.
-fn shell_output_tail(output: &str) -> Vec<Line<'static>> {
+/// What a closed `!` row shows under its header: for output longer than
+/// `TOOL_OUTPUT_TAIL` lines, the last of them under a note of how many
+/// came before, which says how to open the row when it fits in `width`;
+/// for output that fits, nothing, since the open row adds no more than
+/// the tail would. The cut is made before parsing, so a long output
+/// costs only its tail.
+fn shell_output_tail(output: &str, width: u16) -> Vec<Line<'static>> {
+    let earlier = printed_lines(output).saturating_sub(TOOL_OUTPUT_TAIL);
     let output = output.trim_end_matches(['\n', '\r']);
     let Some((cut, _)) = output.rmatch_indices('\n').nth(TOOL_OUTPUT_TAIL - 1) else {
-        return render::preformatted_lines(output);
+        return Vec::new();
     };
-    let earlier = output[..cut].matches('\n').count() + 1;
-    let note = format!("[... {earlier} earlier lines]");
-    let mut lines = vec![Line::from(Span::styled(note, DIM))];
+    let noun = if earlier == 1 { "line" } else { "lines" };
+    let mut note = format!("[... {earlier} earlier {noun}, click to expand]");
+    if note.width() > usize::from(width) {
+        note = format!("[... {earlier} earlier {noun}]");
+    }
+    let mut lines = vec![Line::from(Span::styled(
+        cut_to(&note, usize::from(width)),
+        DIM,
+    ))];
     lines.extend(render::preformatted_lines(&output[cut + 1..]));
     lines
 }
@@ -3295,6 +3329,37 @@ mod tests {
         assert!(text.contains(&content), "a cut call lost its arguments");
     }
 
+    /// A row narrow enough to cut arguments the budget would keep whole
+    /// repeats the call in full under its header; a wide one does not.
+    #[test]
+    fn a_narrow_thread_row_repeats_the_arguments_its_header_cut() {
+        let mut renderer = renderer();
+        let args = "{\"command\":\"cargo test --workspace -q\"}";
+        assert!(args.len() < SHORT_ARGS_BUDGET);
+        let mut cell = recorded("c1", "execute_command", args, "out\n");
+        cell.toggle();
+        let narrow: Vec<String> = cell
+            .thread_lines(60, &mut renderer)
+            .iter()
+            .map(Line::to_string)
+            .collect();
+        assert!(!narrow[0].contains(args), "{narrow:?}");
+        assert_eq!(
+            narrow[1..],
+            [
+                format!("{BODY_INDENT}execute_command {args}"),
+                format!("{BODY_INDENT}out"),
+            ]
+        );
+        let wide: Vec<String> = cell
+            .thread_lines(80, &mut renderer)
+            .iter()
+            .map(Line::to_string)
+            .collect();
+        assert!(wide[0].contains(args), "{wide:?}");
+        assert_eq!(wide[1..], [format!("{BODY_INDENT}out")]);
+    }
+
     /// Each call under an open node row shows its own state as a tool row
     /// does: the throbber and time while it runs, the error once failed.
     #[test]
@@ -3344,8 +3409,9 @@ mod tests {
     }
 
     /// A call under a node row draws the header a tool row of the same
-    /// call has, its arguments cut alike, and shows its output only once
-    /// it is opened, whatever the calls beside it do.
+    /// call has, its arguments cut alike, and shows its whole call line
+    /// and its output only once it is opened, whatever the calls beside
+    /// it do.
     #[test]
     fn a_node_call_has_a_tool_rows_header_and_folds_on_its_own() {
         let mut renderer = renderer();
@@ -3394,14 +3460,28 @@ mod tests {
         let row = cell.thread_row(width, &mut renderer);
         let open: Vec<String> = row.lines.iter().map(Line::to_string).collect();
         let open_header = tool_header.replacen(COLLAPSED_ARROW, EXPANDED_ARROW, 1);
+        let summary = call_summary("execute_command", Some(&args));
+        let summary_width = width - 2 * BODY_INDENT.len() as u16;
+        let summary_rows: Vec<String> =
+            render::hard_wrap(vec![render::styled_line(&summary)], summary_width)
+                .iter()
+                .map(|line| format!("{BODY_INDENT}{BODY_INDENT}{line}"))
+                .collect();
+        assert!(summary_rows.len() > 1, "{summary_rows:?}");
         assert_eq!(
-            open[1..],
-            [
-                format!("{BODY_INDENT}{tool_header}"),
-                format!("{BODY_INDENT}{open_header}"),
-                format!("{BODY_INDENT}{BODY_INDENT}second-out"),
-            ]
+            summary_rows[0],
+            format!(
+                "{BODY_INDENT}{BODY_INDENT}{}",
+                &summary[..usize::from(summary_width)]
+            )
         );
+        let mut expected = vec![
+            format!("{BODY_INDENT}{tool_header}"),
+            format!("{BODY_INDENT}{open_header}"),
+        ];
+        expected.extend(summary_rows);
+        expected.push(format!("{BODY_INDENT}{BODY_INDENT}second-out"));
+        assert_eq!(open[1..], expected);
         assert_eq!(row.calls, [(0, 1), (1, 2)]);
 
         cell.set_call_expanded(1, false);
@@ -3426,9 +3506,9 @@ mod tests {
         assert_eq!(cell.lines(80, &mut renderer).len(), 1);
     }
 
-    /// A `!` line's cell folds like a tool row: open it shows the tail
-    /// of its output under a note of what came before, closed only its
-    /// header; the pager and Alt+C get all of the output.
+    /// A `!` line's cell folds like a tool row: open it shows all of its
+    /// output, closed the tail under a note of what came before; the
+    /// pager and Alt+C get all of the output.
     #[test]
     fn a_bang_row_folds_its_output_to_a_tail() {
         let mut renderer = renderer();
@@ -3451,9 +3531,8 @@ mod tests {
             .map(Line::to_string)
             .collect();
         assert_eq!(lines[0], format!("{EXPANDED_ARROW}> !seq 25"));
-        assert_eq!(lines[1], "[... 5 earlier lines]");
-        assert_eq!(lines[2], "line 06");
-        assert_eq!(lines.len(), 2 + TOOL_OUTPUT_TAIL, "{lines:?}");
+        assert_eq!(lines[1], "line 01");
+        assert_eq!(lines.len(), 1 + TOOL_OUTPUT_TAIL + 5, "{lines:?}");
 
         let full: Vec<String> = cell
             .full_lines(80, &mut renderer)
@@ -3474,7 +3553,55 @@ mod tests {
             .iter()
             .map(Line::to_string)
             .collect();
-        assert_eq!(folded, [format!("{COLLAPSED_ARROW}> !seq 25")]);
+        assert_eq!(folded[0], format!("{COLLAPSED_ARROW}> !seq 25"));
+        assert_eq!(folded[1], "[... 5 earlier lines, click to expand]");
+        assert_eq!(folded[2], "line 06");
+        assert_eq!(folded.len(), 2 + TOOL_OUTPUT_TAIL, "{folded:?}");
+    }
+
+    /// A closed `!` row whose output fits in the tail shows only its
+    /// header.
+    #[test]
+    fn a_closed_short_bang_row_shows_only_its_header() {
+        let mut renderer = renderer();
+        let mut cell = Cell::command("!echo hi");
+        if let Cell::Command {
+            output: kept, fold, ..
+        } = &mut cell
+        {
+            *kept = "hi\n".to_string();
+            *fold = Some(false);
+        }
+        let lines: Vec<String> = cell
+            .lines(80, &mut renderer)
+            .iter()
+            .map(Line::to_string)
+            .collect();
+        assert_eq!(lines, [format!("{COLLAPSED_ARROW}> !echo hi")]);
+    }
+
+    /// A closed `!` row's note counts one earlier line in the singular,
+    /// drops the hint on opening it where the hint would not fit, and is
+    /// cut where even the bare count would not.
+    #[test]
+    fn a_closed_bang_rows_note_fits_its_width() {
+        let mut renderer = renderer();
+        let mut cell = Cell::command("!seq 21");
+        if let Cell::Command {
+            output: kept, fold, ..
+        } = &mut cell
+        {
+            *kept = (1..=TOOL_OUTPUT_TAIL + 1)
+                .map(|n| format!("{n}\n"))
+                .collect();
+            *fold = Some(false);
+        }
+        let wide = cell.lines(80, &mut renderer)[1].to_string();
+        assert_eq!(wide, "[... 1 earlier line, click to expand]");
+        let narrow = cell.lines(30, &mut renderer)[1].to_string();
+        assert_eq!(narrow, "[... 1 earlier line]");
+        let cramped = cell.lines(12, &mut renderer)[1].to_string();
+        assert_eq!(cramped, "[... 1 ea...");
     }
 
     /// Any other command's cell stays as it was: never folded, never

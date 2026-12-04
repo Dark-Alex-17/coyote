@@ -679,6 +679,66 @@ fn an_input_modal_shows_its_default_as_a_placeholder_and_typing_replaces_it() {
     );
 }
 
+/// The question's field follows the theme as the composer does: its
+/// placeholder is drawn faded and its selection on the selection
+/// background.
+#[test]
+fn an_input_field_draws_its_placeholder_and_selection_in_the_theme() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.set_no_color(false);
+    let req = PromptRequest {
+        default: Some(serde_json::json!("us-east-1")),
+        ..PromptRequest::new(PromptAction::Input, "AWS region:", Origin::detached())
+    };
+    let asker = ask_on_a_thread(&mut harness, req);
+    harness.draw();
+    let cell_of = |harness: &Harness, needle: &str| {
+        let row = super::mouse_and_copy::row_with(harness, needle);
+        let buffer = harness.terminal.backend().buffer();
+        let symbols: Vec<&str> = (0..buffer.area.width)
+            .map(|x| buffer[(x, row)].symbol())
+            .collect();
+        let column = (0..symbols.len())
+            .find(|&x| symbols[x..].concat().starts_with(needle))
+            .unwrap();
+        (u16::try_from(column).unwrap(), row)
+    };
+    let placeholder = cell_of(&harness, "us-east-1");
+    assert_eq!(
+        harness.terminal.backend().buffer()[placeholder].fg,
+        harness.app.theme.faded.fg.unwrap()
+    );
+    assert!(
+        harness.terminal.backend().buffer()[placeholder]
+            .modifier
+            .contains(ratatui::style::Modifier::DIM),
+        "the default is not dimmed"
+    );
+
+    harness.type_text("alpha beta");
+    // Selected towards the end, so the cursor sits past the selection
+    // rather than drawing over its first cell.
+    for _ in 0.."beta".len() {
+        harness.press(KeyCode::Left);
+    }
+    for _ in 0.."beta".len() {
+        harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    }
+    harness.draw();
+    let (x, y) = cell_of(&harness, "alpha beta");
+    let selection = harness.app.theme.selection.bg.unwrap();
+    let buffer = harness.terminal.backend().buffer();
+    let selected: String = (x..x + 10)
+        .filter(|&x| buffer[(x, y)].bg == selection)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect();
+    assert_eq!(selected, "beta");
+    assert_eq!(harness.press(KeyCode::Esc), None);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+}
+
 /// A default that is not a string (a number, say) is still offered:
 /// rendered as text in the field and sent back on a bare Enter.
 #[test]
