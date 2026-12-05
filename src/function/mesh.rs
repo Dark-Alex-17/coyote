@@ -7793,6 +7793,22 @@ mod tests {
                     && error.contains(&format!("/ {}\": ", short(&to))),
                 "{error}"
             );
+            let own = runtime.current_destination_hash();
+            let named = format!("\"{} / {}\"", short(&stub.identity_hex()), short(&to));
+            assert_eq!(
+                error,
+                format!(
+                    "no answer from {named}: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). A status request is answered live or not at all; nothing queues it for later."
+                )
+            );
+            assert_eq!(
+                row["next_action"],
+                format!(
+                    "Nothing on your side lifts it: ask the user of {named} to run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session); that session did not answer, so nothing reached them."
+                ),
+                "{row}"
+            );
+            assert!(row.get("peer_side_remedy").is_none(), "{row}");
             assert!(
                 elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_secs(60),
                 "the sweep waited {elapsed:?}, not about five seconds"
@@ -10402,6 +10418,7 @@ mod tests {
                 "{peers}"
             );
             assert_eq!(row["next_action"], next_action, "{peers}");
+            assert!(row.get("peer_side_remedy").is_none(), "{peers}");
             assert!(row.get("status").is_none(), "{peers}");
             assert!(!peers.to_string().contains("0xf1"), "{peers}");
 
