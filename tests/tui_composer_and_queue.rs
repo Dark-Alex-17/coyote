@@ -830,9 +830,23 @@ mod queue_vi_and_headless {
         // engine's reminder about the job still running.
         let bodies = fake.bodies();
         let after_wait = bodies.get(2).expect("no request followed the wait");
+        assert_eq!(
+            after_wait.matches("look at this m5q").count(),
+            MID_TURN_COPIES,
+            "the line did not reach the model as the wait result's notification copy plus \
+             the user turn after it: {after_wait}"
+        );
+        let rows = messages(after_wait);
+        let drained = rows
+            .iter()
+            .rposition(|r| r.0 == "tool" && r.1.contains("look at this m5q"));
+        let next = drained.and_then(|at| rows.get(at + 1));
         assert!(
-            after_wait.contains("look at this m5q"),
-            "the line did not reach the model with the wait's result: {after_wait}"
+            next.is_some_and(|r| r.0 == "user"
+                && r.1.contains("[The user sent you")
+                && r.1.contains("look at this m5q")),
+            "the message after the wait's tool result is not a mid-turn user turn carrying \
+             the line (got {next:?}): {after_wait}"
         );
         // The tool result is JSON inside the request's JSON, so its quotes
         // arrive escaped; the notification event says `event`, not `status`.
@@ -2059,13 +2073,29 @@ mod editor_status_history_reset_and_bare_agent {
                 bodies.join("\n---\n")
             ));
         } else {
-            // The walked entry sits in every request's history already; only
-            // one more mention proves it rode as a new message.
-            if bodies[4].matches("h2-w4q").count() != bodies[3].matches("h2-w4q").count() + 1 {
+            // The walked entry sits in every request's history already; the
+            // mid-turn copies on top of that prove it rode as a new message.
+            if bodies[4].matches("h2-w4q").count()
+                != bodies[3].matches("h2-w4q").count() + MID_TURN_COPIES
+            {
                 misses.push(format!(
                     "the draft Alt+Up held in the queue did not ride the next request as a new \
                  user message:\n{}\n--- previous request ---\n{}",
                     bodies[4], bodies[3]
+                ));
+            }
+            let rows = messages(&bodies[4]);
+            let drained = rows
+                .iter()
+                .rposition(|r| r.0 == "tool" && r.1.contains("h2-w4q"));
+            let next = drained.and_then(|at| rows.get(at + 1));
+            if !next.is_some_and(|r| {
+                r.0 == "user" && r.1.contains("[The user sent you") && r.1.contains("h2-w4q")
+            }) {
+                misses.push(format!(
+                    "the message after the drained tool result is not a mid-turn user turn carrying \
+                     `h2-w4q` (got {next:?}):\n{}",
+                    bodies[4]
                 ));
             }
             if bodies[4].contains("q-w4q") {

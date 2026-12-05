@@ -17,7 +17,7 @@ use crate::mcp::{
     MCP_PROMPT_META_FUNCTION_NAME_PREFIX, MCP_READ_META_FUNCTION_NAME_PREFIX,
     MCP_SEARCH_META_FUNCTION_NAME_PREFIX,
 };
-use crate::supervisor::notification::job_notification;
+use crate::supervisor::notification::{MID_TURN_REPLY_RULE, job_notification};
 use crate::supervisor::{JobHandle, JobResult, JobState, JobStatus, Supervisor, TaskKind};
 use crate::tui::job_kill_grace;
 use crate::utils::fs::TempFileGuard;
@@ -29,6 +29,7 @@ use crate::utils::{
 use anyhow::{Context, Result, anyhow, bail};
 use indexmap::IndexMap;
 use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -721,6 +722,15 @@ fn handle_check(ctx: &RequestContext, args: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// What job__collect returns when the user's Ctrl-C ends it.
+pub(crate) fn collect_interrupted(id: &str) -> Value {
+    json!({
+        "status": "interrupted",
+        "id": id,
+        "message": format!("job__collect was interrupted by the user; job '{id}' is still running in the background. Collect it again later, cancel it with job__cancel, or continue with other work."),
+    })
+}
+
 async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
     let id = args
         .get("id")
@@ -748,13 +758,7 @@ async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
         job.abort_signal.clone()
     };
 
-    let interrupted = || {
-        json!({
-            "status": "interrupted",
-            "id": id,
-            "message": format!("job__collect was interrupted by the user; job '{id}' is still running in the background. Collect it again later, cancel it with job__cancel, or continue with other work."),
-        })
-    };
+    let interrupted = || collect_interrupted(id);
 
     let user_interrupts_here = ctx.user_interrupts_here();
     loop {
@@ -786,7 +790,7 @@ async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
             return Ok(json!({
                 "status": "user_message",
                 "id": id,
-                "message": format!("job__collect stopped waiting because the user sent a message (in system_notifications); job '{id}' is still running in the background. Answer the user, then collect it again later."),
+                "message": format!("job__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Job '{id}' is still running in the background: after your reply, call job__collect on it again in the same response."),
             }));
         }
 
@@ -946,6 +950,17 @@ fn wait_timeout_arg(args: &Value) -> Result<Option<Duration>> {
     }
 }
 
+/// What job__wait returns when the user's Ctrl-C ends it.
+pub(crate) fn wait_interrupted(running: impl Serialize, unknown: impl Serialize) -> Value {
+    json!({
+        "status": "interrupted",
+        "ready": [],
+        "running": running,
+        "unknown": unknown,
+        "message": "The wait was interrupted by the user; the watched jobs are still running in the background. Wait again later, collect or cancel them, or continue with other work.",
+    })
+}
+
 async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
     let requested = wait_ids_arg(args)?;
     let timeout = wait_timeout_arg(args)?;
@@ -1037,15 +1052,7 @@ async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
             });
         }
 
-        let interrupted = || {
-            json!({
-                "status": "interrupted",
-                "ready": [],
-                "running": running,
-                "unknown": unknown,
-                "message": "The wait was interrupted by the user; the watched jobs are still running in the background. Wait again later, collect or cancel them, or continue with other work.",
-            })
-        };
+        let interrupted = || wait_interrupted(&running, &unknown);
 
         if user_interrupts_here && ctx.session_abort.as_ref().is_some_and(|s| s.aborted()) {
             break interrupted();
@@ -1069,7 +1076,7 @@ async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
                 "ready": [],
                 "running": running,
                 "unknown": unknown,
-                "message": "The wait stopped because the user sent a message (in system_notifications); the watched jobs are still running in the background. Answer the user, then wait again later.",
+                "message": format!("job__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched jobs are still running in the background: after your reply, wait again in the same response."),
             });
         }
 
@@ -4658,6 +4665,12 @@ mod tests {
                 .unwrap();
             assert_eq!(result["status"], "user_message");
             assert_eq!(result["running"], json!(["job_slow"]));
+            assert!(
+                result["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(MID_TURN_REPLY_RULE)
+            );
 
             let result = time::timeout(
                 Duration::from_secs(2),
@@ -4672,6 +4685,12 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("still running")
+            );
+            assert!(
+                result["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(MID_TURN_REPLY_RULE)
             );
             assert!(ctx.supervisor.as_ref().unwrap().read().has_job("job_slow"));
             assert!(matches!(state.lock().status, JobStatus::Running));

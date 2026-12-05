@@ -15,7 +15,9 @@ use crate::events::{AgentOutcome, Event, Origin};
 use crate::hooks::{self, HookEvent, ResolvedHook};
 use crate::mcp::is_auth_required_error;
 use crate::supervisor::mailbox::{Envelope, EnvelopePayload, Inbox, PeerRegistry, graph_agent_id};
-use crate::supervisor::notification::{SystemNotification, agent_notification};
+use crate::supervisor::notification::{
+    MID_TURN_REPLY_RULE, SystemNotification, agent_notification,
+};
 use crate::supervisor::{AgentExitStatus, AgentHandle, AgentResult, Supervisor, TaskKind};
 use crate::utils::fs::{refuse_symlinked_dir, write_private_atomic};
 use crate::utils::process::ProcessStamp;
@@ -31,6 +33,7 @@ use hooks::McpServerHooks;
 use indexmap::IndexMap;
 use log::{debug, warn};
 use parking_lot::RwLock;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -2964,6 +2967,16 @@ async fn handle_check(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
     }
 }
 
+/// What agent__collect returns when the user's Ctrl-C ends it.
+pub(crate) fn collect_interrupted(id: &str, session_id: impl Serialize) -> Value {
+    json!({
+        "status": "interrupted",
+        "id": id,
+        "session_id": session_id,
+        "message": format!("agent__collect was interrupted by the user; agent '{id}' is still running in the background. Collect it again later, cancel it with agent__cancel, or continue with other work."),
+    })
+}
+
 async fn handle_collect(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
     let id = args
         .get("id")
@@ -2991,20 +3004,13 @@ async fn handle_collect(ctx: &mut RequestContext, args: &Value) -> Result<Value>
         (sup.abort_signal_for(id), sup.session_id_for(id))
     };
 
-    let interrupted = || {
-        json!({
-            "status": "interrupted",
-            "id": id,
-            "session_id": session_id,
-            "message": format!("agent__collect was interrupted by the user; agent '{id}' is still running in the background. Collect it again later, cancel it with agent__cancel, or continue with other work."),
-        })
-    };
+    let interrupted = || collect_interrupted(id, &session_id);
     let message_arrived = || {
         json!({
             "status": "user_message",
             "id": id,
             "session_id": session_id,
-            "message": format!("agent__collect stopped waiting because the user sent a message (in system_notifications); agent '{id}' is still running in the background. Answer the user, then collect it again later."),
+            "message": format!("agent__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Agent '{id}' is still running in the background: after your reply, call agent__collect on it again in the same response."),
         })
     };
 
@@ -3158,6 +3164,17 @@ fn wait_timeout_arg(args: &Value) -> Result<Option<Duration>> {
     }
 }
 
+/// What agent__wait returns when the user's Ctrl-C ends it.
+pub(crate) fn wait_interrupted(running: impl Serialize, unknown: impl Serialize) -> Value {
+    json!({
+        "status": "interrupted",
+        "ready": [],
+        "running": running,
+        "unknown": unknown,
+        "message": "The wait was interrupted by the user; the watched agents are still running in the background. Wait again later, collect or cancel them, or continue with other work.",
+    })
+}
+
 async fn handle_wait(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
     let supervisor = ctx
         .supervisor
@@ -3261,15 +3278,7 @@ async fn handle_wait(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
             });
         }
 
-        let interrupted = || {
-            json!({
-                "status": "interrupted",
-                "ready": [],
-                "running": running,
-                "unknown": unknown,
-                "message": "The wait was interrupted by the user; the watched agents are still running in the background. Wait again later, collect or cancel them, or continue with other work.",
-            })
-        };
+        let interrupted = || wait_interrupted(&running, &unknown);
 
         if user_interrupts_here && ctx.session_abort.as_ref().is_some_and(|s| s.aborted()) {
             break interrupted();
@@ -3293,7 +3302,7 @@ async fn handle_wait(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
                 "ready": [],
                 "running": running,
                 "unknown": unknown,
-                "message": "The wait stopped because the user sent a message (in system_notifications); the watched agents are still running in the background. Answer the user, then wait again later.",
+                "message": format!("agent__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched agents are still running in the background: after your reply, wait again in the same response."),
             });
         }
 
@@ -18318,6 +18327,12 @@ mod tests {
                 .unwrap();
             assert_eq!(result["status"], "user_message");
             assert_eq!(result["running"], json!(["slow"]));
+            assert!(
+                result["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(MID_TURN_REPLY_RULE)
+            );
 
             let result = time::timeout(
                 Duration::from_secs(2),
@@ -18332,6 +18347,12 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("still running")
+            );
+            assert!(
+                result["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(MID_TURN_REPLY_RULE)
             );
 
             {

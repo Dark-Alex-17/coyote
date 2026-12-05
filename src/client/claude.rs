@@ -382,6 +382,7 @@ pub fn claude_build_chat_completions_body(
     let system_message = extract_system_message(&mut messages);
 
     let mut network_image_urls = vec![];
+    let user_after_tool = model.accepts_user_after_tool();
 
     let messages_len = messages.len();
     let messages: Vec<Value> = messages
@@ -437,6 +438,10 @@ pub fn claude_build_chat_completions_body(
                     sequence,
                     round_starts,
                 }) => {
+                    // The user's mid-turn text goes after every tool_result
+                    // of its round's user message: the API rejects text ahead
+                    // of a tool_result.
+                    let user_text_block = |text: String| json!({"type": "text", "text": text});
                     if !sequence {
                         let mut assistant_parts = vec![];
                         let mut user_parts = vec![];
@@ -480,6 +485,14 @@ pub fn claude_build_chat_completions_body(
                                 "content": claude_tool_result_content(tool_result),
                             }));
                         }
+                        if user_after_tool {
+                            user_parts.extend(
+                                tool_results
+                                    .iter()
+                                    .filter_map(ToolResult::user_turn_text)
+                                    .map(user_text_block),
+                            );
+                        }
                         // Empty tool_results (reachable via deserialized sessions) must not emit an empty pair.
                         if assistant_parts.is_empty() {
                             vec![]
@@ -503,6 +516,7 @@ pub fn claude_build_chat_completions_body(
                         let mut messages = vec![];
                         let mut assistant_parts: Vec<Value> = vec![];
                         let mut user_parts: Vec<Value> = vec![];
+                        let mut pending_user_text: Vec<String> = vec![];
                         let mut chunk_ids: HashSet<&str> = HashSet::new();
                         for (index, tool_result) in tool_results.iter().enumerate() {
                             let id_collision = tool_result
@@ -518,6 +532,7 @@ pub fn claude_build_chat_completions_body(
                                 messages.push(
                                     json!({ "role": "assistant", "content": assistant_parts }),
                                 );
+                                user_parts.extend(pending_user_text.drain(..).map(user_text_block));
                                 messages.push(json!({ "role": "user", "content": user_parts }));
                                 assistant_parts = vec![];
                                 user_parts = vec![];
@@ -564,10 +579,14 @@ pub fn claude_build_chat_completions_body(
                                 "tool_use_id": tool_result.call.id,
                                 "content": claude_tool_result_content(tool_result),
                             }));
+                            if user_after_tool {
+                                pending_user_text.extend(tool_result.user_turn_text());
+                            }
                         }
                         if !assistant_parts.is_empty() {
                             messages
                                 .push(json!({ "role": "assistant", "content": assistant_parts }));
+                            user_parts.extend(pending_user_text.drain(..).map(user_text_block));
                             messages.push(json!({ "role": "user", "content": user_parts }));
                         }
                         messages
@@ -902,6 +921,43 @@ mod tests {
         sequence: bool,
         prompt_cache: bool,
     ) -> Value {
+        build_body_for("claude-test", tool_results, text, sequence, vec![], prompt_cache)
+    }
+
+    fn build_body(tool_results: Vec<ToolResult>, prompt_cache: bool) -> Value {
+        build_body_with(tool_results, "", true, prompt_cache)
+    }
+
+    fn build_body_rounds(tool_results: Vec<ToolResult>, round_starts: Vec<usize>) -> Value {
+        build_body_for("claude-test", tool_results, "", true, round_starts, false)
+    }
+
+    fn build_body_for(
+        model_name: &str,
+        tool_results: Vec<ToolResult>,
+        text: &str,
+        sequence: bool,
+        round_starts: Vec<usize>,
+        prompt_cache: bool,
+    ) -> Value {
+        build_body_for_model(
+            &Model::new("claude", model_name),
+            tool_results,
+            text,
+            sequence,
+            round_starts,
+            prompt_cache,
+        )
+    }
+
+    fn build_body_for_model(
+        model: &Model,
+        tool_results: Vec<ToolResult>,
+        text: &str,
+        sequence: bool,
+        round_starts: Vec<usize>,
+        prompt_cache: bool,
+    ) -> Value {
         let data = ChatCompletionsData {
             messages: vec![
                 Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
@@ -911,36 +967,6 @@ mod tests {
                         tool_results,
                         text: text.to_string(),
                         sequence,
-                        round_starts: vec![],
-                    }),
-                ),
-            ],
-            temperature: None,
-            top_p: None,
-            reasoning_effort: None,
-            functions: None,
-            stream: false,
-            prompt_cache_ttl: None,
-            structured_output: None,
-        };
-        claude_build_chat_completions_body(data, &Model::new("claude", "claude-test"), prompt_cache)
-            .unwrap()
-    }
-
-    fn build_body(tool_results: Vec<ToolResult>, prompt_cache: bool) -> Value {
-        build_body_with(tool_results, "", true, prompt_cache)
-    }
-
-    fn build_body_rounds(tool_results: Vec<ToolResult>, round_starts: Vec<usize>) -> Value {
-        let data = ChatCompletionsData {
-            messages: vec![
-                Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
-                Message::new(
-                    MessageRole::Assistant,
-                    MessageContent::ToolCalls(MessageContentToolCalls {
-                        tool_results,
-                        text: String::new(),
-                        sequence: true,
                         round_starts,
                     }),
                 ),
@@ -953,8 +979,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
         };
-        claude_build_chat_completions_body(data, &Model::new("claude", "claude-test"), false)
-            .unwrap()
+        claude_build_chat_completions_body(data, model, prompt_cache).unwrap()
     }
 
     fn multi_turn_data(
@@ -2127,5 +2152,113 @@ mod tests {
             body.to_string(),
             r#"{"model":"claude-test","messages":[{"role":"user","content":"hello"}]}"#
         );
+    }
+
+    fn user_message_result(id: &str, message: &str) -> ToolResult {
+        let mut result = tool_result(id, None);
+        result.user_messages = vec![message.into()];
+        result
+    }
+
+    fn block_types(message: &Value) -> Vec<&str> {
+        message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["type"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn non_sequence_appends_user_turn_text_after_tool_results() {
+        let last = user_message_result("toolu_B", "stop and answer me");
+        let expected = last.user_turn_text().unwrap();
+        let body = build_body_for(
+            "claude-test",
+            vec![tool_result("toolu_A", None), last],
+            "",
+            false,
+            vec![],
+            false,
+        );
+
+        let user = &body["messages"][2];
+        assert_eq!(block_types(user), ["tool_result", "tool_result", "text"]);
+        assert_eq!(user["content"][2]["text"], expected, "body: {body}");
+    }
+
+    #[test]
+    fn sequence_puts_user_turn_text_in_its_own_round_only() {
+        let first = user_message_result("toolu_A", "hi");
+        let expected = first.user_turn_text().unwrap();
+        let body = build_body_for(
+            "claude-test",
+            vec![first, tool_result("toolu_B", None)],
+            "",
+            true,
+            vec![1],
+            false,
+        );
+
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5, "body: {body}");
+        assert_eq!(block_types(&messages[2]), ["tool_result", "text"]);
+        assert_eq!(messages[2]["content"][1]["text"], expected);
+        assert_eq!(block_types(&messages[4]), ["tool_result"]);
+    }
+
+    #[test]
+    fn sequence_user_turn_text_follows_every_tool_result_of_its_chunk() {
+        let body = build_body_for(
+            "claude-test",
+            vec![
+                user_message_result("toolu_A", "hi"),
+                tool_result("toolu_B", None),
+                tool_result("toolu_C", None),
+            ],
+            "",
+            true,
+            vec![],
+            false,
+        );
+
+        assert_eq!(
+            block_types(&body["messages"][2]),
+            ["tool_result", "tool_result", "tool_result", "text"],
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_marks_the_user_turn_text_block() {
+        let body = build_body_for(
+            "claude-test",
+            vec![user_message_result("toolu_A", "hi")],
+            "",
+            true,
+            vec![],
+            true,
+        );
+
+        let content = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["cache_control"], json!({ "type": "ephemeral" }));
+        assert!(content[0].get("cache_control").is_none(), "body: {body}");
+    }
+
+    #[test]
+    fn a_model_refusing_user_after_tool_gets_no_user_turn_text() {
+        for sequence in [false, true] {
+            let body = build_body_for_model(
+                &Model::refusing_user_after_tool("claude", "claude-test"),
+                vec![user_message_result("toolu_A", "hi")],
+                "",
+                sequence,
+                vec![],
+                false,
+            );
+
+            assert_eq!(block_types(&body["messages"][2]), ["tool_result"]);
+        }
     }
 }
