@@ -13,7 +13,7 @@
 //! model note or a log line.
 
 use crate::mesh::canonical_hash;
-use crate::mesh::decline::{DeclineKind, PeerDecline};
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::fetch::{
     FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
@@ -560,13 +560,22 @@ impl fmt::Display for AccessError {
 }
 
 impl AccessError {
-    /// The sentence as a log line carries it, as `SendError::log_text` writes it: a
-    /// refusal or a silence names the session by its short hash alone.
+    /// The sentence as a log line carries it, as `SendError::log_text` writes it.
     pub(crate) fn log_text(&self) -> String {
+        self.decline_log_text()
+    }
+}
+
+impl DeclineLog for AccessError {
+    fn declined(&self) -> Option<&PeerDecline> {
         match self {
-            Self::Declined(d) => Self::Declined(d.clone().named(None)).to_string(),
-            other => other.to_string(),
+            Self::Declined(d) => Some(d),
+            _ => None,
         }
+    }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
     }
 }
 

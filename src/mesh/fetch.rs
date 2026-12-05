@@ -12,7 +12,7 @@
 
 use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
 use crate::mesh::card::StatusCard;
-use crate::mesh::decline::{DeclineKind, PeerDecline};
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent, MeshHooks};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::inbox::StageError;
@@ -977,13 +977,22 @@ impl fmt::Display for FetchError {
 }
 
 impl FetchError {
-    /// The sentence as a log line carries it, as `SendError::log_text` writes it: a
-    /// refusal or a silence names the session by its short hash alone.
+    /// The sentence as a log line carries it, as `SendError::log_text` writes it.
     pub(crate) fn log_text(&self) -> String {
+        self.decline_log_text()
+    }
+}
+
+impl DeclineLog for FetchError {
+    fn declined(&self) -> Option<&PeerDecline> {
         match self {
-            Self::Declined(d) => Self::Declined(d.clone().named(None)).to_string(),
-            other => other.to_string(),
+            Self::Declined(d) => Some(d),
+            _ => None,
         }
+    }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
     }
 }
 

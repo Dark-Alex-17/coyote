@@ -1,5 +1,5 @@
 use crate::mesh::brief::{Digest, digest_objective_for};
-use crate::mesh::decline::{DeclineKind, PeerDecline};
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::message::Route;
 use crate::mesh::node::{MeshRuntime, MeshSlot};
 use crate::mesh::request::{
@@ -631,13 +631,22 @@ pub(crate) enum StatusError {
 }
 
 impl StatusError {
-    /// The sentence as a log line carries it, as `SendError::log_text` writes it: a
-    /// refusal or a silence names the session by its short hash alone.
+    /// The sentence as a log line carries it, as `SendError::log_text` writes it.
     pub(crate) fn log_text(&self) -> String {
+        self.decline_log_text()
+    }
+}
+
+impl DeclineLog for StatusError {
+    fn declined(&self) -> Option<&PeerDecline> {
         match self {
-            Self::Declined(d) => Self::Declined(d.clone().named(None)).to_string(),
-            other => other.to_string(),
+            Self::Declined(d) => Some(d),
+            _ => None,
         }
+    }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
     }
 }
 

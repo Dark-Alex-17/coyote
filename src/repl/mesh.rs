@@ -2834,10 +2834,10 @@ fn quoted_status_failure(err: StatusError, who: &str) -> anyhow::Error {
     }
 }
 
-/// A send failure as the REPL shows it: a peer-side refusal quoted as `quoted_peer_side`
-/// quotes it, with the peer named `who`, and a line that opens on the session's hash
-/// (busy, unreachable, not trusted) opened on `who`, its `<user> / <session>` name, quoted
-/// as it stands, with the short hash after it.
+/// A send failure as the REPL shows it: a peer-side refusal or silence quoted as
+/// `quoted_peer_side` quotes it, with the peer named `who`, and a line that opens on the
+/// session's hash (busy, unreachable, not trusted) opened on `who`, its
+/// `<user> / <session>` name, quoted as it stands, with the short hash after it.
 fn quoted_send_failure(err: anyhow::Error, who: &str) -> anyhow::Error {
     let (word, lead, destination) = match err.downcast_ref::<SendError>() {
         Some(send @ SendError::Declined(d)) => {
@@ -2894,8 +2894,8 @@ fn session_led_or_plain(text: String, who: &str, destination: &str) -> anyhow::E
     session_led(&text, &lead, "", who, destination).unwrap_or_else(|| anyhow!(text))
 }
 
-/// An access request failure as the REPL shows it: a peer-side refusal quoted as
-/// `quoted_peer_side` quotes it, and the peer of that refusal or a busy or unreachable
+/// An access request failure as the REPL shows it: a peer-side refusal or silence quoted
+/// as `quoted_peer_side` quotes it, and the peer of that refusal or a busy or unreachable
 /// session named by `who`, its `<user> / <session>` name, as `quoted_send_failure` names
 /// it.
 fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyhow::Error {
@@ -2921,8 +2921,9 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
     session_led(&text, &lead, word, who, destination).unwrap_or_else(|| anyhow!(text))
 }
 
-/// A fetch failure as the REPL shows it: a peer-side refusal quoted as `quoted_peer_side`
-/// quotes it, with the peer named `who` as `quoted_send_failure` names it.
+/// A fetch failure as the REPL shows it: a peer-side refusal or silence quoted as
+/// `quoted_peer_side` quotes it, with the peer named `who` as `quoted_send_failure` names
+/// it.
 fn quoted_fetch_failure(err: FileFetchError, who: &str) -> anyhow::Error {
     match &err {
         FileFetchError::Declined(d) => {

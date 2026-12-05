@@ -9,7 +9,7 @@
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
-use crate::mesh::decline::{DeclineKind, PeerDecline};
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::MeshEvent;
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
@@ -1856,6 +1856,19 @@ pub(crate) fn propagation_remedy(err: &PropagationError) -> &'static str {
 
 impl std::error::Error for SendError {}
 
+impl DeclineLog for SendError {
+    fn declined(&self) -> Option<&PeerDecline> {
+        match self {
+            Self::Declined(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
+    }
+}
+
 impl SendError {
     /// The variant as a stable snake_case token, for hooks and a tool result's `kind`.
     pub(crate) fn class(&self) -> &'static str {
@@ -1882,12 +1895,9 @@ impl SendError {
         }
     }
 
-    /// The sentence as a log line carries it: a refusal or a silence names the peer by
-    /// its short hash alone, never by the `<user> / <session>` name the user is shown,
-    /// which can be one of the user's own aliases.
+    /// The sentence as a log line carries it: the peer is named by its short hash alone.
     pub(crate) fn log_text(&self) -> String {
         match self {
-            Self::Declined(d) => Self::Declined(d.clone().named(None)).to_string(),
             Self::LeftNoPropagationNode {
                 destination, age, ..
             } => Self::LeftNoPropagationNode {
@@ -1904,7 +1914,7 @@ impl SendError {
                 after: *after,
             }
             .to_string(),
-            other => other.to_string(),
+            other => other.decline_log_text(),
         }
     }
 }

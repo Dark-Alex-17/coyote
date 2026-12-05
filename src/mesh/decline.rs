@@ -175,6 +175,20 @@ impl fmt::Display for PeerDecline {
     }
 }
 
+/// An error that can carry a peer's decline. In a log line the decline names the peer by
+/// its short hash alone, never by the `<user> / <session>` name the user is shown, which
+/// can be one of the user's own aliases.
+pub(crate) trait DeclineLog: fmt::Display + Sized {
+    fn declined(&self) -> Option<&PeerDecline>;
+    fn with_decline(&self, decline: PeerDecline) -> Self;
+    fn decline_log_text(&self) -> String {
+        match self.declined() {
+            Some(decline) => self.with_decline(decline.clone().named(None)).to_string(),
+            None => self.to_string(),
+        }
+    }
+}
+
 /// `sentence` with the first quoted `display_name` in it, as the sentences quote it, kept
 /// as a peer run and the rest as this node's own text, so every command in it follows
 /// the prefix while the name stays as written.
