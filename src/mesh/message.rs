@@ -345,7 +345,7 @@ struct Arrival {
 }
 
 /// What either decoder read from the body, minus the route's own keys.
-struct Words {
+struct DecodedBody {
     kind: PeerKind,
     id: String,
     in_reply_to: Option<String>,
@@ -359,62 +359,92 @@ struct Words {
     dropped_parts: u32,
 }
 
-impl From<PeerBody> for Words {
+impl From<PeerBody> for DecodedBody {
     /// The body's `timestamp` is the caller's to put in `Arrival::sent_at`.
-    fn from(body: PeerBody) -> Self {
+    fn from(
+        PeerBody {
+            kind,
+            id,
+            in_reply_to,
+            title,
+            content,
+            fields,
+            timestamp: _,
+            thread,
+            disposition,
+            retry_after,
+            parts,
+            dropped_parts,
+        }: PeerBody,
+    ) -> Self {
         Self {
-            kind: body.kind,
-            id: body.id,
-            in_reply_to: body.in_reply_to,
-            title: body.title,
-            content: body.content,
-            fields: body.fields,
-            thread: body.thread,
-            disposition: body.disposition,
-            retry_after: body.retry_after,
-            parts: body.parts,
-            dropped_parts: body.dropped_parts,
+            kind,
+            id,
+            in_reply_to,
+            title,
+            content,
+            fields,
+            thread,
+            disposition,
+            retry_after,
+            parts,
+            dropped_parts,
         }
     }
 }
 
-impl From<LxmfPeer> for Words {
-    fn from(peer: LxmfPeer) -> Self {
+impl From<LxmfPeer> for DecodedBody {
+    fn from(
+        LxmfPeer {
+            name_hash: _,
+            kind,
+            id,
+            in_reply_to,
+            title,
+            content,
+            fields,
+            thread,
+            disposition,
+            retry_after,
+            parts,
+            dropped_parts,
+        }: LxmfPeer,
+    ) -> Self {
         Self {
-            kind: peer.kind,
-            id: peer.id,
-            in_reply_to: peer.in_reply_to,
-            title: peer.title,
-            content: peer.content,
-            fields: peer.fields,
-            thread: peer.thread,
-            disposition: peer.disposition,
-            retry_after: peer.retry_after,
-            parts: peer.parts,
-            dropped_parts: peer.dropped_parts,
+            kind,
+            id,
+            in_reply_to,
+            title,
+            content,
+            fields,
+            thread,
+            disposition,
+            retry_after,
+            parts,
+            dropped_parts,
         }
     }
 }
 
 impl RawPeerMessage {
-    fn arrived(arrival: Arrival, words: Words) -> Self {
+    fn arrived(arrival: Arrival, body: DecodedBody) -> Self {
         Self {
             source_identity: arrival.source_identity,
             source_destination: arrival.source_destination,
             destination: arrival.destination,
-            title: words.title,
-            content: words.content,
-            fields: words.fields,
+            title: body.title,
+            content: body.content,
+            fields: body.fields,
             timestamp: arrival.sent_at.unwrap_or(ABSENT_CLOCK),
-            message_id: words.id,
-            in_reply_to: words.in_reply_to,
-            kind: words.kind,
+            message_id: body.id,
+            in_reply_to: body.in_reply_to,
+            kind: body.kind,
             via: arrival.via,
-            thread: words.thread,
-            disposition: words.disposition,
-            retry_after: words.retry_after,
-            parts: words.parts,
-            dropped_parts: words.dropped_parts,
+            thread: body.thread,
+            disposition: body.disposition,
+            retry_after: body.retry_after,
+            parts: body.parts,
+            dropped_parts: body.dropped_parts,
         }
     }
 }
@@ -3557,7 +3587,7 @@ impl Handler for PeerMessageHandler {
                 sent_at: body.timestamp,
                 via: PeerVia::Direct,
             },
-            Words::from(body),
+            DecodedBody::from(body),
         );
         debug!("Mesh {kind} {id} from {id8} (instance {dest8}) received on link {link}");
         // Staging an inline file writes to disk, so the sanitising runs off the request
@@ -3629,7 +3659,7 @@ impl InboundSink for PeerRouting<'_> {
                             sent_at: Some(message.timestamp),
                             via: PeerVia::StoreAndForward,
                         },
-                        Words::from(peer),
+                        DecodedBody::from(peer),
                     ),
                 )
             }
