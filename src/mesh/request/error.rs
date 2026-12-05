@@ -322,8 +322,9 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
 /// peer takes the same request later; a peer that could not read what was sent meets a
 /// retry with the same answer; a name it does not know wants checking. The two codes
 /// that decline the requester are lifted only on the peer's side; no caller wraps
-/// `NoAccess` (the send and access paths turn it into a refused `PeerDecline`, the knock
-/// counts it as heard), so that row serves only a code that slipped past.
+/// `NoAccess` (the send, access, fetch and status paths turn it into a refused
+/// `PeerDecline`, the knock counts it as heard), so that row serves only a code that
+/// slipped past.
 pub(crate) fn refusal_remedy(code: RefusalCode) -> &'static str {
     match code {
         RefusalCode::Throttled => "Wait a minute and try again",

@@ -3095,7 +3095,6 @@ mod tests {
     /// carry; a variant added to `RecipientOutcome` without a word here goes red.
     #[test]
     fn the_broadcast_description_promises_exactly_the_recipient_outcomes() {
-        use crate::mesh::decline::PeerDecline;
         use crate::mesh::message::RecipientOutcome;
 
         let broadcast = mesh_function_declarations()

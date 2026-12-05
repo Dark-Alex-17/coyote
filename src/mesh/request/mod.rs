@@ -46,8 +46,9 @@ pub(crate) fn short(hash: &str) -> &str {
     hash.get(..LOGGED_HASH_CHARS).unwrap_or(hash)
 }
 
-/// `left_mesh_hint` for an error that kept only whether the peer was recently seen; a
-/// link that never came up (`RequestError::LinkActivationTimeout`) carries it too.
+/// `crate::mesh::message::left_mesh_hint` for an error that kept only whether the peer
+/// was recently seen; a link that never came up (`RequestError::LinkActivationTimeout`)
+/// carries it too.
 pub(crate) fn left_mesh_hint_when(recently_seen: bool) -> &'static str {
     if recently_seen {
         " It may have left the mesh; a session that crashes or loses its network says nothing."

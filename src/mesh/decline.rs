@@ -1,3 +1,7 @@
+//! The sentence every surface shows when a peer refuses a request or stays silent once
+//! the link is up, with the `next_action` that goes with it. Either way the remedy is on
+//! the peer's side, so the sentence names the command its owner runs.
+
 use crate::mesh::display_text;
 use crate::mesh::notify::NoticeText;
 use crate::mesh::people::{WHO_MAX_CHARS, hash_after};
@@ -47,6 +51,7 @@ impl PeerDecline {
         }
     }
 
+    /// The peer opened the link and then said nothing; `named` names it.
     pub(crate) fn silent(destination: &str, own_destination: String) -> Self {
         Self {
             kind: DeclineKind::Silent,

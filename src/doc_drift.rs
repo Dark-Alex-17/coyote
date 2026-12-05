@@ -590,9 +590,11 @@ mod source_reads {
         let fmts = method_bodies("src/mesh/request/error.rs", "fmt");
         assert_eq!(fmts.len(), 2, "{fmts:?}");
         assert!(
-            fmts.iter().all(|body| body.starts_with("    fn fmt(")),
+            fmts.iter()
+                .all(|body| body.starts_with("    fn fmt(") && body.ends_with("\n    }")),
             "{fmts:?}"
         );
+        assert_ne!(fmts[0], fmts[1]);
         assert_eq!(
             string_literals(&fn_body("src/mesh/people.rs", "hash_after")),
             ["/ {}", " ({dest8})"]
@@ -630,6 +632,19 @@ mod source_reads {
                 .lines()
                 .any(|line| line.trim_start().starts_with("//")),
             "{source}"
+        );
+        let error_rs = production_source("src/mesh/request/error.rs");
+        assert!(
+            !error_rs.contains("Every caller ends this message with its own full stop")
+                && error_rs.contains("if let Some(who) = retried_to {"),
+            "{error_rs}"
+        );
+        assert!(!error_rs.contains("#[test]"), "{error_rs}");
+        assert!(
+            !error_rs
+                .lines()
+                .any(|line| line.trim_start().starts_with("//")),
+            "{error_rs}"
         );
     }
 
@@ -6622,11 +6637,11 @@ fn the_knock_pages_state_the_rate_limit_the_bucket_sets() {
 }
 
 /// Every page that quotes what a peer's `NoAccess` prints carries each static piece of the
-/// refused `PeerDecline` sentence: the `.mesh status`, `.mesh messaging send` and `.mesh access
-/// ask` sections of the Commands page, the requests section of the Trust Model page and
-/// the Platform page's rejoin step. Every quote shows the peer's name in quotes and closes
-/// on the trust fact, the `.mesh status` quote ends with the live-only tail `StatusError`
-/// appends, and the Mesh page quotes the `next_action` that goes with it.
+/// refused `PeerDecline` sentence: the `.mesh status`, `.mesh messaging send` and
+/// `.mesh access ask` sections of the Commands page, the requests section of the Trust
+/// Model page and the Platform page's rejoin step. Every quote shows the peer's name in
+/// quotes and closes on the trust fact, the `.mesh status` quote ends with the live-only
+/// tail `StatusError` appends, and the Mesh page quotes the `next_action` that goes with it.
 #[test]
 fn the_pages_quote_a_peers_refusal_with_the_side_that_has_to_act() {
     let destination = "ab".repeat(16);
@@ -13039,8 +13054,8 @@ mod mesh_docs {
     }
 
     /// The free `named_peer` in `src/mesh/decline.rs` names a session
-    /// `"<user> / <session>" (<dest8>)`, the short hash left out when the name already ends on
-    /// it, so a session with no name of its own never reads its hash twice.
+    /// `"<user> / <session>" (<dest8>)`, the short hash left out when the name already
+    /// ends on it, so a session with no name of its own never reads its hash twice.
     fn assert_named_peer_quotes_the_name_before_the_hash_once() {
         let body = fn_body("src/mesh/decline.rs", "named_peer");
         let literals = string_literals(&body);

@@ -25,6 +25,7 @@ use crate::mesh::propagation::{
 use crate::mesh::propagation_fetch::{Delivery, HoldPolicy, InboundMessage, InboundSink};
 use crate::mesh::propagation_nodes::NodePurpose;
 use crate::mesh::protocol::describe_version;
+// pub(crate): access, propagation_fetch and doc_drift import it from here.
 pub(crate) use crate::mesh::request::left_mesh_hint_when;
 use crate::mesh::request::{
     AdmittedRequest, DEFAULT_LINK_TIMEOUT, Handler, MESSAGE_PATH, NAME_HASH_LEN, OriginName,
