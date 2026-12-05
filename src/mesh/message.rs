@@ -331,6 +331,94 @@ pub(crate) struct RawPeerMessage {
     pub dropped_parts: u32,
 }
 
+/// The clock a message reads with when its sender sent nothing finite.
+const ABSENT_CLOCK: f64 = 0.0;
+
+/// Who sent a message, where it arrived, by which route, and the sender's clock.
+struct Arrival {
+    source_identity: String,
+    source_destination: String,
+    destination: String,
+    /// `None` reads as `ABSENT_CLOCK`.
+    sent_at: Option<f64>,
+    via: PeerVia,
+}
+
+/// What either decoder read from the body, minus the route's own keys.
+struct Words {
+    kind: PeerKind,
+    id: String,
+    in_reply_to: Option<String>,
+    title: Option<String>,
+    content: String,
+    fields: Option<serde_json::Value>,
+    thread: Option<String>,
+    disposition: Option<Disposition>,
+    retry_after: Option<u32>,
+    parts: Vec<RawPart>,
+    dropped_parts: u32,
+}
+
+impl From<PeerBody> for Words {
+    /// The body's `timestamp` is the caller's to put in `Arrival::sent_at`.
+    fn from(body: PeerBody) -> Self {
+        Self {
+            kind: body.kind,
+            id: body.id,
+            in_reply_to: body.in_reply_to,
+            title: body.title,
+            content: body.content,
+            fields: body.fields,
+            thread: body.thread,
+            disposition: body.disposition,
+            retry_after: body.retry_after,
+            parts: body.parts,
+            dropped_parts: body.dropped_parts,
+        }
+    }
+}
+
+impl From<LxmfPeer> for Words {
+    fn from(peer: LxmfPeer) -> Self {
+        Self {
+            kind: peer.kind,
+            id: peer.id,
+            in_reply_to: peer.in_reply_to,
+            title: peer.title,
+            content: peer.content,
+            fields: peer.fields,
+            thread: peer.thread,
+            disposition: peer.disposition,
+            retry_after: peer.retry_after,
+            parts: peer.parts,
+            dropped_parts: peer.dropped_parts,
+        }
+    }
+}
+
+impl RawPeerMessage {
+    fn arrived(arrival: Arrival, words: Words) -> Self {
+        Self {
+            source_identity: arrival.source_identity,
+            source_destination: arrival.source_destination,
+            destination: arrival.destination,
+            title: words.title,
+            content: words.content,
+            fields: words.fields,
+            timestamp: arrival.sent_at.unwrap_or(ABSENT_CLOCK),
+            message_id: words.id,
+            in_reply_to: words.in_reply_to,
+            kind: words.kind,
+            via: arrival.via,
+            thread: words.thread,
+            disposition: words.disposition,
+            retry_after: words.retry_after,
+            parts: words.parts,
+            dropped_parts: words.dropped_parts,
+        }
+    }
+}
+
 impl PeerMessage {
     /// The one place peer text is cleaned: title, content and ids are capped and stripped
     /// of escapes and invisible characters, and `fields` loses every string leaf's
@@ -370,7 +458,7 @@ impl PeerMessage {
             timestamp: if raw.timestamp.is_finite() {
                 raw.timestamp
             } else {
-                0.0
+                ABSENT_CLOCK
             },
             message_id: display_text(&raw.message_id, PEER_ID_MAX_CHARS).unwrap_or_default(),
             in_reply_to: raw
@@ -1188,6 +1276,53 @@ fn kind_of(body: MapReader<'_>) -> Option<PeerKind> {
         .and_then(|name| PeerKind::from_wire_name(&name))
 }
 
+/// The keys both decoders judge alike: kind, id and in_reply_to.
+struct DecodedCore {
+    kind: PeerKind,
+    id: String,
+    in_reply_to: Option<String>,
+}
+
+/// Why `DecodedCore::decode` refused a body; each route words it in its own text.
+enum CoreRefusal {
+    Kind,
+    /// Absent, not text, or empty.
+    IdMissing,
+    /// Too long or outside the id alphabet.
+    IdInvalid,
+    InReplyTo,
+    ReplyWithoutInReplyTo,
+}
+
+impl DecodedCore {
+    /// Judges kind, then id, then in_reply_to, then that a reply names one, stopping at
+    /// the first failure. A bulletin's in_reply_to is dropped only once it has passed.
+    fn decode(body: MapReader<'_>) -> Result<Self, CoreRefusal> {
+        let kind = kind_of(body).ok_or(CoreRefusal::Kind)?;
+        let id = body
+            .text_lossy("id")
+            .and_then(Result::ok)
+            .filter(|id| !id.is_empty())
+            .ok_or(CoreRefusal::IdMissing)?;
+        if !is_wire_id(&id) {
+            return Err(CoreRefusal::IdInvalid);
+        }
+        let in_reply_to = match body.text_lossy("in_reply_to") {
+            None => None,
+            Some(Ok(id)) if is_wire_id(&id) => Some(id),
+            Some(_) => return Err(CoreRefusal::InReplyTo),
+        };
+        if kind == PeerKind::Reply && in_reply_to.is_none() {
+            return Err(CoreRefusal::ReplyWithoutInReplyTo);
+        }
+        Ok(Self {
+            kind,
+            id,
+            in_reply_to: in_reply_to.filter(|_| kind != PeerKind::Bulletin),
+        })
+    }
+}
+
 /// The optional keys beside the words, read the same way on both routes.
 struct BodyExtras {
     thread: Option<String>,
@@ -1240,24 +1375,18 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
     if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err("v is missing or not the supported version");
     }
-    let kind = kind_of(body).ok_or("kind is missing or unknown")?;
-    let id = body
-        .text_lossy("id")
-        .and_then(Result::ok)
-        .filter(|id| is_wire_id(id))
-        .ok_or("id is missing, blank, too long or outside the id alphabet")?;
-    let in_reply_to = match body.text_lossy("in_reply_to") {
-        None => None,
-        Some(text) => Some(
-            text.ok()
-                .filter(|id| is_wire_id(id))
-                .ok_or("in_reply_to is not a message id")?,
-        ),
-    };
-    if kind == PeerKind::Reply && in_reply_to.is_none() {
-        return Err(REPLY_WITHOUT_IN_REPLY_TO);
-    }
-    let in_reply_to = in_reply_to.filter(|_| kind != PeerKind::Bulletin);
+    let DecodedCore {
+        kind,
+        id,
+        in_reply_to,
+    } = DecodedCore::decode(body).map_err(|refusal| match refusal {
+        CoreRefusal::Kind => "kind is missing or unknown",
+        CoreRefusal::IdMissing | CoreRefusal::IdInvalid => {
+            "id is missing, blank, too long or outside the id alphabet"
+        }
+        CoreRefusal::InReplyTo => "in_reply_to is not a message id",
+        CoreRefusal::ReplyWithoutInReplyTo => REPLY_WITHOUT_IN_REPLY_TO,
+    })?;
     let title = match body.text_lossy("title") {
         None => None,
         Some(text) => Some(
@@ -1360,28 +1489,24 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
         Typed::Payload { name_hash, data } => (name_hash, data),
     };
     let data = MapReader::new(data, Dupes::FirstWins);
-    let Some(kind) = kind_of(data) else {
-        return PeerLxmf::Malformed("kind is missing or unknown");
+    let DecodedCore {
+        kind,
+        id,
+        in_reply_to,
+    } = match DecodedCore::decode(data) {
+        Ok(core) => core,
+        Err(refusal) => {
+            return PeerLxmf::Malformed(match refusal {
+                CoreRefusal::Kind => "kind is missing or unknown",
+                CoreRefusal::IdMissing => "id is missing or blank",
+                CoreRefusal::IdInvalid => {
+                    "id is too long or has characters outside the id alphabet"
+                }
+                CoreRefusal::InReplyTo => "in_reply_to is not a message id",
+                CoreRefusal::ReplyWithoutInReplyTo => REPLY_WITHOUT_IN_REPLY_TO,
+            });
+        }
     };
-    let Some(id) = data
-        .text_lossy("id")
-        .and_then(Result::ok)
-        .filter(|id| !id.is_empty())
-    else {
-        return PeerLxmf::Malformed("id is missing or blank");
-    };
-    if !is_wire_id(&id) {
-        return PeerLxmf::Malformed("id is too long or has characters outside the id alphabet");
-    }
-    let in_reply_to = match data.text_lossy("in_reply_to") {
-        None => None,
-        Some(Ok(id)) if is_wire_id(&id) => Some(id),
-        Some(_) => return PeerLxmf::Malformed("in_reply_to is not a message id"),
-    };
-    if kind == PeerKind::Reply && in_reply_to.is_none() {
-        return PeerLxmf::Malformed(REPLY_WITHOUT_IN_REPLY_TO);
-    }
-    let in_reply_to = in_reply_to.filter(|_| kind != PeerKind::Bulletin);
     let BodyExtras {
         thread,
         disposition,
@@ -3424,24 +3549,16 @@ impl Handler for PeerMessageHandler {
         // id is echoed; the alphabet check in `from_request_body` has already bounded it.
         let id = body.id.clone();
         let kind = body.kind;
-        let raw = RawPeerMessage {
-            source_identity: identity_hex.clone(),
-            source_destination: destination_hex.clone(),
-            destination: surface.local_destination().unwrap_or_default(),
-            title: body.title,
-            content: body.content,
-            fields: body.fields,
-            timestamp: body.timestamp.unwrap_or(0.0),
-            message_id: body.id,
-            in_reply_to: body.in_reply_to,
-            kind: body.kind,
-            via: PeerVia::Direct,
-            thread: body.thread,
-            disposition: body.disposition,
-            retry_after: body.retry_after,
-            parts: body.parts,
-            dropped_parts: body.dropped_parts,
-        };
+        let raw = RawPeerMessage::arrived(
+            Arrival {
+                source_identity: identity_hex.clone(),
+                source_destination: destination_hex.clone(),
+                destination: surface.local_destination().unwrap_or_default(),
+                sent_at: body.timestamp,
+                via: PeerVia::Direct,
+            },
+            Words::from(body),
+        );
         debug!("Mesh {kind} {id} from {id8} (instance {dest8}) received on link {link}");
         // Staging an inline file writes to disk, so the sanitising runs off the request
         // loop with the delivery.
@@ -3504,24 +3621,16 @@ impl InboundSink for PeerRouting<'_> {
                 let peer = *peer;
                 (
                     peer.name_hash,
-                    RawPeerMessage {
-                        source_identity: message.source_identity_hash.clone(),
-                        source_destination: String::new(),
-                        destination: String::new(),
-                        title: peer.title,
-                        content: peer.content,
-                        fields: peer.fields,
-                        timestamp: message.timestamp,
-                        message_id: peer.id,
-                        in_reply_to: peer.in_reply_to,
-                        kind: peer.kind,
-                        via: PeerVia::StoreAndForward,
-                        thread: peer.thread,
-                        disposition: peer.disposition,
-                        retry_after: peer.retry_after,
-                        parts: peer.parts,
-                        dropped_parts: peer.dropped_parts,
-                    },
+                    RawPeerMessage::arrived(
+                        Arrival {
+                            source_identity: message.source_identity_hash.clone(),
+                            source_destination: String::new(),
+                            destination: String::new(),
+                            sent_at: Some(message.timestamp),
+                            via: PeerVia::StoreAndForward,
+                        },
+                        Words::from(peer),
+                    ),
                 )
             }
         };
