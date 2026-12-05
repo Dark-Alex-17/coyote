@@ -1,4 +1,5 @@
 use crate::mesh::protocol::{MESH_PROTOCOL_VERSION, protocol_supported};
+use crate::mesh::wire::{Dupes, MapReader};
 
 use rmpv::Value;
 pub(crate) use rns_transport::destination::request::{PathHash, RequestId};
@@ -71,39 +72,30 @@ impl Envelope {
     /// version 1: this is the version-1 rule, and pre-release nothing older exists to be
     /// lenient toward.
     pub(crate) fn from_value(value: Value) -> Result<Self, EnvelopeError> {
-        let Value::Map(entries) = value else {
+        let Value::Map(mut entries) = value else {
             return Err(EnvelopeError::Malformed);
         };
-        let mut version = None;
-        let mut origin = None;
-        let mut body = None;
-        for (key, value) in entries {
-            match key.as_str() {
-                Some(VERSION_KEY) => {
-                    version = value.as_u64().and_then(|v| u16::try_from(v).ok());
-                }
-                Some(NAME_HASH_KEY) => origin = Some(value),
-                Some(BODY_KEY) => body = Some(value),
-                _ => {}
-            }
-        }
-        let version = match version {
-            Some(version) if protocol_supported(version) => version,
-            found => return Err(EnvelopeError::UnsupportedVersion { found }),
+        let (version, origin, body_at) = {
+            let reader = MapReader::new(&entries, Dupes::LastWins);
+            let version = reader
+                .u64(VERSION_KEY)
+                .and_then(Result::ok)
+                .and_then(|v| u16::try_from(v).ok());
+            let version = match version {
+                Some(version) if protocol_supported(version) => version,
+                found => return Err(EnvelopeError::UnsupportedVersion { found }),
+            };
+            let origin = match reader.bin_exact::<NAME_HASH_LEN>(NAME_HASH_KEY) {
+                Some(Ok(bytes)) => OriginName(bytes),
+                _ => return Err(EnvelopeError::Malformed),
+            };
+            let body_at = reader.position(BODY_KEY).ok_or(EnvelopeError::Malformed)?;
+            (version, origin, body_at)
         };
-        let Some(Value::Binary(bytes)) = origin else {
-            return Err(EnvelopeError::Malformed);
-        };
-        let origin = OriginName(
-            bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| EnvelopeError::Malformed)?,
-        );
         Ok(Self {
             version,
             origin,
-            body: body.ok_or(EnvelopeError::Malformed)?,
+            body: entries.swap_remove(body_at).1,
         })
     }
 }

@@ -4,6 +4,7 @@
 //! `STATUS_CARD_VERSION` (card.rs) and `PEER_WIRE_VERSION` (message.rs) are per-record
 //! payload schema versions that evolve under one fixed protocol version.
 
+use crate::mesh::wire::{Dupes, MapReader};
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
@@ -100,24 +101,18 @@ impl VersionRefusal {
     /// Every key must be present and of its type; anything looser reads as a body, since a
     /// handler's real value must never be taken for a refusal.
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
-        let entries = value.as_map()?;
-        let field = |name: &str| {
-            entries
-                .iter()
-                .find(|(key, _)| key.as_str() == Some(name))
-                .map(|(_, value)| value)
-        };
-        if field(REFUSAL_KEY)?.as_str()? != UNSUPPORTED_VERSION {
+        let reader = MapReader::of(value, Dupes::FirstWins)?;
+        if reader.str(REFUSAL_KEY)?.ok()? != UNSUPPORTED_VERSION {
             return None;
         }
-        let found = match field(FOUND_KEY)? {
+        let found = match reader.raw_or_nil(FOUND_KEY)? {
             Value::Nil => None,
             value => Some(u16_of(value)?),
         };
         Some(Self {
             found,
-            min: u16_of(field(MIN_KEY)?)?,
-            max: u16_of(field(MAX_KEY)?)?,
+            min: u16_of(reader.raw_or_nil(MIN_KEY)?)?,
+            max: u16_of(reader.raw_or_nil(MAX_KEY)?)?,
         })
     }
 }

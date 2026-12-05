@@ -11,7 +11,6 @@ use rmpv::Value;
 pub(crate) enum Dupes {
     FirstWins,
     /// The last occurrence of a repeated key is the value.
-    #[cfg(test)]
     LastWins,
 }
 
@@ -49,23 +48,20 @@ impl<'a> MapReader<'a> {
         self.entries
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+    /// The index in `entries` of the occurrence `Dupes` picks for `key`, a nil kept as
+    /// present.
+    pub(crate) fn position(&self, key: &str) -> Option<usize> {
+        let mut named = self.entries.iter();
+        let is_key = |(name, _): &(Value, Value)| name.as_str() == Some(key);
+        match self.dupes {
+            Dupes::FirstWins => named.position(is_key),
+            Dupes::LastWins => named.rposition(is_key),
+        }
     }
 
     /// The value `Dupes` picks for `key`, a nil kept as present.
     pub(crate) fn raw_or_nil(&self, key: &str) -> Option<&'a Value> {
-        let mut named = self
-            .entries
-            .iter()
-            .filter(|(name, _)| name.as_str() == Some(key))
-            .map(|(_, value)| value);
-        match self.dupes {
-            Dupes::FirstWins => named.next(),
-            #[cfg(test)]
-            Dupes::LastWins => named.next_back(),
-        }
+        self.position(key).map(|at| &self.entries[at].1)
     }
 
     /// `raw_or_nil` with a nil read as absent.
@@ -189,8 +185,29 @@ mod tests {
         assert_eq!(first.u64("other"), Some(Ok(9)));
         assert_eq!(last.u64("other"), Some(Ok(9)));
         assert_eq!(first.get("missing"), None);
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.entries().len(), 4);
         assert_eq!(first.entries(), entries.as_slice());
+    }
+
+    #[test]
+    fn position_is_the_index_of_the_picked_occurrence_among_all_entries() {
+        let entries = vec![
+            (Value::from(0u64), Value::from("int key")),
+            (Value::from("k"), Value::Nil),
+            (Value::Binary(b"k".to_vec()), Value::from("bin key")),
+            (Value::from("k"), Value::from(2u64)),
+            (Value::from("other"), Value::from(9u64)),
+            (Value::from("k"), Value::Nil),
+            (Value::Nil, Value::from("nil key")),
+        ];
+        let first = MapReader::new(&entries, Dupes::FirstWins);
+        let last = MapReader::new(&entries, Dupes::LastWins);
+        assert_eq!(first.position("k"), Some(1));
+        assert_eq!(last.position("k"), Some(5));
+        assert_eq!(first.position("other"), Some(4));
+        assert_eq!(last.position("other"), Some(4));
+        assert_eq!(first.position("0"), None);
+        assert_eq!(last.position("missing"), None);
     }
 
     /// The nil filter runs after the occurrence is picked, so a nil there hides every

@@ -28,6 +28,7 @@ use crate::mesh::trust::{
     Decision, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore, Verdict, decode_name_hash,
     parse_hash,
 };
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::{capped_peer_text, destination_address, display_text, hex_lower, rfc3339_utc};
 
 use parking_lot::Mutex;
@@ -108,11 +109,7 @@ impl KnockIntro {
 /// The intro out of a `/knock` body. Only a map with a UTF-8 string under `intro` yields
 /// one; the receiver truncates rather than refuses, since the knock counts either way.
 pub(crate) fn intro_from_request_body(body: Option<&Value>) -> Option<String> {
-    let entries = body?.as_map()?;
-    let intro = entries
-        .iter()
-        .find(|(key, _)| key.as_str() == Some("intro"))
-        .and_then(|(_, value)| value.as_str())?;
+    let intro = MapReader::of(body?, Dupes::FirstWins)?.str("intro")?.ok()?;
     display_text(intro, KNOCK_INTRO_MAX_CHARS)
 }
 

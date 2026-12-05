@@ -9,6 +9,7 @@ use crate::mesh::request::short;
 use crate::mesh::trust::{
     Decision, DropReason, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore,
 };
+use crate::mesh::wire::{Dupes, MapReader};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -161,17 +162,12 @@ impl DispatchError {
     /// keys and nothing else with a lowercase 16-byte hex hash; anything else reads as
     /// no dispatch error at all.
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
-        let entries = value.as_map()?;
-        let field = |name: &str| {
-            entries
-                .iter()
-                .find(|(key, _)| key.as_str() == Some(name))
-                .and_then(|(_, value)| value.as_str())
-        };
+        let reader = MapReader::of(value, Dupes::FirstWins)?;
+        let field = |name: &str| reader.str(name).and_then(Result::ok);
         match field("error")? {
             "unknown_path" => {
                 let path_hash = field("path_hash")?;
-                let exact_shape = entries.len() == 2
+                let exact_shape = reader.entries().len() == 2
                     && path_hash.len() == 2 * ADDRESS_HASH_SIZE
                     && path_hash
                         .bytes()

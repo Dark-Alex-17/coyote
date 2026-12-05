@@ -7390,7 +7390,7 @@ mod tests {
     mod with_a_node {
         use super::*;
         use crate::mesh::access::access_reply;
-        use crate::mesh::fetch::{field, versioned_map};
+        use crate::mesh::fetch::versioned_reader;
         use crate::mesh::test_support::{
             ACCESS_PATH, AdmittedRequest, Compatibility, FETCH_PATH, Handler, LIST_PATH,
             PeerSighting, PeerStub, RecordingIdleSink, RefusalCode, Reply, ScriptedAccess,
@@ -10632,8 +10632,8 @@ mod tests {
         #[async_trait]
         impl Handler for GrantingAccess {
             async fn handle(&self, request: AdmittedRequest) -> Reply {
-                let entries = versioned_map(&request.body).unwrap();
-                let id = field(entries, "id").and_then(rmpv::Value::as_str).unwrap();
+                let body = versioned_reader(&request.body).unwrap();
+                let id = body.get("id").and_then(rmpv::Value::as_str).unwrap();
                 let expires = *self.expires.lock();
                 Reply::Value(access_reply(id, &AccessOutcome::Granted { expires }))
             }
@@ -11651,8 +11651,9 @@ mod tests {
         #[async_trait]
         impl Handler for RecordingShares {
             async fn handle(&self, request: AdmittedRequest) -> Reply {
-                let entries = versioned_map(&request.body).unwrap();
-                let keys: Vec<String> = entries
+                let keys: Vec<String> = versioned_reader(&request.body)
+                    .unwrap()
+                    .entries()
                     .iter()
                     .filter_map(|(key, _)| key.as_str().map(str::to_string))
                     .collect();
@@ -11784,7 +11785,7 @@ mod tests {
         #[async_trait]
         impl Handler for HostileShapes {
             async fn handle(&self, request: AdmittedRequest) -> Reply {
-                let entries = versioned_map(&request.body).unwrap();
+                let body = versioned_reader(&request.body).unwrap();
                 let mut reply = vec![(rmpv::Value::from("v"), rmpv::Value::from(1u64))];
                 if request.path_hash == crate::mesh::test_support::PathHash::of(FETCH_PATH) {
                     reply.extend([
@@ -11795,7 +11796,8 @@ mod tests {
                         (rmpv::Value::from("rule"), rmpv::Value::from(GARBAGE)),
                     ]);
                 } else {
-                    let prefix = field(entries, "prefix")
+                    let prefix = body
+                        .get("prefix")
                         .and_then(rmpv::Value::as_str)
                         .unwrap_or_default();
                     let next = match prefix {
@@ -12679,8 +12681,8 @@ mod tests {
         #[async_trait]
         impl Handler for ConditionalFetch {
             async fn handle(&self, request: AdmittedRequest) -> Reply {
-                let entries = versioned_map(&request.body).unwrap();
-                let wanted = field(entries, "if_sha256").and_then(|value| match value {
+                let body = versioned_reader(&request.body).unwrap();
+                let wanted = body.get("if_sha256").and_then(|value| match value {
                     rmpv::Value::Binary(bytes) => Some(bytes.clone()),
                     _ => None,
                 });
@@ -12854,10 +12856,8 @@ mod tests {
         #[async_trait]
         impl Handler for PagedList {
             async fn handle(&self, request: AdmittedRequest) -> Reply {
-                let entries = versioned_map(&request.body).unwrap();
-                let cursor = field(entries, "cursor")
-                    .cloned()
-                    .unwrap_or(rmpv::Value::Nil);
+                let body = versioned_reader(&request.body).unwrap();
+                let cursor = body.get("cursor").cloned().unwrap_or(rmpv::Value::Nil);
                 self.seen.lock().push(cursor.clone());
                 let minted = crate::mesh::shares::list_cursor(SHARED_PATH);
                 let cursor_text = cursor.as_str();

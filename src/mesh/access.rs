@@ -15,8 +15,7 @@
 use crate::mesh::canonical_hash;
 use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::fetch::{
-    FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, field, grant_expires_at,
-    versioned_map,
+    FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::idle::{IdleNotify, Origin};
@@ -46,6 +45,7 @@ use crate::mesh::request::{
 use crate::mesh::shares::PeerRef;
 use crate::mesh::shares::{Mutation, ShareSet, WriteScope, quoted_share_write, refused_at_load};
 use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
@@ -272,12 +272,14 @@ pub(crate) fn access_reply(id: &str, outcome: &AccessOutcome) -> Value {
 }
 
 pub(crate) fn decode_access(body: &Value) -> Result<ValidAccess, &'static str> {
-    let entries = versioned_map(body)?;
-    let id = field(entries, "id")
-        .and_then(Value::as_str)
+    let body = versioned_reader(body)?;
+    let id = body
+        .str("id")
+        .and_then(Result::ok)
         .ok_or("id is missing or not text")?;
-    let paths = field(entries, "paths")
-        .and_then(Value::as_array)
+    let paths = body
+        .array("paths")
+        .and_then(Result::ok)
         .ok_or("paths is missing or not a list")?
         .iter()
         .map(|path| {
@@ -286,9 +288,9 @@ pub(crate) fn decode_access(body: &Value) -> Result<ValidAccess, &'static str> {
                 .ok_or("a path is not text")
         })
         .collect::<Result<Vec<String>, _>>()?;
-    let reason = match field(entries, "reason") {
+    let reason = match body.str("reason") {
         None => "",
-        Some(value) => value.as_str().ok_or("reason is not text")?,
+        Some(reason) => reason.ok().ok_or("reason is not text")?,
     };
     validate_access(id, paths, reason)
 }
@@ -868,23 +870,26 @@ pub(crate) fn decode_access_response(
     value: &Value,
     sent_id: &str,
 ) -> Result<AccessOutcome, AccessError> {
-    let entries = versioned_map(value).map_err(AccessError::Malformed)?;
-    if field(entries, "id").and_then(Value::as_str) != Some(sent_id) {
+    let reply = versioned_reader(value).map_err(AccessError::Malformed)?;
+    if reply.str("id").and_then(Result::ok) != Some(sent_id) {
         return Err(AccessError::Malformed("id is missing or not the one sent"));
     }
-    let status = field(entries, "status")
-        .and_then(Value::as_str)
+    let status = reply
+        .str("status")
+        .and_then(Result::ok)
         .ok_or(AccessError::Malformed("status is missing or not text"))?;
     match AccessStatus::from_wire_name(status) {
         Some(AccessStatus::Pending) => Ok(AccessOutcome::Pending),
         Some(AccessStatus::Granted) => {
-            let expires = field(entries, "expires")
-                .and_then(Value::as_f64)
+            let expires = reply
+                .f64("expires")
+                .and_then(Result::ok)
                 .ok_or(AccessError::Malformed("expires is missing or not a number"))?;
             Ok(AccessOutcome::Granted { expires })
         }
-        Some(AccessStatus::Refused) => field(entries, "reason")
-            .and_then(Value::as_str)
+        Some(AccessStatus::Refused) => reply
+            .str("reason")
+            .and_then(Result::ok)
             .and_then(AccessRefusal::from_wire_name)
             .map(AccessOutcome::Refused)
             .ok_or(AccessError::UnknownStatus),
@@ -1124,10 +1129,11 @@ pub(crate) fn decode_access_message(message: &InboundMessage) -> AccessMessage {
         Typed::Malformed(why) => return AccessMessage::Malformed(why),
         Typed::Payload { name_hash, data } => (name_hash, data),
     };
-    let Some(id) = field(data, "id").and_then(Value::as_str) else {
+    let data = MapReader::new(data, Dupes::FirstWins);
+    let Some(id) = data.str("id").and_then(Result::ok) else {
         return AccessMessage::Malformed("id is missing or not text");
     };
-    let Some(paths) = field(data, "paths").and_then(Value::as_array) else {
+    let Some(paths) = data.array("paths").and_then(Result::ok) else {
         return AccessMessage::Malformed("paths is missing or not a list");
     };
     let Ok(paths) = paths

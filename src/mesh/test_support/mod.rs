@@ -8,7 +8,7 @@ use super::access::{AccessOutcome, ValidAccess, access_reply, decode_access};
 #[cfg(unix)]
 use super::announce::AnnounceAppData;
 #[cfg(unix)]
-use super::fetch::{field, versioned_map};
+use super::fetch::versioned_reader;
 use super::hex_lower;
 use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
@@ -2105,8 +2105,8 @@ impl Handler for ScriptedFetch {
 /// `bytes`. Panics on a body without a path, which the node never sends.
 #[cfg(unix)]
 fn shared_file_reply(body: &Value, shared_path: &str, bytes: &[u8]) -> Value {
-    let entries = versioned_map(body).unwrap();
-    let path = field(entries, "path").and_then(Value::as_str).unwrap();
+    let body = versioned_reader(body).unwrap();
+    let path = body.get("path").and_then(Value::as_str).unwrap();
     let mut reply = vec![(Value::from("v"), Value::from(1u64))];
     if path == shared_path {
         let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
