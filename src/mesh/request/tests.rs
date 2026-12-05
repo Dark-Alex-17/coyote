@@ -9951,10 +9951,10 @@ pub(crate) mod network {
             .request_status_with(&pair.responder.desc, short_options())
             .await
             .unwrap_err();
-        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
-            StatusError::NoAnswer(pair.node_a.decline(DeclineKind::Silent, &b_hex))
+            StatusError::Declined(pair.node_a.decline(DeclineKind::Silent, &b_hex))
         );
         assert_eq!(handler.calls(), 0);
 
@@ -10016,10 +10016,10 @@ pub(crate) mod network {
             .unwrap_err();
 
         assert_eq!(handler.calls(), 0);
-        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
-            StatusError::NotTrustedByPeer(PeerDecline::refused(
+            StatusError::Declined(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),
@@ -10096,8 +10096,8 @@ pub(crate) mod network {
             .unwrap_err();
 
         for err in [listed, fetched] {
-            // Pins the variant-to-kind pairing; keep the exact payload comparison, not a matches!.
-            let FetchError::NotTrustedByPeer(refusal) = &err else {
+            // Pins the decline's kind; keep the exact payload comparison, not a matches!.
+            let FetchError::Declined(refusal) = &err else {
                 panic!("a peer's refusal is not a transport failure: {err:?}");
             };
             assert_eq!(*refusal, expected);
@@ -12505,10 +12505,10 @@ pub(crate) mod network {
             .await
             .unwrap_err();
 
-        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
-            SendError::NotTrustedByPeer(PeerDecline::refused(
+            SendError::Declined(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),
@@ -14950,10 +14950,10 @@ pub(crate) mod network {
 
         let b_instance = pair.responder.desc.address_hash.to_hex_string();
         let a_instance = pair.node_a.destination_hash().await;
-        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
-            AccessError::NotTrustedByPeer(PeerDecline::refused(
+            AccessError::Declined(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),

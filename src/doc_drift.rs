@@ -6676,11 +6676,11 @@ fn the_pages_quote_a_peers_refusal_with_the_side_that_has_to_act() {
         "next_action no longer hedges the filed request for a block or a key change: {action:?}"
     );
     let tail = "A status request is answered live or not at all; nothing queues it for later.";
-    let status_refusal = StatusError::NotTrustedByPeer(refusal.clone()).to_string();
+    let status_refusal = StatusError::Declined(refusal.clone()).to_string();
     assert_eq!(
         status_refusal,
         format!("{sentence} {tail}"),
-        "StatusError::NotTrustedByPeer no longer appends the live-only tail"
+        "StatusError::Declined no longer appends the live-only tail"
     );
 
     let Some(wiki) = wiki_dir() else { return };

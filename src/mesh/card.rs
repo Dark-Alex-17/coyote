@@ -617,10 +617,10 @@ pub(crate) enum StatusError {
     /// this node is not running. A status request is answered live or not at all; nothing
     /// queues it.
     Transport(RequestError),
-    /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this instance.
-    NotTrustedByPeer(PeerDecline),
-    /// The link came up but the peer did not answer in time.
-    NoAnswer(PeerDecline),
+    /// The peer refused (it answered `NoAccess`: this node trusts it, but it has not
+    /// trusted this instance) or the link came up and it did not answer in time. Either
+    /// way the remedy is on the peer's side.
+    Declined(PeerDecline),
     /// The peer let the request through but nothing there serves `/status`.
     NotServed(DispatchError),
     /// The reply is not a card: not a map, or a required key is missing or the wrong type.
@@ -635,10 +635,7 @@ impl StatusError {
     /// refusal or a silence names the session by its short hash alone.
     pub(crate) fn log_text(&self) -> String {
         match self {
-            Self::NotTrustedByPeer(refusal) => {
-                Self::NotTrustedByPeer(refusal.clone().named(None)).to_string()
-            }
-            Self::NoAnswer(no_answer) => Self::NoAnswer(no_answer.clone().named(None)).to_string(),
+            Self::Declined(d) => Self::Declined(d.clone().named(None)).to_string(),
             other => other.to_string(),
         }
     }
@@ -660,13 +657,9 @@ impl fmt::Display for StatusError {
                 f,
                 "{err}. A status request is answered live or not at all; nothing queues it for later."
             ),
-            Self::NotTrustedByPeer(refusal) => write!(
+            Self::Declined(d) => write!(
                 f,
-                "{refusal} A status request is answered live or not at all; nothing queues it for later."
-            ),
-            Self::NoAnswer(no_answer) => write!(
-                f,
-                "{no_answer} A status request is answered live or not at all; nothing queues it for later."
+                "{d} A status request is answered live or not at all; nothing queues it for later."
             ),
             Self::NotServed(DispatchError::NoProvider { path }) => write!(
                 f,
@@ -726,19 +719,16 @@ impl MeshRuntime {
             .request(destination, STATUS_PATH, Value::Nil, options)
             .await
             .map_err(|err| match err {
-                err if err.is_access_refusal() => StatusError::NotTrustedByPeer(
-                    self.decline(DeclineKind::Refused, &destination_hex),
-                ),
+                err if err.is_access_refusal() => {
+                    StatusError::Declined(self.decline(DeclineKind::Refused, &destination_hex))
+                }
                 RequestError::Timeout { .. } => {
-                    StatusError::NoAnswer(self.decline(DeclineKind::Silent, &destination_hex))
+                    StatusError::Declined(self.decline(DeclineKind::Silent, &destination_hex))
                 }
                 err => StatusError::Transport(err),
             })
             .inspect_err(|err| {
-                if matches!(
-                    err,
-                    StatusError::NotTrustedByPeer(_) | StatusError::NoAnswer(_)
-                ) {
+                if matches!(err, StatusError::Declined(_)) {
                     self.card_cadence().refused(&destination_hex);
                 }
             })?;
@@ -854,7 +844,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             err,
-            StatusError::NoAnswer(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
+            StatusError::Declined(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
         );
         assert_eq!(
             err.to_string(),
@@ -2558,12 +2548,12 @@ mod tests {
     fn a_refused_and_a_silent_status_request_show_and_log_their_sentences_word_for_word() {
         let destination = "ab".repeat(16);
         let own = "cd".repeat(16);
-        let refused = StatusError::NotTrustedByPeer(PeerDecline::refused(
+        let refused = StatusError::Declined(PeerDecline::refused(
             &destination,
             Some("Ann / laptop"),
             own.clone(),
         ));
-        let silent = StatusError::NoAnswer(
+        let silent = StatusError::Declined(
             PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
         );
 
@@ -2597,7 +2587,7 @@ mod tests {
     /// transport failure after the sentence that names which side has not trusted whom.
     #[test]
     fn status_error_from_a_peer_that_has_not_trusted_this_instance_is_live_only_too() {
-        let text = StatusError::NotTrustedByPeer(PeerDecline::refused(
+        let text = StatusError::Declined(PeerDecline::refused(
             &"b".repeat(32),
             Some("Bea"),
             "a".repeat(32),
@@ -2621,12 +2611,9 @@ mod tests {
     #[test]
     fn status_error_texts_are_distinct_per_cause() {
         let transport = StatusError::Transport(RequestError::NotRunning).to_string();
-        let refused = StatusError::NotTrustedByPeer(PeerDecline::refused(
-            &"b".repeat(32),
-            None,
-            "a".repeat(32),
-        ))
-        .to_string();
+        let refused =
+            StatusError::Declined(PeerDecline::refused(&"b".repeat(32), None, "a".repeat(32)))
+                .to_string();
         let not_served = StatusError::NotServed(DispatchError::NoProvider {
             path: STATUS_PATH.to_string(),
         })

@@ -8,6 +8,7 @@ use crate::mesh::card::{
     ADVERTISED_SESSION_LABEL, ADVERTISED_USER_LABEL, DISPLAY_NAME_MAX_CHARS,
     STATUS_MAX_CONCURRENCY, StatusCard, StatusError, state_label,
 };
+use crate::mesh::decline::DeclineKind;
 use crate::mesh::fetch::{
     FetchError as FileFetchError, Fetched, GONE_COPY_TAIL, NotSharedReason, SharesPage,
     grant_expires_at, not_shared_reason, not_shared_tool_message, spent_attachment,
@@ -576,7 +577,7 @@ mod peer_text_prefix_tests {
     fn a_peer_side_refusal_keeps_its_canonical_next_action_under_slash() {
         let own = hex_lower(&[0xaa; 16]);
         let refusal = PeerDecline::refused(&hex_lower(&[0xbb; 16]), Some(".info Bea"), own.clone());
-        let result = send_error(&SendError::NotTrustedByPeer(refusal.clone()));
+        let result = send_error(&SendError::Declined(refusal.clone()));
         let rendered = with_prose_hints(result.clone(), CommandPrefix::Slash);
         assert!(rendered.get(PEER_SIDE_REMEDY).is_none(), "{rendered}");
         assert_eq!(rendered["message"], refusal.to_string());
@@ -589,7 +590,7 @@ mod peer_text_prefix_tests {
         );
         let no_answer = PeerDecline::silent(&hex_lower(&[0xbb; 16]), own.clone());
         let silent = with_prose_hints(
-            send_error(&SendError::NoAnswer(no_answer.clone())),
+            send_error(&SendError::Declined(no_answer.clone())),
             CommandPrefix::Slash,
         );
         assert!(silent.get(PEER_SIDE_REMEDY).is_none(), "{silent}");
@@ -883,16 +884,12 @@ fn send_error(err: &SendError) -> Value {
         "message": err.to_string(),
     });
     match err {
-        SendError::NotTrustedByPeer(refusal) => {
-            result["next_action"] = json!(refusal.next_action());
-            result[PEER_SIDE_REMEDY] = json!(refusal.to_string());
+        SendError::Declined(d) => {
+            result["next_action"] = json!(d.next_action());
+            result[PEER_SIDE_REMEDY] = json!(d.to_string());
         }
         SendError::UnknownThread(_) => {
             result["next_action"] = json!(UNKNOWN_THREAD_NEXT_ACTION);
-        }
-        SendError::NoAnswer(no_answer) => {
-            result["next_action"] = json!(no_answer.next_action());
-            result[PEER_SIDE_REMEDY] = json!(no_answer.to_string());
         }
         SendError::MayHaveArrived { .. } => {
             result["next_action"] = json!(MAY_HAVE_ARRIVED_NEXT_ACTION);
@@ -1169,14 +1166,8 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
                         redact_hashes(&err.log_text())
                     );
                     peers[index]["status_error"] = json!(err.to_string());
-                    match &err {
-                        StatusError::NotTrustedByPeer(refusal) => {
-                            peers[index]["next_action"] = json!(refusal.next_action());
-                        }
-                        StatusError::NoAnswer(no_answer) => {
-                            peers[index]["next_action"] = json!(no_answer.next_action());
-                        }
-                        _ => {}
+                    if let StatusError::Declined(d) = &err {
+                        peers[index]["next_action"] = json!(d.next_action());
                     }
                 }
             }
@@ -2266,8 +2257,10 @@ pub(crate) const NOT_SHARED_UNKNOWN: &str = "unknown";
 fn fetch_error_kind(err: &FileFetchError) -> &'static str {
     match err {
         FileFetchError::Transport(_) => "transport",
-        FileFetchError::NotTrustedByPeer(_) => "refused",
-        FileFetchError::NoAnswer(_) => "no_answer",
+        FileFetchError::Declined(d) => match d.kind() {
+            DeclineKind::Refused => "refused",
+            DeclineKind::Silent => "no_answer",
+        },
         FileFetchError::NotServed => "not_served",
         FileFetchError::Malformed(_) => "malformed",
         FileFetchError::Oversize { .. } => "oversize",
@@ -2311,16 +2304,9 @@ fn fetch_error(err: &FileFetchError, verb: FetchVerb) -> Value {
         "kind": fetch_error_kind(err),
         "message": message,
     });
-    match err {
-        FileFetchError::NotTrustedByPeer(refusal) => {
-            result["next_action"] = json!(refusal.next_action());
-            result[PEER_SIDE_REMEDY] = json!(refusal.to_string());
-        }
-        FileFetchError::NoAnswer(no_answer) => {
-            result["next_action"] = json!(no_answer.next_action());
-            result[PEER_SIDE_REMEDY] = json!(no_answer.to_string());
-        }
-        _ => {}
+    if let FileFetchError::Declined(d) = err {
+        result["next_action"] = json!(d.next_action());
+        result[PEER_SIDE_REMEDY] = json!(d.to_string());
     }
     result
 }
@@ -2334,16 +2320,17 @@ fn access_error_kind(err: &AccessError) -> &'static str {
         }
         AccessError::Invalid(_) => "invalid",
         AccessError::NotFiled(_) => "not_filed",
-        AccessError::Refused(_)
-        | AccessError::Throttled { .. }
-        | AccessError::NotTrustedByPeer(_) => "refused",
+        AccessError::Refused(_) | AccessError::Throttled { .. } => "refused",
+        AccessError::Declined(d) => match d.kind() {
+            DeclineKind::Refused => "refused",
+            DeclineKind::Silent => "no_answer",
+        },
         AccessError::NotServed(_) => "not_served",
         AccessError::UnknownStatus => "unknown_status",
         AccessError::Malformed(_) => "malformed",
         AccessError::Direct(_) => "direct",
         AccessError::IncompatibleVersion { .. } => "incompatible_version",
         AccessError::NoPropagationNode => "no_propagation_node",
-        AccessError::NoAnswer(_) => "no_answer",
         AccessError::Propagation(_) => "propagation",
     }
 }
@@ -2357,16 +2344,9 @@ fn access_result(outcome: Result<AccessRequestOutcome, AccessError>) -> Value {
                 "kind": access_error_kind(&err),
                 "message": err.to_string(),
             });
-            match &err {
-                AccessError::NotTrustedByPeer(refusal) => {
-                    result["next_action"] = json!(refusal.next_action());
-                    result[PEER_SIDE_REMEDY] = json!(refusal.to_string());
-                }
-                AccessError::NoAnswer(no_answer) => {
-                    result["next_action"] = json!(no_answer.next_action());
-                    result[PEER_SIDE_REMEDY] = json!(no_answer.to_string());
-                }
-                _ => {}
+            if let AccessError::Declined(d) = &err {
+                result["next_action"] = json!(d.next_action());
+                result[PEER_SIDE_REMEDY] = json!(d.to_string());
             }
             return result;
         }
@@ -2417,9 +2397,9 @@ mod no_answer_tests {
     #[test]
     fn a_silent_peer_is_no_answer_with_a_next_action_from_each_error_builder() {
         let no_answer = PeerDecline::silent(&hex_lower(&[0xbb; 16]), hex_lower(&[0xaa; 16]));
-        let sent_err = SendError::NoAnswer(no_answer.clone());
-        let fetched_err = FileFetchError::NoAnswer(no_answer.clone());
-        let asked_err = AccessError::NoAnswer(no_answer.clone());
+        let sent_err = SendError::Declined(no_answer.clone());
+        let fetched_err = FileFetchError::Declined(no_answer.clone());
+        let asked_err = AccessError::Declined(no_answer.clone());
         let sent = send_error(&sent_err);
         let fetched = fetch_error(&fetched_err, FetchVerb::Fetch);
         let asked = access_result(Err(asked_err.clone()));
@@ -5905,12 +5885,9 @@ mod tests {
             "Nothing on your side unblocks it: ask the user of \"Bea\" (bbbbbbbb) to run .mesh access trust session {}; unless they blocked this session or saw your key change, the request already reached them as a request to be trusted (.mesh access requests on their side).",
             "aa".repeat(16)
         );
-        let sent = send_error(&SendError::NotTrustedByPeer(refusal.clone()));
-        let fetched = fetch_error(
-            &FileFetchError::NotTrustedByPeer(refusal.clone()),
-            FetchVerb::Fetch,
-        );
-        let asked = access_result(Err(AccessError::NotTrustedByPeer(refusal.clone())));
+        let sent = send_error(&SendError::Declined(refusal.clone()));
+        let fetched = fetch_error(&FileFetchError::Declined(refusal.clone()), FetchVerb::Fetch);
+        let asked = access_result(Err(AccessError::Declined(refusal.clone())));
         for result in [&sent, &fetched, &asked] {
             assert_eq!(result["status"], "error", "{result}");
             assert_eq!(result["kind"], "refused", "{result}");
@@ -5969,7 +5946,7 @@ mod tests {
         };
 
         assert_eq!(
-            send_error(&SendError::NotTrustedByPeer(refusal.clone())),
+            send_error(&SendError::Declined(refusal.clone())),
             expected(
                 "refused",
                 refused_text.clone(),
@@ -5978,7 +5955,7 @@ mod tests {
             )
         );
         assert_eq!(
-            send_error(&SendError::NoAnswer(silence.clone())),
+            send_error(&SendError::Declined(silence.clone())),
             expected(
                 "no_answer",
                 format!(
@@ -5989,10 +5966,7 @@ mod tests {
             )
         );
         assert_eq!(
-            fetch_error(
-                &FileFetchError::NotTrustedByPeer(refusal.clone()),
-                FetchVerb::Fetch
-            ),
+            fetch_error(&FileFetchError::Declined(refusal.clone()), FetchVerb::Fetch),
             expected(
                 "refused",
                 refused_text.clone(),
@@ -6001,7 +5975,7 @@ mod tests {
             )
         );
         assert_eq!(
-            fetch_error(&FileFetchError::NoAnswer(silence.clone()), FetchVerb::Fetch),
+            fetch_error(&FileFetchError::Declined(silence.clone()), FetchVerb::Fetch),
             expected(
                 "no_answer",
                 silent_text.clone(),
@@ -6010,7 +5984,7 @@ mod tests {
             )
         );
         assert_eq!(
-            access_result(Err(AccessError::NotTrustedByPeer(refusal))),
+            access_result(Err(AccessError::Declined(refusal))),
             expected(
                 "refused",
                 refused_text.clone(),
@@ -6019,7 +5993,7 @@ mod tests {
             )
         );
         assert_eq!(
-            access_result(Err(AccessError::NoAnswer(silence))),
+            access_result(Err(AccessError::Declined(silence))),
             expected(
                 "no_answer",
                 format!(

@@ -68,6 +68,11 @@ impl PeerDecline {
         self
     }
 
+    /// Whether the peer refused or stayed silent.
+    pub(crate) fn kind(&self) -> DeclineKind {
+        self.kind
+    }
+
     /// The sentence as the terminal shows it, the peer's name its only peer run.
     pub(crate) fn notice(&self) -> NoticeText {
         name_quoted(&self.to_string(), self.display_name.as_deref())

@@ -936,11 +936,10 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
 pub(crate) enum FetchError {
     /// The request failed for any reason but the peer's `NoAccess` or its silence.
     Transport(RequestError),
-    /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
-    /// instance.
-    NotTrustedByPeer(PeerDecline),
-    /// The link came up but the peer did not answer in time.
-    NoAnswer(PeerDecline),
+    /// The peer refused (it answered `NoAccess`: this node trusts it, but it has not
+    /// trusted this instance) or the link came up and it did not answer in time. Either
+    /// way the remedy is on the peer's side.
+    Declined(PeerDecline),
     /// The peer let the request through but serves no files.
     NotServed,
     /// The reply is not the shape this Coyote reads; names the key that broke it.
@@ -963,8 +962,7 @@ impl fmt::Display for FetchError {
                 write!(f, "{err}. {}.", request_remedy(err))
             }
             Self::Transport(err) => write!(f, "{err}"),
-            Self::NotTrustedByPeer(refusal) => write!(f, "{refusal}"),
-            Self::NoAnswer(no_answer) => write!(f, "{no_answer}"),
+            Self::Declined(d) => write!(f, "{d}"),
             Self::NotServed => write!(f, "that session does not share files"),
             Self::Malformed(key) => write!(f, "that session's reply could not be read: `{key}`"),
             Self::Oversize { len } => write!(
@@ -983,10 +981,7 @@ impl FetchError {
     /// refusal or a silence names the session by its short hash alone.
     pub(crate) fn log_text(&self) -> String {
         match self {
-            Self::NotTrustedByPeer(refusal) => {
-                Self::NotTrustedByPeer(refusal.clone().named(None)).to_string()
-            }
-            Self::NoAnswer(no_answer) => Self::NoAnswer(no_answer.clone().named(None)).to_string(),
+            Self::Declined(d) => Self::Declined(d.clone().named(None)).to_string(),
             other => other.to_string(),
         }
     }
@@ -1634,10 +1629,10 @@ impl MeshRuntime {
         let dest_hex = destination.address_hash.to_hex_string();
         match err {
             err if err.is_access_refusal() => {
-                FetchError::NotTrustedByPeer(self.decline(DeclineKind::Refused, &dest_hex))
+                FetchError::Declined(self.decline(DeclineKind::Refused, &dest_hex))
             }
             RequestError::Timeout { .. } if !self.memory().has_answered(&dest_hex) => {
-                FetchError::NoAnswer(self.decline(DeclineKind::Silent, &dest_hex))
+                FetchError::Declined(self.decline(DeclineKind::Silent, &dest_hex))
             }
             err => FetchError::Transport(err),
         }
@@ -1811,7 +1806,7 @@ mod no_answer_tests {
                 after,
             },
         );
-        let FetchError::NoAnswer(no_answer) = &silent else {
+        let FetchError::Declined(no_answer) = &silent else {
             panic!("{silent:?}");
         };
         let who = runtime
@@ -2421,12 +2416,12 @@ mod tests {
     fn a_refused_and_a_silent_fetch_show_and_log_their_sentences_word_for_word() {
         let destination = "ab".repeat(16);
         let own = "cd".repeat(16);
-        let refused = FetchError::NotTrustedByPeer(PeerDecline::refused(
+        let refused = FetchError::Declined(PeerDecline::refused(
             &destination,
             Some("Ann / laptop"),
             own.clone(),
         ));
-        let silent = FetchError::NoAnswer(
+        let silent = FetchError::Declined(
             PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
         );
 

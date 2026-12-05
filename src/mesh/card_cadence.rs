@@ -3,6 +3,7 @@
 
 use crate::mesh::card::{STATUS_MAX_CONCURRENCY, StatusError};
 use crate::mesh::card_refusals::{CardRefusals, load_card_refusals, save_card_refusals};
+use crate::mesh::decline::DeclineKind;
 use crate::mesh::message::Route;
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::ordered_snapshot::OrderedSnapshot;
@@ -833,14 +834,13 @@ impl MeshRuntime {
         let options = route.options(self.request_timeouts().raise(RequestOptions::default()));
         let asked_at = SystemTime::now();
         let result = self.fetch_status(&route.desc, options).await;
-        let stopped = matches!(
-            result,
-            Err(StatusError::NotTrustedByPeer(_) | StatusError::NoAnswer(_))
-        );
-        let outcome = match result {
+        let stopped = matches!(result, Err(StatusError::Declined(_)));
+        let outcome = match &result {
             Ok(_) => "read",
-            Err(StatusError::NotTrustedByPeer(_)) => "refused",
-            Err(StatusError::NoAnswer(_)) => "not answered",
+            Err(StatusError::Declined(d)) => match d.kind() {
+                DeclineKind::Refused => "refused",
+                DeclineKind::Silent => "not answered",
+            },
             Err(StatusError::NotServed(_)) => "not served",
             Err(StatusError::Malformed(_)) => "malformed",
             Err(StatusError::UnsupportedVersion { .. }) => "of an unsupported version",

@@ -20865,8 +20865,8 @@ mod tests {
             let sentences = reconnect_lines.into_iter().chain([
                 no_answer.to_string(),
                 no_answer.next_action(),
-                SendError::NoAnswer(no_answer.clone()).to_string(),
-                StatusError::NoAnswer(no_answer.clone()).to_string(),
+                SendError::Declined(no_answer.clone()).to_string(),
+                StatusError::Declined(no_answer.clone()).to_string(),
                 StatusError::Transport(never_linked.clone()).to_string(),
                 FileFetchError::Transport(never_linked.clone()).to_string(),
                 SendError::Propagation(PropagationError::Link(never_linked)).to_string(),
@@ -23064,7 +23064,7 @@ mod tests {
 
             let refused = status_of(&a, &b).await;
             assert!(
-                matches!(refused, Err(StatusError::NotTrustedByPeer(_))),
+                matches!(&refused, Err(StatusError::Declined(d)) if d.kind() == DeclineKind::Refused),
                 "{refused:?}"
             );
             status_of(&b, &a)

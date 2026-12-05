@@ -2829,12 +2829,7 @@ fn quoted_peer_side(
 /// name, as the progress line named it.
 fn quoted_status_failure(err: StatusError, who: &str) -> anyhow::Error {
     match &err {
-        StatusError::NotTrustedByPeer(refusal) => {
-            quoted_peer_side(&err, refusal, refusal.clone().named(Some(who)).notice())
-        }
-        StatusError::NoAnswer(no_answer) => {
-            quoted_peer_side(&err, no_answer, no_answer.clone().named(Some(who)).notice())
-        }
+        StatusError::Declined(d) => quoted_peer_side(&err, d, d.clone().named(Some(who)).notice()),
         _ => err.into(),
     }
 }
@@ -2845,11 +2840,8 @@ fn quoted_status_failure(err: StatusError, who: &str) -> anyhow::Error {
 /// as it stands, with the short hash after it.
 fn quoted_send_failure(err: anyhow::Error, who: &str) -> anyhow::Error {
     let (word, lead, destination) = match err.downcast_ref::<SendError>() {
-        Some(send @ SendError::NotTrustedByPeer(refusal)) => {
-            return quoted_peer_side(send, refusal, refusal.clone().named(Some(who)).notice());
-        }
-        Some(send @ SendError::NoAnswer(no_answer)) => {
-            return quoted_peer_side(send, no_answer, no_answer.clone().named(Some(who)).notice());
+        Some(send @ SendError::Declined(d)) => {
+            return quoted_peer_side(send, d, d.clone().named(Some(who)).notice());
         }
         Some(SendError::LeftNoPropagationNode { who: owner_who, .. }) => {
             let text = err.to_string();
@@ -2908,11 +2900,8 @@ fn session_led_or_plain(text: String, who: &str, destination: &str) -> anyhow::E
 /// it.
 fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyhow::Error {
     let (word, lead) = match &err {
-        AccessError::NotTrustedByPeer(refusal) => {
-            return quoted_peer_side(&err, refusal, refusal.clone().named(Some(who)).notice());
-        }
-        AccessError::NoAnswer(no_answer) => {
-            return quoted_peer_side(&err, no_answer, no_answer.clone().named(Some(who)).notice());
+        AccessError::Declined(d) => {
+            return quoted_peer_side(&err, d, d.clone().named(Some(who)).notice());
         }
         AccessError::Direct(RequestError::LinkDropped) => {
             return answer_dropped_failure(
@@ -2936,11 +2925,8 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
 /// quotes it, with the peer named `who` as `quoted_send_failure` names it.
 fn quoted_fetch_failure(err: FileFetchError, who: &str) -> anyhow::Error {
     match &err {
-        FileFetchError::NotTrustedByPeer(refusal) => {
-            quoted_peer_side(&err, refusal, refusal.clone().named(Some(who)).notice())
-        }
-        FileFetchError::NoAnswer(no_answer) => {
-            quoted_peer_side(&err, no_answer, no_answer.clone().named(Some(who)).notice())
+        FileFetchError::Declined(d) => {
+            quoted_peer_side(&err, d, d.clone().named(Some(who)).notice())
         }
         _ => anyhow!(err.to_string()),
     }
@@ -3232,17 +3218,13 @@ mod peer_side_refusal_tests {
     fn a_refused_or_unanswered_fetch_names_the_session_by_user_and_session() {
         let destination = "ab".repeat(16);
         let refused = quoted_fetch_failure(
-            FileFetchError::NotTrustedByPeer(PeerDecline::refused(
-                &destination,
-                None,
-                "cd".repeat(16),
-            )),
+            FileFetchError::Declined(PeerDecline::refused(&destination, None, "cd".repeat(16))),
             "Ann / laptop",
         )
         .to_string();
         assert!(refused.contains("\"Ann / laptop\" (abababab)"), "{refused}");
         let unanswered = quoted_fetch_failure(
-            FileFetchError::NoAnswer(PeerDecline::silent(&destination, "cd".repeat(16))),
+            FileFetchError::Declined(PeerDecline::silent(&destination, "cd".repeat(16))),
             "Ann / laptop",
         )
         .to_string();
@@ -3271,43 +3253,39 @@ mod peer_side_refusal_tests {
             " A status request is answered live or not at all; nothing queues it for later.";
         let cases: Vec<(anyhow::Error, String)> = vec![
             (
-                quoted_send_failure(SendError::NotTrustedByPeer(refusal.clone()).into(), who),
+                quoted_send_failure(SendError::Declined(refusal.clone()).into(), who),
                 refused.clone(),
             ),
             (
-                quoted_send_failure(SendError::NoAnswer(silence.clone()).into(), who),
+                quoted_send_failure(SendError::Declined(silence.clone()).into(), who),
                 format!(
                     "{silent} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
                 ),
             ),
             (
-                quoted_access_failure(
-                    AccessError::NotTrustedByPeer(refusal.clone()),
-                    &destination,
-                    who,
-                ),
+                quoted_access_failure(AccessError::Declined(refusal.clone()), &destination, who),
                 refused.clone(),
             ),
             (
-                quoted_access_failure(AccessError::NoAnswer(silence.clone()), &destination, who),
+                quoted_access_failure(AccessError::Declined(silence.clone()), &destination, who),
                 format!(
                     "{silent} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
                 ),
             ),
             (
-                quoted_fetch_failure(FileFetchError::NotTrustedByPeer(refusal.clone()), who),
+                quoted_fetch_failure(FileFetchError::Declined(refusal.clone()), who),
                 refused.clone(),
             ),
             (
-                quoted_fetch_failure(FileFetchError::NoAnswer(silence.clone()), who),
+                quoted_fetch_failure(FileFetchError::Declined(silence.clone()), who),
                 silent.clone(),
             ),
             (
-                quoted_status_failure(StatusError::NotTrustedByPeer(refusal), who),
+                quoted_status_failure(StatusError::Declined(refusal), who),
                 format!("{refused}{live_only}"),
             ),
             (
-                quoted_status_failure(StatusError::NoAnswer(silence), who),
+                quoted_status_failure(StatusError::Declined(silence), who),
                 format!("{silent}{live_only}"),
             ),
         ];
@@ -3325,13 +3303,13 @@ mod peer_side_refusal_tests {
         let refused = refusal().to_string();
         let cases: [(fn() -> anyhow::Error, String); 4] = [
             (
-                || quoted_fetch_failure(FileFetchError::NotTrustedByPeer(refusal()), ".session"),
+                || quoted_fetch_failure(FileFetchError::Declined(refusal()), ".session"),
                 refused.clone(),
             ),
             (
                 || {
                     quoted_access_failure(
-                        AccessError::NotTrustedByPeer(refusal()),
+                        AccessError::Declined(refusal()),
                         &"ab".repeat(16),
                         ".session",
                     )
@@ -3339,12 +3317,12 @@ mod peer_side_refusal_tests {
                 refused.clone(),
             ),
             (
-                || quoted_send_failure(SendError::NotTrustedByPeer(refusal()).into(), ".session"),
+                || quoted_send_failure(SendError::Declined(refusal()).into(), ".session"),
                 refused.clone(),
             ),
             (
-                || quoted_status_failure(StatusError::NotTrustedByPeer(refusal()), ".session"),
-                StatusError::NotTrustedByPeer(refusal().named(Some(".session"))).to_string(),
+                || quoted_status_failure(StatusError::Declined(refusal()), ".session"),
+                StatusError::Declined(refusal().named(Some(".session"))).to_string(),
             ),
         ];
         for (quoted, today) in cases {
@@ -3383,13 +3361,13 @@ mod peer_side_refusal_tests {
     #[test]
     fn silence_spells_the_remedy_and_this_node_hint_in_the_prefix() {
         let no_answer = PeerDecline::silent(&"ab".repeat(16), "cd".repeat(16));
-        let err = AccessError::NoAnswer(no_answer.clone());
+        let err = AccessError::Declined(no_answer.clone());
         let today = err.to_string();
         let named = today.replace("from abababab:", "from \"abababab\" (abababab):");
         assert_eq!(
             shown_as(
                 quoted_access_failure(
-                    AccessError::NoAnswer(no_answer.clone()),
+                    AccessError::Declined(no_answer.clone()),
                     &"ab".repeat(16),
                     "abababab"
                 ),
@@ -3432,7 +3410,7 @@ mod peer_side_refusal_tests {
         let no_answer =
             PeerDecline::silent(&destination, "ab".repeat(16)).named(Some("01a53635 / 5d5d5d5d"));
         let slash = shown_as(
-            quoted_send_failure(SendError::NoAnswer(no_answer).into(), "Alice / notes"),
+            quoted_send_failure(SendError::Declined(no_answer).into(), "Alice / notes"),
             Some(FETCH_FAILED),
             CommandPrefix::Slash,
         );
