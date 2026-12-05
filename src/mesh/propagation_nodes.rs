@@ -1108,6 +1108,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("interfaces"), "{text}");
+        assert_eq!(
+            text,
+            "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+        );
     }
 
     #[test]

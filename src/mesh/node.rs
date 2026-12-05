@@ -15349,6 +15349,10 @@ mod tests {
         let waited = asked.elapsed();
 
         assert_eq!(err, SendError::NoPropagationNode);
+        assert_eq!(
+            err.to_string(),
+            "That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard."
+        );
         assert!(
             waited >= PATH_REQUEST_TIMEOUT
                 && waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(3),

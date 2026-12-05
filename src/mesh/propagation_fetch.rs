@@ -6071,6 +6071,10 @@ mod tests {
                     .starts_with("No LXMF propagation node has announced itself on the mesh yet"),
                 "{err}"
             );
+            assert_eq!(
+                err.to_string(),
+                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+            );
             assert_eq!(sink.count(), 0);
 
             let slot = Arc::new(MeshSlot::default());
