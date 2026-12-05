@@ -3762,14 +3762,15 @@ mod tests {
 
     fn unique(prefix: &str) -> String {
         // The clock alone repeats across parallel tests where it only has
-        // microsecond resolution, as on macOS.
+        // microsecond resolution, as on macOS, and the counter restarts in
+        // every process nextest starts, so the pid goes in too.
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        format!("{prefix}_{nanos}_{count}")
+        format!("{prefix}_{nanos}_{}_{count}", std::process::id())
     }
 
     /// A graph agent whose end node echoes `initial_prompt`.

@@ -2989,11 +2989,15 @@ nodes: {}
     ];
 
     fn unique(prefix: &str) -> String {
+        // Clock plus pid plus counter: nextest runs each test in its own
+        // process, and macOS clocks only resolve to the microsecond.
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        format!("{prefix}_{nanos}")
+        format!("{prefix}_{nanos}_{}_{count}", std::process::id())
     }
 
     /// A graph agent on disk with one global tool (`fs_read`), one
