@@ -8712,7 +8712,7 @@ mod tests {
                 script: true,
             }),
             Some(3),
-            ToolIo::new(Arc::new(SilentSink), None, 0),
+            ToolIo::new(Arc::new(crate::turn::SilentSink), None, 0),
             None,
         )
         .unwrap()
