@@ -17,6 +17,10 @@ use super::pty::{Pty, detached, spawn_child, strip_ansi};
 /// covers is the keyboard-enhancement probe's two-second wait in a test
 /// that leaves it unanswered (`Pty::leave_keyboard_probe_unanswered`).
 pub const PTY_DEADLINE: Duration = Duration::from_secs(20);
+/// The key of the last row `.info` prints: the end of the `mesh:` section. A
+/// probe that waits for it knows the whole table was drawn, since the TUI shows
+/// a long command cell from its tail.
+pub const INFO_LAST_ROW: &str = "envoy_memory.prune_unused_after_days";
 /// The plain REPL sends three cursor-position queries before each prompt
 /// reads a key (its own row resync, then reedline's anchor and drift
 /// checks). [`Pty`] answers them, and [`base_env`] pins the theme so the
@@ -1449,7 +1453,7 @@ pub fn assert_ui_alive_then_quit(pty: &mut Pty, after: &str) -> String {
     pty.send(b".info\r").unwrap();
     wait_for_painted_after(
         pty,
-        "log_path",
+        INFO_LAST_ROW,
         info_at,
         &format!("`.info` after {after} never rendered"),
     );

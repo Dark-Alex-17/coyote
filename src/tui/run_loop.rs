@@ -3,6 +3,7 @@ use super::context::{self, SAVED_SESSION_LINE};
 use super::control::{TurnOutcome, spawn_control_request, spawn_exit, spawn_run_now, spawn_turn};
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
+use super::mesh_host::{MESH_SHUTDOWN_BUDGET, MeshHost};
 use super::pager::session_entries;
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
@@ -35,14 +36,27 @@ use tokio::task::JoinHandle;
 #[cfg(debug_assertions)]
 const PANIC_AT_START_ENV: &str = "COYOTE_TUI_PANIC_AT_START";
 
-/// How long the UI waits on the exit work. The work itself waits
-/// `CONTROL_TASK_WAIT` on control tasks and `EXIT_CANCEL_WAIT` on
-/// background tasks before it saves the session and runs the finished
-/// hook, so the wait on it has to outlast both or a task that ignores
-/// cancellation would cost the user the save.
+/// How long the UI waits on the exit work. Before it saves the session the
+/// work waits `CONTROL_TASK_WAIT` on control tasks, `MESH_SHUTDOWN_BUDGET`
+/// on the mesh's stop (`ENVOY_STOP_GRACE` for the envoy, `FAREWELL_BUDGET`
+/// for the farewell, then two `SHUTDOWN_GRACE` windows plus up to
+/// `POST_STOP_GRACE` for the node's runtime) and
+/// `EXIT_CANCEL_WAIT` on background tasks, then saves the session and runs
+/// the finished hook. The wait on it has to outlast all of them, or a task
+/// that ignores cancellation or a mesh slow to stop would cost the user the
+/// save; `EXIT_HOOK_DRAIN_TIMEOUT` on top is the margin for the save and the
+/// hook, so the outer deadline never ties an inner one.
 pub(super) const EXIT_TEARDOWN_WAIT: Duration = CONTROL_TASK_WAIT
+    .saturating_add(MESH_SHUTDOWN_BUDGET)
     .saturating_add(EXIT_CANCEL_WAIT)
     .saturating_add(EXIT_HOOK_DRAIN_TIMEOUT);
+const _: () = assert!(
+    EXIT_TEARDOWN_WAIT.as_nanos()
+        > CONTROL_TASK_WAIT
+            .saturating_add(MESH_SHUTDOWN_BUDGET)
+            .saturating_add(EXIT_CANCEL_WAIT)
+            .as_nanos()
+);
 /// How long `flush_typeahead` waits for one more queued event, and how
 /// many it drops at most, so a terminal that keeps talking cannot hold the
 /// loop.
@@ -462,9 +476,9 @@ impl Unfinished {
     }
 }
 
-/// The handles the loop holds between steps. `app`, `screen` and `abort`
-/// are borrowed because `run` still needs them for the teardown after the
-/// loop returns; the rest live and die with the loop.
+/// The handles the loop holds between steps. `app`, `screen`, `abort` and
+/// `mesh` are borrowed because `run` still needs them for the teardown
+/// after the loop returns; the rest live and die with the loop.
 struct Shell<'a> {
     app: &'a mut App,
     screen: &'a mut Screen,
@@ -476,6 +490,7 @@ struct Shell<'a> {
     tx: UnboundedSender<UiMsg>,
     abort: &'a AbortSignal,
     auto_cancel: &'a AtomicBool,
+    mesh: &'a Arc<MeshHost>,
 }
 
 /// Answers a prompt nobody is left to answer and keeps a notice (late
@@ -594,12 +609,16 @@ fn write_to_stderr(text: &str) {
 /// inside the abandoned task. The notice goes through the screen's own
 /// descriptor because the task still has fds 1 and 2 captured. Exits 0,
 /// the orderly-quit code.
-fn exit_leaving_the_task_behind(screen: &mut Screen, unfinished: Unfinished) -> ! {
+fn exit_leaving_the_task_behind(screen: &mut Screen, unfinished: Unfinished, mesh: &MeshHost) -> ! {
     let _ = screen.print_line(&format!(
         "{} did not stop within {} s; leaving it behind",
         unfinished.describe(),
         unfinished.waited().as_secs()
     ));
+    mesh.leave_behind();
+    // `main` never gets the context back to clean up after, so the envoy's
+    // per-process dir goes here.
+    crate::config::cleanup_envoy_dir();
     std::process::exit(0)
 }
 
@@ -718,6 +737,7 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     ctx.ui = Arc::clone(&sink) as Arc<dyn crate::turn::UiSink>;
     ctx.prompter = Arc::new(TuiPrompter::new(tx.clone(), Arc::clone(&auto_cancel)));
     let _subscription = BusSubscription::new(sink as Arc<dyn EventSink>);
+    let _mesh_notices = super::mesh_log::MeshNoticeLog::install(&ctx.app.mesh);
     let abort = create_abort_signal();
     let mut app = App::new(
         Arc::new(SystemClock),
@@ -755,6 +775,37 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     if std::env::var(PANIC_AT_START_ENV).as_deref() == Ok("1") {
         panic!("{PANIC_AT_START_ENV} requested a panic after entering the alternate screen");
     }
+    let mesh = MeshHost::start(&ctx);
+    // The join config.yaml asks for comes before the first prompt, as in the
+    // REPL. Nothing polls the termination streams while it runs, so a signal
+    // sent during it is latched, and the loop takes the orderly leave (which
+    // stops the node) as soon as the join returns. One frame announcing the
+    // join goes up first so the wait is visible.
+    let joined = if crate::repl::mesh::autostart_wanted(&ctx) {
+        app.transcript.push_notice(
+            app.notice_merge_from(),
+            NoticeKind::Routing,
+            render::plain_text("Joining the mesh..."),
+        );
+        if let Err(err) = screen.draw(|frame| app.render(frame)) {
+            warn!("Failed to draw a frame: {err}");
+        }
+        mesh.autostart(ctx, tx.clone())
+            .await
+            .map(|(mut returned, notices)| {
+                for (kind, text) in notices {
+                    app.transcript
+                        .push_notice(app.notice_merge_from(), kind, text);
+                }
+                app.sync_from_ctx(&mut returned);
+                returned
+            })
+    } else {
+        Ok(ctx)
+    };
+    if let Ok(ctx) = &joined {
+        mesh.observe_session(ctx);
+    }
     app.schedule_frame();
     let mut shell = Shell {
         app: &mut app,
@@ -765,9 +816,15 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
         tx,
         abort: &abort,
         auto_cancel: &auto_cancel,
+        mesh: &mesh,
     };
 
-    let leave = run_loop(&mut shell, ctx).await;
+    let leave = match joined {
+        Ok(ctx) => run_loop(&mut shell, ctx).await,
+        // The panic's message reaches the restored terminal the way a
+        // lost turn's does.
+        Err(err) => Leave::Lost(err, Vec::new()),
+    };
     let mut rx = shell.rx;
     let tx = shell.tx;
     // The event reader would otherwise keep swallowing keystrokes from
@@ -795,6 +852,7 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
                     std::mem::take(&mut app.control_tasks),
                     abort.clone(),
                     tx.clone(),
+                    Arc::clone(&mesh),
                 ),
                 &mut rx,
                 EXIT_TEARDOWN_WAIT,
@@ -806,6 +864,7 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
                     result
                 }
                 Join::Panicked(err) => {
+                    mesh.leave_behind();
                     // The panic's message came through the capture as late
                     // output; it goes to the restored terminal like a lost
                     // turn's does.
@@ -817,15 +876,16 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
                 }
                 Join::TimedOut => {
                     crate::hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
-                    exit_leaving_the_task_behind(&mut screen, Unfinished::Exit)
+                    exit_leaving_the_task_behind(&mut screen, Unfinished::Exit, &mesh)
                 }
             }
         }
         Leave::Outlived(unfinished) => {
             crate::hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
-            exit_leaving_the_task_behind(&mut screen, unfinished)
+            exit_leaving_the_task_behind(&mut screen, unfinished, &mesh)
         }
         Leave::Lost(err, mut late) => {
+            mesh.leave_behind();
             settle_late_notices(&mut rx, &mut late).await;
             for text in late {
                 write_to_stderr(&format!("{}\n", render::plain_text(&text)));
@@ -1092,6 +1152,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
         tx,
         abort,
         auto_cancel,
+        mesh,
     } = shell;
     let mut ctx = Some(ctx);
     let mut task: Option<Task> = None;
@@ -1131,7 +1192,10 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                         abort.set_ctrlc();
                         let (joined, late) = join_unattended(handle, rx, EXIT_CANCEL_WAIT).await;
                         match joined {
-                            Join::Finished((returned, _)) => Leave::Abandoned(Box::new(returned)),
+                            Join::Finished((returned, _)) => {
+                                mesh.after_line(&returned, true);
+                                Leave::Abandoned(Box::new(returned))
+                            }
                             Join::Panicked(err) => {
                                 Leave::Lost(err, with_late(app.turn_late_output(), late))
                             }
@@ -1296,6 +1360,9 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     Some(Command::Rewind(target)) => {
                         if let Some(ctx) = ctx.as_mut() {
                             apply_rewind(app, ctx, target);
+                            // The REPL's undo is a line, so peers get the digest
+                            // boundary that drops the exchanges it took back.
+                            mesh.after_line(ctx, false);
                         }
                     }
                     None => {}
@@ -1351,6 +1418,9 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 quit_requested,
                             )
                             .await;
+                            let (AfterTurn::Idle(line_ctx) | AfterTurn::Next(line_ctx, ..)) =
+                                &after;
+                            mesh.after_line(line_ctx, quit_requested);
                             match after {
                                 AfterTurn::Idle(returned) => ctx = Some(returned),
                                 AfterTurn::Next(returned, line, images) => {
@@ -1445,6 +1515,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 controls,
                 abort.clone(),
                 tx.clone(),
+                Arc::clone(mesh),
             )));
         }
         app.command_running = immediate.is_running();

@@ -106,7 +106,7 @@ mod binary_menus {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .unwrap_or_else(|e| {
                 panic!(
                     "{}: `.info` after the cancelled `{}` never rendered: {e:?}",
@@ -172,7 +172,7 @@ mod binary_menus {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", before, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, before, PTY_DEADLINE)
             .expect("keys were not handled after the role was saved");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -276,7 +276,7 @@ mod binary_menus {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("`.info` after the cancelled update never rendered");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -630,7 +630,7 @@ mod binary_menus {
                 let alive_at = pty.raw().len();
                 pty.send(b".info\r").unwrap();
                 let alive = pty
-                    .wait_for_after("log_path", alive_at, Duration::from_secs(5))
+                    .wait_for_after(INFO_LAST_ROW, alive_at, Duration::from_secs(5))
                     .is_ok();
                 pty.send(b"\x04").unwrap();
                 let exited = pty
@@ -651,7 +651,7 @@ mod binary_menus {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", grown_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, grown_at, PTY_DEADLINE)
             .expect("keys were not handled after the confirm on the 5-row screen");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -1595,7 +1595,7 @@ mod binary_menus {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the vault add");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -3767,7 +3767,7 @@ mod binary_menus {
             "the headless macro install exited non-zero:\n{plain}"
         );
         assert!(
-            plain.contains("log_path"),
+            plain.contains(INFO_LAST_ROW),
             "the macro did not go on to `.info` after the install:\n{plain}"
         );
         assert!(
@@ -4362,7 +4362,7 @@ mod binary_wizards {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("`.info` after the install and update never rendered");
         assert_eq!(fake.served(), 0, "a bundle install reached the model");
         pty.send(b"\x04").unwrap();
@@ -4662,7 +4662,7 @@ mod binary_wizards {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the interrupted loader");
         assert_eq!(
             fake.served(),
@@ -4759,7 +4759,7 @@ mod binary_wizards {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the failed loader");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -4890,7 +4890,7 @@ mod binary_wizards {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("`.info` after the cancelled `.rag` never rendered");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -5102,7 +5102,7 @@ mod binary_wizards {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the lingering tool");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -5358,7 +5358,7 @@ mod binary_wizards {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after the error notice");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -5432,7 +5432,7 @@ mod binary_wizards {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", named_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, named_at, PTY_DEADLINE)
             .expect("keys were not handled after the session exit");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -6262,9 +6262,9 @@ mod binary_wizards {
 
         let info_at = wait_for_repl_prompt(&mut pty, ")> ", cancelled);
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("`.info` after the cancelled question never rendered");
-        let shown = find(pty.raw(), b"log_path", info_at)
+        let shown = find(pty.raw(), INFO_LAST_ROW.as_bytes(), info_at)
             .expect("`log_path` was seen in the stripped transcript but not in the raw bytes");
         wait_for_repl_prompt(&mut pty, ")> ", shown);
         pty.send(b".exit\r").unwrap();
@@ -7627,7 +7627,7 @@ mod modal_extremes_and_editor_failure {
         );
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the one-cell round trip");
 
         pty.send(b"\x04").unwrap();
@@ -7667,7 +7667,7 @@ mod modal_extremes_and_editor_failure {
         pty.read_for(HOTKEY_GAP);
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .unwrap_or_else(|err| panic!("keys were not handled after {what}: {err}"));
         pty.read_for(Duration::from_millis(300));
 

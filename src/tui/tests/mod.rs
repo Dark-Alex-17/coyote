@@ -5,6 +5,7 @@ mod half_page;
 mod image_paste;
 mod key_help;
 mod lend;
+mod mesh_host;
 mod modal;
 mod mouse_and_copy;
 mod rewind;
@@ -825,7 +826,7 @@ fn the_info_listing_keeps_its_rows_in_the_command_cell() {
     // Tall enough to hold the whole listing, so no row scrolls off.
     let mut harness = Harness::new(
         100,
-        80,
+        140,
         Arc::clone(&ctx.app.config),
         FooterInfo::from_ctx(&ctx),
     );

@@ -7,7 +7,9 @@ use crate::graph::dispatch::{GraphTurn, run_graph_turn};
 use crate::graph::llm::CompletionRunner;
 use crate::graph::route::Branch;
 use crate::hooks::{self, HookEvent};
-use crate::repl::{DEFAULT_CONTINUATION_PROMPT, EXIT_CANCEL_WAIT, latch_prompt_interrupt};
+use crate::repl::{
+    DEFAULT_CONTINUATION_PROMPT, EXIT_CANCEL_WAIT, latch_prompt_interrupt, provider_refusal,
+};
 use crate::supervisor::TaskKind;
 use crate::utils::{AbortSignal, TaskCancelGuard, json_output, wait_user_interrupt};
 use anyhow::{Error, Result};
@@ -189,6 +191,16 @@ impl TurnDriver<'_> {
                             input.refresh_session(ctx);
                             retried_after_compress = true;
                             continue;
+                        }
+                        // A refused turn with no tool round to keep has nothing to recover,
+                        // so the session keeps no interrupted marker for it, and the input
+                        // the runner left as the last message is not offered to `.regenerate`.
+                        if input.tool_calls().is_none()
+                            && let Some(refusal) = provider_refusal(&err)
+                        {
+                            debug!("provider refusal explanation: {:?}", refusal.explanation);
+                            ctx.discontinuous_last_message();
+                            return Err(err);
                         }
                         // A request aborted by Ctrl-C without streamed text ends
                         // here rather than in the interrupted arm below, and gets
@@ -1195,6 +1207,7 @@ mod tests {
                 tool_calls: vec![wait],
                 thinking: vec![],
                 usage: None,
+                refusal: None,
             }],
         ));
         let recorded = Arc::clone(&client);

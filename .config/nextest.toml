@@ -7,6 +7,10 @@
 # 3 or 4 CPUs, so the `ci-pty` profile below keeps them at 2.
 [test-groups]
 pty = { max-threads = 8 }
+# The relay script hard-codes 127.0.0.1:4242, so its scenarios bind and probe
+# the same port. Under nextest each test is its own process, so the suite's
+# in-process lock cannot keep them apart; this group runs them one at a time.
+loopback-4242 = { max-threads = 1 }
 
 # Two tests run with no other test beside them: one busy-loops twice the CPU
 # count, so neighbours with wall-clock windows would starve, and one bounds
@@ -32,13 +36,17 @@ threads-required = "num-test-threads"
 # command line.
 [[profile.default.overrides]]
 filter = """
-binary(editor_setting_usage) | binary(prompt_protocol) | binary(pty_hygiene)
-| binary(theme_setting_usage) | binary(tui_composer_and_queue)
+binary(editor_setting_usage) | binary(mesh_autostart_tui) | binary(prompt_protocol)
+| binary(pty_hygiene) | binary(theme_setting_usage) | binary(tui_composer_and_queue)
 | binary(tui_lifecycle_and_signals) | binary(tui_modals) | binary(tui_pager_and_roster)
 | binary(tui_palette_and_rewind) | binary(tui_tools) | binary(tui_usage_probe)
 """
 test-group = "pty"
 retries = 1
+
+[[profile.default.overrides]]
+filter = "binary(mesh_relay_script)"
+test-group = "loopback-4242"
 
 [profile.ci]
 fail-fast = false

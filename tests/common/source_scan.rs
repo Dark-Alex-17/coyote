@@ -103,10 +103,30 @@ pub fn const_str(source: &str, name: &str) -> String {
         .unwrap_or_else(|| panic!("the source declares {name}"));
     let rest = &source[start + head.len()..];
     let value = &rest[rest.find(" =").expect("a const has a value") + 2..];
-    let end = value
-        .find("\";")
-        .unwrap_or_else(|| panic!("{name} ends with `;`"));
-    let mut literals = string_literals(&value[..=end]);
+    // Scanned quote by quote rather than for the first `";`, so a literal that
+    // itself opens with `;` or holds `";` is read whole.
+    let open = value
+        .find('"')
+        .unwrap_or_else(|| panic!("{name} is a string literal"));
+    let mut close = None;
+    let mut escaped = false;
+    for (offset, c) in value[open + 1..].char_indices() {
+        match (escaped, c) {
+            (true, _) => escaped = false,
+            (false, '\\') => escaped = true,
+            (false, '"') => {
+                close = Some(open + 1 + offset);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let close = close.unwrap_or_else(|| panic!("{name} closes its string literal"));
+    assert!(
+        value[close + 1..].trim_start().starts_with(';'),
+        "{name} ends with `;`"
+    );
+    let mut literals = string_literals(&value[..=close]);
     assert_eq!(literals.len(), 1, "{name} is one string literal");
     literals.remove(0)
 }

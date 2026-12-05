@@ -1824,7 +1824,7 @@ mod hidden_verbs_history_and_barriers {
         pty.read_for(Duration::from_millis(800));
         let at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", at, PTY_DEADLINE).unwrap();
+        pty.wait_for_after(INFO_LAST_ROW, at, PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(1500));
 
         let mut toggle = false;
@@ -1872,7 +1872,7 @@ mod hidden_verbs_history_and_barriers {
         let run_at = pty.raw().len();
         pty.send(b"\r").unwrap();
         if pty
-            .wait_for_after("log_path", run_at, PTY_DEADLINE)
+            .wait_for_after(INFO_LAST_ROW, run_at, PTY_DEADLINE)
             .is_err()
         {
             misses.push(format!(
@@ -1903,7 +1903,7 @@ mod hidden_verbs_history_and_barriers {
         let run_at = pty.raw().len();
         pty.send(b"\r").unwrap();
         if pty
-            .wait_for_after("log_path", run_at, Duration::from_secs(6))
+            .wait_for_after(INFO_LAST_ROW, run_at, Duration::from_secs(6))
             .is_err()
         {
             let frame = next_wide_frame(&mut pty, &mut toggle);

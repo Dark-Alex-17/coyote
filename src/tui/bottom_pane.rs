@@ -1102,7 +1102,7 @@ mod tests {
     fn mid_turn_rows_come_from_the_snapshot_and_the_cached_macros() {
         let macros = vec![("mymacro".to_string(), "mine".to_string())];
         let snapshot = PaletteSnapshot::EMPTY;
-        let away = PaletteState::build(".my", CommandPrefix::Dot, snapshot, &macros, None)
+        let away = PaletteState::build(".mymac", CommandPrefix::Dot, snapshot, &macros, None)
             .expect("the cached macro is a row");
         assert_eq!(away.rows[0].value, ".mymacro ");
         assert_eq!(away.rows[0].description, "mine");

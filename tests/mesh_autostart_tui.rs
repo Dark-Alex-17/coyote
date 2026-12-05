@@ -1,0 +1,655 @@
+//! Black-box coverage of the mesh autostart through the full-screen UI, the
+//! shell a terminal gets by default: `mesh.enabled: true` with a session held
+//! joins before the first prompt without asking, the joined line lands in the
+//! transcript rather than on the terminal under it, and a quit stops the node
+//! before the process leaves with the terminal restored.
+//!
+//! Like `mesh_autostart_repl.rs` it stands in for rnsd with a private-relay
+//! interface pointing at a loopback listener this test owns, accepted and held
+//! silent, so nothing leaves the machine and no fixed port is taken. The binary
+//! runs through the shared pty harness, so the file is unix-only.
+#![cfg(unix)]
+
+mod common;
+
+use std::fs;
+use std::io::Read;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::fake_llm::{FakeLlm, Reply};
+use common::pty::{Pty, strip_ansi};
+use common::tui_harness::*;
+
+/// A cold debug build opens a vault, resolves a model and starts a Reticulum
+/// transport before its first frame.
+const MESH_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The start of the one line every join prints once the node is up.
+const MESH_ON_SUMMARY: &str = "Joined the mesh as ";
+
+/// What a typed `.mesh on` shows or asks before it joins; the join config.yaml
+/// asks for shows none of it.
+const ASKING_TEXT: [&str; 5] = [
+    "Joining the mesh for session",
+    "Join the mesh on",
+    "What leaves this machine",
+    "Join anyway?",
+    "(y/N)",
+];
+
+/// How often a filesystem or socket poll reads the pty while it waits.
+const POLL_READ: Duration = Duration::from_millis(100);
+
+/// A loopback TCP listener that accepts every connection and holds it open,
+/// silently, counting what it accepted.
+struct SilentRelay {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl SilentRelay {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut sink = [0u8; 1024];
+                    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                });
+            }
+        });
+        Self { port, accepted }
+    }
+
+    fn wait_for_a_connection(&self, pty: &mut Pty) {
+        let connected = || self.accepted.load(Ordering::SeqCst) > 0;
+        let deadline = Instant::now() + MESH_DEADLINE;
+        while !connected() {
+            assert!(
+                Instant::now() < deadline,
+                "the node never connected to the relay:\n{}",
+                pty.transcript()
+            );
+            pty.read_until(pty.raw().len(), POLL_READ, |_| connected());
+        }
+    }
+}
+
+fn marker_log(dir: &Path, marker: &str) -> PathBuf {
+    dir.join(format!("mesh-events-{marker}.log"))
+}
+
+fn marker_count(dir: &Path, marker: &str) -> usize {
+    fs::read_to_string(marker_log(dir, marker))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == marker)
+        .count()
+}
+
+/// Hooks are spawned, not awaited, by the binary; bounded poll until the
+/// marker has been written `count` times. The pty is drained while polling:
+/// a full-screen UI whose output nobody reads blocks on its next frame, and
+/// the line that would run the hook never gets dispatched.
+fn wait_for_markers(pty: &mut Pty, dir: &Path, marker: &str, count: usize) {
+    let written = || marker_count(dir, marker) >= count;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !written() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} {marker} hook marker(s):\n{}",
+            pty.transcript()
+        );
+        pty.read_until(pty.raw().len(), POLL_READ, |_| written());
+    }
+}
+
+fn wait_for_marker(pty: &mut Pty, dir: &Path, marker: &str) {
+    wait_for_markers(pty, dir, marker, 1);
+}
+
+/// The mesh block and the start and stop hooks, appended to the harness's
+/// dry-run config.
+fn mesh_config(dir: &Path, relay_port: u16) -> String {
+    let hook = |marker: &str| {
+        format!(
+            "  mesh.{}:\n    - name: mark\n      command: 'echo {marker} >> \"{}\"'\n",
+            marker
+                .strip_prefix("MESH_")
+                .expect("hook markers start with MESH_")
+                .to_lowercase(),
+            marker_log(dir, marker).display()
+        )
+    };
+    format!(
+        "save_session: false\n\
+         hooks:\n\
+         {started}\
+         {stopped}\
+         mesh:\n\
+         \x20 enabled: true\n\
+         \x20 announce: false\n\
+         \x20 interfaces:\n\
+         \x20   - {{type: private, host: 127.0.0.1, port: {relay_port}}}\n",
+        started = hook("MESH_STARTED"),
+        stopped = hook("MESH_STOPPED"),
+    )
+}
+
+/// Spawns the full-screen UI (no shell flag) under `dir` with the private
+/// rnsd config dir and temp dir the mesh suites use.
+fn spawn_mesh_tui(dir: &Path, args: &[&str]) -> Pty {
+    let tmp = dir.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let rnsd = dir.join("rnsd-config");
+    spawn_with_args(
+        dir,
+        &[
+            ("COYOTE_TEST_RNSD_CONFIG_DIR", rnsd.to_str().unwrap()),
+            ("TMPDIR", tmp.to_str().unwrap()),
+        ],
+        args,
+    )
+}
+
+/// With a session held the full-screen UI joins before its first prompt with
+/// the one joined line in the transcript and no question, and Ctrl+D stops the
+/// node (`mesh.stopped`) before the process exits 0 with the tty cooked and
+/// nothing mesh-related printed under the screen.
+#[test]
+fn the_tui_with_mesh_enabled_joins_before_the_first_prompt_and_stops_the_node_on_quit() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-autostart");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    // The screen moves the cursor over blank cells instead of writing spaces, so
+    // the line is matched with its whitespace squeezed out.
+    let summary = squeezed(MESH_ON_SUMMARY);
+    let shows_summary =
+        |raw: &[u8]| squeezed(&strip_ansi(&String::from_utf8_lossy(raw))).contains(&summary);
+    assert!(
+        pty.read_until(0, MESH_DEADLINE, shows_summary),
+        "the joined line never appeared:\n{}",
+        pty.transcript()
+    );
+    let screen = pty.transcript();
+    let pid = child_pid(&screen);
+    let entered = find(pty.raw(), ENTER_ALT, 0).expect("the full-screen UI never started");
+    assert!(
+        !shows_summary(&pty.raw()[..entered]),
+        "the joined line must be drawn inside the alternate screen, not printed before it"
+    );
+    let flat = squeezed(&screen);
+    for asking in ASKING_TEXT {
+        assert!(
+            !flat.contains(&squeezed(asking)),
+            "autostart must not ask or preview ({asking:?}): {screen}"
+        );
+    }
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    relay.wait_for_a_connection(&mut pty);
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    let after = printed_after_the_leave(&pty);
+    assert!(
+        !after.to_lowercase().contains("mesh"),
+        "nothing mesh-related is printed under the screen: {after:?}"
+    );
+    wait_for_marker(&mut pty, &dir, "MESH_STOPPED");
+    assert_eq!(
+        marker_count(&dir, "MESH_STARTED"),
+        1,
+        "one join at start-up"
+    );
+    assert_eq!(
+        marker_count(&dir, "MESH_STOPPED"),
+        1,
+        "one stop on the way out"
+    );
+    // SAFETY: kill with signal 0 only checks that the pid exists.
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "the process is gone once the wrapper reported its exit"
+    );
+}
+
+/// The refusal a typed `.mesh on` gives without a session.
+const NEEDS_SESSION: &str = "Mesh needs a session";
+
+/// Waits, as long as a join may take, until the squeezed text written at or
+/// after raw offset `from` contains `needle`.
+fn wait_for_mesh_text(pty: &mut Pty, needle: &str, from: usize, what: &str) {
+    let needle = squeezed(needle);
+    assert!(
+        pty.read_until(from, MESH_DEADLINE, |raw| {
+            squeezed(&strip_ansi(&String::from_utf8_lossy(raw))).contains(&needle)
+        }),
+        "{what} never appeared:\n{}",
+        pty.transcript()
+    );
+}
+
+/// Squeezed text the binary wrote before it entered the alternate screen.
+fn printed_before_the_screen(pty: &Pty) -> String {
+    let entered = find(pty.raw(), ENTER_ALT, 0).expect("the full-screen UI never started");
+    squeezed(&strip_ansi(&String::from_utf8_lossy(&pty.raw()[..entered])))
+}
+
+/// Failed precondition through the full-screen UI: `mesh.enabled: true`
+/// with no session gets the `.mesh on` refusal as a notice on the screen,
+/// never on the terminal before or after it, and no node starts. The UI
+/// stays usable and a quit exits 0 with the tty restored.
+#[test]
+fn the_tui_with_mesh_enabled_but_no_session_shows_the_refusal_on_screen_and_stays_off() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-autostart-no-session");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &[]);
+
+    wait_for_mesh_text(&mut pty, NEEDS_SESSION, 0, "the refusal notice");
+    assert!(
+        !printed_before_the_screen(&pty).contains(&squeezed(NEEDS_SESSION)),
+        "the refusal must be drawn on the screen, not printed before it"
+    );
+    let typed_at = pty.raw().len();
+    pty.send(b".info\r").unwrap();
+    wait_for_mesh_text(
+        &mut pty,
+        INFO_LAST_ROW,
+        typed_at,
+        "`.info` after the refusal",
+    );
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    let after = printed_after_the_leave(&pty);
+    assert!(!after.contains(NEEDS_SESSION), "{after:?}");
+    assert_eq!(marker_count(&dir, "MESH_STARTED"), 0, "no node was started");
+    assert_eq!(relay.accepted.load(Ordering::SeqCst), 0, "{transcript}");
+}
+
+/// `mesh.enabled: false` with a session held never joins: no joined line, no
+/// connection to the relay, no start hook, and a clean exit.
+#[test]
+fn the_tui_with_mesh_disabled_never_joins() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-autostart-disabled");
+    let _guard = TempDirGuard(dir.clone());
+    let config = mesh_config(&dir, relay.port).replace("enabled: true", "enabled: false");
+    write_config(&dir, &config);
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    pty.wait_for("probe", MESH_DEADLINE).unwrap();
+    // Fixed: a join that never comes paints nothing to wait on.
+    pty.read_for(Duration::from_secs(3));
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert!(
+        !squeezed(&transcript).contains(&squeezed(MESH_ON_SUMMARY)),
+        "{transcript}"
+    );
+    assert_eq!(marker_count(&dir, "MESH_STARTED"), 0);
+    assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
+}
+
+/// After the join, lines typed into the UI keep the mesh hosted: a chat turn
+/// leaves the node up, a typed `.mesh off --yes` runs the `mesh.stopped` hook
+/// through the hook bridge, and a typed `.exit` then leaves with exit 0,
+/// the tty restored, nothing mesh-related printed under the screen, and no
+/// second stop.
+#[test]
+fn lines_typed_after_the_join_keep_the_hooks_live_and_exit_stops_nothing_twice() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-autostart-lines");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    relay.wait_for_a_connection(&mut pty);
+
+    submit_and_settle(&mut pty, "hello mesh probe qz4", "the chat turn");
+    // Fixed: a stop the turn must not cause has no output to wait on.
+    pty.read_for(Duration::from_secs(2));
+    assert_eq!(
+        marker_count(&dir, "MESH_STOPPED"),
+        0,
+        "a chat turn must not stop the node"
+    );
+
+    wait_until_no_turn_runs(&mut pty, "the chat turn");
+    pty.send(b".mesh off --yes\r").unwrap();
+    wait_for_marker(&mut pty, &dir, "MESH_STOPPED");
+
+    pty.send(b".exit\r").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    let after = printed_after_the_leave(&pty);
+    assert!(
+        !after.to_lowercase().contains("mesh"),
+        "nothing mesh-related is printed under the screen: {after:?}"
+    );
+    assert!(
+        !printed_before_the_screen(&pty).contains(&squeezed(MESH_ON_SUMMARY)),
+        "the joined line is drawn on the screen"
+    );
+    // Fixed: room for a second stop hook that must not come.
+    pty.read_for(Duration::from_millis(500));
+    assert_eq!(marker_count(&dir, "MESH_STARTED"), 1);
+    assert_eq!(
+        marker_count(&dir, "MESH_STOPPED"),
+        1,
+        "a node already stopped by `.mesh off` is not stopped again on exit"
+    );
+}
+
+/// Under `command_prefix: slash` the full-screen UI reads mesh output with the
+/// configured sigil, as the line-editor REPL does: `/mesh off` with the node
+/// already off names `/mesh on` as the way to join again, never the dot form
+/// the prefix does not accept.
+#[test]
+fn under_slash_the_tui_spells_mesh_hints_with_the_slash_sigil() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-tui-slash");
+    let _guard = TempDirGuard(dir.clone());
+    let config = format!("command_prefix: slash\n{}", mesh_config(&dir, relay.port))
+        .replace("enabled: true", "enabled: false");
+    write_config(&dir, &config);
+    let mut pty = spawn_mesh_tui(&dir, &[]);
+
+    wait_for_mesh_text(&mut pty, "dry-model", 0, "the first prompt");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
+    let typed_at = pty.raw().len();
+    pty.send(b"/mesh off\r").unwrap();
+    wait_for_mesh_text(&mut pty, "joins again", typed_at, "the already-off line");
+    // Fixed: room for a dot hint that must not follow the line.
+    pty.read_for(Duration::from_millis(500));
+    let after = squeezed(&strip_ansi(&String::from_utf8_lossy(
+        &pty.raw()[typed_at..],
+    )));
+    assert!(
+        after.contains(&squeezed("`/mesh on` joins again")),
+        "the already-off line under slash must name `/mesh on`: {after}"
+    );
+    assert!(
+        !after.contains(&squeezed("`.mesh on` joins")),
+        "a dot hint under slash names a sigil the prefix does not accept: {after}"
+    );
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
+}
+
+/// The join the full-screen UI makes at start-up does what a REPL join does
+/// with `mesh.envoy_memory.prune_unused_after_days`: another instance's store
+/// unused past N days is deleted, while the running session's own store stays.
+#[test]
+fn a_tui_autostart_sweeps_other_stale_envoy_stores_and_keeps_its_own() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-tui-prune");
+    let _guard = TempDirGuard(dir.clone());
+    let config = format!(
+        "{}  envoy_memory:\n    prune_unused_after_days: 7\n",
+        mesh_config(&dir, relay.port)
+    );
+    write_config(&dir, &config);
+    let own = uuid::Uuid::new_v4().simple().to_string();
+    fs::write(
+        dir.join("sessions").join("probe.yaml"),
+        format!("model: dryrun:dry-model\nmesh_instance_id: {own}\nmessages: []\n"),
+    )
+    .unwrap();
+    let stores = dir.join("cache").join("mesh").join("envoy-sessions");
+    let seed = |id: &str, days: u64| {
+        use std::os::unix::fs::PermissionsExt;
+        let store = stores.join(id);
+        fs::create_dir_all(&store).unwrap();
+        for d in [
+            dir.join("cache").join("mesh"),
+            stores.clone(),
+            store.clone(),
+        ] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let at = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let stamp = chrono::DateTime::<chrono::Utc>::from(at).format("%Y-%m-%dT%H:%M:%SZ");
+        let index = store.join("index.json");
+        fs::write(
+            &index,
+            format!(r#"{{"version":1,"entries":[],"store_last_used":"{stamp}"}}"#),
+        )
+        .unwrap();
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+        store
+    };
+    let stale = seed(&uuid::Uuid::new_v4().simple().to_string(), 30);
+    let recent = seed(&uuid::Uuid::new_v4().simple().to_string(), 1);
+    let own_stale = seed(&own, 30);
+
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while stale.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the other instance's stale store was not swept after a TUI join:\n{}",
+            pty.transcript()
+        );
+        pty.read_until(pty.raw().len(), POLL_READ, |_| !stale.exists());
+    }
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    assert!(
+        recent.join("index.json").exists(),
+        "a store used yesterday was deleted"
+    );
+    assert!(
+        own_stale.exists(),
+        "the running session's own store was deleted"
+    );
+}
+
+/// A rejoin typed into the UI runs the start hook again through the hook
+/// bridge, and a typed `.exit` while on stops that second node exactly once,
+/// with nothing mesh-related printed under the screen.
+#[test]
+fn a_typed_rejoin_fires_the_start_hook_again_and_exit_stops_it_once() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-tui-rejoin");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+
+    pty.send(b".mesh off --yes\r").unwrap();
+    wait_for_marker(&mut pty, &dir, "MESH_STOPPED");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+    let typed_at = pty.raw().len();
+    pty.send(b".mesh on --yes\r").unwrap();
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, typed_at, "the rejoined line");
+    wait_for_markers(&mut pty, &dir, "MESH_STARTED", 2);
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+
+    pty.send(b".exit\r").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    let after = printed_after_the_leave(&pty);
+    assert!(
+        !after.to_lowercase().contains("mesh"),
+        "nothing mesh-related is printed under the screen: {after:?}"
+    );
+    wait_for_markers(&mut pty, &dir, "MESH_STOPPED", 2);
+    // Fixed: room for a third stop hook that must not come.
+    pty.read_for(Duration::from_millis(500));
+    assert_eq!(marker_count(&dir, "MESH_STARTED"), 2);
+    assert_eq!(marker_count(&dir, "MESH_STOPPED"), 2, "one stop per node");
+}
+
+/// A signal from outside is an orderly quit of the full-screen UI, so with the
+/// node up it stops the node on the way out exactly as Ctrl+D does: exit 0,
+/// the tty cooked, one `mesh.stopped`, nothing mesh-related under the screen.
+fn a_signal_with_the_node_up_stops_it_once(scenario: &str, signal: libc::c_int) {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir(scenario);
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    relay.wait_for_a_connection(&mut pty);
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+
+    let pid = child_pid(&pty.transcript());
+    // SAFETY: kill takes a pid and a signal number and touches no memory.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    let after = printed_after_the_leave(&pty);
+    assert!(
+        !after.to_lowercase().contains("mesh"),
+        "nothing mesh-related is printed under the screen: {after:?}"
+    );
+    wait_for_marker(&mut pty, &dir, "MESH_STOPPED");
+    // Fixed: room for a second stop hook that must not come.
+    pty.read_for(Duration::from_millis(500));
+    assert_eq!(marker_count(&dir, "MESH_STARTED"), 1);
+    assert_eq!(
+        marker_count(&dir, "MESH_STOPPED"),
+        1,
+        "one stop on the way out"
+    );
+}
+
+#[test]
+fn sigterm_with_the_node_up_stops_it_once_and_exits_clean() {
+    a_signal_with_the_node_up_stops_it_once("mesh-tui-sigterm", libc::SIGTERM);
+}
+
+#[test]
+fn sighup_with_the_node_up_stops_it_once_and_exits_clean() {
+    a_signal_with_the_node_up_stops_it_once("mesh-tui-sighup", libc::SIGHUP);
+}
+
+/// Text a typed `.mesh envoy brief` shows at or after raw offset `from`, once
+/// the `sections:` line and what follows it have been painted.
+fn bare_brief(pty: &mut Pty, from: usize) -> String {
+    pty.send(b".mesh envoy brief\r").unwrap();
+    wait_for_mesh_text(pty, "sections: card", from, "the bare brief");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
+    squeezed(&strip_ansi(&String::from_utf8_lossy(&pty.raw()[from..])))
+}
+
+/// Under `mesh.brief: auto` the full-screen UI keeps the session digest the
+/// way the line-editor REPL does: before any turn the brief reads
+/// `digest (none yet)`; once two chat turns have put four new messages in
+/// the session, the turn boundary asks the session's model for a digest, and
+/// the brief then carries it, `digest (as of <time>)` with the model's text.
+#[test]
+fn the_tui_refreshes_the_session_digest_at_a_turn_boundary_under_brief_auto() {
+    const DIGEST_TEXT: &str = "DIGESTqz7 the user greeted twice";
+    let fake = FakeLlm::start(vec![
+        Reply::Text("first answer".into()),
+        Reply::Text("second answer".into()),
+        Reply::Text(DIGEST_TEXT.into()),
+        Reply::Text(DIGEST_TEXT.into()),
+    ]);
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-tui-digest");
+    let _guard = TempDirGuard(dir.clone());
+    let mesh = mesh_config(&dir, relay.port)
+        .replacen("save_session: false\n", "", 1)
+        .replace("  announce: false\n", "  announce: false\n  brief: auto\n");
+    write_fake_llm_config_with(&dir, &fake, &mesh);
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+
+    let at = pty.raw().len();
+    let before = bare_brief(&mut pty, at);
+    assert!(
+        before.contains(&squeezed("digest (none yet)")),
+        "before any turn the digest is not there yet: {before}"
+    );
+
+    submit_and_settle(&mut pty, "hello digest one", "the first turn");
+    wait_until_no_turn_runs(&mut pty, "the first turn");
+    submit_and_settle(&mut pty, "hello digest two", "the second turn");
+    wait_until_no_turn_runs(&mut pty, "the second turn");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fake.served() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "no digest was asked of the model after four new messages \
+             (requests served: {}):\n{}",
+            fake.served(),
+            pty.transcript()
+        );
+        pty.read_for(POLL_READ);
+    }
+    // Fixed: the digest is stored without painting anything to wait on.
+    pty.read_for(Duration::from_secs(1));
+
+    let at = pty.raw().len();
+    let after = bare_brief(&mut pty, at);
+    assert!(
+        after.contains(&squeezed("digest (as of")),
+        "after the boundary the brief lists the digest with its age: {after}"
+    );
+    assert!(
+        after.contains("DIGESTqz7"),
+        "the brief carries the digest the model wrote: {after}"
+    );
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    let printed = printed_after_the_leave(&pty);
+    assert!(
+        !printed.to_lowercase().contains("mesh") && !printed.contains("DIGESTqz7"),
+        "nothing mesh-related is printed under the screen: {printed:?}"
+    );
+    wait_for_marker(&mut pty, &dir, "MESH_STOPPED");
+}

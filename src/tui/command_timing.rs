@@ -27,6 +27,7 @@ const PROMPTS_MODEL: Timing = Timing::Queue("sends a prompt to the model");
 const PROMPTS_USER: Timing = Timing::Queue("asks questions while it runs");
 const SAVES_RAG: Timing = Timing::Queue("saves the RAG");
 const STARTS_MCP_SERVERS: Timing = Timing::Queue("starts or stops MCP servers");
+const USES_MESH: Timing = Timing::Queue("talks to the mesh");
 
 /// Every command the TUI knows by name, with its timing. A `.set <key>`
 /// entry queues a key whose update does I/O, starts processes, saves
@@ -83,6 +84,18 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".mcp auth", PROMPTS_USER),
     (".mcp enable", CHANGES_TOOLS),
     (".mcp disable", CHANGES_TOOLS),
+    (".mesh", USES_MESH),
+    (".mesh help", USES_MESH),
+    (".mesh on", CHANGES_TOOLS),
+    (".mesh off", CHANGES_TOOLS),
+    (".mesh status", USES_MESH),
+    (".mesh session", USES_MESH),
+    (".mesh people", USES_MESH),
+    (".mesh access", USES_MESH),
+    (".mesh messaging", USES_MESH),
+    (".mesh envoy", USES_MESH),
+    (".mesh files", USES_MESH),
+    (".mesh config", USES_MESH),
     (".tool enable", CHANGES_TOOLS),
     (".tool disable", CHANGES_TOOLS),
     (".model", Timing::Queue("changes the model")),
