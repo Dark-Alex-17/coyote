@@ -209,9 +209,13 @@ mod tests {
     }
 
     #[test]
-    fn a_supported_version_with_a_bad_name_hash_and_no_body_is_malformed() {
+    fn a_bad_name_hash_or_a_missing_body_is_malformed() {
         assert_eq!(
             decode(vec![current(), origin(7, NAME_HASH_LEN - 1)]).err(),
+            Some(EnvelopeError::Malformed)
+        );
+        assert_eq!(
+            decode(vec![current(), origin(7, NAME_HASH_LEN)]).err(),
             Some(EnvelopeError::Malformed)
         );
     }
@@ -237,7 +241,9 @@ mod tests {
             (Value::Binary(b"v".to_vec()), Value::Nil),
             (Value::from(0), Value::from("x")),
         ];
-        after_current.extend(rest());
-        assert_eq!(decoded(after_current).version, MESH_PROTOCOL_VERSION);
+        after_current.extend([origin(7, NAME_HASH_LEN), body(Value::from("kept"))]);
+        let envelope = decoded(after_current);
+        assert_eq!(envelope.version, MESH_PROTOCOL_VERSION);
+        assert_eq!(envelope.body, Value::from("kept"));
     }
 }

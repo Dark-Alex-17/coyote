@@ -48,8 +48,9 @@ impl<'a> MapReader<'a> {
         self.entries
     }
 
-    /// The index in `entries` of the occurrence `Dupes` picks for `key`, a nil kept as
-    /// present.
+    /// The index in this reader's own `entries` of the occurrence `Dupes` picks for `key`,
+    /// a nil kept as present. It means nothing against any other map, a parent or a
+    /// sub-map included.
     pub(crate) fn position(&self, key: &str) -> Option<usize> {
         let mut named = self.entries.iter();
         let is_key = |(name, _): &(Value, Value)| name.as_str() == Some(key);
@@ -185,7 +186,6 @@ mod tests {
         assert_eq!(first.u64("other"), Some(Ok(9)));
         assert_eq!(last.u64("other"), Some(Ok(9)));
         assert_eq!(first.get("missing"), None);
-        assert_eq!(first.entries().len(), 4);
         assert_eq!(first.entries(), entries.as_slice());
     }
 
