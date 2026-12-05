@@ -6794,7 +6794,7 @@
     max_input_tokens: 262144
     input_price: 0.375
     output_price: 2.25
-    cache_read_price: 0.108
+    cache_read_price: 0.098
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -8475,9 +8475,9 @@
   - name: deepseek/deepseek-v4-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.5849
-    output_price: 1.5216
-    cache_read_price: 0.22
+    input_price: 0.2705
+    output_price: 1.5638
+    cache_read_price: 0.24
     max_output_tokens: 393216
     supports_function_calling: true
   - name: deepseek/deepseek-v4-pro-0813
@@ -9345,9 +9345,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -11348,9 +11348,9 @@
   - name: qwen/qwen3.6-35b-a3b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.12
-    output_price: 0.9
-    cache_read_price: 0.108
+    input_price: 0.109
+    output_price: 0.815
+    cache_read_price: 0.098
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -11645,6 +11645,15 @@
     output_price: 0.0
     max_output_tokens: 900000
     supports_function_calling: true
+  - name: stealth/tinsel-alpha
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.0
+    output_price: 0.0
+    max_output_tokens: 943718
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
   - name: stepfun/step-3.7-flash
     type: chat
     max_input_tokens: 256000
