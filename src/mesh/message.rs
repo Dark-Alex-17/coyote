@@ -6212,6 +6212,58 @@ mod tests {
         assert!(matches!(back.payload, EnvelopePayload::Peer(m) if *m == message));
     }
 
+    #[test]
+    fn a_silent_recipient_serialises_its_row_in_the_same_order_as_a_refusal() {
+        let silence = NoAnswer::new(&hash_of("d"), hash_of("own")).named(Some("Bea"));
+        let silent = RecipientReport {
+            destination: hash_of("d"),
+            display_name: Some("Bea".into()),
+            outcome: RecipientOutcome::NoAnswer(silence.clone()),
+        };
+        assert_eq!(
+            serde_json::to_value(&silent).unwrap(),
+            serde_json::json!({
+                "destination": hash_of("d"),
+                "display_name": "Bea",
+                "outcome": "no_answer",
+                "kind": "no_answer",
+                "message": silence.to_string(),
+                "next_action": silence.next_action(),
+            })
+        );
+        let refusal = RemoteRefusal::new(&hash_of("d"), Some("Bea"), hash_of("own"));
+        let refused = RecipientReport {
+            outcome: RecipientOutcome::NotTrustedByPeer(refusal.clone()),
+            ..silent.clone()
+        };
+        let in_order = |outcome: &str, kind: &str, message: String, next_action: String| {
+            format!(
+                "{{\"destination\":{},\"display_name\":\"Bea\",\"outcome\":\"{outcome}\",\"kind\":\"{kind}\",\"message\":{},\"next_action\":{}}}",
+                serde_json::to_string(&hash_of("d")).unwrap(),
+                serde_json::to_string(&message).unwrap(),
+                serde_json::to_string(&next_action).unwrap()
+            )
+        };
+        assert_eq!(
+            serde_json::to_string(&silent).unwrap(),
+            in_order(
+                "no_answer",
+                "no_answer",
+                silence.to_string(),
+                silence.next_action()
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap(),
+            in_order(
+                "not_trusted_by_peer",
+                "refused",
+                refusal.to_string(),
+                refusal.next_action()
+            )
+        );
+    }
+
     /// Records what the routing asks and hands over, standing in for the slot; admits
     /// every sender until `admit_up_to` messages have been offered, whoever sent them,
     /// and stages inline files under `staging_root` when one is set.

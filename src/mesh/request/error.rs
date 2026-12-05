@@ -680,4 +680,97 @@ mod no_answer_tests {
         assert!(RequestError::LinkFailed("reset".to_string()).falls_back_to_store());
         assert!(RequestError::Timeout { path, after }.falls_back_to_store());
     }
+
+    #[test]
+    fn a_refusal_and_a_silence_each_carry_their_own_next_action() {
+        let peer = "bb".repeat(16);
+        let own = "aa".repeat(16);
+
+        assert_eq!(
+            RemoteRefusal::new(&peer, Some("Bea"), own.clone()).next_action(),
+            format!(
+                "Nothing on your side unblocks it: ask the user of \"Bea\" (bbbbbbbb) to run .mesh access trust session {own}; unless they blocked this session or saw your key change, the request already reached them as a request to be trusted (.mesh access requests on their side)."
+            )
+        );
+        assert_eq!(
+            RemoteRefusal::new(&peer, None, own.clone()).next_action(),
+            format!(
+                "Nothing on your side unblocks it: ask the user of bbbbbbbb to run .mesh access trust session {own}; unless they blocked this session or saw your key change, the request already reached them as a request to be trusted (.mesh access requests on their side)."
+            )
+        );
+        assert_eq!(
+            NoAnswer::new(&peer, own.clone()).next_action(),
+            format!(
+                "Nothing on your side lifts it: ask the user of bbbbbbbb to run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session); that session did not answer, so nothing reached them."
+            )
+        );
+        assert_eq!(
+            NoAnswer::new(&peer, own.clone())
+                .named(Some("Bea"))
+                .next_action(),
+            format!(
+                "Nothing on your side lifts it: ask the user of \"Bea\" (bbbbbbbb) to run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session); that session did not answer, so nothing reached them."
+            )
+        );
+    }
+
+    #[test]
+    fn a_refusal_drops_the_name_and_a_silence_keeps_its_no_answer_lead() {
+        let peer = "bb".repeat(16);
+        let own = "aa".repeat(16);
+        let refused = format!(
+            "refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+        );
+        let silent = format!(
+            "no answer: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session)."
+        );
+
+        assert_eq!(
+            RemoteRefusal::new(&peer, Some("Bea"), own.clone()).unnamed_text(),
+            refused
+        );
+        assert_eq!(
+            RemoteRefusal::new(&peer, None, own.clone()).unnamed_text(),
+            refused
+        );
+        assert_eq!(NoAnswer::new(&peer, own.clone()).unnamed_text(), silent);
+        assert_eq!(
+            NoAnswer::new(&peer, own.clone())
+                .named(Some("Bea"))
+                .unnamed_text(),
+            silent
+        );
+    }
+
+    #[test]
+    fn a_refusal_and_a_silence_serialise_kind_then_message_then_next_action() {
+        let peer = "bb".repeat(16);
+        let own = "aa".repeat(16);
+        let in_order = |kind: &str, message: String, next_action: String| {
+            format!(
+                "{{\"kind\":\"{kind}\",\"message\":{},\"next_action\":{}}}",
+                serde_json::to_string(&message).unwrap(),
+                serde_json::to_string(&next_action).unwrap()
+            )
+        };
+
+        for refusal in [
+            RemoteRefusal::new(&peer, Some("Bea"), own.clone()),
+            RemoteRefusal::new(&peer, None, own.clone()),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&refusal).unwrap(),
+                in_order("refused", refusal.to_string(), refusal.next_action())
+            );
+        }
+        for silence in [
+            NoAnswer::new(&peer, own.clone()),
+            NoAnswer::new(&peer, own.clone()).named(Some("Bea")),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&silence).unwrap(),
+                in_order("no_answer", silence.to_string(), silence.next_action())
+            );
+        }
+    }
 }
