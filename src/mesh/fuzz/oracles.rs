@@ -15,7 +15,9 @@ use crate::mesh::announce::{
     ANNOUNCE_MAGIC, AnnounceAppData, MAX_DISPLAY_NAME_BYTES, is_control_or_invisible,
 };
 use crate::mesh::card::{STATUS_CARD_VERSION, StatusCard, StatusError};
-use crate::mesh::fetch::{CURSOR_MAX_BYTES, FetchError, FetchReply, SharesPage, read_fetch_reply};
+use crate::mesh::fetch::{
+    CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, read_fetch_reply,
+};
 use crate::mesh::knock::{KNOCK_TYPE, KnockMessage, decode_knock_message, intro_from_request_body};
 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
 use crate::mesh::message::{
@@ -2562,9 +2564,11 @@ fn bin32_of(value: Option<&Value>) -> Option<[u8; 32]> {
 fn check_list_page(value: &Value) -> Result<(), String> {
     let observed = SharesPage::from_value(value, "fuzz");
     match (expect_list_page(value), &observed) {
-        (ListClass::Malformed(key), Err(FetchError::Malformed(got))) => ensure(*got == key, || {
-            format!("list page: the refusal names `{key}`, the decoder said `{got}`")
-        }),
+        (ListClass::Malformed(key), Err(FileShareError::Malformed(got))) => {
+            ensure(*got == key, || {
+                format!("list page: the refusal names `{key}`, the decoder said `{got}`")
+            })
+        }
         (ListClass::Readable { kept, next }, Ok(page)) => {
             ensure(page.entries.len() == kept, || {
                 format!(
@@ -2725,19 +2729,19 @@ fn expect_fetch_reply(value: &Value) -> FetchClass {
 fn check_fetch_reply(value: &Value) -> Result<(), String> {
     let observed = read_fetch_reply(value);
     match (expect_fetch_reply(value), &observed) {
-        (FetchClass::NotServed, Err(FetchError::NotServed)) => Ok(()),
-        (FetchClass::Malformed(key), Err(FetchError::Malformed(got))) => {
+        (FetchClass::NotServed, Err(FileShareError::NotServed)) => Ok(()),
+        (FetchClass::Malformed(key), Err(FileShareError::Malformed(got))) => {
             ensure(*got == key, || {
                 format!("fetch reply: the refusal names `{key}`, the decoder said `{got}`")
             })
         }
-        (FetchClass::Oversize(len), Err(FetchError::Oversize { len: got })) => {
+        (FetchClass::Oversize(len), Err(FileShareError::Oversize { len: got })) => {
             ensure(*got == len, || {
                 format!("fetch reply: the oversize refusal names {len} bytes, got {got}")
             })
         }
-        (FetchClass::Corrupt, Err(FetchError::Corrupt)) => Ok(()),
-        (FetchClass::UnknownStatus, Err(FetchError::UnknownStatus)) => Ok(()),
+        (FetchClass::Corrupt, Err(FileShareError::Corrupt)) => Ok(()),
+        (FetchClass::UnknownStatus, Err(FileShareError::UnknownStatus)) => Ok(()),
         (FetchClass::Readable(expected), Ok(reply)) => ensure(*reply == expected, || {
             format!("fetch reply: the reply reads as {expected:?}, the decoder gave {reply:?}")
         }),

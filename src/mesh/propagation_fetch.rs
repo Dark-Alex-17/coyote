@@ -13,6 +13,7 @@
 use crate::mesh::lock::{LockFileFailure, LockWaitKind, open_and_lock};
 use crate::mesh::peers::PeerTable;
 use crate::mesh::propagation::{PropagationNode, lxmf_delivery_hash, lxmf_delivery_hash_of};
+use crate::mesh::propagation_nodes::NodeSelectionError;
 use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, Deadline, MAX_REQUEST_PAYLOAD_BYTES, RefusalCode, RequestError, link_to,
     redact_hashes, request_on_link, short,
@@ -166,8 +167,8 @@ impl Default for FetchOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FetchError {
-    NoPropagationNode,
+pub(crate) enum SyncError {
+    NoPropagationNode(NodeSelectionError),
     /// Another fetch is in progress on this runtime; calls are refused rather than queued.
     AlreadyRunning,
     /// Another Coyote process sharing the store holds the fetch lock at `path`; `pid` is
@@ -225,13 +226,10 @@ pub(crate) enum FetchError {
     Store(String),
 }
 
-impl fmt::Display for FetchError {
+impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoPropagationNode => write!(
-                f,
-                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
-            ),
+            Self::NoPropagationNode(err) => err.fmt(f),
             Self::AlreadyRunning => {
                 write!(
                     f,
@@ -341,9 +339,15 @@ impl fmt::Display for FetchError {
     }
 }
 
-impl std::error::Error for FetchError {}
+impl std::error::Error for SyncError {}
 
-impl FetchError {
+impl From<NodeSelectionError> for SyncError {
+    fn from(err: NodeSelectionError) -> Self {
+        Self::NoPropagationNode(err)
+    }
+}
+
+impl SyncError {
     /// This error with the node's destination hash `hex`, where a link error's own text
     /// spells it, replaced by `label`, as `PropagationError::naming_node` does for a post.
     pub(crate) fn naming_node(self, hex: &str, label: &str) -> Self {
@@ -384,40 +388,40 @@ pub(crate) struct FetchLock {
 impl FetchLock {
     /// Locks the store under `cache_dir` through its `.lock` sibling, refusing while any
     /// process, including this one, holds it.
-    pub(crate) fn acquire(cache_dir: &Path) -> Result<Self, FetchError> {
+    pub(crate) fn acquire(cache_dir: &Path) -> Result<Self, SyncError> {
         let store_path = mesh_cache_dir(cache_dir).join(PROPAGATION_STORE_FILE);
         if let Some(parent) = store_path.parent() {
             create_private_dir_all(parent).map_err(|err| {
-                FetchError::Store(format!("create directory '{}': {err}", parent.display()))
+                SyncError::Store(format!("create directory '{}': {err}", parent.display()))
             })?;
         }
         let path = store_path.with_added_extension("lock");
         let mut file = match open_and_lock(&path, LockWaitKind::Try) {
             Ok(file) => file,
             Err(LockFileFailure::Open(err)) => {
-                return Err(FetchError::Store(format!(
+                return Err(SyncError::Store(format!(
                     "open '{}': {err}",
                     path.display()
                 )));
             }
             Err(LockFileFailure::Refused(err)) => {
-                return Err(FetchError::Store(format!("{err:#}")));
+                return Err(SyncError::Store(format!("{err:#}")));
             }
             Err(LockFileFailure::Held(mut file)) => {
-                return Err(FetchError::HeldByOtherProcess {
+                return Err(SyncError::HeldByOtherProcess {
                     path,
                     pid: read_holder_pid(&mut file),
                 });
             }
             Err(LockFileFailure::Lock(err)) => {
-                return Err(FetchError::Store(format!(
+                return Err(SyncError::Store(format!(
                     "lock '{}': {err}",
                     path.display()
                 )));
             }
         };
         write_holder_pid(&mut file)
-            .map_err(|err| FetchError::Store(format!("write '{}': {err}", path.display())))?;
+            .map_err(|err| SyncError::Store(format!("write '{}': {err}", path.display())))?;
         Ok(Self {
             _file: file,
             store_path,
@@ -433,22 +437,22 @@ fn link_error(
     node: &str,
     identity_hash: &str,
     retry_every: Option<Duration>,
-) -> FetchError {
+) -> SyncError {
     match err {
-        RequestError::LinkActivationTimeout { after, .. } => FetchError::ListLinkTimeout {
+        RequestError::LinkActivationTimeout { after, .. } => SyncError::ListLinkTimeout {
             node: node.to_string(),
             after,
             retry_every,
         },
-        RequestError::Refused(RefusalCode::NoIdentity) => FetchError::NodeSawNoIdentity {
+        RequestError::Refused(RefusalCode::NoIdentity) => SyncError::NodeSawNoIdentity {
             node: node.to_string(),
         },
-        RequestError::Refused(RefusalCode::NoAccess) => FetchError::NodeRefusedAccess {
+        RequestError::Refused(RefusalCode::NoAccess) => SyncError::NodeRefusedAccess {
             node: node.to_string(),
             identity_hash: identity_hash.to_string(),
         },
-        RequestError::Refused(code) => FetchError::NodeRefused(code),
-        other => FetchError::Link(other),
+        RequestError::Refused(code) => SyncError::NodeRefused(code),
+        other => SyncError::Link(other),
     }
 }
 
@@ -461,13 +465,13 @@ fn round_one_error(
     node: &str,
     identity_hash: &str,
     retry_every: Option<Duration>,
-) -> FetchError {
+) -> SyncError {
     let err = match err {
-        RequestError::Timeout { after, .. } => FetchError::ListUnanswered {
+        RequestError::Timeout { after, .. } => SyncError::ListUnanswered {
             node: node.to_string(),
             after,
         },
-        RequestError::LinkClosed => FetchError::ListLinkClosed {
+        RequestError::LinkClosed => SyncError::ListLinkClosed {
             node: node.to_string(),
         },
         other => link_error(other, node, identity_hash, retry_every),
@@ -487,7 +491,7 @@ fn fetch_error(
     node: &str,
     identity_hash: &str,
     retry_every: Option<Duration>,
-) -> FetchError {
+) -> SyncError {
     let err = link_error(err, node, identity_hash, retry_every);
     debug!(
         "Propagation fetch from {node}: ended on an error: {}",
@@ -678,11 +682,11 @@ fn ids_value(ids: &[TransientId]) -> Value {
 /// The round 1 reply: a flat array of 32-byte binaries (`LXMRouter.py:1447-1449`), of
 /// which at most `MAX_LISTED_IDS` are considered. Anything else is malformed, as the
 /// reference treats a non-list (`:1547-1550`).
-pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, FetchError> {
+pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, SyncError> {
     let items = match value {
         Value::Array(items) => items,
         other => {
-            return Err(FetchError::MalformedList(format!(
+            return Err(SyncError::MalformedList(format!(
                 "not an array ({})",
                 value_kind(&other)
             )));
@@ -700,12 +704,12 @@ pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, FetchEr
         .enumerate()
         .map(|(index, item)| match item {
             Value::Binary(bytes) => TransientId::try_from(bytes.as_slice()).map_err(|_| {
-                FetchError::MalformedList(format!(
+                SyncError::MalformedList(format!(
                     "transient id {index} is {} bytes, expected 32",
                     bytes.len()
                 ))
             }),
-            other => Err(FetchError::MalformedList(format!(
+            other => Err(SyncError::MalformedList(format!(
                 "transient id {index} is {}, expected binary",
                 value_kind(other)
             ))),
@@ -716,11 +720,11 @@ pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, FetchEr
 /// The round 2 reply: a flat array of binary bodies (`LXMRouter.py:1494, 1499`), each
 /// `destination hash || encrypted message` with the propagation stamp already stripped.
 /// At most `MAX_WANTS_PER_FETCH` are considered, since that is all that was asked for.
-pub(crate) fn parse_bodies(value: Value) -> Result<Vec<Vec<u8>>, FetchError> {
+pub(crate) fn parse_bodies(value: Value) -> Result<Vec<Vec<u8>>, SyncError> {
     let items = match value {
         Value::Array(items) => items,
         other => {
-            return Err(FetchError::MalformedBodies(format!(
+            return Err(SyncError::MalformedBodies(format!(
                 "not an array ({})",
                 value_kind(&other)
             )));
@@ -738,7 +742,7 @@ pub(crate) fn parse_bodies(value: Value) -> Result<Vec<Vec<u8>>, FetchError> {
         .enumerate()
         .map(|(index, item)| match item {
             Value::Binary(bytes) => Ok(bytes),
-            other => Err(FetchError::MalformedBodies(format!(
+            other => Err(SyncError::MalformedBodies(format!(
                 "body {index} is {}, expected binary",
                 value_kind(&other)
             ))),
@@ -954,14 +958,14 @@ impl FetchStore {
     /// refused, since the remedy depends on which Coyote wrote it; one that cannot be read
     /// or parsed is moved aside to `<path>.corrupt` with a warning and the store starts
     /// empty, since it is cache and must never keep a fetch from running.
-    pub(crate) fn open_locked(lock: FetchLock, now: SystemTime) -> Result<Self, FetchError> {
+    pub(crate) fn open_locked(lock: FetchLock, now: SystemTime) -> Result<Self, SyncError> {
         let path = lock.store_path.clone();
         Self::read_store(path, Some(lock), now)
     }
 
     /// `open_locked` on the file at `path`, without the lock.
     #[cfg(test)]
-    pub(crate) fn load(path: PathBuf, now: SystemTime) -> Result<Self, FetchError> {
+    pub(crate) fn load(path: PathBuf, now: SystemTime) -> Result<Self, SyncError> {
         Self::read_store(path, None, now)
     }
 
@@ -969,12 +973,12 @@ impl FetchStore {
         path: PathBuf,
         lock: Option<FetchLock>,
         now: SystemTime,
-    ) -> Result<Self, FetchError> {
+    ) -> Result<Self, SyncError> {
         let loaded = match fs::read(&path) {
             Ok(bytes) => match parse_store_file(&bytes) {
                 Ok(loaded) => loaded,
                 Err(StoreParse::Version(found)) => {
-                    return Err(FetchError::StoreVersion { path, found });
+                    return Err(SyncError::StoreVersion { path, found });
                 }
                 Err(StoreParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
@@ -1024,7 +1028,7 @@ impl FetchStore {
 
     /// Writes the store if it records a delivery not yet on disk, so a fetch dropped
     /// while it waits on the network does not deliver those bodies again next sync.
-    fn persist_deliveries(&mut self) -> Result<(), FetchError> {
+    fn persist_deliveries(&mut self) -> Result<(), SyncError> {
         if self.unsaved_deliveries {
             self.persist()?;
             self.unsaved_deliveries = false;
@@ -1102,7 +1106,7 @@ impl FetchStore {
         self.seen.len()
     }
 
-    pub(crate) fn persist(&self) -> Result<(), FetchError> {
+    pub(crate) fn persist(&self) -> Result<(), SyncError> {
         let file = StoreFile {
             version: PROPAGATION_STORE_VERSION,
             seen: self
@@ -1138,8 +1142,8 @@ impl FetchStore {
             }),
         };
         let json = serde_json::to_vec_pretty(&file)
-            .map_err(|err| FetchError::Store(format!("serialize: {err}")))?;
-        write_atomically(&self.path, &json).map_err(|err| FetchError::Store(format!("{err:#}")))
+            .map_err(|err| SyncError::Store(format!("serialize: {err}")))?;
+        write_atomically(&self.path, &json).map_err(|err| SyncError::Store(format!("{err:#}")))
     }
 }
 
@@ -1799,11 +1803,11 @@ impl BodyPipeline<'_> {
 async fn unless_cancelled<T>(
     cancel: &CancellationToken,
     wait: impl Future<Output = Result<T, RequestError>>,
-    failed: impl Fn(RequestError) -> FetchError,
-) -> Result<T, FetchError> {
+    failed: impl Fn(RequestError) -> SyncError,
+) -> Result<T, SyncError> {
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(FetchError::Cancelled),
+        () = cancel.cancelled() => Err(SyncError::Cancelled),
         outcome = wait => outcome.map_err(failed),
     }
 }
@@ -1832,7 +1836,7 @@ pub(crate) async fn fetch(
     left: &Mutex<LeftIds>,
     options: &FetchOptions,
     cancel: CancellationToken,
-) -> Result<FetchReport, FetchError> {
+) -> Result<FetchReport, SyncError> {
     let node_hex = node.destination.address_hash.to_hex_string();
     let node_short = short(&node_hex);
     let identity_hex = identity.as_identity().address_hash.to_hex_string();
@@ -2019,8 +2023,8 @@ async fn process_and_persist(
     left: &Mutex<LeftIds>,
     report: &mut FetchReport,
     node_hex: &str,
-    failed: impl Fn(RequestError) -> FetchError,
-) -> Result<Vec<TransientId>, FetchError> {
+    failed: impl Fn(RequestError) -> SyncError,
+) -> Result<Vec<TransientId>, SyncError> {
     let processed = process_bodies(pipeline, bodies, store, left, report).await;
     if processed.is_ok() {
         store.record_sync(node_hex, SystemTime::now(), bodies.len());
@@ -2213,7 +2217,7 @@ mod tests {
     fn list_error(value: Value) -> String {
         match parse_listed_ids(value) {
             Ok(ids) => panic!("expected a malformed list, parsed {} ids", ids.len()),
-            Err(FetchError::MalformedList(reason)) => reason,
+            Err(SyncError::MalformedList(reason)) => reason,
             Err(other) => panic!("expected MalformedList, got {other:?}"),
         }
     }
@@ -2282,11 +2286,11 @@ mod tests {
     fn bodies_refuse_anything_but_binaries_and_cap_at_the_wants() {
         assert!(matches!(
             parse_bodies(Value::Nil),
-            Err(FetchError::MalformedBodies(reason)) if reason == "not an array (nil)"
+            Err(SyncError::MalformedBodies(reason)) if reason == "not an array (nil)"
         ));
         assert!(matches!(
             parse_bodies(Value::Array(vec![Value::Binary(vec![1]), Value::Nil])),
-            Err(FetchError::MalformedBodies(reason)) if reason == "body 1 is nil, expected binary"
+            Err(SyncError::MalformedBodies(reason)) if reason == "body 1 is nil, expected binary"
         ));
         let bodies = parse_bodies(Value::Array(
             (0..MAX_WANTS_PER_FETCH + 3)
@@ -3367,14 +3371,14 @@ mod tests {
         assert!(lock_path.is_file());
 
         let contended = FetchLock::acquire(&tmp.path).err().unwrap();
-        let FetchError::HeldByOtherProcess { path, .. } = &contended else {
+        let SyncError::HeldByOtherProcess { path, .. } = &contended else {
             panic!("{contended:?}");
         };
         assert_eq!(path, &lock_path);
         let text = contended.to_string();
         assert!(text.contains("another Coyote process"), "{text}");
         assert!(text.contains(&lock_path.display().to_string()), "{text}");
-        assert_ne!(text, FetchError::AlreadyRunning.to_string());
+        assert_ne!(text, SyncError::AlreadyRunning.to_string());
 
         drop(first);
         FetchLock::acquire(&tmp.path).unwrap();
@@ -3392,7 +3396,7 @@ mod tests {
         let contended = FetchLock::acquire(&tmp.path).err().unwrap();
         assert_eq!(
             contended,
-            FetchError::HeldByOtherProcess {
+            SyncError::HeldByOtherProcess {
                 path: store_path.with_added_extension("lock"),
                 pid: Some(std::process::id()),
             }
@@ -3435,7 +3439,7 @@ mod tests {
 
         assert_eq!(
             err,
-            FetchError::Store(format!(
+            SyncError::Store(format!(
                 "{} is a symlink; expected a regular file",
                 lock_path.display()
             ))
@@ -3466,7 +3470,7 @@ mod tests {
 
         let refused = refused.expect("a held fetch lock is refused while it is still held");
         assert!(
-            matches!(refused, Some(FetchError::HeldByOtherProcess { .. })),
+            matches!(refused, Some(SyncError::HeldByOtherProcess { .. })),
             "{refused:?}"
         );
     }
@@ -3477,7 +3481,7 @@ mod tests {
         let mesh = tmp.path.join("mesh");
         fs::write(&mesh, "").unwrap();
         let err = FetchLock::acquire(&tmp.path).err().unwrap();
-        let FetchError::Store(reason) = &err else {
+        let SyncError::Store(reason) = &err else {
             panic!("{err:?}");
         };
         assert!(
@@ -3490,7 +3494,7 @@ mod tests {
         let lock_path = store_path.with_added_extension("lock");
         fs::create_dir_all(&lock_path).unwrap();
         let err = FetchLock::acquire(&tmp.path).err().unwrap();
-        let FetchError::Store(reason) = &err else {
+        let SyncError::Store(reason) = &err else {
             panic!("{err:?}");
         };
         assert!(
@@ -3509,7 +3513,7 @@ mod tests {
         assert_eq!(store.path, tmp.path.join("mesh").join("propagation.json"));
         assert!(matches!(
             FetchLock::acquire(&tmp.path),
-            Err(FetchError::HeldByOtherProcess { .. })
+            Err(SyncError::HeldByOtherProcess { .. })
         ));
         drop(store);
         FetchLock::acquire(&tmp.path).unwrap();
@@ -3873,7 +3877,7 @@ mod tests {
 
             assert_eq!(
                 err,
-                FetchError::StoreVersion {
+                SyncError::StoreVersion {
                     path: path.clone(),
                     found
                 }
@@ -3944,13 +3948,13 @@ mod tests {
         );
         assert_eq!(
             no_identity,
-            FetchError::NodeSawNoIdentity {
+            SyncError::NodeSawNoIdentity {
                 node: "node1".to_string()
             }
         );
         assert_eq!(
             no_access,
-            FetchError::NodeRefusedAccess {
+            SyncError::NodeRefusedAccess {
                 node: "node1".to_string(),
                 identity_hash: "id1".to_string()
             }
@@ -3966,11 +3970,11 @@ mod tests {
                 "i",
                 None
             ),
-            FetchError::NodeRefused(RefusalCode::Throttled)
+            SyncError::NodeRefused(RefusalCode::Throttled)
         );
         assert_eq!(
             link_error(RequestError::LinkClosed, "n", "i", None),
-            FetchError::Link(RequestError::LinkClosed)
+            SyncError::Link(RequestError::LinkClosed)
         );
     }
 
@@ -3987,7 +3991,7 @@ mod tests {
         );
         assert_eq!(
             silent,
-            FetchError::ListUnanswered {
+            SyncError::ListUnanswered {
                 node: "9af2fd91".to_string(),
                 after: FETCH_REQUEST_TIMEOUT,
             }
@@ -3998,7 +4002,7 @@ mod tests {
         );
         assert_eq!(
             round_one_error(RequestError::Refused(RefusalCode::NoAccess), "n", "i", None),
-            FetchError::NodeRefusedAccess {
+            SyncError::NodeRefusedAccess {
                 node: "n".to_string(),
                 identity_hash: "i".to_string(),
             },
@@ -4007,7 +4011,7 @@ mod tests {
         let closed = round_one_error(RequestError::LinkClosed, "9af2fd91", "id1", None);
         assert_eq!(
             closed,
-            FetchError::ListLinkClosed {
+            SyncError::ListLinkClosed {
                 node: "9af2fd91".to_string(),
             }
         );
@@ -4032,14 +4036,14 @@ mod tests {
         ] {
             assert_eq!(
                 round_one_error(not_silence.clone(), "n", "i", None),
-                FetchError::Link(not_silence)
+                SyncError::Link(not_silence)
             );
         }
     }
 
     #[test]
     fn a_local_timeout_in_a_fetch_says_it_was_this_node_not_the_propagation_node() {
-        let text = FetchError::Link(RequestError::LocalTimeout {
+        let text = SyncError::Link(RequestError::LocalTimeout {
             path: GET_PATH.to_string(),
             after: FETCH_REQUEST_TIMEOUT,
         })
@@ -4064,7 +4068,7 @@ mod tests {
         let err = fetch_error(never_linked.clone(), "9af2fd91", "id1", every);
         assert_eq!(
             err,
-            FetchError::ListLinkTimeout {
+            SyncError::ListLinkTimeout {
                 node: "9af2fd91".to_string(),
                 after: Duration::from_secs(10),
                 retry_every: every,
@@ -4988,7 +4992,7 @@ mod tests {
             }
 
             /// One fetch on a store reopened from disk, as `fetch_propagated` does each time.
-            async fn fetch(&self) -> Result<FetchReport, FetchError> {
+            async fn fetch(&self) -> Result<FetchReport, SyncError> {
                 self.fetch_within(INTEROP_TIMEOUT).await
             }
 
@@ -4996,7 +5000,7 @@ mod tests {
             async fn fetch_within(
                 &self,
                 request_timeout: Duration,
-            ) -> Result<FetchReport, FetchError> {
+            ) -> Result<FetchReport, SyncError> {
                 let mut store = self.store();
                 let options = FetchOptions {
                     link_timeout: DEFAULT_LINK_TIMEOUT,
@@ -5226,14 +5230,14 @@ mod tests {
             let no_identity = fetcher.fetch().await.unwrap_err();
             assert_eq!(
                 no_identity,
-                FetchError::NodeSawNoIdentity { node: node.clone() }
+                SyncError::NodeSawNoIdentity { node: node.clone() }
             );
 
             fake.script.reply_with([Value::from(0xf1u8)]);
             let no_access = fetcher.fetch().await.unwrap_err();
             assert_eq!(
                 no_access,
-                FetchError::NodeRefusedAccess {
+                SyncError::NodeRefusedAccess {
                     node,
                     identity_hash: ours.clone(),
                 }
@@ -5270,7 +5274,7 @@ mod tests {
 
             assert_eq!(
                 err,
-                FetchError::ListUnanswered {
+                SyncError::ListUnanswered {
                     node: node.clone(),
                     after,
                 }
@@ -5330,7 +5334,7 @@ mod tests {
             fake.script.reply_with([Value::from(0xf1u8)]);
             assert_eq!(
                 fetcher.fetch().await.unwrap_err(),
-                FetchError::NodeRefusedAccess {
+                SyncError::NodeRefusedAccess {
                     node,
                     identity_hash: identity_hex(&fetcher.identity()),
                 }
@@ -5367,7 +5371,7 @@ mod tests {
                 .unwrap_err();
 
             assert!(
-                matches!(err, FetchError::Link(RequestError::Timeout { .. })),
+                matches!(err, SyncError::Link(RequestError::Timeout { .. })),
                 "{err:?}"
             );
             assert_eq!(fake.script.seen().len(), 2, "the list and the get went out");
@@ -5892,12 +5896,12 @@ mod tests {
                 &Mutex::default(),
                 &mut report,
                 &fake.hex(),
-                FetchError::Link,
+                SyncError::Link,
             )
             .await
             .unwrap_err();
             assert!(
-                matches!(err, FetchError::Link(RequestError::LocalTimeout { .. })),
+                matches!(err, SyncError::Link(RequestError::LocalTimeout { .. })),
                 "{err:?}"
             );
             assert_eq!((report.delivered, report.deferred), (1, 0));
@@ -5984,7 +5988,7 @@ mod tests {
                 matches!(&err, RequestError::LocalTimeout { path, .. } if path == GET_PATH),
                 "{err:?}"
             );
-            let text = FetchError::Link(err).to_string();
+            let text = SyncError::Link(err).to_string();
             assert!(!text.contains("did not answer"), "{text}");
 
             let keys =
@@ -6065,7 +6069,10 @@ mod tests {
                 .await
                 .expect("a fetch with no node must return at once")
                 .unwrap_err();
-            assert_eq!(err, FetchError::NoPropagationNode);
+            assert_eq!(
+                err,
+                SyncError::NoPropagationNode(NodeSelectionError::NoPropagationNode)
+            );
             assert!(
                 err.to_string()
                     .starts_with("No LXMF propagation node has announced itself on the mesh yet"),
@@ -6147,7 +6154,7 @@ mod tests {
             .await;
             assert_eq!(
                 runtime.fetch_propagated(&*sink).await.unwrap_err(),
-                FetchError::AlreadyRunning
+                SyncError::AlreadyRunning
             );
             let slot = Arc::new(MeshSlot::default());
             slot.install(runtime.clone()).unwrap();
@@ -6156,7 +6163,7 @@ mod tests {
                 .await
                 .expect("stopping the node must end the fetch")
                 .unwrap();
-            assert_eq!(outcome, Err(FetchError::Cancelled));
+            assert_eq!(outcome, Err(SyncError::Cancelled));
             assert_eq!(sink.count(), 0);
 
             fake.stop().await;

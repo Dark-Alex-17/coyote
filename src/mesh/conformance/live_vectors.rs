@@ -457,7 +457,7 @@ mod loopback {
     use crate::mesh::access::{AccessDecisionReport, GrantKind};
     use crate::mesh::envoy::EnvoySink;
     use crate::mesh::events::{RecordedFire, RecordingHookSink, env_value};
-    use crate::mesh::fetch::{FetchError, Fetched};
+    use crate::mesh::fetch::{Fetched, FileShareError};
     use crate::mesh::grants::GrantRecord;
     use crate::mesh::hex_lower;
     use crate::mesh::message::{
@@ -992,11 +992,11 @@ mod loopback {
             .await;
 
         match (expect, fetched) {
-            (Expect::Malformed(key), Err(FetchError::Malformed(read))) => {
+            (Expect::Malformed(key), Err(FileShareError::Malformed(read))) => {
                 assert_eq!(read, key, "{reply:?}");
             }
-            (Expect::Corrupt, Err(FetchError::Corrupt))
-            | (Expect::UnknownStatus, Err(FetchError::UnknownStatus)) => {}
+            (Expect::Corrupt, Err(FileShareError::Corrupt))
+            | (Expect::UnknownStatus, Err(FileShareError::UnknownStatus)) => {}
             (Expect::NotShared, Ok(Fetched::NotShared)) => {}
             (Expect::TooLarge, Ok(Fetched::TooLarge { limit })) => {
                 assert_eq!(limit, PEER_LIMIT);

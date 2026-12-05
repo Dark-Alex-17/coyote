@@ -498,7 +498,7 @@ pub(crate) mod network {
     use crate::mesh::envoy::{EnvoyJob, EnvoySink};
     use crate::mesh::envoy_sessions::{EnvoyRole, EnvoyTurn, RememberedOf};
     use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
-    use crate::mesh::fetch::{FILE_FETCH_REQUEST_TIMEOUT, FetchError, Fetched, ListedFile};
+    use crate::mesh::fetch::{FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, ListedFile};
     use crate::mesh::identity::load_or_mint_identity;
     use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
     use crate::mesh::knock::{
@@ -10097,7 +10097,7 @@ pub(crate) mod network {
 
         for err in [listed, fetched] {
             // Pins the decline's kind; keep the exact payload comparison, not a matches!.
-            let FetchError::Declined(refusal) = &err else {
+            let FileShareError::Declined(refusal) = &err else {
                 panic!("a peer's refusal is not a transport failure: {err:?}");
             };
             assert_eq!(*refusal, expected);
@@ -13601,7 +13601,7 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::NotServed), "{err:?}");
+        assert!(matches!(err, FileShareError::NotServed), "{err:?}");
         assert_eq!(err.to_string(), "that session does not share files");
 
         pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
@@ -13613,7 +13613,7 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::UnknownStatus), "{err:?}");
+        assert!(matches!(err, FileShareError::UnknownStatus), "{err:?}");
         assert_eq!(err.to_string(), "that session sent an unknown status");
 
         pair.recorder_b
@@ -13623,7 +13623,7 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::Corrupt), "{err:?}");
+        assert!(matches!(err, FileShareError::Corrupt), "{err:?}");
 
         pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
             ("v", Value::from(PEER_WIRE_VERSION)),
@@ -13718,7 +13718,7 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::Stage(_)), "{err:?}");
+        assert!(matches!(err, FileShareError::Stage(_)), "{err:?}");
 
         let claims = pair.node_a.memory().claims_for_tests(&b_hex).unwrap();
         assert_eq!(
@@ -13940,7 +13940,7 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/c.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::Corrupt), "{err:?}");
+        assert!(matches!(err, FileShareError::Corrupt), "{err:?}");
         assert!(
             !staged_at.exists(),
             "bytes that fail their hash were left in the inbox"
@@ -13957,7 +13957,7 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/c.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::NotServed), "{err:?}");
+        assert!(matches!(err, FileShareError::NotServed), "{err:?}");
         assert_eq!(err.to_string(), "that session does not share files");
 
         for refusal in [
@@ -13975,7 +13975,7 @@ pub(crate) mod network {
                 .list_shares(Route::unasked(*b_desc), Some("docs/"), None)
                 .await
                 .unwrap_err();
-            assert!(matches!(err, FetchError::NotServed), "{err:?}");
+            assert!(matches!(err, FileShareError::NotServed), "{err:?}");
             assert_eq!(err.to_string(), "that session does not share files");
         }
         assert_eq!(

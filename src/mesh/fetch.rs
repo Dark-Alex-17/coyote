@@ -761,15 +761,16 @@ pub(crate) struct SharesPage {
 
 impl SharesPage {
     /// The page as the peer sent it, capped and with malformed entries skipped.
-    pub(crate) fn from_value(value: &Value, dest8: &str) -> Result<Self, FetchError> {
-        let page = MapReader::of(value, Dupes::FirstWins).ok_or(FetchError::Malformed("map"))?;
+    pub(crate) fn from_value(value: &Value, dest8: &str) -> Result<Self, FileShareError> {
+        let page =
+            MapReader::of(value, Dupes::FirstWins).ok_or(FileShareError::Malformed("map"))?;
         if page.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
-            return Err(FetchError::Malformed("v"));
+            return Err(FileShareError::Malformed("v"));
         }
         let listed = page
             .array("entries")
             .and_then(Result::ok)
-            .ok_or(FetchError::Malformed("entries"))?;
+            .ok_or(FileShareError::Malformed("entries"))?;
         let next = match page.str("next") {
             None => None,
             Some(cursor) => Some(
@@ -777,7 +778,7 @@ impl SharesPage {
                     .ok()
                     .filter(|cursor| cursor.len() <= CURSOR_MAX_BYTES)
                     .map(str::to_string)
-                    .ok_or(FetchError::Malformed("next"))?,
+                    .ok_or(FileShareError::Malformed("next"))?,
             ),
         };
         let mut page = Vec::new();
@@ -862,41 +863,41 @@ pub(crate) enum FetchReply {
 }
 
 /// Reads a `/fetch` reply body; a dispatch error there means the peer serves no files.
-pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> {
+pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FileShareError> {
     if DispatchError::from_value(value).is_some() {
-        return Err(FetchError::NotServed);
+        return Err(FileShareError::NotServed);
     }
-    let reply = MapReader::of(value, Dupes::FirstWins).ok_or(FetchError::Malformed("map"))?;
+    let reply = MapReader::of(value, Dupes::FirstWins).ok_or(FileShareError::Malformed("map"))?;
     if reply.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
-        return Err(FetchError::Malformed("v"));
+        return Err(FileShareError::Malformed("v"));
     }
     let status = reply
         .str("status")
         .and_then(Result::ok)
-        .ok_or(FetchError::Malformed("status"))?;
+        .ok_or(FileShareError::Malformed("status"))?;
     match status {
         "ok" => {
             let bytes = reply
                 .bin("bytes")
                 .and_then(Result::ok)
-                .ok_or(FetchError::Malformed("bytes"))?;
+                .ok_or(FileShareError::Malformed("bytes"))?;
             if bytes.len() as u64 > MAX_FETCH_FILE_BYTES {
-                return Err(FetchError::Oversize { len: bytes.len() });
+                return Err(FileShareError::Oversize { len: bytes.len() });
             }
             let size = reply
                 .u64("size")
                 .and_then(Result::ok)
-                .ok_or(FetchError::Malformed("size"))?;
+                .ok_or(FileShareError::Malformed("size"))?;
             if size != bytes.len() as u64 {
-                return Err(FetchError::Malformed("size"));
+                return Err(FileShareError::Malformed("size"));
             }
             let sha256 = reply
                 .bin_exact::<32>("sha256")
                 .and_then(Result::ok)
-                .ok_or(FetchError::Malformed("sha256"))?;
+                .ok_or(FileShareError::Malformed("sha256"))?;
             let digest: [u8; 32] = Sha256::digest(bytes).into();
             if digest != sha256 {
-                return Err(FetchError::Corrupt);
+                return Err(FileShareError::Corrupt);
             }
             Ok(FetchReply::Ok {
                 bytes: bytes.to_vec(),
@@ -908,7 +909,7 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
             let sha256 = reply
                 .bin_exact::<32>("sha256")
                 .and_then(Result::ok)
-                .ok_or(FetchError::Malformed("sha256"))?;
+                .ok_or(FileShareError::Malformed("sha256"))?;
             Ok(FetchReply::NotModified { sha256 })
         }
         "not_shared" => Ok(FetchReply::NotShared),
@@ -916,24 +917,24 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
             let rule = reply
                 .get("rule")
                 .and_then(rule_of)
-                .ok_or(FetchError::Malformed("rule"))?;
+                .ok_or(FileShareError::Malformed("rule"))?;
             Ok(FetchReply::InvalidPath { rule })
         }
         "too_large" => {
             let limit = reply
                 .u64("limit")
                 .and_then(Result::ok)
-                .ok_or(FetchError::Malformed("limit"))?;
+                .ok_or(FileShareError::Malformed("limit"))?;
             Ok(FetchReply::TooLarge { limit })
         }
-        _ => Err(FetchError::UnknownStatus),
+        _ => Err(FileShareError::UnknownStatus),
     }
 }
 
 /// Why a listing or a fetch did not yield its answer. The file's bytes never appear in
 /// one, and neither does a status word the peer made up.
 #[derive(Debug)]
-pub(crate) enum FetchError {
+pub(crate) enum FileShareError {
     /// The request failed for any reason but the peer's `NoAccess` or its silence.
     Transport(RequestError),
     /// The peer refused (it answered `NoAccess`: this node trusts it, but it has not
@@ -953,7 +954,7 @@ pub(crate) enum FetchError {
     Stage(StageError),
 }
 
-impl fmt::Display for FetchError {
+impl fmt::Display for FileShareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(err)
@@ -976,14 +977,14 @@ impl fmt::Display for FetchError {
     }
 }
 
-impl FetchError {
+impl FileShareError {
     /// The sentence as a log line carries it, as `SendError::log_text` writes it.
     pub(crate) fn log_text(&self) -> String {
         self.decline_log_text()
     }
 }
 
-impl DeclineLog for FetchError {
+impl DeclineLog for FileShareError {
     fn declined(&self) -> Option<&PeerDecline> {
         match self {
             Self::Declined(d) => Some(d),
@@ -996,7 +997,7 @@ impl DeclineLog for FetchError {
     }
 }
 
-impl std::error::Error for FetchError {
+impl std::error::Error for FileShareError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transport(err) => Some(err),
@@ -1634,16 +1635,16 @@ impl MeshRuntime {
     /// is the transport's to describe. Silence from a peer this node has heard a listing
     /// or a claim from since it started is the transport's too: that peer answered this
     /// instance, so it trusts it, and a retry is the step.
-    fn fetch_failure(&self, destination: &DestinationDesc, err: RequestError) -> FetchError {
+    fn fetch_failure(&self, destination: &DestinationDesc, err: RequestError) -> FileShareError {
         let dest_hex = destination.address_hash.to_hex_string();
         match err {
             err if err.is_access_refusal() => {
-                FetchError::Declined(self.decline(DeclineKind::Refused, &dest_hex))
+                FileShareError::Declined(self.decline(DeclineKind::Refused, &dest_hex))
             }
             RequestError::Timeout { .. } if !self.memory().has_answered(&dest_hex) => {
-                FetchError::Declined(self.decline(DeclineKind::Silent, &dest_hex))
+                FileShareError::Declined(self.decline(DeclineKind::Silent, &dest_hex))
             }
-            err => FetchError::Transport(err),
+            err => FileShareError::Transport(err),
         }
     }
 
@@ -1654,7 +1655,7 @@ impl MeshRuntime {
         route: Route,
         prefix: Option<&str>,
         cursor: Option<&str>,
-    ) -> Result<SharesPage, FetchError> {
+    ) -> Result<SharesPage, FileShareError> {
         let destination = &route.desc;
         let body = Value::Map(vec![
             (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
@@ -1678,7 +1679,7 @@ impl MeshRuntime {
             .await
             .map_err(|err| self.fetch_failure(destination, err))?;
         if DispatchError::from_value(&reply).is_some() {
-            return Err(FetchError::NotServed);
+            return Err(FileShareError::NotServed);
         }
         let destination_hex = destination.address_hash.to_hex_string();
         let page = SharesPage::from_value(&reply, short(&destination_hex))?;
@@ -1708,7 +1709,7 @@ impl MeshRuntime {
         route: Route,
         path: &str,
         if_sha256: Option<[u8; 32]>,
-    ) -> Result<Fetched, FetchError> {
+    ) -> Result<Fetched, FileShareError> {
         let destination = &route.desc;
         let wire_path = match WirePath::parse(path) {
             Ok(wire_path) => wire_path,
@@ -1752,8 +1753,8 @@ impl MeshRuntime {
                     staging.stage(&staged_under, &wire_path, &digest, &bytes)
                 })
                 .await
-                .map_err(|err| FetchError::Stage(StageError::Io(err.into())))?
-                .map_err(FetchError::Stage)?;
+                .map_err(|err| FileShareError::Stage(StageError::Io(err.into())))?
+                .map_err(FileShareError::Stage)?;
                 self.memory().mark_fetched(&peer_destination, path, &staged);
                 Ok(Fetched::Staged {
                     path: staged,
@@ -1815,7 +1816,7 @@ mod no_answer_tests {
                 after,
             },
         );
-        let FetchError::Declined(no_answer) = &silent else {
+        let FileShareError::Declined(no_answer) = &silent else {
             panic!("{silent:?}");
         };
         let who = runtime
@@ -1851,7 +1852,7 @@ mod no_answer_tests {
         assert!(
             matches!(
                 never_linked,
-                FetchError::Transport(RequestError::LinkActivationTimeout { .. })
+                FileShareError::Transport(RequestError::LinkActivationTimeout { .. })
             ),
             "{never_linked:?}"
         );
@@ -1897,7 +1898,7 @@ mod listed_then_timeout_tests {
         let after_listing = runtime.fetch_failure(&desc, timed_out.clone());
 
         assert!(
-            matches!(&after_listing, FetchError::Transport(err) if *err == timed_out),
+            matches!(&after_listing, FileShareError::Transport(err) if *err == timed_out),
             "{after_listing:?}"
         );
         assert_eq!(
@@ -1930,7 +1931,7 @@ mod listed_then_timeout_tests {
         let after_claim = runtime.fetch_failure(&desc, timed_out.clone());
 
         assert!(
-            matches!(&after_claim, FetchError::Transport(err) if *err == timed_out),
+            matches!(&after_claim, FileShareError::Transport(err) if *err == timed_out),
             "{after_claim:?}"
         );
         assert!(slot.stop().await.unwrap());
@@ -2425,12 +2426,12 @@ mod tests {
     fn a_refused_and_a_silent_fetch_show_and_log_their_sentences_word_for_word() {
         let destination = "ab".repeat(16);
         let own = "cd".repeat(16);
-        let refused = FetchError::Declined(PeerDecline::refused(
+        let refused = FileShareError::Declined(PeerDecline::refused(
             &destination,
             Some("Ann / laptop"),
             own.clone(),
         ));
-        let silent = FetchError::Declined(
+        let silent = FileShareError::Declined(
             PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
         );
 
@@ -4082,7 +4083,7 @@ mod tests {
                 .unwrap()
                 .get("rule")
                 .and_then(rule_of)
-                .ok_or(FetchError::Malformed("rule"))
+                .ok_or(FileShareError::Malformed("rule"))
         };
 
         assert_eq!(rule_in(&reply(Value::from("segment"))).unwrap(), "segment");
@@ -4108,7 +4109,7 @@ mod tests {
         }
         assert!(matches!(
             rule_in(&reply(Value::from(7u8))),
-            Err(FetchError::Malformed("rule"))
+            Err(FileShareError::Malformed("rule"))
         ));
     }
 
@@ -4217,7 +4218,7 @@ mod tests {
             assert!(
                 matches!(
                     read_fetch_reply(&Value::Map(entries)),
-                    Err(FetchError::Malformed("status"))
+                    Err(FileShareError::Malformed("status"))
                 ),
                 "{wrong:?}"
             );
@@ -4317,14 +4318,14 @@ mod tests {
                 Value::from("hello"),
                 Value::Binary(sha256_of(&bytes).to_vec())
             ),
-            Err(FetchError::Malformed("bytes"))
+            Err(FileShareError::Malformed("bytes"))
         ));
         assert!(matches!(
             ok(
                 Value::Binary(bytes.clone()),
                 Value::Binary(sha256_of(&bytes)[..31].to_vec())
             ),
-            Err(FetchError::Malformed("sha256"))
+            Err(FileShareError::Malformed("sha256"))
         ));
     }
 
@@ -4398,12 +4399,18 @@ mod tests {
         );
 
         let wrong_version = SharesPage::from_value(&page(2, Vec::new(), Value::Nil), "dest8");
-        assert!(matches!(wrong_version, Err(FetchError::Malformed("v"))));
+        assert!(matches!(wrong_version, Err(FileShareError::Malformed("v"))));
         let long_cursor =
             SharesPage::from_value(&page(1, Vec::new(), Value::from("c".repeat(65))), "dest8");
-        assert!(matches!(long_cursor, Err(FetchError::Malformed("next"))));
+        assert!(matches!(
+            long_cursor,
+            Err(FileShareError::Malformed("next"))
+        ));
         let no_entries = SharesPage::from_value(&map(vec![("v", Value::from(1u64))]), "dest8");
-        assert!(matches!(no_entries, Err(FetchError::Malformed("entries"))));
+        assert!(matches!(
+            no_entries,
+            Err(FileShareError::Malformed("entries"))
+        ));
 
         let many: Vec<Value> = (0..=LIST_PAGE_SIZE)
             .map(|n| entry(&format!("docs/{n}.md")))

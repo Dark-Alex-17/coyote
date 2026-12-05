@@ -15,7 +15,7 @@
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::lan_count::RnsdLanReader;
 use crate::mesh::propagation::PropagationError;
-use crate::mesh::propagation_fetch::FetchError;
+use crate::mesh::propagation_fetch::SyncError;
 use crate::mesh::request::{MESSAGE_PATH, RequestError, redact_hashes, short};
 use crate::mesh::upstream::InterfaceTransitions;
 
@@ -859,9 +859,9 @@ pub(crate) fn post_link_error(err: &mut PropagationError) -> Option<&mut Request
 }
 
 /// `LinkErrorOf` for a fetch from a propagation node.
-pub(crate) fn fetch_link_error(err: &mut FetchError) -> Option<&mut RequestError> {
+pub(crate) fn fetch_link_error(err: &mut SyncError) -> Option<&mut RequestError> {
     match err {
-        FetchError::Link(err) => Some(err),
+        SyncError::Link(err) => Some(err),
         _ => None,
     }
 }

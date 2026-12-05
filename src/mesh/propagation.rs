@@ -1283,12 +1283,12 @@ mod tests {
             PropagationError::TransferFailed.naming_node(hex, label),
             PropagationError::TransferFailed
         );
-        let sync = crate::mesh::propagation_fetch::FetchError::Link(RequestError::LinkNotOpened(
+        let sync = crate::mesh::propagation_fetch::SyncError::Link(RequestError::LinkNotOpened(
             format!("no known path to destination {hex}"),
         ))
         .naming_node(hex, label);
         assert!(
-            matches!(&sync, crate::mesh::propagation_fetch::FetchError::Link(RequestError::LinkNotOpened(text)) if text == "no known path to propagation node 9af2fd91 (configured)"),
+            matches!(&sync, crate::mesh::propagation_fetch::SyncError::Link(RequestError::LinkNotOpened(text)) if text == "no known path to propagation node 9af2fd91 (configured)"),
             "{sync:?}"
         );
     }
