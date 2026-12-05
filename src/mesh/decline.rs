@@ -19,8 +19,9 @@ pub(crate) enum DeclineKind {
     Refused,
     /// The peer opened the link and then said nothing. A Coyote answers every identity
     /// it trusts, even with a refusal, and stays silent to one it does not know or has
-    /// blocked, so silence after the link came up most likely means the same as a
-    /// refusal; a lost answer reads the same, which is why the sentence hedges.
+    /// blocked, so silence after the link came up most likely means the remedy is on the
+    /// peer's side, as a refusal does; a lost answer reads the same, which is why the
+    /// sentence hedges.
     Silent,
 }
 
