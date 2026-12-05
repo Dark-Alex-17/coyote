@@ -15,8 +15,7 @@
 use crate::mesh::canonical_hash;
 use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::fetch::{
-    FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, field, grant_expires_at,
-    versioned_map,
+    FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::idle::{IdleNotify, Origin};
@@ -46,6 +45,7 @@ use crate::mesh::request::{
 use crate::mesh::shares::PeerRef;
 use crate::mesh::shares::{Mutation, ShareSet, WriteScope, quoted_share_write, refused_at_load};
 use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
@@ -272,12 +272,14 @@ pub(crate) fn access_reply(id: &str, outcome: &AccessOutcome) -> Value {
 }
 
 pub(crate) fn decode_access(body: &Value) -> Result<ValidAccess, &'static str> {
-    let entries = versioned_map(body)?;
-    let id = field(entries, "id")
-        .and_then(Value::as_str)
+    let body = versioned_reader(body)?;
+    let id = body
+        .str("id")
+        .and_then(Result::ok)
         .ok_or("id is missing or not text")?;
-    let paths = field(entries, "paths")
-        .and_then(Value::as_array)
+    let paths = body
+        .array("paths")
+        .and_then(Result::ok)
         .ok_or("paths is missing or not a list")?
         .iter()
         .map(|path| {
@@ -286,9 +288,9 @@ pub(crate) fn decode_access(body: &Value) -> Result<ValidAccess, &'static str> {
                 .ok_or("a path is not text")
         })
         .collect::<Result<Vec<String>, _>>()?;
-    let reason = match field(entries, "reason") {
+    let reason = match body.str("reason") {
         None => "",
-        Some(value) => value.as_str().ok_or("reason is not text")?,
+        Some(reason) => reason.ok().ok_or("reason is not text")?,
     };
     validate_access(id, paths, reason)
 }
@@ -868,23 +870,26 @@ pub(crate) fn decode_access_response(
     value: &Value,
     sent_id: &str,
 ) -> Result<AccessOutcome, AccessError> {
-    let entries = versioned_map(value).map_err(AccessError::Malformed)?;
-    if field(entries, "id").and_then(Value::as_str) != Some(sent_id) {
+    let reply = versioned_reader(value).map_err(AccessError::Malformed)?;
+    if reply.str("id").and_then(Result::ok) != Some(sent_id) {
         return Err(AccessError::Malformed("id is missing or not the one sent"));
     }
-    let status = field(entries, "status")
-        .and_then(Value::as_str)
+    let status = reply
+        .str("status")
+        .and_then(Result::ok)
         .ok_or(AccessError::Malformed("status is missing or not text"))?;
     match AccessStatus::from_wire_name(status) {
         Some(AccessStatus::Pending) => Ok(AccessOutcome::Pending),
         Some(AccessStatus::Granted) => {
-            let expires = field(entries, "expires")
-                .and_then(Value::as_f64)
+            let expires = reply
+                .f64("expires")
+                .and_then(Result::ok)
                 .ok_or(AccessError::Malformed("expires is missing or not a number"))?;
             Ok(AccessOutcome::Granted { expires })
         }
-        Some(AccessStatus::Refused) => field(entries, "reason")
-            .and_then(Value::as_str)
+        Some(AccessStatus::Refused) => reply
+            .str("reason")
+            .and_then(Result::ok)
             .and_then(AccessRefusal::from_wire_name)
             .map(AccessOutcome::Refused)
             .ok_or(AccessError::UnknownStatus),
@@ -1124,10 +1129,11 @@ pub(crate) fn decode_access_message(message: &InboundMessage) -> AccessMessage {
         Typed::Malformed(why) => return AccessMessage::Malformed(why),
         Typed::Payload { name_hash, data } => (name_hash, data),
     };
-    let Some(id) = field(data, "id").and_then(Value::as_str) else {
+    let data = MapReader::new(data, Dupes::FirstWins);
+    let Some(id) = data.str("id").and_then(Result::ok) else {
         return AccessMessage::Malformed("id is missing or not text");
     };
-    let Some(paths) = field(data, "paths").and_then(Value::as_array) else {
+    let Some(paths) = data.array("paths").and_then(Result::ok) else {
         return AccessMessage::Malformed("paths is missing or not a list");
     };
     let Ok(paths) = paths
@@ -2352,6 +2358,57 @@ mod tests {
         let valid = validate_access("a-1", strings(&["src/x.rs"]), &reason).unwrap();
         assert_eq!(valid.reason, reason);
         assert!(validate_access("a-1", strings(&["src/x.rs"]), &format!("{reason}r")).is_err());
+    }
+
+    #[test]
+    fn a_nil_reason_reads_as_none_and_a_non_text_one_is_refused() {
+        let with_reason = |reason: Value| {
+            map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+                ("reason", reason),
+            ])
+        };
+        assert_eq!(
+            decode_access(&with_reason(Value::Nil)),
+            validate_access("a-1", strings(&["src/x.rs"]), "")
+        );
+        assert_eq!(
+            decode_access(&with_reason(Value::from(7))),
+            Err("reason is not text")
+        );
+    }
+
+    #[test]
+    fn an_access_body_reads_the_first_id_and_paths_and_a_nil_first_id_as_missing() {
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("id", Value::from("a-2")),
+                ("paths", list(&["src/x.rs"])),
+                ("paths", list(&["docs/y.md"])),
+            ])),
+            validate_access("a-1", strings(&["src/x.rs"]), "")
+        );
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::Nil),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+            ])),
+            Err("id is missing or not text")
+        );
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("paths", Value::Array(vec![Value::from(7)])),
+            ])),
+            Err("a path is not text")
+        );
     }
 
     #[test]
@@ -5272,6 +5329,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stored_access_request_reads_the_first_id_and_paths_and_a_nil_first_id_as_missing() {
+        let origin = OriginName([7u8; NAME_HASH_LEN]);
+        let stored = |entries: Vec<(&str, Value)>| {
+            let mut data = vec![("name_hash", Value::Binary(origin.0.to_vec()))];
+            data.extend(entries);
+            decode_access_message(&fetched(
+                &typed(Value::from(ACCESS_TYPE), map(data)),
+                &identity(),
+            ))
+        };
+        assert_eq!(
+            stored(vec![
+                ("id", Value::from("a-1")),
+                ("id", Value::from("a-2")),
+                ("paths", list(&["src/x.rs"])),
+                ("paths", list(&["docs/y.md"])),
+            ]),
+            AccessMessage::Access {
+                name_hash: origin.0,
+                request: validate_access("a-1", strings(&["src/x.rs"]), "need the struct").unwrap(),
+            }
+        );
+        assert_eq!(
+            stored(vec![
+                ("id", Value::Nil),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+            ]),
+            AccessMessage::Malformed("id is missing or not text")
+        );
+        assert_eq!(
+            stored(vec![
+                ("id", Value::from("a-1")),
+                (
+                    "paths",
+                    Value::Array(vec![Value::from("src/x.rs"), Value::Nil])
+                ),
+            ]),
+            AccessMessage::Malformed("a path is not text")
+        );
+    }
+
     struct Admitted {
         identity: String,
         destination: String,
@@ -6272,6 +6372,73 @@ mod tests {
             decode_access_response(&Value::from("pending"), "a-1"),
             Err(AccessError::Malformed("the body is not a map"))
         );
+    }
+
+    #[test]
+    fn a_granted_reply_takes_any_float_expires_without_a_finite_check() {
+        let granted = |expires: f64| {
+            decode_access_response(
+                &reply_with(vec![
+                    ("status", Value::from("granted")),
+                    ("expires", Value::from(expires)),
+                ]),
+                "a-1",
+            )
+        };
+        assert_eq!(
+            granted(f64::INFINITY),
+            Ok(AccessOutcome::Granted {
+                expires: f64::INFINITY
+            })
+        );
+        let nan = granted(f64::NAN);
+        assert!(
+            matches!(nan, Ok(AccessOutcome::Granted { expires }) if expires.is_nan()),
+            "{nan:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_reads_the_first_id_and_a_nil_first_id_as_missing() {
+        assert_eq!(
+            decode_access_response(
+                &reply_with(vec![
+                    ("id", Value::from("a-2")),
+                    ("status", Value::from("pending")),
+                ]),
+                "a-1"
+            ),
+            Ok(AccessOutcome::Pending)
+        );
+        assert_eq!(
+            decode_access_response(
+                &map(vec![
+                    ("v", Value::from(PEER_WIRE_VERSION)),
+                    ("id", Value::Nil),
+                    ("id", Value::from("a-1")),
+                    ("status", Value::from("pending")),
+                ]),
+                "a-1"
+            ),
+            Err(AccessError::Malformed("id is missing or not the one sent"))
+        );
+    }
+
+    #[test]
+    fn a_refused_reply_whose_first_reason_is_not_text_is_an_unknown_status() {
+        for reasons in [
+            vec![Value::from(7)],
+            vec![Value::Nil, Value::from("duplicate")],
+            vec![Value::from(7), Value::from("duplicate")],
+        ] {
+            let mut entries = vec![("status", Value::from("refused"))];
+            entries.extend(reasons.iter().cloned().map(|reason| ("reason", reason)));
+            assert_eq!(
+                decode_access_response(&reply_with(entries), "a-1"),
+                Err(AccessError::UnknownStatus),
+                "{reasons:?}"
+            );
+        }
     }
 
     #[test]

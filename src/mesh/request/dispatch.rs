@@ -9,6 +9,7 @@ use crate::mesh::request::short;
 use crate::mesh::trust::{
     Decision, DropReason, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore,
 };
+use crate::mesh::wire::{Dupes, MapReader};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -161,17 +162,12 @@ impl DispatchError {
     /// keys and nothing else with a lowercase 16-byte hex hash; anything else reads as
     /// no dispatch error at all.
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
-        let entries = value.as_map()?;
-        let field = |name: &str| {
-            entries
-                .iter()
-                .find(|(key, _)| key.as_str() == Some(name))
-                .and_then(|(_, value)| value.as_str())
-        };
+        let reader = MapReader::of(value, Dupes::FirstWins)?;
+        let field = |name: &str| reader.str(name).and_then(Result::ok);
         match field("error")? {
             "unknown_path" => {
                 let path_hash = field("path_hash")?;
-                let exact_shape = entries.len() == 2
+                let exact_shape = reader.entries().len() == 2
                     && path_hash.len() == 2 * ADDRESS_HASH_SIZE
                     && path_hash
                         .bytes()
@@ -596,6 +592,59 @@ mod tests {
         }
         .to_value();
         assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn unknown_path_counts_a_non_str_keyed_entry_against_its_exact_shape() {
+        let hash = PathHash::of(STATUS_PATH).to_string();
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("path_hash"), Value::from(hash.as_str())),
+            (Value::from(7), Value::from("extra")),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_first_error_key_that_is_not_text_is_not_read_past() {
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from(7)),
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_nil_first_path_is_not_read_past() {
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::Nil),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_repeated_error_key_is_read_as_its_first_occurrence() {
+        let no_provider_first = Value::Map(vec![
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(
+            DispatchError::from_value(&no_provider_first),
+            Some(DispatchError::NoProvider {
+                path: STATUS_PATH.to_string()
+            })
+        );
+
+        let unknown_path_first = Value::Map(vec![
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&unknown_path_first), None);
     }
 
     #[test]

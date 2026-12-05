@@ -653,12 +653,8 @@ fn decode_fetch(body: &Value) -> Result<FetchRequest, &'static str> {
     Ok(FetchRequest { path, if_sha256 })
 }
 
-pub(crate) fn versioned_map(body: &Value) -> Result<&[(Value, Value)], &'static str> {
-    versioned_reader(body).map(|body| body.entries())
-}
-
 /// A request body read first-occurrence-wins once its `v` is the supported version.
-fn versioned_reader(body: &Value) -> Result<MapReader<'_>, &'static str> {
+pub(crate) fn versioned_reader(body: &Value) -> Result<MapReader<'_>, &'static str> {
     let body = MapReader::of(body, Dupes::FirstWins).ok_or("the body is not a map")?;
     if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err("v is missing or not the supported version");
@@ -668,6 +664,7 @@ fn versioned_reader(body: &Value) -> Result<MapReader<'_>, &'static str> {
 
 /// The value under `key`, a nil counting as absent and the first occurrence of a repeated
 /// key winning.
+#[cfg(test)]
 pub(crate) fn field<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
     MapReader::new(entries, Dupes::FirstWins).get(key)
 }
@@ -2165,7 +2162,7 @@ mod tests {
     }
 
     fn field_of<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-        field(value.as_map().unwrap(), key)
+        MapReader::of(value, Dupes::FirstWins).unwrap().get(key)
     }
 
     fn status_of(reply: &Reply) -> &str {
@@ -4033,7 +4030,9 @@ mod tests {
     fn a_peers_invalid_path_rule_is_kept_only_when_it_is_a_known_rule_id() {
         let reply = |rule: Value| status_reply("invalid_path", vec![("rule", rule)]);
         let rule_in = |reply: &Value| {
-            field(reply.as_map().unwrap(), "rule")
+            MapReader::of(reply, Dupes::FirstWins)
+                .unwrap()
+                .get("rule")
                 .and_then(rule_of)
                 .ok_or(FetchError::Malformed("rule"))
         };
@@ -4281,8 +4280,8 @@ mod tests {
         ));
     }
 
-    /// The access decoders read through `versioned_map` and `field`: first occurrences
-    /// win, and `expires` is any number, an infinity included.
+    /// The access decoders read through `versioned_reader`: first occurrences win, and
+    /// `expires` is any number, an infinity included.
     #[test]
     fn access_responses_read_first_occurrences_and_any_number_as_expiry() {
         use crate::mesh::access::{AccessOutcome, decode_access_response};
@@ -4409,7 +4408,7 @@ mod tests {
             field_of(&page, "v").and_then(Value::as_u64),
             Some(PEER_WIRE_VERSION)
         );
-        // `field` reads a nil as absent, so the raw map is what proves `next` is on the wire.
+        // `field_of` reads a nil as absent, so the raw map is what proves `next` is on the wire.
         let raw = |value: &Value, key: &str| -> Option<Value> {
             value
                 .as_map()

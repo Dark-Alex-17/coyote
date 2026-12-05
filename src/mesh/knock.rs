@@ -28,6 +28,7 @@ use crate::mesh::trust::{
     Decision, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore, Verdict, decode_name_hash,
     parse_hash,
 };
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::{capped_peer_text, destination_address, display_text, hex_lower, rfc3339_utc};
 
 use parking_lot::Mutex;
@@ -108,11 +109,7 @@ impl KnockIntro {
 /// The intro out of a `/knock` body. Only a map with a UTF-8 string under `intro` yields
 /// one; the receiver truncates rather than refuses, since the knock counts either way.
 pub(crate) fn intro_from_request_body(body: Option<&Value>) -> Option<String> {
-    let entries = body?.as_map()?;
-    let intro = entries
-        .iter()
-        .find(|(key, _)| key.as_str() == Some("intro"))
-        .and_then(|(_, value)| value.as_str())?;
+    let intro = MapReader::of(body?, Dupes::FirstWins)?.str("intro")?.ok()?;
     display_text(intro, KNOCK_INTRO_MAX_CHARS)
 }
 
@@ -1260,6 +1257,27 @@ mod tests {
             Some(Value::Map(vec![(Value::from("other"), Value::from("x"))])),
         ] {
             assert_eq!(intro_from_request_body(body.as_ref()), None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_intro_is_read_from_its_first_occurrence_and_only_as_a_str() {
+        let intro = |value: Value| (Value::from("intro"), value);
+        assert_eq!(
+            intro_from_request_body(Some(&Value::Map(vec![
+                intro(Value::from("first")),
+                intro(Value::from("second")),
+            ])))
+            .as_deref(),
+            Some("first")
+        );
+        for entries in [
+            vec![intro(Value::Binary(b"hello".to_vec()))],
+            vec![intro(Value::Nil), intro(Value::from("hello"))],
+            vec![intro(Value::from(7)), intro(Value::from("hello"))],
+        ] {
+            let body = Value::Map(entries);
+            assert_eq!(intro_from_request_body(Some(&body)), None, "{body:?}");
         }
     }
 
