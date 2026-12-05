@@ -22,5 +22,9 @@ tests/**/*.ps1 text eol=lf
 deployment/propagation-node/** text eol=lf
 .github/workflows/*.yaml text eol=lf
 src/mesh/fuzz/corpus/**/*.bin binary
+scripts/record-demos/** text eol=lf
 assets/sbx-kit/** text eol=lf
 assets/functions/kits/** text eol=lf
+tests/fixtures/turn_driver/* text eol=lf
+src/tui/snapshots/*.snap text eol=lf
+src/tui/tests/snapshots/*.snap text eol=lf

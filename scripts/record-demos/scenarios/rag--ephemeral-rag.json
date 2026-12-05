@@ -1,0 +1,14 @@
+{
+  "replies": [
+    {
+      "match": "two machines",
+      "pace_ms": 25,
+      "text": "`notes sync` keeps both versions. The other machine's copy is saved next to yours as `<note>.conflict.md`, so nothing is lost."
+    },
+    {
+      "match": "French",
+      "pace_ms": 25,
+      "text": "`notes sync` garde les deux versions. La copie de l'autre machine est enregistrée à côté de la vôtre sous le nom `<note>.conflict.md`, donc rien n'est perdu."
+    }
+  ]
+}

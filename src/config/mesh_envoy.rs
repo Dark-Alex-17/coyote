@@ -2322,7 +2322,7 @@ mod tests {
         assert_eq!(reply.content, "the answer");
         let notes = app.mesh.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         assert_eq!(
             idle.count("envoy replied: the answer"),
             1,
@@ -2598,7 +2598,7 @@ mod tests {
             let mut ctx = ctx;
             let value = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
@@ -3193,7 +3193,7 @@ mod tests {
                 let mut ctx = ctx;
                 handle_user_tool(
                     &mut ctx,
-                    "user__ask",
+                    "user__input",
                     &json!({"question": "Should we merge?"}),
                 )
                 .await?;
@@ -3235,7 +3235,7 @@ mod tests {
             let mut ctx = ctx;
             handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
@@ -3258,9 +3258,11 @@ mod tests {
         let notes = app.mesh.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer msg-held"),
+            notes[0]
+                .next_action()
+                .contains(".mesh envoy answer msg-held"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
         assert!(store.get("msg-held").unwrap().is_some());
     }
@@ -7093,13 +7095,13 @@ mod tests {
             let mut ctx = ctx;
             let first = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
             let second = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Into which branch?"}),
             )
             .await?;
@@ -7876,7 +7878,7 @@ mod tests {
             let mut ctx = ctx;
             let value = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
@@ -9206,7 +9208,7 @@ mod tests {
         assert_eq!(note.content, "still looking");
         let notes_b = app_b.mesh.take_model_notes();
         assert_eq!(notes_b.len(), 1, "{notes_b:?}");
-        assert_eq!(notes_b[0].event, "peer_message");
+        assert_eq!(notes_b[0].event(), "peer_message");
 
         let replied = peer
             .tool(
@@ -9383,6 +9385,7 @@ mod tests {
             merge_slot_notes, mesh_function_declarations,
         };
         use crate::mesh::test_support::RecordingEnvoy;
+        use crate::supervisor::notification::SystemNotification;
         use crate::utils::untrusted_content::wrap_short;
 
         let _cfg = TestConfigDirGuard::new("mesh-envoy-two-nodes-asker-hears-a-note");
@@ -9404,6 +9407,7 @@ mod tests {
             merge_slot_notes(ctx);
             drain_live_notifications(ctx)
                 .iter()
+                .map(SystemNotification::to_value)
                 .map(|note| {
                     (
                         note["event"].as_str().unwrap_or_default().to_string(),
@@ -10942,7 +10946,7 @@ mod tests {
                 let mut ctx = ctx;
                 handle_user_tool(
                     &mut ctx,
-                    "user__ask",
+                    "user__input",
                     &json!({"question": "Should we merge?"}),
                 )
                 .await?;
@@ -11026,7 +11030,7 @@ mod tests {
                     let mut ctx = ctx;
                     handle_user_tool(
                         &mut ctx,
-                        "user__ask",
+                        "user__input",
                         &json!({"question": "Should we merge?"}),
                     )
                     .await?;
@@ -11249,7 +11253,7 @@ mod tests {
                     let mut ctx = ctx;
                     handle_user_tool(
                         &mut ctx,
-                        "user__ask",
+                        "user__input",
                         &json!({"question": "Should we merge?"}),
                     )
                     .await?;

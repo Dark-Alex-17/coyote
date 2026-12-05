@@ -33,7 +33,7 @@ const ALLOW_LISTED_DIRS: [&str; 3] = [
 
 /// Branch-owned files outside those directories, plus the CI workflow: the one entry that
 /// also exists on `main`, whose main-side lines carry no hit.
-const ALLOW_LISTED_FILES: [&str; 38] = [
+const ALLOW_LISTED_FILES: [&str; 39] = [
     CI_WORKFLOW,
     "LICENSE-BSD-3-Clause",
     "LICENSE-GPL-2.0",
@@ -57,6 +57,7 @@ const ALLOW_LISTED_FILES: [&str; 38] = [
     "src/repl/mesh.rs",
     "src/repl/mesh_share_vectors.rs",
     "src/repl/printer.rs",
+    "src/tui/mesh_log.rs",
     "src/utils/untrusted_content.rs",
     "src/utils/windows_acl.rs",
     "tests/docker_entrypoint_script.rs",

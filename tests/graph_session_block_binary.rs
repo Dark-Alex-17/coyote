@@ -260,6 +260,44 @@ fn assert_fails_at_graph_load(label: &str, output: &Output, expected: &[&str]) {
     );
 }
 
+/// Runs `check` on the cases side by side, since each is a cold start of
+/// the binary, eight at a time so a long table does not start every binary
+/// at once, then fails naming every case whose check panicked; each panic's
+/// own message is printed above. `check` gets the case's index so its
+/// config dir name is unique even when two threads read the same clock.
+fn check_each_concurrently<C: Sync>(
+    cases: &[C],
+    label: impl Fn(&C) -> &str,
+    check: impl Fn(usize, &C) + Sync,
+) {
+    const AT_ONCE: usize = 8;
+    let mut failed: Vec<String> = Vec::new();
+    for (chunk, batch) in cases.chunks(AT_ONCE).enumerate() {
+        std::thread::scope(|scope| {
+            let check = &check;
+            let runs: Vec<_> = batch
+                .iter()
+                .enumerate()
+                .map(|(offset, case)| scope.spawn(move || check(chunk * AT_ONCE + offset, case)))
+                .collect();
+            failed.extend(runs.into_iter().zip(batch).filter_map(|(run, case)| {
+                let payload = run.join().err()?;
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("a panic with a non-string payload");
+                Some(format!("{}: {message}", label(case)))
+            }));
+        });
+    }
+    assert!(
+        failed.is_empty(),
+        "these cases failed:\n{}",
+        failed.join("\n")
+    );
+}
+
 #[test]
 fn a_graph_with_a_valid_session_block_runs_like_one_without() {
     for (label, block) in [
@@ -1187,13 +1225,17 @@ fn every_documented_session_block_mistake_fails_at_graph_load() {
         ),
     ];
 
-    for (label, block, expected) in cases {
-        let dir = fresh_config_dir("err");
-        let _guard = TempDirGuard(dir.clone());
-        write_fixture(&dir, block);
+    check_each_concurrently(
+        cases,
+        |(label, _, _)| label,
+        |index, (label, block, expected)| {
+            let dir = fresh_config_dir(&format!("err-{index}"));
+            let _guard = TempDirGuard(dir.clone());
+            write_fixture(&dir, block);
 
-        assert_fails_at_graph_load(label, &run_echo(&dir), expected);
-    }
+            assert_fails_at_graph_load(label, &run_echo(&dir), expected);
+        },
+    );
 }
 
 /// An engage-time validator error stops the run before the prompt reaches the
@@ -1530,12 +1572,16 @@ fn usage_probe_engage_time_validator_errors_stop_the_run_before_the_graph() {
             &["session.chat.tools entry 'skill__bogus' must name a GLOBAL tool"],
         ),
     ];
-    for (label, host, block, expected) in cases {
-        let dir = fresh_config_dir("engage");
-        let _guard = TempDirGuard(dir.clone());
-        write_fixture_on(&dir, block, *host);
-        assert_fails_at_engage(label, &run_echo(&dir), expected);
-    }
+    check_each_concurrently(
+        cases,
+        |(label, _, _, _)| label,
+        |index, (label, host, block, expected)| {
+            let dir = fresh_config_dir(&format!("engage-{index}"));
+            let _guard = TempDirGuard(dir.clone());
+            write_fixture_on(&dir, block, *host);
+            assert_fails_at_engage(label, &run_echo(&dir), expected);
+        },
+    );
 }
 
 /// `chat.memory: true` on a non-FC chat model warns exactly once at engage
@@ -2017,7 +2063,7 @@ fn usage_probe_carry_list_rules_hold_from_a_cold_start() {
     const CARRY_HINT: &str =
         "Optional top-level list: `carry` (state keys remembered into the next run of a session).";
 
-    for (label, block) in [
+    let loading = [
         ("declared key", "carry: [said]\n"),
         (
             "declared key with a session block",
@@ -2029,13 +2075,18 @@ fn usage_probe_carry_list_rules_hold_from_a_cold_start() {
             "a variable and a carried key may coexist under different names",
             "variables:\n  - name: tone\n    description: a knob\n    default: terse\ncarry: [said]\n",
         ),
-    ] {
-        let dir = fresh_config_dir("carry-ok");
-        let _guard = TempDirGuard(dir.clone());
-        write_fixture(&dir, block);
+    ];
+    check_each_concurrently(
+        &loading,
+        |(label, _)| label,
+        |index, (label, block)| {
+            let dir = fresh_config_dir(&format!("carry-ok-{index}"));
+            let _guard = TempDirGuard(dir.clone());
+            write_fixture(&dir, block);
 
-        assert_echoes_hello(label, &run_echo(&dir));
-    }
+            assert_echoes_hello(label, &run_echo(&dir));
+        },
+    );
 
     let cases: &[(&str, &str, &[&str])] = &[
         (
@@ -2081,27 +2132,31 @@ fn usage_probe_carry_list_rules_hold_from_a_cold_start() {
             &["unknown field `carry`", SESSION_HINT, CARRY_HINT],
         ),
     ];
-    for (label, block, expected) in cases {
-        let dir = fresh_config_dir("carry-err");
-        let _guard = TempDirGuard(dir.clone());
-        write_fixture(&dir, block);
+    check_each_concurrently(
+        cases,
+        |(label, _, _)| label,
+        |index, (label, block, expected)| {
+            let dir = fresh_config_dir(&format!("carry-err-{index}"));
+            let _guard = TempDirGuard(dir.clone());
+            write_fixture(&dir, block);
 
-        let output = run_echo(&dir);
-        assert_fails_at_graph_load(label, &output, expected);
-        if *label == "carry nested under session" {
-            // The added carry sentence rides on its own line after the
-            // session sentence, so the pinned sentence stays byte-intact.
-            let stderr = stderr_of(&output);
-            let session_at = stderr.find(SESSION_HINT).unwrap();
-            let carry_at = stderr.find(CARRY_HINT).unwrap();
-            // (anyhow indents the cause chain, so only the line break counts.)
-            let between = &stderr[session_at + SESSION_HINT.len()..carry_at];
-            assert!(
-                between.trim().is_empty() && between.matches('\n').count() == 1,
-                "the carry sentence follows the session sentence on the next line:\n{stderr}"
-            );
-        }
-    }
+            let output = run_echo(&dir);
+            assert_fails_at_graph_load(label, &output, expected);
+            if *label == "carry nested under session" {
+                // The added carry sentence rides on its own line after the
+                // session sentence, so the pinned sentence stays byte-intact.
+                let stderr = stderr_of(&output);
+                let session_at = stderr.find(SESSION_HINT).unwrap();
+                let carry_at = stderr.find(CARRY_HINT).unwrap();
+                // (anyhow indents the cause chain, so only the line break counts.)
+                let between = &stderr[session_at + SESSION_HINT.len()..carry_at];
+                assert!(
+                    between.trim().is_empty() && between.matches('\n').count() == 1,
+                    "the carry sentence follows the session sentence on the next line:\n{stderr}"
+                );
+            }
+        },
+    );
 }
 
 /// A `carry:` list with no `session:` block loads, but the agent is told at

@@ -10164,9 +10164,9 @@ pub(crate) mod network {
 
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
-        assert_eq!(notes[0].id, format!("peer:{}", &b_instance[..8]));
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].event(), "peer_message");
+        assert_eq!(notes[0].id().unwrap(), format!("peer:{}", &b_instance[..8]));
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
 
         {
             let lines = idle.0.lock();
@@ -10244,10 +10244,10 @@ pub(crate) mod network {
         assert_eq!(only_peer(&envelopes).message_id, reply.id);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_reply");
-        assert_eq!(notes[0].id, ask.id);
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].id().unwrap(), ask.id);
         assert_eq!(
-            notes[0].next_action,
+            notes[0].next_action(),
             format!("mesh__collect --id {}", ask.id)
         );
         assert_eq!(

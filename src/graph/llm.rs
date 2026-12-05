@@ -9,9 +9,9 @@ use crate::client::structured_output::{SchemaDialect, StructuredOutputSpec, sani
 use crate::client::{Client, Model, ModelType, call_chat_completions_streaming_quiet};
 use crate::config::prompts::DEFAULT_SKILL_INSTRUCTIONS;
 use crate::config::{
-    AgentToolGate, Input, RequestContext, Role, RoleLike, SkillPolicy,
-    should_inject_skill_instructions,
+    Input, RequestContext, Role, RoleLike, SkillPolicy, should_inject_skill_instructions,
 };
+use crate::events::Origin;
 use crate::function::ToolResult;
 use crate::function::agents::{GuardrailAction, check_pending_tasks_guardrail};
 use crate::function::jobs::reap_jobs;
@@ -247,10 +247,7 @@ async fn run(
     }
 
     let composed_role = {
-        let agent_gate = parent_ctx
-            .agent
-            .as_ref()
-            .map(|agent| AgentToolGate::new(agent, &parent_ctx.app.config));
+        let agent_gate = parent_ctx.agent_tool_gate(&parent_ctx.app.config);
         parent_ctx
             .skill_registry
             .effective_role(&role, &policy, agent_gate.as_ref())
@@ -277,7 +274,11 @@ async fn run(
     parent_ctx.role = saved_role;
     let node_jobs =
         std::mem::replace(&mut parent_ctx.node_job_scope, saved_job_scope).unwrap_or_default();
-    reap_jobs(parent_ctx.supervisor.as_ref(), &node_jobs).await;
+    let origin = Origin {
+        node: Some(node_id.to_string()),
+        ..Origin::from(&*parent_ctx)
+    };
+    reap_jobs(parent_ctx.supervisor.as_ref(), &node_jobs, &origin).await;
     parent_ctx.active_node_mcp_tools = saved_node_mcp_tools;
     parent_ctx.refresh_mcp_tool_filters();
     restore_agent_skill_policy(parent_ctx, saved_agent_skill_state);
@@ -610,6 +611,7 @@ fn build_inline_role(
             schema: schema.clone(),
         }));
     }
+    role.set_can_spawn_agents(node.can_spawn_agents);
 
     if node.tools.as_deref().unwrap_or_default().is_empty() {
         role.set_enabled_tools(Some(Vec::new()));
@@ -743,6 +745,7 @@ mod tests {
     use super::test_support::{boxed_completion, completion_runner, transport_call};
     use super::*;
     use crate::config::{Agent, AgentConfig, AppState, WorkingMode};
+    use crate::function::agents::is_spawn_tool;
     use crate::utils::create_abort_signal;
     use serde_json::json;
     use std::collections::HashMap;
@@ -776,6 +779,8 @@ mod tests {
             enabled_skills: None,
             inject_skill_instructions: None,
             skill_instructions: None,
+            can_spawn_agents: None,
+            unknown_keys: Default::default(),
         }
     }
 
@@ -2027,6 +2032,76 @@ mod tests {
         );
     }
 
+    async fn declared_tools_for(node: &LlmNode, ctx: &mut RequestContext) -> HashSet<String> {
+        let mut state = manager_with(&[]);
+        let abort = create_abort_signal();
+        let mut declared = HashSet::new();
+        run(
+            "n",
+            node,
+            &mut state,
+            ctx,
+            &abort,
+            &mut completion_runner(|input, _ctx, _abort| {
+                declared = input.declared_function_names();
+                boxed_completion(async { Ok(("done".to_string(), vec![])) })
+            }),
+        )
+        .await
+        .unwrap();
+        declared
+    }
+
+    #[tokio::test]
+    async fn can_spawn_agents_false_hides_spawn_tools_from_the_model_per_node() {
+        let mut agent = Agent::test_new(AgentConfig {
+            can_spawn_agents: true,
+            ..AgentConfig::default()
+        });
+        agent.functions_mut().append_supervisor_functions();
+        agent.functions_mut().append_teammate_functions();
+        let mut ctx = plain_ctx();
+        ctx.agent = Some(agent);
+        let unflagged = node_with(None);
+        let mut flagged = node_with(None);
+        flagged.can_spawn_agents = Some(false);
+
+        for _ in 0..2 {
+            let names = declared_tools_for(&flagged, &mut ctx).await;
+            assert!(
+                !names.iter().any(|n| is_spawn_tool(n))
+                    && names.contains("agent__reply_escalation")
+                    && names.contains("agent__send_message"),
+                "flagged node sees no spawn tools but keeps escalation and teammate tools, got: {names:?}"
+            );
+
+            let names = declared_tools_for(&unflagged, &mut ctx).await;
+            assert!(
+                names.contains("agent__spawn") && names.contains("agent__send_message"),
+                "unflagged node keeps the agent's agent__ tools, got: {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn node_can_spawn_agents_true_cannot_grant_what_the_agent_lacks() {
+        let mut agent = Agent::test_new(AgentConfig {
+            can_spawn_agents: false,
+            ..AgentConfig::default()
+        });
+        agent.functions_mut().append_teammate_functions();
+        let mut ctx = plain_ctx();
+        ctx.agent = Some(agent);
+        let mut node = node_with(None);
+        node.can_spawn_agents = Some(true);
+
+        let names = declared_tools_for(&node, &mut ctx).await;
+        assert!(
+            !names.iter().any(|n| is_spawn_tool(n)) && names.contains("agent__send_message"),
+            "got: {names:?}"
+        );
+    }
+
     /// The llm node's inline role detaches its input from the parent
     /// session, so the tool-loop checkpoint never commits node rounds —
     /// including the checkpoint's own User/Assistant pair — into that
@@ -2142,6 +2217,17 @@ mod tests {
             assert!(baseline.structured_output().is_none());
             assert_eq!(role.enabled_tools(), baseline.enabled_tools());
             assert_eq!(role.enabled_mcp_servers(), baseline.enabled_mcp_servers());
+        }
+    }
+
+    #[test]
+    fn build_inline_role_carries_can_spawn_agents() {
+        let ctx = plain_ctx();
+        for flag in [None, Some(false), Some(true)] {
+            let mut node = node_with(None);
+            node.can_spawn_agents = flag;
+
+            assert_eq!(inline_role_for("n", &node, &ctx).can_spawn_agents(), flag);
         }
     }
 

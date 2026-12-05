@@ -65,6 +65,11 @@ jobs:
 
     - uses: Swatinem/rust-cache@v2
 
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-nextest
+
     - name: Cache DuckDB Extensions
       id: duckdb-extensions
       uses: actions/cache@v4
@@ -80,7 +85,15 @@ jobs:
     # target under a 10 s wall cap, on all three legs. Setting COYOTE_MESH_FUZZ_ITERS=<n> runs
     # exactly n iterations and lifts the wall cap (a local soak, not for CI).
     - name: Test
-      run: cargo test --all
+      run: cargo nextest run --all --profile ci -E 'not group(pty)'
+
+    - name: Test (pty suites)
+      if: success() || failure()
+      run: cargo nextest run --all --profile ci-pty -E 'group(pty)' --no-tests=pass
+
+    - name: Test (debug-only hooks off without debug assertions)
+      if: (success() || failure()) && runner.os == 'Linux'
+      run: cargo test --profile nodebug --bin coyote debug_timing
 
     - name: Clippy
       run: cargo clippy --all --all-targets -- -D warnings

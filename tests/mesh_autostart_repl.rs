@@ -299,6 +299,9 @@ impl Probe {
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_coyote"));
+        // These suites drive the line-editor REPL, not the full-screen UI a
+        // terminal gets by default.
+        cmd.arg("--repl");
         cmd.env("COYOTE_CONFIG_DIR", &self.config_dir)
             .env("HOME", &self.home_dir)
             .env("USERPROFILE", &self.home_dir)

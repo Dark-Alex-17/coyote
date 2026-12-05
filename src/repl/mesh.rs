@@ -10678,12 +10678,19 @@ fn dropped_warning(dropped: usize) -> String {
 /// Asks the human when nothing already said yes: `flag_given` skips the prompt, no
 /// terminal on stdin is an error naming the flag rather than a hang, and any prompt
 /// failure (Ctrl-C, EOF, a broken terminal) counts as no.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an inquire prompt on the REPL's terminal; under the TUI the prompt is refused before it is drawn"
+)]
 pub(crate) fn confirm_or_flag(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
     #[cfg(test)]
     if let Some(forced_tty) = prompt_script::forced_tty() {
         return confirm_or_flag_with(question, flag, flag_given, forced_tty, |question| {
             Some(prompt_script::next_answer(question))
         });
+    }
+    if !flag_given && crate::tui::active() {
+        bail!("{question} The full-screen UI cannot ask this yet; pass {flag} to confirm.");
     }
     confirm_or_flag_with(
         question,
@@ -10734,10 +10741,20 @@ fn nothing_sent(route: AnswerRoute, id: &str) -> NoticeText {
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
 /// (Esc, Ctrl-C, EOF) is `None`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an inquire prompt on the REPL's terminal; under the TUI the prompt is refused before it is drawn"
+)]
 fn prompt_answer_text(route: AnswerRoute, id: &str) -> Result<Option<String>> {
     #[cfg(test)]
     if let Some(forced_tty) = prompt_script::forced_tty() {
         return prompt_answer_text_with(route, id, forced_tty, prompt_script::next_text);
+    }
+    if crate::tui::active() {
+        let (group, verb) = route.command();
+        bail!(
+            "`.mesh {group} {verb} {id}` needs the text to send, and the full-screen UI cannot ask for it yet; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
+        );
     }
     prompt_answer_text_with(route, id, std::io::stdin().is_terminal(), |question| {
         drain_stale_tty_input();
@@ -24655,11 +24672,12 @@ mod tests {
                             assert!(destinations.contains(sibling), "{tool}");
                             assert!(!destinations.contains(own), "{tool}");
 
-                            let offered: Vec<String> = ctx
-                                .repl_complete(".mesh", &["people", "status", ""], "")
-                                .into_iter()
-                                .map(|(value, _)| value.to_ascii_lowercase())
-                                .collect();
+                            let offered: Vec<String> = crate::testing::completion_pairs(
+                                ctx.repl_complete(".mesh", &["people", "status", ""], ""),
+                            )
+                            .into_iter()
+                            .map(|(value, _)| value.to_ascii_lowercase())
+                            .collect();
                             assert!(
                                 offered.iter().any(|value| value == sibling_name),
                                 "{offered:?}"
@@ -33907,10 +33925,14 @@ mod tests {
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", SystemTime::now());
                     let token = format!("forget-{}", short(&id));
                     let rows = |ctx: &RequestContext| -> Vec<String> {
-                        ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
-                            .into_iter()
-                            .map(|(value, _)| value)
-                            .collect()
+                        crate::testing::completion_pairs(ctx.repl_complete(
+                            ".mesh",
+                            &["files", "fetch", &dest, ""],
+                            "",
+                        ))
+                        .into_iter()
+                        .map(|(value, _)| value)
+                        .collect()
                     };
 
                     memory.remember_reference(&dest, &id, "0123456789abcdef", "docs/a.md");
@@ -34232,10 +34254,14 @@ mod tests {
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", SystemTime::now());
                     let token = format!("forget-{}", short(&id));
                     let rows = |ctx: &RequestContext| -> Vec<String> {
-                        ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
-                            .into_iter()
-                            .map(|(value, _)| value)
-                            .collect()
+                        crate::testing::completion_pairs(ctx.repl_complete(
+                            ".mesh",
+                            &["files", "fetch", &dest, ""],
+                            "",
+                        ))
+                        .into_iter()
+                        .map(|(value, _)| value)
+                        .collect()
                     };
                     let now = SystemTime::now();
                     let slot = Arc::clone(&ctx.app.mesh);
@@ -37036,7 +37062,11 @@ mod tests {
                         .unwrap();
                     let offers =
                         |ctx: &RequestContext, verb: &str| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["access", verb, "session", ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["access", verb, "session", ""],
+                                "",
+                            ))
                         };
                     let offered_as = |rows: &[(String, Option<String>)], value: &str| {
                         rows.iter()
@@ -37238,7 +37268,7 @@ mod tests {
                         .await
                         .unwrap();
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -37340,7 +37370,11 @@ mod tests {
                         offers(&ctx, &["access", "revoke", "user", ""]).contains(&id),
                         "`access revoke user` is the verb the refusal points at"
                     );
-                    let rows = ctx.repl_complete(".mesh", &["access", "block", "session", ""], "");
+                    let rows = crate::testing::completion_pairs(ctx.repl_complete(
+                        ".mesh",
+                        &["access", "block", "session", ""],
+                        "",
+                    ));
                     let description = rows
                         .iter()
                         .find(|(candidate, _)| *candidate == dest)
@@ -37495,7 +37529,7 @@ mod tests {
                     assert_eq!(trust_file(&trust), before);
                     assert_eq!(prompt_script::prompts_asked(), 0, "a refusal asks nothing");
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -37749,7 +37783,7 @@ mod tests {
                     );
                     let before = trust_file(&trust);
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -37989,7 +38023,7 @@ mod tests {
                     let sink = RecordingHookSink::attach(&hooks);
                     trust.set_observer(Arc::new(TrustHookObserver(hooks)));
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -41920,7 +41954,7 @@ mod tests {
                     );
 
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -47069,7 +47103,11 @@ mod tests {
                             "a refused file is not an empty rule set: {all}"
                         );
                         assert!(
-                            all.contains(&locations.global.display().to_string()),
+                            // The temp config dir's name carries a 32-hex suffix, which
+                            // the error text shortens like any hash.
+                            all.contains(&crate::mesh::redact_hashes(
+                                &locations.global.display().to_string()
+                            )),
                             "the reason names the refused file: {all}"
                         );
                         assert!(all.contains("version 99"), "{all}");
@@ -48134,12 +48172,13 @@ mod tests {
                             ("sub/dlink/", "dlink", None),
                             ("glink/", "glink", None),
                         ] {
-                            let offered: Vec<String> = fx
-                                .ctx
-                                .repl_complete(".mesh", &["files", "allow", prefix], "")
-                                .into_iter()
-                                .map(|(candidate, _)| candidate)
-                                .collect();
+                            let offered: Vec<String> = crate::testing::completion_pairs(
+                                fx.ctx
+                                    .repl_complete(".mesh", &["files", "allow", prefix], ""),
+                            )
+                            .into_iter()
+                            .map(|(candidate, _)| candidate)
+                            .collect();
                             if offered.iter().any(|value| value.contains(forbidden)) {
                                 violations.push(format!(
                                     "prefix {prefix:?} offers a path through a link: {offered:?}"
@@ -48583,12 +48622,15 @@ mod tests {
                             .unwrap();
 
                         let offered = |fx: &ShareFixture, prefix: &str| -> Vec<String> {
-                            fx.ctx
-                                .repl_complete(".mesh", &["files", "allow", prefix], "")
-                                .into_iter()
-                                .map(|(candidate, _)| candidate)
-                                .filter(|candidate| !candidate.starts_with("--"))
-                                .collect()
+                            crate::testing::completion_pairs(fx.ctx.repl_complete(
+                                ".mesh",
+                                &["files", "allow", prefix],
+                                "",
+                            ))
+                            .into_iter()
+                            .map(|(candidate, _)| candidate)
+                            .filter(|candidate| !candidate.starts_with("--"))
+                            .collect()
                         };
 
                         let mut violations = Vec::new();
@@ -48819,7 +48861,11 @@ mod tests {
                             }
                         }
                         // The completer offers the lookalikes and hides the real ones.
-                        let offered = fx.ctx.repl_complete(".mesh", &["files", "allow", ""], "");
+                        let offered = crate::testing::completion_pairs(fx.ctx.repl_complete(
+                            ".mesh",
+                            &["files", "allow", ""],
+                            "",
+                        ));
                         let labels: Vec<&str> = offered.iter().map(|(v, _)| v.as_str()).collect();
                         for want in [
                             ".gitignore",
@@ -49398,7 +49444,11 @@ mod tests {
                         assert!(shared(&out, "docs/a.md"), "{out}");
                         assert!(!out.contains(".git/"), "{out}");
 
-                        let offered = fx.ctx.repl_complete(".mesh", &["files", "unshare", ""], "");
+                        let offered = crate::testing::completion_pairs(fx.ctx.repl_complete(
+                            ".mesh",
+                            &["files", "unshare", ""],
+                            "",
+                        ));
                         let labels: Vec<&str> = offered.iter().map(|(v, _)| v.as_str()).collect();
                         for want in ["vendor/*/.git/HEAD", "**/.git/**", "*/.git/hooks/*"] {
                             assert!(
@@ -58461,7 +58511,11 @@ mod tests {
                         let memory = fx.started.runtime.memory();
                         let until = SystemTime::now() + Duration::from_secs(3600);
                         let rows = |ctx: &RequestContext| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
                         };
                         let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                             rows.iter().map(|(value, _)| value.clone()).collect()
@@ -58570,7 +58624,11 @@ mod tests {
                         let memory = fx.started.runtime.memory();
                         let until = SystemTime::now() + Duration::from_secs(3600);
                         let rows = |ctx: &RequestContext| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
                         };
                         let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                             rows.iter().map(|(value, _)| value.clone()).collect()
@@ -58701,7 +58759,11 @@ mod tests {
                         assert_ne!(old.to_ascii_lowercase(), rotated);
                         let memory = fx.started.runtime.memory();
                         let rows = |ctx: &RequestContext| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
                         };
                         let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                             rows.iter().map(|(value, _)| value.clone()).collect()
@@ -58902,10 +58964,14 @@ mod tests {
                         let memory = fx.started.runtime.memory();
                         let peers = fx.started.runtime.peers();
                         let rows = |ctx: &RequestContext| -> Vec<String> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
-                                .into_iter()
-                                .map(|(value, _)| value)
-                                .collect()
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
+                            .into_iter()
+                            .map(|(value, _)| value)
+                            .collect()
                         };
                         let both_claims = "  2 remembered attachments, grants and access requests from their sessions";
 

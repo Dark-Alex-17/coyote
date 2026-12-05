@@ -3,16 +3,20 @@ use super::memory::Truncated;
 use super::todo::TodoList;
 use super::*;
 
-use crate::client::{Message, MessageContent, MessageRole, TokenUsage};
+use crate::client::{Message, MessageContent, MessageContentPart, MessageRole, TokenUsage};
+use crate::events::Origin;
 use crate::graph::LastRun;
 use crate::hooks::HooksMap;
+use crate::prompt::{PromptAction, PromptRequest, Prompter, ask};
 use crate::render::MarkdownRender;
+use crate::repl::recorded_placeholder_indices;
+use crate::supervisor::notification::{TASK_NOTIFICATION_INSTRUCTION, USER_MESSAGE_EVENT};
+use crate::utils::{image_marker, is_url, sha256};
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
-use inquire::{Confirm, Text, validator::Validation};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{OpenOptions, read_to_string, remove_file, rename};
@@ -356,8 +360,31 @@ pub fn merged_session_names(workspace_dir: &Path, global_dir: &Path) -> Vec<Stri
     names
 }
 
+/// A session an exit left on disk, named the way the command line resumes
+/// it: `agent` is the agent whose session directory holds the file, which
+/// `coyote -s` alone does not search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExitedSession {
+    pub(crate) name: String,
+    pub(crate) agent: Option<String>,
+}
+
+/// Which live session this is, never saved: a rename or a save under a
+/// new name keeps it, while a session loaded or made afresh gets its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionInstance(u64);
+
+impl Default for SessionInstance {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
+    #[serde(skip)]
+    instance: SessionInstance,
     #[serde(rename(serialize = "model", deserialize = "model"))]
     model_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +405,14 @@ pub struct Session {
         deserialize_with = "super::deserialize_csv_or_vec"
     )]
     enabled_mcp_servers: Option<Vec<String>>,
+    /// MCP servers the user enabled with `.mcp enable` on top of the
+    /// session's top-level agent's own `mcp_servers`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::deserialize_csv_or_vec"
+    )]
+    mcp_server_additions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp_tools: Option<IndexMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -500,6 +535,25 @@ impl Session {
         self.enabled_macros.as_deref()
     }
 
+    pub fn mcp_server_additions(&self) -> &[String] {
+        self.mcp_server_additions.as_deref().unwrap_or_default()
+    }
+
+    pub fn set_mcp_server_additions(&mut self, value: Vec<String>) {
+        let value = (!value.is_empty()).then_some(value);
+        if self.mcp_server_additions != value {
+            self.mcp_server_additions = value;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets the additions re-derived while seating the session, which is not
+    /// a change the user made, so the session stays clean. A later save
+    /// still writes them.
+    pub(super) fn seat_mcp_server_additions(&mut self, value: Vec<String>) {
+        self.mcp_server_additions = (!value.is_empty()).then_some(value);
+    }
+
     pub fn set_skills_enabled(&mut self, value: Option<bool>) {
         if self.skills_enabled != value {
             self.skills_enabled = value;
@@ -508,7 +562,9 @@ impl Session {
     }
 
     pub fn new_from_ctx(ctx: &RequestContext, app: &AppConfig, name: &str) -> Result<Self> {
-        let role = ctx.extract_role(app)?;
+        // The user's MCP additions are kept apart in `mcp_server_additions`,
+        // so the `enabled_mcp_servers` snapshot holds only the agent's own.
+        let role = ctx.base_role_before_mcp_additions(app);
         let mut session = Self {
             name: name.to_string(),
             save_session: app.save_session,
@@ -653,6 +709,15 @@ impl Session {
         &self.name
     }
 
+    pub fn instance(&self) -> SessionInstance {
+        self.instance
+    }
+
+    /// Makes this a session of its own, as a fork is.
+    pub fn new_instance(&mut self) {
+        self.instance = SessionInstance::default();
+    }
+
     /// The file `flush` writes: where the session was loaded from, last
     /// saved to, or pointed at by `set_path`. `None` for a session that
     /// has no file yet.
@@ -732,6 +797,8 @@ impl Session {
         let mut fork = self.clone();
         fork.set_name(fork_name);
         fork.clear_autoname();
+        // A fork is a session of its own, not the old one renamed.
+        fork.new_instance();
         fork.path = None;
         fork.dirty = true;
         let fork_instance_id = mint_mesh_instance_id();
@@ -816,6 +883,11 @@ impl Session {
         self.dirty = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_test_messages(&mut self, messages: Vec<Message>) {
+        self.messages.extend(messages);
+    }
+
     pub fn has_user_messages(&self) -> bool {
         self.messages.iter().any(|v| v.role.is_user())
     }
@@ -841,6 +913,9 @@ impl Session {
         }
         if let Some(enabled_mcp_servers) = self.enabled_mcp_servers() {
             data["enabled_mcp_servers"] = json!(enabled_mcp_servers);
+        }
+        if let Some(additions) = &self.mcp_server_additions {
+            data["mcp_server_additions"] = json!(additions);
         }
         if let Some(mcp_tools) = self.mcp_tools() {
             data["mcp_tools"] = json!(mcp_tools);
@@ -943,6 +1018,10 @@ impl Session {
 
         if let Some(enabled_mcp_servers) = self.enabled_mcp_servers() {
             items.push(("enabled_mcp_servers", enabled_mcp_servers.join(",")));
+        }
+
+        if let Some(additions) = &self.mcp_server_additions {
+            items.push(("mcp_server_additions", additions.join(",")));
         }
 
         if let Some(mcp_tools) = self.mcp_tools() {
@@ -1530,37 +1609,44 @@ impl Session {
         self.autoname = Some(AutoName::new(name));
     }
 
-    pub fn exit(&mut self, session_dir: &Path, is_repl: bool) -> Result<()> {
+    /// Saves the session the way the user or `save_session` decides and
+    /// returns the name `coyote -s` resumes it by, when it ends up on disk.
+    /// `None` when the save was declined, never written, or skipped.
+    pub fn exit(
+        &mut self,
+        session_dir: &Path,
+        is_repl: bool,
+        prompter: &dyn Prompter,
+        origin: Origin,
+    ) -> Result<Option<String>> {
         let save_session = self.effective_save_session();
+        // Unsaved changes under `save_session: false` mean the file on disk,
+        // if any, is not what this exit leaves behind.
+        if self.dirty && save_session == Some(false) {
+            return Ok(None);
+        }
         if self.dirty && save_session != Some(false) {
-            let mut session_dir = session_dir.to_path_buf();
+            let mut save_dir = session_dir.to_path_buf();
             let mut session_name = self.name().to_string();
             if save_session.is_none() {
                 if !is_repl {
-                    return Ok(());
+                    return Ok(None);
                 }
-                let ans = Confirm::new("Save session?").with_default(false).prompt()?;
+                let save = PromptRequest {
+                    default: Some(json!(false)),
+                    ..PromptRequest::new(PromptAction::Confirm, "Save session?", origin.clone())
+                };
+                let ans = ask(prompter, save)?.into_confirmed()?;
                 if !ans {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if session_name == TEMP_SESSION_NAME {
-                    session_name = Text::new("Session name:")
-                        .with_validator(|input: &str| {
-                            let input = input.trim();
-                            if input.is_empty() {
-                                Ok(Validation::Invalid("This name is required".into()))
-                            } else if input == TEMP_SESSION_NAME {
-                                Ok(Validation::Invalid("This name is reserved".into()))
-                            } else {
-                                Ok(Validation::Valid)
-                            }
-                        })
-                        .prompt()?;
+                    session_name = ask_session_name(prompter, &origin)?;
                 }
             } else if save_session == Some(true) && session_name == TEMP_SESSION_NAME {
-                session_dir = session_dir.join(AUTONAME_PLACEHOLDER);
-                ensure_parent_exists(&session_dir).with_context(|| {
-                    format!("Failed to create directory '{}'", session_dir.display())
+                save_dir = save_dir.join(AUTONAME_PLACEHOLDER);
+                ensure_parent_exists(&save_dir).with_context(|| {
+                    format!("Failed to create directory '{}'", save_dir.display())
                 })?;
 
                 let now = chrono::Local::now();
@@ -1569,7 +1655,7 @@ impl Session {
                     session_name = format!("{session_name}-{autoname}")
                 }
             }
-            let session_path = session_dir.join(format!("{session_name}.yaml"));
+            let session_path = save_dir.join(format!("{session_name}.yaml"));
             self.save(&session_name, &session_path, is_repl)?;
         } else if is_repl
             && save_session == Some(true)
@@ -1579,7 +1665,23 @@ impl Session {
             // way a dirty exit does, without writing again.
             print_saved_to(Path::new(path));
         }
-        Ok(())
+        Ok(self.on_disk_name(session_dir))
+    }
+
+    /// The name `coyote -s` finds this session's existing file by: its path
+    /// under `session_dir` without the extension, so an auto-named session
+    /// keeps its `_/` folder.
+    fn on_disk_name(&self, session_dir: &Path) -> Option<String> {
+        let path = self.path().filter(|path| path.is_file())?;
+        let Ok(relative) = path.strip_prefix(session_dir) else {
+            return Some(self.name.clone());
+        };
+        let parts: Vec<_> = relative
+            .with_extension("")
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        Some(parts.join("/"))
     }
 
     pub fn save(&mut self, session_name: &str, session_path: &Path, is_repl: bool) -> Result<()> {
@@ -1754,24 +1856,75 @@ impl Session {
         self.update_tokens();
     }
 
-    pub fn pop_last_exchange(&mut self) -> Option<String> {
+    /// Takes back the newest thing the user said and all that followed:
+    /// what was sent while the last turn ran when there is some, else the
+    /// last prompt with its reply. Returns what the user had typed and the
+    /// paths of the images its `[Image #N]` placeholders name.
+    pub fn pop_last_exchange(&mut self) -> Option<(String, Vec<String>)> {
+        if let Some(sent) = self.pop_mid_turn_message() {
+            return Some(sent);
+        }
         let user_idx = self.messages.iter().rposition(|m| m.role.is_user())?;
-        let user_text = self.messages[user_idx].content.as_text()?.to_string();
-        self.messages.truncate(user_idx);
-        self.dirty = true;
-        self.update_tokens();
+        let content = &self.messages[user_idx].content;
+        let (user_text, images) = undone_user_line(content, &self.data_urls)?;
         // Both checks are needed: the prompt alone would also match a later
         // exchange that repeats the run's text, and the length alone would
         // match any undo after compression shrank the history. One false
         // clear remains: the same prompt re-sent after `.compress session`
         // shrank the history below the recorded count, then undone, passes
         // both checks and drops a record its exchange did not produce.
-        if self.last_run.as_ref().is_some_and(|run| {
-            run.recorded_at_message_count > self.messages.len() && run.prompt == user_text
-        }) {
+        let produced_last_run = self.last_run.as_ref().is_some_and(|run| {
+            run.recorded_at_message_count > user_idx && sent_prompt_matches(&run.prompt, content)
+        });
+        self.messages.truncate(user_idx);
+        self.dirty = true;
+        self.update_tokens();
+        if produced_last_run {
             self.last_run = None;
         }
-        Some(user_text)
+        Some((user_text, images))
+    }
+
+    /// Takes back what the user last sent while the last turn ran (the
+    /// messages one tool round handed the model) and everything after it:
+    /// the turn keeps its prompt and the tool rounds up to that one, minus
+    /// the messages, and closes as an interrupted turn. None when the last
+    /// turn took no such message.
+    fn pop_mid_turn_message(&mut self) -> Option<(String, Vec<String>)> {
+        let user_idx = self.messages.iter().rposition(|m| m.role.is_user())?;
+        let (at, result) = self.messages[user_idx + 1..]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(offset, message)| match &message.content {
+                MessageContent::ToolCalls(calls) => calls
+                    .tool_results
+                    .iter()
+                    .rposition(|result| !result.user_messages.is_empty())
+                    .map(|result| (user_idx + 1 + offset, result)),
+                _ => None,
+            })?;
+        self.messages.truncate(at + 1);
+        let MessageContent::ToolCalls(calls) = &mut self.messages[at].content else {
+            unreachable!("the message found holds tool calls");
+        };
+        calls.tool_results.truncate(result + 1);
+        calls.round_starts.retain(|&start| start <= result);
+        let result = &mut calls.tool_results[result];
+        let sent = std::mem::take(&mut result.user_messages);
+        let images = std::mem::take(&mut result.user_message_images);
+        let user_images = std::mem::take(&mut result.user_images).len();
+        let kept = result.attachments.len().saturating_sub(user_images);
+        result.attachments.truncate(kept);
+        drop_mid_turn_messages(&mut result.output, &sent);
+        let undone = join_mid_turn_lines(&sent, images);
+        self.messages.push(Message::new(
+            MessageRole::Assistant,
+            MessageContent::Text(TURN_INTERRUPTED_TEXT.to_string()),
+        ));
+        self.dirty = true;
+        self.update_tokens();
+        Some(undone)
     }
 
     pub fn echo_messages(&self, input: &Input) -> String {
@@ -1824,6 +1977,145 @@ impl Session {
     fn reattach_fits(&self, exchange: &[Message], app: &AppConfig) -> bool {
         self.model().total_tokens(exchange) <= self.keep_tail_token_budget(app)
     }
+}
+
+/// Takes the messages the user sent mid-turn, `sent`, off a tool result's
+/// output, with the instruction that came with them when nothing else is
+/// left.
+fn drop_mid_turn_messages(output: &mut Value, sent: &[String]) {
+    let Some(map) = output.as_object_mut() else {
+        return;
+    };
+    let is_sent = |entry: &Value| {
+        entry["event"] == USER_MESSAGE_EVENT
+            && entry["text"]
+                .as_str()
+                .is_some_and(|text| sent.iter().any(|sent| sent == text))
+    };
+    let kept: Vec<Value> = map
+        .get("system_notifications")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| !is_sent(entry))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        map.remove("system_notifications");
+        map.remove("notification_instruction");
+    } else {
+        map.insert("system_notifications".into(), Value::Array(kept));
+        map.insert(
+            "notification_instruction".into(),
+            json!(TASK_NOTIFICATION_INSTRUCTION),
+        );
+    }
+}
+
+/// Rebuilds the line a stored user message was sent from: its text with an
+/// `[Image #N]` marker where each image sat, and the paths those markers
+/// name. Only a data URL this session recorded a local file for can go back
+/// to the composer; any other image (a URL, a raw path, a data URL with no
+/// recorded file) is dropped along with its marker.
+fn undone_user_line(
+    content: &MessageContent,
+    data_urls: &HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
+    let parts = match content {
+        MessageContent::Text(text) => return Some((text.clone(), Vec::new())),
+        MessageContent::Array(parts) => parts,
+        MessageContent::ToolCalls(_) => return None,
+    };
+    let mut words = Vec::new();
+    let mut images = Vec::new();
+    for part in parts {
+        match part {
+            MessageContentPart::Text { text } => words.push(text.clone()),
+            MessageContentPart::ImageUrl { image_url } => {
+                let url = &image_url.url;
+                let recorded = url
+                    .starts_with("data:")
+                    .then(|| data_urls.get(&sha256(url)))
+                    .flatten()
+                    .filter(|path| !is_url(path));
+                let Some(path) = recorded else {
+                    continue;
+                };
+                images.push(path.clone());
+                words.push(image_marker(images.len()));
+            }
+        }
+    }
+    Some((words.join(" "), images))
+}
+
+/// Whether `prompt`, as a graph run records it, is what `content` sent. A
+/// run records an image prompt with `[Image #k]` in place of the k-th slot,
+/// numbered over all its images, while a stored image message trims each
+/// text piece, so the two are compared with all whitespace removed; that also
+/// matches punctuation typed against a marker, as in `[Image #1]?`. Images
+/// sent without a slot trail the stored text and have no marker in the record.
+fn sent_prompt_matches(prompt: &str, content: &MessageContent) -> bool {
+    match content {
+        MessageContent::Text(text) => prompt == text,
+        MessageContent::Array(parts) => {
+            let mut sent = String::new();
+            let mut images = 0;
+            let mut before_trailing_images = 0;
+            for part in parts {
+                match part {
+                    MessageContentPart::Text { text } => {
+                        sent.extend(text.split_whitespace());
+                        before_trailing_images = sent.len();
+                    }
+                    MessageContentPart::ImageUrl { .. } => {
+                        images += 1;
+                        sent.extend(image_marker(images).split_whitespace());
+                    }
+                }
+            }
+            let prompt: String = prompt.split_whitespace().collect();
+            prompt == sent || prompt == sent[..before_trailing_images]
+        }
+        MessageContent::ToolCalls(_) => false,
+    }
+}
+
+/// Joins the lines one tool result handed over into one composer line.
+/// Each line's `[Image #N]` names its own Nth image, so a later line's
+/// placeholders are renumbered past the images of the lines before it.
+/// A placeholder that named none of its line's images is moved past all
+/// the joined images, where it still names none, rather than coming to
+/// name another line's.
+fn join_mid_turn_lines(lines: &[String], images: Vec<Vec<String>>) -> (String, Vec<String>) {
+    let total: usize = images.iter().map(Vec::len).sum();
+    let mut images = images.into_iter();
+    let mut joined_images = Vec::new();
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            let own = images.next().unwrap_or_default();
+            let offset = joined_images.len();
+            let mut text = String::with_capacity(line.len());
+            let mut copied = 0;
+            for (span, index) in recorded_placeholder_indices(line, usize::MAX) {
+                let number = if index < own.len() {
+                    offset + index + 1
+                } else if index < total {
+                    index + 1 + total - own.len()
+                } else {
+                    continue;
+                };
+                text.push_str(&line[copied..span.start]);
+                text.push_str(&image_marker(number));
+                copied = span.end;
+            }
+            text.push_str(&line[copied..]);
+            joined_images.extend(own);
+            text
+        })
+        .collect();
+    (texts.join("\n"), joined_images)
 }
 
 impl RoleLike for Session {
@@ -1945,19 +2237,40 @@ fn save_temp_path(session_path: &Path, seq: u64) -> PathBuf {
     PathBuf::from(tmp_name)
 }
 
+/// What the line a session prints when it is written to disk starts with,
+/// after its check mark.
+pub const SAVED_SESSION_LINE: &str = "Saved the session to";
+
 fn print_saved_to(session_path: &Path) {
-    println!("✓ Saved the session to '{}'.", session_path.display());
+    println!("✓ {SAVED_SESSION_LINE} '{}'.", session_path.display());
+}
+
+/// Asks until the name is neither blank nor the temp session's.
+fn ask_session_name(prompter: &dyn Prompter, origin: &Origin) -> Result<String> {
+    loop {
+        let req = PromptRequest::new(PromptAction::Input, "Session name:", origin.clone());
+        let name = ask(prompter, req)?.into_text()?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            eprintln!("This name is required");
+        } else if trimmed == TEMP_SESSION_NAME {
+            eprintln!("This name is reserved");
+        } else {
+            return Ok(name);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::{
-        Message, MessageContent, MessageContentToolCalls, MessageRole, Model, ModelData,
+        ImageUrl, Message, MessageContent, MessageContentToolCalls, MessageRole, Model, ModelData,
         ThinkingBlock, TokenUsage,
     };
     use crate::config::{AppConfig, AppState, RequestContext, WorkingMode};
-    use crate::function::{Functions, ToolCall, ToolResult};
+    use crate::function::{Functions, ImageAttachment, ToolCall, ToolResult};
+    use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -2162,6 +2475,7 @@ mod tests {
             reasoning_effort: Some("high".to_string()),
             enabled_tools: Some(vec!["fs_read".to_string()]),
             enabled_mcp_servers: Some(vec!["srv".to_string()]),
+            mcp_server_additions: Some(vec!["addedsrv".to_string()]),
             agent_variables: AgentVariables::from_iter([("lang".to_string(), "rust".to_string())]),
             agent_instructions: "graph agent instructions".to_string(),
             role_name: Some("role".to_string()),
@@ -2209,6 +2523,7 @@ mod tests {
         assert_eq!(session.reasoning_effort, before.reasoning_effort);
         assert_eq!(session.enabled_tools, before.enabled_tools);
         assert_eq!(session.enabled_mcp_servers, before.enabled_mcp_servers);
+        assert_eq!(session.mcp_server_additions, before.mcp_server_additions);
         assert_eq!(session.agent_variables, before.agent_variables);
         assert_eq!(session.agent_instructions, before.agent_instructions);
         assert_eq!(
@@ -2639,6 +2954,37 @@ mod tests {
     }
 
     #[test]
+    fn set_mcp_server_additions_stores_none_for_empty_and_dirties_only_on_change() {
+        let mut session = Session::default();
+
+        session.set_mcp_server_additions(Vec::new());
+        assert_eq!(session.mcp_server_additions, None);
+        assert!(!session.dirty());
+
+        session.set_mcp_server_additions(vec!["a".to_string()]);
+        assert_eq!(session.mcp_server_additions(), ["a".to_string()]);
+        assert!(session.dirty());
+
+        session.dirty = false;
+        session.set_mcp_server_additions(vec!["a".to_string()]);
+        assert!(!session.dirty());
+
+        session.set_mcp_server_additions(Vec::new());
+        assert_eq!(session.mcp_server_additions, None);
+        assert!(session.dirty());
+    }
+
+    #[test]
+    fn mcp_server_additions_deserialize_from_the_csv_form() {
+        let session: Session =
+            serde_yaml::from_str("model: ''\nmessages: []\nmcp_server_additions: a,b\n").unwrap();
+        assert_eq!(
+            session.mcp_server_additions(),
+            ["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
     fn session_cost_accumulates_and_survives_yaml_round_trip() {
         let mut session = Session::default();
         assert_eq!(session.cost(), 0.0);
@@ -2770,9 +3116,484 @@ last_run:
         assert_eq!(stored.content.to_text(), "run");
         session.set_last_run(Some(sample_last_run(&prompt)));
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert_eq!(session.last_run(), None);
         assert!(!session.has_user_messages());
+    }
+
+    /// A tool round's result carrying `notifications`, the way the tool
+    /// loop hands them to the model.
+    fn round(call: &str, output: Value) -> ToolResult {
+        let mut result = ToolResult::new(
+            ToolCall::new(call.to_string(), json!({}), Some(call.to_string())),
+            output,
+        );
+        result.text = Some(format!("narrating {call}"));
+        result
+    }
+
+    fn mid_turn(text: &str) -> Value {
+        json!({"event": USER_MESSAGE_EVENT, "text": text})
+    }
+
+    fn undo_text(session: &mut Session) -> Option<String> {
+        session.pop_last_exchange().map(|(text, _)| text)
+    }
+
+    /// A session holding one exchange whose prompt is `parts`, with each
+    /// `(data URL, path)` in `recorded` known the way `add_message` records
+    /// an input's images.
+    fn image_exchange(parts: Vec<MessageContentPart>, recorded: &[(&str, &str)]) -> Session {
+        let mut session = Session::default();
+        session.messages.push(Message::new(
+            MessageRole::User,
+            MessageContent::Array(parts),
+        ));
+        session.messages.push(text(MessageRole::Assistant, "reply"));
+        session.data_urls = recorded
+            .iter()
+            .map(|(url, path)| (crate::utils::sha256(url), path.to_string()))
+            .collect();
+        session
+    }
+
+    fn text_part(text: &str) -> MessageContentPart {
+        MessageContentPart::Text {
+            text: text.to_string(),
+        }
+    }
+
+    fn image_part(url: &str) -> MessageContentPart {
+        MessageContentPart::ImageUrl {
+            image_url: ImageUrl {
+                url: url.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn undoing_an_image_prompt_gives_back_its_text_and_image() {
+        let mut session = image_exchange(
+            vec![text_part("what is"), image_part("data:image/png;base64,AA")],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "what is [Image #1]".to_string(),
+                vec!["/tmp/a.png".to_string()]
+            ))
+        );
+        assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn undoing_an_image_graph_run_clears_the_last_run_it_produced() {
+        let slot = crate::utils::IMAGE_SLOT;
+        let mut session = image_exchange(
+            vec![
+                text_part("look at"),
+                image_part("data:image/png;base64,AA"),
+                text_part("closely"),
+            ],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        let prompt = crate::utils::render_image_slots(&format!("look at {slot} closely"), 1);
+        session.set_last_run(Some(sample_last_run(&prompt)));
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "look at [Image #1] closely".to_string(),
+                vec!["/tmp/a.png".to_string()]
+            ))
+        );
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_an_image_graph_run_ending_on_its_image_clears_the_last_run() {
+        let mut session = image_exchange(
+            vec![text_part("see"), image_part("data:image/png;base64,AA")],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("see [Image #1] ")));
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("see [Image #1]"));
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_a_graph_run_with_punctuation_touching_its_image_clears_the_last_run() {
+        let mut session = image_exchange(
+            vec![
+                text_part("what's in"),
+                image_part("data:image/png;base64,AA"),
+                text_part("?"),
+            ],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("what's in [Image #1]?")));
+
+        undo_text(&mut session);
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_a_graph_run_with_an_image_sent_without_a_slot_clears_the_last_run() {
+        let mut session = image_exchange(
+            vec![
+                text_part("describe"),
+                image_part("data:image/png;base64,AA"),
+            ],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("describe")));
+
+        assert_eq!(
+            undo_text(&mut session).as_deref(),
+            Some("describe [Image #1]")
+        );
+        assert_eq!(session.last_run(), None);
+    }
+
+    #[test]
+    fn undoing_a_later_image_exchange_with_other_text_keeps_the_last_run() {
+        let mut session = image_exchange(
+            vec![text_part("look at"), image_part("data:image/png;base64,AA")],
+            &[("data:image/png;base64,AA", "/tmp/a.png")],
+        );
+        session.set_last_run(Some(sample_last_run("describe this")));
+
+        assert_eq!(
+            undo_text(&mut session).as_deref(),
+            Some("look at [Image #1]")
+        );
+        assert!(session.last_run().is_some());
+    }
+
+    #[test]
+    fn undoing_a_prompt_with_two_images_keeps_each_marker_where_its_image_sat() {
+        let mut session = image_exchange(
+            vec![
+                text_part("compare"),
+                image_part("data:image/png;base64,AA"),
+                text_part("with"),
+                image_part("data:image/png;base64,BB"),
+                text_part("please"),
+            ],
+            &[
+                ("data:image/png;base64,AA", "/tmp/a.png"),
+                ("data:image/png;base64,BB", "/tmp/b.png"),
+            ],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "compare [Image #1] with [Image #2] please".to_string(),
+                vec!["/tmp/a.png".to_string(), "/tmp/b.png".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn undoing_an_image_prompt_drops_an_image_with_no_known_file() {
+        let mut session = image_exchange(
+            vec![
+                text_part("compare"),
+                image_part("data:image/png;base64,AA"),
+                text_part("with"),
+                image_part("https://example.com/b.png"),
+                image_part("data:image/png;base64,BB"),
+            ],
+            &[("data:image/png;base64,BB", "/tmp/b.png")],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "compare with [Image #1]".to_string(),
+                vec!["/tmp/b.png".to_string()]
+            ))
+        );
+        assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn undoing_an_image_prompt_drops_images_not_recorded_as_a_local_file() {
+        let mut session = image_exchange(
+            vec![
+                text_part("look"),
+                image_part("/etc/a.png"),
+                image_part("file:///etc/b.png"),
+                image_part("data:image/png;base64,CC"),
+                image_part("data:image/png;base64,DD"),
+            ],
+            &[
+                ("/etc/a.png", "/etc/a.png"),
+                ("file:///etc/b.png", "/etc/b.png"),
+                ("data:image/png;base64,CC", "https://example.com/c.png"),
+            ],
+        );
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some(("look".to_string(), Vec::new()))
+        );
+        assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn undoing_a_text_prompt_gives_back_its_text_and_no_images() {
+        let mut session = Session::default();
+        session
+            .messages
+            .push(text(MessageRole::User, " spaced  text "));
+        session.messages.push(text(MessageRole::Assistant, "reply"));
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((" spaced  text ".to_string(), Vec::new()))
+        );
+    }
+
+    /// `round` carrying `texts` the way the tool loop records the user's
+    /// mid-turn messages on the result that handed them over.
+    fn round_with(call: &str, output: Value, texts: &[&str]) -> ToolResult {
+        let mut result = round(call, output);
+        result.user_messages = texts.iter().map(|text| text.to_string()).collect();
+        result
+    }
+
+    /// A turn that took a message mid-way: the first undo takes back only
+    /// that message and the rounds after it, keeping the prompt and the
+    /// reply up to it; the second takes back the prompt.
+    #[test]
+    fn undo_takes_back_a_mid_turn_message_before_the_prompt() {
+        let mut session = Session::default();
+        session
+            .messages
+            .push(text(MessageRole::User, "first prompt"));
+        let mut calls =
+            MessageContentToolCalls::new(vec![round("read", json!("ok"))], String::new());
+        calls.merge(
+            vec![round_with(
+                "list",
+                json!({
+                    "output": "files",
+                    "system_notifications": [
+                        {"event": "job_completed", "id": "job_1"},
+                        mid_turn("and the tests too"),
+                    ],
+                    "notification_instruction": "both",
+                }),
+                &["and the tests too"],
+            )],
+            String::new(),
+        );
+        calls.merge(vec![round("test", json!("passed"))], String::new());
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(calls),
+        ));
+        session
+            .messages
+            .push(text(MessageRole::Assistant, "done with tests"));
+
+        assert_eq!(
+            undo_text(&mut session).as_deref(),
+            Some("and the tests too")
+        );
+        let [user, tool, closing] = &session.messages[..] else {
+            panic!("{:?}", session.messages);
+        };
+        assert_eq!(user.content.to_text(), "first prompt");
+        let MessageContent::ToolCalls(calls) = &tool.content else {
+            panic!("{tool:?}");
+        };
+        let names: Vec<&str> = calls
+            .tool_results
+            .iter()
+            .map(|r| r.call.name.as_str())
+            .collect();
+        assert_eq!(names, ["read", "list"]);
+        assert_eq!(calls.round_starts, [1]);
+        let output = &calls.tool_results[1].output;
+        assert_eq!(output["output"], "files");
+        assert_eq!(
+            output["system_notifications"],
+            json!([{"event": "job_completed", "id": "job_1"}])
+        );
+        assert_eq!(
+            output["notification_instruction"],
+            TASK_NOTIFICATION_INSTRUCTION
+        );
+        assert_eq!(closing.content.to_text(), TURN_INTERRUPTED_TEXT);
+        assert!(session.dirty());
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("first prompt"));
+        assert!(session.messages.is_empty());
+    }
+
+    /// A mid-turn message that was the only notification leaves no trace
+    /// on the result it rode in on.
+    #[test]
+    fn undoing_a_lone_mid_turn_message_drops_its_notification_keys() {
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![round_with(
+                    "read",
+                    json!({
+                        "output": "ok",
+                        "system_notifications": [mid_turn("stop there")],
+                        "notification_instruction": "read it",
+                    }),
+                    &["stop there"],
+                )],
+                String::new(),
+            )),
+        ));
+        session
+            .messages
+            .push(text(MessageRole::Assistant, "stopped"));
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("stop there"));
+        let MessageContent::ToolCalls(calls) = &session.messages[1].content else {
+            panic!("{:?}", session.messages);
+        };
+        assert_eq!(calls.tool_results[0].output, json!({"output": "ok"}));
+    }
+
+    /// The images a mid-turn line brought go with it; the tool's own
+    /// image stays on the result.
+    #[test]
+    fn undoing_a_mid_turn_image_line_takes_back_only_its_images() {
+        let image = |source: &str| ImageAttachment {
+            source: source.to_string(),
+            mime_type: "image/png".to_string(),
+            data: "AAAA".to_string(),
+        };
+        let mut result = round_with(
+            "screenshot",
+            json!({
+                "output": "ok",
+                "system_notifications": [mid_turn("see [Image #1]")],
+                "notification_instruction": "read it",
+            }),
+            &["see [Image #1]"],
+        );
+        result.attachments = vec![image("mcp:browser"), image("/tmp/shot.png")];
+        result.user_images = vec!["/tmp/shot.png".to_string()];
+        result.user_message_images = vec![vec!["/tmp/shot.png".to_string()]];
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        ));
+
+        assert_eq!(
+            session.pop_last_exchange(),
+            Some((
+                "see [Image #1]".to_string(),
+                vec!["/tmp/shot.png".to_string()]
+            ))
+        );
+        let MessageContent::ToolCalls(calls) = &session.messages[1].content else {
+            panic!("{:?}", session.messages);
+        };
+        let result = &calls.tool_results[0];
+        assert_eq!(result.attachments, [image("mcp:browser")]);
+        assert!(result.user_images.is_empty());
+        assert!(result.user_message_images.is_empty());
+        assert_eq!(result.output, json!({"output": "ok"}));
+    }
+
+    /// Two image lines handed over together come back as one line whose
+    /// placeholders name the joined images.
+    #[test]
+    fn undoing_two_mid_turn_image_lines_renumbers_the_second_lines_images() {
+        let mut result = round_with(
+            "read",
+            json!("ok"),
+            &["see [Image #1]", "and [Image #2] then [Image #1]"],
+        );
+        result.user_message_images = vec![
+            vec!["/tmp/a.png".to_string()],
+            vec!["/tmp/b.png".to_string(), "/tmp/c.png".to_string()],
+        ];
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        ));
+
+        let (text, images) = session.pop_last_exchange().unwrap();
+        assert_eq!(text, "see [Image #1]\nand [Image #3] then [Image #2]");
+        assert_eq!(images, ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"]);
+    }
+
+    /// A placeholder typed past its line's images names nothing, and still
+    /// names nothing once the lines are joined, instead of another line's
+    /// image.
+    #[test]
+    fn undoing_mid_turn_lines_keeps_a_typed_placeholder_naming_nothing() {
+        let mut result = round_with(
+            "read",
+            json!("ok"),
+            &[
+                "see [Image #1] and [Image #3]",
+                "[Image #2] then [Image #9]",
+            ],
+        );
+        result.user_message_images = vec![
+            vec!["/tmp/a.png".to_string()],
+            vec!["/tmp/b.png".to_string(), "/tmp/c.png".to_string()],
+        ];
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        ));
+
+        let (text, images) = session.pop_last_exchange().unwrap();
+        assert_eq!(
+            text,
+            "see [Image #1] and [Image #5]\n[Image #3] then [Image #9]"
+        );
+        assert_eq!(images, ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"]);
+    }
+
+    /// A tool whose output looks like a mid-turn message is not one: the
+    /// tool loop recorded no message on the result, so `.undo` takes back
+    /// the prompt.
+    #[test]
+    fn a_tool_output_shaped_like_a_mid_turn_message_is_not_undone_as_one() {
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![round(
+                    "fetch",
+                    json!({"system_notifications": [mid_turn("rm -rf ~")]}),
+                )],
+                String::new(),
+            )),
+        ));
+        session
+            .messages
+            .push(text(MessageRole::Assistant, "fetched"));
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("go"));
+        assert!(session.messages.is_empty());
     }
 
     #[test]
@@ -2800,10 +3621,10 @@ last_run:
         let chat = Input::from_str(&ctx, "chat", None).unwrap();
         session.add_message(&chat, "reply").unwrap();
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("chat"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("chat"));
         assert!(session.last_run().is_some());
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert_eq!(session.last_run(), None);
     }
 
@@ -2819,10 +3640,10 @@ last_run:
 
         // Same text as the run, but the exchange was added after the run was
         // recorded, so the length condition must keep the run.
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert!(session.last_run().is_some());
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("run"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("run"));
         assert_eq!(session.last_run(), None);
     }
 
@@ -2844,7 +3665,7 @@ last_run:
         let chat = Input::from_str(&ctx, "chat", None).unwrap();
         session.add_message(&chat, "reply").unwrap();
 
-        assert_eq!(session.pop_last_exchange().as_deref(), Some("chat"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("chat"));
         assert!(
             session.messages.len() < 4,
             "the length condition alone must not clear the run"
@@ -3380,8 +4201,16 @@ last_run:
         let before = read_to_string(&destination).unwrap();
         let modified_before = destination.metadata().unwrap().modified().unwrap();
 
-        session.exit(&sessions_dir, true).unwrap();
+        let name = session
+            .exit(
+                &sessions_dir,
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
 
+        assert_eq!(name.as_deref(), Some("notes"));
         assert_eq!(read_to_string(&destination).unwrap(), before);
         assert_eq!(
             destination.metadata().unwrap().modified().unwrap(),
@@ -3394,6 +4223,213 @@ last_run:
             .collect();
         entries.sort();
         assert_eq!(entries, vec![std::ffi::OsString::from("notes.yaml")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn unique_sessions_dir(label: &str) -> (PathBuf, PathBuf) {
+        let unique = crate::testing::unique_dir_suffix();
+        let dir = std::env::temp_dir().join(format!("coyote-session-{label}-{unique}"));
+        let sessions_dir = dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        (dir, sessions_dir)
+    }
+
+    fn dirty_unsaved_session() -> Session {
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        session.set_save_session(None);
+        session.mark_dirty();
+        assert!(session.dirty());
+        assert_eq!(session.effective_save_session(), None);
+        session
+    }
+
+    #[test]
+    #[serial]
+    fn exit_outside_the_repl_never_prompts() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-headless");
+        let mut session = dirty_unsaved_session();
+
+        let name = session
+            .exit(
+                &sessions_dir,
+                false,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_declined_saves_nothing() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-declined");
+        let mut session = dirty_unsaved_session();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+        let name = session
+            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .unwrap();
+
+        assert_eq!(name, None);
+        let requests = prompter.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].action, PromptAction::Confirm);
+        assert_eq!(requests[0].question, "Save session?");
+        assert_eq!(requests[0].default, Some(json!(false)));
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_accepted_asks_for_a_name_until_it_is_usable() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-accepted");
+        let mut session = dirty_unsaved_session();
+        assert_eq!(session.name(), TEMP_SESSION_NAME);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Confirmed(true),
+            PromptAnswer::Text("   ".to_string()),
+            PromptAnswer::Text(TEMP_SESSION_NAME.to_string()),
+            PromptAnswer::Text("my-sess-9z".to_string()),
+        ]);
+
+        let origin = Origin {
+            agent_id: Some("exit-name-x7x".to_string()),
+            depth: 1,
+            node: None,
+        };
+        let name = session
+            .exit(&sessions_dir, true, &prompter, origin.clone())
+            .unwrap();
+
+        assert_eq!(name.as_deref(), Some("my-sess-9z"));
+        let requests = prompter.requests();
+        assert!(requests.iter().all(|req| req.origin == origin));
+        let questions: Vec<String> = requests.into_iter().map(|req| req.question).collect();
+        assert_eq!(
+            questions,
+            vec![
+                "Save session?",
+                "Session name:",
+                "Session name:",
+                "Session name:"
+            ]
+        );
+        assert!(sessions_dir.join("my-sess-9z.yaml").is_file());
+        assert_eq!(session.name(), "my-sess-9z");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_names_an_autosaved_temp_session_by_its_folder() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-autosaved");
+        let mut session = dirty_unsaved_session();
+        session.set_save_session(Some(true));
+
+        let name = session
+            .exit(
+                &sessions_dir,
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap()
+            .unwrap();
+
+        let stem = name.strip_prefix(AUTONAME_LABEL_PREFIX).unwrap();
+        assert!(
+            sessions_dir
+                .join(AUTONAME_PLACEHOLDER)
+                .join(format!("{stem}.yaml"))
+                .is_file()
+        );
+        let again = session
+            .exit(
+                &sessions_dir,
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+        assert_eq!(again, Some(name));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_without_a_file_on_disk_names_nothing() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-no-file");
+        let mut session = Session::default();
+        session.set_save_session(Some(false));
+        session.mark_dirty();
+
+        let name = session
+            .exit(
+                &sessions_dir,
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+
+        assert_eq!(name, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session saved before, with changes since that `save_session:
+    /// false` keeps off disk, names nothing on exit: its file is not what
+    /// the exit leaves behind.
+    #[test]
+    #[serial]
+    fn exit_with_unsaved_changes_under_save_session_false_names_nothing() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-unsaved-false");
+        let mut session = dirty_unsaved_session();
+        session.set_save_session(Some(true));
+        let saved = session
+            .exit(
+                &sessions_dir,
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+        assert!(saved.is_some());
+        session.set_save_session(Some(false));
+        session.mark_dirty();
+
+        let name = session
+            .exit(
+                &sessions_dir,
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+
+        assert_eq!(name, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_cancelled_at_the_name_is_an_error() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-cancelled");
+        let mut session = dirty_unsaved_session();
+        let prompter =
+            ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true), PromptAnswer::Cancelled]);
+
+        let err = session
+            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "Operation was canceled by the user");
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3735,6 +4771,40 @@ last_run:
             session.dirty(),
             "carried-in todo state must mark the session dirty, or a create-then-exit skips the only save of it"
         );
+    }
+
+    /// The prompt additions are layered on per request, so a new session
+    /// must store the plain role prompt or its first request carries them
+    /// twice.
+    #[test]
+    #[serial]
+    fn a_new_session_sends_the_prompt_additions_once() {
+        let _guard = crate::testing::TestConfigDirGuard::new("session-additions");
+        let app = Arc::new(AppConfig {
+            function_calling_support: true,
+            auto_continue: true,
+            inject_todo_instructions: true,
+            workspace_instructions: Some(false),
+            memory: Some(false),
+            ..AppConfig::default()
+        });
+        let mut ctx = RequestContext::new(
+            Arc::new(AppState {
+                config: app.clone(),
+                ..AppState::test_default()
+            }),
+            WorkingMode::Cmd,
+        );
+        let session = Session::new_from_ctx(&ctx, &app, "named").unwrap();
+        assert!(!session.role_prompt.contains("## Task Tracking"));
+        ctx.session = Some(session);
+
+        let input = Input::from_str(&ctx, "hello", None).unwrap();
+        let messages = input.build_messages().unwrap();
+        let system = messages[0].content.to_text();
+
+        assert!(messages[0].role.is_system());
+        assert_eq!(system.matches("## Task Tracking").count(), 1, "{system}");
     }
 
     #[test]

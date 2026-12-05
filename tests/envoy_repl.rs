@@ -100,6 +100,9 @@ impl Probe {
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_coyote"));
+        // These suites drive the line-editor REPL, not the full-screen UI a
+        // terminal gets by default.
+        cmd.arg("--repl");
         cmd.env("COYOTE_CONFIG_DIR", &self.config_dir)
             .env("HOME", &self.home_dir)
             .env("USERPROFILE", &self.home_dir)
@@ -634,8 +637,8 @@ fn repl_session_inside_the_envoy_is_refused_and_the_repl_stays_usable() {
 /// top level owns and the envoy does not, `skill__*`, must reappear), a
 /// second `.agent envoy` succeeds and lands on exactly one envoy temp dir
 /// (the per-process dir is fixed at registration time and re-entry must not
-/// mint another), repeating `.agent envoy` while already inside is accepted,
-/// and `.exit` still removes the dir.
+/// mint another), repeating `.agent envoy` while already inside is refused like
+/// any second `.agent` and mints no dir either, and `.exit` still removes the dir.
 #[test]
 fn repl_leaving_the_envoy_restores_the_top_level_tools_and_reentry_is_idempotent() {
     let probe = Probe::new("round-trip");
@@ -709,10 +712,14 @@ fn repl_leaving_the_envoy_restores_the_top_level_tools_and_reentry_is_idempotent
     session
         .send(".agent envoy\r")
         .expect("repeat .agent envoy while already inside");
-    let repeat_output = strip_escapes(&wait_for(&mut session, ENVOY_PROMPT));
+    // Waiting for the refusal itself, not just a prompt: the prompt repaints as the
+    // line is typed, and a line sent while the command still runs is taken as
+    // type-ahead rather than a command.
+    let repeat_output = strip_escapes(&wait_for(&mut session, "Already in an agent"));
+    wait_for(&mut session, ENVOY_PROMPT);
     assert!(
-        !repeat_output.contains("reserved") && !repeat_output.contains("Error"),
-        ".agent envoy while already in the envoy was refused: {repeat_output:?}"
+        !repeat_output.contains("reserved"),
+        ".agent envoy while already in the envoy was refused as reserved: {repeat_output:?}"
     );
     let repeat_dirs = probe.envoy_temp_dirs();
     assert_eq!(

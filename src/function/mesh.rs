@@ -2754,7 +2754,10 @@ mod naming_tests {
 mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, WorkingMode, mesh_tools_available};
-    use crate::function::{ToolCall, ToolResult, drain_live_notifications, merge_system_channel};
+    use crate::function::{
+        ToolCall, ToolResult, drain_live_notification_values, drain_live_notifications,
+        merge_system_channel,
+    };
     use crate::mesh::card::{CardRepo, CardState, CardTodo};
     use crate::mesh::hex_lower;
     use crate::mesh::message::{
@@ -2960,7 +2963,7 @@ mod tests {
                     .record_envoy_escalated(peer_message(PeerKind::Ask, "q1", None), "q1");
 
                 merge_slot_notes(&ctx);
-                let notes = drain_live_notifications(&ctx);
+                let notes = drain_live_notification_values(&ctx);
 
                 assert_eq!(notes.len(), 1, "{notes:?}");
                 assert_eq!(
@@ -3004,7 +3007,7 @@ mod tests {
 
     fn last_result_after_a_tool_batch(ctx: &RequestContext) -> ToolResult {
         merge_slot_notes(ctx);
-        let notes = drain_live_notifications(ctx);
+        let notes = drain_live_notification_values(ctx);
         let mut last = ToolResult::new(
             ToolCall::new("fs_ls".into(), json!({}), Some("call-1".into())),
             json!({"status": "ok"}),
@@ -6201,7 +6204,7 @@ mod tests {
             .deliver_peer(peer_message(PeerKind::Bulletin, "b1", None));
 
         merge_slot_notes(&ctx);
-        let notes = drain_live_notifications(&ctx);
+        let notes = drain_live_notification_values(&ctx);
 
         let events: Vec<&str> = notes
             .iter()
@@ -6233,7 +6236,7 @@ mod tests {
         );
         let left = ctx.app.mesh.take_model_notes();
         assert_eq!(left.len(), 1, "the note waits in the slot");
-        assert_eq!(left[0].event, "peer_message");
+        assert_eq!(left[0].event(), "peer_message");
 
         ctx.declared_function_names
             .insert(format!("{MESH_FUNCTION_PREFIX}check_inbox"));
@@ -10729,8 +10732,13 @@ mod tests {
                     .and_then(|(_, description)| description.clone())
                     .unwrap_or_else(|| panic!("no row for {value}: {rows:?}"))
             };
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             // Whole seconds, so the wire's f64 round-trips exactly.
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -10979,10 +10987,14 @@ mod tests {
             let who = format!("{} / {d8}", short(&live.stub.identity_hex()));
             let fetch = format!("{MESH_FUNCTION_PREFIX}fetch");
             let fetch_values = |ctx: &RequestContext| -> Vec<String> {
-                ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "")
-                    .into_iter()
-                    .map(|(value, _)| value)
-                    .collect()
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
             };
             let served = Arc::new(ClosableFetch {
                 closed: std::sync::atomic::AtomicBool::new(false),
@@ -11168,8 +11180,13 @@ mod tests {
             let who = format!("{} / {d8}", short(&live.stub.identity_hex()));
             let fetch = format!("{MESH_FUNCTION_PREFIX}fetch");
             let access = format!("{MESH_FUNCTION_PREFIX}request_access");
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             let values = |rows: Vec<(String, Option<String>)>| -> Vec<String> {
                 rows.into_iter().map(|(value, _)| value).collect()
             };
@@ -11287,8 +11304,13 @@ mod tests {
             let fetch = format!("{MESH_FUNCTION_PREFIX}fetch");
             let access = format!("{MESH_FUNCTION_PREFIX}request_access");
             let collect = format!("{MESH_FUNCTION_PREFIX}collect");
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                 rows.iter().map(|(value, _)| value.clone()).collect()
             };
@@ -11484,8 +11506,13 @@ mod tests {
             let access = format!("{MESH_FUNCTION_PREFIX}request_access");
             let collect = format!("{MESH_FUNCTION_PREFIX}collect");
             let check_inbox = format!("{MESH_FUNCTION_PREFIX}check_inbox");
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                 rows.iter().map(|(value, _)| value.clone()).collect()
             };

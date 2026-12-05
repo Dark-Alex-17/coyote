@@ -1,0 +1,9 @@
+{
+  "replies": [
+    {
+      "match": "Hello",
+      "pace_ms": 20,
+      "text": "Hello from demo-large. What are we working on today?"
+    }
+  ]
+}

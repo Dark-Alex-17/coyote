@@ -9432,10 +9432,10 @@ mod tests {
             .iter()
             .map(|note| {
                 (
-                    note.event,
-                    note.id.as_str(),
-                    note.next_action.as_str(),
-                    note.count,
+                    note.event(),
+                    note.id().unwrap(),
+                    note.next_action(),
+                    note.count(),
                 )
             })
             .collect();
@@ -9453,7 +9453,7 @@ mod tests {
         assert!(
             notes
                 .iter()
-                .all(|note| note.tool_or_agent == "mesh" && note.status == "success")
+                .all(|note| note.tool_or_agent() == "mesh" && note.status() == "success")
         );
         assert!(slot.take_model_notes().is_empty());
 
@@ -9543,7 +9543,7 @@ mod tests {
         );
         assert_eq!(peer_of(&envelopes[2]).kind, PeerKind::Message);
         let notes = slot.take_model_notes();
-        let events: Vec<&str> = notes.iter().map(|note| note.event).collect();
+        let events: Vec<&str> = notes.iter().map(|note| note.event()).collect();
         assert_eq!(events, ["peer_bulletin", "peer_reply", "peer_message"]);
         let pushed = idle.pushed.lock();
         assert_eq!(pushed.len(), 3);
@@ -9739,7 +9739,7 @@ mod tests {
         assert!(slot.correlations().take_answer("q-1").is_none());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(peer_ids(&envelopes), ["n-1"]);
-        assert_eq!(slot.take_model_notes()[0].event, "peer_message");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_message");
 
         slot.deliver_peer(peer_message(PeerKind::Reply, "r-1", Some("q-1")));
 
@@ -9764,7 +9764,7 @@ mod tests {
         assert!(envoy.job_ids().is_empty());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(peer_ids(&envelopes), ["a-1"]);
-        assert_eq!(slot.take_model_notes()[0].event, "peer_ask");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_ask");
     }
 
     #[test]
@@ -10073,8 +10073,8 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["a-1"]);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_ask");
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].event(), "peer_ask");
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
         let pushed = idle.pushed.lock();
         assert_eq!(pushed.len(), 2, "the summary line and one busy line");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -11249,12 +11249,12 @@ mod tests {
 
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         assert_eq!(
-            notes[0].id,
+            notes[0].id().unwrap(),
             format!("peer:{}", &hex_lower(&PEER_INSTANCE)[..8])
         );
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
 
         let pushed = idle.pushed.lock();
         assert_eq!(pushed.len(), 1);
@@ -11561,8 +11561,8 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["m-1"]);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].event(), "peer_message");
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
         let pushed = idle.pushed.lock();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -11614,13 +11614,13 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["a-1"]);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_ask");
+        assert_eq!(notes[0].event(), "peer_ask");
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer a-1"),
+            notes[0].next_action().contains(".mesh envoy answer a-1"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
-        assert!(!notes[0].next_action.contains("check_inbox"));
+        assert!(!notes[0].next_action().contains("check_inbox"));
         let pushed = idle.pushed.lock();
         assert_eq!(pushed.len(), 1);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -11973,9 +11973,9 @@ mod tests {
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer"),
+            notes[0].next_action().contains(".mesh envoy answer"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
         assert!(slot.stop().await.unwrap());
         assert!(
@@ -12054,7 +12054,7 @@ mod tests {
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(
-            notes[0].next_action,
+            notes[0].next_action(),
             "the human declined via `.mesh envoy dismiss`; nothing to do"
         );
         let idle_lines: Vec<String> = idle
@@ -13080,13 +13080,13 @@ mod tests {
         assert_eq!(reply.destination, hex_lower(&PEER_INSTANCE));
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
-        assert_eq!(notes[0].id, format!("peer:{dest8}"));
+        assert_eq!(notes[0].id().unwrap(), format!("peer:{dest8}"));
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer"),
+            notes[0].next_action().contains(".mesh envoy answer"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
         let pushed = idle.pushed.lock();
         assert_eq!(pushed.len(), 1);
@@ -13139,7 +13139,7 @@ mod tests {
         assert_eq!(delivered.message_id, "r-1");
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_logged(
             &debug_snapshot(),
@@ -13193,7 +13193,7 @@ mod tests {
         assert!(slot.correlations().take_answer("q-1").is_none());
         let notes = slot.take_model_notes();
         assert!(
-            notes.iter().all(|note| note.event == "peer_message"),
+            notes.iter().all(|note| note.event() == "peer_message"),
             "{notes:#?}"
         );
     }
@@ -13209,7 +13209,7 @@ mod tests {
         let delivered = peer_payload(&envelopes[0]);
         assert_eq!(delivered.kind, PeerKind::Reply);
         assert_eq!(delivered.in_reply_to.as_deref(), Some("q-1"));
-        assert_eq!(slot.take_model_notes()[0].event, "peer_reply");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_reply");
     }
 
     #[test]
@@ -13237,8 +13237,8 @@ mod tests {
         );
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        assert_eq!(notes[0].event, "peer_reply");
-        assert_eq!(notes[0].next_action, CHECK_INBOX_NEXT_ACTION);
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
     }
 
     #[test]
@@ -13263,9 +13263,9 @@ mod tests {
         assert_eq!(open.record.state, PendingState::Escalated);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        assert_eq!(notes[0].event, "peer_escalated");
-        assert_eq!(notes[0].id, "m-1");
-        assert_eq!(notes[0].next_action, CHECK_INBOX_NEXT_ACTION);
+        assert_eq!(notes[0].event(), "peer_escalated");
+        assert_eq!(notes[0].id().unwrap(), "m-1");
+        assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
     }
 
     #[test]
@@ -13529,7 +13529,7 @@ mod tests {
         no_in_reply_to(&sink);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        assert_eq!(notes[0].event, "peer_bulletin");
+        assert_eq!(notes[0].event(), "peer_bulletin");
 
         let (_, invalid) = naming(Value::from("q link"));
         assert!(matches!(
@@ -13635,7 +13635,7 @@ mod tests {
         assert_eq!(filed[0].thread, None);
         assert!(still_open("q-stored"), "a stored bulletin answers nothing");
         no_in_reply_to(&sink);
-        assert_eq!(slot.take_model_notes()[0].event, "peer_bulletin");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_bulletin");
 
         let (_, malformed) = stored_naming(Value::from("q stored"));
         routing.deliver(malformed);
@@ -13690,9 +13690,9 @@ mod tests {
 
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_escalated");
-        assert_eq!(notes[0].id, "q-1");
-        assert_eq!(notes[0].next_action, CHECK_INBOX_NEXT_ACTION);
+        assert_eq!(notes[0].event(), "peer_escalated");
+        assert_eq!(notes[0].id().unwrap(), "q-1");
+        assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
         let pushed = idle.pushed.lock();
         assert_eq!(pushed[0].source, Source::Reply);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -13737,7 +13737,7 @@ mod tests {
         assert_eq!(second.disposition, None);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         assert!(
             !store_file.exists(),
             "the second escalation is not recorded"
@@ -13851,9 +13851,9 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["r-1"]);
         let notes = slot_b.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_reply");
-        assert_eq!(notes[0].id, "q-1");
-        assert_eq!(notes[0].next_action, "mesh__collect --id q-1");
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].id().unwrap(), "q-1");
+        assert_eq!(notes[0].next_action(), "mesh__collect --id q-1");
         assert_eq!(
             notifier.0.lock().len(),
             1,
@@ -26837,7 +26837,7 @@ mod tests {
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
         assert_eq!(
-            notes[0].id,
+            notes[0].id().unwrap(),
             format!("peer:{}", &hex_lower(&PEER_INSTANCE)[..8])
         );
     }

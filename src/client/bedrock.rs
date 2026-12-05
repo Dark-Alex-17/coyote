@@ -222,9 +222,9 @@ async fn chat_completions_streaming(
     // Converse sends the usage after `messageStop`, so a refusal is returned only once
     // the stream has ended and the billed tokens are on record. A stream that breaks
     // after the refusal still ends on the refusal, the answer the model gave.
-    let mut refused = false;
-    let streamed = read_event_stream(res, handler, &mut refused).await;
-    if !refused {
+    let mut state = BedrockStreamState::default();
+    let streamed = read_event_stream(res, handler, &mut state).await;
+    if !state.refused {
         return streamed;
     }
     if handler.has_received_visible_output() {
@@ -237,15 +237,8 @@ async fn chat_completions_streaming(
 async fn read_event_stream(
     res: reqwest::Response,
     handler: &mut SseHandler,
-    refused: &mut bool,
+    state: &mut BedrockStreamState,
 ) -> Result<()> {
-    let mut function_name = String::new();
-    let mut function_arguments = String::new();
-    let mut function_id = String::new();
-    let mut reasoning_state = 0;
-    let mut thinking_text = String::new();
-    let mut thinking_signature = String::new();
-
     let mut stream = res.bytes_stream();
     let mut buffer = BytesMut::new();
     let mut decoder = MessageFrameDecoder::new();
@@ -260,89 +253,7 @@ async fn read_event_stream(
                 ("event", _) => {
                     let data: Value = serde_json::from_slice(message.payload())?;
                     debug!("stream-data: {smithy_type} {data}");
-                    match smithy_type {
-                        "contentBlockStart" => {
-                            if let Some(tool_use) = data["start"]["toolUse"].as_object()
-                                && let (Some(id), Some(name)) = (
-                                    json_str_from_map(tool_use, "toolUseId"),
-                                    json_str_from_map(tool_use, "name"),
-                                )
-                            {
-                                if !function_name.is_empty() {
-                                    if function_arguments.is_empty() {
-                                        function_arguments = String::from("{}");
-                                    }
-                                    let arguments: Value =
-                                        function_arguments.parse().with_context(|| {
-                                            format!("Tool call '{function_name}' has non-JSON arguments '{function_arguments}'")
-                                        })?;
-                                    handler.tool_call(ToolCall::new(
-                                        function_name.clone(),
-                                        arguments,
-                                        Some(function_id.clone()),
-                                    ))?;
-                                }
-                                function_arguments.clear();
-                                function_name = name.into();
-                                function_id = id.into();
-                            }
-                        }
-                        "contentBlockDelta" => {
-                            if let Some(text) = data["delta"]["text"].as_str() {
-                                handler.text(text)?;
-                            } else if let Some(text) =
-                                data["delta"]["reasoningContent"]["text"].as_str()
-                            {
-                                reasoning_state = 1;
-                                thinking_text.push_str(text);
-                            } else if let Some(signature) =
-                                data["delta"]["reasoningContent"]["signature"].as_str()
-                            {
-                                thinking_signature.push_str(signature);
-                            } else if let Some(redacted_data) =
-                                data["delta"]["reasoningContent"]["redactedContent"].as_str()
-                            {
-                                handler.thinking_block(ThinkingBlock::RedactedThinking {
-                                    data: redacted_data.to_string(),
-                                });
-                            } else if let Some(input) = data["delta"]["toolUse"]["input"].as_str() {
-                                function_arguments.push_str(input);
-                            }
-                        }
-                        "contentBlockStop" => {
-                            if reasoning_state == 1 {
-                                reasoning_state = 0;
-                                handler.thinking_block(ThinkingBlock::Thinking {
-                                    thinking: mem::take(&mut thinking_text),
-                                    signature: mem::take(&mut thinking_signature),
-                                });
-                            }
-                            if !function_name.is_empty() {
-                                if function_arguments.is_empty() {
-                                    function_arguments = String::from("{}");
-                                }
-                                let arguments: Value = function_arguments.parse().with_context(|| {
-                                    format!("Tool call '{function_name}' has non-JSON arguments '{function_arguments}'")
-                                })?;
-                                handler.tool_call(ToolCall::new(
-                                    mem::take(&mut function_name),
-                                    arguments,
-                                    Some(mem::take(&mut function_id)),
-                                ))?;
-                                function_arguments.clear();
-                            }
-                        }
-                        "metadata" => {
-                            if let Some(usage) = bedrock_parse_usage(&data["usage"]) {
-                                debug!("token-usage: {usage:?}");
-                                handler.usage(usage);
-                            }
-                        }
-                        "messageStop" if is_refusal_stop(&data["stopReason"]) => {
-                            *refused = true;
-                        }
-                        _ => {}
-                    }
+                    bedrock_handle_stream_event(smithy_type, &data, state, handler)?;
                 }
                 ("exception", _) => {
                     let payload = base64_decode(message.payload())?;
@@ -357,6 +268,119 @@ async fn read_event_stream(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// What a Converse stream carries between events: the tool call and the
+/// thinking block being assembled from their deltas, and whether the model
+/// stopped on a refusal.
+#[derive(Default)]
+struct BedrockStreamState {
+    function_name: String,
+    function_arguments: String,
+    function_id: String,
+    reasoning_open: bool,
+    thinking_text: String,
+    thinking_signature: String,
+    refused: bool,
+}
+
+impl BedrockStreamState {
+    fn parse_arguments(&mut self) -> Result<Value> {
+        if self.function_arguments.is_empty() {
+            self.function_arguments = String::from("{}");
+        }
+        self.function_arguments.parse().with_context(|| {
+            format!(
+                "Tool call '{}' has non-JSON arguments '{}'",
+                self.function_name, self.function_arguments
+            )
+        })
+    }
+}
+
+/// Reasoning only ever arrives through `contentBlockDelta`: a Converse
+/// `contentBlockStart` carries nothing but `toolUse`, so the thinking phase
+/// opens at the first reasoning delta.
+fn bedrock_handle_stream_event(
+    smithy_type: &str,
+    data: &Value,
+    state: &mut BedrockStreamState,
+    handler: &mut SseHandler,
+) -> Result<()> {
+    match smithy_type {
+        "contentBlockStart" => {
+            if let Some(tool_use) = data["start"]["toolUse"].as_object()
+                && let (Some(id), Some(name)) = (
+                    json_str_from_map(tool_use, "toolUseId"),
+                    json_str_from_map(tool_use, "name"),
+                )
+            {
+                if !state.function_name.is_empty() {
+                    let arguments = state.parse_arguments()?;
+                    handler.tool_call(ToolCall::new(
+                        state.function_name.clone(),
+                        arguments,
+                        Some(state.function_id.clone()),
+                    ))?;
+                }
+                state.function_arguments.clear();
+                state.function_name = name.into();
+                state.function_id = id.into();
+            }
+        }
+        "contentBlockDelta" => {
+            if let Some(text) = data["delta"]["text"].as_str() {
+                handler.text(text)?;
+            } else if let Some(text) = data["delta"]["reasoningContent"]["text"].as_str() {
+                if !state.reasoning_open {
+                    handler.thinking_started();
+                }
+                state.reasoning_open = true;
+                state.thinking_text.push_str(text);
+            } else if let Some(signature) = data["delta"]["reasoningContent"]["signature"].as_str()
+            {
+                state.thinking_signature.push_str(signature);
+            } else if let Some(redacted_data) =
+                data["delta"]["reasoningContent"]["redactedContent"].as_str()
+            {
+                handler.thinking_block(ThinkingBlock::RedactedThinking {
+                    data: redacted_data.to_string(),
+                });
+            } else if let Some(input) = data["delta"]["toolUse"]["input"].as_str() {
+                state.function_arguments.push_str(input);
+            }
+        }
+        "contentBlockStop" => {
+            if state.reasoning_open {
+                state.reasoning_open = false;
+                handler.thinking_block(ThinkingBlock::Thinking {
+                    thinking: mem::take(&mut state.thinking_text),
+                    signature: mem::take(&mut state.thinking_signature),
+                });
+            }
+            handler.thinking_stopped();
+            if !state.function_name.is_empty() {
+                let arguments = state.parse_arguments()?;
+                handler.tool_call(ToolCall::new(
+                    mem::take(&mut state.function_name),
+                    arguments,
+                    Some(mem::take(&mut state.function_id)),
+                ))?;
+                state.function_arguments.clear();
+            }
+        }
+        "metadata" => {
+            if let Some(usage) = bedrock_parse_usage(&data["usage"]) {
+                debug!("token-usage: {usage:?}");
+                handler.usage(usage);
+            }
+        }
+        "messageStop" if is_refusal_stop(&data["stopReason"]) => {
+            state.refused = true;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -729,14 +753,17 @@ fn bedrock_tool_result_content(output: &Value) -> Value {
 
 fn bedrock_tool_result_blocks(tool_result: &ToolResult) -> Vec<Value> {
     let mut blocks = vec![bedrock_tool_result_content(&tool_result.output)];
-    blocks.extend(tool_result.attachments.iter().map(|attachment| {
-        json!({
+    for (label, attachment) in tool_result.user_labeled_attachments() {
+        if let Some(label) = label {
+            blocks.push(json!({ "text": label }));
+        }
+        blocks.push(json!({
             "image": {
                 "format": attachment.mime_type.replace("image/", ""),
                 "source": { "bytes": attachment.data },
             }
-        })
-    }));
+        }));
+    }
     blocks
 }
 
@@ -1018,6 +1045,9 @@ mod tests {
             text: None,
             thinking: vec![],
             attachments: vec![],
+            user_messages: vec![],
+            user_images: vec![],
+            user_message_images: vec![],
         }
     }
 
@@ -1028,6 +1058,9 @@ mod tests {
             text: text.map(|t| t.to_string()),
             thinking: vec![],
             attachments: vec![],
+            user_messages: vec![],
+            user_images: vec![],
+            user_message_images: vec![],
         }
     }
 
@@ -1523,6 +1556,33 @@ mod tests {
         );
     }
 
+    /// A line the user sent mid-turn rides on the tool result that handed
+    /// it over, so its image is an image block of that toolResult, after
+    /// the tool's own and after a text block naming it as the user's. The
+    /// tool's own image keeps its unlabeled shape.
+    #[test]
+    fn test_bedrock_mid_turn_lines_image_is_a_block_of_its_tool_result() {
+        let mut result = jpeg_tool_result("tool_A");
+        result
+            .attachments
+            .push(image_attachment("image/png", "dXNlcg=="));
+        result.user_messages = vec!["see [Image #1]".into()];
+        result.user_images = vec!["/tmp/a".into()];
+        result.user_message_images = vec![vec!["/tmp/a".into()]];
+        let body = build_body_with(vec![result], "", false);
+
+        assert_eq!(
+            body["messages"][2]["content"][0]["toolResult"]["content"],
+            json!([
+                {"json": {"a": 1}},
+                {"image": {"format": "jpeg", "source": {"bytes": "aGVsbG8="}}},
+                {"text": "Image #1 from the user's message sent mid-turn"},
+                {"image": {"format": "png", "source": {"bytes": "dXNlcg=="}}}
+            ]),
+            "body: {body}"
+        );
+    }
+
     #[test]
     fn test_bedrock_tool_result_images_keep_order_and_format() {
         let result = tool_result(json!("done")).with_attachments(vec![
@@ -1561,6 +1621,9 @@ mod tests {
                 },
             ],
             attachments: vec![],
+            user_messages: vec![],
+            user_images: vec![],
+            user_message_images: vec![],
         }
     }
 
@@ -1604,6 +1667,9 @@ mod tests {
                 encrypted_content: Some("enc123".into()),
             }],
             attachments: vec![],
+            user_messages: vec![],
+            user_images: vec![],
+            user_message_images: vec![],
         };
 
         for sequence in [false, true] {
@@ -1659,6 +1725,93 @@ mod tests {
             &output.thinking[1],
             ThinkingBlock::RedactedThinking { data } if data == "b64data"
         ));
+    }
+
+    mod thinking_events {
+        use super::*;
+        use crate::client::stream::test_support::{
+            ThisThreadRecording, detached_pair, new_handler,
+        };
+        use crate::events::{Event, Origin};
+
+        fn feed(events: &[(&str, Value)]) -> (Vec<Event>, SseHandler) {
+            let recording = ThisThreadRecording::install();
+            let (mut handler, _rx) = new_handler();
+            let mut state = BedrockStreamState::default();
+            for (smithy_type, data) in events {
+                bedrock_handle_stream_event(smithy_type, data, &mut state, &mut handler).unwrap();
+            }
+            (recording.events(), handler)
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn the_first_reasoning_delta_opens_the_phase_once() {
+            let (events, _) = feed(&[
+                ("contentBlockStart", json!({ "contentBlockIndex": 0 })),
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "text": "let me" } } }),
+                ),
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "text": " think" } } }),
+                ),
+            ]);
+            assert_eq!(
+                events,
+                vec![Event::ThinkingStarted {
+                    origin: Origin::detached()
+                }]
+            );
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn a_block_stop_closes_the_phase_once() {
+            let (events, handler) = feed(&[
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "text": "hmm" } } }),
+                ),
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "signature": "sig" } } }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 0 })),
+                ("contentBlockDelta", json!({ "delta": { "text": "answer" } })),
+                ("contentBlockStop", json!({ "contentBlockIndex": 1 })),
+            ]);
+            assert_eq!(events, detached_pair());
+            let (text, _, thinking, _) = handler.take();
+            assert_eq!(text, "answer");
+            assert!(matches!(
+                &thinking[0],
+                ThinkingBlock::Thinking { thinking, signature }
+                    if thinking == "hmm" && signature == "sig"
+            ));
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn two_reasoning_blocks_publish_a_pair_each() {
+            let (events, _) = feed(&[
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "text": "first" } } }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 0 })),
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "text": "second" } } }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 1 })),
+            ]);
+            assert_eq!(
+                events,
+                [detached_pair(), detached_pair()].concat()
+            );
+        }
     }
 
     #[test]

@@ -300,6 +300,7 @@ pub fn no_session_block_text(agent_name: &str) -> String {
 mod tests {
     use super::super::GRAPH_SCHEMA_VERSION;
     use super::super::types::NodeType;
+    use super::super::validator::{GraphValidator, ValidationError};
     use super::*;
     use crate::testing::TestConfigDirGuard;
     use indoc::formatdoc;
@@ -340,6 +341,143 @@ mod tests {
             graph.nodes.get("node1").unwrap().next_target(),
             Some("node2")
         );
+    }
+
+    fn llm_node_graph(extra_key: &str) -> String {
+        formatdoc! {r#"
+            name: llm_graph
+            version: "1.0"
+            start: think
+            nodes:
+              think:
+                type: llm
+                prompt: Review the plan
+                tools: []
+                {extra_key}
+                next: done
+              done:
+                type: end
+            "#}
+    }
+
+    fn llm_can_spawn_agents(graph: &Graph) -> Option<bool> {
+        match &graph.nodes.get("think").unwrap().node_type {
+            NodeType::Llm(llm) => llm.can_spawn_agents,
+            _ => panic!("expected an llm node"),
+        }
+    }
+
+    #[test]
+    fn parses_llm_node_can_spawn_agents() {
+        let graph = parser()
+            .load_from_string(&llm_node_graph("can_spawn_agents: false"))
+            .unwrap();
+        assert_eq!(llm_can_spawn_agents(&graph), Some(false));
+
+        let graph = parser()
+            .load_from_string(&llm_node_graph("skills_enabled: true"))
+            .unwrap();
+        assert_eq!(llm_can_spawn_agents(&graph), None);
+    }
+
+    #[test]
+    fn rejects_non_bool_llm_node_can_spawn_agents() {
+        assert!(
+            parser()
+                .load_from_string(&llm_node_graph("can_spawn_agents: \"no\""))
+                .is_err()
+        );
+    }
+
+    fn unknown_key_warnings(graph: &Graph) -> Vec<ValidationError> {
+        let result = GraphValidator::new(env::current_dir().unwrap())
+            .with_skill_exists(|_: &str| true)
+            .validate(graph);
+        assert!(result.is_valid(), "{:?}", result.errors);
+        result
+            .warnings
+            .into_iter()
+            .filter(|w| w.message.contains("unknown key"))
+            .collect()
+    }
+
+    #[test]
+    fn misspelled_llm_node_key_loads_and_warns_with_a_suggestion() {
+        let graph = parser()
+            .load_from_string(&llm_node_graph("can_spawn_agent: false"))
+            .unwrap();
+        assert_eq!(llm_can_spawn_agents(&graph), None);
+
+        let warnings = unknown_key_warnings(&graph);
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].node_id.as_deref(), Some("think"));
+        assert_eq!(
+            warnings[0].message,
+            "llm node has unknown key 'can_spawn_agent' (ignored); did you mean 'can_spawn_agents'?"
+        );
+    }
+
+    #[test]
+    fn far_off_llm_node_key_warns_without_a_suggestion() {
+        let graph = parser()
+            .load_from_string(&llm_node_graph("colour: blue"))
+            .unwrap();
+
+        let warnings = unknown_key_warnings(&graph);
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].node_id.as_deref(), Some("think"));
+        assert_eq!(
+            warnings[0].message,
+            "llm node has unknown key 'colour' (ignored)"
+        );
+    }
+
+    #[test]
+    fn llm_node_using_every_valid_key_does_not_warn() {
+        let yaml = formatdoc! {r#"
+            name: llm_graph
+            version: "1.0"
+            start: think
+            nodes:
+              think:
+                id: think
+                description: Think it over
+                type: llm
+                prompt: Review the plan
+                instructions: Be brief
+                tools: [fs_read]
+                mcp_tools:
+                  github: [all]
+                model: openai:gpt-4o
+                temperature: 0.2
+                top_p: 0.9
+                reasoning_effort: low
+                fallback: done
+                max_attempts: 2
+                max_iterations: 3
+                state_updates:
+                  review: "{{{{output}}}}"
+                output_schema:
+                  type: object
+                timeout: 30
+                skills_enabled: true
+                enabled_skills: [notes]
+                inject_skill_instructions: true
+                skill_instructions: Use skills
+                can_spawn_agents: false
+                next: done
+              done:
+                type: end
+            "#};
+        let graph = parser().load_from_string(&yaml).unwrap();
+
+        let NodeType::Llm(llm) = &graph.nodes.get("think").unwrap().node_type else {
+            panic!("expected an llm node");
+        };
+        assert!(llm.unknown_keys.is_empty(), "{:?}", llm.unknown_keys);
+        assert!(unknown_key_warnings(&graph).is_empty());
     }
 
     #[test]

@@ -3829,7 +3829,7 @@ impl ModelNotes {
         if state.notes.len() >= MESH_NOTIFICATION_QUEUE_CAPACITY
             && let Some(oldest) = state.notes.pop_front()
         {
-            state.dropped += oldest.count;
+            state.dropped += oldest.count();
         }
         state.notes.push_back(note);
     }
@@ -5386,12 +5386,12 @@ mod tests {
 
         let taken = notes.take();
         assert_eq!(taken.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 1);
-        assert_eq!(taken[0].id, "m2");
+        assert_eq!(taken[0].id().unwrap(), "m2");
         let summary = taken.last().unwrap();
-        assert_eq!(summary.event, MESH_EVENTS_DROPPED_EVENT);
-        assert_eq!(summary.tool_or_agent, "mesh-slot");
+        assert_eq!(summary.event(), MESH_EVENTS_DROPPED_EVENT);
+        assert_eq!(summary.tool_or_agent(), "mesh-slot");
         assert_eq!(
-            summary.next_action,
+            summary.next_action(),
             "2 older mesh events were dropped before this tool batch"
         );
         assert!(notes.take().is_empty(), "the count resets on take");
@@ -5421,13 +5421,13 @@ mod tests {
         let taken = notes.take();
         let summary: Vec<(&str, usize)> = taken
             .iter()
-            .map(|note| (note.tool_or_agent.as_str(), note.count))
+            .map(|note| (note.tool_or_agent(), note.count()))
             .collect();
         assert_eq!(summary, [("mesh", flood), ("mesh-slot", 1)], "{taken:?}");
         assert!(
             taken
                 .iter()
-                .all(|note| note.event != MESH_EVENTS_DROPPED_EVENT),
+                .all(|note| note.event() != MESH_EVENTS_DROPPED_EVENT),
             "nothing was dropped: {taken:?}"
         );
         assert!(notes.take().is_empty());
@@ -5457,11 +5457,11 @@ mod tests {
 
         let taken = notes.take();
         assert_eq!(taken.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 1);
-        assert_eq!(taken[0].id, "m1", "the folded m0 is gone");
+        assert_eq!(taken[0].id().unwrap(), "m1", "the folded m0 is gone");
         let summary = taken.last().unwrap();
-        assert_eq!(summary.event, MESH_EVENTS_DROPPED_EVENT);
+        assert_eq!(summary.event(), MESH_EVENTS_DROPPED_EVENT);
         assert_eq!(
-            summary.next_action,
+            summary.next_action(),
             "3 older mesh events were dropped before this tool batch"
         );
     }

@@ -1,0 +1,18 @@
+{
+  "replies": [
+    {
+      "match": "next release",
+      "tool_calls": [
+        {
+          "name": "publish_release",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "match_tool": "published",
+      "pace_ms": 25,
+      "text": "Done: **1.4.0** is out on the beta channel."
+    }
+  ]
+}

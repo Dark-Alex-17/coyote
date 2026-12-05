@@ -1235,7 +1235,7 @@ fn the_mesh_page_names_the_broadcast_outcomes_the_tool_returns() {
 fn the_mesh_page_describes_the_count_on_a_folded_notification() {
     let to_value = method_body("src/supervisor/notification.rs", "to_value");
     assert!(
-        to_value.contains("if self.count > 1") && to_value.contains("value[\"count\"]"),
+        to_value.contains("if *count > 1") && to_value.contains("value[\"count\"]"),
         "to_value does not name count above one: {to_value}"
     );
     let Some(wiki) = wiki_dir() else { return };
