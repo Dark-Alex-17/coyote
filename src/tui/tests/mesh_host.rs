@@ -5,6 +5,7 @@ use crate::config::{Role, publish_mesh_snapshot};
 use crate::hooks::{HookDef, HooksMap, test_sink};
 use crate::mesh::snapshot::TurnState;
 use crate::mesh::test_support::snapshot_fixture;
+#[cfg(unix)]
 use crate::testing::write_fd1;
 use crate::tui::mesh_host::MeshHost;
 use crate::tui::mesh_log::MeshNoticeLog;
@@ -13,6 +14,22 @@ use std::time::Instant;
 
 const DIGEST_WAIT: Duration = Duration::from_secs(5);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Hands what a finished capture took from the harness back to the real stdout.
+#[cfg(unix)]
+fn pass_through(captured: &str) {
+    write_fd1(captured.as_bytes());
+}
+
+/// Hands what a finished capture took from the harness back to the real stdout.
+/// The std handle is restored once the guard finishes, so `io::stdout` reaches it.
+#[cfg(not(unix))]
+fn pass_through(captured: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(captured.as_bytes());
+    let _ = out.flush();
+}
 
 fn mesh_enabled_ctx() -> RequestContext {
     let mut ctx = chat_ctx();
@@ -190,7 +207,7 @@ fn shutdown_clears_the_slot_and_prints_nothing() {
         let guard = FdRedirect::begin(|_| {}).unwrap();
         mesh.shutdown(&ctx).await;
         let captured = guard.finish();
-        write_fd1(captured.as_bytes());
+        pass_through(&captured);
 
         assert!(!captured.contains("Error:"), "{captured}");
         assert!(!slot.notifier_installed());
@@ -281,7 +298,7 @@ fn a_refused_autostart_comes_back_as_a_notice() {
         let outer = FdRedirect::begin(|_| {}).unwrap();
         let (returned, notices) = mesh.autostart(ctx, tx).await.unwrap();
         let leaked = outer.finish();
-        write_fd1(leaked.as_bytes());
+        pass_through(&leaked);
 
         assert!(!leaked.contains("Mesh needs a session"), "{leaked}");
         assert!(!leaked.contains("Error:"), "{leaked}");
