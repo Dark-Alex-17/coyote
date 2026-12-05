@@ -3000,7 +3000,7 @@ fn message_send_failure(
 mod peer_side_refusal_tests {
     use super::verb_error_text::shown_as;
     use super::*;
-    use crate::mesh::request::{NoAnswer, RemoteRefusal};
+    use crate::mesh::decline::PeerDecline;
 
     const FETCH_FAILED: &str = "`.mesh files fetch` failed";
 
@@ -3232,7 +3232,7 @@ mod peer_side_refusal_tests {
     fn a_refused_or_unanswered_fetch_names_the_session_by_user_and_session() {
         let destination = "ab".repeat(16);
         let refused = quoted_fetch_failure(
-            FileFetchError::NotTrustedByPeer(RemoteRefusal::new(
+            FileFetchError::NotTrustedByPeer(PeerDecline::refused(
                 &destination,
                 None,
                 "cd".repeat(16),
@@ -3242,7 +3242,7 @@ mod peer_side_refusal_tests {
         .to_string();
         assert!(refused.contains("\"Ann / laptop\" (abababab)"), "{refused}");
         let unanswered = quoted_fetch_failure(
-            FileFetchError::NoAnswer(NoAnswer::new(&destination, "cd".repeat(16))),
+            FileFetchError::NoAnswer(PeerDecline::silent(&destination, "cd".repeat(16))),
             "Ann / laptop",
         )
         .to_string();
@@ -3252,8 +3252,8 @@ mod peer_side_refusal_tests {
         );
     }
 
-    fn refusal() -> RemoteRefusal {
-        RemoteRefusal::new(&"ab".repeat(16), Some(".session"), "cd".repeat(16))
+    fn refusal() -> PeerDecline {
+        PeerDecline::refused(&"ab".repeat(16), Some(".session"), "cd".repeat(16))
     }
 
     #[test]
@@ -3318,7 +3318,7 @@ mod peer_side_refusal_tests {
 
     #[test]
     fn silence_spells_the_remedy_and_this_node_hint_in_the_prefix() {
-        let no_answer = NoAnswer::new(&"ab".repeat(16), "cd".repeat(16));
+        let no_answer = PeerDecline::silent(&"ab".repeat(16), "cd".repeat(16));
         let err = AccessError::NoAnswer(no_answer.clone());
         let today = err.to_string();
         let named = today.replace("from abababab:", "from \"abababab\" (abababab):");
@@ -3366,7 +3366,7 @@ mod peer_side_refusal_tests {
     fn a_send_refusal_names_the_session_as_the_preview_did_under_the_slash_prefix() {
         let destination = "5d".repeat(16);
         let no_answer =
-            NoAnswer::new(&destination, "ab".repeat(16)).named(Some("01a53635 / 5d5d5d5d"));
+            PeerDecline::silent(&destination, "ab".repeat(16)).named(Some("01a53635 / 5d5d5d5d"));
         let slash = shown_as(
             quoted_send_failure(SendError::NoAnswer(no_answer).into(), "Alice / notes"),
             Some(FETCH_FAILED),
@@ -12249,6 +12249,7 @@ const OTHER_LABEL: &str = "this node";
                 .collect();
         for kept in [
             "request/error.rs",
+            "decline.rs",
             "fetch.rs",
             "message.rs",
             "card.rs",
@@ -15018,8 +15019,8 @@ fn render_broadcast(outcome: &BroadcastOutcome, who: impl Fn(&str) -> String) ->
 #[cfg(test)]
 mod session_hash_once_tests {
     use super::*;
+    use crate::mesh::decline::PeerDecline;
     use crate::mesh::message::{RecipientReport, SendOutcome};
-    use crate::mesh::request::{NoAnswer, RemoteRefusal};
 
     const DEST: &str = "5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b";
     const UNNAMED: &str = "ab12cd34 / 5e6f7a8b";
@@ -15102,13 +15103,13 @@ mod session_hash_once_tests {
         let outcome = BroadcastOutcome {
             id: "b1".repeat(16),
             recipients: vec![
-                row(RecipientOutcome::NotTrustedByPeer(RemoteRefusal::new(
+                row(RecipientOutcome::NotTrustedByPeer(PeerDecline::refused(
                     DEST,
                     Some(UNNAMED),
                     own.clone(),
                 ))),
                 row(RecipientOutcome::NoAnswer(
-                    NoAnswer::new(DEST, own.clone()).named(Some(UNNAMED)),
+                    PeerDecline::silent(DEST, own.clone()).named(Some(UNNAMED)),
                 )),
             ],
         };
@@ -15181,12 +15182,12 @@ mod broadcast_row_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::decline::PeerDecline;
     use crate::mesh::knocks::KNOCK_RECORD_VERSION;
     use crate::mesh::message::{RawPeerMessage, RecipientReport};
     use crate::mesh::pending::{
         CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION, PendingRecord,
     };
-    use crate::mesh::request::RemoteRefusal;
     use crate::mesh::test_support::{Compatibility, PropagationNode};
     use crate::source_scan;
     use rns_transport::destination::{DestinationName, SingleOutputDestination};
@@ -20844,7 +20845,7 @@ mod tests {
                 recipient(Some("Ed"), RecipientOutcome::Delivered),
                 recipient(
                     Some("Bea"),
-                    RecipientOutcome::NotTrustedByPeer(RemoteRefusal::new(
+                    RecipientOutcome::NotTrustedByPeer(PeerDecline::refused(
                         &"ab".repeat(16),
                         Some("Bea"),
                         "0a".repeat(16),
@@ -20887,13 +20888,12 @@ mod tests {
 
     mod broadcast_prefix_tests {
         use super::*;
-        use crate::mesh::request::NoAnswer;
 
         #[test]
         fn peer_names_and_their_owners_remedies_keep_their_dots_under_slash() {
             let own = "0a".repeat(16);
-            let refusal = RemoteRefusal::new(&"ab".repeat(16), Some(".info Bea"), own.clone());
-            let no_answer = NoAnswer::new(&"cd".repeat(16), own.clone());
+            let refusal = PeerDecline::refused(&"ab".repeat(16), Some(".info Bea"), own.clone());
+            let no_answer = PeerDecline::silent(&"cd".repeat(16), own.clone());
             let outcome = BroadcastOutcome {
                 id: "b1".repeat(16),
                 recipients: vec![

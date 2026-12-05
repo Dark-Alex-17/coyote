@@ -13,6 +13,7 @@
 //! model note or a log line.
 
 use crate::mesh::canonical_hash;
+use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::fetch::{
     FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
@@ -39,8 +40,7 @@ use crate::mesh::propagation_fetch::{Delivery, InboundMessage, InboundSink};
 use crate::mesh::protocol::describe_version;
 use crate::mesh::request::{
     ACCESS_PATH, AdmittedRequest, DEFAULT_LINK_TIMEOUT, DispatchError, Handler, NAME_HASH_LEN,
-    NoAnswer, OriginName, RefusalCode, RemoteRefusal, Reply, RequestError, RequestOptions,
-    refusal_remedy, request_remedy,
+    OriginName, RefusalCode, Reply, RequestError, RequestOptions, refusal_remedy, request_remedy,
 };
 use crate::mesh::shares::PeerRef;
 use crate::mesh::shares::{Mutation, ShareSet, WriteScope, quoted_share_write, refused_at_load};
@@ -453,7 +453,7 @@ pub(crate) enum AccessError {
     },
     /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
     /// instance. Nothing is stored; the remedy is on the peer's side.
-    NotTrustedByPeer(RemoteRefusal),
+    NotTrustedByPeer(PeerDecline),
     /// The peer let the request through but nothing there serves `/access`.
     NotServed(DispatchError),
     /// The peer answered with a status or a refusal reason this Coyote does not know.
@@ -472,7 +472,7 @@ pub(crate) enum AccessError {
     NoPropagationNode,
     /// The link came up but the peer did not answer, and no propagation node is known to
     /// hold the request, so nothing was queued.
-    NoAnswer(NoAnswer),
+    NoAnswer(PeerDecline),
     Propagation(PropagationError),
 }
 
@@ -760,7 +760,7 @@ impl MeshRuntime {
                         "Mesh access request {id} to {dest8} was refused: the peer has not trusted this instance"
                     );
                     return Err(AccessError::NotTrustedByPeer(
-                        self.remote_refusal(&dest_hex),
+                        self.decline(DeclineKind::Refused, &dest_hex),
                     ));
                 }
                 Err(RequestError::Refused(code @ RefusalCode::Throttled)) => {
@@ -799,7 +799,9 @@ impl MeshRuntime {
             .propagation_node_for(crate::mesh::propagation_nodes::NodePurpose::Posting)
             .await;
         let node = selected.map_err(|_| match unreachable {
-            Some(RequestError::Timeout { .. }) => AccessError::NoAnswer(self.no_answer(&dest_hex)),
+            Some(RequestError::Timeout { .. }) => {
+                AccessError::NoAnswer(self.decline(DeclineKind::Silent, &dest_hex))
+            }
             _ => AccessError::NoPropagationNode,
         })?;
         let node_hex = node.destination.address_hash.to_hex_string();
@@ -1894,7 +1896,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             err,
-            AccessError::NoAnswer(NoAnswer::new(&to, own.clone()).named(Some(&who)))
+            AccessError::NoAnswer(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
         );
         assert_eq!(
             err.to_string(),

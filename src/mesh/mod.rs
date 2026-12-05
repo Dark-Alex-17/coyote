@@ -9,6 +9,7 @@ pub(crate) mod card_cadence;
 pub(crate) mod card_refusals;
 #[cfg(test)]
 pub(crate) mod conformance;
+pub(crate) mod decline;
 pub(crate) mod envoy;
 pub(crate) mod envoy_sessions;
 pub(crate) mod events;
@@ -1789,18 +1790,17 @@ mod tests {
     /// the short hash still says which session it was.
     #[test]
     fn a_logged_named_refusal_or_no_answer_carries_no_user_or_session_name() {
-        use crate::mesh::message::SendError;
-        use crate::mesh::request::{NoAnswer, RemoteRefusal};
-
         use crate::mesh::access::AccessError;
         use crate::mesh::card::StatusError;
+        use crate::mesh::decline::PeerDecline;
         use crate::mesh::fetch::FetchError;
+        use crate::mesh::message::SendError;
 
         let peer = "ab".repeat(16);
         let own = "cd".repeat(16);
         let name = "Alice / laptop";
-        let refusal = RemoteRefusal::new(&peer, Some(name), own.clone());
-        let silence = NoAnswer::new(&peer, own.clone()).named(Some(name));
+        let refusal = PeerDecline::refused(&peer, Some(name), own.clone());
+        let silence = PeerDecline::silent(&peer, own.clone()).named(Some(name));
         let told_and_logged: Vec<(String, String)> = vec![
             {
                 let err = SendError::NotTrustedByPeer(refusal.clone());

@@ -16,6 +16,7 @@ use crate::mesh::card_cadence::{
     CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger, drive_card_cadence,
 };
 use crate::mesh::card_refusals::card_refusals_path;
+use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::envoy_sessions::{
     EnvoyMemoryError, EnvoyMemorySink, EnvoyRole, EnvoySessions, EnvoyTurn, Forgotten,
@@ -74,8 +75,8 @@ use crate::mesh::request::RequestHandler;
 use crate::mesh::request::{
     ACCESS_PATH, AllowObserver, Dispatcher, Envelope, FETCH_PATH, KNOCK_PATH, KNOWN_PATHS,
     LIST_PATH, LibraryHandler, MAX_FETCH_RESPONSE_BYTES, MAX_REQUEST_PAYLOAD_BYTES, MESSAGE_PATH,
-    NoAnswer, OriginName, PathHash, RefusalCode, RemoteRefusal, RequestError, RequestOptions,
-    STATUS_PATH, redact_hashes, request as link_request, short,
+    OriginName, PathHash, RefusalCode, RequestError, RequestOptions, STATUS_PATH, redact_hashes,
+    request as link_request, short,
 };
 use crate::mesh::routes::{Affected, LinkTry, RNSD_LAN, RouteBook, Routes};
 use crate::mesh::sent_threads::SentThreads;
@@ -1584,26 +1585,23 @@ impl MeshRuntime {
         names
     }
 
-    /// A peer's `NoAccess` as every request path reports it: the peer as `<user> /
-    /// <session>`, this node by its current destination. The sentence reaches tools'
-    /// results unfenced, so the peer is named by your aliases or its hashes, never by a
-    /// name it advertised.
-    pub(crate) fn remote_refusal(&self, destination: &str) -> RemoteRefusal {
+    /// A peer's `NoAccess`, or its silence after the link came up, as every request path
+    /// reports it: the peer as `<user> / <session>`, this node by its current
+    /// destination. The sentence reaches tools' results unfenced, so the peer is named by
+    /// your aliases or its hashes, never by a name it advertised.
+    pub(crate) fn decline(&self, kind: DeclineKind, destination: &str) -> PeerDecline {
         let who = self
             .owner_namer()
             .who(self.identity_at(destination).as_deref(), destination)
             .to_string();
-        RemoteRefusal::new(destination, Some(&who), self.current_destination_hash())
-    }
-
-    /// A peer's silence after the link came up, the peer and this node named as
-    /// `remote_refusal` names them.
-    pub(crate) fn no_answer(&self, destination: &str) -> NoAnswer {
-        let who = self
-            .owner_namer()
-            .who(self.identity_at(destination).as_deref(), destination)
-            .to_string();
-        NoAnswer::new(destination, self.current_destination_hash()).named(Some(&who))
+        match kind {
+            DeclineKind::Refused => {
+                PeerDecline::refused(destination, Some(&who), self.current_destination_hash())
+            }
+            DeclineKind::Silent => {
+                PeerDecline::silent(destination, self.current_destination_hash()).named(Some(&who))
+            }
+        }
     }
 
     pub(crate) fn cache_dir(&self) -> &Path {
@@ -20857,7 +20855,7 @@ mod tests {
             );
             let peer = "bb".repeat(16);
             let own = "aa".repeat(16);
-            let no_answer = NoAnswer::new(&peer, own);
+            let no_answer = PeerDecline::silent(&peer, own);
             let never_linked = RequestError::LinkActivationTimeout {
                 path: STATUS_PATH.to_string(),
                 after: Duration::from_secs(10),
@@ -23280,7 +23278,7 @@ mod tests {
             let shown = runtime.who_at(&destination).to_string();
             assert_eq!(shown, format!("{} / {}", advertised[0], advertised[1]));
 
-            let no_answer = runtime.no_answer(&destination);
+            let no_answer = runtime.decline(DeclineKind::Silent, &destination);
             for text in [no_answer.to_string(), no_answer.next_action()] {
                 for name in advertised {
                     assert!(!text.contains(name), "{name} reached the silence: {text}");
@@ -24559,7 +24557,7 @@ mod tests {
         let runtime = &started.runtime;
         let peer = "ab".repeat(16);
         let old_hash = runtime.destination_hash().await;
-        let before = runtime.remote_refusal(&peer).to_string();
+        let before = runtime.decline(DeclineKind::Refused, &peer).to_string();
         assert_eq!(before.matches(&old_hash).count(), 3, "{before}");
 
         runtime
@@ -24572,7 +24570,7 @@ mod tests {
         let new_hash = runtime.destination_hash().await;
         assert_ne!(new_hash, old_hash);
 
-        let refusal = runtime.remote_refusal(&peer);
+        let refusal = runtime.decline(DeclineKind::Refused, &peer);
         let sentence = refusal.to_string();
         assert!(
             !sentence.contains(&old_hash),

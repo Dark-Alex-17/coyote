@@ -1,9 +1,10 @@
 use crate::mesh::brief::{Digest, digest_objective_for};
+use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::message::Route;
 use crate::mesh::node::{MeshRuntime, MeshSlot};
 use crate::mesh::request::{
-    AdmittedRequest, DispatchError, Handler, NAME_HASH_LEN, NoAnswer, RemoteRefusal, Reply,
-    RequestError, RequestOptions, STATUS_PATH, request_remedy, short,
+    AdmittedRequest, DispatchError, Handler, NAME_HASH_LEN, Reply, RequestError, RequestOptions,
+    STATUS_PATH, request_remedy, short,
 };
 use crate::mesh::snapshot::{MeshSnapshot, TurnState};
 use crate::mesh::trust::{Decision, TrustStore};
@@ -617,9 +618,9 @@ pub(crate) enum StatusError {
     /// queues it.
     Transport(RequestError),
     /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this instance.
-    NotTrustedByPeer(RemoteRefusal),
+    NotTrustedByPeer(PeerDecline),
     /// The link came up but the peer did not answer in time.
-    NoAnswer(NoAnswer),
+    NoAnswer(PeerDecline),
     /// The peer let the request through but nothing there serves `/status`.
     NotServed(DispatchError),
     /// The reply is not a card: not a map, or a required key is missing or the wrong type.
@@ -725,11 +726,11 @@ impl MeshRuntime {
             .request(destination, STATUS_PATH, Value::Nil, options)
             .await
             .map_err(|err| match err {
-                err if err.is_access_refusal() => {
-                    StatusError::NotTrustedByPeer(self.remote_refusal(&destination_hex))
-                }
+                err if err.is_access_refusal() => StatusError::NotTrustedByPeer(
+                    self.decline(DeclineKind::Refused, &destination_hex),
+                ),
                 RequestError::Timeout { .. } => {
-                    StatusError::NoAnswer(self.no_answer(&destination_hex))
+                    StatusError::NoAnswer(self.decline(DeclineKind::Silent, &destination_hex))
                 }
                 err => StatusError::Transport(err),
             })
@@ -853,7 +854,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             err,
-            StatusError::NoAnswer(NoAnswer::new(&to, own.clone()).named(Some(&who)))
+            StatusError::NoAnswer(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
         );
         assert_eq!(
             err.to_string(),
@@ -2555,7 +2556,7 @@ mod tests {
     /// transport failure after the sentence that names which side has not trusted whom.
     #[test]
     fn status_error_from_a_peer_that_has_not_trusted_this_instance_is_live_only_too() {
-        let text = StatusError::NotTrustedByPeer(RemoteRefusal::new(
+        let text = StatusError::NotTrustedByPeer(PeerDecline::refused(
             &"b".repeat(32),
             Some("Bea"),
             "a".repeat(32),
@@ -2579,7 +2580,7 @@ mod tests {
     #[test]
     fn status_error_texts_are_distinct_per_cause() {
         let transport = StatusError::Transport(RequestError::NotRunning).to_string();
-        let refused = StatusError::NotTrustedByPeer(RemoteRefusal::new(
+        let refused = StatusError::NotTrustedByPeer(PeerDecline::refused(
             &"b".repeat(32),
             None,
             "a".repeat(32),
