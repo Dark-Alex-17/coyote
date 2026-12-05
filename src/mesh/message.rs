@@ -8768,20 +8768,46 @@ mod tests {
         .with_disposition(Disposition::Refused, Some(60))
     }
 
-    fn lxmf_custom_data_keys(message: &OutboundPeer) -> Vec<String> {
+    fn lxmf_custom_data(message: &OutboundPeer) -> Vec<(Value, Value)> {
         let stored = peer_lxmf_message(message, &OriginName([7u8; NAME_HASH_LEN]));
-        let Some(Value::Map(fields)) = stored.fields else {
+        let Some(Value::Map(mut fields)) = stored.fields else {
             unreachable!()
         };
-        let Some((_, Value::Map(data))) = fields
+        let Some(index) = fields
             .iter()
-            .find(|(key, _)| key.as_u64() == Some(u64::from(FIELD_CUSTOM_DATA)))
+            .position(|(key, _)| key.as_u64() == Some(u64::from(FIELD_CUSTOM_DATA)))
         else {
             unreachable!()
         };
-        data.iter()
+        let (_, Value::Map(data)) = fields.swap_remove(index) else {
+            unreachable!()
+        };
+        data
+    }
+
+    fn lxmf_custom_data_keys(message: &OutboundPeer) -> Vec<String> {
+        keys_of(&lxmf_custom_data(message))
+    }
+
+    fn link_entries(message: &OutboundPeer) -> Vec<(Value, Value)> {
+        let Value::Map(entries) = to_request_body(message, 1_700_000_000.5) else {
+            unreachable!()
+        };
+        entries
+    }
+
+    fn keys_of(entries: &[(Value, Value)]) -> Vec<String> {
+        entries
+            .iter()
             .map(|(k, _)| k.as_str().unwrap().to_string())
             .collect()
+    }
+
+    fn entry<'e>(entries: &'e [(Value, Value)], key: &str) -> Option<&'e Value> {
+        entries
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, value)| value)
     }
 
     #[test]
@@ -8840,6 +8866,118 @@ mod tests {
         assert_eq!(
             lxmf_custom_data_keys(&every_optional_key_ask()),
             ["kind", "id", "thread", "name_hash", "fields", "parts"]
+        );
+    }
+
+    #[test]
+    fn a_full_reply_carries_every_key_with_its_wire_type_on_both_routes() {
+        let message = every_optional_key_reply();
+        let fields = rmpv_from_json(message.fields.as_ref().unwrap());
+        let parts = encode_parts(&message.parts);
+        let kind = Value::from(PeerKind::Reply.wire_name());
+        let id = Value::from(message.id.as_str());
+        let disposition = Value::from(Disposition::Refused.wire_name());
+        let retry_after = Value::from(60u32);
+        assert!(matches!(&retry_after, Value::Integer(n) if n.as_u64() == Some(60)));
+
+        assert_eq!(
+            link_entries(&message),
+            vec![
+                (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
+                (Value::from("kind"), kind.clone()),
+                (Value::from("id"), id.clone()),
+                (Value::from("in_reply_to"), Value::from("q-1")),
+                (Value::from("thread"), Value::from("t-1")),
+                (Value::from("title"), Value::from("Re: question")),
+                (Value::from("content"), Value::from("the answer")),
+                (Value::from("fields"), fields.clone()),
+                (Value::from("disposition"), disposition.clone()),
+                (Value::from("retry_after"), retry_after.clone()),
+                (Value::from("parts"), parts.clone()),
+                (Value::from("ts"), Value::F64(1_700_000_000.5)),
+            ]
+        );
+        assert_eq!(
+            lxmf_custom_data(&message),
+            vec![
+                (Value::from("kind"), kind),
+                (Value::from("id"), id),
+                (Value::from("in_reply_to"), Value::from("q-1")),
+                (Value::from("thread"), Value::from("t-1")),
+                (
+                    Value::from("name_hash"),
+                    Value::Binary(vec![7u8; NAME_HASH_LEN])
+                ),
+                (Value::from("fields"), fields),
+                (Value::from("disposition"), disposition),
+                (Value::from("retry_after"), retry_after),
+                (Value::from("parts"), parts),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_reply_carrying_a_disposition_sends_neither_key_on_either_route() {
+        let message =
+            outbound(PeerKind::Message, "hi").with_disposition(Disposition::Answered, Some(30));
+
+        assert_eq!(
+            keys_of(&link_entries(&message)),
+            ["v", "kind", "id", "content", "ts"]
+        );
+        assert_eq!(lxmf_custom_data_keys(&message), ["kind", "id", "name_hash"]);
+    }
+
+    #[test]
+    fn a_reply_with_retry_after_but_no_disposition_sends_neither_key_on_either_route() {
+        let message = OutboundPeer {
+            retry_after: Some(30),
+            ..outbound(PeerKind::Reply, "hi")
+        };
+
+        assert_eq!(
+            keys_of(&link_entries(&message)),
+            ["v", "kind", "id", "content", "ts"]
+        );
+        assert_eq!(lxmf_custom_data_keys(&message), ["kind", "id", "name_hash"]);
+    }
+
+    /// The receiver drops `in_reply_to` on a bulletin; the sender still sends it.
+    #[test]
+    fn a_bulletin_keeps_in_reply_to_on_both_routes() {
+        let message = OutboundPeer::new(PeerKind::Bulletin, "hi", None, Some("q-1"), None).unwrap();
+
+        for entries in [link_entries(&message), lxmf_custom_data(&message)] {
+            assert_eq!(entry(&entries, "in_reply_to"), Some(&Value::from("q-1")));
+        }
+    }
+
+    #[test]
+    fn an_empty_fields_object_is_sent_as_an_empty_map_on_both_routes() {
+        let message = OutboundPeer::new(
+            PeerKind::Message,
+            "hi",
+            None,
+            None,
+            Some(serde_json::json!({})),
+        )
+        .unwrap();
+
+        for entries in [link_entries(&message), lxmf_custom_data(&message)] {
+            assert_eq!(entry(&entries, "fields"), Some(&Value::Map(Vec::new())));
+        }
+    }
+
+    #[test]
+    fn empty_content_is_still_sent_on_the_link() {
+        let message = OutboundPeer {
+            content: String::new(),
+            ..outbound(PeerKind::Message, "hi")
+        };
+
+        assert_eq!(
+            entry(&link_entries(&message), "content"),
+            Some(&Value::from(""))
         );
     }
 
