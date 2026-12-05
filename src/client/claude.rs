@@ -281,6 +281,10 @@ fn claude_handle_stream_data(
             "content_block_start" => {
                 if data["content_block"]["type"].as_str() == Some("thinking") {
                     handler.thinking_started();
+                    // A block whose thinking is omitted streams only its
+                    // signature, so the block opens here as well as at its
+                    // first reasoning delta.
+                    state.reasoning_open = true;
                 }
                 if let (Some("redacted_thinking"), Some(redacted_data)) = (
                     data["content_block"]["type"].as_str(),
@@ -312,12 +316,12 @@ fn claude_handle_stream_data(
                 if let Some(text) = data["delta"]["text"].as_str() {
                     handler.text(text)?;
                 } else if let Some(text) = data["delta"]["thinking"].as_str() {
-                    if !state.reasoning_open {
-                        handler.thinking_started();
-                    }
+                    handler.thinking_started();
                     state.reasoning_open = true;
                     state.thinking_text.push_str(text);
                 } else if let Some(signature) = data["delta"]["signature"].as_str() {
+                    handler.thinking_started();
+                    state.reasoning_open = true;
                     state.thinking_signature.push_str(signature);
                 } else if let (true, Some(partial_json)) = (
                     !state.function_name.is_empty(),
@@ -327,12 +331,13 @@ fn claude_handle_stream_data(
                 }
             }
             "content_block_stop" => {
-                if state.reasoning_open {
-                    state.reasoning_open = false;
-                    handler.thinking_block(ThinkingBlock::Thinking {
-                        thinking: mem::take(&mut state.thinking_text),
-                        signature: mem::take(&mut state.thinking_signature),
-                    });
+                if mem::take(&mut state.reasoning_open) {
+                    let thinking = mem::take(&mut state.thinking_text);
+                    let signature = mem::take(&mut state.thinking_signature);
+                    // An empty unsigned block has nothing the API would accept on replay.
+                    if !thinking.is_empty() || !signature.is_empty() {
+                        handler.thinking_block(ThinkingBlock::Thinking { thinking, signature });
+                    }
                 }
                 handler.thinking_stopped();
                 if !state.function_name.is_empty() {
@@ -753,10 +758,12 @@ pub fn claude_extract_chat_completions(data: &Value) -> Result<ChatCompletionsOu
         for item in list {
             match item["type"].as_str() {
                 Some("thinking") => {
-                    if let Some(v) = item["thinking"].as_str() {
+                    let text = item["thinking"].as_str().unwrap_or_default();
+                    let signature = item["signature"].as_str().unwrap_or_default();
+                    if !text.is_empty() || !signature.is_empty() {
                         thinking.push(ThinkingBlock::Thinking {
-                            thinking: v.to_string(),
-                            signature: item["signature"].as_str().unwrap_or_default().to_string(),
+                            thinking: text.to_string(),
+                            signature: signature.to_string(),
                         });
                     }
                 }
@@ -1602,6 +1609,66 @@ mod tests {
         assert_eq!(usage.cache_read_input_tokens, Some(200));
     }
 
+    fn assert_non_streamed_interleaved_thinking_is_kept_as(
+        first: Value,
+        second: Value,
+        expected: Value,
+    ) {
+        let data = json!({
+            "content": [
+                first,
+                { "type": "text", "text": "visible reply" },
+                second,
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "agent__collect",
+                    "input": { "id": "agent_x" }
+                }
+            ],
+            "stop_reason": "tool_use"
+        });
+
+        let output = claude_extract_chat_completions(&data).unwrap();
+
+        assert_eq!(output.text, "visible reply");
+        assert_eq!(output.tool_calls.len(), 1);
+        assert_eq!(output.tool_calls[0].name, "agent__collect");
+        assert_eq!(output.tool_calls[0].arguments, json!({ "id": "agent_x" }));
+        assert_eq!(json!(output.thinking), expected);
+    }
+
+    #[test]
+    fn a_non_streamed_interleaved_response_keeps_text_and_both_blocks() {
+        let first = json!({ "type": "thinking", "thinking": "hmm", "signature": "sig_a" });
+        let second = json!({ "type": "thinking", "thinking": "hmm", "signature": "sig_b" });
+        assert_non_streamed_interleaved_thinking_is_kept_as(
+            first.clone(),
+            second.clone(),
+            json!([first, second]),
+        );
+    }
+
+    #[test]
+    fn a_non_streamed_signature_only_interleaved_response_keeps_text_and_both_blocks() {
+        let first = json!({ "type": "thinking", "thinking": "", "signature": "sig_a" });
+        let second = json!({ "type": "thinking", "thinking": "", "signature": "sig_b" });
+        assert_non_streamed_interleaved_thinking_is_kept_as(
+            first.clone(),
+            second.clone(),
+            json!([first, second]),
+        );
+    }
+
+    #[test]
+    fn a_non_streamed_block_without_a_thinking_key_is_kept_and_an_empty_one_dropped() {
+        assert_non_streamed_interleaved_thinking_is_kept_as(
+            json!({ "type": "thinking", "signature": "sig_a" }),
+            json!({ "type": "thinking", "thinking": "", "signature": "" }),
+            json!([{ "type": "thinking", "thinking": "", "signature": "sig_a" }]),
+        );
+    }
+
     fn claude_config(name: &str, auth: Option<&str>, oauth: Option<OAuthConfig>) -> ClaudeConfig {
         ClaudeConfig {
             name: Some(name.into()),
@@ -2096,6 +2163,264 @@ mod tests {
                 json!({ "type": "content_block_stop", "index": 0 }),
             ]);
             assert!(events.is_empty());
+        }
+
+        #[test]
+        fn text_between_a_thinking_block_and_a_tool_use_reaches_the_stream() {
+            let (mut handler, mut rx) = new_handler();
+            let mut state = ClaudeStreamState::default();
+            let frames = [
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "thinking", "thinking": "" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "thinking_delta", "thinking": "hmm" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "signature_delta", "signature": "sig" }
+                }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": { "type": "text", "text": "" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "text_delta", "text": "First paragraph.\n\n" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "text_delta", "text": "Second paragraph." }
+                }),
+                json!({ "type": "content_block_stop", "index": 1 }),
+                json!({
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "agent__collect",
+                        "input": {}
+                    }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": { "type": "input_json_delta", "partial_json": "{\"id\":" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": { "type": "input_json_delta", "partial_json": "\"agent_x\"}" }
+                }),
+                json!({ "type": "content_block_stop", "index": 2 }),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "tool_use" },
+                    "usage": { "output_tokens": 9 }
+                }),
+                json!({ "type": "message_stop" }),
+            ];
+            for frame in &frames {
+                claude_handle_stream_data(frame, &mut state, &mut handler).unwrap();
+            }
+            handler.done();
+
+            let mut streamed = String::new();
+            while let Ok(event) = rx.try_recv() {
+                if let SseEvent::Text(text) = event {
+                    streamed.push_str(&text);
+                }
+            }
+            assert_eq!(streamed, "First paragraph.\n\nSecond paragraph.");
+            let (text, tool_calls, _, _) = handler.take();
+            assert_eq!(text, streamed);
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].name, "agent__collect");
+            assert_eq!(tool_calls[0].arguments, json!({ "id": "agent_x" }));
+        }
+
+        /// Interleaved thinking: a thinking block on each side of the reply
+        /// text, then the tool call. `thinking` is the text each thinking
+        /// block streams, or None for a block that carries only its
+        /// signature, the shape a response with omitted thinking takes.
+        fn interleaved_frames(thinking: Option<&str>) -> Vec<Value> {
+            let thinking_block = |index: usize, signature: &str| {
+                let mut frames = vec![json!({
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": { "type": "thinking", "thinking": "" }
+                })];
+                if let Some(thinking) = thinking {
+                    frames.push(json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": { "type": "thinking_delta", "thinking": thinking }
+                    }));
+                }
+                frames.push(json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": { "type": "signature_delta", "signature": signature }
+                }));
+                frames.push(json!({ "type": "content_block_stop", "index": index }));
+                frames
+            };
+            let mut frames = thinking_block(0, "sig_a");
+            frames.extend([
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": { "type": "text", "text": "" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "text_delta", "text": "visible " }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "text_delta", "text": "reply" }
+                }),
+                json!({ "type": "content_block_stop", "index": 1 }),
+            ]);
+            frames.extend(thinking_block(2, "sig_b"));
+            frames.extend([
+                json!({
+                    "type": "content_block_start",
+                    "index": 3,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "agent__collect",
+                        "input": {}
+                    }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 3,
+                    "delta": { "type": "input_json_delta", "partial_json": "{\"id\":\"agent_x\"}" }
+                }),
+                json!({ "type": "content_block_stop", "index": 3 }),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "tool_use" },
+                    "usage": { "output_tokens": 9 }
+                }),
+                json!({ "type": "message_stop" }),
+            ]);
+            frames
+        }
+
+        fn assert_interleaved_response_survives(thinking: Option<&str>) {
+            let (mut handler, mut rx) = new_handler();
+            let mut state = ClaudeStreamState::default();
+            for frame in &interleaved_frames(thinking) {
+                claude_handle_stream_data(frame, &mut state, &mut handler).unwrap();
+            }
+            handler.done();
+
+            let mut streamed = String::new();
+            while let Ok(event) = rx.try_recv() {
+                if let SseEvent::Text(text) = event {
+                    streamed.push_str(&text);
+                }
+            }
+            assert_eq!(streamed, "visible reply");
+            let (text, tool_calls, blocks, _) = handler.take();
+            assert_eq!(text, "visible reply");
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].name, "agent__collect");
+            assert_eq!(tool_calls[0].arguments, json!({ "id": "agent_x" }));
+            let thinking = thinking.unwrap_or_default();
+            assert_eq!(
+                json!(blocks),
+                json!([
+                    { "type": "thinking", "thinking": thinking, "signature": "sig_a" },
+                    { "type": "thinking", "thinking": thinking, "signature": "sig_b" },
+                ])
+            );
+        }
+
+        #[test]
+        fn text_between_two_thinking_blocks_survives_with_both_blocks_in_order() {
+            assert_interleaved_response_survives(Some("hmm"));
+        }
+
+        #[test]
+        fn signature_only_thinking_blocks_are_kept_apart_around_the_text() {
+            assert_interleaved_response_survives(None);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn signature_only_thinking_blocks_publish_a_pair_each() {
+            let (events, _) = feed(&interleaved_frames(None));
+            assert_eq!(events, [detached_pair(), detached_pair()].concat());
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn an_empty_unsigned_thinking_block_is_not_kept() {
+            let (events, handler) = feed(&[
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "thinking", "thinking": "" }
+                }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+            ]);
+            assert_eq!(events, detached_pair());
+            let (_, _, thinking, _) = handler.take();
+            assert!(thinking.is_empty(), "{thinking:?}");
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn a_signature_without_a_start_frame_stays_in_its_own_block() {
+            let (events, handler) = feed(&[
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "signature_delta", "signature": "sig_a" }
+                }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": { "type": "thinking", "thinking": "" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "thinking_delta", "thinking": "hmm" }
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "signature_delta", "signature": "sig_b" }
+                }),
+                json!({ "type": "content_block_stop", "index": 1 }),
+            ]);
+            assert_eq!(events, [detached_pair(), detached_pair()].concat());
+            let (_, _, thinking, _) = handler.take();
+            assert_eq!(
+                json!(thinking),
+                json!([
+                    { "type": "thinking", "thinking": "", "signature": "sig_a" },
+                    { "type": "thinking", "thinking": "hmm", "signature": "sig_b" },
+                ])
+            );
         }
     }
 

@@ -881,6 +881,28 @@ pub fn write_fake_llm_config(dir: &Path, fake: &FakeLlm) {
     .unwrap();
 }
 
+/// The fake-LLM config with its client speaking the Anthropic Messages
+/// API (`type: claude`) to `fake`.
+pub fn write_fake_claude_config(dir: &Path, fake: &FakeLlm) {
+    write_fake_llm_config(dir, fake);
+    replace_in_config(dir, "type: openai-compatible", "type: claude");
+}
+
+/// Replaces `from` with `to` in the config dir's `config.yaml`. `from` must
+/// occur exactly once, so a case whose config drifted fails rather than
+/// running on an unchanged or doubly edited config.
+pub fn replace_in_config(dir: &Path, from: &str, to: &str) {
+    let path = dir.join("config.yaml");
+    let config = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        config.matches(from).count(),
+        1,
+        "{from:?} is not in {} exactly once:\n{config}",
+        path.display()
+    );
+    fs::write(&path, config.replace(from, to)).unwrap();
+}
+
 /// Writes `extra` top-level YAML after the fake-LLM config, so a case can
 /// add a setting (`document_loaders`, `enabled_tools`) while keeping
 /// the fake model.

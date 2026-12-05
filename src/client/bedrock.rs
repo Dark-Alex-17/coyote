@@ -282,7 +282,9 @@ impl BedrockStreamState {
 
 /// Reasoning only ever arrives through `contentBlockDelta`: a Converse
 /// `contentBlockStart` carries nothing but `toolUse`, so the thinking phase
-/// opens at the first reasoning delta.
+/// opens at the first reasoning delta, whether it carries text or a
+/// signature (a block whose reasoning is omitted streams only its
+/// signature).
 fn bedrock_handle_stream_event(
     smithy_type: &str,
     data: &Value,
@@ -314,13 +316,13 @@ fn bedrock_handle_stream_event(
             if let Some(text) = data["delta"]["text"].as_str() {
                 handler.text(text)?;
             } else if let Some(text) = data["delta"]["reasoningContent"]["text"].as_str() {
-                if !state.reasoning_open {
-                    handler.thinking_started();
-                }
+                handler.thinking_started();
                 state.reasoning_open = true;
                 state.thinking_text.push_str(text);
             } else if let Some(signature) = data["delta"]["reasoningContent"]["signature"].as_str()
             {
+                handler.thinking_started();
+                state.reasoning_open = true;
                 state.thinking_signature.push_str(signature);
             } else if let Some(redacted_data) =
                 data["delta"]["reasoningContent"]["redactedContent"].as_str()
@@ -333,12 +335,13 @@ fn bedrock_handle_stream_event(
             }
         }
         "contentBlockStop" => {
-            if state.reasoning_open {
-                state.reasoning_open = false;
-                handler.thinking_block(ThinkingBlock::Thinking {
-                    thinking: mem::take(&mut state.thinking_text),
-                    signature: mem::take(&mut state.thinking_signature),
-                });
+            if mem::take(&mut state.reasoning_open) {
+                let thinking = mem::take(&mut state.thinking_text);
+                let signature = mem::take(&mut state.thinking_signature);
+                // An empty unsigned block has nothing the API would accept on replay.
+                if !thinking.is_empty() || !signature.is_empty() {
+                    handler.thinking_block(ThinkingBlock::Thinking { thinking, signature });
+                }
             }
             handler.thinking_stopped();
             if !state.function_name.is_empty() {
@@ -804,12 +807,12 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
             } else if let Some(reasoning_text) =
                 item["reasoningContent"]["reasoningText"].as_object()
             {
-                if let Some(v) = json_str_from_map(reasoning_text, "text") {
+                let text = json_str_from_map(reasoning_text, "text").unwrap_or_default();
+                let signature = json_str_from_map(reasoning_text, "signature").unwrap_or_default();
+                if !text.is_empty() || !signature.is_empty() {
                     thinking.push(ThinkingBlock::Thinking {
-                        thinking: v.to_string(),
-                        signature: json_str_from_map(reasoning_text, "signature")
-                            .unwrap_or_default()
-                            .to_string(),
+                        thinking: text.to_string(),
+                        signature: signature.to_string(),
                     });
                 }
             } else if let Some(v) = item["reasoningContent"]["redactedContent"].as_str() {
@@ -1671,6 +1674,13 @@ mod tests {
                             }
                         },
                         { "reasoningContent": { "redactedContent": "b64data" } },
+                        {
+                            "reasoningContent": {
+                                "reasoningText": { "signature": "sig_only" }
+                            }
+                        },
+                        { "reasoningContent": { "reasoningText": { "text": "" } } },
+                        { "reasoningContent": { "reasoningText": {} } },
                         { "text": "answer" },
                         {
                             "toolUse": {
@@ -1688,7 +1698,7 @@ mod tests {
 
         assert_eq!(output.text, "answer");
         assert_eq!(output.tool_calls.len(), 1);
-        assert_eq!(output.thinking.len(), 2);
+        assert_eq!(output.thinking.len(), 3);
         match &output.thinking[0] {
             ThinkingBlock::Thinking {
                 thinking,
@@ -1702,6 +1712,11 @@ mod tests {
         assert!(matches!(
             &output.thinking[1],
             ThinkingBlock::RedactedThinking { data } if data == "b64data"
+        ));
+        assert!(matches!(
+            &output.thinking[2],
+            ThinkingBlock::Thinking { thinking, signature }
+                if thinking.is_empty() && signature == "sig_only"
         ));
     }
 
@@ -1789,6 +1804,127 @@ mod tests {
                 events,
                 [detached_pair(), detached_pair()].concat()
             );
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn an_empty_unsigned_reasoning_block_is_not_kept() {
+            let (events, handler) = feed(&[
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "text": "" } } }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 0 })),
+            ]);
+            assert_eq!(events, detached_pair());
+            let (_, _, thinking, _) = handler.take();
+            assert!(thinking.is_empty(), "{thinking:?}");
+        }
+
+        /// Interleaved reasoning around the reply text, then a tool call.
+        /// `reasoning` is the text each reasoning block streams, or None for
+        /// a block that carries only its signature.
+        fn interleaved_events(reasoning: Option<&str>) -> Vec<(&'static str, Value)> {
+            let reasoning_block = |index: usize, signature: &str| {
+                let mut events = vec![("contentBlockStart", json!({ "contentBlockIndex": index }))];
+                if let Some(reasoning) = reasoning {
+                    events.push((
+                        "contentBlockDelta",
+                        json!({
+                            "contentBlockIndex": index,
+                            "delta": { "reasoningContent": { "text": reasoning } }
+                        }),
+                    ));
+                }
+                events.push((
+                    "contentBlockDelta",
+                    json!({
+                        "contentBlockIndex": index,
+                        "delta": { "reasoningContent": { "signature": signature } }
+                    }),
+                ));
+                events.push(("contentBlockStop", json!({ "contentBlockIndex": index })));
+                events
+            };
+            let mut events = reasoning_block(0, "sig_a");
+            events.extend([
+                (
+                    "contentBlockDelta",
+                    json!({ "contentBlockIndex": 1, "delta": { "text": "visible " } }),
+                ),
+                (
+                    "contentBlockDelta",
+                    json!({ "contentBlockIndex": 1, "delta": { "text": "reply" } }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 1 })),
+            ]);
+            events.extend(reasoning_block(2, "sig_b"));
+            events.extend([
+                (
+                    "contentBlockStart",
+                    json!({
+                        "contentBlockIndex": 3,
+                        "start": { "toolUse": { "toolUseId": "tool_1", "name": "agent__collect" } }
+                    }),
+                ),
+                (
+                    "contentBlockDelta",
+                    json!({
+                        "contentBlockIndex": 3,
+                        "delta": { "toolUse": { "input": "{\"id\":\"agent_x\"}" } }
+                    }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 3 })),
+                ("messageStop", json!({ "stopReason": "tool_use" })),
+            ]);
+            events
+        }
+
+        fn assert_interleaved_response_survives(reasoning: Option<&str>) {
+            let (mut handler, mut rx) = new_handler();
+            let mut state = BedrockStreamState::default();
+            for (smithy_type, data) in &interleaved_events(reasoning) {
+                bedrock_handle_stream_event(smithy_type, data, &mut state, &mut handler).unwrap();
+            }
+            handler.done();
+
+            let mut streamed = String::new();
+            while let Ok(event) = rx.try_recv() {
+                if let SseEvent::Text(text) = event {
+                    streamed.push_str(&text);
+                }
+            }
+            assert_eq!(streamed, "visible reply");
+            let (text, tool_calls, blocks, _) = handler.take();
+            assert_eq!(text, "visible reply");
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].name, "agent__collect");
+            assert_eq!(tool_calls[0].arguments, json!({ "id": "agent_x" }));
+            let reasoning = reasoning.unwrap_or_default();
+            assert_eq!(
+                json!(blocks),
+                json!([
+                    { "type": "thinking", "thinking": reasoning, "signature": "sig_a" },
+                    { "type": "thinking", "thinking": reasoning, "signature": "sig_b" },
+                ])
+            );
+        }
+
+        #[test]
+        fn text_between_two_reasoning_blocks_survives_with_both_blocks_in_order() {
+            assert_interleaved_response_survives(Some("hmm"));
+        }
+
+        #[test]
+        fn signature_only_reasoning_blocks_are_kept_apart_around_the_text() {
+            assert_interleaved_response_survives(None);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn signature_only_reasoning_blocks_publish_a_pair_each() {
+            let (events, _) = feed(&interleaved_events(None));
+            assert_eq!(events, [detached_pair(), detached_pair()].concat());
         }
     }
 
