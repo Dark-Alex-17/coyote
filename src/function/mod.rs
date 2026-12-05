@@ -1822,27 +1822,38 @@ impl ToolCall {
     }
 
     async fn eval_mcp_output(&self, ctx: &RequestContext) -> Result<ToolOutput> {
-        let json_data = self.parse_arguments()?;
+        let json_data = match self.parse_arguments() {
+            Ok(json_data) => json_data,
+            Err(err) => {
+                self.finish_refused_call(ctx, &err);
+                return Err(err);
+            }
+        };
+        let args_json = json_data.to_string();
+        self.narrate(
+            ctx,
+            &sanitize_display_text(&self.name),
+            std::slice::from_ref(&args_json),
+            &json_data,
+        );
+        let started_at = self.start_call(ctx, &args_json);
+        let refusal = mcp_meta_server(&self.name).and_then(|server| ctx.mcp_server_refusal(server));
+        let output = match refusal {
+            Some(error_msg) => {
+                warn!("{error_msg}");
+                emit_tool_warning(ctx.ui.as_ref(), ctx.current_depth, &error_msg, &error_msg);
+                ToolOutput::from(json!({"tool_call_error": error_msg}))
+            }
+            None => self.dispatch_mcp(ctx, &json_data).await,
+        };
+        self.finish_call(ctx, &output.value, args_json, started_at);
+        Ok(output)
+    }
+
+    async fn dispatch_mcp(&self, ctx: &RequestContext, json_data: &Value) -> ToolOutput {
         let cmd_name = self.name.as_str();
-        let display_name = sanitize_display_text(cmd_name);
-        let call_id = self.id.clone().unwrap_or_default();
-        let cmd_args = [json_data.to_string()];
-        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
-            && ctx.current_depth == 0
-            && !HEADLESS.load(Ordering::SeqCst)
-        {
-            ctx.ui
-                .tool_narration(&call_id, &display_name, &cmd_args, &json_data);
-        }
-        events::bus().publish(Event::ToolNarration {
-            call_id,
-            line: plain_call_log(&display_name, &cmd_args),
-            name: display_name,
-            args: cmd_args.to_vec(),
-            origin: Origin::from(ctx),
-        });
         let result = if cmd_name.starts_with(MCP_SEARCH_META_FUNCTION_NAME_PREFIX) {
-            Self::search_mcp_tools(ctx, cmd_name, &json_data)
+            Self::search_mcp_tools(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP search failed: {e}");
@@ -1868,7 +1879,7 @@ impl ToolCall {
                     json!({"tool_call_error": error_msg})
                 })
         } else if cmd_name.starts_with(MCP_READ_META_FUNCTION_NAME_PREFIX) {
-            Self::read_mcp_resource(ctx, cmd_name, &json_data)
+            Self::read_mcp_resource(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP read failed: {e}");
@@ -1881,7 +1892,7 @@ impl ToolCall {
                     json!({"tool_call_error": error_msg})
                 })
         } else if cmd_name.starts_with(MCP_PROMPT_META_FUNCTION_NAME_PREFIX) {
-            Self::get_mcp_prompt(ctx, cmd_name, &json_data)
+            Self::get_mcp_prompt(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP prompt failed: {e}");
@@ -1893,8 +1904,8 @@ impl ToolCall {
                     );
                     json!({"tool_call_error": error_msg})
                 })
-        } else {
-            return Ok(Self::invoke_mcp_tool(ctx, cmd_name, &json_data)
+        } else if cmd_name.starts_with(MCP_INVOKE_META_FUNCTION_NAME_PREFIX) {
+            return Self::invoke_mcp_tool(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP tool invocation failed: {e}");
@@ -1905,9 +1916,111 @@ impl ToolCall {
                         &error_msg,
                     );
                     ToolOutput::from(json!({"tool_call_error": error_msg}))
-                }));
+                });
+        } else {
+            let error_msg = format!("Unsupported MCP meta function '{cmd_name}'");
+            emit_tool_warning(
+                ctx.ui.as_ref(),
+                ctx.current_depth,
+                &mcp_error_display(&error_msg),
+                &error_msg,
+            );
+            json!({"tool_call_error": error_msg})
         };
-        Ok(ToolOutput::from(result))
+        ToolOutput::from(result)
+    }
+
+    fn narrate(&self, ctx: &RequestContext, name: &str, cmd_args: &[String], json_data: &Value) {
+        let call_id = self.id.clone().unwrap_or_default();
+        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
+            && ctx.current_depth == 0
+            && !HEADLESS.load(Ordering::SeqCst)
+        {
+            ctx.ui.tool_narration(&call_id, name, cmd_args, json_data);
+        }
+        events::bus().publish(Event::ToolNarration {
+            call_id,
+            line: plain_call_log(name, cmd_args),
+            name: name.to_string(),
+            args: cmd_args.to_vec(),
+            origin: Origin::from(ctx),
+        });
+    }
+
+    fn start_call(&self, ctx: &RequestContext, args_json: &str) -> Instant {
+        hooks::emit(
+            ctx,
+            Event::ToolStarted {
+                origin: Origin::from(ctx),
+                name: self.name.clone(),
+                call_id: self.id.clone().unwrap_or_default(),
+                args: args_json.to_string(),
+            },
+        );
+        info!("Tool call '{}' started", self.name);
+        Instant::now()
+    }
+
+    fn finish_call(
+        &self,
+        ctx: &RequestContext,
+        output: &Value,
+        args_json: String,
+        started_at: Instant,
+    ) {
+        let (duration_ms, error) = match output.get("tool_call_error") {
+            Some(error) => {
+                info!(
+                    "Tool call '{}' finished in {:.1?} (error)",
+                    self.name,
+                    started_at.elapsed()
+                );
+                let error = error
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string());
+                (None, Some(error))
+            }
+            None => {
+                info!(
+                    "Tool call '{}' finished in {:.1?} (ok)",
+                    self.name,
+                    started_at.elapsed()
+                );
+                let elapsed_ms =
+                    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                (Some(elapsed_ms), None)
+            }
+        };
+        hooks::emit(
+            ctx,
+            Event::ToolFinished {
+                origin: Origin::from(ctx),
+                name: self.name.clone(),
+                call_id: self.id.clone().unwrap_or_default(),
+                args: Some(args_json),
+                duration_ms,
+                error,
+            },
+        );
+    }
+
+    /// Settles a call that bailed before narration and start (bad arguments,
+    /// unknown tool), so only a ToolFinished is emitted. The error text can
+    /// carry the raw argument payload, so only the name goes to the log.
+    fn finish_refused_call(&self, ctx: &RequestContext, err: &anyhow::Error) {
+        info!("Tool call '{}' refused before running", self.name);
+        hooks::emit(
+            ctx,
+            Event::ToolFinished {
+                origin: Origin::from(ctx),
+                name: self.name.clone(),
+                call_id: self.id.clone().unwrap_or_default(),
+                args: None,
+                duration_ms: None,
+                error: Some(err.to_string()),
+            },
+        );
     }
 
     #[cfg(test)]
@@ -1916,23 +2029,12 @@ impl ToolCall {
     }
 
     pub async fn eval_output(&self, ctx: &mut RequestContext) -> Result<ToolOutput> {
+        if is_mcp_meta_function(&self.name) {
+            return self.eval_mcp_output(ctx).await;
+        }
         let result = self.eval_inner(ctx).await;
         if let Err(err) = &result {
-            // A bail before the tool ran (unknown tool, bad arguments) never
-            // reaches eval_inner's start/finish lines. The error text can carry
-            // the raw argument payload, so only the name goes to the log.
-            info!("Tool call '{}' refused before running", self.name);
-            hooks::emit(
-                ctx,
-                Event::ToolFinished {
-                    origin: Origin::from(&*ctx),
-                    name: self.name.clone(),
-                    call_id: self.id.clone().unwrap_or_default(),
-                    args: None,
-                    duration_ms: None,
-                    error: Some(err.to_string()),
-                },
-            );
+            self.finish_refused_call(ctx, err);
         }
         result
     }
@@ -1975,119 +2077,12 @@ impl ToolCall {
         let args_json = json_data.to_string();
         cmd_args.push(args_json.clone());
 
-        let call_id = self.id.clone().unwrap_or_default();
-        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
-            && current_depth == 0
-            && !HEADLESS.load(Ordering::SeqCst)
-        {
-            ctx.ui
-                .tool_narration(&call_id, &cmd_name, &cmd_args, &json_data);
-        }
-        events::bus().publish(Event::ToolNarration {
-            call_id,
-            line: plain_call_log(&cmd_name, &cmd_args),
-            name: cmd_name.clone(),
-            args: cmd_args.clone(),
-            origin: Origin::from(&*ctx),
-        });
-
-        hooks::emit(
-            ctx,
-            Event::ToolStarted {
-                origin: Origin::from(&*ctx),
-                name: self.name.clone(),
-                call_id: self.id.clone().unwrap_or_default(),
-                args: args_json.clone(),
-            },
-        );
-        info!("Tool call '{}' started", self.name);
-        let tool_started_at = Instant::now();
+        self.narrate(ctx, &cmd_name, &cmd_args, &json_data);
+        let tool_started_at = self.start_call(ctx, &args_json);
 
         let vision = ctx.current_model().supports_vision();
         let mut attachments: Vec<ImageAttachment> = vec![];
-        let mcp_refusal =
-            mcp_meta_server(&cmd_name).and_then(|server| ctx.mcp_server_refusal(server));
         let output = match cmd_name.as_str() {
-            _ if mcp_refusal.is_some() => {
-                let error_msg = mcp_refusal.unwrap_or_default();
-                warn!("{error_msg}");
-                emit_tool_warning(ctx.ui.as_ref(), current_depth, &error_msg, &error_msg);
-                json!({"tool_call_error": error_msg})
-            }
-            _ if cmd_name.starts_with(MCP_SEARCH_META_FUNCTION_NAME_PREFIX) => {
-                Self::search_mcp_tools(ctx, &cmd_name, &json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP search failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_DESCRIBE_META_FUNCTION_NAME_PREFIX) => {
-                Self::describe_mcp_tool(ctx, &cmd_name, json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP describe failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_READ_META_FUNCTION_NAME_PREFIX) => {
-                Self::read_mcp_resource(ctx, &cmd_name, &json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP read failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_PROMPT_META_FUNCTION_NAME_PREFIX) => {
-                Self::get_mcp_prompt(ctx, &cmd_name, &json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP prompt failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_INVOKE_META_FUNCTION_NAME_PREFIX) => {
-                match Self::invoke_mcp_tool(ctx, &cmd_name, &json_data).await {
-                    Ok(out) => {
-                        attachments = out.attachments;
-                        out.value
-                    }
-                    Err(e) => {
-                        let error_msg = format!("MCP tool invocation failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    }
-                }
-            }
             _ if cmd_name.starts_with(TODO_FUNCTION_PREFIX) => {
                 todo::handle_todo_tool(ctx, &cmd_name, &json_data).unwrap_or_else(|e| {
                     let error_msg = format!("Todo tool failed: {e}");
@@ -2235,51 +2230,7 @@ impl ToolCall {
             },
         };
 
-        match output.get("tool_call_error") {
-            Some(error) => {
-                let error = error
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| error.to_string());
-                info!(
-                    "Tool call '{}' finished in {:.1?} (error)",
-                    self.name,
-                    tool_started_at.elapsed()
-                );
-                hooks::emit(
-                    ctx,
-                    Event::ToolFinished {
-                        origin: Origin::from(&*ctx),
-                        name: self.name.clone(),
-                        call_id: self.id.clone().unwrap_or_default(),
-                        args: Some(args_json),
-                        duration_ms: None,
-                        error: Some(error),
-                    },
-                );
-            }
-            None => {
-                info!(
-                    "Tool call '{}' finished in {:.1?} (ok)",
-                    self.name,
-                    tool_started_at.elapsed()
-                );
-                hooks::emit(
-                    ctx,
-                    Event::ToolFinished {
-                        origin: Origin::from(&*ctx),
-                        name: self.name.clone(),
-                        call_id: self.id.clone().unwrap_or_default(),
-                        args: Some(args_json),
-                        duration_ms: Some(
-                            u64::try_from(tool_started_at.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                        ),
-                        error: None,
-                    },
-                );
-            }
-        }
+        self.finish_call(ctx, &output, args_json, tool_started_at);
 
         Ok(ToolOutput {
             value: output,
@@ -6144,6 +6095,154 @@ mod tests {
         assert_eq!(narrations[0].0, "id1");
         assert!(narrations[0].1.starts_with("Call mcp_invoke_fixture "));
         assert!(!narrations[0].1.contains('\x1b'));
+    }
+
+    type LifecycleEntry = (&'static str, Option<u64>, Option<String>);
+
+    fn tool_lifecycle(events: Vec<Event>, id: &str) -> Vec<LifecycleEntry> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ToolNarration { call_id, .. } if call_id == id => {
+                    Some(("narration", None, None))
+                }
+                Event::ToolStarted { call_id, .. } if call_id == id => {
+                    Some(("started", None, None))
+                }
+                Event::ToolFinished {
+                    call_id,
+                    duration_ms,
+                    error,
+                    ..
+                } if call_id == id => Some(("finished", duration_ms, error)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn eval_tool_calls_brackets_parallel_mcp_calls_with_started_and_finished() {
+        let recording = crate::events::RecordingSink::install();
+        let fixture = FixtureServer {
+            tool_result: Some(CallToolResult::success(vec![ContentBlock::text("hi")])),
+            ..Default::default()
+        };
+        let ids = ["mcp-lifecycle-ok-a-x7x", "mcp-lifecycle-ok-b-x7x"];
+
+        let results = run_async(async {
+            let (runtime, _server) = fixture_runtime(fixture).await;
+            let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+            ctx.tool_scope.mcp_runtime = runtime;
+            let calls = vec![
+                ToolCall::new(
+                    "mcp_invoke_fixture".into(),
+                    json!({"tool": "dup", "arguments": {"q": "a"}}),
+                    Some(ids[0].into()),
+                ),
+                ToolCall::new(
+                    "mcp_invoke_fixture".into(),
+                    json!({"tool": "dup", "arguments": {"q": "b"}}),
+                    Some(ids[1].into()),
+                ),
+            ];
+            eval_tool_calls(&mut ctx, calls).await
+        })
+        .unwrap();
+
+        assert_eq!(results.len(), 2);
+        let events = recording.drain();
+        for (result, id) in results.iter().zip(ids) {
+            assert_eq!(result.call.id.as_deref(), Some(id));
+            assert!(
+                result.output.get("tool_call_error").is_none(),
+                "{}",
+                result.output
+            );
+            let lifecycle = tool_lifecycle(events.clone(), id);
+            let kinds: Vec<_> = lifecycle.iter().map(|(kind, _, _)| *kind).collect();
+            assert_eq!(kinds, ["narration", "started", "finished"], "{lifecycle:?}");
+            assert!(lifecycle[2].1.is_some(), "{lifecycle:?}");
+            assert_eq!(lifecycle[2].2, None);
+        }
+    }
+
+    #[test]
+    fn dispatch_mcp_rejects_an_unknown_meta_prefix() {
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let output = run_async(
+            call_with_args("mcp_bogus_fixture", json!({})).dispatch_mcp(&ctx, &json!({})),
+        );
+        let error = output.value["tool_call_error"].as_str().unwrap();
+        assert!(
+            error.contains("Unsupported MCP meta function 'mcp_bogus_fixture'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn eval_tool_calls_finishes_a_refused_mcp_server_call_with_its_error() {
+        let recording = crate::events::RecordingSink::install();
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "mcp-refusing-agent".into(),
+            ..Default::default()
+        }));
+        let calls = vec![ToolCall::new(
+            "mcp_invoke_fixture".into(),
+            json!({"tool": "dup"}),
+            Some("mcp-lifecycle-refused-x7x".into()),
+        )];
+
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+
+        let refusal = ctx.mcp_server_refusal("fixture").unwrap();
+        assert_eq!(results[0].output["tool_call_error"], refusal);
+        let lifecycle = tool_lifecycle(recording.drain(), "mcp-lifecycle-refused-x7x");
+        assert_eq!(
+            lifecycle,
+            [
+                ("narration", None, None),
+                ("started", None, None),
+                ("finished", None, Some(refusal)),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn eval_tool_calls_finishes_failing_mcp_calls_with_their_errors() {
+        let recording = crate::events::RecordingSink::install();
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let calls = vec![
+            ToolCall::new(
+                "mcp_search_missing".into(),
+                json!({"query": "q"}),
+                Some("mcp-lifecycle-failed-x7x".into()),
+            ),
+            ToolCall::new(
+                "mcp_search_missing".into(),
+                json!(42),
+                Some("mcp-lifecycle-bad-args-x7x".into()),
+            ),
+        ];
+
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+        let events = recording.drain();
+
+        let failed = tool_lifecycle(events.clone(), "mcp-lifecycle-failed-x7x");
+        let kinds: Vec<_> = failed.iter().map(|(kind, _, _)| *kind).collect();
+        assert_eq!(kinds, ["narration", "started", "finished"], "{failed:?}");
+        let error = failed[2].2.as_deref().unwrap();
+        assert!(error.starts_with("MCP search failed"), "{error}");
+        assert_eq!(results[0].output["tool_call_error"], error);
+
+        let bad_args = tool_lifecycle(events, "mcp-lifecycle-bad-args-x7x");
+        assert_eq!(bad_args.len(), 1, "{bad_args:?}");
+        assert_eq!(bad_args[0].0, "finished");
+        let error = bad_args[0].2.as_deref().unwrap();
+        assert!(error.contains("has invalid arguments"), "{error}");
     }
 
     #[test]
