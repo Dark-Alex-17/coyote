@@ -2552,6 +2552,47 @@ mod tests {
         );
     }
 
+    /// What a status request shows and logs for a peer that refused it and for one that
+    /// stayed silent, word for word; the log line names the peer by its short hash alone.
+    #[test]
+    fn a_refused_and_a_silent_status_request_show_and_log_their_sentences_word_for_word() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refused = StatusError::NotTrustedByPeer(PeerDecline::refused(
+            &destination,
+            Some("Ann / laptop"),
+            own.clone(),
+        ));
+        let silent = StatusError::NoAnswer(
+            PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
+        );
+
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.) A status request is answered live or not at all; nothing queues it for later."
+            )
+        );
+        assert_eq!(
+            refused.log_text(),
+            format!(
+                "abababab refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.) A status request is answered live or not at all; nothing queues it for later."
+            )
+        );
+        assert_eq!(
+            silent.to_string(),
+            format!(
+                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). A status request is answered live or not at all; nothing queues it for later."
+            )
+        );
+        assert_eq!(
+            silent.log_text(),
+            format!(
+                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). A status request is answered live or not at all; nothing queues it for later."
+            )
+        );
+    }
+
     /// A peer's `NoAccess` is live-only too, so its text carries the same tail as a
     /// transport failure after the sentence that names which side has not trusted whom.
     #[test]

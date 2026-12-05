@@ -2472,6 +2472,39 @@ mod recipient_outcome_tests {
         assert_eq!(row, RecipientOutcome::RetryLater { reason: single });
     }
 
+    /// A refusal and a silence each keep their own row with the decline the single send
+    /// carried, and the tally counts both as refused.
+    #[test]
+    fn a_refusal_and_a_silence_keep_their_decline_in_the_row_and_both_count_as_refused() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refusal = PeerDecline::refused(&destination, Some("Ann / laptop"), own.clone());
+        let silence = PeerDecline::silent(&destination, own).named(Some("Ann / laptop"));
+
+        let refused = recipient_outcome(Err(SendError::NotTrustedByPeer(refusal.clone())));
+        let silent = recipient_outcome(Err(SendError::NoAnswer(silence.clone())));
+
+        assert_eq!(refused, RecipientOutcome::NotTrustedByPeer(refusal));
+        assert_eq!(silent, RecipientOutcome::NoAnswer(silence));
+        let report = |outcome| RecipientReport {
+            destination: destination.clone(),
+            display_name: None,
+            outcome,
+        };
+        let outcome = BroadcastOutcome {
+            id: "b1".repeat(16),
+            recipients: vec![report(refused), report(silent)],
+        };
+        assert_eq!(
+            outcome.tally(),
+            BulletinTally {
+                recipients: 2,
+                refused: 2,
+                ..BulletinTally::default()
+            }
+        );
+    }
+
     #[test]
     fn a_throttled_peer_is_its_own_row_with_the_single_send_text() {
         let err = SendError::Throttled {
@@ -5933,6 +5966,49 @@ mod tests {
             assert!(!text.contains("no access"), "{text}");
             assert!(text.is_ascii(), "{text}");
         }
+    }
+
+    /// What a send shows and logs for a peer that refused it and for one that stayed
+    /// silent, word for word; the log line names the peer by its short hash alone.
+    #[test]
+    fn a_refused_and_a_silent_send_show_and_log_their_sentences_word_for_word() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refused = SendError::NotTrustedByPeer(PeerDecline::refused(
+            &destination,
+            Some("Ann / laptop"),
+            own.clone(),
+        ));
+        let silent = SendError::NoAnswer(
+            PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
+        );
+
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            refused.log_text(),
+            format!(
+                "abababab refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            silent.to_string(),
+            format!(
+                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+            )
+        );
+        assert_eq!(
+            silent.log_text(),
+            format!(
+                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+            )
+        );
+        assert_eq!(refused.class(), "refused");
+        assert_eq!(silent.class(), "no_answer");
     }
 
     /// The peer's name is the only text it wrote into the line. It stays inside its

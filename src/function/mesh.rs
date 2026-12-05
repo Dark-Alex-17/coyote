@@ -5938,6 +5938,99 @@ mod tests {
         );
     }
 
+    /// The whole result each error builder returns for a peer that refused and for one
+    /// that stayed silent, field for field and word for word.
+    #[test]
+    fn a_refused_and_a_silent_peer_build_the_same_fields_word_for_word_from_each_error_builder() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refusal = PeerDecline::refused(&destination, Some("Ann / laptop"), own.clone());
+        let silence = PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop"));
+        let refused_text = format!(
+            "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+        );
+        let refused_action = format!(
+            "Nothing on your side unblocks it: ask the user of \"Ann / laptop\" (abababab) to run .mesh access trust session {own}; unless they blocked this session or saw your key change, the request already reached them as a request to be trusted (.mesh access requests on their side)."
+        );
+        let silent_text = format!(
+            "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session)."
+        );
+        let silent_action = format!(
+            "Nothing on your side lifts it: ask the user of \"Ann / laptop\" (abababab) to run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session); that session did not answer, so nothing reached them."
+        );
+        let expected = |kind: &str, message: String, next_action: &str, peer_side: &str| {
+            json!({
+                "status": "error",
+                "kind": kind,
+                "message": message,
+                "next_action": next_action,
+                "peer_side_remedy": peer_side,
+            })
+        };
+
+        assert_eq!(
+            send_error(&SendError::NotTrustedByPeer(refusal.clone())),
+            expected(
+                "refused",
+                refused_text.clone(),
+                &refused_action,
+                &refused_text
+            )
+        );
+        assert_eq!(
+            send_error(&SendError::NoAnswer(silence.clone())),
+            expected(
+                "no_answer",
+                format!(
+                    "{silent_text} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                ),
+                &silent_action,
+                &silent_text
+            )
+        );
+        assert_eq!(
+            fetch_error(
+                &FileFetchError::NotTrustedByPeer(refusal.clone()),
+                FetchVerb::Fetch
+            ),
+            expected(
+                "refused",
+                refused_text.clone(),
+                &refused_action,
+                &refused_text
+            )
+        );
+        assert_eq!(
+            fetch_error(&FileFetchError::NoAnswer(silence.clone()), FetchVerb::Fetch),
+            expected(
+                "no_answer",
+                silent_text.clone(),
+                &silent_action,
+                &silent_text
+            )
+        );
+        assert_eq!(
+            access_result(Err(AccessError::NotTrustedByPeer(refusal))),
+            expected(
+                "refused",
+                refused_text.clone(),
+                &refused_action,
+                &refused_text
+            )
+        );
+        assert_eq!(
+            access_result(Err(AccessError::NoAnswer(silence))),
+            expected(
+                "no_answer",
+                format!(
+                    "{silent_text} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                ),
+                &silent_action,
+                &silent_text
+            )
+        );
+    }
+
     #[tokio::test]
     async fn request_access_arguments_are_checked_before_anything_is_sent() {
         let slot = MeshSlot::default();

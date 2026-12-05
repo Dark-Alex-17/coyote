@@ -3252,6 +3252,70 @@ mod peer_side_refusal_tests {
         );
     }
 
+    /// Each verb's refusal and silence as the REPL words them, the session renamed to the
+    /// `<user> / <session>` name the verb's own line used, spelled out in full.
+    #[test]
+    fn each_verb_words_a_refusal_and_a_silence_in_full_under_the_name_it_used() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let who = "Ann / laptop";
+        let refusal = PeerDecline::refused(&destination, Some("Bea"), own.clone());
+        let silence = PeerDecline::silent(&destination, own.clone()).named(Some("Bea"));
+        let refused = format!(
+            "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+        );
+        let silent = format!(
+            "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session)."
+        );
+        let live_only =
+            " A status request is answered live or not at all; nothing queues it for later.";
+        let cases: Vec<(anyhow::Error, String)> = vec![
+            (
+                quoted_send_failure(SendError::NotTrustedByPeer(refusal.clone()).into(), who),
+                refused.clone(),
+            ),
+            (
+                quoted_send_failure(SendError::NoAnswer(silence.clone()).into(), who),
+                format!(
+                    "{silent} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                ),
+            ),
+            (
+                quoted_access_failure(
+                    AccessError::NotTrustedByPeer(refusal.clone()),
+                    &destination,
+                    who,
+                ),
+                refused.clone(),
+            ),
+            (
+                quoted_access_failure(AccessError::NoAnswer(silence.clone()), &destination, who),
+                format!(
+                    "{silent} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                ),
+            ),
+            (
+                quoted_fetch_failure(FileFetchError::NotTrustedByPeer(refusal.clone()), who),
+                refused.clone(),
+            ),
+            (
+                quoted_fetch_failure(FileFetchError::NoAnswer(silence.clone()), who),
+                silent.clone(),
+            ),
+            (
+                quoted_status_failure(StatusError::NotTrustedByPeer(refusal), who),
+                format!("{refused}{live_only}"),
+            ),
+            (
+                quoted_status_failure(StatusError::NoAnswer(silence), who),
+                format!("{silent}{live_only}"),
+            ),
+        ];
+        for (shown, expected) in cases {
+            assert_eq!(shown.to_string(), expected);
+        }
+    }
+
     fn refusal() -> PeerDecline {
         PeerDecline::refused(&"ab".repeat(16), Some(".session"), "cd".repeat(16))
     }
@@ -15135,7 +15199,43 @@ mod session_hash_once_tests {
 #[cfg(test)]
 mod broadcast_row_tests {
     use super::*;
+    use crate::mesh::decline::PeerDecline;
     use crate::mesh::message::RecipientReport;
+
+    /// A refusal and a silence each get a row that names the session once, by the name
+    /// the report uses with its short hash, and both count as refused in the tally line.
+    #[test]
+    fn refused_and_silent_rows_read_in_full_and_both_count_as_refused() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let row = |outcome: RecipientOutcome| RecipientReport {
+            destination: destination.clone(),
+            display_name: None,
+            outcome,
+        };
+        let outcome = BroadcastOutcome {
+            id: "b1".repeat(16),
+            recipients: vec![
+                row(RecipientOutcome::NotTrustedByPeer(PeerDecline::refused(
+                    &destination,
+                    Some("Bea"),
+                    own.clone(),
+                ))),
+                row(RecipientOutcome::NoAnswer(
+                    PeerDecline::silent(&destination, own.clone()).named(Some("Bea")),
+                )),
+            ],
+        };
+
+        let text = render_broadcast(&outcome, |_| "Ann / laptop".to_string()).plain();
+
+        assert_eq!(
+            text,
+            format!(
+                "  Ann / laptop (abababab): refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)\n  Ann / laptop (abababab): no answer: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session).\nBulletin b1b1b1b1: 0 delivered, 0 store-and-forward, 0 unreachable, 2 refused."
+            )
+        );
+    }
 
     /// A throttled peer and one whose wait ran out short of silence each get their own
     /// row and count, never unreachable or refused, and say nothing was stored.
