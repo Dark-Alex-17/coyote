@@ -141,7 +141,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// What the TCP client joins and the request handler drain keep after the transport's stop
 /// returns, however much of `SHUTDOWN_GRACE` the stop used.
-const POST_STOP_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(2);
 /// Budget for each step `rekey` and `announce_now` take under the `destination` lock:
 /// registering and releasing a destination, attaching announce data, announcing.
 pub(crate) const REKEY_GRACE: Duration = Duration::from_secs(5);
@@ -6472,21 +6472,25 @@ impl MeshSlot {
         self.hooks.fire(MeshEvent::BriefUpdated { source, chars });
     }
 
-    /// Installs where human-facing lines go. The interactive REPL installs its prompt
-    /// printer at start-up; headless runs (`-e`, macros, the ACP server) install nothing.
+    /// Installs where human-facing lines go. The interactive host installs its sink at
+    /// start-up: the REPL its prompt printer, the full-screen UI a sink that writes to
+    /// the log. Headless runs (`-e`, macros, the ACP server) install nothing.
     pub(crate) fn set_notifier(&self, sink: Arc<dyn NotificationSink>) {
         self.notifier.store(Some(Arc::new(sink)));
     }
 
-    /// The REPL calls this once its loop has exited, so a line notified during teardown
-    /// falls back to stderr instead of a printer nobody drains any more.
+    /// The interactive host (the REPL or the full-screen UI) calls this once its loop
+    /// has exited, so a line notified during teardown falls back to stderr. For the
+    /// REPL that is because nobody drains its prompt printer any more; for the
+    /// full-screen UI it is so the wind-down lines reach the exit work's captured
+    /// stderr, printed on the restored terminal, instead of only the log.
     pub(crate) fn clear_notifier(&self) {
         self.notifier.store(None);
     }
 
-    /// Installs who regenerates the digest at progress points. The interactive REPL
-    /// installs its digest driver at start-up; headless runs and the ACP server never
-    /// digest and install nothing.
+    /// Installs who regenerates the digest at progress points. The interactive host
+    /// (the REPL or the full-screen UI) installs its digest driver at start-up;
+    /// headless runs and the ACP server never digest and install nothing.
     pub(crate) fn set_digest_hook(&self, hook: Arc<dyn MeshDigestHook>) {
         self.digest_hook.store(Some(Arc::new(hook)));
     }
@@ -6495,7 +6499,8 @@ impl MeshSlot {
         self.digest_hook.load_full().map(|hook| Arc::clone(&*hook))
     }
 
-    /// The REPL calls this as it exits, so the slot does not keep its driver alive.
+    /// The interactive host (the REPL or the full-screen UI) calls this as it exits,
+    /// so the slot does not keep its driver alive.
     pub(crate) fn clear_digest_hook(&self) {
         self.digest_hook.store(None);
     }
@@ -6575,6 +6580,11 @@ impl MeshSlot {
     #[cfg(all(test, unix))]
     pub(crate) fn envoy_attached(&self) -> bool {
         self.envoy.load().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notifier_installed(&self) -> bool {
+        self.notifier.load().is_some()
     }
 
     /// Hands an event to the idle-time driver. With no driver installed the human line

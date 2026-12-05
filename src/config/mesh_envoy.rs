@@ -66,7 +66,7 @@ pub(crate) const ENVOY_QUEUE_MAX: usize = 8;
 pub(crate) const ENVOY_RUN_TIMEOUT_SECS: u64 = 120;
 pub(crate) const ENVOY_ESCALATION_POLL: Duration = Duration::from_millis(100);
 /// How long `stop` waits for the worker before aborting it.
-const ENVOY_STOP_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const ENVOY_STOP_GRACE: Duration = Duration::from_secs(5);
 /// The envoy's final text leads with this when it will not handle the request; the
 /// words after it are what the peer hears.
 pub(crate) const REFUSAL_MARKER: &str = "REFUSED:";

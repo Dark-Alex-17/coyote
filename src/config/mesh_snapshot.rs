@@ -416,17 +416,21 @@ mod tests {
         let main_rs = src.join("main.rs");
         let repl_rs = src.join("repl/mod.rs");
         let acp_rs = src.join("acp/server.rs");
-        for file in [&main_rs, &repl_rs, &acp_rs] {
+        let tui_host_rs = src.join("tui/mesh_host.rs");
+        for file in [&main_rs, &repl_rs, &acp_rs, &tui_host_rs] {
             assert!(sources.contains(file), "{} not scanned", file.display());
         }
 
         // Outer turn boundaries: each brackets its turn with working before and idle after.
+        // The join at start-up counts as one, in the REPL and in the full-screen UI.
         let outer_sites = [
             (
                 &repl_rs,
                 ["run_repl_", "command(&mut ctx, self.abort_signal"].concat(),
                 1,
             ),
+            (&repl_rs, ["mesh::auto", "start(&mut ctx)"].concat(), 1),
+            (&tui_host_rs, ["mesh::auto", "start(&mut ctx)"].concat(), 1),
             (&main_rs, ["macro_", "execute(&mut ctx"].concat(), 1),
             (&main_rs, ["shell_", "execute(&mut ctx"].concat(), 1),
             (&main_rs, ["start_", "directive(&mut ctx"].concat(), 1),

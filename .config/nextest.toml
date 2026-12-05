@@ -36,8 +36,8 @@ threads-required = "num-test-threads"
 # command line.
 [[profile.default.overrides]]
 filter = """
-binary(editor_setting_usage) | binary(prompt_protocol) | binary(pty_hygiene)
-| binary(theme_setting_usage) | binary(tui_composer_and_queue)
+binary(editor_setting_usage) | binary(mesh_autostart_tui) | binary(prompt_protocol)
+| binary(pty_hygiene) | binary(theme_setting_usage) | binary(tui_composer_and_queue)
 | binary(tui_lifecycle_and_signals) | binary(tui_modals) | binary(tui_pager_and_roster)
 | binary(tui_palette_and_rewind) | binary(tui_tools) | binary(tui_usage_probe)
 """

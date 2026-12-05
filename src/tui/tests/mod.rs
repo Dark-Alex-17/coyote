@@ -5,6 +5,7 @@ mod half_page;
 mod image_paste;
 mod key_help;
 mod lend;
+mod mesh_host;
 mod modal;
 mod mouse_and_copy;
 mod rewind;

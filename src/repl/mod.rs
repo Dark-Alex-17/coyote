@@ -9736,6 +9736,22 @@ local_hello() {\n\
         assert_eq!(bare, help);
     }
 
+    /// Where `needle` sits in `source`, which must hold it exactly once.
+    fn unique_at(source: &str, needle: &str, file: &str) -> usize {
+        let first = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing from {file}"));
+        assert_eq!(source.rfind(needle), Some(first), "{needle} not unique");
+        first
+    }
+
+    fn assert_in_order(what: &str, positions: &[usize]) {
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{what}: out of order at {positions:?}"
+        );
+    }
+
     #[test]
     fn the_envoy_sees_the_context_replaced_by_the_command_before_the_digest_observes_it() {
         // Needles are assembled at runtime so this test's own text does not match.
@@ -9798,6 +9814,56 @@ local_hello() {\n\
             !source[run_at..mesh_stop_at].contains(&replay_propagated),
             "a replay failure in Repl::run must not skip the shutdown"
         );
+
+        // The full-screen UI's host keeps the REPL's orders: at start, after every line,
+        // and on the way out.
+        let host = strip(include_str!("../tui/mesh_host.rs"));
+        let in_host = |needle: &str| unique_at(&host, &strip(needle), "tui/mesh_host.rs");
+        assert_in_order(
+            "the TUI host's start installs the prefix, the hooks and then the envoy",
+            &[
+                in_host(&["pub(super) fn ", "start(ctx: &RequestContext)"].concat()),
+                in_host(&["install_live_", "prefix(ctx.app.mesh.command_prefix());"].concat()),
+                in_host(&[".set_hook_", "sink("].concat()),
+                in_host(&[".set_digest_", "hook("].concat()),
+                in_host(&["envoy.", "attach();"].concat()),
+                in_host(&["fn auto", "start("].concat()),
+            ],
+        );
+        assert_in_order(
+            "the TUI host's digest must observe after its envoy and hook refresh",
+            &[
+                in_host(&["fn after_", "line_then("].concat()),
+                in_host(&["self.envoy.", "refresh(&ctx.app);"].concat()),
+                in_host(&["self.hooks.", "refresh(&ctx.app);"].concat()),
+                in_host(
+                    &[
+                        "let mut digest = self.digest.",
+                        "lock(); digest.observe_session(ctx);",
+                    ]
+                    .concat(),
+                ),
+            ],
+        );
+        assert_in_order(
+            "the TUI host's shutdown keeps the REPL's stop order",
+            &[
+                in_host(&["async fn shut", "down(&self, ctx: &RequestContext)"].concat()),
+                in_host(&["ctx.app.mesh.clear_", "notifier();"].concat()),
+                in_host(&["ctx.app.mesh.clear_digest_", "hook();"].concat()),
+                in_host(
+                    &[
+                        "let digest_shutdown = self.digest.lock().shut",
+                        "down(); digest_shutdown.await;",
+                    ]
+                    .concat(),
+                ),
+                in_host(&["self.envoy.", "stop().await;"].concat()),
+                in_host(&["if let Err(err) = mesh.", "stop().await"].concat()),
+                in_host(&["mesh.clear_hook_", "sink();"].concat()),
+                in_host(&["fn leave_", "behind(&self)"].concat()),
+            ],
+        );
     }
 
     #[test]
@@ -9824,6 +9890,17 @@ local_hello() {\n\
         assert!(
             seed_at < position(&first_turn),
             "the seed precedes the turn loop"
+        );
+
+        // The full-screen UI seeds after its join and before its loop takes the first line.
+        let run_loop = strip(include_str!("../tui/run_loop.rs"));
+        let in_run_loop = |needle: &str| unique_at(&run_loop, &strip(needle), "tui/run_loop.rs");
+        let tui_join = in_run_loop(&["mesh.auto", "start(ctx, tx.clone())"].concat());
+        let tui_seed = in_run_loop(&["mesh.observe_", "session(ctx);"].concat());
+        let tui_loop = in_run_loop(&["run_loop(&mut ", "shell, ctx).await"].concat());
+        assert!(
+            tui_join < tui_seed && tui_seed < tui_loop,
+            "tui::run seeds the digest after the join and before the loop"
         );
     }
 
@@ -9867,6 +9944,46 @@ local_hello() {\n\
         assert!(
             banner_at < position(&read_line),
             "the join must settle before the first prompt is read"
+        );
+
+        // The full-screen UI joins inside tui::run under the same gate, before its loop
+        // takes the first line, and its host hands a refusal back as a notice.
+        let run_loop = strip(include_str!("../tui/run_loop.rs"));
+        let in_run_loop = |needle: &str| unique_at(&run_loop, &strip(needle), "tui/run_loop.rs");
+        let tui_run = in_run_loop(&["pub async fn run(", "mut ctx: RequestContext)"].concat());
+        let tui_gate =
+            in_run_loop(&["if crate::repl::mesh::autostart_", "wanted(&ctx) {"].concat());
+        let tui_join = in_run_loop(&["mesh.auto", "start(ctx, tx.clone())"].concat());
+        let tui_loop = in_run_loop(&["run_loop(&mut ", "shell, ctx).await"].concat());
+        assert!(
+            tui_run < tui_gate && tui_gate < tui_join && tui_join < tui_loop,
+            "tui::run joins only when config.yaml enables the mesh, before its loop"
+        );
+        let host = strip(include_str!("../tui/mesh_host.rs"));
+        let in_host = |needle: &str| unique_at(&host, &strip(needle), "tui/mesh_host.rs");
+        let host_join = in_host(&autostart);
+        let host_surfaced = in_host(
+            &[
+                "if let Err(err) = result { let text = command_",
+                "error_text(",
+            ]
+            .concat(),
+        );
+        assert!(
+            host_join < host_surfaced,
+            "an autostart failure in the TUI is rendered as a notice"
+        );
+        assert_in_order(
+            "the TUI host's join brackets autostart like a turn and refreshes like the REPL",
+            &[
+                in_host(&["fn auto", "start("].concat()),
+                in_host(&["publish_mesh_snapshot(&ctx, TurnState::", "working_now());"].concat()),
+                in_host(&["mesh::auto", "start(&mut ctx).await;"].concat()),
+                in_host(&["host.envoy.", "refresh(&ctx.app);"].concat()),
+                in_host(&["host.hooks.", "refresh(&ctx.app);"].concat()),
+                in_host(&["publish_mesh_snapshot(&ctx, TurnState::", "idle_now());"].concat()),
+                in_host(&["fn observe_", "session("].concat()),
+            ],
         );
     }
 
@@ -10074,6 +10191,29 @@ local_hello() {\n\
             "`.fork` re-keys the node before switching the session"
         );
         assert_eq!(count(&strip("commit_fork(")), 1);
+
+        // The full-screen UI's exit work stops the node, under its output capture, before
+        // it cancels the background tasks and exits the session the node served.
+        let control = strip(include_str!("../tui/control.rs"));
+        let in_control = |needle: &str| unique_at(&control, needle, "tui/control.rs");
+        let exit_work = in_control(&strip(&["pub(super) fn spawn_", "exit("].concat()));
+        let tui_stop = in_control(&strip(&["mesh.shut", "down(&ctx).await;"].concat()));
+        let capture = exit_work
+            + control[exit_work..]
+                .find(&strip(&["FdRedirect::", "begin("].concat()))
+                .expect("the exit work captures its output");
+        let cancel = in_control(&strip(
+            &[
+                "ctx.cancel_background_",
+                "tasks_and_wait(EXIT_CANCEL_WAIT).await;",
+            ]
+            .concat(),
+        ));
+        let tui_exit = in_control(&strip(&["let result = ctx.exit_", "session();"].concat()));
+        assert!(
+            capture < tui_stop && tui_stop < cancel && cancel < tui_exit,
+            "the TUI's exit work stops the node before exiting the session it served"
+        );
     }
 
     #[test]
@@ -10081,7 +10221,15 @@ local_hello() {\n\
         let main = include_str!("../main.rs");
         assert!(
             !main.contains("autostart"),
-            "main.rs must reach the mesh autostart only through Repl::run"
+            "main.rs must reach the mesh autostart only through Repl::run and tui::run"
+        );
+        let code_lines_naming_autostart = include_str!("../tui/run_loop.rs")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//") && line.contains("autostart"))
+            .count();
+        assert_eq!(
+            code_lines_naming_autostart, 2,
+            "the gate and the join in tui::run are run_loop.rs's only autostart code lines"
         );
     }
 

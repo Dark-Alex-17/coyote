@@ -311,10 +311,10 @@ impl SessionFingerprint {
     }
 }
 
-/// Decides at each REPL turn boundary, and at the progress points inside a turn, whether
-/// the digest is worth regenerating and runs the generation on its own task. Held by the
-/// REPL, which is the only caller: headless runs and the ACP server publish snapshots but
-/// never digest.
+/// Decides at each interactive host's turn boundary, and at the progress points inside a
+/// turn, whether the digest is worth regenerating and runs the generation on its own
+/// task. Held by the REPL and the full-screen UI, the only callers: headless runs and the
+/// ACP server publish snapshots but never digest.
 ///
 /// One generation runs at a time; the task handle is kept so exit can abort it rather
 /// than orphan a model call. Each generation also carries the digest epoch it started
@@ -324,7 +324,9 @@ impl SessionFingerprint {
 /// against it and not only against the digest already served. The REPL also reports each
 /// turn's session through `observe_session` under its own guard, since the boundary's
 /// `try_read` is skipped while the idle driver holds the context and a session switch
-/// must not slip past the fence. `last_todo` is the task list as it stood at the last
+/// must not slip past the fence. The full-screen UI's host observes separately too:
+/// `plan_from` only observes once past its mesh-enabled and node gate, and a line that
+/// exits skips the boundary altogether. `last_todo` is the task list as it stood at the last
 /// attempt, so a changed list is worth a digest even when the transcript has barely grown.
 /// `in_turn_covered` is the message count of the last attempt when a progress point made
 /// it, so the boundary that ends that turn is held back by neither the interval nor the
@@ -351,6 +353,11 @@ impl MeshDigestDriver {
     #[cfg(test)]
     pub(crate) fn without_node_gate() -> Self {
         Self::with_node_required(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_generation(&self) -> bool {
+        self.task.is_some()
     }
 
     fn with_node_required(node_required: bool) -> Self {
@@ -438,6 +445,29 @@ impl MeshDigestDriver {
         };
         if let Some(planned) = self.plan_from(&ctx, now, true) {
             drop(ctx);
+            self.spawn_generation(planned, now, false, fetch);
+        }
+    }
+
+    /// Production entry at the turn boundary of a host that owns its context outright, as
+    /// the full-screen UI does between turns: nothing else can hold it, so there is no
+    /// `try_read` to skip on.
+    pub(crate) fn maybe_refresh_at_boundary(&mut self, ctx: &RequestContext) {
+        self.maybe_refresh_at_boundary_with(ctx, Instant::now(), timed_fetch);
+    }
+
+    /// `maybe_refresh_at_boundary` with the model call and the clock injectable; the gates
+    /// are `maybe_refresh_with`'s.
+    pub(crate) fn maybe_refresh_at_boundary_with<F, Fut>(
+        &mut self,
+        ctx: &RequestContext,
+        now: Instant,
+        fetch: F,
+    ) where
+        F: Fn(Input) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String>> + Send,
+    {
+        if let Some(planned) = self.plan_from(ctx, now, true) {
             self.spawn_generation(planned, now, false, fetch);
         }
     }
@@ -603,8 +633,9 @@ pub(crate) trait MeshDigestHook: Send + Sync {
     fn on_progress(&self, ctx: &RequestContext);
 }
 
-/// The REPL's driver as the slot's digest hook. A driver already locked by the turn
-/// boundary means this progress point is skipped, never waited for.
+/// The interactive host's driver (the REPL's or the full-screen UI's) as the slot's
+/// digest hook. A driver already locked by the turn boundary means this progress
+/// point is skipped, never waited for.
 impl MeshDigestHook for parking_lot::Mutex<MeshDigestDriver> {
     fn on_progress(&self, ctx: &RequestContext) {
         let Some(mut driver) = self.try_lock() else {
@@ -1049,6 +1080,90 @@ mod tests {
             shutdown_sites[0] + 1,
             refresh_at + 1
         );
+
+        // The full-screen UI owns its context between turns and refreshes through the entry
+        // that takes it by reference, from one place: its host's step after every line,
+        // which hands it to the shared step to run after the observe and behind the exit
+        // gate. The injectable entry has one caller too, the host's test seam. Its shutdown
+        // clears the slot's hook before it takes the driver's task, and comes after that
+        // refresh.
+        let owned_call = [".maybe_refresh_at_", "boundary("].concat();
+        let seam_call = [".maybe_refresh_at_", "boundary_with("].concat();
+        let host_rs = src.join("tui/mesh_host.rs");
+        assert!(
+            sources.contains(&host_rs),
+            "{} not scanned",
+            host_rs.display()
+        );
+        let only_site = |call: &str| {
+            let mut sites = Vec::new();
+            for path in &sources {
+                if *path == this_file {
+                    continue;
+                }
+                let source = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+                for (idx, line) in source.lines().enumerate() {
+                    if line.contains(call) {
+                        sites.push((path.clone(), idx));
+                    }
+                }
+            }
+            assert_eq!(
+                sites.len(),
+                1,
+                "{call} must be called from one place: {sites:?}"
+            );
+            let (path, at) = sites.remove(0);
+            assert_eq!(path, host_rs);
+            at
+        };
+        let owned_at = &only_site(&owned_call);
+        let seam_at = only_site(&seam_call);
+        let host = String::from_utf8_lossy(&fs::read(&host_rs).unwrap()).into_owned();
+        let host_lines: Vec<&str> = host.lines().collect();
+        let only_line = |needle: &str| {
+            let found = line_indices(&host_lines, needle);
+            assert_eq!(found.len(), 1, "{needle}: {found:?}");
+            found[0]
+        };
+        let after_line = only_line(&["fn after_", "line("].concat());
+        let after_line_with = only_line(&["fn after_", "line_with<"].concat());
+        let after_line_then = only_line(&["fn after_", "line_then("].concat());
+        assert!(
+            after_line < *owned_at && *owned_at < after_line_with,
+            "{owned_call} at line {} belongs to after_line",
+            owned_at + 1
+        );
+        assert!(
+            host_lines[after_line_with - 1].contains("#[cfg(test)]"),
+            "the injectable step is a test seam"
+        );
+        assert!(
+            after_line_with < seam_at && seam_at < after_line_then,
+            "{seam_call} at line {} belongs to after_line_with",
+            seam_at + 1
+        );
+        let host_observe = only_line(&["digest.observe_", "session(ctx);"].concat());
+        let host_gate = only_line("if !exiting");
+        let host_boundary = only_line(&["boundary(&mut ", "digest);"].concat());
+        assert!(
+            after_line_then < host_observe && host_observe < host_gate && host_gate < host_boundary,
+            "the shared step observes, then gates on the exit, then runs the boundary"
+        );
+        let shutdown_fn = only_line(&["async fn shut", "down(&self"].concat());
+        let host_shutdown = line_indices(&host_lines, &shutdown);
+        assert_eq!(host_shutdown.len(), 1, "{host_shutdown:?}");
+        let clear_hook: Vec<usize> =
+            line_indices(&host_lines, &["clear_digest_", "hook();"].concat())
+                .into_iter()
+                .filter(|idx| shutdown_fn < *idx && *idx < host_shutdown[0])
+                .collect();
+        assert_eq!(
+            clear_hook.len(),
+            1,
+            "the slot's digest hook is cleared before the driver shuts down"
+        );
+        assert!(host_shutdown[0] > host_boundary);
     }
 
     fn line_indices(lines: &[&str], needle: &str) -> Vec<usize> {
@@ -1510,6 +1625,42 @@ mod tests {
 
             assert!(attempt.driver.task.is_none());
             assert_eq!(attempt.model.calls(), 2);
+        }
+
+        /// The entry for a context the host owns keeps the boundary's semantics: the turn
+        /// end a progress point never saw is digested, and with nothing new since, nothing is.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_boundary_of_an_owned_context_digests_only_what_the_progress_point_missed() {
+            let mut attempt = after_an_in_turn_attempt().await;
+            let later = attempt.at + Duration::from_secs(1);
+            attempt.driver.maybe_refresh_at_boundary_with(
+                &attempt.ctx.read(),
+                later,
+                attempt.model.fetch(FIXED_DIGEST),
+            );
+            assert!(attempt.driver.task.is_none());
+            assert_eq!(attempt.model.calls(), 2);
+
+            end_turn(&mut attempt.ctx.write(), false);
+            attempt.driver.maybe_refresh_at_boundary_with(
+                &attempt.ctx.read(),
+                later,
+                attempt.model.fetch(FIXED_DIGEST),
+            );
+            wait_for_task(&mut attempt.driver).await;
+
+            assert_eq!(attempt.model.calls(), 3);
+            assert_eq!(
+                attempt
+                    .ctx
+                    .read()
+                    .app
+                    .mesh
+                    .digest()
+                    .unwrap()
+                    .covered_messages,
+                attempt.covered + 2
+            );
         }
     }
 

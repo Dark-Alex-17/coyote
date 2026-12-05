@@ -45,8 +45,9 @@ const BARE_SPAWNS: [&str; 2] = [
     concat!("env!(\"CARGO_BIN_", "EXE_"),
     concat!("Pty::", "spawn("),
 ];
-const HARNESS_USERS: [&str; 9] = [
+const HARNESS_USERS: [&str; 10] = [
     "editor_setting_usage.rs",
+    "mesh_autostart_tui.rs",
     "theme_setting_usage.rs",
     "tui_composer_and_queue.rs",
     "tui_lifecycle_and_signals.rs",

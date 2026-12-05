@@ -3,6 +3,7 @@ use crate::config::child_sessions::{ChildMeta, ChildStatus};
 use crate::tui::control::{
     cancel_context, catch_cancel, catch_child_load, settle_control_tasks, spawn_exit,
 };
+use crate::tui::mesh_host::MeshHost;
 use crate::tui::run_loop::{EXIT_TEARDOWN_WAIT, Join, join_unattended};
 use crate::utils::AbortSignal;
 use chrono::{TimeZone, Utc};
@@ -63,6 +64,11 @@ fn register_stuck_agent(ctx: &mut RequestContext) {
 /// inner one the save is lost to the bounded exit. That case waits
 /// clearly less than the inner one, since two equal deadlines can
 /// fire in the same timer tick and either side may win.
+///
+/// The mesh here has no node, so its stop returns at once: the test
+/// covers the background-task share of `EXIT_TEARDOWN_WAIT`, not a mesh
+/// that uses its `MESH_SHUTDOWN_BUDGET`. That share is held by the
+/// compile-time assertion beside `EXIT_TEARDOWN_WAIT`.
 #[test]
 #[serial]
 fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
@@ -95,8 +101,9 @@ fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
             assert!(session_files.iter().all(|file| !file.exists()));
             register_stuck_agent(&mut ctx);
             let (tx, mut rx) = unbounded_channel();
+            let mesh = MeshHost::start(&ctx);
             let (joined, _) = join_unattended(
-                spawn_exit(ctx, JoinSet::new(), abort.clone(), tx),
+                spawn_exit(ctx, JoinSet::new(), abort.clone(), tx, mesh),
                 &mut rx,
                 wait,
             )

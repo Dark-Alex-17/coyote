@@ -126,8 +126,9 @@ impl LivePrefix {
     }
 }
 
-/// Makes `live` the prefix `live_prefix` reads. The first install wins: one REPL owns
-/// the terminal for the life of the process.
+/// Makes `live` the prefix `live_prefix` reads. The first install wins: one
+/// interactive host (the REPL or the full-screen UI) owns the terminal for the life
+/// of the process.
 pub fn install_live_prefix(live: &LivePrefix) {
     LIVE_PREFIX.get_or_init(|| live.clone());
 }

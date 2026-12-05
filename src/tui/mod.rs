@@ -26,6 +26,7 @@ mod help;
 mod history;
 mod keys;
 mod lend;
+mod mesh_host;
 mod mesh_log;
 mod modal;
 mod pager;

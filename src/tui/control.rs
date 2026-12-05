@@ -1,4 +1,5 @@
 use super::cells::{Cell, LineCache, ToolStatus};
+use super::mesh_host::MeshHost;
 use super::pager::Pager;
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
@@ -151,13 +152,14 @@ pub(super) fn spawn_run_now(
 }
 
 /// The REPL's teardown on the work task, under the same runtime rule as
-/// [`spawn_turn`]: settles background agents, exits the session (which
-/// may ask to save it) and closes the agent bracket.
+/// [`spawn_turn`]: stops the mesh, settles background agents, exits the
+/// session (which may ask to save it) and closes the agent bracket.
 pub(super) fn spawn_exit(
     mut ctx: RequestContext,
     controls: JoinSet<()>,
     abort: AbortSignal,
     ui: UnboundedSender<UiMsg>,
+    mesh: Arc<MeshHost>,
 ) -> JoinHandle<(RequestContext, Result<()>, String)> {
     spawn_work(async move {
         settle_control_tasks(controls, CONTROL_TASK_WAIT).await;
@@ -177,6 +179,7 @@ pub(super) fn spawn_exit(
         if std::env::var(PANIC_AT_EXIT_ENV).as_deref() == Ok("1") {
             panic!("{PANIC_AT_EXIT_ENV} requested a panic inside the exit work");
         }
+        mesh.shutdown(&ctx).await;
         ctx.cancel_background_tasks_and_wait(EXIT_CANCEL_WAIT).await;
         let result = ctx.exit_session();
         ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort));
