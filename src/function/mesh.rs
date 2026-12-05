@@ -3012,7 +3012,7 @@ mod tests {
             ToolCall::new("fs_ls".into(), json!({}), Some("call-1".into())),
             json!({"status": "ok"}),
         );
-        merge_system_channel(&mut last, vec![], notes);
+        merge_system_channel(&mut last, vec![], notes, true);
         last
     }
 

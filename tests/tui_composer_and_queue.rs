@@ -21,7 +21,7 @@ mod queue_vi_and_headless {
     use std::time::{Duration, Instant};
 
     use super::common::fake_llm::{Chunk, FakeLlm, Reply};
-    use super::common::pty::spawn_child;
+    use super::common::pty::{Pty, spawn_child};
     use super::common::tui_harness::*;
 
     /// An agent with nothing to ask for, so `.agent <name>` switches at once.
@@ -832,9 +832,23 @@ mod queue_vi_and_headless {
         // engine's reminder about the job still running.
         let bodies = fake.bodies();
         let after_wait = bodies.get(2).expect("no request followed the wait");
+        assert_eq!(
+            after_wait.matches("look at this m5q").count(),
+            MID_TURN_COPIES,
+            "the line did not reach the model as the wait result's notification copy plus \
+             the user turn after it: {after_wait}"
+        );
+        let rows = messages(after_wait);
+        let drained = rows
+            .iter()
+            .rposition(|r| r.0 == "tool" && r.1.contains("look at this m5q"));
+        let next = drained.and_then(|at| rows.get(at + 1));
         assert!(
-            after_wait.contains("look at this m5q"),
-            "the line did not reach the model with the wait's result: {after_wait}"
+            next.is_some_and(|r| r.0 == "user"
+                && r.1.contains("[The user sent you")
+                && r.1.contains("look at this m5q")),
+            "the message after the wait's tool result is not a mid-turn user turn carrying \
+             the line (got {next:?}): {after_wait}"
         );
         // The tool result is JSON inside the request's JSON, so its quotes
         // arrive escaped; the notification event says `event`, not `status`.
@@ -910,6 +924,568 @@ mod queue_vi_and_headless {
             "Esc dropped the held line:\n{shown}"
         );
         quit_clearing_any_draft(&mut pty);
+    }
+
+    /// A tool that ends at once with one line of output.
+    const ECHO_TOOL: &str = "#!/usr/bin/env bash\n\
+        \n\
+        # @describe Echo a mark.\n\
+        \n\
+        # @env LLM_OUTPUT=/dev/stdout The output path\n\
+        \n\
+        main() {\n\
+        \x20   echo \"echoed e3k\" >> \"$LLM_OUTPUT\"\n\
+        }\n";
+
+    const FIRST_PARAGRAPH: &str = "First paragraph p4r.";
+    const SECOND_PARAGRAPH: &str = "Second paragraph s5t.";
+
+    /// The reply that writes text and calls `fixture_echo` in the same
+    /// response, then the reply that ends the turn.
+    fn text_beside_a_call(reasoning: Option<&str>) -> Vec<Reply> {
+        vec![
+            Reply::TextAndToolCall {
+                reasoning: reasoning.map(str::to_string),
+                text: format!("{FIRST_PARAGRAPH}\n\n{SECOND_PARAGRAPH}"),
+                name: "fixture_echo".to_string(),
+                arguments: "{}".to_string(),
+            },
+            Reply::Text("all done d6n".to_string()),
+        ]
+    }
+
+    /// Both paragraphs of the reply written beside the call are on a full
+    /// repaint once the turn has ended.
+    fn assert_text_beside_the_call_shown(pty: &mut Pty) {
+        let frame = repainted_frame_showing(pty, "all done d6n", "the turn's last reply");
+        for paragraph in [FIRST_PARAGRAPH, SECOND_PARAGRAPH] {
+            assert!(
+                squeezed(&frame).contains(&squeezed(paragraph)),
+                "{paragraph:?} written beside the call is not on screen:\n{frame}"
+            );
+        }
+    }
+
+    /// Writes a config whose one client speaks to the fake model.
+    type WriteConfig = fn(&Path, &FakeLlm);
+
+    fn text_beside_a_call_stays_on_screen(
+        scenario: &str,
+        write_config: WriteConfig,
+        stream: bool,
+        reasoning: Option<&str>,
+    ) {
+        let dir = fresh_config_dir(scenario);
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(text_beside_a_call(reasoning));
+        write_config(&dir, &fake);
+        if !stream {
+            replace_in_config(&dir, "stream: true", "stream: false");
+        }
+        let path = dir.join("config.yaml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config.push_str("enabled_tools:\n  - fixture_echo\n");
+        fs::write(&path, config).unwrap();
+        write_tool(&dir, "fixture_echo.sh", ECHO_TOOL);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+
+        pty.send(b"echo it\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done d6n", 0, "the reply after the call");
+        assert_text_beside_the_call_shown(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+    }
+
+    #[test]
+    fn streamed_text_beside_a_tool_call_stays_on_screen() {
+        text_beside_a_call_stays_on_screen(
+            "text-beside-call-streamed",
+            write_fake_llm_config,
+            true,
+            None,
+        );
+    }
+
+    #[test]
+    fn streamed_text_after_reasoning_beside_a_tool_call_stays_on_screen() {
+        text_beside_a_call_stays_on_screen(
+            "text-beside-call-reasoning",
+            write_fake_llm_config,
+            true,
+            Some("weighing it up w2r"),
+        );
+    }
+
+    #[test]
+    fn non_streamed_text_beside_a_tool_call_stays_on_screen() {
+        text_beside_a_call_stays_on_screen(
+            "text-beside-call-whole",
+            write_fake_llm_config,
+            false,
+            Some("weighing it up w2r"),
+        );
+    }
+
+    #[test]
+    fn streamed_claude_text_beside_a_tool_call_stays_on_screen() {
+        text_beside_a_call_stays_on_screen(
+            "text-beside-call-claude-streamed",
+            write_fake_claude_config,
+            true,
+            None,
+        );
+    }
+
+    #[test]
+    fn streamed_claude_text_after_thinking_beside_a_tool_call_stays_on_screen() {
+        text_beside_a_call_stays_on_screen(
+            "text-beside-call-claude-thinking",
+            write_fake_claude_config,
+            true,
+            Some("weighing it up w2r"),
+        );
+    }
+
+    #[test]
+    fn non_streamed_claude_text_after_thinking_beside_a_tool_call_stays_on_screen() {
+        text_beside_a_call_stays_on_screen(
+            "text-beside-call-claude-whole",
+            write_fake_claude_config,
+            false,
+            Some("weighing it up w2r"),
+        );
+    }
+
+    /// The reply that answers a line sent during a `job__wait` writes text
+    /// and calls a tool in the same response; the text stays on screen.
+    fn text_beside_a_call_after_a_line_ends_a_wait_stays_on_screen(
+        scenario: &str,
+        write_config: WriteConfig,
+    ) {
+        let dir = fresh_config_dir(scenario);
+        let _guard = TempDirGuard(dir.clone());
+        let job_pid = dir.join("job.pid");
+        let mut replies = vec![
+            Reply::ToolCall {
+                name: "job__start".to_string(),
+                arguments: r#"{"tool":"fixture_sleep","arguments":{}}"#.to_string(),
+            },
+            Reply::ToolCall {
+                name: "job__wait".to_string(),
+                arguments: "{}".to_string(),
+            },
+        ];
+        replies.extend(text_beside_a_call(None));
+        let fake = FakeLlm::start(replies);
+        write_config(&dir, &fake);
+        let path = dir.join("config.yaml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config.push_str("enabled_tools:\n  - fixture_sleep\n  - fixture_echo\n");
+        fs::write(&path, config).unwrap();
+        write_tool(&dir, "fixture_sleep.sh", &sleeping_tool(&job_pid));
+        write_tool(&dir, "fixture_echo.sh", ECHO_TOOL);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+
+        pty.send(b"start it and wait\r").unwrap();
+        wait_for_file(&mut pty, &job_pid, "the job's pid file");
+        let _sleepers = Sleepers(vec![job_pid.clone()]);
+        let deadline = Instant::now() + PTY_DEADLINE;
+        while fake.served() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the model never called job__wait"
+            );
+            pty.read_for(Duration::from_millis(100));
+        }
+        pty.read_for(Duration::from_millis(800));
+        assert_eq!(fake.served(), 2, "the wait ended before the line was sent");
+        pty.send(b"how is it going q2w\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done d6n", 0, "the reply after the call");
+        let bodies = fake.bodies();
+        let after_wait = bodies.get(2).expect("no request followed the wait");
+        assert!(
+            after_wait.contains("how is it going q2w")
+                && after_wait.contains(r#"\"status\":\"user_message\""#),
+            "the line did not end the wait: {after_wait}"
+        );
+        assert_text_beside_the_call_shown(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+    }
+
+    #[test]
+    fn text_beside_a_call_after_a_line_ends_a_wait_stays_on_screen_openai() {
+        text_beside_a_call_after_a_line_ends_a_wait_stays_on_screen(
+            "text-beside-call-after-wait",
+            write_fake_llm_config,
+        );
+    }
+
+    #[test]
+    fn text_beside_a_call_after_a_line_ends_a_wait_stays_on_screen_claude() {
+        text_beside_a_call_after_a_line_ends_a_wait_stays_on_screen(
+            "text-beside-call-after-wait-claude",
+            write_fake_claude_config,
+        );
+    }
+
+    /// A root agent that may spawn agents on the `fake` client, and the
+    /// `kid` it spawns on the `kidfake` client. Only `fake` follows
+    /// `write_config`: under `write_fake_claude_config` the boss speaks the
+    /// Messages API while the kid still speaks openai-compatible.
+    fn write_spawning_agents(dir: &Path, write_config: WriteConfig, boss: &FakeLlm, kid: &FakeLlm) {
+        write_config(dir, boss);
+        let kid_client = format!(
+            "\x20 - type: openai-compatible\n\
+             \x20   name: kidfake\n\
+             \x20   api_base: '{kid}'\n\
+             \x20   api_key: 'unused'\n\
+             \x20   models:\n\
+             \x20     - name: fake-model\n\
+             \x20       max_input_tokens: 100000\n\
+             \x20       supports_function_calling: true\n\
+             workspace_instructions: false\n",
+            kid = kid.api_base(),
+        );
+        replace_in_config(dir, "workspace_instructions: false\n", &kid_client);
+        for (name, config) in [
+            (
+                "boss",
+                "name: boss\n\
+                 description: Spawns the kid.\n\
+                 model: fake:fake-model\n\
+                 instructions: You are the boss.\n\
+                 can_spawn_agents: true\n",
+            ),
+            (
+                "kid",
+                "name: kid\n\
+                 description: Does the kid task.\n\
+                 model: kidfake:fake-model\n\
+                 instructions: You are the kid.\n",
+            ),
+        ] {
+            let agent_dir = dir.join("agents").join(name);
+            fs::create_dir_all(&agent_dir).unwrap();
+            fs::write(agent_dir.join("config.yaml"), config).unwrap();
+        }
+    }
+
+    /// The root agent's reply to a line that ended its `agent__collect`
+    /// writes text and collects again in the same response; the text is
+    /// on screen while that collect runs and once the turn has ended.
+    fn text_beside_a_collect_after_a_line_ends_a_collect_stays_on_screen(
+        scenario: &str,
+        write_config: WriteConfig,
+        session: Option<&str>,
+    ) {
+        let dir = fresh_config_dir(scenario);
+        let _guard = TempDirGuard(dir.clone());
+        let kid_gate = dir.join("kid.gate");
+        let collect = r#"{"id":"{spawned:kid}"}"#.to_string();
+        let mut replies = vec![
+            Reply::ToolCall {
+                name: "agent__spawn".to_string(),
+                arguments: r#"{"agent":"kid","prompt":"do the kid task"}"#.to_string(),
+            },
+            Reply::ToolCall {
+                name: "agent__collect".to_string(),
+                arguments: collect.clone(),
+            },
+            Reply::TextAndToolCall {
+                reasoning: Some("weighing it up w2r".to_string()),
+                text: format!("{FIRST_PARAGRAPH}\n\n{SECOND_PARAGRAPH}"),
+                name: "agent__collect".to_string(),
+                arguments: collect,
+            },
+        ];
+        replies.extend((0..4).map(|_| Reply::Text("all done d6n".to_string())));
+        let boss = FakeLlm::start(replies);
+        let kid = FakeLlm::start(vec![Reply::After {
+            gate: kid_gate.clone(),
+            reply: Box::new(Reply::Text("kid done k7d".to_string())),
+        }]);
+        write_spawning_agents(&dir, write_config, &boss, &kid);
+        let session_args = session.map(|name| ["-a", "boss", "-s", name]);
+        let mut pty = match session_args {
+            Some(args) => {
+                replace_in_config(&dir, "save_session: false", "save_session: true");
+                spawn_tui_with_args(&dir, &[], &args)
+            }
+            None => spawn_tui(&dir, &[]),
+        };
+        pty.wait_for(session.unwrap_or("no session"), PTY_DEADLINE)
+            .unwrap();
+        if session.is_none() {
+            pty.send(b".agent boss\r").unwrap();
+        }
+        pty.read_for(Duration::from_millis(2500));
+
+        pty.send(b"delegate it\r").unwrap();
+        let deadline = Instant::now() + PTY_DEADLINE;
+        while boss.served() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the model never called agent__collect"
+            );
+            pty.read_for(Duration::from_millis(100));
+        }
+        pty.read_for(Duration::from_millis(800));
+        pty.send(b"how is it going q2w\r").unwrap();
+        let deadline = Instant::now() + PTY_DEADLINE;
+        while boss.served() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "the line did not end the collect"
+            );
+            pty.read_for(Duration::from_millis(100));
+        }
+        pty.read_for(Duration::from_millis(1500));
+        let after_collect = &boss.bodies()[2];
+        assert!(
+            after_collect.contains("how is it going q2w")
+                && after_collect.contains(r#"\"status\":\"user_message\""#),
+            "the line did not end the collect: {after_collect}"
+        );
+        let frame = repainted_frame_showing(
+            &mut pty,
+            SECOND_PARAGRAPH,
+            "the reply beside the collect is not on screen while it runs",
+        );
+        assert!(
+            squeezed(&frame).contains("agentkidagent_kid_"),
+            "the collects did not fold into the kid's row:\n{frame}"
+        );
+        for paragraph in [FIRST_PARAGRAPH, SECOND_PARAGRAPH] {
+            assert!(
+                squeezed(&frame).contains(&squeezed(paragraph)),
+                "{paragraph:?} written beside the collect is not on screen while it runs:\n{frame}"
+            );
+        }
+        fs::write(&kid_gate, "").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done d6n", 0, "the reply after the collect");
+        assert_text_beside_the_call_shown(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+        let (Some(name), Some(args)) = (session, session_args) else {
+            return;
+        };
+        let mut pty = spawn_tui_with_args(&dir, &[], &args);
+        pty.wait_for(name, PTY_DEADLINE).unwrap();
+        assert_text_beside_the_call_shown(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+    }
+
+    #[test]
+    fn text_beside_a_collect_after_a_line_ends_a_collect_stays_on_screen_openai() {
+        text_beside_a_collect_after_a_line_ends_a_collect_stays_on_screen(
+            "text-beside-collect",
+            write_fake_llm_config,
+            None,
+        );
+    }
+
+    #[test]
+    fn text_beside_a_collect_after_a_line_ends_a_collect_stays_on_screen_claude() {
+        text_beside_a_collect_after_a_line_ends_a_collect_stays_on_screen(
+            "text-beside-collect-claude",
+            write_fake_claude_config,
+            None,
+        );
+    }
+
+    #[test]
+    fn text_beside_a_collect_in_a_session_stays_on_screen_and_on_resume_openai() {
+        text_beside_a_collect_after_a_line_ends_a_collect_stays_on_screen(
+            "text-beside-collect-session",
+            write_fake_llm_config,
+            Some("collect-s8n"),
+        );
+    }
+
+    #[test]
+    fn text_beside_a_collect_in_a_session_stays_on_screen_and_on_resume_claude() {
+        text_beside_a_collect_after_a_line_ends_a_collect_stays_on_screen(
+            "text-beside-collect-session-claude",
+            write_fake_claude_config,
+            Some("collect-s8n"),
+        );
+    }
+
+    /// A text-only reply while the kid still runs makes the engine remind
+    /// the model of it; the replies to that reminder, and to a line that
+    /// ends their collect, write text beside a collect, and all of it is on
+    /// screen while the last collect runs and once the turn has ended.
+    fn text_beside_a_collect_after_the_pending_agent_reminder_stays_on_screen(
+        scenario: &str,
+        write_config: WriteConfig,
+    ) {
+        let dir = fresh_config_dir(scenario);
+        let _guard = TempDirGuard(dir.clone());
+        let kid_gate = dir.join("kid.gate");
+        let collect = r#"{"id":"{spawned:kid}"}"#.to_string();
+        let mut replies = vec![
+            Reply::ToolCall {
+                name: "agent__spawn".to_string(),
+                arguments: r#"{"agent":"kid","prompt":"do the kid task"}"#.to_string(),
+            },
+            Reply::Text("Spawned the kid f1r.".to_string()),
+            Reply::TextAndToolCall {
+                reasoning: Some("weighing it up w2r".to_string()),
+                text: "Waiting on the kid g2r.".to_string(),
+                name: "agent__collect".to_string(),
+                arguments: collect.clone(),
+            },
+            Reply::TextAndToolCall {
+                reasoning: Some("weighing it up w2r".to_string()),
+                text: "It is going well h3r.".to_string(),
+                name: "agent__collect".to_string(),
+                arguments: collect,
+            },
+        ];
+        replies.extend((0..4).map(|_| Reply::Text("all done d6n".to_string())));
+        let boss = FakeLlm::start(replies);
+        let kid = FakeLlm::start(vec![Reply::After {
+            gate: kid_gate.clone(),
+            reply: Box::new(Reply::Text("kid done k7d".to_string())),
+        }]);
+        write_spawning_agents(&dir, write_config, &boss, &kid);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.send(b".agent boss\r").unwrap();
+        pty.read_for(Duration::from_millis(2500));
+
+        pty.send(b"delegate it\r").unwrap();
+        let deadline = Instant::now() + PTY_DEADLINE;
+        while boss.served() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "the model never answered the reminder"
+            );
+            pty.read_for(Duration::from_millis(100));
+        }
+        pty.read_for(Duration::from_millis(800));
+        pty.send(b"how is it going q2w\r").unwrap();
+        let deadline = Instant::now() + PTY_DEADLINE;
+        while boss.served() < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "the line did not end the collect"
+            );
+            pty.read_for(Duration::from_millis(100));
+        }
+        pty.read_for(Duration::from_millis(1500));
+        let reply_texts = [
+            "Spawned the kid f1r.",
+            "Waiting on the kid g2r.",
+            "It is going well h3r.",
+        ];
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "It is going well h3r.",
+            "the reply beside the last collect is not on screen while it runs",
+        );
+        assert!(
+            squeezed(&frame).contains("agentkidagent_kid_"),
+            "the collects did not fold into the kid's row:\n{frame}"
+        );
+        for reply in reply_texts {
+            assert!(
+                squeezed(&frame).contains(&squeezed(reply)),
+                "{reply:?} is not on screen while the collect runs:\n{frame}"
+            );
+        }
+        fs::write(&kid_gate, "").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done d6n", 0, "the reply after the collect");
+        let frame = repainted_frame_showing(&mut pty, "all done d6n", "the turn's last reply");
+        for reply in reply_texts {
+            assert!(
+                squeezed(&frame).contains(&squeezed(reply)),
+                "{reply:?} is not on screen after the turn:\n{frame}"
+            );
+        }
+        quit_clearing_any_draft(&mut pty);
+    }
+
+    #[test]
+    fn text_beside_a_collect_after_the_pending_agent_reminder_stays_on_screen_openai() {
+        text_beside_a_collect_after_the_pending_agent_reminder_stays_on_screen(
+            "text-beside-collect-reminder",
+            write_fake_llm_config,
+        );
+    }
+
+    #[test]
+    fn text_beside_a_collect_after_the_pending_agent_reminder_stays_on_screen_claude() {
+        text_beside_a_collect_after_the_pending_agent_reminder_stays_on_screen(
+            "text-beside-collect-reminder-claude",
+            write_fake_claude_config,
+        );
+    }
+
+    /// A text-only reply with a todo left open makes the engine prompt the
+    /// model to carry on; the reply to that prompt writes text beside a
+    /// call, and every reply is on screen once the turn has ended.
+    fn text_beside_a_call_after_auto_continue_stays_on_screen(
+        scenario: &str,
+        write_config: WriteConfig,
+    ) {
+        let dir = fresh_config_dir(scenario);
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![
+            Reply::ToolCall {
+                name: "todo__init".to_string(),
+                arguments: r#"{"goal": "echo it"}"#.to_string(),
+            },
+            Reply::ToolCall {
+                name: "todo__add".to_string(),
+                arguments: r#"{"task": "echo the mark"}"#.to_string(),
+            },
+            Reply::Text("Planned it f1r.".to_string()),
+            Reply::TextAndToolCall {
+                reasoning: Some("weighing it up w2r".to_string()),
+                text: "Echoing it now g2r.".to_string(),
+                name: "fixture_echo".to_string(),
+                arguments: "{}".to_string(),
+            },
+            Reply::Text("all done d6n".to_string()),
+        ]);
+        write_config(&dir, &fake);
+        let path = dir.join("config.yaml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config.push_str(
+            "auto_continue: true\nmax_auto_continues: 1\nenabled_tools:\n  - fixture_echo\n",
+        );
+        fs::write(&path, config).unwrap();
+        write_tool(&dir, "fixture_echo.sh", ECHO_TOOL);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+
+        pty.send(b"echo it\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done d6n", 0, "the reply after the call");
+        let frame = repainted_frame_showing(&mut pty, "all done d6n", "the turn's last reply");
+        for reply in ["Planned it f1r.", "Echoing it now g2r."] {
+            assert!(
+                squeezed(&frame).contains(&squeezed(reply)),
+                "{reply:?} is not on screen after the turn:\n{frame}"
+            );
+        }
+        quit_clearing_any_draft(&mut pty);
+    }
+
+    #[test]
+    fn text_beside_a_call_after_auto_continue_stays_on_screen_openai() {
+        text_beside_a_call_after_auto_continue_stays_on_screen(
+            "text-beside-call-auto-continue",
+            write_fake_llm_config,
+        );
+    }
+
+    #[test]
+    fn text_beside_a_call_after_auto_continue_stays_on_screen_claude() {
+        text_beside_a_call_after_auto_continue_stays_on_screen(
+            "text-beside-call-auto-continue-claude",
+            write_fake_claude_config,
+        );
     }
 }
 
@@ -2061,13 +2637,29 @@ mod editor_status_history_reset_and_bare_agent {
                 bodies.join("\n---\n")
             ));
         } else {
-            // The walked entry sits in every request's history already; only
-            // one more mention proves it rode as a new message.
-            if bodies[4].matches("h2-w4q").count() != bodies[3].matches("h2-w4q").count() + 1 {
+            // The walked entry sits in every request's history already; the
+            // mid-turn copies on top of that prove it rode as a new message.
+            if bodies[4].matches("h2-w4q").count()
+                != bodies[3].matches("h2-w4q").count() + MID_TURN_COPIES
+            {
                 misses.push(format!(
                     "the draft Alt+Up held in the queue did not ride the next request as a new \
                  user message:\n{}\n--- previous request ---\n{}",
                     bodies[4], bodies[3]
+                ));
+            }
+            let rows = messages(&bodies[4]);
+            let drained = rows
+                .iter()
+                .rposition(|r| r.0 == "tool" && r.1.contains("h2-w4q"));
+            let next = drained.and_then(|at| rows.get(at + 1));
+            if !next.is_some_and(|r| {
+                r.0 == "user" && r.1.contains("[The user sent you") && r.1.contains("h2-w4q")
+            }) {
+                misses.push(format!(
+                    "the message after the drained tool result is not a mid-turn user turn carrying \
+                     `h2-w4q` (got {next:?}):\n{}",
+                    bodies[4]
                 ));
             }
             if bodies[4].contains("q-w4q") {

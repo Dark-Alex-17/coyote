@@ -885,6 +885,28 @@ pub fn write_fake_llm_config(dir: &Path, fake: &FakeLlm) {
     .unwrap();
 }
 
+/// The fake-LLM config with its client speaking the Anthropic Messages
+/// API (`type: claude`) to `fake`.
+pub fn write_fake_claude_config(dir: &Path, fake: &FakeLlm) {
+    write_fake_llm_config(dir, fake);
+    replace_in_config(dir, "type: openai-compatible", "type: claude");
+}
+
+/// Replaces `from` with `to` in the config dir's `config.yaml`. `from` must
+/// occur exactly once, so a case whose config drifted fails rather than
+/// running on an unchanged or doubly edited config.
+pub fn replace_in_config(dir: &Path, from: &str, to: &str) {
+    let path = dir.join("config.yaml");
+    let config = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        config.matches(from).count(),
+        1,
+        "{from:?} is not in {} exactly once:\n{config}",
+        path.display()
+    );
+    fs::write(&path, config.replace(from, to)).unwrap();
+}
+
 /// Writes `extra` top-level YAML after the fake-LLM config, so a case can
 /// add a setting (`document_loaders`, `enabled_tools`) while keeping
 /// the fake model.
@@ -964,6 +986,39 @@ pub const RECORDING_CONFIRM_TOOL: &str = "#!/usr/bin/env bash\n\
 
 pub fn squeezed(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// The messages of a chat request body, as (role, text, tool_call ids,
+/// tool_call_id) rows. A content that is not a plain string comes back as
+/// its JSON text.
+pub fn messages(body: &str) -> Vec<(String, String, Vec<String>, Option<String>)> {
+    let json: serde_json::Value = serde_json::from_str(body).expect("a JSON request body");
+    json["messages"]
+        .as_array()
+        .expect("a messages array")
+        .iter()
+        .map(|m| {
+            let text = match &m["content"] {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let calls = m["tool_calls"]
+                .as_array()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .filter_map(|c| c["id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                m["role"].as_str().unwrap_or_default().to_string(),
+                text,
+                calls,
+                m["tool_call_id"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
 }
 
 /// What the binary wrote after it last left the alternate screen, escapes
@@ -1702,6 +1757,13 @@ pub const REPAINT_SETTLE: Duration = Duration::from_millis(500);
 pub const STOP_NOTICE: &str = "Rewind stops at the last";
 pub const MACRO_STOP_NOTICE: &str = "Rewind stops at the last macro turn";
 pub const MID_TURN_MARKER: &str = "(sent mid-turn)";
+/// How many times a request body carries a line the user sent mid-turn once
+/// the model has read it: the copy in the tool result's notifications and the
+/// user turn that follows the result. This holds for the harness's
+/// fake:fake-model, which accepts a user turn after tool results (see
+/// Model::accepts_user_after_tool); a model that refuses one carries the
+/// notification copy only.
+pub const MID_TURN_COPIES: usize = 2;
 /// xterm's legacy encoding of Alt+Up.
 pub const ALT_UP: &[u8] = b"\x1b[1;3A";
 pub const DOWN: &[u8] = b"\x1b[B";

@@ -3284,9 +3284,10 @@ mod sent_line_failed_macro_and_sigterm {
     /// tool B sleeps in the SAME turn the strip is gone and both lines are
     /// prompt cells with a faded `(sent mid-turn)` marker. Alt+Up on the
     /// empty composer brings nothing back. A later `late-three` is queued,
-    /// Alt+Up pulls THAT line
-    /// (not a sent one) into the composer, Enter re-queues it, and releasing
-    /// B sends it; three requests in all.
+    /// Alt+Up pulls THAT line (not a sent one) into the composer, Enter
+    /// re-queues it, and releasing B sends it; three requests in all. Each
+    /// drained line reaches the model as its result's notification copy and
+    /// once more in the user turn right after that result.
     #[test]
     fn a_sent_line_leaves_the_strip_mid_turn_and_alt_up_never_pops_it() {
         let dir = fresh_config_dir("sent-strip");
@@ -3439,28 +3440,72 @@ mod sent_line_failed_macro_and_sigterm {
                 bodies.join("\n---\n")
             ));
         } else {
-            if !bodies[1].contains("sent-one-w3") || !bodies[1].contains("sent-two-w3") {
-                misses.push(format!(
-                    "the two lines queued during tool A did not ride request 2:\n{}",
-                    bodies[1]
-                ));
+            for line in ["sent-one-w3", "sent-two-w3"] {
+                let times = bodies[1].matches(line).count();
+                if times != MID_TURN_COPIES {
+                    misses.push(format!(
+                        "`{line}` appears {times} times in request 2; expected {MID_TURN_COPIES} \
+                         (notification copy + user turn):\n{}",
+                        bodies[1]
+                    ));
+                }
             }
-            if !bodies[2].contains("late-three-w3") {
+            let times = bodies[2].matches("late-three-w3").count();
+            if times != MID_TURN_COPIES {
                 misses.push(format!(
-                    "the line re-queued during tool B did not ride request 3:\n{}",
+                    "the line re-queued during tool B appears {times} times in request 3; \
+                     expected {MID_TURN_COPIES} (notification copy + user turn):\n{}",
                     bodies[2]
                 ));
             }
-            // The sent lines stay in the history exactly once each: a
-            // resurrected line would be sent again as a new user message.
+            // A resurrected line would be sent again as a new user message.
             for line in ["sent-one-w3", "sent-two-w3"] {
                 let times = bodies[2].matches(line).count();
-                if times != 1 {
+                if times != MID_TURN_COPIES {
                     misses.push(format!(
-                        "`{line}` appears {times} times in request 3 (sent again?):\n{}",
+                        "`{line}` appears {times} times in request 3; expected {MID_TURN_COPIES} \
+                         (notification copy + user turn); more means it was sent again, fewer \
+                         means the user turn is missing:\n{}",
                         bodies[2]
                     ));
                 }
+            }
+            let rows = messages(&bodies[2]);
+            let drained = rows
+                .iter()
+                .position(|r| r.0 == "tool" && r.1.contains("sent-one-w3"));
+            let next = drained.and_then(|at| rows.get(at + 1));
+            let answered = next.is_some_and(|r| {
+                let one = r.1.find("sent-one-w3");
+                let two = r.1.find("sent-two-w3");
+                r.0 == "user"
+                    && r.1
+                        .contains("[The user sent you these 2 messages while you were working")
+                    && one.is_some()
+                    && one < two
+            });
+            if !answered {
+                misses.push(format!(
+                    "the message after the drained round's tool result is not a user turn \
+                     carrying the two-message header and both lines oldest first \
+                     (got {next:?}):\n{}",
+                    bodies[2]
+                ));
+            }
+            let last_tool = rows.iter().rposition(|r| r.0 == "tool");
+            let next = last_tool.and_then(|at| rows.get(at + 1));
+            let answered = next.is_some_and(|r| {
+                r.0 == "user"
+                    && r.1
+                        .contains("[The user sent you this message while you were working")
+                    && r.1.contains("late-three-w3")
+            });
+            if !answered {
+                misses.push(format!(
+                    "the message after the last tool result is not a user turn carrying the \
+                     mid-turn header and `late-three-w3` (got {next:?}):\n{}",
+                    bodies[2]
+                ));
             }
         }
         let frame = next_frame(&mut pty, &mut toggle);

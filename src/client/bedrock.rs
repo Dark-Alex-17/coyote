@@ -302,7 +302,9 @@ impl BedrockStreamState {
 
 /// Reasoning only ever arrives through `contentBlockDelta`: a Converse
 /// `contentBlockStart` carries nothing but `toolUse`, so the thinking phase
-/// opens at the first reasoning delta.
+/// opens at the first reasoning delta, whether it carries text or a
+/// signature (a block whose reasoning is omitted streams only its
+/// signature).
 fn bedrock_handle_stream_event(
     smithy_type: &str,
     data: &Value,
@@ -334,13 +336,13 @@ fn bedrock_handle_stream_event(
             if let Some(text) = data["delta"]["text"].as_str() {
                 handler.text(text)?;
             } else if let Some(text) = data["delta"]["reasoningContent"]["text"].as_str() {
-                if !state.reasoning_open {
-                    handler.thinking_started();
-                }
+                handler.thinking_started();
                 state.reasoning_open = true;
                 state.thinking_text.push_str(text);
             } else if let Some(signature) = data["delta"]["reasoningContent"]["signature"].as_str()
             {
+                handler.thinking_started();
+                state.reasoning_open = true;
                 state.thinking_signature.push_str(signature);
             } else if let Some(redacted_data) =
                 data["delta"]["reasoningContent"]["redactedContent"].as_str()
@@ -353,12 +355,13 @@ fn bedrock_handle_stream_event(
             }
         }
         "contentBlockStop" => {
-            if state.reasoning_open {
-                state.reasoning_open = false;
-                handler.thinking_block(ThinkingBlock::Thinking {
-                    thinking: mem::take(&mut state.thinking_text),
-                    signature: mem::take(&mut state.thinking_signature),
-                });
+            if mem::take(&mut state.reasoning_open) {
+                let thinking = mem::take(&mut state.thinking_text);
+                let signature = mem::take(&mut state.thinking_signature);
+                // An empty unsigned block has nothing the API would accept on replay.
+                if !thinking.is_empty() || !signature.is_empty() {
+                    handler.thinking_block(ThinkingBlock::Thinking { thinking, signature });
+                }
             }
             handler.thinking_stopped();
             if !state.function_name.is_empty() {
@@ -423,6 +426,11 @@ fn build_chat_completions_body(
     let system_message = extract_system_message(&mut messages);
 
     let mut network_image_urls = vec![];
+    // Claude on Converse accepts text blocks after the toolResult blocks of
+    // the same user message, and a separate user message would break
+    // Converse's role alternation. Other Converse models reject text mixed
+    // with tool results, so they rely on the copy in the tool output.
+    let user_after_tool = is_anthropic_model(model) && model.accepts_user_after_tool();
 
     let messages_len = messages.len();
     let messages: Vec<Value> = messages
@@ -482,6 +490,7 @@ fn build_chat_completions_body(
                     sequence,
                     round_starts,
                 }) => {
+                    let user_text_block = |text: String| json!({ "text": text });
                     if !sequence {
                         let mut assistant_parts = vec![];
                         let mut user_parts = vec![];
@@ -519,6 +528,14 @@ fn build_chat_completions_body(
                                 }
                             }));
                         }
+                        if user_after_tool {
+                            user_parts.extend(
+                                tool_results
+                                    .iter()
+                                    .filter_map(ToolResult::user_turn_text)
+                                    .map(user_text_block),
+                            );
+                        }
                         // Empty tool_results (reachable via deserialized sessions) must not emit an empty pair.
                         if assistant_parts.is_empty() {
                             vec![]
@@ -542,6 +559,7 @@ fn build_chat_completions_body(
                         let mut messages = vec![];
                         let mut assistant_parts: Vec<Value> = vec![];
                         let mut user_parts: Vec<Value> = vec![];
+                        let mut pending_user_text: Vec<String> = vec![];
                         let mut chunk_ids: HashSet<&str> = HashSet::new();
                         for (index, tool_result) in tool_results.iter().enumerate() {
                             let id_collision = tool_result
@@ -557,6 +575,7 @@ fn build_chat_completions_body(
                                 messages.push(
                                     json!({ "role": "assistant", "content": assistant_parts }),
                                 );
+                                user_parts.extend(pending_user_text.drain(..).map(user_text_block));
                                 messages.push(json!({ "role": "user", "content": user_parts }));
                                 assistant_parts = vec![];
                                 user_parts = vec![];
@@ -597,10 +616,14 @@ fn build_chat_completions_body(
                                     "content": bedrock_tool_result_blocks(tool_result)
                                 }
                             }));
+                            if user_after_tool {
+                                pending_user_text.extend(tool_result.user_turn_text());
+                            }
                         }
                         if !assistant_parts.is_empty() {
                             messages
                                 .push(json!({ "role": "assistant", "content": assistant_parts }));
+                            user_parts.extend(pending_user_text.drain(..).map(user_text_block));
                             messages.push(json!({ "role": "user", "content": user_parts }));
                         }
                         messages
@@ -682,7 +705,9 @@ fn build_chat_completions_body(
 }
 
 /// Converse rejects cachePoint blocks for models that don't support them
-/// (e.g. openai.gpt-*), so caching is only applied to Anthropic models.
+/// (e.g. openai.gpt-*), and text blocks mixed with toolResult blocks for
+/// non-Claude models, so both cache points and the user's mid-turn text are
+/// only sent to Anthropic models.
 fn is_anthropic_model(model: &Model) -> bool {
     let name = model.real_name();
     name.contains("anthropic.") || name.contains("claude")
@@ -805,12 +830,12 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
             } else if let Some(reasoning_text) =
                 item["reasoningContent"]["reasoningText"].as_object()
             {
-                if let Some(v) = json_str_from_map(reasoning_text, "text") {
+                let text = json_str_from_map(reasoning_text, "text").unwrap_or_default();
+                let signature = json_str_from_map(reasoning_text, "signature").unwrap_or_default();
+                if !text.is_empty() || !signature.is_empty() {
                     thinking.push(ThinkingBlock::Thinking {
-                        thinking: v.to_string(),
-                        signature: json_str_from_map(reasoning_text, "signature")
-                            .unwrap_or_default()
-                            .to_string(),
+                        thinking: text.to_string(),
+                        signature: signature.to_string(),
                     });
                 }
             } else if let Some(v) = item["reasoningContent"]["redactedContent"].as_str() {
@@ -1065,6 +1090,25 @@ mod tests {
     }
 
     fn build_body_with(tool_results: Vec<ToolResult>, text: &str, sequence: bool) -> Value {
+        build_body_for(&Model::new("bedrock", "test"), tool_results, text, sequence, vec![], false)
+    }
+
+    fn build_body(tool_results: Vec<ToolResult>) -> Value {
+        build_body_with(tool_results, "", true)
+    }
+
+    fn build_body_rounds(tool_results: Vec<ToolResult>, round_starts: Vec<usize>) -> Value {
+        build_body_for(&Model::new("bedrock", "test"), tool_results, "", true, round_starts, false)
+    }
+
+    fn build_body_for(
+        model: &Model,
+        tool_results: Vec<ToolResult>,
+        text: &str,
+        sequence: bool,
+        round_starts: Vec<usize>,
+        prompt_cache: bool,
+    ) -> Value {
         let data = ChatCompletionsData {
             messages: vec![
                 Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
@@ -1074,35 +1118,6 @@ mod tests {
                         tool_results,
                         text: text.to_string(),
                         sequence,
-                        round_starts: vec![],
-                    }),
-                ),
-            ],
-            temperature: None,
-            top_p: None,
-            reasoning_effort: None,
-            functions: None,
-            stream: false,
-            prompt_cache_ttl: None,
-            structured_output: None,
-        };
-        build_chat_completions_body(data, &Model::new("bedrock", "test"), false).unwrap()
-    }
-
-    fn build_body(tool_results: Vec<ToolResult>) -> Value {
-        build_body_with(tool_results, "", true)
-    }
-
-    fn build_body_rounds(tool_results: Vec<ToolResult>, round_starts: Vec<usize>) -> Value {
-        let data = ChatCompletionsData {
-            messages: vec![
-                Message::new(MessageRole::User, MessageContent::Text("hello".to_string())),
-                Message::new(
-                    MessageRole::Assistant,
-                    MessageContent::ToolCalls(MessageContentToolCalls {
-                        tool_results,
-                        text: String::new(),
-                        sequence: true,
                         round_starts,
                     }),
                 ),
@@ -1115,7 +1130,8 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
         };
-        build_chat_completions_body(data, &Model::new("bedrock", "test"), false).unwrap()
+        build_chat_completions_body(data, model, prompt_cache)
+            .unwrap()
     }
 
     fn tool_result_content_block(output: Value) -> Value {
@@ -1693,6 +1709,13 @@ mod tests {
                             }
                         },
                         { "reasoningContent": { "redactedContent": "b64data" } },
+                        {
+                            "reasoningContent": {
+                                "reasoningText": { "signature": "sig_only" }
+                            }
+                        },
+                        { "reasoningContent": { "reasoningText": { "text": "" } } },
+                        { "reasoningContent": { "reasoningText": {} } },
                         { "text": "answer" },
                         {
                             "toolUse": {
@@ -1710,7 +1733,7 @@ mod tests {
 
         assert_eq!(output.text, "answer");
         assert_eq!(output.tool_calls.len(), 1);
-        assert_eq!(output.thinking.len(), 2);
+        assert_eq!(output.thinking.len(), 3);
         match &output.thinking[0] {
             ThinkingBlock::Thinking {
                 thinking,
@@ -1724,6 +1747,11 @@ mod tests {
         assert!(matches!(
             &output.thinking[1],
             ThinkingBlock::RedactedThinking { data } if data == "b64data"
+        ));
+        assert!(matches!(
+            &output.thinking[2],
+            ThinkingBlock::Thinking { thinking, signature }
+                if thinking.is_empty() && signature == "sig_only"
         ));
     }
 
@@ -1812,6 +1840,127 @@ mod tests {
                 [detached_pair(), detached_pair()].concat()
             );
         }
+
+        #[test]
+        #[serial_test::serial]
+        fn an_empty_unsigned_reasoning_block_is_not_kept() {
+            let (events, handler) = feed(&[
+                (
+                    "contentBlockDelta",
+                    json!({ "delta": { "reasoningContent": { "text": "" } } }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 0 })),
+            ]);
+            assert_eq!(events, detached_pair());
+            let (_, _, thinking, _) = handler.take();
+            assert!(thinking.is_empty(), "{thinking:?}");
+        }
+
+        /// Interleaved reasoning around the reply text, then a tool call.
+        /// `reasoning` is the text each reasoning block streams, or None for
+        /// a block that carries only its signature.
+        fn interleaved_events(reasoning: Option<&str>) -> Vec<(&'static str, Value)> {
+            let reasoning_block = |index: usize, signature: &str| {
+                let mut events = vec![("contentBlockStart", json!({ "contentBlockIndex": index }))];
+                if let Some(reasoning) = reasoning {
+                    events.push((
+                        "contentBlockDelta",
+                        json!({
+                            "contentBlockIndex": index,
+                            "delta": { "reasoningContent": { "text": reasoning } }
+                        }),
+                    ));
+                }
+                events.push((
+                    "contentBlockDelta",
+                    json!({
+                        "contentBlockIndex": index,
+                        "delta": { "reasoningContent": { "signature": signature } }
+                    }),
+                ));
+                events.push(("contentBlockStop", json!({ "contentBlockIndex": index })));
+                events
+            };
+            let mut events = reasoning_block(0, "sig_a");
+            events.extend([
+                (
+                    "contentBlockDelta",
+                    json!({ "contentBlockIndex": 1, "delta": { "text": "visible " } }),
+                ),
+                (
+                    "contentBlockDelta",
+                    json!({ "contentBlockIndex": 1, "delta": { "text": "reply" } }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 1 })),
+            ]);
+            events.extend(reasoning_block(2, "sig_b"));
+            events.extend([
+                (
+                    "contentBlockStart",
+                    json!({
+                        "contentBlockIndex": 3,
+                        "start": { "toolUse": { "toolUseId": "tool_1", "name": "agent__collect" } }
+                    }),
+                ),
+                (
+                    "contentBlockDelta",
+                    json!({
+                        "contentBlockIndex": 3,
+                        "delta": { "toolUse": { "input": "{\"id\":\"agent_x\"}" } }
+                    }),
+                ),
+                ("contentBlockStop", json!({ "contentBlockIndex": 3 })),
+                ("messageStop", json!({ "stopReason": "tool_use" })),
+            ]);
+            events
+        }
+
+        fn assert_interleaved_response_survives(reasoning: Option<&str>) {
+            let (mut handler, mut rx) = new_handler();
+            let mut state = BedrockStreamState::default();
+            for (smithy_type, data) in &interleaved_events(reasoning) {
+                bedrock_handle_stream_event(smithy_type, data, &mut state, &mut handler).unwrap();
+            }
+            handler.done();
+
+            let mut streamed = String::new();
+            while let Ok(event) = rx.try_recv() {
+                if let SseEvent::Text(text) = event {
+                    streamed.push_str(&text);
+                }
+            }
+            assert_eq!(streamed, "visible reply");
+            let (text, tool_calls, blocks, _) = handler.take();
+            assert_eq!(text, "visible reply");
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].name, "agent__collect");
+            assert_eq!(tool_calls[0].arguments, json!({ "id": "agent_x" }));
+            let reasoning = reasoning.unwrap_or_default();
+            assert_eq!(
+                json!(blocks),
+                json!([
+                    { "type": "thinking", "thinking": reasoning, "signature": "sig_a" },
+                    { "type": "thinking", "thinking": reasoning, "signature": "sig_b" },
+                ])
+            );
+        }
+
+        #[test]
+        fn text_between_two_reasoning_blocks_survives_with_both_blocks_in_order() {
+            assert_interleaved_response_survives(Some("hmm"));
+        }
+
+        #[test]
+        fn signature_only_reasoning_blocks_are_kept_apart_around_the_text() {
+            assert_interleaved_response_survives(None);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn signature_only_reasoning_blocks_publish_a_pair_each() {
+            let (events, _) = feed(&interleaved_events(None));
+            assert_eq!(events, [detached_pair(), detached_pair()].concat());
+        }
     }
 
     #[test]
@@ -1862,6 +2011,91 @@ mod tests {
             body.to_string(),
             r#"{"inferenceConfig":{},"messages":[{"role":"user","content":[{"text":"hello"}]}]}"#
         );
+    }
+
+    fn user_message_result(id: &str, message: &str) -> ToolResult {
+        let mut result = sequence_tool_result(id, None);
+        result.user_messages = vec![message.into()];
+        result
+    }
+
+    fn block_kinds(message: &Value) -> Vec<&str> {
+        message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| {
+                block
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .next()
+                    .unwrap()
+                    .as_str()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_model_gets_user_turn_text_before_the_cache_point() {
+        let last = user_message_result("tool_B", "hi");
+        let expected = last.user_turn_text().unwrap();
+        let body = build_body_for(
+            &Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            vec![sequence_tool_result("tool_A", None), last],
+            "",
+            false,
+            vec![],
+            true,
+        );
+
+        let user = &body["messages"][2];
+        assert_eq!(
+            block_kinds(user),
+            ["toolResult", "toolResult", "text", "cachePoint"],
+            "body: {body}"
+        );
+        assert_eq!(user["content"][2]["text"], expected);
+    }
+
+    #[test]
+    fn non_anthropic_or_flagged_model_gets_no_user_turn_text() {
+        for model in [
+            Model::new("bedrock", "amazon.nova-pro-v1:0"),
+            Model::refusing_user_after_tool("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+        ] {
+            let body = build_body_for(
+                &model,
+                vec![user_message_result("tool_A", "hi")],
+                "",
+                false,
+                vec![],
+                false,
+            );
+
+            assert_eq!(block_kinds(&body["messages"][2]), ["toolResult"], "body: {body}");
+        }
+    }
+
+    #[test]
+    fn sequence_puts_user_turn_text_in_its_own_round_only() {
+        let body = build_body_for(
+            &Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            vec![
+                user_message_result("tool_A", "hi"),
+                sequence_tool_result("tool_B", None),
+                sequence_tool_result("tool_C", None),
+            ],
+            "",
+            true,
+            vec![2],
+            false,
+        );
+
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5, "body: {body}");
+        assert_eq!(block_kinds(&messages[2]), ["toolResult", "toolResult", "text"]);
+        assert_eq!(block_kinds(&messages[4]), ["toolResult"]);
     }
 }
 

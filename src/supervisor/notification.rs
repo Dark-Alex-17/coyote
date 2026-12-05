@@ -34,6 +34,86 @@ impl Channel {
     }
 }
 
+macro_rules! replying_keeps_the_turn {
+    () => {
+        "Replying does not end your turn: write the reply, then keep working in the same response."
+    };
+}
+
+macro_rules! thinking_is_hidden {
+    () => {
+        "Write the reply as response text; your thinking is not shown to the user. "
+    };
+}
+
+macro_rules! mid_turn_reply_rule {
+    () => {
+        concat!(
+            "Reply to it in text now, before any other tool call. ",
+            thinking_is_hidden!(),
+            replying_keeps_the_turn!()
+        )
+    };
+}
+
+/// How the model must answer a message the user typed mid-turn.
+pub(crate) const MID_TURN_REPLY_RULE: &str = mid_turn_reply_rule!();
+/// `MID_TURN_REPLY_RULE` for several messages at once.
+const MID_TURN_REPLY_RULE_PLURAL: &str = concat!(
+    "Reply to them in text now, before any other tool call. ",
+    thinking_is_hidden!(),
+    replying_keeps_the_turn!()
+);
+
+/// Heads the user turn that carries a single mid-turn message.
+pub(crate) const USER_TURN_HEADER: &str = concat!(
+    "[The user sent you this message while you were working. ",
+    mid_turn_reply_rule!(),
+    "]"
+);
+/// `USER_TURN_HEADER` for `count` messages, numbered below it.
+pub(crate) fn user_turn_header_plural(count: usize) -> String {
+    format!(
+        "[The user sent you these {count} messages while you were working, oldest first. \
+         {MID_TURN_REPLY_RULE_PLURAL}]"
+    )
+}
+/// `USER_TURN_HEADER` without the reply instruction, for a message an
+/// earlier round already asked the model to answer.
+pub(crate) const USER_TURN_RECORD_HEADER: &str =
+    "[Earlier in this turn the user sent this message while you were working.]";
+/// `USER_TURN_RECORD_HEADER` for `count` messages, numbered below it.
+pub(crate) fn user_turn_record_header_plural(count: usize) -> String {
+    format!(
+        "[Earlier in this turn the user sent these {count} messages while you were working, \
+         oldest first.]"
+    )
+}
+
+/// What a tool result's notifications tell the model when the user typed a
+/// message mid-turn.
+pub(crate) const USER_MESSAGE_INSTRUCTION: &str = concat!(
+    "The user sent you a message while you were working (its text is in \
+     system_notifications). ",
+    mid_turn_reply_rule!()
+);
+/// `USER_MESSAGE_INSTRUCTION` for a message whose images ride on the result.
+pub(crate) const USER_MESSAGE_WITH_IMAGES_INSTRUCTION: &str = concat!(
+    "The user sent you a message while you were working (its text is in \
+     system_notifications; its images are attached to this result). ",
+    mid_turn_reply_rule!()
+);
+/// `USER_MESSAGE_INSTRUCTION` for a message with images, sent to a model
+/// that takes no user content after tool results (see
+/// `Model::accepts_user_after_tool`). The chat-completions and Gemini
+/// serializers then drop the images while Claude, Bedrock and Responses keep
+/// them in the tool result, so the wording holds either way.
+pub(crate) const USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION: &str = concat!(
+    "The user sent you a message while you were working (its text is in \
+     system_notifications; its images may not have been sent to this model). ",
+    mid_turn_reply_rule!()
+);
+
 /// One entry of the `system_notifications` channel, delivered to the context
 /// that owns the queue by merging onto the last tool result of a batch.
 #[derive(Clone, Debug)]
@@ -524,6 +604,44 @@ mod tests {
                 typed.to_value()
             );
         }
+    }
+
+    #[test]
+    fn user_message_instructions_end_with_the_mid_turn_reply_rule() {
+        assert_eq!(
+            MID_TURN_REPLY_RULE,
+            "Reply to it in text now, before any other tool call. Write the reply as response \
+             text; your thinking is not shown to the user. Replying does not end your turn: \
+             write the reply, then keep working in the same response."
+        );
+        assert!(MID_TURN_REPLY_RULE.contains("your thinking is not shown to the user"));
+        assert!(MID_TURN_REPLY_RULE_PLURAL.contains("your thinking is not shown to the user"));
+        assert!(USER_MESSAGE_INSTRUCTION.ends_with(MID_TURN_REPLY_RULE));
+        assert!(USER_MESSAGE_WITH_IMAGES_INSTRUCTION.ends_with(MID_TURN_REPLY_RULE));
+        assert!(USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION.ends_with(MID_TURN_REPLY_RULE));
+        assert!(
+            USER_MESSAGE_WITH_IMAGES_INSTRUCTION.contains("its images are attached to this result")
+        );
+        assert!(
+            USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION
+                .contains("its images may not have been sent to this model")
+        );
+    }
+
+    #[test]
+    fn plural_user_turn_headers_name_the_count() {
+        assert_eq!(
+            user_turn_header_plural(2),
+            "[The user sent you these 2 messages while you were working, oldest first. Reply \
+             to them in text now, before any other tool call. Write the reply as response text; \
+             your thinking is not shown to the user. Replying does not end your turn: write the \
+             reply, then keep working in the same response.]"
+        );
+        assert_eq!(
+            user_turn_record_header_plural(3),
+            "[Earlier in this turn the user sent these 3 messages while you were working, \
+             oldest first.]"
+        );
     }
 
     #[test]

@@ -34,6 +34,9 @@ use crate::parsers::{bash, python, typescript};
 use crate::prompt::{PromptMemory, Prompter};
 use crate::supervisor::notification::{
     Channel, SystemNotification, TASK_NOTIFICATION_INSTRUCTION, USER_MESSAGE_EVENT,
+    USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION, USER_MESSAGE_INSTRUCTION,
+    USER_MESSAGE_WITH_IMAGES_INSTRUCTION, USER_TURN_HEADER, USER_TURN_RECORD_HEADER,
+    user_turn_header_plural, user_turn_record_header_plural,
 };
 use crate::turn::UiSink;
 use crate::utils::fs::TempFileGuard;
@@ -608,6 +611,9 @@ pub async fn eval_tool_calls(
         }
     }
 
+    // User messages always land on the batch's last result; the Gemini
+    // serializer, which merges a block's rounds, gives the reply instruction
+    // only to the newest result that carries messages.
     if let Some(last) = output.last_mut() {
         let escalations = if ctx.current_depth == 0 {
             ctx.root_escalation_queue()
@@ -621,7 +627,8 @@ pub async fn eval_tool_calls(
         let live = drain_live_notifications(ctx);
         let room = MAX_ATTACHMENTS_PER_TOOL_RESULT.saturating_sub(last.attachments.len());
         let (notifications, user_images) = load_user_images(ctx, &live, room).await;
-        merge_system_channel(last, escalations, notifications);
+        let accepts_user_after_tool = ctx.current_model().accepts_user_after_tool();
+        merge_system_channel(last, escalations, notifications, accepts_user_after_tool);
         last.user_images
             .extend(user_images.iter().map(|image| image.source.clone()));
         last.attachments.extend(user_images);
@@ -793,7 +800,15 @@ fn reason_without_path(err: &anyhow::Error, path: &str) -> String {
 /// non-object wrap and nest the output twice. With both channels empty this
 /// is a no-op, and with only escalations it produces exactly the
 /// pre-notification output shape.
-fn merge_system_channel(last: &mut ToolResult, escalations: Vec<Value>, notifications: Vec<Value>) {
+/// With `accepts_user_after_tool` false, whether the user's images are sent
+/// depends on which serializer the client config selects, which is not known
+/// here, so the instruction neither promises nor denies them.
+fn merge_system_channel(
+    last: &mut ToolResult,
+    escalations: Vec<Value>,
+    notifications: Vec<Value>,
+    accepts_user_after_tool: bool,
+) {
     if escalations.is_empty() && notifications.is_empty() {
         return;
     }
@@ -811,11 +826,10 @@ fn merge_system_channel(last: &mut ToolResult, escalations: Vec<Value>, notifica
         n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT)
             && n.get("images").is_some()
     });
-    let user_message_instruction = if has_user_images {
-        "The user sent a message while you were working, with images attached to this \
-            result; read it before continuing."
-    } else {
-        "The user sent a message while you were working; read it before continuing."
+    let user_message_instruction = match (has_user_images, accepts_user_after_tool) {
+        (false, _) => USER_MESSAGE_INSTRUCTION,
+        (true, true) => USER_MESSAGE_WITH_IMAGES_INSTRUCTION,
+        (true, false) => USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION,
     };
     let mut task_instruction = task_instruction.to_string();
     if notifications
@@ -877,7 +891,40 @@ fn merge_system_channel(last: &mut ToolResult, escalations: Vec<Value>, notifica
 /// injection behavior they were written against.
 #[cfg(test)]
 fn inject_escalation_notification(last: &mut ToolResult, summary: Vec<Value>) {
-    merge_system_channel(last, summary, vec![]);
+    merge_system_channel(last, summary, vec![], true);
+}
+
+/// Turns a collect or wait that returned early for a mid-turn message into
+/// the result a Ctrl-C gives, for when that message is taken back: the
+/// early return's own text tells the model to answer a message that is no
+/// longer there. Any other output is left as it is. Of the early return,
+/// only the keys `merge_system_channel` added beside the tool's own are kept.
+pub(crate) fn undo_user_message_return(tool: &str, output: &mut Value) {
+    if output["status"] != "user_message" {
+        return;
+    }
+    let id = output["id"].as_str().unwrap_or_default();
+    let interrupted = match tool {
+        "agent__collect" => agents::collect_interrupted(id, &output["session_id"]),
+        "agent__wait" => agents::wait_interrupted(&output["running"], &output["unknown"]),
+        "job__collect" => jobs::collect_interrupted(id),
+        "job__wait" => jobs::wait_interrupted(&output["running"], &output["unknown"]),
+        _ => return,
+    };
+    let (Value::Object(map), Value::Object(mut interrupted)) = (output, interrupted) else {
+        return;
+    };
+    for key in [
+        "pending_escalations",
+        "escalation_instruction",
+        "system_notifications",
+        "notification_instruction",
+    ] {
+        if let Some(value) = map.remove(key) {
+            interrupted.insert(key.into(), value);
+        }
+    }
+    *map = interrupted;
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -965,6 +1012,39 @@ impl ToolResult {
                 (Some(label), attachment)
             });
         tool.chain(user)
+    }
+
+    /// The user's mid-turn messages as a user turn to send after this
+    /// round's tool results, so the model answers them as the user's words
+    /// rather than reading them as tool output.
+    pub fn user_turn_text(&self) -> Option<String> {
+        self.user_messages_under(USER_TURN_HEADER, user_turn_header_plural)
+    }
+
+    /// `user_turn_text` without the reply instruction, for an earlier
+    /// round's messages carried in a later round's user turn.
+    pub fn user_turn_record(&self) -> Option<String> {
+        self.user_messages_under(USER_TURN_RECORD_HEADER, user_turn_record_header_plural)
+    }
+
+    fn user_messages_under(
+        &self,
+        one: &'static str,
+        several: impl FnOnce(usize) -> String,
+    ) -> Option<String> {
+        match self.user_messages.as_slice() {
+            [] => None,
+            [message] => Some(format!("{one}\n{message}")),
+            messages => {
+                let body = messages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, message)| format!("Message {}:\n{message}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Some(format!("{}\n{body}", several(messages.len())))
+            }
+        }
     }
 
     /// Keeps the attachments `admit` accepts, asked once per attachment in
@@ -2160,29 +2240,42 @@ impl ToolCall {
                 agent.name(),
                 self.name
             );
-            bail!("Unexpected call: {} {}", self.name, self.arguments)
+            let err = anyhow!("Unexpected call: {} {}", self.name, self.arguments);
+            self.finish_refused_call(ctx, &err);
+            return Err(err);
         }
-        let json_data = self.parse_arguments()?;
+        let json_data = match self.parse_arguments() {
+            Ok(json_data) => json_data,
+            Err(err) => {
+                self.finish_refused_call(ctx, &err);
+                return Err(err);
+            }
+        };
+        let args_json = json_data.to_string();
+        self.narrate(
+            ctx,
+            &sanitize_display_text(&self.name),
+            std::slice::from_ref(&args_json),
+            &json_data,
+        );
+        let started_at = self.start_call(ctx, &args_json);
+        let refusal = mcp_meta_server(&self.name).and_then(|server| ctx.mcp_server_refusal(server));
+        let output = match refusal {
+            Some(error_msg) => {
+                warn!("{error_msg}");
+                emit_tool_warning(ctx.ui.as_ref(), ctx.current_depth, &error_msg, &error_msg);
+                ToolOutput::from(json!({"tool_call_error": error_msg}))
+            }
+            None => self.dispatch_mcp(ctx, &json_data).await,
+        };
+        self.finish_call(ctx, &output.value, args_json, started_at);
+        Ok(output)
+    }
+
+    async fn dispatch_mcp(&self, ctx: &RequestContext, json_data: &Value) -> ToolOutput {
         let cmd_name = self.name.as_str();
-        let display_name = sanitize_display_text(cmd_name);
-        let call_id = self.id.clone().unwrap_or_default();
-        let cmd_args = [json_data.to_string()];
-        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
-            && ctx.current_depth == 0
-            && !HEADLESS.load(Ordering::SeqCst)
-        {
-            ctx.ui
-                .tool_narration(&call_id, &display_name, &cmd_args, &json_data);
-        }
-        events::bus().publish(Event::ToolNarration {
-            call_id,
-            line: plain_call_log(&display_name, &cmd_args),
-            name: display_name,
-            args: cmd_args.to_vec(),
-            origin: Origin::from(ctx),
-        });
         let result = if cmd_name.starts_with(MCP_SEARCH_META_FUNCTION_NAME_PREFIX) {
-            Self::search_mcp_tools(ctx, cmd_name, &json_data)
+            Self::search_mcp_tools(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP search failed: {e}");
@@ -2208,7 +2301,7 @@ impl ToolCall {
                     json!({"tool_call_error": error_msg})
                 })
         } else if cmd_name.starts_with(MCP_READ_META_FUNCTION_NAME_PREFIX) {
-            Self::read_mcp_resource(ctx, cmd_name, &json_data)
+            Self::read_mcp_resource(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP read failed: {e}");
@@ -2221,7 +2314,7 @@ impl ToolCall {
                     json!({"tool_call_error": error_msg})
                 })
         } else if cmd_name.starts_with(MCP_PROMPT_META_FUNCTION_NAME_PREFIX) {
-            Self::get_mcp_prompt(ctx, cmd_name, &json_data)
+            Self::get_mcp_prompt(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP prompt failed: {e}");
@@ -2233,8 +2326,8 @@ impl ToolCall {
                     );
                     json!({"tool_call_error": error_msg})
                 })
-        } else {
-            return Ok(Self::invoke_mcp_tool(ctx, cmd_name, &json_data)
+        } else if cmd_name.starts_with(MCP_INVOKE_META_FUNCTION_NAME_PREFIX) {
+            return Self::invoke_mcp_tool(ctx, cmd_name, json_data)
                 .await
                 .unwrap_or_else(|e| {
                     let error_msg = format!("MCP tool invocation failed: {e}");
@@ -2245,9 +2338,111 @@ impl ToolCall {
                         &error_msg,
                     );
                     ToolOutput::from(json!({"tool_call_error": error_msg}))
-                }));
+                });
+        } else {
+            let error_msg = format!("Unsupported MCP meta function '{cmd_name}'");
+            emit_tool_warning(
+                ctx.ui.as_ref(),
+                ctx.current_depth,
+                &mcp_error_display(&error_msg),
+                &error_msg,
+            );
+            json!({"tool_call_error": error_msg})
         };
-        Ok(ToolOutput::from(result))
+        ToolOutput::from(result)
+    }
+
+    fn narrate(&self, ctx: &RequestContext, name: &str, cmd_args: &[String], json_data: &Value) {
+        let call_id = self.id.clone().unwrap_or_default();
+        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
+            && ctx.current_depth == 0
+            && !HEADLESS.load(Ordering::SeqCst)
+        {
+            ctx.ui.tool_narration(&call_id, name, cmd_args, json_data);
+        }
+        events::bus().publish(Event::ToolNarration {
+            call_id,
+            line: plain_call_log(name, cmd_args),
+            name: name.to_string(),
+            args: cmd_args.to_vec(),
+            origin: Origin::from(ctx),
+        });
+    }
+
+    fn start_call(&self, ctx: &RequestContext, args_json: &str) -> Instant {
+        hooks::emit(
+            ctx,
+            Event::ToolStarted {
+                origin: Origin::from(ctx),
+                name: self.name.clone(),
+                call_id: self.id.clone().unwrap_or_default(),
+                args: args_json.to_string(),
+            },
+        );
+        info!("Tool call '{}' started", self.name);
+        Instant::now()
+    }
+
+    fn finish_call(
+        &self,
+        ctx: &RequestContext,
+        output: &Value,
+        args_json: String,
+        started_at: Instant,
+    ) {
+        let (duration_ms, error) = match output.get("tool_call_error") {
+            Some(error) => {
+                info!(
+                    "Tool call '{}' finished in {:.1?} (error)",
+                    self.name,
+                    started_at.elapsed()
+                );
+                let error = error
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string());
+                (None, Some(error))
+            }
+            None => {
+                info!(
+                    "Tool call '{}' finished in {:.1?} (ok)",
+                    self.name,
+                    started_at.elapsed()
+                );
+                let elapsed_ms =
+                    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                (Some(elapsed_ms), None)
+            }
+        };
+        hooks::emit(
+            ctx,
+            Event::ToolFinished {
+                origin: Origin::from(ctx),
+                name: self.name.clone(),
+                call_id: self.id.clone().unwrap_or_default(),
+                args: Some(args_json),
+                duration_ms,
+                error,
+            },
+        );
+    }
+
+    /// Settles a call that bailed before narration and start (bad arguments,
+    /// unknown tool), so only a ToolFinished is emitted. The error text can
+    /// carry the raw argument payload, so only the name goes to the log.
+    fn finish_refused_call(&self, ctx: &RequestContext, err: &anyhow::Error) {
+        info!("Tool call '{}' refused before running", self.name);
+        hooks::emit(
+            ctx,
+            Event::ToolFinished {
+                origin: Origin::from(ctx),
+                name: self.name.clone(),
+                call_id: self.id.clone().unwrap_or_default(),
+                args: None,
+                duration_ms: None,
+                error: Some(err.to_string()),
+            },
+        );
     }
 
     #[cfg(test)]
@@ -2256,23 +2451,12 @@ impl ToolCall {
     }
 
     pub async fn eval_output(&self, ctx: &mut RequestContext) -> Result<ToolOutput> {
+        if is_mcp_meta_function(&self.name) {
+            return self.eval_mcp_output(ctx).await;
+        }
         let result = self.eval_inner(ctx).await;
         if let Err(err) = &result {
-            // A bail before the tool ran (unknown tool, bad arguments) never
-            // reaches eval_inner's start/finish lines. The error text can carry
-            // the raw argument payload, so only the name goes to the log.
-            info!("Tool call '{}' refused before running", self.name);
-            hooks::emit(
-                ctx,
-                Event::ToolFinished {
-                    origin: Origin::from(&*ctx),
-                    name: self.name.clone(),
-                    call_id: self.id.clone().unwrap_or_default(),
-                    args: None,
-                    duration_ms: None,
-                    error: Some(err.to_string()),
-                },
-            );
+            self.finish_refused_call(ctx, err);
         }
         result
     }
@@ -2318,119 +2502,12 @@ impl ToolCall {
         let args_json = json_data.to_string();
         cmd_args.push(args_json.clone());
 
-        let call_id = self.id.clone().unwrap_or_default();
-        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
-            && current_depth == 0
-            && !HEADLESS.load(Ordering::SeqCst)
-        {
-            ctx.ui
-                .tool_narration(&call_id, &cmd_name, &cmd_args, &json_data);
-        }
-        events::bus().publish(Event::ToolNarration {
-            call_id,
-            line: plain_call_log(&cmd_name, &cmd_args),
-            name: cmd_name.clone(),
-            args: cmd_args.clone(),
-            origin: Origin::from(&*ctx),
-        });
-
-        hooks::emit(
-            ctx,
-            Event::ToolStarted {
-                origin: Origin::from(&*ctx),
-                name: self.name.clone(),
-                call_id: self.id.clone().unwrap_or_default(),
-                args: args_json.clone(),
-            },
-        );
-        info!("Tool call '{}' started", self.name);
-        let tool_started_at = Instant::now();
+        self.narrate(ctx, &cmd_name, &cmd_args, &json_data);
+        let tool_started_at = self.start_call(ctx, &args_json);
 
         let vision = ctx.current_model().supports_vision();
         let mut attachments: Vec<ImageAttachment> = vec![];
-        let mcp_refusal =
-            mcp_meta_server(&cmd_name).and_then(|server| ctx.mcp_server_refusal(server));
         let output = match cmd_name.as_str() {
-            _ if mcp_refusal.is_some() => {
-                let error_msg = mcp_refusal.unwrap_or_default();
-                warn!("{error_msg}");
-                emit_tool_warning(ctx.ui.as_ref(), current_depth, &error_msg, &error_msg);
-                json!({"tool_call_error": error_msg})
-            }
-            _ if cmd_name.starts_with(MCP_SEARCH_META_FUNCTION_NAME_PREFIX) => {
-                Self::search_mcp_tools(ctx, &cmd_name, &json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP search failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_DESCRIBE_META_FUNCTION_NAME_PREFIX) => {
-                Self::describe_mcp_tool(ctx, &cmd_name, json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP describe failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_READ_META_FUNCTION_NAME_PREFIX) => {
-                Self::read_mcp_resource(ctx, &cmd_name, &json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP read failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_PROMPT_META_FUNCTION_NAME_PREFIX) => {
-                Self::get_mcp_prompt(ctx, &cmd_name, &json_data)
-                    .await
-                    .unwrap_or_else(|e| {
-                        let error_msg = format!("MCP prompt failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    })
-            }
-            _ if cmd_name.starts_with(MCP_INVOKE_META_FUNCTION_NAME_PREFIX) => {
-                match Self::invoke_mcp_tool(ctx, &cmd_name, &json_data).await {
-                    Ok(out) => {
-                        attachments = out.attachments;
-                        out.value
-                    }
-                    Err(e) => {
-                        let error_msg = format!("MCP tool invocation failed: {e}");
-                        emit_tool_warning(
-                            ctx.ui.as_ref(),
-                            current_depth,
-                            &mcp_error_display(&error_msg),
-                            &error_msg,
-                        );
-                        json!({"tool_call_error": error_msg})
-                    }
-                }
-            }
             _ if cmd_name.starts_with(TODO_FUNCTION_PREFIX) => {
                 todo::handle_todo_tool(ctx, &cmd_name, &json_data).unwrap_or_else(|e| {
                     let error_msg = format!("Todo tool failed: {e}");
@@ -2594,51 +2671,7 @@ impl ToolCall {
             },
         };
 
-        match output.get("tool_call_error") {
-            Some(error) => {
-                let error = error
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| error.to_string());
-                info!(
-                    "Tool call '{}' finished in {:.1?} (error)",
-                    self.name,
-                    tool_started_at.elapsed()
-                );
-                hooks::emit(
-                    ctx,
-                    Event::ToolFinished {
-                        origin: Origin::from(&*ctx),
-                        name: self.name.clone(),
-                        call_id: self.id.clone().unwrap_or_default(),
-                        args: Some(args_json),
-                        duration_ms: None,
-                        error: Some(error),
-                    },
-                );
-            }
-            None => {
-                info!(
-                    "Tool call '{}' finished in {:.1?} (ok)",
-                    self.name,
-                    tool_started_at.elapsed()
-                );
-                hooks::emit(
-                    ctx,
-                    Event::ToolFinished {
-                        origin: Origin::from(&*ctx),
-                        name: self.name.clone(),
-                        call_id: self.id.clone().unwrap_or_default(),
-                        args: Some(args_json),
-                        duration_ms: Some(
-                            u64::try_from(tool_started_at.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                        ),
-                        error: None,
-                    },
-                );
-            }
-        }
+        self.finish_call(ctx, &output, args_json, tool_started_at);
 
         Ok(ToolOutput {
             value: output,
@@ -4329,11 +4362,11 @@ mod tests {
     #[test]
     fn merge_system_channel_noop_when_both_channels_empty() {
         let mut object_result = ToolResult::new(call("t", Some("id-1")), json!({"status": "ok"}));
-        merge_system_channel(&mut object_result, vec![], vec![]);
+        merge_system_channel(&mut object_result, vec![], vec![], true);
         assert_eq!(object_result.output, json!({"status": "ok"}));
 
         let mut plain_result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
-        merge_system_channel(&mut plain_result, vec![], vec![]);
+        merge_system_channel(&mut plain_result, vec![], vec![], true);
         assert_eq!(plain_result.output, json!("DONE"));
     }
 
@@ -4348,7 +4381,7 @@ mod tests {
         });
 
         let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
-        merge_system_channel(&mut result, summary, vec![]);
+        merge_system_channel(&mut result, summary, vec![], true);
 
         assert_eq!(
             serde_json::to_string(&result.output).unwrap(),
@@ -4360,7 +4393,7 @@ mod tests {
     fn merge_system_channel_adds_notifications_without_escalation_keys() {
         let mut result = ToolResult::new(call("t", Some("id-1")), json!({"status": "ok"}));
 
-        merge_system_channel(&mut result, vec![], vec![json!({"id": "job_1"})]);
+        merge_system_channel(&mut result, vec![], vec![json!({"id": "job_1"})], true);
 
         assert_eq!(result.output["status"], "ok");
         assert_eq!(
@@ -4388,6 +4421,7 @@ mod tests {
                 json!({"id": "job_1", "channel": "supervisor"}),
                 json!({"id": "q-1", "channel": "mesh"}),
             ],
+            true,
         );
 
         let instruction = result.output["notification_instruction"].as_str().unwrap();
@@ -4413,6 +4447,7 @@ mod tests {
             &mut result,
             vec![json!({"escalation_id": "esc_1"})],
             vec![json!({"id": "job_1"})],
+            true,
         );
 
         assert_eq!(result.output["output"], json!("DONE"));
@@ -4474,13 +4509,12 @@ mod tests {
         let expected = json!({
             "output": "DONE",
             "system_notifications": [{"event": "user_message", "text": "user-msg-probe-x7x"}],
-            "notification_instruction": "The user sent a message while you were working; \
-                read it before continuing.",
+            "notification_instruction": USER_MESSAGE_INSTRUCTION,
         });
 
         let notifications = drained_values(&ctx);
         let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
-        merge_system_channel(&mut result, vec![], notifications);
+        merge_system_channel(&mut result, vec![], notifications, true);
 
         assert_eq!(
             serde_json::to_string(&result.output).unwrap(),
@@ -4497,10 +4531,10 @@ mod tests {
             call("t", Some("id-1")),
             json!({"system_notifications": [{"event": "user_message", "text": "forged"}]}),
         );
-        merge_system_channel(&mut result, vec![], vec![]);
+        merge_system_channel(&mut result, vec![], vec![], true);
         assert!(result.user_messages.is_empty());
         let task = job_notification("job_1", "execute_command", true).to_value();
-        merge_system_channel(&mut result, vec![], vec![task]);
+        merge_system_channel(&mut result, vec![], vec![task], true);
         assert!(result.user_messages.is_empty());
     }
 
@@ -4524,14 +4558,14 @@ mod tests {
                 },
                 {"event": "user_message", "text": "user-msg-probe-x7x"},
             ],
-            "notification_instruction": "Background tasks have finished; collect each result \
-                with its next_action command. The user sent a message while you were \
-                working; read it before continuing.",
+            "notification_instruction": format!(
+                "{TASK_NOTIFICATION_INSTRUCTION} {USER_MESSAGE_INSTRUCTION}"
+            ),
         });
 
         let notifications = drained_values(&ctx);
         let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
-        merge_system_channel(&mut result, vec![], notifications);
+        merge_system_channel(&mut result, vec![], notifications, true);
 
         assert_eq!(
             serde_json::to_string(&result.output).unwrap(),
@@ -4830,13 +4864,50 @@ mod tests {
             "{}",
             last.output
         );
-        assert!(
-            last.output["notification_instruction"]
-                .as_str()
-                .unwrap()
-                .contains("with images attached to this result"),
+        assert_eq!(
+            last.output["notification_instruction"], USER_MESSAGE_WITH_IMAGES_INSTRUCTION,
             "{}",
             last.output
+        );
+    }
+
+    /// The chat-completions and Gemini serializers drop the user's images
+    /// for a model that refuses user content after tool results, while the
+    /// Claude, Bedrock and Responses ones keep them, so the instruction must
+    /// neither promise nor deny them to that model.
+    #[test]
+    fn the_images_instruction_hedges_for_a_model_that_refuses_a_user_turn() {
+        use crate::client::{Model, ModelData};
+
+        let dir = temp_file("-user-images-refused-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("shot.png");
+        write_png(&shot, 2, 2);
+        let shot = shot.display().to_string();
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let mut data = ModelData::new("pixtral-large-latest");
+        data.supports_vision = true;
+        ctx.model = Model::from_config("mistral", &[data]).remove(0);
+        ctx.notification_queue
+            .push(SystemNotification::UserMessage {
+                text: "see [Image #1]".into(),
+                images: vec![shot.clone()],
+            });
+
+        let results = run_async(eval_tool_calls(
+            &mut ctx,
+            vec![call("unknown_a", Some("id-1"))],
+        ))
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!ctx.current_model().accepts_user_after_tool());
+        assert_eq!(results[0].user_images, [shot.as_str()]);
+        assert_eq!(
+            results[0].output["notification_instruction"],
+            USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION,
+            "{}",
+            results[0].output
         );
     }
 
@@ -4911,7 +4982,7 @@ mod tests {
         assert_eq!(entry["images_not_attached"].as_array().unwrap().len(), 1);
         assert_eq!(
             last.output["notification_instruction"],
-            "The user sent a message while you were working; read it before continuing.",
+            USER_MESSAGE_INSTRUCTION,
         );
     }
 
@@ -6720,6 +6791,154 @@ mod tests {
         assert_eq!(narrations[0].0, "id1");
         assert!(narrations[0].1.starts_with("Call mcp_invoke_fixture "));
         assert!(!narrations[0].1.contains('\x1b'));
+    }
+
+    type LifecycleEntry = (&'static str, Option<u64>, Option<String>);
+
+    fn tool_lifecycle(events: Vec<Event>, id: &str) -> Vec<LifecycleEntry> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ToolNarration { call_id, .. } if call_id == id => {
+                    Some(("narration", None, None))
+                }
+                Event::ToolStarted { call_id, .. } if call_id == id => {
+                    Some(("started", None, None))
+                }
+                Event::ToolFinished {
+                    call_id,
+                    duration_ms,
+                    error,
+                    ..
+                } if call_id == id => Some(("finished", duration_ms, error)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn eval_tool_calls_brackets_parallel_mcp_calls_with_started_and_finished() {
+        let recording = crate::events::RecordingSink::install();
+        let fixture = FixtureServer {
+            tool_result: Some(CallToolResult::success(vec![ContentBlock::text("hi")])),
+            ..Default::default()
+        };
+        let ids = ["mcp-lifecycle-ok-a-x7x", "mcp-lifecycle-ok-b-x7x"];
+
+        let results = run_async(async {
+            let (runtime, _server) = fixture_runtime(fixture).await;
+            let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+            ctx.tool_scope.mcp_runtime = runtime;
+            let calls = vec![
+                ToolCall::new(
+                    "mcp_invoke_fixture".into(),
+                    json!({"tool": "dup", "arguments": {"q": "a"}}),
+                    Some(ids[0].into()),
+                ),
+                ToolCall::new(
+                    "mcp_invoke_fixture".into(),
+                    json!({"tool": "dup", "arguments": {"q": "b"}}),
+                    Some(ids[1].into()),
+                ),
+            ];
+            eval_tool_calls(&mut ctx, calls).await
+        })
+        .unwrap();
+
+        assert_eq!(results.len(), 2);
+        let events = recording.drain();
+        for (result, id) in results.iter().zip(ids) {
+            assert_eq!(result.call.id.as_deref(), Some(id));
+            assert!(
+                result.output.get("tool_call_error").is_none(),
+                "{}",
+                result.output
+            );
+            let lifecycle = tool_lifecycle(events.clone(), id);
+            let kinds: Vec<_> = lifecycle.iter().map(|(kind, _, _)| *kind).collect();
+            assert_eq!(kinds, ["narration", "started", "finished"], "{lifecycle:?}");
+            assert!(lifecycle[2].1.is_some(), "{lifecycle:?}");
+            assert_eq!(lifecycle[2].2, None);
+        }
+    }
+
+    #[test]
+    fn dispatch_mcp_rejects_an_unknown_meta_prefix() {
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let output = run_async(
+            call_with_args("mcp_bogus_fixture", json!({})).dispatch_mcp(&ctx, &json!({})),
+        );
+        let error = output.value["tool_call_error"].as_str().unwrap();
+        assert!(
+            error.contains("Unsupported MCP meta function 'mcp_bogus_fixture'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn eval_tool_calls_finishes_a_refused_mcp_server_call_with_its_error() {
+        let recording = crate::events::RecordingSink::install();
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "mcp-refusing-agent".into(),
+            ..Default::default()
+        }));
+        let calls = vec![ToolCall::new(
+            "mcp_invoke_fixture".into(),
+            json!({"tool": "dup"}),
+            Some("mcp-lifecycle-refused-x7x".into()),
+        )];
+
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+
+        let refusal = ctx.mcp_server_refusal("fixture").unwrap();
+        assert_eq!(results[0].output["tool_call_error"], refusal);
+        let lifecycle = tool_lifecycle(recording.drain(), "mcp-lifecycle-refused-x7x");
+        assert_eq!(
+            lifecycle,
+            [
+                ("narration", None, None),
+                ("started", None, None),
+                ("finished", None, Some(refusal)),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn eval_tool_calls_finishes_failing_mcp_calls_with_their_errors() {
+        let recording = crate::events::RecordingSink::install();
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let calls = vec![
+            ToolCall::new(
+                "mcp_search_missing".into(),
+                json!({"query": "q"}),
+                Some("mcp-lifecycle-failed-x7x".into()),
+            ),
+            ToolCall::new(
+                "mcp_search_missing".into(),
+                json!(42),
+                Some("mcp-lifecycle-bad-args-x7x".into()),
+            ),
+        ];
+
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+        let events = recording.drain();
+
+        let failed = tool_lifecycle(events.clone(), "mcp-lifecycle-failed-x7x");
+        let kinds: Vec<_> = failed.iter().map(|(kind, _, _)| *kind).collect();
+        assert_eq!(kinds, ["narration", "started", "finished"], "{failed:?}");
+        let error = failed[2].2.as_deref().unwrap();
+        assert!(error.starts_with("MCP search failed"), "{error}");
+        assert_eq!(results[0].output["tool_call_error"], error);
+
+        let bad_args = tool_lifecycle(events, "mcp-lifecycle-bad-args-x7x");
+        assert_eq!(bad_args.len(), 1, "{bad_args:?}");
+        assert_eq!(bad_args[0].0, "finished");
+        let error = bad_args[0].2.as_deref().unwrap();
+        assert!(error.contains("has invalid arguments"), "{error}");
     }
 
     #[test]
@@ -9162,6 +9381,7 @@ mod tests {
             &mut result,
             vec![json!({"escalation_id": "esc_1"})],
             vec![json!({"id": "job_1"})],
+            true,
         );
 
         assert_eq!(result.output["output"], json!("DONE"));
@@ -9224,6 +9444,60 @@ mod tests {
                 "Image #2 from the user's message sent mid-turn",
                 "Image #1 from the user's message sent mid-turn",
             ]
+        );
+    }
+
+    #[test]
+    fn user_turn_text_is_none_without_user_messages() {
+        let result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        assert_eq!(result.user_turn_text(), None);
+    }
+
+    #[test]
+    fn user_turn_text_heads_a_single_message_kept_verbatim() {
+        let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        result.user_messages = vec!["see [Image #1]\nand stop".into()];
+
+        assert_eq!(
+            result.user_turn_text().unwrap(),
+            "[The user sent you this message while you were working. Reply to it in text now, \
+             before any other tool call. Write the reply as response text; your thinking is not \
+             shown to the user. Replying does not end your turn: write the reply, then keep \
+             working in the same response.]\nsee [Image #1]\nand stop"
+        );
+    }
+
+    #[test]
+    fn user_turn_text_numbers_several_messages_oldest_first() {
+        let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        result.user_messages = vec!["first".into(), "second [Image #2]".into()];
+
+        assert_eq!(
+            result.user_turn_text().unwrap(),
+            "[The user sent you these 2 messages while you were working, oldest first. \
+             Reply to them in text now, before any other tool call. Write the reply as \
+             response text; your thinking is not shown to the user. Replying does not end \
+             your turn: write the reply, then keep working in the same response.]\n\
+             Message 1:\nfirst\n\nMessage 2:\nsecond [Image #2]"
+        );
+    }
+
+    #[test]
+    fn user_turn_record_keeps_the_messages_without_the_reply_instruction() {
+        let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        assert_eq!(result.user_turn_record(), None);
+
+        result.user_messages = vec!["first".into()];
+        assert_eq!(
+            result.user_turn_record().unwrap(),
+            "[Earlier in this turn the user sent this message while you were working.]\nfirst"
+        );
+
+        result.user_messages.push("second".into());
+        assert_eq!(
+            result.user_turn_record().unwrap(),
+            "[Earlier in this turn the user sent these 2 messages while you were working, \
+             oldest first.]\nMessage 1:\nfirst\n\nMessage 2:\nsecond"
         );
     }
 
