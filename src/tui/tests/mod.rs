@@ -3228,6 +3228,95 @@ fn an_agent_takes_its_spawn_calls_row_and_folds_the_collect_in() {
     );
 }
 
+/// A reply that streams its text and then calls `agent__collect`, right
+/// after a collect that a line sent mid-turn ended early, keeps that text
+/// on screen once the collect folds into the agent's row and once the
+/// turn ends.
+fn assert_reply_beside_a_collect_stays_on_screen(harness: &mut Harness) {
+    harness.app.begin_turn("delegate it", false);
+    narrate(harness, "call-1", "Call agent__spawn {\"agent\":\"coder\"}");
+    start_tool(harness, "call-1", "agent__spawn", None);
+    harness.app.handle_msg(UiMsg::AgentStarted {
+        agent_id: "agent_coder_1a2b3c4d".to_string(),
+        name: "coder".to_string(),
+        session_id: None,
+        parent_agent_id: None,
+        parent_session_id: None,
+    });
+    finish_tool(harness, "call-1", true, None);
+    let collect = |harness: &mut Harness, call_id: &str| {
+        narrate(
+            harness,
+            call_id,
+            "Call agent__collect {\"id\":\"agent_coder_1a2b3c4d\"}",
+        );
+        start_tool(
+            harness,
+            call_id,
+            "agent__collect",
+            Some(serde_json::json!({"id": "agent_coder_1a2b3c4d"})),
+        );
+    };
+    collect(harness, "call-2");
+    harness.app.handle_msg(UiMsg::QueuedInputSent(
+        "how is it going q2w".to_string(),
+        Vec::new(),
+    ));
+    finish_tool(harness, "call-2", true, None);
+    harness.app.handle_msg(UiMsg::ThinkingStarted);
+    harness.app.handle_msg(UiMsg::ThinkingStopped);
+    for delta in ["It is going well r8t.\n\n", "Still waiting on the coder."] {
+        harness.app.handle_msg(UiMsg::TextDelta(delta.to_string()));
+        harness.draw();
+    }
+    harness.app.handle_msg(UiMsg::StreamDone);
+    collect(harness, "call-3");
+    let frame = harness.draw();
+    assert!(frame.contains("It is going well r8t."), "{frame}");
+    assert!(frame.contains("Still waiting on the coder."), "{frame}");
+    finish_tool(harness, "call-3", true, None);
+    harness.app.handle_msg(UiMsg::AgentFinished {
+        agent_id: "agent_coder_1a2b3c4d".to_string(),
+        outcome: AgentOutcome::Completed,
+    });
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("All done y6u.".to_string()));
+    harness.app.handle_msg(UiMsg::StreamDone);
+    harness.app.end_turn(false, &TurnOutcome::default());
+    let frame = harness.draw();
+    assert!(frame.contains("It is going well r8t."), "{frame}");
+    assert!(frame.contains("Still waiting on the coder."), "{frame}");
+    assert!(frame.contains("All done y6u."), "{frame}");
+}
+
+#[test]
+fn a_reply_written_beside_a_collect_stays_on_screen() {
+    assert_reply_beside_a_collect_stays_on_screen(&mut Harness::standalone(80, 30));
+}
+
+/// The same in a session: the context coming back at the turn's end,
+/// with the turn's messages saved in the session, leaves the reply on
+/// screen.
+#[test]
+fn a_reply_written_beside_a_collect_stays_on_screen_in_a_session() {
+    let mut ctx = chat_ctx();
+    let mut session = Session::default();
+    session.set_name("collect-s8n".to_string());
+    ctx.session = Some(session);
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    assert_reply_beside_a_collect_stays_on_screen(&mut harness);
+    let input = Input::from_str(&ctx, "delegate it", None).unwrap();
+    let session = ctx.session.as_mut().unwrap();
+    session.add_message(&input, "All done y6u.").unwrap();
+    harness.app.sync_from_ctx(&mut ctx);
+    let frame = harness.draw();
+    assert!(frame.contains("It is going well r8t."), "{frame}");
+    assert!(frame.contains("Still waiting on the coder."), "{frame}");
+    assert!(frame.contains("All done y6u."), "{frame}");
+}
+
 #[test]
 fn a_bookkeeping_call_is_one_dim_line_that_never_takes_the_focus() {
     let mut harness = Harness::standalone(80, 24);
