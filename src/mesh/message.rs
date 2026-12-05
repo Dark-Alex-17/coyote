@@ -1079,20 +1079,9 @@ impl OutboundPeer {
 /// and, when set, `in_reply_to`, `thread`, `title`, `fields`, a reply's `disposition` and
 /// `retry_after`, and `parts`.
 pub(crate) fn to_request_body(message: &OutboundPeer, timestamp: f64) -> Value {
-    let mut entries = vec![
-        (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
-        (Value::from("kind"), Value::from(message.kind.wire_name())),
-        (Value::from("id"), Value::from(message.id.as_str())),
-    ];
-    if let Some(in_reply_to) = &message.in_reply_to {
-        entries.push((
-            Value::from("in_reply_to"),
-            Value::from(in_reply_to.as_str()),
-        ));
-    }
-    if let Some(thread) = &message.thread {
-        entries.push((Value::from("thread"), Value::from(thread.as_str())));
-    }
+    let core = PeerCore::of(message);
+    let mut entries = vec![(Value::from("v"), Value::from(PEER_WIRE_VERSION))];
+    core.encode_head_into(&mut entries);
     if let Some(title) = &message.title {
         entries.push((Value::from("title"), Value::from(title.as_str())));
     }
@@ -1100,33 +1089,67 @@ pub(crate) fn to_request_body(message: &OutboundPeer, timestamp: f64) -> Value {
         Value::from("content"),
         Value::from(message.content.as_str()),
     ));
-    if let Some(fields) = &message.fields {
-        entries.push((Value::from("fields"), rmpv_from_json(fields)));
-    }
-    entries.extend(reply_entries(message));
-    if !message.parts.is_empty() {
-        entries.push((Value::from("parts"), encode_parts(&message.parts)));
-    }
+    core.encode_tail_into(&mut entries);
     entries.push((Value::from("ts"), Value::F64(timestamp)));
     Value::Map(entries)
 }
 
-/// `disposition` and `retry_after`, on a reply that set one; the same on both routes.
-fn reply_entries(message: &OutboundPeer) -> Vec<(Value, Value)> {
-    let mut entries = Vec::new();
-    if message.kind != PeerKind::Reply {
-        return entries;
-    }
-    if let Some(disposition) = message.disposition {
-        entries.push((
-            Value::from("disposition"),
-            Value::from(disposition.wire_name()),
-        ));
-        if let Some(retry_after) = message.retry_after {
-            entries.push((Value::from("retry_after"), Value::from(retry_after)));
+/// The keys both routes send for an `OutboundPeer`, split where each route puts its own.
+struct PeerCore<'a> {
+    kind: PeerKind,
+    id: &'a str,
+    in_reply_to: Option<&'a str>,
+    thread: Option<&'a str>,
+    fields: Option<&'a serde_json::Value>,
+    disposition: Option<Disposition>,
+    retry_after: Option<u32>,
+    parts: &'a [RawPart],
+}
+
+impl<'a> PeerCore<'a> {
+    fn of(message: &'a OutboundPeer) -> Self {
+        Self {
+            kind: message.kind,
+            id: &message.id,
+            in_reply_to: message.in_reply_to.as_deref(),
+            thread: message.thread.as_deref(),
+            fields: message.fields.as_ref(),
+            disposition: message.disposition,
+            retry_after: message.retry_after,
+            parts: &message.parts,
         }
     }
-    entries
+
+    fn encode_head_into(&self, entries: &mut Vec<(Value, Value)>) {
+        entries.push((Value::from("kind"), Value::from(self.kind.wire_name())));
+        entries.push((Value::from("id"), Value::from(self.id)));
+        if let Some(in_reply_to) = self.in_reply_to {
+            entries.push((Value::from("in_reply_to"), Value::from(in_reply_to)));
+        }
+        if let Some(thread) = self.thread {
+            entries.push((Value::from("thread"), Value::from(thread)));
+        }
+    }
+
+    fn encode_tail_into(&self, entries: &mut Vec<(Value, Value)>) {
+        if let Some(fields) = self.fields {
+            entries.push((Value::from("fields"), rmpv_from_json(fields)));
+        }
+        if self.kind == PeerKind::Reply
+            && let Some(disposition) = self.disposition
+        {
+            entries.push((
+                Value::from("disposition"),
+                Value::from(disposition.wire_name()),
+            ));
+            if let Some(retry_after) = self.retry_after {
+                entries.push((Value::from("retry_after"), Value::from(retry_after)));
+            }
+        }
+        if !self.parts.is_empty() {
+            entries.push((Value::from("parts"), encode_parts(self.parts)));
+        }
+    }
 }
 
 /// What a well-formed `/message` body carries, still the peer's own text.
@@ -1286,27 +1309,11 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
 /// dispatcher does for a link request, so a stored message can only ever name one of the
 /// sender's own instances.
 pub(crate) fn peer_lxmf_message(message: &OutboundPeer, origin: &OriginName) -> OutboundMessage {
-    let mut data = vec![
-        (Value::from("kind"), Value::from(message.kind.wire_name())),
-        (Value::from("id"), Value::from(message.id.as_str())),
-    ];
-    if let Some(in_reply_to) = &message.in_reply_to {
-        data.push((
-            Value::from("in_reply_to"),
-            Value::from(in_reply_to.as_str()),
-        ));
-    }
-    if let Some(thread) = &message.thread {
-        data.push((Value::from("thread"), Value::from(thread.as_str())));
-    }
+    let core = PeerCore::of(message);
+    let mut data = Vec::new();
+    core.encode_head_into(&mut data);
     data.push((Value::from("name_hash"), Value::Binary(origin.0.to_vec())));
-    if let Some(fields) = &message.fields {
-        data.push((Value::from("fields"), rmpv_from_json(fields)));
-    }
-    data.extend(reply_entries(message));
-    if !message.parts.is_empty() {
-        data.push((Value::from("parts"), encode_parts(&message.parts)));
-    }
+    core.encode_tail_into(&mut data);
     typed_message(
         message
             .title
@@ -8768,20 +8775,46 @@ mod tests {
         .with_disposition(Disposition::Refused, Some(60))
     }
 
-    fn lxmf_custom_data_keys(message: &OutboundPeer) -> Vec<String> {
+    fn lxmf_custom_data(message: &OutboundPeer) -> Vec<(Value, Value)> {
         let stored = peer_lxmf_message(message, &OriginName([7u8; NAME_HASH_LEN]));
-        let Some(Value::Map(fields)) = stored.fields else {
+        let Some(Value::Map(mut fields)) = stored.fields else {
             unreachable!()
         };
-        let Some((_, Value::Map(data))) = fields
+        let Some(index) = fields
             .iter()
-            .find(|(key, _)| key.as_u64() == Some(u64::from(FIELD_CUSTOM_DATA)))
+            .position(|(key, _)| key.as_u64() == Some(u64::from(FIELD_CUSTOM_DATA)))
         else {
             unreachable!()
         };
-        data.iter()
+        let (_, Value::Map(data)) = fields.swap_remove(index) else {
+            unreachable!()
+        };
+        data
+    }
+
+    fn lxmf_custom_data_keys(message: &OutboundPeer) -> Vec<String> {
+        keys_of(&lxmf_custom_data(message))
+    }
+
+    fn link_entries(message: &OutboundPeer) -> Vec<(Value, Value)> {
+        let Value::Map(entries) = to_request_body(message, 1_700_000_000.5) else {
+            unreachable!()
+        };
+        entries
+    }
+
+    fn keys_of(entries: &[(Value, Value)]) -> Vec<String> {
+        entries
+            .iter()
             .map(|(k, _)| k.as_str().unwrap().to_string())
             .collect()
+    }
+
+    fn entry<'e>(entries: &'e [(Value, Value)], key: &str) -> Option<&'e Value> {
+        entries
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, value)| value)
     }
 
     #[test]
@@ -8840,6 +8873,118 @@ mod tests {
         assert_eq!(
             lxmf_custom_data_keys(&every_optional_key_ask()),
             ["kind", "id", "thread", "name_hash", "fields", "parts"]
+        );
+    }
+
+    #[test]
+    fn a_full_reply_carries_every_key_with_its_wire_type_on_both_routes() {
+        let message = every_optional_key_reply();
+        let fields = rmpv_from_json(message.fields.as_ref().unwrap());
+        let parts = encode_parts(&message.parts);
+        let kind = Value::from(PeerKind::Reply.wire_name());
+        let id = Value::from(message.id.as_str());
+        let disposition = Value::from(Disposition::Refused.wire_name());
+        let retry_after = Value::from(60u32);
+        assert!(matches!(&retry_after, Value::Integer(n) if n.as_u64() == Some(60)));
+
+        assert_eq!(
+            link_entries(&message),
+            vec![
+                (Value::from("v"), Value::from(PEER_WIRE_VERSION)),
+                (Value::from("kind"), kind.clone()),
+                (Value::from("id"), id.clone()),
+                (Value::from("in_reply_to"), Value::from("q-1")),
+                (Value::from("thread"), Value::from("t-1")),
+                (Value::from("title"), Value::from("Re: question")),
+                (Value::from("content"), Value::from("the answer")),
+                (Value::from("fields"), fields.clone()),
+                (Value::from("disposition"), disposition.clone()),
+                (Value::from("retry_after"), retry_after.clone()),
+                (Value::from("parts"), parts.clone()),
+                (Value::from("ts"), Value::F64(1_700_000_000.5)),
+            ]
+        );
+        assert_eq!(
+            lxmf_custom_data(&message),
+            vec![
+                (Value::from("kind"), kind),
+                (Value::from("id"), id),
+                (Value::from("in_reply_to"), Value::from("q-1")),
+                (Value::from("thread"), Value::from("t-1")),
+                (
+                    Value::from("name_hash"),
+                    Value::Binary(vec![7u8; NAME_HASH_LEN])
+                ),
+                (Value::from("fields"), fields),
+                (Value::from("disposition"), disposition),
+                (Value::from("retry_after"), retry_after),
+                (Value::from("parts"), parts),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_reply_carrying_a_disposition_sends_neither_key_on_either_route() {
+        let message =
+            outbound(PeerKind::Message, "hi").with_disposition(Disposition::Answered, Some(30));
+
+        assert_eq!(
+            keys_of(&link_entries(&message)),
+            ["v", "kind", "id", "content", "ts"]
+        );
+        assert_eq!(lxmf_custom_data_keys(&message), ["kind", "id", "name_hash"]);
+    }
+
+    #[test]
+    fn a_reply_with_retry_after_but_no_disposition_sends_neither_key_on_either_route() {
+        let message = OutboundPeer {
+            retry_after: Some(30),
+            ..outbound(PeerKind::Reply, "hi")
+        };
+
+        assert_eq!(
+            keys_of(&link_entries(&message)),
+            ["v", "kind", "id", "content", "ts"]
+        );
+        assert_eq!(lxmf_custom_data_keys(&message), ["kind", "id", "name_hash"]);
+    }
+
+    /// The receiver drops `in_reply_to` on a bulletin; the sender still sends it.
+    #[test]
+    fn a_bulletin_keeps_in_reply_to_on_both_routes() {
+        let message = OutboundPeer::new(PeerKind::Bulletin, "hi", None, Some("q-1"), None).unwrap();
+
+        for entries in [link_entries(&message), lxmf_custom_data(&message)] {
+            assert_eq!(entry(&entries, "in_reply_to"), Some(&Value::from("q-1")));
+        }
+    }
+
+    #[test]
+    fn an_empty_fields_object_is_sent_as_an_empty_map_on_both_routes() {
+        let message = OutboundPeer::new(
+            PeerKind::Message,
+            "hi",
+            None,
+            None,
+            Some(serde_json::json!({})),
+        )
+        .unwrap();
+
+        for entries in [link_entries(&message), lxmf_custom_data(&message)] {
+            assert_eq!(entry(&entries, "fields"), Some(&Value::Map(Vec::new())));
+        }
+    }
+
+    #[test]
+    fn empty_content_is_still_sent_on_the_link() {
+        let message = OutboundPeer {
+            content: String::new(),
+            ..outbound(PeerKind::Message, "hi")
+        };
+
+        assert_eq!(
+            entry(&link_entries(&message), "content"),
+            Some(&Value::from(""))
         );
     }
 
