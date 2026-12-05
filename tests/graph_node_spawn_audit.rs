@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NO_SPAWN: [&str; 24] = [
+const NO_SPAWN: [&str; 25] = [
     "adversary/parse",
     "adversary/check_criterion",
     "adversary/holistic",
+    "code-reviewer/context_brief",
     "code-reviewer/parse",
     "code-reviewer/refine_groups",
     "code-reviewer/synthesize",

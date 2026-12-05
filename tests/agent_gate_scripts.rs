@@ -4220,6 +4220,592 @@ fn code_reviewer_facts_reads_generated_headers_in_any_comment_syntax() {
     );
 }
 
+/// A scratch repo whose default branch is `main`, holding one empty commit,
+/// plus that commit's sha.
+#[cfg(unix)]
+fn context_repo(dir: &Path) -> (PathBuf, String) {
+    let (repo, base) = debt_scan_repo(dir);
+    scratch_git(&repo, &["branch", "-M", "main"]);
+    (repo, base)
+}
+
+#[cfg(unix)]
+fn commit_files(repo: &Path, files: &[(&str, String)], message: &str) -> String {
+    for (path, text) in files {
+        let full = repo.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, text).unwrap();
+    }
+    scratch_git(repo, &["add", "-A"]);
+    scratch_git(repo, &["commit", "-qm", message]);
+    scratch_git(repo, &["rev-parse", "HEAD"])
+}
+
+/// Runs context_facts.py on `state` and returns its JSON output.
+#[cfg(unix)]
+fn context_facts(state: &Value) -> Value {
+    context_facts_raw(&state.to_string())
+}
+
+/// Runs context_facts.py with `GRAPH_STATE` set to `raw` verbatim.
+#[cfg(unix)]
+fn context_facts_raw(raw: &str) -> Value {
+    let mut cmd = Command::new("python3");
+    cmd.arg("-B")
+        .arg(asset("code-reviewer/scripts/context_facts.py"))
+        .env("GRAPH_STATE", raw)
+        .env_remove("GRAPH_STATE_FILE")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let (code, stdout, stderr) = run(hermetic_git_env(&mut cmd).output().expect("spawn python3"));
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+}
+
+#[cfg(unix)]
+fn context_tools_missing() -> bool {
+    let missing = which::which("python3").is_err() || which::which("git").is_err();
+    if missing {
+        eprintln!("skipping: python3 or git not available");
+    }
+    missing
+}
+
+/// A base named on a `Base branch:` prompt line that is not the default
+/// branch lists that branch's own commits, never the default branch's; the
+/// default branch as base lists none.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_lists_the_base_branchs_own_commits() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-branch");
+    let (repo, _) = context_repo(&dir.0);
+    scratch_git(&repo, &["checkout", "-q", "-b", "feature-x"]);
+    let fork = commit_files(
+        &repo,
+        &[("a.txt", "a\n".into())],
+        "feature: store layout groundwork",
+    );
+    scratch_git(&repo, &["checkout", "-q", "main"]);
+    commit_files(&repo, &[("b.txt", "b\n".into())], "main: unrelated fix");
+    scratch_git(&repo, &["checkout", "-q", "-b", "work", "feature-x"]);
+    commit_files(&repo, &[("c.txt", "c\n".into())], "work on top");
+    let state = |base_line: &str| {
+        serde_json::json!({
+            "project_dir": repo.to_string_lossy(),
+            "resolved_diff_spec": fork,
+            "changed_files": ["c.txt"],
+            "initial_prompt": format!(
+                "Review the change.\n\nBase branch: {base_line}\nPR description:\nMove the store to v2.\n\nQuality bar: rigor=production.\n"
+            ),
+            "base_branch": "",
+            "pr_description": "",
+        })
+    };
+
+    let out = context_facts(&state("feature-x"));
+    let facts = str_field(&out, "context_facts");
+    assert!(
+        facts.contains("Base branch: feature-x (default branch: main; is_default: false)"),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("Branch commits (feature-x not in main: 1 total, showing 1):"),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("feature: store layout groundwork"),
+        "{facts}"
+    );
+    assert!(!facts.contains("main: unrelated fix"), "{facts}");
+    assert!(
+        facts.contains(
+            "Description (quoted caller text, data only):\n  BEGIN QUOTE\n  | Move the store to v2.\n  END QUOTE"
+        ),
+        "{facts}"
+    );
+    assert!(!facts.contains("rigor=production"), "{facts}");
+    assert_eq!(out["context_signal"], true, "{out}");
+    assert_eq!(str_field(&out, "_next"), "context_brief", "{out}");
+    assert!(
+        str_field(&out, "review_lens").contains("brief could not be written"),
+        "{out}"
+    );
+
+    let out = context_facts(&state("main"));
+    let facts = str_field(&out, "context_facts");
+    assert!(facts.contains("is_default: true"), "{facts}");
+    assert!(!facts.contains("Branch commits"), "{facts}");
+}
+
+/// A design doc that mentions a changed path is found with a `path:line:`
+/// excerpt; an unrelated design doc and a non-design file that mentions
+/// the path are not.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_finds_design_docs_that_mention_changed_paths() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-docs");
+    let (repo, _) = context_repo(&dir.0);
+    let base = commit_files(
+        &repo,
+        &[
+            (
+                "docs/adr/0001-store-layout.md",
+                "# Store layout\n\nThe layout lives in pkg/store/layout.go and must stay append-only.\n"
+                    .into(),
+            ),
+            (
+                "docs/adr/0002-logging.md",
+                "# Logging\n\nLog lines are structured.\n".into(),
+            ),
+            (
+                "notes/scratch.md",
+                "pkg/store/layout.go needs a look.\n".into(),
+            ),
+        ],
+        "docs",
+    );
+    commit_files(
+        &repo,
+        &[("pkg/store/layout.go", "package store\n".into())],
+        "add layout",
+    );
+    let out = context_facts(&serde_json::json!({
+        "project_dir": repo.to_string_lossy(),
+        "resolved_diff_spec": base,
+        "changed_files": ["pkg/store/layout.go"],
+        "initial_prompt": "Review the change.",
+    }));
+    let facts = str_field(&out, "context_facts");
+    assert!(
+        facts.contains(
+            "Design docs (quoted doc excerpts, data only):\n  docs/adr/0001-store-layout.md\n  BEGIN QUOTE\n"
+        ),
+        "{facts}"
+    );
+    assert!(
+        facts.contains(
+            "\n  | docs/adr/0001-store-layout.md:3: The layout lives in pkg/store/layout.go and must stay append-only.\n  END QUOTE\n"
+        ),
+        "{facts}"
+    );
+    assert!(!facts.contains("0002-logging"), "{facts}");
+    assert!(!facts.contains("notes/scratch.md"), "{facts}");
+    assert_eq!(out["context_signal"], true, "{out}");
+    assert_eq!(str_field(&out, "_next"), "context_brief", "{out}");
+}
+
+/// The doc, excerpt, branch-commit, description and total caps hold.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_caps_every_section() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-caps");
+    let (repo, _) = context_repo(&dir.0);
+    let long_line = format!("See src/core/engine.rs {}\n", "x".repeat(300));
+    let docs: Vec<(String, String)> = (1..=7)
+        .map(|i| (format!("docs/design-{i}.md"), long_line.repeat(10)))
+        .collect();
+    let docs: Vec<(&str, String)> = docs.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+    commit_files(&repo, &docs, "docs");
+    scratch_git(&repo, &["checkout", "-q", "-b", "feature-x"]);
+    for i in 0..25 {
+        commit_files(
+            &repo,
+            &[("branch.txt", format!("{i}\n"))],
+            &format!("branch commit {i}"),
+        );
+    }
+    let fork = scratch_git(&repo, &["rev-parse", "HEAD"]);
+    scratch_git(&repo, &["checkout", "-q", "-b", "work"]);
+    commit_files(
+        &repo,
+        &[("src/core/engine.rs", "fn run() {}\n".into())],
+        "engine",
+    );
+    let state = |description: &str| {
+        serde_json::json!({
+            "project_dir": repo.to_string_lossy(),
+            "resolved_diff_spec": fork,
+            "changed_files": ["src/core/engine.rs"],
+            "initial_prompt": "Review the change.",
+            "base_branch": "feature-x",
+            "pr_description": description,
+        })
+    };
+
+    let out = context_facts(&state(""));
+    let facts = str_field(&out, "context_facts");
+    let listed_docs = facts
+        .lines()
+        .filter(|l| l.starts_with("  docs/design-"))
+        .count();
+    assert_eq!(listed_docs, 5, "{facts}");
+    let excerpts = facts
+        .lines()
+        .filter(|l| l.starts_with("  | docs/design-1.md:"))
+        .collect::<Vec<_>>();
+    assert_eq!(excerpts.len(), 8, "{facts}");
+    assert!(
+        excerpts.iter().all(|l| l.len() <= "  | ".len() + 200 + 24),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("Branch commits (feature-x not in main: 25 total, showing 20):"),
+        "{facts}"
+    );
+    let commits = facts
+        .lines()
+        .filter(|l| l.contains(" branch commit "))
+        .count();
+    assert_eq!(commits, 20, "{facts}");
+    assert!(
+        str_field(&out, "context_note").contains("2 more matching doc(s) not listed"),
+        "{out}"
+    );
+
+    let out = context_facts(&state(&"d".repeat(10_000)));
+    let facts = str_field(&out, "context_facts");
+    assert!(
+        facts.contains(&format!(
+            "{} [description clipped at 3000 chars]",
+            "d".repeat(3000)
+        )),
+        "{facts}"
+    );
+    assert!(!facts.contains(&"d".repeat(3001)), "{facts}");
+    assert!(facts.len() <= 12_000, "{}", facts.len());
+    assert!(
+        facts.ends_with("[context facts truncated at 12000 chars]"),
+        "{facts}"
+    );
+}
+
+/// An added file sharing its name with an untouched file elsewhere lists
+/// the old path, and an added line with a deprecation marker is listed as
+/// `path:line`.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_lists_replacement_candidates() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-candidates");
+    let (repo, _) = context_repo(&dir.0);
+    let base = commit_files(
+        &repo,
+        &[("pkg/v1/store.go", "package v1\n\nfunc Open() {}\n".into())],
+        "v1 store",
+    );
+    commit_files(
+        &repo,
+        &[(
+            "pkg/v2/store.go",
+            "package v2\n\n// Deprecated: v1 Open, use NewStore.\nfunc NewStore() {}\n".into(),
+        )],
+        "v2 store",
+    );
+    let out = context_facts(&serde_json::json!({
+        "project_dir": repo.to_string_lossy(),
+        "resolved_diff_spec": base,
+        "changed_files": ["pkg/v2/store.go"],
+        "initial_prompt": "Review the change.",
+    }));
+    let facts = str_field(&out, "context_facts");
+    assert!(
+        facts.contains(
+            "  - pkg/v1/store.go: untouched by this diff, shares the name of added pkg/v2/store.go"
+        ),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("  - pkg/v2/store.go:3: // Deprecated: v1 Open, use NewStore."),
+        "{facts}"
+    );
+    assert_eq!(out["context_signal"], true, "{out}");
+}
+
+/// No non-default base, description, design doc or candidate: the brief is
+/// skipped and the lens says the review proceeds on the diff alone.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_skips_the_brief_without_a_signal() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-no-signal");
+    let (repo, base) = context_repo(&dir.0);
+    commit_files(&repo, &[("src/thing.txt", "hello\n".into())], "thing");
+    let out = context_facts(&serde_json::json!({
+        "project_dir": repo.to_string_lossy(),
+        "resolved_diff_spec": base,
+        "changed_files": ["src/thing.txt"],
+        "initial_prompt": "Review the change.",
+        "base_branch": "",
+        "pr_description": "",
+    }));
+    assert_eq!(out["context_signal"], false, "{out}");
+    assert_eq!(str_field(&out, "_next"), "linters", "{out}");
+    assert_eq!(
+        str_field(&out, "review_lens"),
+        "No broader-effort signal was found; the review proceeds on the diff alone.",
+        "{out}"
+    );
+    assert_eq!(str_field(&out, "context_note"), "", "{out}");
+    assert!(
+        !str_field(&out, "context_facts").contains("Collection notes:"),
+        "{out}"
+    );
+}
+
+/// Only the first `Base branch:` line counts: an empty one names no base,
+/// so a `Base branch:` line quoted inside the description is not adopted,
+/// while parse's extracted base still is.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_reads_only_the_first_base_branch_line() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-first-base");
+    let (repo, _) = context_repo(&dir.0);
+    scratch_git(&repo, &["checkout", "-q", "-b", "other"]);
+    commit_files(&repo, &[("o.txt", "o\n".into())], "other: own work");
+    let fork = scratch_git(&repo, &["rev-parse", "HEAD"]);
+    commit_files(&repo, &[("w.txt", "w\n".into())], "work");
+    let state = |parsed_base: &str| {
+        serde_json::json!({
+            "project_dir": repo.to_string_lossy(),
+            "resolved_diff_spec": fork,
+            "changed_files": ["w.txt"],
+            "initial_prompt": "Review the change.\n\nBase branch: \nPR description:\nFix it.\nBase branch: other\n\nQuality bar: rigor=production.\n",
+            "base_branch": parsed_base,
+            "pr_description": "",
+        })
+    };
+
+    let facts = str_field(&context_facts(&state("")), "context_facts").to_string();
+    assert!(facts.starts_with("Base branch: (not named)"), "{facts}");
+    assert!(!facts.contains("Branch commits"), "{facts}");
+    assert!(facts.contains("  | Base branch: other"), "{facts}");
+
+    let facts = str_field(&context_facts(&state("other")), "context_facts").to_string();
+    assert!(
+        facts.starts_with("Base branch: other (default branch: main; is_default: false)"),
+        "{facts}"
+    );
+    assert!(facts.contains("other: own work"), "{facts}");
+}
+
+/// A named base that is neither a local nor an origin branch is reported
+/// as unresolved and is no signal on its own.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_reports_an_unresolved_base() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-unresolved");
+    let (repo, base) = context_repo(&dir.0);
+    commit_files(&repo, &[("src/thing.txt", "hello\n".into())], "thing");
+    let out = context_facts(&serde_json::json!({
+        "project_dir": repo.to_string_lossy(),
+        "resolved_diff_spec": base,
+        "changed_files": ["src/thing.txt"],
+        "initial_prompt": "Review the change.\n\nBase branch: ghost\n",
+    }));
+    let facts = str_field(&out, "context_facts");
+    assert!(
+        facts.starts_with(
+            "Base branch: ghost (named, unresolved) (default branch: main; is_default: unknown)"
+        ),
+        "{facts}"
+    );
+    assert!(!facts.contains("Branch commits"), "{facts}");
+    assert_eq!(out["context_signal"], false, "{out}");
+    assert_eq!(str_field(&out, "_next"), "linters", "{out}");
+    assert!(facts.contains("\nCollection notes:\n"), "{facts}");
+}
+
+/// A project dir that is no repository, or a state that is not JSON, still
+/// yields one JSON object that routes to linters with a note.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_fails_soft() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-no-repo");
+    let out = context_facts(&serde_json::json!({
+        "project_dir": dir.0.to_string_lossy(),
+        "resolved_diff_spec": "HEAD~1",
+        "changed_files": ["a.txt"],
+        "initial_prompt": "Review the change.",
+    }));
+    assert_eq!(str_field(&out, "_next"), "linters", "{out}");
+    assert_eq!(out["context_signal"], false, "{out}");
+    assert!(!str_field(&out, "context_note").is_empty(), "{out}");
+    assert!(
+        str_field(&out, "context_facts").contains("\nCollection notes:\n"),
+        "{out}"
+    );
+
+    let out = context_facts_raw("not json");
+    assert_eq!(str_field(&out, "_next"), "linters", "{out}");
+    assert_eq!(out["context_signal"], false, "{out}");
+    assert!(!str_field(&out, "context_note").is_empty(), "{out}");
+    assert_eq!(
+        str_field(&out, "review_lens"),
+        "Facts could not be collected; the review proceeds on the diff alone.",
+        "{out}"
+    );
+}
+
+/// The prompt's description block wins over parse's copy, which is used
+/// only when the block is empty or a prefix of it.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_prefers_the_prompt_description() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-description");
+    let (repo, base) = context_repo(&dir.0);
+    commit_files(&repo, &[("src/thing.txt", "hello\n".into())], "thing");
+    let description = |block: &str, parsed: &str| {
+        let out = context_facts(&serde_json::json!({
+            "project_dir": repo.to_string_lossy(),
+            "resolved_diff_spec": base,
+            "changed_files": ["src/thing.txt"],
+            "initial_prompt": format!("Review the change.\n\nPR description:\n{block}\n"),
+            "pr_description": parsed,
+        }));
+        str_field(&out, "context_facts").to_string()
+    };
+
+    let facts = description(
+        "Short block.",
+        "A longer description written by the parser.",
+    );
+    assert!(facts.contains("  | Short block."), "{facts}");
+    assert!(!facts.contains("written by the parser"), "{facts}");
+
+    let facts = description(
+        "Summary line.\n\nTest plan:\nrun it.",
+        "Summary line.\n\nTest plan:\nrun it.\n\nNotes:\nmore.",
+    );
+    assert!(facts.contains("  | Notes:\n  | more."), "{facts}");
+
+    let facts = description("", "Only the parser saw it.");
+    assert!(facts.contains("  | Only the parser saw it."), "{facts}");
+}
+
+/// Deleted files come first, then marker lines, then name twins, before
+/// the candidate cap cuts the list.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_orders_candidates_strongest_first() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-candidate-order");
+    let (repo, _) = context_repo(&dir.0);
+    let names = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+    ];
+    let mut old: Vec<(String, String)> = names
+        .iter()
+        .map(|n| (format!("pkg/v1/{n}.go"), "package v1\n".to_string()))
+        .collect();
+    old.push(("old/gone.txt".into(), "gone\n".into()));
+    let old: Vec<(&str, String)> = old.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+    let base = commit_files(&repo, &old, "v1");
+    fs::remove_file(repo.join("old/gone.txt")).unwrap();
+    let new: Vec<(String, String)> = names
+        .iter()
+        .map(|n| {
+            let body = if *n == "alpha" {
+                "package v2\n// legacy alias kept\n"
+            } else {
+                "package v2\n"
+            };
+            (format!("pkg/v2/{n}.go"), body.to_string())
+        })
+        .collect();
+    let new: Vec<(&str, String)> = new.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+    commit_files(&repo, &new, "v2");
+    let out = context_facts(&serde_json::json!({
+        "project_dir": repo.to_string_lossy(),
+        "resolved_diff_spec": base,
+        "changed_files": ["old/gone.txt", "pkg/v2/alpha.go"],
+        "initial_prompt": "Review the change.",
+    }));
+    let facts = str_field(&out, "context_facts");
+    let candidates: Vec<&str> = facts
+        .lines()
+        .skip_while(|l| *l != "Replacement candidates:")
+        .skip(1)
+        .take_while(|l| l.starts_with("  - "))
+        .collect();
+    assert_eq!(candidates.len(), 8, "{facts}");
+    assert_eq!(
+        candidates[0], "  - old/gone.txt: deleted in this diff",
+        "{facts}"
+    );
+    assert!(
+        candidates[1].starts_with("  - pkg/v2/alpha.go:2: // legacy alias kept"),
+        "{facts}"
+    );
+    assert!(
+        candidates[2..]
+            .iter()
+            .all(|c| c.contains(": untouched by this diff, shares the name of added ")),
+        "{facts}"
+    );
+}
+
+/// An added line that itself starts with `++ ` is hunk content, not a new
+/// file header, so markers keep their file and line.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_facts_keeps_in_hunk_plus_lines_in_their_file() {
+    if context_tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("context-facts-plus-line");
+    let (repo, base) = context_repo(&dir.0);
+    commit_files(
+        &repo,
+        &[(
+            "notes.txt",
+            "++ b/elsewhere.txt is legacy\nlegacy path kept\n".into(),
+        )],
+        "notes",
+    );
+    let out = context_facts(&serde_json::json!({
+        "project_dir": repo.to_string_lossy(),
+        "resolved_diff_spec": base,
+        "changed_files": ["notes.txt"],
+        "initial_prompt": "Review the change.",
+    }));
+    let facts = str_field(&out, "context_facts");
+    assert!(
+        facts.contains("  - notes.txt:1: ++ b/elsewhere.txt is legacy"),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("  - notes.txt:2: legacy path kept"),
+        "{facts}"
+    );
+    assert!(!facts.contains("  - elsewhere.txt"), "{facts}");
+}
+
 /// downstream_sweep.py extracts definitions of any language (Python `def`,
 /// a Go method with a receiver, a snake_case `pub fn`) and the changed
 /// files' import paths, finds them in a sibling checkout with word

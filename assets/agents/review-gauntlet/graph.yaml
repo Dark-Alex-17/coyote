@@ -108,6 +108,8 @@ initial_state:
   diff_spec: worktree
   diff_spec_resolved: ''
   plan_context: ''
+  base_branch: ''
+  pr_description: ''
   rigor: production
   security_posture: standard
   probe_context: ''
@@ -210,6 +212,11 @@ nodes:
         downstream: it widens the computed selection, never replaces it.
       - `extra_context`: any remaining caller context reviewers should see,
         condensed.
+      - `base_branch`: the target or base branch the caller named for the
+        change (the branch it merges into); empty string when the caller
+        named none.
+      - `pr_description`: the PR body or brief description text, copied
+        through VERBATIM. Empty string when the caller supplied none.
 
       Leave the `Re-review delta:` and `Settled lanes:` prompt lines alone:
       they are extracted deterministically downstream. NEVER fold the
@@ -243,7 +250,11 @@ nodes:
           type: string
         project_dir_in:
           type: string
-      required: [diff_spec, plan_context, rigor, security_posture, probe_context, forced_lanes, extra_context, project_dir_in]
+        base_branch:
+          type: string
+        pr_description:
+          type: string
+      required: [diff_spec, plan_context, rigor, security_posture, probe_context, forced_lanes, extra_context, project_dir_in, base_branch, pr_description]
     max_iterations: 3
     max_attempts: 2
     state_updates:
@@ -460,6 +471,10 @@ nodes:
 
       Resolved diff: {{diff_spec_resolved}}
       Changed files (first 200): {{changed_files}}
+
+      Base branch: {{base_branch}}
+      PR description:
+      {{pr_description}}
 
       Quality bar: rigor={{rigor}}.
 
