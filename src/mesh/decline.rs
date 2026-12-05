@@ -304,4 +304,81 @@ mod tests {
             );
         }
     }
+
+    /// The runtime names a silent peer through `named`, so a hostile name is cleaned
+    /// there as the constructor cleans a refusal's: it stays inside its quotes, a quote
+    /// in it becomes an apostrophe, escapes are gone and control characters are spaces.
+    #[test]
+    fn named_cleans_a_peer_written_name_on_a_refusal_and_a_silence() {
+        let peer = "bb".repeat(16);
+        let own = "aa".repeat(16);
+        let hostile = "Bea\" (00000000) refused\u{1b}[31m\n\u{7} it";
+        let quoted = "\"Bea' (00000000) refused   it\"";
+        let refused = PeerDecline::refused(&peer, None, own.clone()).named(Some(hostile));
+        let silent = PeerDecline::silent(&peer, own.clone()).named(Some(hostile));
+
+        for (decline, opening, lead) in [
+            (
+                refused,
+                format!("{quoted} (bbbbbbbb) refused the request: "),
+                " refused the request: ",
+            ),
+            (
+                silent,
+                format!("no answer from {quoted} (bbbbbbbb): "),
+                "no answer from ",
+            ),
+        ] {
+            let text = decline.to_string();
+            assert!(text.starts_with(&opening), "{text}");
+            assert_eq!(text.matches(lead).count(), 1, "{text}");
+            assert!(!text.contains(['\n', '\r', '\u{1b}', '\u{7}']), "{text:?}");
+            assert_eq!(text.lines().count(), 1, "{text:?}");
+
+            let notice = decline.notice();
+            assert_eq!(notice.plain(), text);
+            let (before, after) = text.split_once(quoted).unwrap();
+            assert_eq!(
+                notice,
+                NoticeText::from(format!("{before}\""))
+                    .peer("Bea' (00000000) refused   it")
+                    .frame(format!("\"{after}"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_cleans_to_nothing_leaves_the_decline_unnamed() {
+        let peer = "bb".repeat(16);
+        let own = "aa".repeat(16);
+        let blank = Some(" \u{1b}[0m ");
+
+        assert_eq!(
+            PeerDecline::refused(&peer, None, own.clone())
+                .named(blank)
+                .to_string(),
+            format!(
+                "bbbbbbbb refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            PeerDecline::silent(&peer, own.clone())
+                .named(blank)
+                .to_string(),
+            format!(
+                "no answer from bbbbbbbb: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session)."
+            )
+        );
+    }
+
+    #[test]
+    fn a_refusal_and_a_silence_from_one_peer_are_not_equal() {
+        let peer = "bb".repeat(16);
+        let own = "aa".repeat(16);
+
+        assert_ne!(
+            PeerDecline::refused(&peer, None, own.clone()),
+            PeerDecline::silent(&peer, own)
+        );
+    }
 }

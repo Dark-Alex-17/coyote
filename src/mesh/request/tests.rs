@@ -9951,6 +9951,7 @@ pub(crate) mod network {
             .request_status_with(&pair.responder.desc, short_options())
             .await
             .unwrap_err();
+        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
             StatusError::NoAnswer(pair.node_a.decline(DeclineKind::Silent, &b_hex))
@@ -10015,6 +10016,7 @@ pub(crate) mod network {
             .unwrap_err();
 
         assert_eq!(handler.calls(), 0);
+        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
             StatusError::NotTrustedByPeer(PeerDecline::refused(
@@ -10094,6 +10096,7 @@ pub(crate) mod network {
             .unwrap_err();
 
         for err in [listed, fetched] {
+            // Pins the variant-to-kind pairing; keep the exact payload comparison, not a matches!.
             let FetchError::NotTrustedByPeer(refusal) = &err else {
                 panic!("a peer's refusal is not a transport failure: {err:?}");
             };
@@ -12502,6 +12505,7 @@ pub(crate) mod network {
             .await
             .unwrap_err();
 
+        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
             SendError::NotTrustedByPeer(PeerDecline::refused(
@@ -12622,6 +12626,7 @@ pub(crate) mod network {
         assert_eq!(b_report.outcome, RecipientOutcome::Delivered);
         assert_eq!(b_report.display_name.as_deref(), Some("Bea"));
         let c_report = report(&c_instance);
+        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
         assert_eq!(
             c_report.outcome,
             RecipientOutcome::NoAnswer(pair.node_a.decline(DeclineKind::Silent, &c_instance))
@@ -14945,6 +14950,7 @@ pub(crate) mod network {
 
         let b_instance = pair.responder.desc.address_hash.to_hex_string();
         let a_instance = pair.node_a.destination_hash().await;
+        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
             AccessError::NotTrustedByPeer(PeerDecline::refused(
