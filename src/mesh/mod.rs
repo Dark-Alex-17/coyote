@@ -521,14 +521,17 @@ pub(crate) mod test_support {
     impl TempDir {
         pub(crate) fn new(tag: &str) -> Self {
             // Wall-clock nanos alone are not unique across parallel tests; a
-            // process-wide counter makes every name distinct.
+            // process-wide counter makes every name distinct within a process,
+            // and the pid across processes, since nextest runs each test in its
+            // own and macOS clocks only resolve to the microsecond.
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!("coyote-mesh-{tag}-{nanos}-{seq}"));
+            let pid = std::process::id();
+            let path = env::temp_dir().join(format!("coyote-mesh-{tag}-{nanos}-{pid}-{seq}"));
             fs::create_dir_all(&path).unwrap();
             // The temp root is handed out resolved, since what the code under test hands
             // back is resolved too: macOS reaches /var through a link and Windows may name
