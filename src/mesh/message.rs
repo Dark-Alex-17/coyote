@@ -7734,6 +7734,307 @@ mod tests {
         packed
     }
 
+    /// Both routes judge kind, then id, then in_reply_to, then the reply gate, and stop
+    /// at the first failure; each words the refusal its own way. The link folds every id
+    /// failure into one text, LXMF tells an absent, blank or non-text id from one that
+    /// breaks the alphabet or the length.
+    #[test]
+    fn each_route_judges_kind_then_id_then_in_reply_to_then_the_reply_gate_in_its_own_words() {
+        let link_id = "id is missing, blank, too long or outside the id alphabet";
+        let lxmf_missing = "id is missing or blank";
+        let lxmf_invalid = "id is too long or has characters outside the id alphabet";
+        let kind_text = "kind is missing or unknown";
+        let in_reply_to_text = "in_reply_to is not a message id";
+        type Edit = fn(&mut Vec<(Value, Value)>);
+        let cases: [(&str, Edit, &str, &str); 15] = [
+            (
+                "bad kind and bad id",
+                |e| {
+                    set_entry(e, "kind", Value::from("shout"));
+                    set_entry(e, "id", Value::from("two words"));
+                },
+                kind_text,
+                kind_text,
+            ),
+            (
+                "integer kind and integer id",
+                |e| {
+                    set_entry(e, "kind", Value::from(3));
+                    set_entry(e, "id", Value::from(7));
+                },
+                kind_text,
+                kind_text,
+            ),
+            (
+                "no id",
+                |e| e.retain(|(k, _)| k.as_str() != Some("id")),
+                link_id,
+                lxmf_missing,
+            ),
+            (
+                "blank id",
+                |e| set_entry(e, "id", Value::from("")),
+                link_id,
+                lxmf_missing,
+            ),
+            (
+                "integer id",
+                |e| set_entry(e, "id", Value::from(7)),
+                link_id,
+                lxmf_missing,
+            ),
+            (
+                "long id",
+                |e| set_entry(e, "id", Value::from("i".repeat(PEER_ID_MAX_CHARS + 1))),
+                link_id,
+                lxmf_invalid,
+            ),
+            (
+                "id outside the alphabet",
+                |e| set_entry(e, "id", Value::from("two words")),
+                link_id,
+                lxmf_invalid,
+            ),
+            (
+                "blank id and bad in_reply_to",
+                |e| {
+                    set_entry(e, "id", Value::from(""));
+                    set_entry(e, "in_reply_to", Value::from(7));
+                },
+                link_id,
+                lxmf_missing,
+            ),
+            (
+                "bad id and bad in_reply_to",
+                |e| {
+                    set_entry(e, "id", Value::from("two words"));
+                    set_entry(e, "in_reply_to", Value::from("q 1"));
+                },
+                link_id,
+                lxmf_invalid,
+            ),
+            (
+                "reply with a blank id and no in_reply_to",
+                |e| {
+                    set_entry(e, "kind", Value::from("reply"));
+                    set_entry(e, "id", Value::from(""));
+                },
+                link_id,
+                lxmf_missing,
+            ),
+            (
+                "reply with a bad id and no in_reply_to",
+                |e| {
+                    set_entry(e, "kind", Value::from("reply"));
+                    set_entry(e, "id", Value::from("two words"));
+                },
+                link_id,
+                lxmf_invalid,
+            ),
+            (
+                "message with a bad in_reply_to",
+                |e| set_entry(e, "in_reply_to", Value::from("q 1")),
+                in_reply_to_text,
+                in_reply_to_text,
+            ),
+            (
+                "reply with a bad in_reply_to",
+                |e| {
+                    set_entry(e, "kind", Value::from("reply"));
+                    set_entry(e, "in_reply_to", Value::from("q 1"));
+                },
+                in_reply_to_text,
+                in_reply_to_text,
+            ),
+            (
+                "reply with an integer in_reply_to",
+                |e| {
+                    set_entry(e, "kind", Value::from("reply"));
+                    set_entry(e, "in_reply_to", Value::from(7));
+                },
+                in_reply_to_text,
+                in_reply_to_text,
+            ),
+            (
+                "reply without in_reply_to",
+                |e| set_entry(e, "kind", Value::from("reply")),
+                REPLY_WITHOUT_IN_REPLY_TO,
+                REPLY_WITHOUT_IN_REPLY_TO,
+            ),
+        ];
+        for (what, edit, link_why, lxmf_why) in cases {
+            assert_eq!(
+                from_request_body(&body_entries(PeerKind::Message, edit)),
+                Err(link_why),
+                "link: {what}"
+            );
+            assert_eq!(
+                decode_peer_lxmf(&lxmf_data(PeerKind::Message, edit)),
+                PeerLxmf::Malformed(lxmf_why),
+                "lxmf: {what}"
+            );
+        }
+    }
+
+    /// A bulletin's in_reply_to is judged like any other and only then dropped, so a
+    /// good one decodes as absent and a bad one refuses the bulletin, on both routes.
+    #[test]
+    fn a_bulletin_drops_a_good_in_reply_to_and_refuses_a_bad_one_on_both_routes() {
+        let good = |e: &mut Vec<(Value, Value)>| set_entry(e, "in_reply_to", Value::from("q-1"));
+        let bad = |e: &mut Vec<(Value, Value)>| set_entry(e, "in_reply_to", Value::from("q 1"));
+
+        let link = from_request_body(&body_entries(PeerKind::Bulletin, good)).unwrap();
+        assert_eq!((link.kind, link.in_reply_to), (PeerKind::Bulletin, None));
+        match decode_peer_lxmf(&lxmf_data(PeerKind::Bulletin, good)) {
+            PeerLxmf::Peer(peer) => {
+                assert_eq!((peer.kind, peer.in_reply_to), (PeerKind::Bulletin, None))
+            }
+            other => panic!("a bulletin with a good in_reply_to: {other:?}"),
+        }
+
+        assert_eq!(
+            from_request_body(&body_entries(PeerKind::Bulletin, bad)),
+            Err("in_reply_to is not a message id")
+        );
+        assert_eq!(
+            decode_peer_lxmf(&lxmf_data(PeerKind::Bulletin, bad)),
+            PeerLxmf::Malformed("in_reply_to is not a message id")
+        );
+    }
+
+    /// The link refuses a `fields` that is not a map; LXMF reads any value as JSON.
+    #[test]
+    fn link_fields_must_be_a_map_while_lxmf_fields_take_any_value() {
+        for (what, fields, json) in [
+            ("integer", Value::from(3), serde_json::json!(3)),
+            ("text", Value::from("x"), serde_json::json!("x")),
+            (
+                "array",
+                Value::Array(vec![Value::from(1), Value::from("a")]),
+                serde_json::json!([1, "a"]),
+            ),
+        ] {
+            assert_eq!(
+                from_request_body(&body_entries(PeerKind::Message, |e| {
+                    set_entry(e, "fields", fields.clone())
+                })),
+                Err("fields is not a map"),
+                "link: {what}"
+            );
+            match decode_peer_lxmf(&lxmf_data(PeerKind::Message, |e| {
+                set_entry(e, "fields", fields.clone())
+            })) {
+                PeerLxmf::Peer(peer) => assert_eq!(peer.fields, Some(json), "lxmf: {what}"),
+                other => panic!("lxmf: {what}: {other:?}"),
+            }
+        }
+    }
+
+    /// The link handler hands the surface every field it decoded, the sender's
+    /// identity and instance, this node's destination and the sender's clock.
+    #[tokio::test]
+    async fn the_link_handler_hands_over_every_field_it_decoded() {
+        let identity = PrivateIdentity::new_from_rand(OsRng);
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        let destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+        let surface = Arc::new(RecordingSurface::admitting(1));
+        let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+        let out = every_optional_key_reply();
+        let request = AdmittedRequest {
+            link_id: LinkId::new_from_rand(OsRng),
+            identity: *identity.as_identity(),
+            destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
+            request_id: RequestId::from([1u8; 16]),
+            path_hash: PathHash::of(MESSAGE_PATH),
+            body: to_request_body(&out, 1_700_000_000.25),
+        };
+
+        match handler.handle(request).await {
+            Reply::Value(value) | Reply::Settled { value, .. } => {
+                assert!(is_received_reply(&value, &out.id), "{value}")
+            }
+            Reply::Code(code) => panic!("refused: {code:?}"),
+            Reply::Silent => panic!("not acknowledged"),
+        }
+        assert_eq!(
+            *surface.delivered.lock(),
+            [PeerMessage {
+                source_identity: identity.address_hash().to_hex_string(),
+                source_destination: destination,
+                destination: hash_of("local"),
+                title: Some("Re: question".into()),
+                content: "the answer".into(),
+                fields: Some(serde_json::json!({ "n": 1 })),
+                timestamp: 1_700_000_000.25,
+                message_id: out.id.clone(),
+                in_reply_to: Some("q-1".into()),
+                kind: PeerKind::Reply,
+                via: PeerVia::Direct,
+                thread: Some("t-1".into()),
+                disposition: Some(Disposition::Refused),
+                retry_after: Some(60),
+                parts: vec![Part::Text {
+                    text: "aside".into()
+                }],
+                dropped_parts: 0,
+            }]
+        );
+    }
+
+    /// The fetch path hands the surface every field it decoded, the instance recomputed
+    /// from the origin, this node's destination and the LXMF timestamp as the clock.
+    #[test]
+    fn peer_routing_hands_over_every_field_it_decoded() {
+        let identity = hash_of("id-peer-every-field");
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        let destination = destination_address(
+            &origin.0,
+            &AddressHash::new_from_hex_string(&identity).unwrap(),
+        )
+        .to_hex_string();
+        let (trust, _tmp) = TrustList::default()
+            .destination(&destination, &identity)
+            .open("peer-routing-every-field");
+        let surface = Arc::new(RecordingSurface::default());
+        let inner = CountingSink::default();
+        let out = every_optional_key_reply();
+        let stored = peer_lxmf_message(&out, &origin);
+        let mut message = inbound(stored.fields, stored.title, Some(stored.content), &identity);
+        message.timestamp = 1_234_567_890.5;
+
+        PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: &inner,
+        }
+        .deliver(message);
+
+        assert_eq!(
+            *surface.delivered.lock(),
+            [PeerMessage {
+                source_identity: identity,
+                source_destination: destination,
+                destination: hash_of("local"),
+                title: Some("Re: question".into()),
+                content: "the answer".into(),
+                fields: Some(serde_json::json!({ "n": 1 })),
+                timestamp: 1_234_567_890.5,
+                message_id: out.id.clone(),
+                in_reply_to: Some("q-1".into()),
+                kind: PeerKind::Reply,
+                via: PeerVia::StoreAndForward,
+                thread: Some("t-1".into()),
+                disposition: Some(Disposition::Refused),
+                retry_after: Some(60),
+                parts: vec![Part::Text {
+                    text: "aside".into()
+                }],
+                dropped_parts: 0,
+            }]
+        );
+        assert!(inner.messages.lock().is_empty());
+    }
+
     fn text_part(text: &str) -> RawPart {
         RawPart::Text {
             text: text.to_string(),
