@@ -1803,35 +1803,35 @@ mod tests {
         let silence = PeerDecline::silent(&peer, own.clone()).named(Some(name));
         let told_and_logged: Vec<(String, String)> = vec![
             {
-                let err = SendError::NotTrustedByPeer(refusal.clone());
+                let err = SendError::Declined(refusal.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = SendError::NoAnswer(silence.clone());
+                let err = SendError::Declined(silence.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = AccessError::NotTrustedByPeer(refusal.clone());
+                let err = AccessError::Declined(refusal.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = AccessError::NoAnswer(silence.clone());
+                let err = AccessError::Declined(silence.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = FetchError::NotTrustedByPeer(refusal.clone());
+                let err = FetchError::Declined(refusal.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = FetchError::NoAnswer(silence.clone());
+                let err = FetchError::Declined(silence.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = StatusError::NotTrustedByPeer(refusal.clone());
+                let err = StatusError::Declined(refusal.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = StatusError::NoAnswer(silence.clone());
+                let err = StatusError::Declined(silence.clone());
                 (err.to_string(), err.log_text())
             },
         ];

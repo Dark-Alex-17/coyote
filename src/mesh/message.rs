@@ -9,7 +9,7 @@
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
-use crate::mesh::decline::{DeclineKind, PeerDecline};
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::MeshEvent;
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
@@ -1632,9 +1632,11 @@ pub(crate) enum SendError {
     Throttled {
         destination: String,
     },
-    /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
-    /// instance. Nothing is stored; the remedy is on the peer's side.
-    NotTrustedByPeer(PeerDecline),
+    /// The peer refused (it answered `NoAccess`: this node trusts it, but it has not
+    /// trusted this instance) or the link came up and it did not answer while no
+    /// propagation node is known to hold the message. Nothing is stored or queued; the
+    /// remedy is on the peer's side.
+    Declined(PeerDecline),
     /// The direct attempt failed for a reason that is not the peer being unreachable, so
     /// nothing was stored for it.
     Direct(RequestError),
@@ -1655,9 +1657,6 @@ pub(crate) enum SendError {
         who: String,
         age: String,
     },
-    /// The link came up but the peer did not answer, and no propagation node is known to
-    /// hold the message, so nothing was queued.
-    NoAnswer(PeerDecline),
     Propagation(PropagationError),
     /// The peer answered, but not with the acknowledgement for this id.
     NotAcknowledged,
@@ -1723,7 +1722,13 @@ impl fmt::Display for SendError {
                 "{} refused it: it is already answering a message from you (one at a time per user). Try again in a minute.",
                 short(destination)
             ),
-            Self::NotTrustedByPeer(refusal) => write!(f, "{refusal}"),
+            Self::Declined(d) => match d.kind() {
+                DeclineKind::Refused => write!(f, "{d}"),
+                DeclineKind::Silent => write!(
+                    f,
+                    "{d} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                ),
+            },
             Self::Direct(err) => write!(
                 f,
                 "The message could not be sent: {err}. {}",
@@ -1746,10 +1751,6 @@ impl fmt::Display for SendError {
             Self::LeftNoPropagationNode { who, age, .. } => write!(
                 f,
                 "{who} left {age} and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both."
-            ),
-            Self::NoAnswer(no_answer) => write!(
-                f,
-                "{no_answer} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
             ),
             Self::Propagation(err) => write!(
                 f,
@@ -1855,6 +1856,19 @@ pub(crate) fn propagation_remedy(err: &PropagationError) -> &'static str {
 
 impl std::error::Error for SendError {}
 
+impl DeclineLog for SendError {
+    fn declined(&self) -> Option<&PeerDecline> {
+        match self {
+            Self::Declined(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
+    }
+}
+
 impl SendError {
     /// The variant as a stable snake_case token, for hooks and a tool result's `kind`.
     pub(crate) fn class(&self) -> &'static str {
@@ -1867,26 +1881,23 @@ impl SendError {
             Self::InvalidFields(_) => "invalid_fields",
             Self::UnknownThread(_) => "unknown_thread",
             Self::InvalidParts(_) => "invalid_parts",
-            Self::Refused(_) | Self::Throttled { .. } | Self::NotTrustedByPeer(_) => "refused",
+            Self::Refused(_) | Self::Throttled { .. } => "refused",
+            Self::Declined(d) => match d.kind() {
+                DeclineKind::Refused => "refused",
+                DeclineKind::Silent => "no_answer",
+            },
             Self::Direct(_) => "direct",
             Self::IncompatibleVersion { .. } => "incompatible_version",
             Self::NoPropagationNode | Self::LeftNoPropagationNode { .. } => "no_propagation_node",
-            Self::NoAnswer(_) => "no_answer",
             Self::Propagation(_) => "propagation",
             Self::NotAcknowledged => "not_acknowledged",
             Self::MayHaveArrived { .. } => "may_have_arrived",
         }
     }
 
-    /// The sentence as a log line carries it: a refusal or a silence names the peer by
-    /// its short hash alone, never by the `<user> / <session>` name the user is shown,
-    /// which can be one of the user's own aliases.
+    /// The sentence as a log line carries it: the peer is named by its short hash alone.
     pub(crate) fn log_text(&self) -> String {
         match self {
-            Self::NotTrustedByPeer(refusal) => {
-                Self::NotTrustedByPeer(refusal.clone().named(None)).to_string()
-            }
-            Self::NoAnswer(no_answer) => Self::NoAnswer(no_answer.clone().named(None)).to_string(),
             Self::LeftNoPropagationNode {
                 destination, age, ..
             } => Self::LeftNoPropagationNode {
@@ -1903,7 +1914,7 @@ impl SendError {
                 after: *after,
             }
             .to_string(),
-            other => other.to_string(),
+            other => other.decline_log_text(),
         }
     }
 }
@@ -2398,8 +2409,10 @@ fn recipient_outcome(sent: Result<SendOutcome, SendError>) -> RecipientOutcome {
             via: PeerVia::StoreAndForward,
             ..
         }) => RecipientOutcome::StoreAndForward,
-        Err(SendError::NotTrustedByPeer(refusal)) => RecipientOutcome::NotTrustedByPeer(refusal),
-        Err(SendError::NoAnswer(no_answer)) => RecipientOutcome::NoAnswer(no_answer),
+        Err(SendError::Declined(d)) => match d.kind() {
+            DeclineKind::Refused => RecipientOutcome::NotTrustedByPeer(d),
+            DeclineKind::Silent => RecipientOutcome::NoAnswer(d),
+        },
         Err(err @ SendError::Throttled { .. }) => RecipientOutcome::Throttled {
             reason: err.to_string(),
         },
@@ -2470,6 +2483,39 @@ mod recipient_outcome_tests {
         let row = recipient_outcome(Err(err));
 
         assert_eq!(row, RecipientOutcome::RetryLater { reason: single });
+    }
+
+    /// A refusal and a silence each keep their own row with the decline the single send
+    /// carried, and the tally counts both as refused.
+    #[test]
+    fn a_refusal_and_a_silence_keep_their_decline_in_the_row_and_both_count_as_refused() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refusal = PeerDecline::refused(&destination, Some("Ann / laptop"), own.clone());
+        let silence = PeerDecline::silent(&destination, own).named(Some("Ann / laptop"));
+
+        let refused = recipient_outcome(Err(SendError::Declined(refusal.clone())));
+        let silent = recipient_outcome(Err(SendError::Declined(silence.clone())));
+
+        assert_eq!(refused, RecipientOutcome::NotTrustedByPeer(refusal));
+        assert_eq!(silent, RecipientOutcome::NoAnswer(silence));
+        let report = |outcome| RecipientReport {
+            destination: destination.clone(),
+            display_name: None,
+            outcome,
+        };
+        let outcome = BroadcastOutcome {
+            id: "b1".repeat(16),
+            recipients: vec![report(refused), report(silent)],
+        };
+        assert_eq!(
+            outcome.tally(),
+            BulletinTally {
+                recipients: 2,
+                refused: 2,
+                ..BulletinTally::default()
+            }
+        );
     }
 
     #[test]
@@ -2727,7 +2773,7 @@ impl MeshRuntime {
                         debug!(
                             "Mesh {kind} {id} to {dest8} was refused: the peer has not trusted this instance"
                         );
-                        return Err(SendError::NotTrustedByPeer(
+                        return Err(SendError::Declined(
                             self.decline(DeclineKind::Refused, &destination),
                         ));
                     }
@@ -2779,7 +2825,7 @@ impl MeshRuntime {
         let selected = self.propagation_node_for(NodePurpose::Posting).await;
         let node = selected.map_err(|_| match unreachable {
             Some(RequestError::Timeout { .. }) => {
-                SendError::NoAnswer(self.decline(DeclineKind::Silent, &destination))
+                SendError::Declined(self.decline(DeclineKind::Silent, &destination))
             }
             _ => match departed {
                 Some(Departure::Left(at)) => SendError::LeftNoPropagationNode {
@@ -4116,7 +4162,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             err,
-            SendError::NoAnswer(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
+            SendError::Declined(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
         );
         assert_eq!(
             err.to_string(),
@@ -4146,7 +4192,7 @@ mod no_answer_tests {
             .unwrap_err();
 
         let refusal = runtime.decline(DeclineKind::Refused, &to);
-        assert_eq!(err, SendError::NotTrustedByPeer(refusal.clone()));
+        assert_eq!(err, SendError::Declined(refusal.clone()));
         assert_eq!(err.to_string(), refusal.to_string());
         assert!(err.to_string().contains(" refused the request: "), "{err}");
         assert!(slot.stop().await.unwrap());
@@ -5904,12 +5950,9 @@ mod tests {
     fn not_trusted_by_peer_names_the_peer_this_instance_and_the_command_its_owner_runs() {
         let destination = hash_of("peer");
         let own = hash_of("own");
-        let named = SendError::NotTrustedByPeer(PeerDecline::refused(
-            &destination,
-            Some("Bea"),
-            own.clone(),
-        ))
-        .to_string();
+        let named =
+            SendError::Declined(PeerDecline::refused(&destination, Some("Bea"), own.clone()))
+                .to_string();
         assert_eq!(
             named,
             format!(
@@ -5918,8 +5961,7 @@ mod tests {
             )
         );
         let unnamed =
-            SendError::NotTrustedByPeer(PeerDecline::refused(&destination, None, own.clone()))
-                .to_string();
+            SendError::Declined(PeerDecline::refused(&destination, None, own.clone())).to_string();
         assert!(
             unnamed.starts_with(&format!("{} refused the request: ", short(&destination))),
             "{unnamed}"
@@ -5933,6 +5975,49 @@ mod tests {
             assert!(!text.contains("no access"), "{text}");
             assert!(text.is_ascii(), "{text}");
         }
+    }
+
+    /// What a send shows and logs for a peer that refused it and for one that stayed
+    /// silent, word for word; the log line names the peer by its short hash alone.
+    #[test]
+    fn a_refused_and_a_silent_send_show_and_log_their_sentences_word_for_word() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refused = SendError::Declined(PeerDecline::refused(
+            &destination,
+            Some("Ann / laptop"),
+            own.clone(),
+        ));
+        let silent = SendError::Declined(
+            PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
+        );
+
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            refused.log_text(),
+            format!(
+                "abababab refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            silent.to_string(),
+            format!(
+                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+            )
+        );
+        assert_eq!(
+            silent.log_text(),
+            format!(
+                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+            )
+        );
+        assert_eq!(refused.class(), "refused");
+        assert_eq!(silent.class(), "no_answer");
     }
 
     /// The peer's name is the only text it wrote into the line. It stays inside its
@@ -6014,16 +6099,12 @@ mod tests {
                 "refused",
             ),
             (
-                SendError::NotTrustedByPeer(PeerDecline::refused(
-                    &destination,
-                    None,
-                    hash_of("own"),
-                )),
+                SendError::Declined(PeerDecline::refused(&destination, None, hash_of("own"))),
                 "refused",
             ),
             (SendError::Direct(RequestError::LinkClosed), "direct"),
             (
-                SendError::NoAnswer(PeerDecline::silent(&destination, hash_of("own"))),
+                SendError::Declined(PeerDecline::silent(&destination, hash_of("own"))),
                 "no_answer",
             ),
             (

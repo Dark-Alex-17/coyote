@@ -13,7 +13,7 @@
 //! model note or a log line.
 
 use crate::mesh::canonical_hash;
-use crate::mesh::decline::{DeclineKind, PeerDecline};
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::fetch::{
     FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
@@ -451,9 +451,11 @@ pub(crate) enum AccessError {
     Throttled {
         destination: String,
     },
-    /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
-    /// instance. Nothing is stored; the remedy is on the peer's side.
-    NotTrustedByPeer(PeerDecline),
+    /// The peer refused (it answered `NoAccess`: this node trusts it, but it has not
+    /// trusted this instance) or the link came up and it did not answer while no
+    /// propagation node is known to hold the request. Nothing is stored or queued; the
+    /// remedy is on the peer's side.
+    Declined(PeerDecline),
     /// The peer let the request through but nothing there serves `/access`.
     NotServed(DispatchError),
     /// The peer answered with a status or a refusal reason this Coyote does not know.
@@ -470,9 +472,6 @@ pub(crate) enum AccessError {
         max: u16,
     },
     NoPropagationNode,
-    /// The link came up but the peer did not answer, and no propagation node is known to
-    /// hold the request, so nothing was queued.
-    NoAnswer(PeerDecline),
     Propagation(PropagationError),
 }
 
@@ -513,7 +512,13 @@ impl fmt::Display for AccessError {
                 "{} refused it: it is busy with a request from you (one at a time per user). Try again in a minute.",
                 short(destination)
             ),
-            Self::NotTrustedByPeer(refusal) => write!(f, "{refusal}"),
+            Self::Declined(d) => match d.kind() {
+                DeclineKind::Refused => write!(f, "{d}"),
+                DeclineKind::Silent => write!(
+                    f,
+                    "{d} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                ),
+            },
             Self::NotServed(_) => write!(
                 f,
                 "That session does not take access requests; it may be running an older Coyote without an access provider"
@@ -545,10 +550,6 @@ impl fmt::Display for AccessError {
                 f,
                 "That session is unreachable and no propagation node is known yet to hold the access request for it. Run `.mesh people list` to see the sessions you have heard."
             ),
-            Self::NoAnswer(no_answer) => write!(
-                f,
-                "{no_answer} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
-            ),
             Self::Propagation(err) => write!(
                 f,
                 "That session is unreachable and the access request could not be stored: {err}. {}",
@@ -559,16 +560,22 @@ impl fmt::Display for AccessError {
 }
 
 impl AccessError {
-    /// The sentence as a log line carries it, as `SendError::log_text` writes it: a
-    /// refusal or a silence names the session by its short hash alone.
+    /// The sentence as a log line carries it, as `SendError::log_text` writes it.
     pub(crate) fn log_text(&self) -> String {
+        self.decline_log_text()
+    }
+}
+
+impl DeclineLog for AccessError {
+    fn declined(&self) -> Option<&PeerDecline> {
         match self {
-            Self::NotTrustedByPeer(refusal) => {
-                Self::NotTrustedByPeer(refusal.clone().named(None)).to_string()
-            }
-            Self::NoAnswer(no_answer) => Self::NoAnswer(no_answer.clone().named(None)).to_string(),
-            other => other.to_string(),
+            Self::Declined(d) => Some(d),
+            _ => None,
         }
+    }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
     }
 }
 
@@ -759,7 +766,7 @@ impl MeshRuntime {
                     debug!(
                         "Mesh access request {id} to {dest8} was refused: the peer has not trusted this instance"
                     );
-                    return Err(AccessError::NotTrustedByPeer(
+                    return Err(AccessError::Declined(
                         self.decline(DeclineKind::Refused, &dest_hex),
                     ));
                 }
@@ -800,7 +807,7 @@ impl MeshRuntime {
             .await;
         let node = selected.map_err(|_| match unreachable {
             Some(RequestError::Timeout { .. }) => {
-                AccessError::NoAnswer(self.decline(DeclineKind::Silent, &dest_hex))
+                AccessError::Declined(self.decline(DeclineKind::Silent, &dest_hex))
             }
             _ => AccessError::NoPropagationNode,
         })?;
@@ -1896,7 +1903,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             err,
-            AccessError::NoAnswer(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
+            AccessError::Declined(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
         );
         assert_eq!(
             err.to_string(),
@@ -6244,6 +6251,47 @@ mod tests {
                 expires: 1_790_000_900.0
             }),
             "an integer expires reads as the number it is"
+        );
+    }
+
+    /// What an access request shows and logs for a peer that refused it and for one that
+    /// stayed silent, word for word; the log line names the peer by its short hash alone.
+    #[test]
+    fn a_refused_and_a_silent_access_request_show_and_log_their_sentences_word_for_word() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refused = AccessError::Declined(PeerDecline::refused(
+            &destination,
+            Some("Ann / laptop"),
+            own.clone(),
+        ));
+        let silent = AccessError::Declined(
+            PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
+        );
+
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            refused.log_text(),
+            format!(
+                "abababab refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            silent.to_string(),
+            format!(
+                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+            )
+        );
+        assert_eq!(
+            silent.log_text(),
+            format!(
+                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+            )
         );
     }
 

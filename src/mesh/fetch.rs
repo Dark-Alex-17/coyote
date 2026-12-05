@@ -12,7 +12,7 @@
 
 use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
 use crate::mesh::card::StatusCard;
-use crate::mesh::decline::{DeclineKind, PeerDecline};
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent, MeshHooks};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::inbox::StageError;
@@ -936,11 +936,10 @@ pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FetchError> 
 pub(crate) enum FetchError {
     /// The request failed for any reason but the peer's `NoAccess` or its silence.
     Transport(RequestError),
-    /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
-    /// instance.
-    NotTrustedByPeer(PeerDecline),
-    /// The link came up but the peer did not answer in time.
-    NoAnswer(PeerDecline),
+    /// The peer refused (it answered `NoAccess`: this node trusts it, but it has not
+    /// trusted this instance) or the link came up and it did not answer in time. Either
+    /// way the remedy is on the peer's side.
+    Declined(PeerDecline),
     /// The peer let the request through but serves no files.
     NotServed,
     /// The reply is not the shape this Coyote reads; names the key that broke it.
@@ -963,8 +962,7 @@ impl fmt::Display for FetchError {
                 write!(f, "{err}. {}.", request_remedy(err))
             }
             Self::Transport(err) => write!(f, "{err}"),
-            Self::NotTrustedByPeer(refusal) => write!(f, "{refusal}"),
-            Self::NoAnswer(no_answer) => write!(f, "{no_answer}"),
+            Self::Declined(d) => write!(f, "{d}"),
             Self::NotServed => write!(f, "that session does not share files"),
             Self::Malformed(key) => write!(f, "that session's reply could not be read: `{key}`"),
             Self::Oversize { len } => write!(
@@ -979,16 +977,22 @@ impl fmt::Display for FetchError {
 }
 
 impl FetchError {
-    /// The sentence as a log line carries it, as `SendError::log_text` writes it: a
-    /// refusal or a silence names the session by its short hash alone.
+    /// The sentence as a log line carries it, as `SendError::log_text` writes it.
     pub(crate) fn log_text(&self) -> String {
+        self.decline_log_text()
+    }
+}
+
+impl DeclineLog for FetchError {
+    fn declined(&self) -> Option<&PeerDecline> {
         match self {
-            Self::NotTrustedByPeer(refusal) => {
-                Self::NotTrustedByPeer(refusal.clone().named(None)).to_string()
-            }
-            Self::NoAnswer(no_answer) => Self::NoAnswer(no_answer.clone().named(None)).to_string(),
-            other => other.to_string(),
+            Self::Declined(d) => Some(d),
+            _ => None,
         }
+    }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
     }
 }
 
@@ -1634,10 +1638,10 @@ impl MeshRuntime {
         let dest_hex = destination.address_hash.to_hex_string();
         match err {
             err if err.is_access_refusal() => {
-                FetchError::NotTrustedByPeer(self.decline(DeclineKind::Refused, &dest_hex))
+                FetchError::Declined(self.decline(DeclineKind::Refused, &dest_hex))
             }
             RequestError::Timeout { .. } if !self.memory().has_answered(&dest_hex) => {
-                FetchError::NoAnswer(self.decline(DeclineKind::Silent, &dest_hex))
+                FetchError::Declined(self.decline(DeclineKind::Silent, &dest_hex))
             }
             err => FetchError::Transport(err),
         }
@@ -1811,7 +1815,7 @@ mod no_answer_tests {
                 after,
             },
         );
-        let FetchError::NoAnswer(no_answer) = &silent else {
+        let FetchError::Declined(no_answer) = &silent else {
             panic!("{silent:?}");
         };
         let who = runtime
@@ -2412,6 +2416,47 @@ mod tests {
             frame.len() > MAX_EFFICIENT_SIZE,
             "a {}-byte frame fits one segment of {MAX_EFFICIENT_SIZE}; the limit under test is meant to exceed it",
             frame.len()
+        );
+    }
+
+    /// What a fetch shows and logs for a peer that refused it and for one that stayed
+    /// silent, word for word; the log line names the peer by its short hash alone.
+    #[test]
+    fn a_refused_and_a_silent_fetch_show_and_log_their_sentences_word_for_word() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refused = FetchError::Declined(PeerDecline::refused(
+            &destination,
+            Some("Ann / laptop"),
+            own.clone(),
+        ));
+        let silent = FetchError::Declined(
+            PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
+        );
+
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            refused.log_text(),
+            format!(
+                "abababab refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            silent.to_string(),
+            format!(
+                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session)."
+            )
+        );
+        assert_eq!(
+            silent.log_text(),
+            format!(
+                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session)."
+            )
         );
     }
 

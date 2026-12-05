@@ -3,6 +3,7 @@
 
 use crate::mesh::card::{STATUS_MAX_CONCURRENCY, StatusError};
 use crate::mesh::card_refusals::{CardRefusals, load_card_refusals, save_card_refusals};
+use crate::mesh::decline::DeclineKind;
 use crate::mesh::message::Route;
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::ordered_snapshot::OrderedSnapshot;
@@ -833,14 +834,13 @@ impl MeshRuntime {
         let options = route.options(self.request_timeouts().raise(RequestOptions::default()));
         let asked_at = SystemTime::now();
         let result = self.fetch_status(&route.desc, options).await;
-        let stopped = matches!(
-            result,
-            Err(StatusError::NotTrustedByPeer(_) | StatusError::NoAnswer(_))
-        );
-        let outcome = match result {
+        let stopped = matches!(result, Err(StatusError::Declined(_)));
+        let outcome = match &result {
             Ok(_) => "read",
-            Err(StatusError::NotTrustedByPeer(_)) => "refused",
-            Err(StatusError::NoAnswer(_)) => "not answered",
+            Err(StatusError::Declined(d)) => match d.kind() {
+                DeclineKind::Refused => "refused",
+                DeclineKind::Silent => "not answered",
+            },
             Err(StatusError::NotServed(_)) => "not served",
             Err(StatusError::Malformed(_)) => "malformed",
             Err(StatusError::UnsupportedVersion { .. }) => "of an unsupported version",
@@ -1952,6 +1952,16 @@ mod network {
             .count()
     }
 
+    /// The debug lines the background fetch logged for `destination`, filtered by its
+    /// short hash so other tests running alongside do not show up.
+    fn background_card_lines(destination: &str) -> Vec<String> {
+        let lead = format!("Mesh background status card for {} (", short(destination));
+        crate::testing::debug_snapshot()
+            .into_iter()
+            .filter(|line| line.starts_with(&lead))
+            .collect()
+    }
+
     fn knocks(at: &MeshRuntime, from_identity: &str) -> usize {
         at.knock_gate()
             .cache()
@@ -1982,6 +1992,7 @@ mod network {
     /// for good until the trust changes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn after_b_revokes_a_an_hour_of_the_background_cadence_files_nothing_at_b() {
+        crate::testing::install_log_collector();
         let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
         let a = started_runtime_on("cadence-revoke-a", relay.port).await;
         let b = started_runtime_on_with("cadence-revoke-b", relay.port, |config| {
@@ -2075,6 +2086,12 @@ mod network {
             .unwrap();
         assert_eq!(status_requests(a_rt), asked + 1);
         assert!(a_rt.card_cadence().is_refused(&b_dest));
+        let refused_line = format!(
+            "Mesh background status card for {} (Granted): refused",
+            short(&b_dest)
+        );
+        let lines = background_card_lines(&b_dest);
+        assert!(lines.contains(&refused_line), "{lines:#?}");
         wait_for_knocks(b_rt, a_rt.fingerprint(), 1).await;
 
         // From here the stop alone holds the cadence: each hour step forgets that B was
@@ -2481,6 +2498,7 @@ mod network {
     /// request from B within the interval asks nothing more of B.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_trusted_first_is_named_within_seconds_of_trusting_back() {
+        crate::testing::install_log_collector();
         let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
         let a = started_runtime_on("cadence-trust-first-a", relay.port).await;
         let b = started_runtime_on_with("cadence-trust-first-b", relay.port, |config| {
@@ -2523,7 +2541,14 @@ mod network {
         assert_eq!(status_requests(a_rt), 1);
         assert!(
             a_rt.card_cadence().is_refused(&b_dest),
-            "B does not trust A yet, so it refuses"
+            "B does not trust A yet, so it stays silent and the cadence stops asking"
+        );
+        assert_eq!(
+            background_card_lines(&b_dest),
+            vec![format!(
+                "Mesh background status card for {} (OwnerGranted): not answered",
+                short(&b_dest)
+            )]
         );
         assert_eq!(names_of_b(), (None, None));
 

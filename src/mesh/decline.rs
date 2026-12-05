@@ -68,6 +68,11 @@ impl PeerDecline {
         self
     }
 
+    /// Whether the peer refused or stayed silent.
+    pub(crate) fn kind(&self) -> DeclineKind {
+        self.kind
+    }
+
     /// The sentence as the terminal shows it, the peer's name its only peer run.
     pub(crate) fn notice(&self) -> NoticeText {
         name_quoted(&self.to_string(), self.display_name.as_deref())
@@ -166,6 +171,20 @@ impl fmt::Display for PeerDecline {
                 self.named_peer(),
                 own = self.own_destination
             ),
+        }
+    }
+}
+
+/// An error that can carry a peer's decline. In a log line the decline names the peer by
+/// its short hash alone, never by the `<user> / <session>` name the user is shown, which
+/// can be one of the user's own aliases.
+pub(crate) trait DeclineLog: fmt::Display + Sized {
+    fn declined(&self) -> Option<&PeerDecline>;
+    fn with_decline(&self, decline: PeerDecline) -> Self;
+    fn decline_log_text(&self) -> String {
+        match self.declined() {
+            Some(decline) => self.with_decline(decline.clone().named(None)).to_string(),
+            None => self.to_string(),
         }
     }
 }
