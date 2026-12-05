@@ -570,12 +570,12 @@ fn with_prose_hints(mut value: Value, prefix: CommandPrefix) -> Value {
 #[cfg(test)]
 mod peer_text_prefix_tests {
     use super::*;
-    use crate::mesh::request::{NoAnswer, RemoteRefusal};
+    use crate::mesh::decline::PeerDecline;
 
     #[test]
     fn a_peer_side_refusal_keeps_its_canonical_next_action_under_slash() {
         let own = hex_lower(&[0xaa; 16]);
-        let refusal = RemoteRefusal::new(&hex_lower(&[0xbb; 16]), Some(".info Bea"), own.clone());
+        let refusal = PeerDecline::refused(&hex_lower(&[0xbb; 16]), Some(".info Bea"), own.clone());
         let result = send_error(&SendError::NotTrustedByPeer(refusal.clone()));
         let rendered = with_prose_hints(result.clone(), CommandPrefix::Slash);
         assert!(rendered.get(PEER_SIDE_REMEDY).is_none(), "{rendered}");
@@ -587,7 +587,7 @@ mod peer_text_prefix_tests {
             ),
             "{rendered}"
         );
-        let no_answer = NoAnswer::new(&hex_lower(&[0xbb; 16]), own.clone());
+        let no_answer = PeerDecline::silent(&hex_lower(&[0xbb; 16]), own.clone());
         let silent = with_prose_hints(
             send_error(&SendError::NoAnswer(no_answer.clone())),
             CommandPrefix::Slash,
@@ -2409,14 +2409,14 @@ fn access_result(outcome: Result<AccessRequestOutcome, AccessError>) -> Value {
 #[cfg(test)]
 mod no_answer_tests {
     use super::*;
-    use crate::mesh::request::NoAnswer;
+    use crate::mesh::decline::PeerDecline;
 
     /// A peer that stayed silent once the link came up is `no_answer` from every builder,
     /// send, fetch and access alike, with the same `next_action` and the sentence as the
     /// error's own text.
     #[test]
     fn a_silent_peer_is_no_answer_with_a_next_action_from_each_error_builder() {
-        let no_answer = NoAnswer::new(&hex_lower(&[0xbb; 16]), hex_lower(&[0xaa; 16]));
+        let no_answer = PeerDecline::silent(&hex_lower(&[0xbb; 16]), hex_lower(&[0xaa; 16]));
         let sent_err = SendError::NoAnswer(no_answer.clone());
         let fetched_err = FileFetchError::NoAnswer(no_answer.clone());
         let asked_err = AccessError::NoAnswer(no_answer.clone());
@@ -2763,6 +2763,7 @@ mod tests {
     use crate::config::{AppConfig, AppState, WorkingMode, mesh_tools_available};
     use crate::function::{ToolCall, ToolResult, drain_live_notifications, merge_system_channel};
     use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_IDLE, STATE_WORKING};
+    use crate::mesh::decline::PeerDecline;
     use crate::mesh::hex_lower;
     use crate::mesh::message::{
         Disposition, PEER_INBOX_CAPACITY, Part, PeerMessage, PeerVia, RawPart, RawPeerMessage,
@@ -2770,7 +2771,6 @@ mod tests {
     };
     use crate::mesh::notify::{NotificationSink, RenderedNotification};
     use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore};
-    use crate::mesh::request::RemoteRefusal;
     use crate::mesh::test_support::TempDir;
     use crate::source_scan;
     use crate::supervisor::escalation::EscalationRequest;
@@ -3095,8 +3095,8 @@ mod tests {
     /// carry; a variant added to `RecipientOutcome` without a word here goes red.
     #[test]
     fn the_broadcast_description_promises_exactly_the_recipient_outcomes() {
+        use crate::mesh::decline::PeerDecline;
         use crate::mesh::message::RecipientOutcome;
-        use crate::mesh::request::{NoAnswer, RemoteRefusal};
 
         let broadcast = mesh_function_declarations()
             .into_iter()
@@ -3128,12 +3128,12 @@ mod tests {
             RecipientOutcome::Refused {
                 reason: "throttled".to_string(),
             },
-            RecipientOutcome::NotTrustedByPeer(RemoteRefusal::new(
+            RecipientOutcome::NotTrustedByPeer(PeerDecline::refused(
                 &"ab".repeat(16),
                 Some("Bea"),
                 "0a".repeat(16),
             )),
-            RecipientOutcome::NoAnswer(NoAnswer::new(&"ab".repeat(16), "0a".repeat(16))),
+            RecipientOutcome::NoAnswer(PeerDecline::silent(&"ab".repeat(16), "0a".repeat(16))),
             RecipientOutcome::Throttled {
                 reason: "busy".to_string(),
             },
@@ -5901,7 +5901,7 @@ mod tests {
     #[test]
     fn a_peer_that_has_not_trusted_this_instance_adds_a_next_action_to_each_error_builder() {
         let refusal =
-            RemoteRefusal::new(&hex_lower(&[0xbb; 16]), Some("Bea"), hex_lower(&[0xaa; 16]));
+            PeerDecline::refused(&hex_lower(&[0xbb; 16]), Some("Bea"), hex_lower(&[0xaa; 16]));
         let expected_action = format!(
             "Nothing on your side unblocks it: ask the user of \"Bea\" (bbbbbbbb) to run .mesh access trust session {}; unless they blocked this session or saw your key change, the request already reached them as a request to be trusted (.mesh access requests on their side).",
             "aa".repeat(16)

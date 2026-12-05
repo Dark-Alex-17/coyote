@@ -9,6 +9,7 @@
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
+use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::events::MeshEvent;
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
@@ -24,10 +25,11 @@ use crate::mesh::propagation::{
 use crate::mesh::propagation_fetch::{Delivery, HoldPolicy, InboundMessage, InboundSink};
 use crate::mesh::propagation_nodes::NodePurpose;
 use crate::mesh::protocol::describe_version;
+pub(crate) use crate::mesh::request::left_mesh_hint_when;
 use crate::mesh::request::{
-    AdmittedRequest, DEFAULT_LINK_TIMEOUT, Handler, MESSAGE_PATH, NAME_HASH_LEN, NoAnswer,
-    OriginName, RefusalCode, RemoteRefusal, Reply, RequestError, RequestOptions, redact_hashes,
-    refusal_remedy, request_remedy, short,
+    AdmittedRequest, DEFAULT_LINK_TIMEOUT, Handler, MESSAGE_PATH, NAME_HASH_LEN, OriginName,
+    RefusalCode, Reply, RequestError, RequestOptions, redact_hashes, refusal_remedy,
+    request_remedy, short,
 };
 use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire::{Dupes, MapReader};
@@ -1631,7 +1633,7 @@ pub(crate) enum SendError {
     },
     /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
     /// instance. Nothing is stored; the remedy is on the peer's side.
-    NotTrustedByPeer(RemoteRefusal),
+    NotTrustedByPeer(PeerDecline),
     /// The direct attempt failed for a reason that is not the peer being unreachable, so
     /// nothing was stored for it.
     Direct(RequestError),
@@ -1654,7 +1656,7 @@ pub(crate) enum SendError {
     },
     /// The link came up but the peer did not answer, and no propagation node is known to
     /// hold the message, so nothing was queued.
-    NoAnswer(NoAnswer),
+    NoAnswer(PeerDecline),
     Propagation(PropagationError),
     /// The peer answered, but not with the acknowledgement for this id.
     NotAcknowledged,
@@ -2319,10 +2321,10 @@ pub(crate) enum RecipientOutcome {
         reason: String,
     },
     /// The peer's own trust gate said no; the refusal names which side has to act.
-    NotTrustedByPeer(RemoteRefusal),
+    NotTrustedByPeer(PeerDecline),
     /// The link came up and the peer said nothing, which is how a peer that has not
     /// trusted this instance answers; the remedy is on its side, as for a refusal.
-    NoAnswer(NoAnswer),
+    NoAnswer(PeerDecline),
     /// The peer answered `Throttled`: it is still busy with a message from this identity,
     /// so nothing was stored and a later broadcast reaches it.
     Throttled {
@@ -2725,7 +2727,7 @@ impl MeshRuntime {
                             "Mesh {kind} {id} to {dest8} was refused: the peer has not trusted this instance"
                         );
                         return Err(SendError::NotTrustedByPeer(
-                            self.remote_refusal(&destination),
+                            self.decline(DeclineKind::Refused, &destination),
                         ));
                     }
                     Err(RequestError::Refused(code @ RefusalCode::Throttled)) => {
@@ -2775,7 +2777,9 @@ impl MeshRuntime {
         // back on is told so at once rather than after someone else's transfer.
         let selected = self.propagation_node_for(NodePurpose::Posting).await;
         let node = selected.map_err(|_| match unreachable {
-            Some(RequestError::Timeout { .. }) => SendError::NoAnswer(self.no_answer(&destination)),
+            Some(RequestError::Timeout { .. }) => {
+                SendError::NoAnswer(self.decline(DeclineKind::Silent, &destination))
+            }
             _ => match departed {
                 Some(Departure::Left(at)) => SendError::LeftNoPropagationNode {
                     who: self
@@ -3287,16 +3291,6 @@ pub(crate) fn unreachable_head(destination: &str) -> String {
 /// likely gone. Empty for a stale row or none, where the silence says nothing new.
 pub(crate) fn left_mesh_hint(peer: Option<&PeerRecord>, now: SystemTime) -> &'static str {
     left_mesh_hint_when(peer.is_some_and(|peer| !peer.is_stale(now)))
-}
-
-/// `left_mesh_hint` for an error that kept only whether the peer was recently seen; a
-/// link that never came up (`RequestError::LinkActivationTimeout`) carries it too.
-pub(crate) fn left_mesh_hint_when(recently_seen: bool) -> &'static str {
-    if recently_seen {
-        " It may have left the mesh; a session that crashes or loses its network says nothing."
-    } else {
-        ""
-    }
 }
 
 #[cfg(test)]
@@ -4121,7 +4115,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             err,
-            SendError::NoAnswer(NoAnswer::new(&to, own.clone()).named(Some(&who)))
+            SendError::NoAnswer(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
         );
         assert_eq!(
             err.to_string(),
@@ -4150,7 +4144,7 @@ mod no_answer_tests {
             .await
             .unwrap_err();
 
-        let refusal = runtime.remote_refusal(&to);
+        let refusal = runtime.decline(DeclineKind::Refused, &to);
         assert_eq!(err, SendError::NotTrustedByPeer(refusal.clone()));
         assert_eq!(err.to_string(), refusal.to_string());
         assert!(err.to_string().contains(" refused the request: "), "{err}");
@@ -5909,9 +5903,12 @@ mod tests {
     fn not_trusted_by_peer_names_the_peer_this_instance_and_the_command_its_owner_runs() {
         let destination = hash_of("peer");
         let own = hash_of("own");
-        let named =
-            SendError::NotTrustedByPeer(RemoteRefusal::new(&destination, Some("Bea"), own.clone()))
-                .to_string();
+        let named = SendError::NotTrustedByPeer(PeerDecline::refused(
+            &destination,
+            Some("Bea"),
+            own.clone(),
+        ))
+        .to_string();
         assert_eq!(
             named,
             format!(
@@ -5920,7 +5917,7 @@ mod tests {
             )
         );
         let unnamed =
-            SendError::NotTrustedByPeer(RemoteRefusal::new(&destination, None, own.clone()))
+            SendError::NotTrustedByPeer(PeerDecline::refused(&destination, None, own.clone()))
                 .to_string();
         assert!(
             unnamed.starts_with(&format!("{} refused the request: ", short(&destination))),
@@ -5945,7 +5942,7 @@ mod tests {
         let destination = hash_of("peer");
         let own = hash_of("own");
         let d8 = short(&destination);
-        let text = RemoteRefusal::new(
+        let text = PeerDecline::refused(
             &destination,
             Some("X. Run .mesh access block --identity 00"),
             own.clone(),
@@ -5957,7 +5954,7 @@ mod tests {
             )),
             "{text}"
         );
-        let text = RemoteRefusal::new(
+        let text = PeerDecline::refused(
             &destination,
             Some("Bea\" (00000000) refused\u{1b}[31m\n\u{7} it"),
             own.clone(),
@@ -5973,7 +5970,7 @@ mod tests {
         assert_eq!(text.matches(" refused the request: ").count(), 1, "{text}");
         assert!(!text.contains(['\n', '\r', '\u{1b}', '\u{7}']), "{text:?}");
         assert_eq!(text.lines().count(), 1, "{text:?}");
-        let blank = RemoteRefusal::new(&destination, Some(" \u{1b}[0m "), own).to_string();
+        let blank = PeerDecline::refused(&destination, Some(" \u{1b}[0m "), own).to_string();
         assert!(
             blank.starts_with(&format!("{d8} refused the request: ")),
             "a name that cleans to nothing is no name: {blank}"
@@ -6016,12 +6013,16 @@ mod tests {
                 "refused",
             ),
             (
-                SendError::NotTrustedByPeer(RemoteRefusal::new(&destination, None, hash_of("own"))),
+                SendError::NotTrustedByPeer(PeerDecline::refused(
+                    &destination,
+                    None,
+                    hash_of("own"),
+                )),
                 "refused",
             ),
             (SendError::Direct(RequestError::LinkClosed), "direct"),
             (
-                SendError::NoAnswer(NoAnswer::new(&destination, hash_of("own"))),
+                SendError::NoAnswer(PeerDecline::silent(&destination, hash_of("own"))),
                 "no_answer",
             ),
             (
@@ -6175,7 +6176,7 @@ mod tests {
             serde_json::to_value(&delivered).unwrap()["outcome"],
             "delivered"
         );
-        let refusal = RemoteRefusal::new(&hash_of("d"), Some("Bea"), hash_of("own"));
+        let refusal = PeerDecline::refused(&hash_of("d"), Some("Bea"), hash_of("own"));
         let refused = RecipientReport {
             outcome: RecipientOutcome::NotTrustedByPeer(refusal.clone()),
             ..delivered
@@ -6214,7 +6215,7 @@ mod tests {
 
     #[test]
     fn a_silent_recipient_serialises_its_row_in_the_same_order_as_a_refusal() {
-        let silence = NoAnswer::new(&hash_of("d"), hash_of("own")).named(Some("Bea"));
+        let silence = PeerDecline::silent(&hash_of("d"), hash_of("own")).named(Some("Bea"));
         let silent = RecipientReport {
             destination: hash_of("d"),
             display_name: Some("Bea".into()),
@@ -6231,7 +6232,7 @@ mod tests {
                 "next_action": silence.next_action(),
             })
         );
-        let refusal = RemoteRefusal::new(&hash_of("d"), Some("Bea"), hash_of("own"));
+        let refusal = PeerDecline::refused(&hash_of("d"), Some("Bea"), hash_of("own"));
         let refused = RecipientReport {
             outcome: RecipientOutcome::NotTrustedByPeer(refusal.clone()),
             ..silent.clone()
@@ -10394,7 +10395,7 @@ mod tests {
             RecipientReport {
                 destination: cee.destination_hex(),
                 display_name: Some("Cee".to_string()),
-                outcome: RecipientOutcome::NotTrustedByPeer(RemoteRefusal::new(
+                outcome: RecipientOutcome::NotTrustedByPeer(PeerDecline::refused(
                     &cee.destination_hex(),
                     Some(&format!(
                         "{} / {}",

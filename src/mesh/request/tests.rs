@@ -467,7 +467,7 @@ pub(crate) mod network {
         KNOWN_PATHS, KnockEvent, KnockSink, LIST_PATH, LoggingKnockSink, MAX_FETCH_RESPONSE_BYTES,
         MAX_REQUEST_PAYLOAD_BYTES, MESSAGE_PATH, ReservedPath, STATUS_PATH,
     };
-    use super::super::error::{RefusalCode, RemoteRefusal, RequestError};
+    use super::super::error::{RefusalCode, RequestError};
     use super::super::frame::{Envelope, NAME_HASH_LEN, OriginName, PathHash, RequestId};
     use super::super::handler::{
         Admission, HANDLER_TIMEOUT, InboundRequest, LibraryHandler,
@@ -494,6 +494,7 @@ pub(crate) mod network {
         REPO_NAME_MAX_CHARS, STATE_IDLE, StatusCard, StatusError, StatusHandler,
         TODO_GOAL_MAX_CHARS, build_card,
     };
+    use crate::mesh::decline::{DeclineKind, PeerDecline};
     use crate::mesh::envoy::{EnvoyJob, EnvoySink};
     use crate::mesh::envoy_sessions::{EnvoyRole, EnvoyTurn, RememberedOf};
     use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
@@ -9950,7 +9951,10 @@ pub(crate) mod network {
             .request_status_with(&pair.responder.desc, short_options())
             .await
             .unwrap_err();
-        assert_eq!(err, StatusError::NoAnswer(pair.node_a.no_answer(&b_hex)));
+        assert_eq!(
+            err,
+            StatusError::NoAnswer(pair.node_a.decline(DeclineKind::Silent, &b_hex))
+        );
         assert_eq!(handler.calls(), 0);
 
         let (trust, _tmp) = trusts_a.open("request-status-client-placeholder");
@@ -10013,7 +10017,7 @@ pub(crate) mod network {
         assert_eq!(handler.calls(), 0);
         assert_eq!(
             err,
-            StatusError::NotTrustedByPeer(RemoteRefusal::new(
+            StatusError::NotTrustedByPeer(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),
@@ -10076,7 +10080,7 @@ pub(crate) mod network {
             &pair.responder.desc.identity.address_hash.to_hex_string(),
             &b_instance,
         );
-        let expected = RemoteRefusal::new(&b_instance, Some(&b_who), a_instance.clone());
+        let expected = PeerDecline::refused(&b_instance, Some(&b_who), a_instance.clone());
 
         let listed = pair
             .node_a
@@ -12500,7 +12504,7 @@ pub(crate) mod network {
 
         assert_eq!(
             err,
-            SendError::NotTrustedByPeer(RemoteRefusal::new(
+            SendError::NotTrustedByPeer(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),
@@ -12620,7 +12624,7 @@ pub(crate) mod network {
         let c_report = report(&c_instance);
         assert_eq!(
             c_report.outcome,
-            RecipientOutcome::NoAnswer(pair.node_a.no_answer(&c_instance))
+            RecipientOutcome::NoAnswer(pair.node_a.decline(DeclineKind::Silent, &c_instance))
         );
         assert_eq!(c_report.display_name.as_deref(), Some("Cy"));
         assert_eq!(pair.recorder_b.last().path_hash, PathHash::of(MESSAGE_PATH));
@@ -14943,7 +14947,7 @@ pub(crate) mod network {
         let a_instance = pair.node_a.destination_hash().await;
         assert_eq!(
             err,
-            AccessError::NotTrustedByPeer(RemoteRefusal::new(
+            AccessError::NotTrustedByPeer(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),

@@ -12,6 +12,7 @@
 
 use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
 use crate::mesh::card::StatusCard;
+use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent, MeshHooks};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::inbox::StageError;
@@ -22,8 +23,7 @@ use crate::mesh::node::MeshRuntime;
 use crate::mesh::notify::NoticeText;
 use crate::mesh::request::{
     AdmittedRequest, DispatchError, FETCH_PATH, Handler, LIST_PATH, MAX_REQUEST_PAYLOAD_BYTES,
-    NoAnswer, RefusalCode, RemoteRefusal, Reply, RequestError, RequestOptions, Settlement,
-    request_remedy,
+    RefusalCode, Reply, RequestError, RequestOptions, Settlement, request_remedy,
 };
 use crate::mesh::shares::{
     self, DEFAULT_LIST_WALK_BOUND, LIST_PAGE_SIZE, Listed, PeerRef, Served, ServedFile,
@@ -938,9 +938,9 @@ pub(crate) enum FetchError {
     Transport(RequestError),
     /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
     /// instance.
-    NotTrustedByPeer(RemoteRefusal),
+    NotTrustedByPeer(PeerDecline),
     /// The link came up but the peer did not answer in time.
-    NoAnswer(NoAnswer),
+    NoAnswer(PeerDecline),
     /// The peer let the request through but serves no files.
     NotServed,
     /// The reply is not the shape this Coyote reads; names the key that broke it.
@@ -1634,10 +1634,10 @@ impl MeshRuntime {
         let dest_hex = destination.address_hash.to_hex_string();
         match err {
             err if err.is_access_refusal() => {
-                FetchError::NotTrustedByPeer(self.remote_refusal(&dest_hex))
+                FetchError::NotTrustedByPeer(self.decline(DeclineKind::Refused, &dest_hex))
             }
             RequestError::Timeout { .. } if !self.memory().has_answered(&dest_hex) => {
-                FetchError::NoAnswer(self.no_answer(&dest_hex))
+                FetchError::NoAnswer(self.decline(DeclineKind::Silent, &dest_hex))
             }
             err => FetchError::Transport(err),
         }
@@ -1820,7 +1820,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             *no_answer,
-            NoAnswer::new(&to, own.clone()).named(Some(&who))
+            PeerDecline::silent(&to, own.clone()).named(Some(&who))
         );
         assert_eq!(
             silent.to_string(),
@@ -1830,7 +1830,10 @@ mod no_answer_tests {
         );
 
         let refused = runtime.fetch_failure(&desc, RequestError::Refused(RefusalCode::NoAccess));
-        assert_eq!(refused.to_string(), runtime.remote_refusal(&to).to_string());
+        assert_eq!(
+            refused.to_string(),
+            runtime.decline(DeclineKind::Refused, &to).to_string()
+        );
 
         let never_linked = runtime.fetch_failure(
             &desc,

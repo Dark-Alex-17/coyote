@@ -44,6 +44,7 @@ use crate::mesh::card::{
     ADVERTISED_SESSION_LABEL, ADVERTISED_USER_LABEL, CardState, STATE_WORKING, StatusCard,
     StatusError, render_for_human,
 };
+use crate::mesh::decline::PeerDecline;
 use crate::mesh::envoy::fence_peer_text;
 use crate::mesh::fetch::{
     FILE_FETCH_REQUEST_TIMEOUT, GONE_COPY_TAIL, LISTED_PATHS_PER_PEER, NotSharedReason,
@@ -64,8 +65,7 @@ use crate::mesh::message::{
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
 use crate::mesh::request::{
-    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, NoAnswer, RemoteRefusal, RequestError,
-    request_remedy, short,
+    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, request_remedy, short,
 };
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{
@@ -566,25 +566,32 @@ mod source_reads {
         string_literals(r#"f("open"#);
     }
 
-    /// `src/mesh/request/error.rs` declares a free `named_peer` and two methods of that
-    /// name, so each reader is seen to take only its own indentation.
+    /// `src/mesh/decline.rs` declares a free `named_peer` and one method of that name, so
+    /// each reader is seen to take only its own indentation; the two `fmt` methods in
+    /// `src/mesh/request/error.rs` show the method reader keeps every impl's body.
     #[test]
     fn fn_body_reads_the_free_function_and_method_body_the_method() {
-        let free = fn_body("src/mesh/request/error.rs", "named_peer");
+        let free = fn_body("src/mesh/decline.rs", "named_peer");
         assert!(
             free.starts_with("fn named_peer(")
                 && free.ends_with("\n}")
                 && free.contains("let dest8 = short(destination);"),
             "{free}"
         );
-        let methods = method_bodies("src/mesh/request/error.rs", "named_peer");
-        assert_eq!(methods.len(), 2, "{methods:?}");
+        let methods = method_bodies("src/mesh/decline.rs", "named_peer");
+        assert_eq!(methods.len(), 1, "{methods:?}");
         let method = &methods[0];
         assert!(
             method.starts_with("    fn named_peer(&self)")
                 && method.ends_with("\n    }")
                 && !method.contains("let dest8"),
             "{method}"
+        );
+        let fmts = method_bodies("src/mesh/request/error.rs", "fmt");
+        assert_eq!(fmts.len(), 2, "{fmts:?}");
+        assert!(
+            fmts.iter().all(|body| body.starts_with("    fn fmt(")),
+            "{fmts:?}"
         );
         assert_eq!(
             string_literals(&fn_body("src/mesh/people.rs", "hash_after")),
@@ -605,16 +612,16 @@ mod source_reads {
     }
 
     #[test]
-    #[should_panic(expected = "declares more than one method `fn named_peer`")]
+    #[should_panic(expected = "declares more than one method `fn fmt`")]
     fn method_body_refuses_a_name_two_impls_declare() {
-        method_body("src/mesh/request/error.rs", "named_peer");
+        method_body("src/mesh/request/error.rs", "fmt");
     }
 
     #[test]
     fn production_source_drops_test_modules_and_comments() {
-        let source = production_source("src/mesh/request/error.rs");
+        let source = production_source("src/mesh/decline.rs");
         assert!(
-            source.contains("impl fmt::Display for RemoteRefusal {"),
+            source.contains("impl fmt::Display for PeerDecline {"),
             "{source}"
         );
         assert!(!source.contains("#[test]"), "{source}");
@@ -6615,7 +6622,7 @@ fn the_knock_pages_state_the_rate_limit_the_bucket_sets() {
 }
 
 /// Every page that quotes what a peer's `NoAccess` prints carries each static piece of the
-/// `RemoteRefusal` sentence: the `.mesh status`, `.mesh messaging send` and `.mesh access
+/// refused `PeerDecline` sentence: the `.mesh status`, `.mesh messaging send` and `.mesh access
 /// ask` sections of the Commands page, the requests section of the Trust Model page and
 /// the Platform page's rejoin step. Every quote shows the peer's name in quotes and closes
 /// on the trust fact, the `.mesh status` quote ends with the live-only tail `StatusError`
@@ -6624,7 +6631,7 @@ fn the_knock_pages_state_the_rate_limit_the_bucket_sets() {
 fn the_pages_quote_a_peers_refusal_with_the_side_that_has_to_act() {
     let destination = "ab".repeat(16);
     let name = "<user> / <session>";
-    let refusal = RemoteRefusal::new(&destination, Some(name), "<own>".to_string());
+    let refusal = PeerDecline::refused(&destination, Some(name), "<own>".to_string());
     let named = format!("\"{name}\" ({})", short(&destination));
     let pieces = |text: &str| -> Vec<String> {
         text.replace(&named, "\n")
@@ -6743,7 +6750,7 @@ fn the_pages_quote_a_peers_refusal_with_the_side_that_has_to_act() {
 #[test]
 fn the_pages_quote_the_no_answer_and_throttled_lines_as_the_code_words_them() {
     let destination = "ab".repeat(16);
-    let no_answer = NoAnswer::new(&destination, "<hash>".to_string())
+    let no_answer = PeerDecline::silent(&destination, "<hash>".to_string())
         .named(Some("<user> / <session>"))
         .to_string()
         .replacen(short(&destination), "<dest8>", 1);
@@ -13031,11 +13038,11 @@ mod mesh_docs {
         }
     }
 
-    /// The free `named_peer` in `src/mesh/request/error.rs` names a session
+    /// The free `named_peer` in `src/mesh/decline.rs` names a session
     /// `"<user> / <session>" (<dest8>)`, the short hash left out when the name already ends on
     /// it, so a session with no name of its own never reads its hash twice.
     fn assert_named_peer_quotes_the_name_before_the_hash_once() {
-        let body = fn_body("src/mesh/request/error.rs", "named_peer");
+        let body = fn_body("src/mesh/decline.rs", "named_peer");
         let literals = string_literals(&body);
         for wanted in ["\"{}\"", "{quoted}{}"] {
             assert!(
@@ -13057,23 +13064,30 @@ mod mesh_docs {
         }
     }
 
-    /// The `RemoteRefusal` Display in `src/mesh/request/error.rs` opens with the session
-    /// named by `named_peer`, which quotes the name before the hash once. Both are private,
-    /// so their source is read here; the doc_drift page checks outside this module hold the
-    /// pages to the rendered refusal, its `next_action` and the live-only tail.
+    /// The refused arm of the `PeerDecline` Display in `src/mesh/decline.rs` opens with the
+    /// session named by `named_peer`, which quotes the name before the hash once. Both are
+    /// private, so their source is read here; the doc_drift page checks outside this module
+    /// hold the pages to the rendered refusal, its `next_action` and the live-only tail.
     #[test]
     fn a_peers_refusal_opens_with_the_session_named_once() {
-        let error_rs = production_source("src/mesh/request/error.rs");
-        let display = error_rs
-            .split("\nimpl fmt::Display for RemoteRefusal {")
+        let decline_rs = production_source("src/mesh/decline.rs");
+        let display = decline_rs
+            .split("\nimpl fmt::Display for PeerDecline {")
             .nth(1)
-            .expect("src/mesh/request/error.rs implements Display for RemoteRefusal")
+            .expect("src/mesh/decline.rs implements Display for PeerDecline")
             .split("\n}\n")
             .next()
             .unwrap();
+        let refused = display
+            .split_once("DeclineKind::Refused =>")
+            .expect("the PeerDecline Display has no DeclineKind::Refused arm")
+            .1
+            .split_once("DeclineKind::Silent =>")
+            .expect("the PeerDecline Display has no DeclineKind::Silent arm after the refused one")
+            .0;
         assert!(
-            display.contains("f.write_str(&self.named_peer())?;"),
-            "RemoteRefusal's Display no longer opens with the session named by named_peer: {display}"
+            refused.contains("f.write_str(&self.named_peer())?;"),
+            "the refused Display no longer opens with the session named by named_peer: {display}"
         );
         assert_named_peer_quotes_the_name_before_the_hash_once();
     }
@@ -13235,7 +13249,8 @@ mod mesh_docs {
             files.iter().any(|p| p.ends_with("src/mesh/node.rs"))
                 && files
                     .iter()
-                    .any(|p| p.ends_with("src/mesh/request/error.rs")),
+                    .any(|p| p.ends_with("src/mesh/request/error.rs"))
+                && files.iter().any(|p| p.ends_with("src/mesh/decline.rs")),
             "the sweep must reach the mesh error Displays: {files:?}"
         );
         // Each of these sits below a `#[cfg(test)]` module or item in its file; a sweep that

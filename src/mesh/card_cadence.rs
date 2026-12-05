@@ -1933,6 +1933,7 @@ mod tests {
 #[cfg(unix)]
 mod network {
     use super::*;
+    use crate::mesh::decline::DeclineKind;
     use crate::mesh::message::{PeerMessage, PeerSurface, PeerVia};
     use crate::mesh::node::MeshSlot;
     use crate::mesh::request::STATUS_PATH;
@@ -2106,7 +2107,7 @@ mod network {
         );
         // A refusal reaches tools' results unfenced, so it names B by A's own aliases or
         // B's hashes, never by the names B's card advertised.
-        let refusal = a_rt.remote_refusal(&b_dest);
+        let refusal = a_rt.decline(DeclineKind::Refused, &b_dest);
         for text in [refusal.to_string(), refusal.next_action()] {
             assert!(
                 !text.contains("Beatrice") && !text.contains("named-session"),
@@ -2117,7 +2118,9 @@ mod network {
             .set_person_alias(&b_identity, Some("Bea"), &[])
             .unwrap();
         assert!(
-            a_rt.remote_refusal(&b_dest).to_string().contains("Bea"),
+            a_rt.decline(DeclineKind::Refused, &b_dest)
+                .to_string()
+                .contains("Bea"),
             "the owner's own alias still names the peer"
         );
         // A message B sent before it revoked A, held on a propagation node and fetched
