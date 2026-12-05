@@ -698,6 +698,39 @@ fn inject_escalation_notification(last: &mut ToolResult, summary: Vec<Value>) {
     merge_system_channel(last, summary, vec![], true);
 }
 
+/// Turns a collect or wait that returned early for a mid-turn message into
+/// the result a Ctrl-C gives, for when that message is taken back: the
+/// early return's own text tells the model to answer a message that is no
+/// longer there. Any other output is left as it is. Of the early return,
+/// only the keys `merge_system_channel` added beside the tool's own are kept.
+pub(crate) fn undo_user_message_return(tool: &str, output: &mut Value) {
+    if output["status"] != "user_message" {
+        return;
+    }
+    let id = output["id"].as_str().unwrap_or_default();
+    let interrupted = match tool {
+        "agent__collect" => agents::collect_interrupted(id, &output["session_id"]),
+        "agent__wait" => agents::wait_interrupted(&output["running"], &output["unknown"]),
+        "job__collect" => jobs::collect_interrupted(id),
+        "job__wait" => jobs::wait_interrupted(&output["running"], &output["unknown"]),
+        _ => return,
+    };
+    let (Value::Object(map), Value::Object(mut interrupted)) = (output, interrupted) else {
+        return;
+    };
+    for key in [
+        "pending_escalations",
+        "escalation_instruction",
+        "system_notifications",
+        "notification_instruction",
+    ] {
+        if let Some(value) = map.remove(key) {
+            interrupted.insert(key.into(), value);
+        }
+    }
+    *map = interrupted;
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ToolResult {
     pub call: ToolCall,

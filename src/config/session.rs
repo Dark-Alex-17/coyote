@@ -5,6 +5,7 @@ use super::*;
 
 use crate::client::{Message, MessageContent, MessageContentPart, MessageRole, TokenUsage};
 use crate::events::Origin;
+use crate::function::undo_user_message_return;
 use crate::graph::LastRun;
 use crate::hooks::HooksMap;
 use crate::prompt::{PromptAction, PromptRequest, Prompter, ask};
@@ -1822,7 +1823,22 @@ impl Session {
             unreachable!("the message found holds tool calls");
         };
         calls.tool_results.truncate(result + 1);
+        // A multi-round message saved before `round_starts` was recorded
+        // cannot tell which results shared the undone message's round, so
+        // only the result that carried the message is rewritten. A message
+        // that is still one round never records a start.
+        let rounds_unknown = calls.sequence && calls.round_starts.is_empty();
         calls.round_starts.retain(|&start| start <= result);
+        // An early return in an earlier round answered an earlier message,
+        // which stays, so only this round's results are rewritten.
+        let round_start = if rounds_unknown {
+            result
+        } else {
+            calls.round_starts.last().copied().unwrap_or(0)
+        };
+        for kept in &mut calls.tool_results[round_start..] {
+            undo_user_message_return(&kept.call.name, &mut kept.output);
+        }
         let result = &mut calls.tool_results[result];
         let sent = std::mem::take(&mut result.user_messages);
         let images = std::mem::take(&mut result.user_message_images);
@@ -2184,6 +2200,7 @@ mod tests {
     use crate::config::{AppConfig, AppState, RequestContext, WorkingMode};
     use crate::function::{Functions, ImageAttachment, ToolCall, ToolResult};
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
+    use crate::supervisor::notification::MID_TURN_REPLY_RULE;
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -3278,6 +3295,247 @@ last_run:
                 .all(|result| result.user_turn_text().is_none()),
             "{:?}",
             calls.tool_results
+        );
+        assert_no_reply_rule(&calls.tool_results);
+    }
+
+    fn assert_no_reply_rule(results: &[ToolResult]) {
+        for result in results {
+            assert!(
+                !result.output.to_string().contains(MID_TURN_REPLY_RULE),
+                "{:?}",
+                result.output
+            );
+            assert_ne!(
+                result.output["status"], "user_message",
+                "{:?}",
+                result.output
+            );
+        }
+    }
+
+    fn undone_tool_results(session: &mut Session, undone: &str) -> Vec<ToolResult> {
+        assert_eq!(undo_text(session).as_deref(), Some(undone));
+        let MessageContent::ToolCalls(calls) = &session.messages[1].content else {
+            panic!("{:?}", session.messages);
+        };
+        calls.tool_results.clone()
+    }
+
+    fn early_collect(id: &str) -> Value {
+        json!({
+            "status": "user_message",
+            "id": id,
+            "session_id": format!("{id}_session"),
+            "message": format!("agent__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE}"),
+        })
+    }
+
+    fn early_wait(tool: &str) -> Value {
+        json!({
+            "status": "user_message",
+            "ready": [],
+            "running": ["job_1"],
+            "unknown": ["job_9"],
+            "message": format!("{tool} returned early because the user sent you a message. {MID_TURN_REPLY_RULE}"),
+        })
+    }
+
+    /// The collect that returned early for the undone message reads as one
+    /// the user interrupted, so the model is not told to answer a message
+    /// that is gone.
+    #[test]
+    fn undoing_a_mid_turn_message_turns_its_early_agent_collect_into_an_interrupt() {
+        let mut output = early_collect("agent_1");
+        output["system_notifications"] = json!([mid_turn("stop there")]);
+        output["notification_instruction"] = json!("read it");
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![round_with("agent__collect", output, &["stop there"])],
+                String::new(),
+            )),
+        ));
+
+        let results = undone_tool_results(&mut session, "stop there");
+        assert_eq!(
+            results[0].output,
+            crate::function::agents::collect_interrupted("agent_1", "agent_1_session")
+        );
+        assert_no_reply_rule(&results);
+    }
+
+    /// An early-returning wait in the undone message's round is rewritten
+    /// even when another result of the round carried the message, and
+    /// keeps the ids it watched.
+    #[test]
+    fn undoing_a_mid_turn_message_turns_its_early_job_wait_into_an_interrupt() {
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![
+                    round("job__wait", early_wait("job__wait")),
+                    round_with(
+                        "read",
+                        json!({
+                            "output": "ok",
+                            "system_notifications": [mid_turn("stop there")],
+                            "notification_instruction": "read it",
+                        }),
+                        &["stop there"],
+                    ),
+                ],
+                String::new(),
+            )),
+        ));
+
+        let results = undone_tool_results(&mut session, "stop there");
+        let output = &results[0].output;
+        assert_eq!(output["status"], "interrupted");
+        assert_eq!(output["running"], json!(["job_1"]));
+        assert_eq!(output["unknown"], json!(["job_9"]));
+        assert_eq!(
+            *output,
+            crate::function::jobs::wait_interrupted(["job_1"], ["job_9"])
+        );
+        assert_eq!(results[1].output, json!({"output": "ok"}));
+        assert_no_reply_rule(&results);
+    }
+
+    /// Undoing the later of two mid-turn messages leaves the early return
+    /// that answered the earlier one, whose message stays, as it was.
+    #[test]
+    fn undoing_the_later_mid_turn_message_keeps_the_earlier_early_return() {
+        let earlier = round_with("agent__wait", early_wait("agent__wait"), &["first"]);
+        let mut calls = MessageContentToolCalls::new(vec![earlier.clone()], String::new());
+        calls.merge(
+            vec![round_with(
+                "job__collect",
+                json!({
+                    "status": "user_message",
+                    "id": "job_2",
+                    "message": format!("job__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE}"),
+                }),
+                &["second"],
+            )],
+            String::new(),
+        );
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(calls),
+        ));
+
+        let results = undone_tool_results(&mut session, "second");
+        assert_eq!(results[0].output, earlier.output);
+        assert_eq!(results[0].user_messages, ["first"]);
+        assert_eq!(
+            results[1].output,
+            crate::function::jobs::collect_interrupted("job_2")
+        );
+        assert_no_reply_rule(&results[1..]);
+    }
+
+    /// Only early returns are rewritten: a collect that finished and a wait
+    /// that found work ready in the undone message's round keep their
+    /// outputs exactly.
+    #[test]
+    fn undoing_a_mid_turn_message_leaves_finished_collects_and_waits_alone() {
+        let completed = json!({
+            "status": "completed",
+            "id": "agent_1",
+            "agent": "explore",
+            "session_id": "agent_1_session",
+            "exit_status": "Completed",
+            "output": "found it",
+        });
+        let ready = json!({
+            "status": "ready",
+            "ready": [{"id": "job_1", "next_action": "job__collect(id=\"job_1\")"}],
+            "running": ["job_2"],
+            "unknown": [],
+            "message": "Finished: job_1. Collect each one now with the command in its `next_action`; wait did not consume any result.",
+        });
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![
+                    round("agent__collect", completed.clone()),
+                    round("job__wait", ready.clone()),
+                    round_with("agent__collect", early_collect("agent_2"), &["stop there"]),
+                ],
+                String::new(),
+            )),
+        ));
+
+        let results = undone_tool_results(&mut session, "stop there");
+        assert_eq!(results[0].output.to_string(), completed.to_string());
+        assert_eq!(results[1].output.to_string(), ready.to_string());
+        assert_no_reply_rule(&results);
+    }
+
+    /// The rewritten wait is the Ctrl-C payload and nothing of the early
+    /// return besides it, while the escalations the tool loop added stay.
+    #[test]
+    fn undoing_a_mid_turn_message_turns_its_early_agent_wait_into_exactly_an_interrupt() {
+        let mut output = early_wait("agent__wait");
+        output["id"] = json!("stale");
+        output["system_notifications"] = json!([mid_turn("stop there")]);
+        output["notification_instruction"] = json!("read it");
+        output["pending_escalations"] = json!([{"escalation_id": "esc_1"}]);
+        output["escalation_instruction"] = json!("reply to it");
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![round_with("agent__wait", output, &["stop there"])],
+                String::new(),
+            )),
+        ));
+
+        let results = undone_tool_results(&mut session, "stop there");
+        let mut expected = crate::function::agents::wait_interrupted(["job_1"], ["job_9"]);
+        expected["pending_escalations"] = json!([{"escalation_id": "esc_1"}]);
+        expected["escalation_instruction"] = json!("reply to it");
+        assert_eq!(results[0].output, expected);
+        assert_no_reply_rule(&results);
+    }
+
+    /// A message of several rounds saved without `round_starts` cannot say
+    /// which results shared the undone message's round, so only the result
+    /// that carried the message is rewritten and an earlier early return is
+    /// left as it was.
+    #[test]
+    fn undoing_a_mid_turn_message_without_round_starts_rewrites_only_its_result() {
+        let earlier = round("job__wait", early_wait("job__wait"));
+        let mut calls = MessageContentToolCalls::new(
+            vec![
+                earlier.clone(),
+                round_with("agent__collect", early_collect("agent_1"), &["stop there"]),
+            ],
+            String::new(),
+        );
+        calls.sequence = true;
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(calls),
+        ));
+
+        let results = undone_tool_results(&mut session, "stop there");
+        assert_eq!(results[0].output, earlier.output);
+        assert_eq!(
+            results[1].output,
+            crate::function::agents::collect_interrupted("agent_1", "agent_1_session")
         );
     }
 
