@@ -2541,7 +2541,7 @@ mod network {
         assert_eq!(status_requests(a_rt), 1);
         assert!(
             a_rt.card_cadence().is_refused(&b_dest),
-            "B does not trust A yet, so it refuses"
+            "B does not trust A yet, so it stays silent and the cadence stops asking"
         );
         assert_eq!(
             background_card_lines(&b_dest),

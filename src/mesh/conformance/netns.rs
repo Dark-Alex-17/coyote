@@ -669,10 +669,8 @@ async fn two_nodes_in_separate_namespaces_reach_each_other_through_the_relay() {
         .await
         .expect_err("a known but untrusted caller hears a refusal, not a card");
     let error = refused["error"].as_str().unwrap_or_default();
-    assert!(
-        error.contains("Declined(PeerDecline { kind: Refused"),
-        "{refused}"
-    );
+    assert!(error.contains("Declined(PeerDecline {"), "{refused}");
+    assert!(error.contains("kind: Refused"), "{refused}");
     assert!(
         error.contains(&format!("destination: {:?}", b.destination_hash)),
         "{refused}"
