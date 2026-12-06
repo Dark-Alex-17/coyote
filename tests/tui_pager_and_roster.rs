@@ -1912,9 +1912,8 @@ mod transcript {
     /// A session saved with a notification lists it under `Alt+A`; `Enter`
     /// shows its body, and `Esc` closes the notification, then the list.
     /// The frames are 100 columns wide, so the notification opens beside
-    /// the list. It leaves with `quit`, plain Ctrl+D with no save prompt
-    /// declined, because reading notifications must not mark the session
-    /// as changed.
+    /// the list. Reading the notification marks the session as changed, so
+    /// the exit declines the save it may ask for.
     #[test]
     fn alt_a_lists_a_resumed_session_s_notifications_and_esc_steps_back() {
         let dir = fresh_config_dir("notices-resumed");
@@ -1985,7 +1984,8 @@ mod transcript {
                 "{shown:?} is not shown:\n{frame}"
             );
         }
-        quit(pty);
+        let transcript = quit_declining_save(&mut pty);
+        assert_tty_restored(&transcript);
     }
 
     /// `.session <name>` inside the TUI shows the session's history as

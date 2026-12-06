@@ -226,25 +226,34 @@ pub enum NoticeChange {
 }
 
 impl NoticeStore {
-    /// A change naming a notice the store no longer holds does nothing.
-    pub fn apply(&mut self, change: NoticeChange) {
+    /// Whether the store changed: a change naming a notice the store no
+    /// longer holds, or a read of one already read, does nothing.
+    pub fn apply(&mut self, change: NoticeChange) -> bool {
         match change {
-            NoticeChange::Filed(notice) => self.add(notice),
-            NoticeChange::Read(id) => {
-                self.mark_read(&id);
+            NoticeChange::Filed(notice) => {
+                self.add(notice);
+                true
             }
+            NoticeChange::Read(id) => self.mark_read(&id),
             NoticeChange::ReadAll(ids) => {
+                let mut changed = false;
                 for notice in &mut self.notices {
-                    if ids.contains(&notice.id) {
+                    if !notice.read && ids.contains(&notice.id) {
                         notice.read = true;
+                        changed = true;
                     }
                 }
+                changed
             }
-            NoticeChange::Dismissed(id) => self.notices.retain(|notice| notice.id != id),
-            NoticeChange::DismissAll(ids) => {
-                self.notices.retain(|notice| !ids.contains(&notice.id))
-            }
+            NoticeChange::Dismissed(id) => self.remove_where(|notice| notice.id == id),
+            NoticeChange::DismissAll(ids) => self.remove_where(|notice| ids.contains(&notice.id)),
         }
+    }
+
+    fn remove_where(&mut self, gone: impl Fn(&Notice) -> bool) -> bool {
+        let before = self.notices.len();
+        self.notices.retain(|notice| !gone(notice));
+        self.notices.len() != before
     }
 
     /// The ids of every notice held, for `ReadAll` and `DismissAll`.
@@ -299,14 +308,14 @@ impl NoticeStore {
             .count()
     }
 
-    /// `false` when no notice has that id.
+    /// `false` when no notice has that id or it was already read.
     fn mark_read(&mut self, id: &str) -> bool {
         match self.notices.iter_mut().find(|notice| notice.id == id) {
-            Some(notice) => {
+            Some(notice) if !notice.read => {
                 notice.read = true;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 

@@ -191,14 +191,18 @@ const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
 const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
+/// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
+const NOTICES_HINT: &str = "Alt+A = notices";
+const THREADS_HINT: &str = "Alt+S = threads";
 
-/// The idle hint as key and label spans: each `key = label` entry's key
-/// in one style, the rest in the other. Only the leading entries that fit
-/// in `width` columns whole are kept, so the row never ends in a cut hint.
-fn hint_spans(hint: &'static str, width: usize, theme: &Theme) -> Vec<Span<'static>> {
+/// The idle hint's `key = label` entries as key and label spans: each
+/// entry's key in one style, the rest in the other. Only the leading
+/// entries that fit in `width` columns whole are kept, so the row never
+/// ends in a cut hint.
+fn hint_spans(entries: &[&'static str], width: usize, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut used = 0;
-    for (i, entry) in hint.split("  ").enumerate() {
+    for (i, &entry) in entries.iter().enumerate() {
         let gap = if i > 0 { 2 } else { 0 };
         used += gap + entry.len();
         if used > width {
@@ -3082,8 +3086,14 @@ impl App {
             } else {
                 IDLE_STATUS
             };
+            let mut entries: Vec<&'static str> = status.split("  ").collect();
+            if self.notices.store().unread() > 0
+                && let Some(threads) = entries.iter().position(|entry| *entry == THREADS_HINT)
+            {
+                entries.insert(threads + 1, NOTICES_HINT);
+            }
             return Some(Line::from(hint_spans(
-                status,
+                &entries,
                 usize::from(width),
                 &self.theme,
             )));

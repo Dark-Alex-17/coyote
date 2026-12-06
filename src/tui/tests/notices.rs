@@ -877,6 +877,29 @@ fn a_notice_filed_during_the_run_is_in_the_saved_session() {
     assert_eq!(shown, ctx.notices);
 }
 
+/// Opening the list reads what it shows, the user's own doing, so the
+/// session is dirtied for the exit save to keep it.
+#[test]
+fn reading_notices_in_the_list_dirties_the_session_with_them_read() {
+    let mut ctx = chat_ctx();
+    let mut session = Session::default();
+    session.set_name("notices".to_string());
+    ctx.session = Some(session);
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
+    harness.app.notices.sync_with(&mut ctx);
+    assert!(!ctx.session.as_ref().unwrap().dirty());
+
+    open_the_list(&mut harness);
+    harness.app.notices.sync_with(&mut ctx);
+
+    let session = ctx.session.as_ref().unwrap();
+    assert!(session.dirty());
+    let yaml = serde_yaml::to_string(session).unwrap();
+    assert!(yaml.contains("read: true"), "{yaml}");
+}
+
 /// More filed while the context is away than the store holds: the newest
 /// reach it.
 #[test]
@@ -935,6 +958,43 @@ fn notices_a_session_brings_back_are_counted_but_never_toast() {
 fn open_the_list(harness: &mut Harness) {
     assert!(harness.press_event(alt(KeyCode::Char('a'))).is_none());
     assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Notices));
+}
+
+/// The idle hint names the list's chord only while a notice is unread, after
+/// the threads chord, and a narrow frame drops the entries after it first.
+#[test]
+fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
+    let status = |harness: &Harness, width: u16| {
+        harness
+            .app
+            .status_text(width)
+            .map(|line| line.to_string())
+            .unwrap_or_default()
+    };
+    let with_notices = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notices  Ctrl+X = todo";
+    let mut harness = Harness::standalone(80, 24);
+    assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
+
+    file(&mut harness, NoticeSource::Job, "job_1", "done");
+    assert_eq!(status(&harness, 80), with_notices);
+    assert!(harness.draw().contains(with_notices));
+    let without_todo = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notices";
+    assert_eq!(status(&harness, without_todo.len() as u16), without_todo);
+    assert_eq!(
+        status(&harness, without_todo.len() as u16 - 1),
+        "? = keys  Alt+T = tasks  Alt+S = threads"
+    );
+    harness.type_text("draft");
+    assert_eq!(
+        status(&harness, 80),
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notices  Ctrl+X = todo"
+    );
+    press_ctrl(&mut harness, 'c');
+
+    open_the_list(&mut harness);
+    harness.press(KeyCode::Esc);
+    assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
+    assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
 }
 
 fn open_the_selected(harness: &mut Harness) {
@@ -1823,51 +1883,129 @@ fn the_title_counts_need_you_read_or_not_and_the_footer_mark_only_unread() {
     assert!(frame.contains(" 0 unread . 1 need you "), "{frame}");
 }
 
-/// Changes to every notice replace the queued ones they override, and a
-/// flood of filings while the context is away drops only filings: what was
-/// dismissed or read stays so once the context is back.
+fn names(change: &NoticeChange, id: &str) -> bool {
+    match change {
+        NoticeChange::Filed(notice) => notice.id == id,
+        NoticeChange::Read(named) | NoticeChange::Dismissed(named) => named == id,
+        NoticeChange::ReadAll(ids) | NoticeChange::DismissAll(ids) => ids.iter().any(|n| n == id),
+    }
+}
+
+fn id_from(harness: &Harness, who: &str) -> String {
+    harness
+        .app
+        .notices
+        .store()
+        .newest_first()
+        .into_iter()
+        .find(|notice| notice.who == who)
+        .unwrap()
+        .id
+        .clone()
+}
+
+fn file_jobs(harness: &mut Harness, who: &str, count: usize) {
+    for n in 0..count {
+        file(harness, NoticeSource::Job, who, &format!("job {n} done"));
+    }
+}
+
+/// Changes to every notice replace the queued ones they override, and
+/// filings while the context is away leave what was dismissed or read so
+/// once the context is back. The flood is short of the store's cap, so a
+/// dismissed notice would still be in the context's store had the dismissal
+/// not reached it.
 #[test]
 fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
+    let flood = NOTICES_MAX / 4;
     let mut ctx = chat_ctx();
     let mut harness = Harness::for_ctx(&ctx);
     harness.app.sync_from_ctx(&mut ctx);
     file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
     file(&mut harness, NoticeSource::Reply, "Lee", "answered");
-    harness.app.notices.sync_with(&mut ctx);
+    let (jo, lee) = (id_from(&harness, "Jo"), id_from(&harness, "Lee"));
 
     open_the_list(&mut harness);
     harness.press_event(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
     harness.press(KeyCode::Esc);
-    for n in 0..NOTICES_MAX + 5 {
-        file(
-            &mut harness,
-            NoticeSource::Job,
-            "job_1",
-            &format!("job {n} done"),
-        );
-    }
+    file_jobs(&mut harness, "job_1", flood);
+    let queued = harness.app.notices.unsynced();
+    assert!(
+        matches!(&queued[0], NoticeChange::DismissAll(ids) if ids == &[jo.clone(), lee.clone()])
+    );
+    assert!(
+        !queued[1..]
+            .iter()
+            .any(|change| names(change, &jo) || names(change, &lee))
+    );
+
     let shown = harness.app.notices.store().clone();
     harness.app.notices.sync_with(&mut ctx);
-    let kept = ctx.notices.newest_first();
-    assert!(kept.iter().all(|notice| notice.who == "job_1"));
-    assert_eq!(kept[0].summary, format!("job {} done", NOTICES_MAX + 4));
+    assert!(ctx.notices.get(&jo).is_none());
+    assert!(ctx.notices.get(&lee).is_none());
+    assert_eq!(ctx.notices.newest_first().len(), flood);
     assert_eq!(shown, ctx.notices);
 
     file(&mut harness, NoticeSource::Knock, "Jo", "knocks again");
-    harness.app.notices.sync_with(&mut ctx);
+    let again = id_from(&harness, "Jo");
     open_the_list(&mut harness);
     harness.press(KeyCode::Esc);
-    for n in 0..NOTICES_MAX + 5 {
-        file(
-            &mut harness,
-            NoticeSource::Job,
-            "job_2",
-            &format!("job {n} done"),
-        );
-    }
+    file_jobs(&mut harness, "job_2", flood);
     let shown = harness.app.notices.store().clone();
     harness.app.notices.sync_with(&mut ctx);
+    assert!(ctx.notices.get(&again).unwrap().read);
     assert_eq!(ctx.notices.unread_needing_you(), 0);
+    assert_eq!(shown, ctx.notices);
+}
+
+/// A dismissal of one notice drops the queued filing, reads and dismissals
+/// of it, and a read of one drops the queued reads of it, with filings
+/// coming in between.
+#[test]
+fn a_flood_between_single_dismissals_and_reads_keeps_them_in_force() {
+    let flood = NOTICES_MAX / 4;
+    let mut ctx = chat_ctx();
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
+    harness.app.notices.sync_with(&mut ctx);
+    file(&mut harness, NoticeSource::Reply, "Lee", "answered");
+    file(&mut harness, NoticeSource::Message, "Sam", "hello");
+    let (jo, lee, sam) = (
+        id_from(&harness, "Jo"),
+        id_from(&harness, "Lee"),
+        id_from(&harness, "Sam"),
+    );
+
+    let notices = &mut harness.app.notices;
+    notices.change(NoticeChange::Read(jo.clone()));
+    notices.change(NoticeChange::Read(lee.clone()));
+    file_jobs(&mut harness, "job_1", flood);
+    let notices = &mut harness.app.notices;
+    notices.change(NoticeChange::Dismissed(lee.clone()));
+    notices.change(NoticeChange::Read(sam.clone()));
+    file_jobs(&mut harness, "job_2", flood);
+    let notices = &mut harness.app.notices;
+    notices.change(NoticeChange::Read(sam.clone()));
+    notices.change(NoticeChange::Dismissed(jo.clone()));
+
+    let queued = harness.app.notices.unsynced();
+    let naming = |id: &str| -> Vec<&NoticeChange> {
+        queued.iter().filter(|change| names(change, id)).collect()
+    };
+    assert_eq!(naming(&jo), [&NoticeChange::Dismissed(jo.clone())]);
+    assert_eq!(naming(&lee), [&NoticeChange::Dismissed(lee.clone())]);
+    let sam_changes = naming(&sam);
+    assert_eq!(sam_changes.len(), 2);
+    assert!(matches!(sam_changes[0], NoticeChange::Filed(_)));
+    assert_eq!(sam_changes[1], &NoticeChange::Read(sam.clone()));
+
+    let shown = harness.app.notices.store().clone();
+    harness.app.notices.sync_with(&mut ctx);
+    assert!(ctx.notices.get(&jo).is_none());
+    assert!(ctx.notices.get(&lee).is_none());
+    assert!(ctx.notices.get(&sam).unwrap().read);
+    assert_eq!(ctx.notices.newest_first().len(), 2 * flood + 1);
     assert_eq!(shown, ctx.notices);
 }
 

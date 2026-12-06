@@ -715,8 +715,9 @@ impl Session {
         &self.notifications
     }
 
-    /// Leaves the session clean: notices ride along with whatever saves it
-    /// next but never prompt a save or an auto-saved file of their own.
+    /// Leaves the session's dirty flag alone; the caller dirties it for a
+    /// read or dismiss, the user's own doing, and not for a notice that
+    /// only arrived.
     pub fn sync_notices(&mut self, notices: &NoticeStore) {
         self.notifications = notices.clone();
     }

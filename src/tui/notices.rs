@@ -55,11 +55,11 @@ impl Notices {
     }
 
     /// Makes `change` to the store the UI shows and keeps it for the
-    /// context's. A notice read or dismissed is not toasted any more. A
-    /// change to all the notices replaces the kept changes it overrides for
-    /// the ones it names, and past `NOTICES_MAX` kept filings only the
-    /// oldest filing is dropped, so the context never misses a read or a
-    /// dismissal and cannot bring a dismissed notice back.
+    /// context's. A notice read or dismissed is not toasted any more. A read
+    /// or dismissal, of one notice or all, replaces the kept changes it
+    /// overrides for the notices it names, and past `NOTICES_MAX` kept
+    /// filings only the oldest filing is dropped, so the context never
+    /// misses a read or a dismissal and cannot bring a dismissed notice back.
     pub(super) fn change(&mut self, change: NoticeChange) {
         match &change {
             NoticeChange::Read(id) | NoticeChange::Dismissed(id) => self.toasts.forget(id),
@@ -72,25 +72,11 @@ impl Notices {
         }
         self.store.apply(change.clone());
         match &change {
-            NoticeChange::DismissAll(ids) => self.unsynced.retain_mut(|kept| match kept {
-                NoticeChange::Filed(notice) => !ids.contains(&notice.id),
-                NoticeChange::Read(id) | NoticeChange::Dismissed(id) => !ids.contains(id),
-                NoticeChange::ReadAll(kept_ids) | NoticeChange::DismissAll(kept_ids) => {
-                    kept_ids.retain(|id| !ids.contains(id));
-                    !kept_ids.is_empty()
-                }
-            }),
-            NoticeChange::ReadAll(ids) => self.unsynced.retain_mut(|kept| match kept {
-                NoticeChange::Read(id) => !ids.contains(id),
-                NoticeChange::ReadAll(kept_ids) => {
-                    kept_ids.retain(|id| !ids.contains(id));
-                    !kept_ids.is_empty()
-                }
-                NoticeChange::Filed(_)
-                | NoticeChange::Dismissed(_)
-                | NoticeChange::DismissAll(_) => true,
-            }),
-            NoticeChange::Filed(_) | NoticeChange::Read(_) | NoticeChange::Dismissed(_) => {}
+            NoticeChange::Dismissed(id) => self.drop_overridden(std::slice::from_ref(id), true),
+            NoticeChange::DismissAll(ids) => self.drop_overridden(ids, true),
+            NoticeChange::Read(id) => self.drop_overridden(std::slice::from_ref(id), false),
+            NoticeChange::ReadAll(ids) => self.drop_overridden(ids, false),
+            NoticeChange::Filed(_) => {}
         }
         self.unsynced.push(change);
         let is_filed = |kept: &NoticeChange| matches!(kept, NoticeChange::Filed(_));
@@ -100,6 +86,26 @@ impl Notices {
             };
             self.unsynced.remove(oldest);
         }
+    }
+
+    /// Drops the kept changes about `ids` that a read of them, or with
+    /// `dismissal` a dismissal of them, makes pointless; a read leaves a
+    /// kept filing or dismissal alone.
+    fn drop_overridden(&mut self, ids: &[String], dismissal: bool) {
+        self.unsynced.retain_mut(|kept| match kept {
+            NoticeChange::Read(id) => !ids.contains(id),
+            NoticeChange::ReadAll(kept_ids) => {
+                kept_ids.retain(|id| !ids.contains(id));
+                !kept_ids.is_empty()
+            }
+            NoticeChange::Filed(notice) => !(dismissal && ids.contains(&notice.id)),
+            NoticeChange::Dismissed(id) => !(dismissal && ids.contains(id)),
+            NoticeChange::DismissAll(kept_ids) if dismissal => {
+                kept_ids.retain(|id| !ids.contains(id));
+                !kept_ids.is_empty()
+            }
+            NoticeChange::DismissAll(_) => true,
+        });
     }
 
     /// Hands `ctx` the changes made since the last call, then shows the

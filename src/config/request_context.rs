@@ -2140,20 +2140,28 @@ impl RequestContext {
         }
     }
 
+    /// Reading and dismissing are the user's own doing, so a read or dismiss
+    /// that changed the store dirties the session and is kept by the exit
+    /// save or auto-save; a notice that only arrived rides along with
+    /// whatever saves the session next.
     pub(crate) fn apply_notice_changes(&mut self, changes: impl IntoIterator<Item = NoticeChange>) {
         let mut changed = false;
+        let mut user_changed = false;
         for change in changes {
-            self.notices.apply(change);
-            changed = true;
+            let filed = matches!(change, NoticeChange::Filed(_));
+            if self.notices.apply(change) {
+                changed = true;
+                user_changed |= !filed;
+            }
         }
-        if changed {
-            self.sync_notices_to_session();
+        if !changed {
+            return;
         }
-    }
-
-    fn sync_notices_to_session(&mut self) {
         if let Some(session) = self.session.as_mut() {
             session.sync_notices(&self.notices);
+            if user_changed {
+                session.mark_dirty();
+            }
         }
     }
 
@@ -26421,6 +26429,47 @@ mod tests {
         assert_eq!(session.notices(), &ctx.notices);
         assert_eq!(session.notices().unread(), 1);
         assert!(!session.dirty());
+    }
+
+    #[test]
+    fn a_read_or_dismiss_dirties_the_session_and_its_yaml_keeps_it() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.apply_notice_changes([knock_filed(), knock_filed()]);
+        let ids = ctx.notices.ids();
+
+        ctx.apply_notice_changes([NoticeChange::Read(ids[0].clone())]);
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.dirty());
+        let yaml = serde_yaml::to_string(session).unwrap();
+        assert!(yaml.contains("read: true"), "{yaml}");
+
+        ctx.session = Some(Session::default());
+        ctx.apply_notice_changes([NoticeChange::Dismissed(ids[1].clone())]);
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.dirty());
+        let yaml = serde_yaml::to_string(session).unwrap();
+        assert!(!yaml.contains(&ids[1]), "{yaml}");
+        assert!(yaml.contains(&ids[0]), "{yaml}");
+    }
+
+    #[test]
+    fn a_read_or_dismiss_that_changes_nothing_leaves_the_session_clean() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.apply_notice_changes([knock_filed()]);
+        let ids = ctx.notices.ids();
+        ctx.apply_notice_changes([NoticeChange::Read(ids[0].clone())]);
+        ctx.session = Some(Session::default());
+
+        ctx.apply_notice_changes([
+            NoticeChange::Read(ids[0].clone()),
+            NoticeChange::ReadAll(ids),
+            NoticeChange::Dismissed("no-such-id".to_string()),
+            NoticeChange::DismissAll(vec!["no-such-id".to_string()]),
+        ]);
+
+        assert!(!ctx.session.as_ref().unwrap().dirty());
     }
 
     #[test]
