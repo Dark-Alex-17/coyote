@@ -1895,8 +1895,10 @@ impl SendError {
         }
     }
 
-    /// The destination of a failure whose text opens on the session it was sent to, and
-    /// the words it opens on that stand for that session; `None` for the rest.
+    /// The destination of a not trusted, unknown or unreachable, or busy failure, and the
+    /// words its text opens on that stand for that session. Every other failure gives
+    /// `None`, an incompatible version included, though its text also opens on the
+    /// session.
     pub(crate) fn session_lead(&self) -> Option<(&str, String)> {
         match self {
             Self::NotTrusted { destination } | Self::UnknownDestination { destination, .. } => {

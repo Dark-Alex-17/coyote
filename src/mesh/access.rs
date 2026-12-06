@@ -565,9 +565,10 @@ impl AccessError {
         self.decline_log_text()
     }
 
-    /// The words a failure that names the session opens on that stand for it, as
-    /// `surface` shows it; `None` for the rest. The REPL shows an untrusted request in the
-    /// error's own words, so it has no lead there.
+    /// The words an unreachable or busy failure opens on that stand for the session, as
+    /// `surface` shows it, and on the tool a not trusted one too. The REPL shows an
+    /// untrusted request in the error's own words, so it has no lead there. Every other
+    /// failure gives `None`, an incompatible version included.
     pub(crate) fn session_lead(&self, surface: Surface) -> Option<String> {
         match (self, surface) {
             (Self::Untrusted, Surface::Tool) | (Self::UnknownDestination { .. }, _) => {
