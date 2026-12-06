@@ -229,7 +229,7 @@ pub(crate) enum SyncError {
 impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoPropagationNode(err) => err.fmt(f),
+            Self::NoPropagationNode(err) => fmt::Display::fmt(err, f),
             Self::AlreadyRunning => {
                 write!(
                     f,

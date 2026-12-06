@@ -149,6 +149,8 @@ pub(crate) enum PersistTrigger {
     Stop,
 }
 
+/// Returned by both pickers, `select` and `select_for_posting`. The sentence is worded for
+/// the fetch path, so posting callers map it to their own error rather than showing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NodeSelectionError {
     NoPropagationNode,
