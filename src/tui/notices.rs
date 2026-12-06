@@ -1,11 +1,14 @@
 //! Notices in the full-screen UI: the store the footer counts, a toast for
 //! each notice filed during the run, and the mute that stops the toasts.
-//! The store lives on the context; what is filed while a turn holds the
-//! context waits here and joins it when the context comes back.
+//! The store lives on the context; the changes made while a turn holds the
+//! context wait here and reach it when the context comes back.
 
+use super::FOOTER_SEPARATOR;
 use super::theme::Theme;
 use crate::config::RequestContext;
-use crate::config::notices::{ELLIPSIS, NOTICES_MAX, Notice, NoticeSource, NoticeStore};
+use crate::config::notices::{
+    ELLIPSIS, NOTICES_MAX, Notice, NoticeChange, NoticeSource, NoticeStore,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -27,7 +30,7 @@ pub(super) const TOAST_FADE: Duration = Duration::from_millis(600);
 /// Toasts waiting behind the one on screen; older ones are dropped from the
 /// queue but stay in the store.
 pub(super) const TOAST_QUEUE_MAX: usize = 9;
-const NEEDS_YOU_MARK: &str = "●";
+pub(super) const NEEDS_YOU_MARK: &str = "●";
 const FOOTER_LABEL: &str = "notifications";
 const MUTED_SUFFIX: &str = " (muted)";
 pub(super) const OPEN_KEY: &str = "Alt+A";
@@ -35,8 +38,8 @@ pub(super) const OPEN_KEY: &str = "Alt+A";
 #[derive(Default)]
 pub(super) struct Notices {
     store: NoticeStore,
-    /// Filed since the context was last in hand, oldest first.
-    unsynced: Vec<Notice>,
+    /// Made since the context was last in hand, oldest first.
+    unsynced: Vec<NoticeChange>,
     toasts: Toasts,
     /// For the run only. Notices filed while muted are kept and counted but
     /// never toasted, so unmuting replays nothing.
@@ -45,20 +48,65 @@ pub(super) struct Notices {
 
 impl Notices {
     pub(super) fn file(&mut self, notice: Notice) {
-        self.store.add(notice.clone());
         if !self.muted {
             self.toasts.push(notice.clone());
         }
-        self.unsynced.push(notice);
-        let excess = self.unsynced.len().saturating_sub(NOTICES_MAX);
-        self.unsynced.drain(..excess);
+        self.change(NoticeChange::Filed(notice));
     }
 
-    /// Hands `ctx` what was filed since the last call, then counts from the
+    /// Makes `change` to the store the UI shows and keeps it for the
+    /// context's. A notice read or dismissed is not toasted any more. A
+    /// change to all the notices replaces the kept changes it overrides for
+    /// the ones it names, and past `NOTICES_MAX` kept filings only the
+    /// oldest filing is dropped, so the context never misses a read or a
+    /// dismissal and cannot bring a dismissed notice back.
+    pub(super) fn change(&mut self, change: NoticeChange) {
+        match &change {
+            NoticeChange::Read(id) | NoticeChange::Dismissed(id) => self.toasts.forget(id),
+            NoticeChange::ReadAll(ids) | NoticeChange::DismissAll(ids) => {
+                for id in ids {
+                    self.toasts.forget(id);
+                }
+            }
+            NoticeChange::Filed(_) => {}
+        }
+        self.store.apply(change.clone());
+        match &change {
+            NoticeChange::DismissAll(ids) => self.unsynced.retain_mut(|kept| match kept {
+                NoticeChange::Filed(notice) => !ids.contains(&notice.id),
+                NoticeChange::Read(id) | NoticeChange::Dismissed(id) => !ids.contains(id),
+                NoticeChange::ReadAll(kept_ids) | NoticeChange::DismissAll(kept_ids) => {
+                    kept_ids.retain(|id| !ids.contains(id));
+                    !kept_ids.is_empty()
+                }
+            }),
+            NoticeChange::ReadAll(ids) => self.unsynced.retain_mut(|kept| match kept {
+                NoticeChange::Read(id) => !ids.contains(id),
+                NoticeChange::ReadAll(kept_ids) => {
+                    kept_ids.retain(|id| !ids.contains(id));
+                    !kept_ids.is_empty()
+                }
+                NoticeChange::Filed(_)
+                | NoticeChange::Dismissed(_)
+                | NoticeChange::DismissAll(_) => true,
+            }),
+            NoticeChange::Filed(_) | NoticeChange::Read(_) | NoticeChange::Dismissed(_) => {}
+        }
+        self.unsynced.push(change);
+        let is_filed = |kept: &NoticeChange| matches!(kept, NoticeChange::Filed(_));
+        while self.unsynced.iter().filter(|kept| is_filed(kept)).count() > NOTICES_MAX {
+            let Some(oldest) = self.unsynced.iter().position(is_filed) else {
+                break;
+            };
+            self.unsynced.remove(oldest);
+        }
+    }
+
+    /// Hands `ctx` the changes made since the last call, then shows the
     /// context's store, which a session switch may have replaced. Notices
     /// a session brought back are counted but never toasted.
     pub(super) fn sync_with(&mut self, ctx: &mut RequestContext) {
-        ctx.file_notices(self.unsynced.drain(..));
+        ctx.apply_notice_changes(self.unsynced.drain(..));
         self.store = ctx.notices.clone();
     }
 
@@ -69,7 +117,6 @@ impl Notices {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn store(&self) -> &NoticeStore {
         &self.store
     }
@@ -120,15 +167,14 @@ impl Notices {
     /// Nothing while no notice is unread and the toasts are on, or when even
     /// the mark and the whole count do not fit.
     pub(super) fn footer_spans(&self, room: usize, theme: &Theme) -> Vec<Span<'static>> {
-        let unread = self.store.unread();
-        if unread == 0 && !self.muted {
+        let Some(bare) = self.footer_bare() else {
             return Vec::new();
-        }
-        let count = unread.to_string();
-        let bare = format!(" . {NEEDS_YOU_MARK} {count}");
+        };
         if bare.width() > room {
             return Vec::new();
         }
+        let unread = self.store.unread();
+        let count = unread.to_string();
         let suffix = if self.muted { MUTED_SUFFIX } else { "" };
         let label = format!("{FOOTER_LABEL} ");
         let short = format!("{bare}{suffix}");
@@ -144,7 +190,7 @@ impl Notices {
         } else {
             Style::new()
         };
-        let mut spans = vec![Span::styled(" . ", theme.footer_separator)];
+        let mut spans = vec![Span::styled(FOOTER_SEPARATOR, theme.footer_separator)];
         if show_label {
             spans.push(Span::styled(label, theme.faded));
         }
@@ -155,6 +201,18 @@ impl Notices {
             spans.push(Span::styled(MUTED_SUFFIX, theme.faded));
         }
         spans
+    }
+
+    /// The columns the footer's notice field takes at its narrowest, which
+    /// the footer keeps for it before its other fields; 0 when it shows
+    /// nothing.
+    pub(super) fn footer_min_width(&self) -> usize {
+        self.footer_bare().map_or(0, |bare| bare.width())
+    }
+
+    fn footer_bare(&self) -> Option<String> {
+        let unread = self.store.unread();
+        (unread > 0 || self.muted).then(|| format!("{FOOTER_SEPARATOR}{NEEDS_YOU_MARK} {unread}"))
     }
 }
 
@@ -208,9 +266,16 @@ impl Toasts {
     fn fading(&self) -> bool {
         self.elapsed >= TOAST_SHOW - TOAST_FADE
     }
+
+    fn forget(&mut self, id: &str) {
+        self.waiting.retain(|notice| notice.id != id);
+        if self.shown.as_ref().is_some_and(|notice| notice.id == id) {
+            self.shown = None;
+        }
+    }
 }
 
-fn source_style(source: NoticeSource, theme: &Theme) -> Style {
+pub(super) fn source_style(source: NoticeSource, theme: &Theme) -> Style {
     match source {
         NoticeSource::Message | NoticeSource::Reply => theme.notice_accent,
         NoticeSource::Knock | NoticeSource::Access | NoticeSource::Escalation => {
@@ -218,11 +283,12 @@ fn source_style(source: NoticeSource, theme: &Theme) -> Style {
         }
         NoticeSource::Propagation | NoticeSource::Relay => theme.faded,
         NoticeSource::Mesh | NoticeSource::Job | NoticeSource::Unknown => theme.notice_green,
+        NoticeSource::JobFailed => theme.thread_failed,
     }
 }
 
 /// "now" under a minute, then whole minutes, hours and days.
-fn age(wall: i64, received: i64) -> String {
+pub(super) fn age(wall: i64, received: i64) -> String {
     let secs = wall.saturating_sub(received).max(0);
     match secs {
         0..60 => "now".to_string(),
@@ -233,9 +299,12 @@ fn age(wall: i64, received: i64) -> String {
 }
 
 /// `text` in at most `width` columns, its end replaced by an ellipsis when cut.
-fn cut(text: &str, width: usize) -> String {
+pub(super) fn cut(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
     }
     let mut out = String::new();
     let mut used = 0;

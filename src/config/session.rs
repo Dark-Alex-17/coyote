@@ -4976,23 +4976,23 @@ last_run:
 
     #[test]
     fn session_notices_survive_yaml_round_trip() {
-        use crate::config::notices::{Notice, NoticeSource};
+        use crate::config::notices::{Notice, NoticeChange, NoticeSource};
         let mut session = Session::default();
         let mut notices = NoticeStore::default();
-        notices.add(Notice::new(
+        notices.apply(NoticeChange::Filed(Notice::new(
             NoticeSource::Escalation,
             "Priya",
             "Priya asks: share the plan?",
             "Priya asks: share the plan?\nanswer with `.mesh envoy answer q-1`",
             1_700_000_000,
-        ));
-        notices.add(Notice::new(
+        )));
+        notices.apply(NoticeChange::Filed(Notice::new(
             NoticeSource::Job,
             "job_1",
             "execute_command finished",
             "",
             1_700_000_060,
-        ));
+        )));
         session.sync_notices(&notices);
         assert!(!session.dirty());
 
@@ -5129,10 +5129,16 @@ last_run:
 
     #[test]
     fn session_new_from_ctx_carries_the_notices_and_stays_clean() {
-        use crate::config::notices::{Notice, NoticeSource};
+        use crate::config::notices::{Notice, NoticeChange, NoticeSource};
         let app_config = Arc::new(AppConfig::default());
         let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
-        ctx.file_notices([Notice::new(NoticeSource::Knock, "Jo", "Jo knocks", "", 1)]);
+        ctx.apply_notice_changes([NoticeChange::Filed(Notice::new(
+            NoticeSource::Knock,
+            "Jo",
+            "Jo knocks",
+            "",
+            1,
+        ))]);
 
         let session = Session::new_from_ctx(&ctx, &app_config, "with-notices").unwrap();
 

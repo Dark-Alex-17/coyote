@@ -1013,12 +1013,15 @@ impl EnvoyRunner {
             }
         };
         app.mesh.announce_expired(displaced);
-        app.mesh.push_idle_escalation(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(short(&message.source_identity).to_string()),
-            text: escalation_line(&app.mesh.sender(message), question, &message.message_id),
-            model_note: None,
-        });
+        app.mesh.push_idle_escalation(
+            IdleNotify {
+                source: Source::Message,
+                origin: Origin::Peer(short(&message.source_identity).to_string()),
+                text: escalation_line(&app.mesh.sender(message), question, &message.message_id),
+                model_note: None,
+            },
+            answer_command(&message.message_id),
+        );
         if let Some(hold) = hold {
             *hold_until = Some(Box::pin(tokio::time::sleep(hold)));
         }
@@ -1250,7 +1253,7 @@ impl EnvoyRunner {
                 model_note: None,
             };
             if settles_question {
-                app.mesh.push_idle_escalation(line);
+                app.mesh.push_idle_escalation(line, answer_command(&id));
             } else {
                 app.mesh.push_idle(line);
             }
@@ -1489,11 +1492,39 @@ pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> No
         .frame(" \"<text>\"`")
 }
 
+/// The command that answers the escalated question `message_id`, with the
+/// answer left empty for the person to fill in. None when the id is not a
+/// plain token: the command is put in the composer for the person to send,
+/// and a peer-chosen id must not be able to change what it says.
+pub(crate) fn answer_command(message_id: &str) -> Option<NoticeText> {
+    let plain = !message_id.is_empty()
+        && message_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    plain.then(|| {
+        NoticeText::default()
+            .frame(".mesh envoy answer ")
+            .peer(message_id)
+            .frame(" \"\"")
+    })
+}
+
 #[cfg(test)]
 mod peer_text_prefix_tests {
     use super::*;
     use crate::config::CommandPrefix;
     use crate::mesh::notify::{Notification, Source};
+
+    #[test]
+    fn only_a_plain_token_id_gets_an_answer_command() {
+        assert_eq!(
+            answer_command("Ab_9-z").map(|command| command.plain()),
+            Some(".mesh envoy answer Ab_9-z \"\"".to_string())
+        );
+        for id in ["", "a b", "a\"; .quit", "q.1", "q\u{1b}[2J", "\u{e9}"] {
+            assert_eq!(answer_command(id), None, "{id:?}");
+        }
+    }
 
     #[test]
     fn the_peer_question_keeps_its_bytes_while_the_hint_follows_the_prefix() {

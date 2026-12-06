@@ -256,6 +256,9 @@ pub(crate) struct Notification {
     /// but a sink that files notices logs it without filing it twice. An escalation is
     /// never only logged, so `escalation` overrides this.
     pub(crate) log_only: bool,
+    /// The command that acts on the notification, for a sink that offers it
+    /// apart from the text.
+    pub(crate) next_step: Option<NoticeText>,
 }
 
 impl Notification {
@@ -265,6 +268,7 @@ impl Notification {
             text: text.into(),
             escalation: false,
             log_only: false,
+            next_step: None,
         }
     }
 
@@ -275,6 +279,14 @@ impl Notification {
 
     pub(crate) fn log_only(mut self) -> Self {
         self.log_only = true;
+        self
+    }
+
+    /// The command must be built from characters that are safe on a command
+    /// line: it is rendered again with the active command prefix when the
+    /// user takes it, so a peer's text goes in only once it is checked.
+    pub(crate) fn with_next_step(mut self, command: NoticeText) -> Self {
+        self.next_step = Some(command);
         self
     }
 
@@ -324,6 +336,9 @@ impl Notification {
             lines: self.render_spans(),
             escalation: self.escalation,
             log_only: self.log_only,
+            next_step: self
+                .next_step
+                .and_then(|command| clean_line(&command.0, NOTIFICATION_LINE_MAX_CHARS)),
         }
     }
 }
@@ -342,6 +357,7 @@ pub(crate) struct RenderedNotification {
     lines: Vec<Vec<NoticeSpan>>,
     escalation: bool,
     log_only: bool,
+    next_step: Option<Vec<NoticeSpan>>,
 }
 
 impl RenderedNotification {
@@ -356,6 +372,14 @@ impl RenderedNotification {
     /// False for an escalation even when marked log-only: the question must reach the user.
     pub(crate) fn is_log_only(&self) -> bool {
         self.log_only && !self.escalation
+    }
+
+    /// The command, cleaned as a line is, with its frame runs spelled in
+    /// `prefix`.
+    pub(crate) fn next_step(&self, prefix: CommandPrefix) -> Option<String> {
+        self.next_step
+            .as_ref()
+            .map(|spans| spans.iter().map(|span| span.render_span(prefix)).collect())
     }
 
     /// The peer run the first line opens with, right after the source prefix: who

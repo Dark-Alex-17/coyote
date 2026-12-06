@@ -33,7 +33,7 @@ const ALLOW_LISTED_DIRS: [&str; 3] = [
 
 /// Branch-owned files outside those directories, plus the CI workflow: the one entry that
 /// also exists on `main`, whose main-side lines carry no hit.
-const ALLOW_LISTED_FILES: [&str; 57] = [
+const ALLOW_LISTED_FILES: [&str; 68] = [
     CI_WORKFLOW,
     "LICENSE-BSD-3-Clause",
     "LICENSE-GPL-2.0",
@@ -60,6 +60,7 @@ const ALLOW_LISTED_FILES: [&str; 57] = [
     "src/repl/printer.rs",
     "src/tui/mesh_host.rs",
     "src/tui/mesh_log.rs",
+    "src/tui/notice_center.rs",
     "src/tui/notices.rs",
     "src/tui/tests/mesh_host.rs",
     "src/tui/tests/notices.rs",
@@ -71,6 +72,16 @@ const ALLOW_LISTED_FILES: [&str; 57] = [
     "src/tui/tests/snapshots/coyote__tui__tests__narrow_footer_80x24.snap",
     "src/tui/tests/snapshots/coyote__tui__tests__needs_you_40x20.snap",
     "src/tui/tests/snapshots/coyote__tui__tests__needs_you_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notice_command_to_composer_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notice_job_failed_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notice_open_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notice_open_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notice_scrolled_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notice_side_110x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notices_empty_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notices_empty_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notices_list_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__notices_list_80x24.snap",
     "src/tui/tests/snapshots/coyote__tui__tests__toast_more_40x20.snap",
     "src/tui/tests/snapshots/coyote__tui__tests__toast_more_80x24.snap",
     "src/tui/tests/snapshots/coyote__tui__tests__under_60_40x20.snap",

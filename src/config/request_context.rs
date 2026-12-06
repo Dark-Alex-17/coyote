@@ -3,7 +3,7 @@ use super::child_sessions::{self, ChildSessionRoot, RootFile};
 use super::input::TOOL_LOOP_CHECKPOINT_TEXT;
 use super::mcp_tool_policy::{McpToolPolicy, SkillMcpLayer, ToolFilter, expand_mcp_server_alias};
 use super::mesh_config::{MeshBrief, render_mesh_info};
-use super::notices::{Notice, NoticeStore};
+use super::notices::{NoticeChange, NoticeStore};
 use super::rag_cache::{RagCache, RagKey};
 use super::run_stats::{RunCallOutcome, RunStats};
 use super::session::{
@@ -2140,13 +2140,13 @@ impl RequestContext {
         }
     }
 
-    pub(crate) fn file_notices(&mut self, notices: impl IntoIterator<Item = Notice>) {
-        let mut added = false;
-        for notice in notices {
-            self.notices.add(notice);
-            added = true;
+    pub(crate) fn apply_notice_changes(&mut self, changes: impl IntoIterator<Item = NoticeChange>) {
+        let mut changed = false;
+        for change in changes {
+            self.notices.apply(change);
+            changed = true;
         }
-        if added {
+        if changed {
             self.sync_notices_to_session();
         }
     }
@@ -26400,14 +26400,14 @@ mod tests {
         assert!(ctx.auto_continue_paused.is_none());
     }
 
-    fn knock_notice() -> Notice {
-        Notice::new(
+    fn knock_filed() -> NoticeChange {
+        NoticeChange::Filed(crate::config::notices::Notice::new(
             crate::config::notices::NoticeSource::Knock,
             "Jo",
             "Jo wants to message you",
             "",
             1,
-        )
+        ))
     }
 
     #[test]
@@ -26415,7 +26415,7 @@ mod tests {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
 
-        ctx.file_notices([knock_notice()]);
+        ctx.apply_notice_changes([knock_filed()]);
 
         let session = ctx.session.as_ref().unwrap();
         assert_eq!(session.notices(), &ctx.notices);
@@ -26439,7 +26439,7 @@ mod tests {
         run_async(ctx.use_session(&app, Some("rides-along"), utils::create_abort_signal()))
             .unwrap();
 
-        ctx.file_notices([knock_notice()]);
+        ctx.apply_notice_changes([knock_filed()]);
         assert!(!ctx.session.as_ref().unwrap().dirty());
         ctx.session
             .as_mut()
@@ -26474,7 +26474,7 @@ mod tests {
         .unwrap();
         let plain_path = ctx.session_file("no-notices");
         write(&plain_path, "model: test-seeded:test-chat\nmessages: []\n").unwrap();
-        ctx.file_notices([knock_notice()]);
+        ctx.apply_notice_changes([knock_filed()]);
         let app = ctx.app.config.clone();
 
         run_async(ctx.use_session(&app, Some("with-notices"), utils::create_abort_signal()))
@@ -26485,9 +26485,37 @@ mod tests {
         ctx.exit_session().unwrap();
         assert!(ctx.notices.is_empty());
 
-        ctx.file_notices([knock_notice()]);
+        ctx.apply_notice_changes([knock_filed()]);
         run_async(ctx.use_session(&app, Some("no-notices"), utils::create_abort_signal())).unwrap();
         assert!(ctx.notices.is_empty());
+    }
+
+    /// A read-all or dismiss-all the UI made before a session switch names
+    /// the notices it saw, so the session switched to keeps its own.
+    #[test]
+    #[serial]
+    fn read_all_and_dismiss_all_from_before_a_switch_leave_the_new_sessions_notices() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let session_path = ctx.session_file("other-notices");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            "model: test-seeded:test-chat\nmessages: []\nnotifications:\n- id: n1\n  source: job\n  who: job_1\n  summary: execute_command finished\n  received: 7\n",
+        )
+        .unwrap();
+        ctx.apply_notice_changes([knock_filed()]);
+        let seen = ctx.notices.ids();
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_session(&app, Some("other-notices"), utils::create_abort_signal()))
+            .unwrap();
+        ctx.apply_notice_changes([
+            NoticeChange::ReadAll(seen.clone()),
+            NoticeChange::DismissAll(seen),
+        ]);
+        assert_eq!(ctx.notices.ids(), ["n1"]);
+        assert_eq!(ctx.notices.unread(), 1);
     }
 
     #[test]

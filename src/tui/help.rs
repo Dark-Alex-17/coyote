@@ -31,11 +31,18 @@ const DOES_MIN_WIDTH: usize = 24;
 
 /// The hint for a pop-up `width` columns wide, borders included.
 pub(super) fn hint(width: u16) -> &'static str {
-    if HINT.width() + 2 <= usize::from(width) {
-        HINT
-    } else {
-        NARROW_HINT
-    }
+    fitting_hint(width, &[HINT, NARROW_HINT])
+}
+
+/// The first of `hints`, longest first, that fits the bottom border of a
+/// pop-up `width` columns wide; the last when none does.
+pub(super) fn fitting_hint(width: u16, hints: &[&'static str]) -> &'static str {
+    hints
+        .iter()
+        .find(|hint| hint.width() + 2 <= usize::from(width))
+        .or(hints.last())
+        .copied()
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Default)]
@@ -325,6 +332,40 @@ mod tests {
         assert_eq!(help.top, total - rows);
         assert!(bottom.contains(&format!("/{total}")), "{bottom}");
         assert!(bottom.contains("Close the help"), "{bottom}");
+    }
+
+    #[test]
+    fn a_hint_is_the_longest_that_fits_inside_the_borders_or_the_last() {
+        let hints = ["0123456789", "01234", "012"];
+        assert_eq!(fitting_hint(12, &hints), "0123456789");
+        assert_eq!(fitting_hint(11, &hints), "01234");
+        assert_eq!(fitting_hint(7, &hints), "01234");
+        assert_eq!(fitting_hint(6, &hints), "012");
+        assert_eq!(fitting_hint(4, &hints), "012");
+        assert_eq!(fitting_hint(0, &hints), "012");
+        assert_eq!(fitting_hint(40, &[]), "");
+    }
+
+    #[test]
+    fn the_help_hints_run_longest_first() {
+        assert!(HINT.width() > NARROW_HINT.width());
+    }
+
+    #[test]
+    fn the_key_help_has_the_notification_rows() {
+        let text: String = lines(76, Style::new())
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        for needle in [
+            "Notifications",
+            "Opened notification",
+            "Alt+A",
+            "Dismiss every notification",
+            "Close the list and go back",
+        ] {
+            assert!(text.contains(needle), "{needle}:\n{text}");
+        }
     }
 
     /// A half-page step moves by half the rows the last frame showed, and

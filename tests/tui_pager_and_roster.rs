@@ -95,7 +95,10 @@ mod transcript {
     //! - Esc over a focused row mid-turn interrupts the turn;
     //! - Ctrl+X, PgUp and End keep working under a tool's Confirm modal and the
     //!   Input modal, and leave the question up;
-    //! - a folded tool header at forty columns is one row ending in `ok`.
+    //! - a folded tool header at forty columns is one row ending in `ok`;
+    //! - `Alt+A` lists the notifications a resumed session brought back,
+    //!   `Enter` opens one with its whole body, and two `Esc`s step back to
+    //!   an intact screen.
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -1904,6 +1907,85 @@ mod transcript {
             }
         }
         quit_declining_save(&mut pty);
+    }
+
+    /// A session saved with a notification lists it under `Alt+A`; `Enter`
+    /// shows its body, and `Esc` closes the notification, then the list.
+    /// The frames are 100 columns wide, so the notification opens beside
+    /// the list. It leaves with `quit`, plain Ctrl+D with no save prompt
+    /// declined, because reading notifications must not mark the session
+    /// as changed.
+    #[test]
+    fn alt_a_lists_a_resumed_session_s_notifications_and_esc_steps_back() {
+        let dir = fresh_config_dir("notices-resumed");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        write_session(&dir, "noticed", 1);
+        let path = dir.join("sessions").join("noticed.yaml");
+        let mut yaml = fs::read_to_string(&path).unwrap();
+        yaml.push_str(
+            "notifications:\n\
+             - id: n-1\n  source: escalation\n  who: Priya / reviewer\n\
+             \x20 summary: 'Asks: share docs/plan.md?'\n\
+             \x20 body: \"Asks: share docs/plan.md?\\n\\nThe envoy holds its reply until you answer.\"\n\
+             \x20 next_step: '.mesh envoy answer q-1 \"\"'\n\
+             \x20 needs_you: true\n  received: 1700000000\n",
+        );
+        fs::write(&path, yaml).unwrap();
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "noticed"]);
+        pty.wait_for("previous conversation", PTY_DEADLINE)
+            .expect("the resumed history never showed its divider");
+        pty.read_for(HOTKEY_GAP);
+
+        pty.send(b"\x1ba").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "share docs/plan.md?",
+            "Alt+A did not list the notification",
+        );
+        assert!(frame.contains("Notifications"), "{frame}");
+
+        pty.send(b"\r").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "holds its reply",
+            "Enter did not open the notification",
+        );
+        let flat = squeezed(&frame);
+        for hint in [
+            "j/k scroll  c command  d dismiss  Esc back",
+            "Tab/h focus list  Esc back",
+        ] {
+            assert!(flat.contains(&squeezed(hint)), "{hint:?}:\n{frame}");
+        }
+
+        pty.send(b"\x1b").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "D dismiss all",
+            "the first Esc closed more than the notification",
+        );
+        assert!(frame.contains("Notifications"), "{frame}");
+        assert!(
+            !squeezed(&frame).contains(&squeezed("holds its reply")),
+            "{frame}"
+        );
+
+        pty.send(b"\x1b").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "answer 00000",
+            "the second Esc did not give the transcript back",
+        );
+        assert!(!frame.contains("Notifications"), "{frame}");
+        let flat = squeezed(&frame);
+        for shown in ["dryrun:dry-model", "noticed", "Type a prompt"] {
+            assert!(
+                flat.contains(&squeezed(shown)),
+                "{shown:?} is not shown:\n{frame}"
+            );
+        }
+        quit(pty);
     }
 
     /// `.session <name>` inside the TUI shows the session's history as

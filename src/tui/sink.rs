@@ -178,6 +178,9 @@ pub(crate) enum UiMsg {
         who: String,
         summary: String,
         body: String,
+        /// The command that answers it, kept in the dot form; the active
+        /// prefix is applied when it is handed to the composer.
+        next_step: Option<String>,
     },
 }
 

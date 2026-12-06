@@ -6598,11 +6598,22 @@ impl MeshSlot {
         self.push_idle_marked(note, |notification| notification)
     }
 
-    /// `push_idle` for the line saying the envoy put a peer's question to the human.
-    /// With no driver the line keeps that mark on its way to the sink, which shows it
-    /// as needing an answer; a driver coalesces it as the plain message line it is.
-    pub(crate) fn push_idle_escalation(&self, note: IdleNotify) -> bool {
-        self.push_idle_marked(note, Notification::escalated)
+    /// `push_idle` for the line saying the envoy put a peer's question to the human,
+    /// with `answer` the command that answers it, if any. With no driver the line keeps
+    /// that mark and the command on its way to the sink, which shows it as needing an
+    /// answer; a driver coalesces it as the plain message line it is.
+    pub(crate) fn push_idle_escalation(
+        &self,
+        note: IdleNotify,
+        answer: Option<NoticeText>,
+    ) -> bool {
+        self.push_idle_marked(note, |notification| {
+            let notification = notification.escalated();
+            match answer {
+                Some(answer) => notification.with_next_step(answer),
+                None => notification,
+            }
+        })
     }
 
     /// `push_idle` for a line repeating what another line already put to the human.
@@ -6612,7 +6623,11 @@ impl MeshSlot {
         self.push_idle_marked(note, Notification::log_only)
     }
 
-    fn push_idle_marked(&self, note: IdleNotify, mark: fn(Notification) -> Notification) -> bool {
+    fn push_idle_marked(
+        &self,
+        note: IdleNotify,
+        mark: impl FnOnce(Notification) -> Notification,
+    ) -> bool {
         match self.idle.load_full() {
             Some(sink) => sink.push(note).is_ok(),
             None => {
@@ -8693,6 +8708,7 @@ mod no_answer_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CommandPrefix;
     use crate::config::mesh_config::{EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief};
     use crate::hooks::HookEvent;
     use crate::mesh::access::{AccessOptions, access_message, validate_access};
@@ -11700,12 +11716,20 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
 
-        slot.push_idle_escalation(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer("abababab".to_string()),
-            text: NoticeText::from("Priya asks: share it?"),
-            model_note: None,
-        });
+        slot.push_idle_escalation(
+            IdleNotify {
+                source: Source::Message,
+                origin: Origin::Peer("abababab".to_string()),
+                text: NoticeText::from("Priya asks: share it?"),
+                model_note: None,
+            },
+            Some(
+                NoticeText::default()
+                    .frame(".mesh envoy answer ")
+                    .peer("a-1")
+                    .frame(" \"\""),
+            ),
+        );
         slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
         slot.push_idle(IdleNotify {
             source: Source::Message,
@@ -11719,8 +11743,13 @@ mod tests {
         assert_eq!(received[0].source(), Source::Message);
         assert!(received[0].is_escalation());
         assert!(!received[0].is_log_only());
+        assert_eq!(
+            received[0].next_step(CommandPrefix::Slash).as_deref(),
+            Some("/mesh envoy answer a-1 \"\"")
+        );
         assert!(!received[1].is_escalation());
         assert!(received[1].is_log_only());
+        assert_eq!(received[1].next_step(CommandPrefix::Slash), None);
         assert!(!received[2].is_escalation());
         assert!(!received[2].is_log_only());
     }

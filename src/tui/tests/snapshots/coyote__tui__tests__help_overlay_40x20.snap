@@ -3,7 +3,7 @@ source: src/tui/tests/mod.rs
 expression: frame
 ---
 "                                        "
-" ┌Keys─────────────────────────1-7/333┐ "
+" ┌Keys─────────────────────────1-7/380┐ "
 " │                                    │ "
 " │Anywhere                            │ "
 " │  Ctrl+Z                            │ "

@@ -29,6 +29,7 @@ mod lend;
 mod mesh_host;
 mod mesh_log;
 mod modal;
+mod notice_center;
 mod notices;
 mod pager;
 mod queued;
@@ -50,7 +51,7 @@ mod todo;
 mod transcript;
 
 use crate::config::child_sessions::ChildSessionRoot;
-use crate::config::notices::{Notice, NoticeSource};
+use crate::config::notices::{Notice, NoticeChange, NoticeSource, NoticeStore};
 use crate::config::{AppConfig, RequestContext, jobs_enabled, vision_unsupported_message};
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
@@ -75,7 +76,7 @@ pub(crate) use debug_timing::job_kill_grace;
 use events::{Clock, FrameScheduler, TermInput};
 use help::Help;
 use history::ComposerHistory;
-use keys::{Action, KeyContext, Layer, OverlayKind, PagerMode, PopupKind, ViMode};
+use keys::{Action, KeyContext, Layer, NoticeFocus, OverlayKind, PagerMode, PopupKind, ViMode};
 #[cfg(test)]
 pub(crate) use lend::OwnerGuard;
 use lend::{Owner, owner};
@@ -84,7 +85,8 @@ pub(crate) use lend::{
     table_width,
 };
 use modal::{PendingPrompt, PromptModal};
-use notices::{Notices, TOAST_MIN_COLUMNS};
+use notice_center::{ListMode, NoticeDetail, NoticeDetailView, NoticeList, NoticeListView};
+use notices::{Notices, TOAST_MIN_COLUMNS, cut};
 use pager::{Pager, PagerView, text_area};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
@@ -113,6 +115,7 @@ use throbber::{THROBBER_INTERVAL, Tick};
 use todo::{TodoPanel, TodoPopup};
 use tokio::task::JoinSet;
 use transcript::{Transcript, WHEEL_LINES};
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn active() -> bool {
     matches!(owner(), Owner::Tui(_))
@@ -259,18 +262,52 @@ impl FooterInfo {
         parts
     }
 
-    /// The fields joined by ` . `, which is drawn in a style of its own.
-    fn line(&self, counts: (usize, usize), theme: &Theme) -> Line<'static> {
-        let mut spans = Vec::new();
-        for (i, part) in self.parts(counts).into_iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::styled(" . ", theme.footer_separator));
+    /// The fields joined by ` . `, which is drawn in a style of its own, in
+    /// at most `room` columns: past that the job and agent counts go, then
+    /// the session, and what is left is cut. With no `room` every field is
+    /// kept whole.
+    fn line(&self, counts: (usize, usize), room: Option<usize>, theme: &Theme) -> Line<'static> {
+        let mut parts = self.parts(counts);
+        let Some(room) = room else {
+            let mut spans = Vec::new();
+            for (i, part) in parts.into_iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled(FOOTER_SEPARATOR, theme.footer_separator));
+                }
+                spans.push(Span::styled(part, theme.footer_field));
             }
+            return Line::from(spans);
+        };
+        let kept = parts.len().saturating_sub(FOOTER_DROPPABLE_FIELDS);
+        let joined = |parts: &[String]| {
+            parts.iter().map(|part| part.width()).sum::<usize>()
+                + FOOTER_SEPARATOR.width() * parts.len().saturating_sub(1)
+        };
+        while parts.len() > kept && joined(&parts) > room {
+            parts.pop();
+        }
+        let mut spans = Vec::new();
+        let mut left = room;
+        for (i, part) in parts.into_iter().enumerate() {
+            if i > 0 {
+                if left < FOOTER_SEPARATOR.width() {
+                    break;
+                }
+                left -= FOOTER_SEPARATOR.width();
+                spans.push(Span::styled(FOOTER_SEPARATOR, theme.footer_separator));
+            }
+            let part = cut(&part, left);
+            left -= part.width();
             spans.push(Span::styled(part, theme.footer_field));
         }
         Line::from(spans)
     }
 }
+
+pub(super) const FOOTER_SEPARATOR: &str = " . ";
+/// The session and the agent and job counts, which the footer drops when
+/// it is short of room.
+const FOOTER_DROPPABLE_FIELDS: usize = 3;
 
 /// A press, drag or release of the left button: what selects text.
 fn is_left_button(kind: MouseEventKind) -> bool {
@@ -308,16 +345,19 @@ fn footer_right(usage: &str) -> Line<'static> {
 }
 
 /// What is drawn over the transcript while open: Ctrl+T's full-screen
-/// pager, or the key help, the tasks pop-up or the todo pop-up over the
-/// transcript's rows.
+/// pager, or the key help, the tasks pop-up, the todo pop-up or the
+/// notifications list over the transcript's rows.
 /// The threads pop-up is drawn over the overlay it was opened from, or
-/// over the transcript's rows when there is none.
+/// over the transcript's rows when there is none, and an opened
+/// notification over the list or beside it.
 enum Overlay {
     Pager(Box<Pager>),
     Help(Help),
     Tasks(RosterState),
     Threads(Threads),
     Todo(TodoPopup),
+    Notices(NoticeList),
+    Notice(NoticeDetail),
 }
 
 impl Overlay {
@@ -328,10 +368,12 @@ impl Overlay {
             Overlay::Tasks(_) => OverlayKind::Tasks,
             Overlay::Threads(_) => OverlayKind::Threads,
             Overlay::Todo(_) => OverlayKind::Todo,
+            Overlay::Notices(_) => OverlayKind::Notices,
+            Overlay::Notice(detail) => OverlayKind::Notice(detail.focus()),
         }
     }
 
-    fn scroll(&mut self, delta: i32, thread_folds: &HashSet<String>) {
+    fn scroll(&mut self, delta: i32, thread_folds: &HashSet<String>, notices: &NoticeStore) {
         match self {
             Overlay::Pager(pager) => pager.scroll(delta),
             Overlay::Help(help) => help.scroll(delta),
@@ -339,18 +381,21 @@ impl Overlay {
             Overlay::Tasks(roster) => roster.move_highlight(delta.signum()),
             Overlay::Threads(threads) => threads.move_highlight(delta.signum(), thread_folds),
             Overlay::Todo(popup) => popup.scroll(delta),
+            Overlay::Notices(list) => list.move_by(delta.signum(), notices),
+            Overlay::Notice(detail) => detail.scroll(delta),
         }
     }
 }
 
 /// The overlays on screen, the bottom one first: the overlay a threads
-/// pop-up was opened from is drawn under it.
+/// pop-up was opened from is drawn under it, and so is the list under an
+/// opened notification.
 fn on_screen<'a>(
     overlay: &'a mut Option<Overlay>,
     below: &'a mut [Overlay],
 ) -> impl Iterator<Item = &'a mut Overlay> {
     let below = match overlay {
-        Some(Overlay::Threads(_)) => below.last_mut(),
+        Some(Overlay::Threads(_) | Overlay::Notice(_)) => below.last_mut(),
         _ => None,
     };
     below.into_iter().chain(overlay.as_mut())
@@ -1095,6 +1140,61 @@ impl App {
         self.overlay = self.overlay_stack.pop();
     }
 
+    /// Moves the notifications list's selection with `step`; a notification
+    /// opened over or beside the list then shows the new selection, which
+    /// reads it.
+    fn move_notice_selection(&mut self, step: impl FnOnce(&mut NoticeList, &NoticeStore)) {
+        let store = self.notices.store();
+        let (list, detail) = match (&mut self.overlay, self.overlay_stack.last_mut()) {
+            (Some(Overlay::Notices(list)), _) => (list, None),
+            (Some(Overlay::Notice(detail)), Some(Overlay::Notices(list))) => (list, Some(detail)),
+            _ => return,
+        };
+        step(list, store);
+        if let (Some(detail), Some(id)) = (detail, list.selected_id(store)) {
+            detail.show(id.clone());
+            self.read_notice(id);
+        }
+    }
+
+    fn read_notice(&mut self, id: String) {
+        if self
+            .notices
+            .store()
+            .get(&id)
+            .is_some_and(|notice| !notice.read)
+        {
+            self.notices.change(NoticeChange::Read(id));
+        }
+    }
+
+    /// Lays the opened notification's text out at this frame's width, and
+    /// gives the focus back to it once the list is no longer beside it. A
+    /// notification the store no longer holds is closed.
+    fn lay_out_notice(&mut self, upper: Rect) {
+        let held = match &self.overlay {
+            Some(Overlay::Notice(detail)) => self.notices.store().get(detail.id()).is_some(),
+            _ => return,
+        };
+        if !held {
+            self.pop_overlay();
+            return;
+        }
+        let (_, Some(area)) = notice_center::areas(upper, true) else {
+            return;
+        };
+        if let Some(Overlay::Notice(detail)) = self.overlay.as_mut()
+            && let Some(notice) = self.notices.store().get(detail.id())
+        {
+            if !notice_center::side_by_side(upper.width) {
+                detail.set_focus(NoticeFocus::Body);
+            }
+            if let Some(body) = notice_center::body_area(area) {
+                detail.lay_out(notice, body.width, &mut self.renderer);
+            }
+        }
+    }
+
     fn help_mut(&mut self) -> Option<&mut Help> {
         match &mut self.overlay {
             Some(Overlay::Help(help)) => Some(help),
@@ -1347,6 +1447,38 @@ impl App {
             return None;
         }
         Some(Command::Unqueue { held, draft })
+    }
+
+    /// Puts an opened notification's next step in the composer, spelled
+    /// in the prefix in use, and closes the notification and the list. A
+    /// draft there is not lost: during a turn it is held for the turn as
+    /// `edit_queued` holds one, and otherwise it goes to the history,
+    /// where Up brings it back. A draft the model cannot take stays, and
+    /// the refusal shows over the transcript the views closed to reveal.
+    fn next_step_to_composer(&mut self, next_step: &str) -> Option<Command> {
+        while matches!(self.overlay, Some(Overlay::Notice(_) | Overlay::Notices(_))) {
+            self.pop_overlay();
+        }
+        if self.keep_draft_the_model_cannot_see() {
+            return None;
+        }
+        let draft = if self.turn.is_some() {
+            self.hold_composer_line()
+        } else {
+            self.take_composer_line();
+            None
+        };
+        let command = self
+            .config
+            .command_prefix
+            .render_hints(next_step)
+            .into_owned();
+        self.set_composer_text(&command);
+        self.forget_pasted_images();
+        draft.map(|draft| Command::Unqueue {
+            held: None,
+            draft: Some(draft),
+        })
     }
 
     /// An interrupt, or the quit that follows one, is for everything the
@@ -1646,7 +1778,9 @@ impl App {
                         OverlayKind::Help
                         | OverlayKind::Tasks
                         | OverlayKind::Threads
-                        | OverlayKind::Todo,
+                        | OverlayKind::Todo
+                        | OverlayKind::Notices
+                        | OverlayKind::Notice(_),
                     ) => {
                         return None;
                     }
@@ -1723,6 +1857,16 @@ impl App {
                             roster.click(mouse.column, mouse.row);
                         }
                     }
+                    // Beside an opened notification the wheel moves the
+                    // list while the list has the focus, as j/k do.
+                    Layer::Overlay(OverlayKind::Notice(NoticeFocus::List)) => {
+                        let step = match mouse.kind {
+                            MouseEventKind::ScrollUp => -1,
+                            MouseEventKind::ScrollDown => 1,
+                            _ => return None,
+                        };
+                        self.move_notice_selection(|list, store| list.move_by(step, store));
+                    }
                     Layer::Overlay(_) => {
                         let delta = match mouse.kind {
                             MouseEventKind::ScrollUp => -WHEEL_LINES,
@@ -1730,7 +1874,7 @@ impl App {
                             _ => return None,
                         };
                         if let Some(overlay) = self.overlay.as_mut() {
-                            overlay.scroll(delta, &self.thread_folds);
+                            overlay.scroll(delta, &self.thread_folds, self.notices.store());
                         }
                     }
                     Layer::Band(_) | Layer::Composer
@@ -2083,7 +2227,101 @@ impl App {
                 self.notices.toggle_mute();
                 None
             }
-            Action::OpenNotices => None,
+            Action::OpenNotices => {
+                self.push_overlay(Overlay::Notices(NoticeList::new(self.notices.store())));
+                if self.notices.store().unread() > 0 {
+                    self.notices
+                        .change(NoticeChange::ReadAll(self.notices.store().ids()));
+                }
+                None
+            }
+            Action::CloseNotices | Action::CloseNotice => {
+                self.pop_overlay();
+                None
+            }
+            Action::NoticesMove(delta) => {
+                self.move_notice_selection(|list, store| list.move_by(delta, store));
+                None
+            }
+            Action::NoticesPage(direction) => {
+                self.move_notice_selection(|list, store| list.page(direction, store));
+                None
+            }
+            Action::OpenNotice => {
+                if let Some(Overlay::Notices(list)) = &self.overlay
+                    && let Some(id) = list.selected_id(self.notices.store())
+                {
+                    self.push_overlay(Overlay::Notice(NoticeDetail::new(id.clone())));
+                    self.read_notice(id);
+                }
+                None
+            }
+            Action::DismissNotice => {
+                let store = self.notices.store();
+                let id = match (&self.overlay, self.overlay_stack.last()) {
+                    (Some(Overlay::Notice(detail)), Some(Overlay::Notices(list)))
+                        if detail.focus() == NoticeFocus::List =>
+                    {
+                        list.selected_id(store)
+                    }
+                    (Some(Overlay::Notice(detail)), _) => Some(detail.id().to_string()),
+                    (Some(Overlay::Notices(list)), _) => list.selected_id(store),
+                    _ => None,
+                };
+                if matches!(self.overlay, Some(Overlay::Notice(_))) {
+                    self.pop_overlay();
+                }
+                if let Some(id) = id {
+                    self.notices.change(NoticeChange::Dismissed(id));
+                }
+                None
+            }
+            Action::DismissAllNotices => {
+                if matches!(self.overlay, Some(Overlay::Notice(_))) {
+                    self.pop_overlay();
+                }
+                self.notices
+                    .change(NoticeChange::DismissAll(self.notices.store().ids()));
+                None
+            }
+            Action::NoticeScroll(delta) => {
+                if let Some(Overlay::Notice(detail)) = self.overlay.as_mut() {
+                    detail.scroll(delta);
+                }
+                None
+            }
+            Action::NoticePage(direction) => {
+                if let Some(Overlay::Notice(detail)) = self.overlay.as_mut() {
+                    detail.page(direction);
+                }
+                None
+            }
+            Action::NoticeToComposer => {
+                let next_step = match &self.overlay {
+                    Some(Overlay::Notice(detail)) => self
+                        .notices
+                        .store()
+                        .get(detail.id())
+                        .and_then(|notice| notice.next_step.clone()),
+                    _ => None,
+                };
+                next_step.and_then(|next_step| self.next_step_to_composer(&next_step))
+            }
+            Action::FocusNoticeList => {
+                let side = self
+                    .frame_area
+                    .is_some_and(|area| notice_center::side_by_side(area.width));
+                if let (true, Some(Overlay::Notice(detail))) = (side, self.overlay.as_mut()) {
+                    detail.set_focus(NoticeFocus::List);
+                }
+                None
+            }
+            Action::FocusNoticeBody => {
+                if let Some(Overlay::Notice(detail)) = self.overlay.as_mut() {
+                    detail.set_focus(NoticeFocus::Body);
+                }
+                None
+            }
             Action::TodoPopupScroll(delta) => {
                 if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
                     popup.scroll(delta);
@@ -2444,7 +2682,10 @@ impl App {
                 }
                 _ => {}
             },
-            Some(Overlay::Help(_) | Overlay::Todo(_)) | None => {}
+            Some(
+                Overlay::Help(_) | Overlay::Todo(_) | Overlay::Notices(_) | Overlay::Notice(_),
+            )
+            | None => {}
         }
         self.overlay = Some(Overlay::Pager(Box::new(pager)));
     }
@@ -2460,10 +2701,17 @@ impl App {
         self.push_overlay(Overlay::Threads(threads));
     }
 
-    fn file_notice(&mut self, source: NoticeSource, who: String, summary: String, body: String) {
+    fn file_notice(
+        &mut self,
+        source: NoticeSource,
+        who: String,
+        summary: String,
+        body: String,
+        next_step: Option<String>,
+    ) {
         let received = self.wall().timestamp();
         self.notices
-            .file(Notice::new(source, who, summary, body, received));
+            .file(Notice::new(source, who, summary, body, received).with_next_step(next_step));
     }
 
     pub(crate) fn handle_msg(&mut self, msg: UiMsg) {
@@ -2613,12 +2861,14 @@ impl App {
                 // Filed for the root's jobs whether or not the transcript has a row
                 // for the job; a child's job reports back to the child.
                 if root {
-                    let body = match (ok, &error) {
-                        (true, _) => format!("{tool} finished"),
-                        (false, Some(error)) => format!("{tool} failed: {error}"),
-                        (false, None) => format!("{tool} failed"),
+                    let (source, body) = match (ok, &error) {
+                        (true, _) => (NoticeSource::Job, format!("{tool} finished")),
+                        (false, Some(error)) => {
+                            (NoticeSource::JobFailed, format!("{tool} failed: {error}"))
+                        }
+                        (false, None) => (NoticeSource::JobFailed, format!("{tool} failed")),
                     };
-                    self.file_notice(NoticeSource::Job, job_id.clone(), body.clone(), body);
+                    self.file_notice(source, job_id.clone(), body.clone(), body, None);
                 }
                 self.transcript.set_job_status(
                     &job_id,
@@ -2774,7 +3024,8 @@ impl App {
                 who,
                 summary,
                 body,
-            } => self.file_notice(source, who, summary, body),
+                next_step,
+            } => self.file_notice(source, who, summary, body, next_step),
         }
         self.schedule_frame();
     }
@@ -2847,6 +3098,7 @@ impl App {
         matches!(
             self.overlay,
             Some(Overlay::Help(_) | Overlay::Tasks(_) | Overlay::Threads(_) | Overlay::Todo(_))
+                | Some(Overlay::Notices(_) | Overlay::Notice(_))
         )
     }
 
@@ -2974,6 +3226,7 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
+        self.lay_out_notice(upper);
         // The regions' backgrounds go down first; the widgets over them set
         // only their foregrounds, so the fill shows through.
         for (region, surface) in [
@@ -3027,6 +3280,13 @@ impl App {
         if let Some(todo) = todo {
             frame.render_widget(self.todo.view(&self.theme), todo);
         }
+        let notice_open = matches!(self.overlay, Some(Overlay::Notice(_)));
+        let notice_focus = match &self.overlay {
+            Some(Overlay::Notice(detail)) => detail.focus(),
+            _ => NoticeFocus::Body,
+        };
+        let side = notice_center::side_by_side(upper.width);
+        let (list_area, notice_area) = notice_center::areas(upper, notice_open);
         for overlay in on_screen(&mut self.overlay, &mut self.overlay_stack) {
             match overlay {
                 Overlay::Help(help) => frame.render_widget(help.view(&self.theme), upper),
@@ -3060,6 +3320,37 @@ impl App {
                     );
                 }
                 Overlay::Pager(_) => {}
+                Overlay::Notices(list) => frame.render_widget(
+                    NoticeListView {
+                        list,
+                        store: self.notices.store(),
+                        mode: match (notice_open, side) {
+                            (false, _) => ListMode::Alone,
+                            (true, true) => ListMode::BesideNotice(notice_focus),
+                            (true, false) => ListMode::UnderNotice,
+                        },
+                        wall: wall.timestamp(),
+                        theme: &self.theme,
+                    },
+                    list_area,
+                ),
+                Overlay::Notice(detail) => {
+                    if let (Some(area), Some(notice)) =
+                        (notice_area, self.notices.store().get(detail.id()))
+                    {
+                        frame.render_widget(
+                            NoticeDetailView {
+                                detail,
+                                notice,
+                                side,
+                                focused: notice_focus == NoticeFocus::Body,
+                                wall: wall.timestamp(),
+                                theme: &self.theme,
+                            },
+                            area,
+                        );
+                    }
+                }
             }
         }
         // Over the transcript only, so it never covers the todo panel's border.
@@ -3162,12 +3453,20 @@ impl App {
         self.question_area = modal_areas.map(|(_, question)| question);
 
         let right = footer_right(&self.usage);
-        let mut left = self
-            .footer
-            .line(self.roster_sources.running_counts(), &self.theme);
-        let room = usize::from(footer.width)
-            .saturating_sub(right.width() + 1)
-            .saturating_sub(left.width());
+        let budget = usize::from(footer.width).saturating_sub(right.width() + 1);
+        // The notice field keeps its narrowest form's room before the
+        // other fields have theirs. With no notice field the fields are
+        // left whole and the bar clips them at its edge, as it always has.
+        let fields_room = match self.notices.footer_min_width() {
+            0 => None,
+            reserved => Some(budget.saturating_sub(reserved)),
+        };
+        let mut left = self.footer.line(
+            self.roster_sources.running_counts(),
+            fields_room,
+            &self.theme,
+        );
+        let room = budget.saturating_sub(left.width());
         left.spans
             .extend(self.notices.footer_spans(room, &self.theme));
         frame.render_widget(FooterBar { left, right }, footer);

@@ -25,6 +25,8 @@ pub enum NoticeSource {
     Mesh,
     Escalation,
     Job,
+    #[serde(rename = "job_failed")]
+    JobFailed,
     /// A kind written by a newer version; drawn as a mesh notice. The kind
     /// it had is not kept, so saving the session writes it back as `unknown`.
     #[serde(other)]
@@ -43,6 +45,7 @@ impl NoticeSource {
             NoticeSource::Mesh | NoticeSource::Unknown => "Mesh",
             NoticeSource::Escalation => "Envoy needs you",
             NoticeSource::Job => "Job finished",
+            NoticeSource::JobFailed => "Job failed",
         }
     }
 
@@ -57,6 +60,7 @@ impl NoticeSource {
             NoticeSource::Mesh | NoticeSource::Unknown => "◆",
             NoticeSource::Escalation => "?",
             NoticeSource::Job => "✓",
+            NoticeSource::JobFailed => "✗",
         }
     }
 
@@ -70,6 +74,7 @@ impl NoticeSource {
             | NoticeSource::Relay
             | NoticeSource::Mesh
             | NoticeSource::Job
+            | NoticeSource::JobFailed
             | NoticeSource::Unknown => false,
         }
     }
@@ -108,19 +113,44 @@ impl Notice {
         body: impl Into<String>,
         received: i64,
     ) -> Self {
-        let summary: String = summary.into();
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
             source,
-            who: cut_line(&who.into()),
-            summary: cut_line(summary.lines().next().unwrap_or_default()),
-            body: cut_body(clean_body(&body.into())),
+            who: who.into(),
+            summary: summary.into(),
+            body: body.into(),
             next_step: None,
             needs_you: source.needs_you(),
             read: false,
             received,
         }
+        .cleaned()
     }
+
+    /// The notice with `next_step`, cleaned and cut as the summary is. The
+    /// command is rendered again with the active command prefix when it is
+    /// used, so it must be built from characters that are safe to put on a
+    /// command line: an id that came from a peer is checked before it goes in.
+    pub fn with_next_step(mut self, next_step: Option<String>) -> Self {
+        self.next_step = next_step;
+        self.cleaned()
+    }
+
+    fn cleaned(mut self) -> Self {
+        self.who = cut_line(&self.who);
+        self.summary = first_line(&self.summary);
+        self.body = cut_body(clean_body(&self.body));
+        self.next_step = self
+            .next_step
+            .as_deref()
+            .map(first_line)
+            .filter(|step| !step.is_empty());
+        self
+    }
+}
+
+fn first_line(text: &str) -> String {
+    cut_line(text.lines().next().unwrap_or_default())
 }
 
 fn cut_line(text: &str) -> String {
@@ -162,23 +192,77 @@ pub struct NoticeStore {
     notices: Vec<Notice>,
 }
 
-/// A notice of a kind that needs the user still does after a load, even
-/// when it was saved without the flag.
+/// A loaded notice is cleaned and cut as a new one is, and the store is held
+/// to `NOTICES_MAX`, since the session file may have been edited by hand. A
+/// notice of a kind that needs the user still does after a load, even when
+/// it was saved without the flag.
 impl<'de> Deserialize<'de> for NoticeStore {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut notices = Vec::<Notice>::deserialize(deserializer)?;
-        for notice in &mut notices {
-            notice.needs_you |= notice.source.needs_you();
-        }
-        Ok(Self { notices })
+        let notices = Vec::<Notice>::deserialize(deserializer)?
+            .into_iter()
+            .map(|mut notice| {
+                notice.needs_you |= notice.source.needs_you();
+                notice.cleaned()
+            })
+            .collect();
+        let mut store = Self { notices };
+        store.shrink_to_cap();
+        Ok(store)
     }
 }
 
+/// A change to a store. The full-screen UI makes each one to its own copy at
+/// once and hands it on to the context's store, which may be away with a
+/// turn, so both copies end the same. `ReadAll` and `DismissAll` name the
+/// notices the UI held when the key was pressed, so a store that has since
+/// become another session's keeps its own notices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeChange {
+    Filed(Notice),
+    Read(String),
+    ReadAll(Vec<String>),
+    Dismissed(String),
+    DismissAll(Vec<String>),
+}
+
 impl NoticeStore {
+    /// A change naming a notice the store no longer holds does nothing.
+    pub fn apply(&mut self, change: NoticeChange) {
+        match change {
+            NoticeChange::Filed(notice) => self.add(notice),
+            NoticeChange::Read(id) => {
+                self.mark_read(&id);
+            }
+            NoticeChange::ReadAll(ids) => {
+                for notice in &mut self.notices {
+                    if ids.contains(&notice.id) {
+                        notice.read = true;
+                    }
+                }
+            }
+            NoticeChange::Dismissed(id) => self.notices.retain(|notice| notice.id != id),
+            NoticeChange::DismissAll(ids) => {
+                self.notices.retain(|notice| !ids.contains(&notice.id))
+            }
+        }
+    }
+
+    /// The ids of every notice held, for `ReadAll` and `DismissAll`.
+    pub fn ids(&self) -> Vec<String> {
+        self.notices
+            .iter()
+            .map(|notice| notice.id.clone())
+            .collect()
+    }
+
+    fn add(&mut self, notice: Notice) {
+        self.notices.push(notice);
+        self.shrink_to_cap();
+    }
+
     /// Past `NOTICES_MAX` the oldest read notice goes, or the oldest of all
     /// when every one is unread.
-    pub fn add(&mut self, notice: Notice) {
-        self.notices.push(notice);
+    fn shrink_to_cap(&mut self) {
         while self.notices.len() > NOTICES_MAX {
             let oldest = self
                 .notices
@@ -205,8 +289,7 @@ impl NoticeStore {
     }
 
     /// `false` when no notice has that id.
-    #[cfg(test)]
-    pub fn mark_read(&mut self, id: &str) -> bool {
+    fn mark_read(&mut self, id: &str) -> bool {
         match self.notices.iter_mut().find(|notice| notice.id == id) {
             Some(notice) => {
                 notice.read = true;
@@ -216,8 +299,11 @@ impl NoticeStore {
         }
     }
 
+    pub fn get(&self, id: &str) -> Option<&Notice> {
+        self.notices.iter().find(|notice| notice.id == id)
+    }
+
     /// Newest received first; of two received in the same second, the one filed later.
-    #[cfg(test)]
     pub fn newest_first(&self) -> Vec<&Notice> {
         let mut notices: Vec<&Notice> = self.notices.iter().rev().collect();
         notices.sort_by_key(|notice| std::cmp::Reverse(notice.received));
@@ -262,6 +348,7 @@ mod tests {
             Mesh,
             Escalation,
             Job,
+            JobFailed,
         ] {
             let wanted = matches!(source, Escalation | Knock | Access);
             assert_eq!(notice(source, 0).needs_you, wanted, "{source:?}");
@@ -281,6 +368,7 @@ mod tests {
             (Mesh, "Mesh"),
             (Escalation, "Envoy needs you"),
             (Job, "Job finished"),
+            (JobFailed, "Job failed"),
         ];
         for (source, label) in labels {
             assert_eq!(source.label(), label);
@@ -312,6 +400,79 @@ mod tests {
         assert_eq!(store.unread(), 1);
         assert_eq!(store.unread_needing_you(), 0);
         assert!(!store.mark_read("no-such-id"));
+    }
+
+    #[test]
+    fn changes_read_and_dismiss_one_notice_or_all_and_skip_a_missing_one() {
+        let mut store = NoticeStore::default();
+        let knock = notice(NoticeSource::Knock, 1);
+        let job = notice(NoticeSource::Job, 2);
+        let (knock_id, job_id) = (knock.id.clone(), job.id.clone());
+        store.apply(NoticeChange::Filed(knock));
+        store.apply(NoticeChange::Filed(job));
+        store.apply(NoticeChange::Filed(notice(NoticeSource::Mesh, 3)));
+
+        store.apply(NoticeChange::Read(knock_id.clone()));
+        assert_eq!(store.unread(), 2);
+        assert!(store.get(&knock_id).unwrap().read);
+
+        store.apply(NoticeChange::Dismissed(job_id.clone()));
+        assert!(store.get(&job_id).is_none());
+        store.apply(NoticeChange::Dismissed(job_id.clone()));
+        store.apply(NoticeChange::Read("no-such-id".to_string()));
+        assert_eq!(store.newest_first().len(), 2);
+
+        store.apply(NoticeChange::ReadAll(store.ids()));
+        assert_eq!(store.unread(), 0);
+        store.apply(NoticeChange::DismissAll(store.ids()));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn read_all_and_dismiss_all_touch_only_the_notices_they_name() {
+        let mut store = NoticeStore::default();
+        store.apply(NoticeChange::Filed(notice(NoticeSource::Knock, 1)));
+        let named = store.ids();
+        let later = notice(NoticeSource::Job, 2);
+        let later_id = later.id.clone();
+        store.apply(NoticeChange::Filed(later));
+
+        store.apply(NoticeChange::ReadAll(named.clone()));
+        assert!(!store.get(&later_id).unwrap().read);
+        assert_eq!(store.unread(), 1);
+
+        store.apply(NoticeChange::DismissAll(named));
+        assert_eq!(store.ids(), [later_id]);
+    }
+
+    #[test]
+    fn a_failed_job_saves_under_a_kind_of_its_own() {
+        let mut store = NoticeStore::default();
+        store.add(notice(NoticeSource::JobFailed, 4));
+        let yaml = serde_yaml::to_string(&store).unwrap();
+        assert!(yaml.contains("source: job_failed"), "{yaml}");
+        let reloaded: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.newest_first()[0].source, NoticeSource::JobFailed);
+        assert_eq!(NoticeSource::JobFailed.glyph(), "✗");
+    }
+
+    #[test]
+    fn a_next_step_is_cleaned_to_one_line_like_the_summary() {
+        let step =
+            |text: &str| notice(NoticeSource::Escalation, 0).with_next_step(Some(text.to_string()));
+        assert_eq!(
+            step(" \u{1b}[2J.mesh envoy answer q-1 \"\"\u{202e} \nrm -rf ~")
+                .next_step
+                .as_deref(),
+            Some(".mesh envoy answer q-1 \"\"")
+        );
+        assert_eq!(step(" \u{0} ").next_step, None);
+        assert_eq!(
+            notice(NoticeSource::Escalation, 0)
+                .with_next_step(None)
+                .next_step,
+            None
+        );
     }
 
     #[test]
@@ -451,19 +612,45 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_store_shrinks_to_the_cap_on_the_next_add() {
+    fn an_oversized_store_shrinks_to_the_cap_as_it_loads() {
         let yaml: String = (0..NOTICES_MAX + 5)
             .map(|i| {
+                let read = i == 3;
                 format!(
-                    "- id: n{i}\n  source: job\n  who: job_1\n  summary: done\n  received: {i}\n"
+                    "- id: n{i}\n  source: job\n  who: job_1\n  summary: done\n  read: {read}\n  received: {i}\n"
                 )
             })
             .collect();
-        let mut store: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
-        store.add(notice(NoticeSource::Job, 1_000));
+        let store: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(store.notices.len(), NOTICES_MAX);
-        assert!(store.notices.iter().all(|n| n.id != "n5"));
-        assert!(store.notices.iter().any(|n| n.id == "n6"));
+        let ids = store.ids();
+        for gone in ["n0", "n1", "n2", "n3", "n4"] {
+            assert!(!ids.iter().any(|id| id == gone), "{gone}");
+        }
+        assert!(ids.iter().any(|id| id == "n5"));
+    }
+
+    #[test]
+    fn a_loaded_notice_is_cleaned_and_cut_like_a_new_one() {
+        let long = "x".repeat(SUMMARY_MAX_CHARS + 10);
+        let body = "y".repeat(BODY_MAX_BYTES + 10);
+        let yaml = format!(
+            "- id: n1\n  source: message\n  who: \"\\e[31mSam\\e[0m {long}\"\n  summary: \"\\e[2Jhi\\u202e\\nsecond\"\n  body: \"\\e[31mred\\nnext {body}\"\n  next_step: \"\\e[2J.mesh envoy answer q-1\\nrm -rf ~\"\n  received: 1\n"
+        );
+        let store: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
+        let loaded = store.get("n1").unwrap();
+        assert!(loaded.who.starts_with("Sam "), "{}", loaded.who);
+        assert_eq!(loaded.who.chars().count(), SUMMARY_MAX_CHARS);
+        assert!(loaded.who.ends_with(ELLIPSIS));
+        assert_eq!(loaded.summary, "hi");
+        assert!(
+            loaded.body.starts_with("red\nnext "),
+            "{}",
+            &loaded.body[..20]
+        );
+        assert!(loaded.body.len() <= BODY_MAX_BYTES);
+        assert!(loaded.body.ends_with(ELLIPSIS));
+        assert_eq!(loaded.next_step.as_deref(), Some(".mesh envoy answer q-1"));
     }
 
     #[test]

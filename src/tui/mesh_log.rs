@@ -3,6 +3,7 @@
 //! screen, so they go to the UI's notice store instead, and to the log.
 
 use super::sink::UiMsg;
+use crate::config::CommandPrefix;
 use crate::config::notices::NoticeSource;
 use crate::mesh::MeshSlot;
 use crate::mesh::notify::{NotificationSink, RenderedNotification, Source};
@@ -26,7 +27,14 @@ impl NotificationSink for NoticeSink {
             return;
         }
         // The UI has gone once its inbox is closed; the log still has the lines.
-        let _ = self.tx.send(notice_msg(&rendered, &lines));
+        // The next step is kept in the dot form and spelled in the prefix in
+        // use when it is put in the composer, which may have changed by then;
+        // only an escalation offers one.
+        let next_step = rendered
+            .is_escalation()
+            .then(|| rendered.next_step(CommandPrefix::Dot))
+            .flatten();
+        let _ = self.tx.send(notice_msg(&rendered, &lines, next_step));
     }
 }
 
@@ -34,7 +42,11 @@ impl NotificationSink for NoticeSink {
 /// prefix, which the toast's title stands in for, and the peer it names first
 /// as the sender, taken off the front of the text so the toast does not say
 /// it twice.
-fn notice_msg(rendered: &RenderedNotification, lines: &[String]) -> UiMsg {
+fn notice_msg(
+    rendered: &RenderedNotification,
+    lines: &[String],
+    next_step: Option<String>,
+) -> UiMsg {
     let source = if rendered.is_escalation() {
         NoticeSource::Escalation
     } else {
@@ -75,6 +87,7 @@ fn notice_msg(rendered: &RenderedNotification, lines: &[String]) -> UiMsg {
         who: peer.unwrap_or(source.label()).to_string(),
         summary,
         body: body.join("\n"),
+        next_step,
     }
 }
 
@@ -154,6 +167,7 @@ mod tests {
             who,
             summary,
             body,
+            next_step,
         }) = rx.try_recv()
         else {
             panic!("no notice for the message");
@@ -162,6 +176,7 @@ mod tests {
         assert_eq!(who, "Sam / build-bot");
         assert_eq!(summary, "Says: look at CI");
         assert_eq!(body, "Says: look at CI\nsecond line");
+        assert_eq!(next_step, None);
         let Ok(UiMsg::MeshNotice {
             source,
             who,
@@ -207,6 +222,30 @@ mod tests {
         };
         assert_eq!(source, NoticeSource::Escalation);
         assert!(source.needs_you());
+    }
+
+    #[test]
+    fn only_an_escalation_files_its_next_step() {
+        let slot = Arc::new(MeshSlot::default());
+        let (tx, mut rx) = unbounded_channel();
+        let _guard = MeshNoticeLog::install(&slot, tx);
+        let step = || NoticeText::from(".mesh envoy answer q-1 \"\"");
+
+        slot.notify(Notification::new(Source::Message, "Sam says hi").with_next_step(step()));
+        slot.notify(
+            Notification::new(Source::Message, "Priya asks: share it?")
+                .escalated()
+                .with_next_step(step()),
+        );
+
+        let Ok(UiMsg::MeshNotice { next_step, .. }) = rx.try_recv() else {
+            panic!("no notice for the message");
+        };
+        assert_eq!(next_step, None);
+        let Ok(UiMsg::MeshNotice { next_step, .. }) = rx.try_recv() else {
+            panic!("no notice for the escalation");
+        };
+        assert_eq!(next_step.as_deref(), Some(".mesh envoy answer q-1 \"\""));
     }
 
     #[test]

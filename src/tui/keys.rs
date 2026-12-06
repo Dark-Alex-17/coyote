@@ -59,6 +59,18 @@ pub(crate) enum OverlayKind {
     Threads,
     /// The whole todo list, over the transcript like the help.
     Todo,
+    /// The notifications, newest first, over the transcript like the help.
+    Notices,
+    /// One notification opened from the list, over it or beside it.
+    Notice(NoticeFocus),
+}
+
+/// Which of an opened notification and the list beside it takes the keys.
+/// The list has them only while the notification is drawn beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeFocus {
+    Body,
+    List,
 }
 
 /// The layer that takes the keys: whichever of these is open first, in
@@ -275,8 +287,30 @@ pub(crate) enum Action {
     ToggleTodoPopup,
     /// Stop the notice toasts for the rest of the run, or start them again.
     ToggleNoticeMute,
-    /// Kept for the notifications list; does nothing yet.
     OpenNotices,
+    CloseNotices,
+    /// Move the notifications list's selection by this many rows, down
+    /// when positive; an opened notification beside it follows.
+    NoticesMove(i32),
+    /// Move the notifications list's selection by this many pages.
+    NoticesPage(i32),
+    /// Open the selected notification.
+    OpenNotice,
+    /// Dismiss the selected notification, which is the opened one when
+    /// one is open.
+    DismissNotice,
+    DismissAllNotices,
+    /// Move the opened notification by this many lines, down when positive.
+    NoticeScroll(i32),
+    /// Move the opened notification by this many pages.
+    NoticePage(i32),
+    /// Put the opened notification's command in the composer and close
+    /// both layers.
+    NoticeToComposer,
+    /// Close the opened notification, back to the list.
+    CloseNotice,
+    FocusNoticeList,
+    FocusNoticeBody,
     /// Move the todo pop-up by this many lines, down when positive.
     TodoPopupScroll(i32),
     /// Move the todo pop-up by this many pages, down when positive.
@@ -386,6 +420,8 @@ pub(crate) enum HelpContext {
     PagerFind,
     ThreadPicker,
     TodoPopup,
+    NoticeList,
+    NoticeOpen,
     KeyHelp,
 }
 
@@ -405,6 +441,8 @@ impl HelpContext {
             HelpContext::PagerFind => "Transcript view find",
             HelpContext::ThreadPicker => "Thread picker",
             HelpContext::TodoPopup => "Todo pop-up",
+            HelpContext::NoticeList => "Notifications",
+            HelpContext::NoticeOpen => "Opened notification",
             HelpContext::KeyHelp => "This help",
         }
     }
@@ -814,6 +852,54 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "q / Alt+Q / Esc / Ctrl+C / Alt+X",
             "Close the pop-up and go back",
         ),
+        row(NoticeList, "j / k / Up / Down", "Move the selection"),
+        row(NoticeList, "PgUp / PgDn", "Move the selection a page"),
+        row(NoticeList, "Enter", "Open the selected notification"),
+        row(NoticeList, "d", "Dismiss the selected notification"),
+        row(NoticeList, "D", "Dismiss every notification"),
+        row(NoticeList, "Mouse wheel", "Move the selection"),
+        row(
+            NoticeList,
+            "q / Esc / Ctrl+C / Alt+A",
+            "Close the list and go back",
+        ),
+        row(
+            NoticeOpen,
+            "j / k / Up / Down",
+            "Scroll a line, or move the selection while the list beside it has the focus",
+        ),
+        row(
+            NoticeOpen,
+            "PgUp / PgDn",
+            "Scroll a page, or move the selection a page while the list has the focus",
+        ),
+        row(
+            NoticeOpen,
+            "c",
+            "Put the notification's command in the composer, without running it",
+        ),
+        row(NoticeOpen, "d", "Dismiss the notification"),
+        row(NoticeOpen, "D", "Dismiss every notification"),
+        row(
+            NoticeOpen,
+            "Tab / h / Left",
+            "Give the focus to the list, when the notification is beside it",
+        ),
+        row(
+            NoticeOpen,
+            "Enter / l / Right",
+            "Give the focus back to the notification beside the list",
+        ),
+        row(
+            NoticeOpen,
+            "Mouse wheel",
+            "Scroll, or move the selection while the list has the focus",
+        ),
+        row(
+            NoticeOpen,
+            "q / Esc / Ctrl+C",
+            "Close the notification and go back to the list",
+        ),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
         row(KeyHelp, "PgUp / PgDn", "Scroll a page"),
         row(KeyHelp, "Ctrl+D / Ctrl+U", "Scroll half a page down or up"),
@@ -845,6 +931,8 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Overlay(OverlayKind::Tasks) => return tasks_key(key, code),
         Layer::Overlay(OverlayKind::Threads) => return threads_key(key, code),
         Layer::Overlay(OverlayKind::Todo) => return todo_key(key, code),
+        Layer::Overlay(OverlayKind::Notices) => return notices_key(key, code),
+        Layer::Overlay(OverlayKind::Notice(focus)) => return notice_key(key, code, focus),
         Layer::Modal(modal) => Some(modal),
         Layer::Band(_) | Layer::Composer => None,
     };
@@ -1177,6 +1265,68 @@ fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Home => Action::TodoPopupTop,
         KeyCode::End => Action::TodoPopupBottom,
         _ => Action::Nothing,
+    }
+}
+
+/// The notifications list's keys: they move the selection and act on the
+/// selected notification, and nothing under the list is reached. `D` is
+/// told from `d` by the key as typed or by Shift.
+fn notices_key(key: KeyEvent, code: KeyCode) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let upper = key.modifiers.contains(KeyModifiers::SHIFT)
+        || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+    match code {
+        KeyCode::Esc => Action::CloseNotices,
+        KeyCode::Char('c') if ctrl => Action::CloseNotices,
+        KeyCode::Char('a') if alt && !ctrl => Action::CloseNotices,
+        _ if ctrl || alt => Action::Nothing,
+        KeyCode::Char('q') => Action::CloseNotices,
+        KeyCode::Down | KeyCode::Char('j') => Action::NoticesMove(1),
+        KeyCode::Up | KeyCode::Char('k') => Action::NoticesMove(-1),
+        KeyCode::PageDown => Action::NoticesPage(1),
+        KeyCode::PageUp => Action::NoticesPage(-1),
+        KeyCode::Enter => Action::OpenNotice,
+        KeyCode::Char('d') if upper => Action::DismissAllNotices,
+        KeyCode::Char('d') => Action::DismissNotice,
+        _ => Action::Nothing,
+    }
+}
+
+/// An opened notification's keys. With the focus on the list beside it
+/// they move the list's selection, which the notification follows; `c`,
+/// `d` and `D` act from either side. `D` is told from `d` as in the list.
+fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let upper = key.modifiers.contains(KeyModifiers::SHIFT)
+        || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+    match code {
+        KeyCode::Esc => Action::CloseNotice,
+        KeyCode::Char('c') if ctrl => Action::CloseNotice,
+        _ if ctrl || alt => Action::Nothing,
+        KeyCode::Char('q') => Action::CloseNotice,
+        KeyCode::Char('c') => Action::NoticeToComposer,
+        KeyCode::Char('d') if upper => Action::DismissAllNotices,
+        KeyCode::Char('d') => Action::DismissNotice,
+        _ => match focus {
+            NoticeFocus::Body => match code {
+                KeyCode::Down | KeyCode::Char('j') => Action::NoticeScroll(1),
+                KeyCode::Up | KeyCode::Char('k') => Action::NoticeScroll(-1),
+                KeyCode::PageDown => Action::NoticePage(1),
+                KeyCode::PageUp => Action::NoticePage(-1),
+                KeyCode::Tab | KeyCode::Left | KeyCode::Char('h') => Action::FocusNoticeList,
+                _ => Action::Nothing,
+            },
+            NoticeFocus::List => match code {
+                KeyCode::Down | KeyCode::Char('j') => Action::NoticesMove(1),
+                KeyCode::Up | KeyCode::Char('k') => Action::NoticesMove(-1),
+                KeyCode::PageDown => Action::NoticesPage(1),
+                KeyCode::PageUp => Action::NoticesPage(-1),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => Action::FocusNoticeBody,
+                _ => Action::Nothing,
+            },
+        },
     }
 }
 
@@ -3039,6 +3189,18 @@ mod tests {
         overlay: Some(OverlayKind::Todo),
         ..IDLE
     };
+    const NOTICES: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Notices),
+        ..IDLE
+    };
+    const NOTICE_BODY: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Notice(NoticeFocus::Body)),
+        ..IDLE
+    };
+    const NOTICE_LIST: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Notice(NoticeFocus::List)),
+        ..IDLE
+    };
     const HELP: KeyContext = KeyContext {
         overlay: Some(OverlayKind::Help),
         ..IDLE
@@ -3053,7 +3215,7 @@ mod tests {
     fn swept_contexts() -> Vec<(KeyContext, Vec<HelpContext>)> {
         use HelpContext as H;
         let composer = [H::Anywhere, H::Transcript, H::Composer, H::ComposerEditing];
-        let groups: [(&[KeyContext], Vec<HelpContext>); 11] = [
+        let groups: [(&[KeyContext], Vec<HelpContext>); 13] = [
             (
                 &[
                     IDLE,
@@ -3100,6 +3262,11 @@ mod tests {
             (&[FIND], vec![H::Anywhere, H::PagerFind]),
             (&[PICKER], vec![H::Anywhere, H::ThreadPicker]),
             (&[TODO], vec![H::Anywhere, H::TodoPopup]),
+            (&[NOTICES], vec![H::Anywhere, H::NoticeList]),
+            (
+                &[NOTICE_BODY, NOTICE_LIST],
+                vec![H::Anywhere, H::NoticeOpen],
+            ),
         ];
         let mut swept: Vec<(KeyContext, Vec<HelpContext>)> = groups
             .into_iter()
@@ -4056,6 +4223,133 @@ mod tests {
                 ],
             ),
             (
+                H::NoticeList,
+                "j / k / Up / Down",
+                vec![
+                    (letter('j'), NOTICES, Action::NoticesMove(1)),
+                    (letter('k'), NOTICES, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Up), NOTICES, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Down), NOTICES, Action::NoticesMove(1)),
+                ],
+            ),
+            (
+                H::NoticeList,
+                "PgUp / PgDn",
+                vec![
+                    (plain(KeyCode::PageUp), NOTICES, Action::NoticesPage(-1)),
+                    (plain(KeyCode::PageDown), NOTICES, Action::NoticesPage(1)),
+                ],
+            ),
+            (
+                H::NoticeList,
+                "Enter",
+                vec![(plain(KeyCode::Enter), NOTICES, Action::OpenNotice)],
+            ),
+            (
+                H::NoticeList,
+                "d",
+                vec![(letter('d'), NOTICES, Action::DismissNotice)],
+            ),
+            (
+                H::NoticeList,
+                "D",
+                vec![(letter('D'), NOTICES, Action::DismissAllNotices)],
+            ),
+            (H::NoticeList, "Mouse wheel", vec![]),
+            (
+                H::NoticeList,
+                "q / Esc / Ctrl+C / Alt+A",
+                vec![
+                    (letter('q'), NOTICES, Action::CloseNotices),
+                    (plain(KeyCode::Esc), NOTICES, Action::CloseNotices),
+                    (ctrl('c'), NOTICES, Action::CloseNotices),
+                    (alt(KeyCode::Char('a')), NOTICES, Action::CloseNotices),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "j / k / Up / Down",
+                vec![
+                    (letter('j'), NOTICE_BODY, Action::NoticeScroll(1)),
+                    (letter('k'), NOTICE_BODY, Action::NoticeScroll(-1)),
+                    (plain(KeyCode::Up), NOTICE_BODY, Action::NoticeScroll(-1)),
+                    (plain(KeyCode::Down), NOTICE_BODY, Action::NoticeScroll(1)),
+                    (letter('j'), NOTICE_LIST, Action::NoticesMove(1)),
+                    (letter('k'), NOTICE_LIST, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Up), NOTICE_LIST, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Down), NOTICE_LIST, Action::NoticesMove(1)),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "PgUp / PgDn",
+                vec![
+                    (plain(KeyCode::PageUp), NOTICE_BODY, Action::NoticePage(-1)),
+                    (plain(KeyCode::PageDown), NOTICE_BODY, Action::NoticePage(1)),
+                    (plain(KeyCode::PageUp), NOTICE_LIST, Action::NoticesPage(-1)),
+                    (
+                        plain(KeyCode::PageDown),
+                        NOTICE_LIST,
+                        Action::NoticesPage(1),
+                    ),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "c",
+                vec![
+                    (letter('c'), NOTICE_BODY, Action::NoticeToComposer),
+                    (letter('c'), NOTICE_LIST, Action::NoticeToComposer),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "d",
+                vec![
+                    (letter('d'), NOTICE_BODY, Action::DismissNotice),
+                    (letter('d'), NOTICE_LIST, Action::DismissNotice),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "D",
+                vec![
+                    (letter('D'), NOTICE_BODY, Action::DismissAllNotices),
+                    (letter('D'), NOTICE_LIST, Action::DismissAllNotices),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "Tab / h / Left",
+                vec![
+                    (plain(KeyCode::Tab), NOTICE_BODY, Action::FocusNoticeList),
+                    (letter('h'), NOTICE_BODY, Action::FocusNoticeList),
+                    (plain(KeyCode::Left), NOTICE_BODY, Action::FocusNoticeList),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "Enter / l / Right",
+                vec![
+                    (plain(KeyCode::Enter), NOTICE_LIST, Action::FocusNoticeBody),
+                    (letter('l'), NOTICE_LIST, Action::FocusNoticeBody),
+                    (plain(KeyCode::Right), NOTICE_LIST, Action::FocusNoticeBody),
+                ],
+            ),
+            (H::NoticeOpen, "Mouse wheel", vec![]),
+            (
+                H::NoticeOpen,
+                "q / Esc / Ctrl+C",
+                vec![
+                    (letter('q'), NOTICE_BODY, Action::CloseNotice),
+                    (plain(KeyCode::Esc), NOTICE_BODY, Action::CloseNotice),
+                    (ctrl('c'), NOTICE_BODY, Action::CloseNotice),
+                    (letter('q'), NOTICE_LIST, Action::CloseNotice),
+                    (plain(KeyCode::Esc), NOTICE_LIST, Action::CloseNotice),
+                    (ctrl('c'), NOTICE_LIST, Action::CloseNotice),
+                ],
+            ),
+            (
                 H::KeyHelp,
                 "j / k / Up / Down",
                 vec![
@@ -4965,7 +5259,7 @@ mod tests {
 
     /// The contexts of the wiki's keys table, each with the test of
     /// whether a swept context is one its keys apply in.
-    const WIKI_CONTEXTS: [(&str, AppliesIn); 15] = [
+    const WIKI_CONTEXTS: [(&str, AppliesIn); 17] = [
         ("Anywhere", |_| true),
         ("Transcript", |ctx| ctx.overlay.is_none()),
         ("Confirm", |ctx| {
@@ -5008,6 +5302,12 @@ mod tests {
             ctx.overlay == Some(OverlayKind::Threads)
         }),
         ("Todo pop-up", |ctx| ctx.overlay == Some(OverlayKind::Todo)),
+        ("Notifications", |ctx| {
+            ctx.overlay == Some(OverlayKind::Notices)
+        }),
+        ("Opened notification", |ctx| {
+            matches!(ctx.overlay, Some(OverlayKind::Notice(_)))
+        }),
         ("Transcript view", |ctx| {
             ctx.overlay == Some(OverlayKind::Pager(PagerMode::Browse))
         }),
