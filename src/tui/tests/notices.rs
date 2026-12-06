@@ -1938,6 +1938,49 @@ fn c_keeps_a_draft_the_model_refuses_and_the_refusal_shows() {
     }
 }
 
+/// A `.keys` draft is kept as typed, not run: no key help opens over the
+/// command, on or off a turn, and the answer still goes between the quotes.
+#[test]
+fn c_keeps_a_keys_draft_without_opening_the_key_help() {
+    for turn in [false, true] {
+        let mut harness = Harness::standalone(80, 24);
+        escalate_through_the_slot(&mut harness, "Priya", "share it?");
+        if turn {
+            harness.app.begin_turn("explain", false);
+        }
+        harness.type_text(".keys");
+        open_the_list(&mut harness);
+        open_the_selected(&mut harness);
+        assert!(harness.press(KeyCode::Char('c')).is_none());
+        assert_eq!(harness.app.layer(), Layer::Composer, "turn {turn}");
+        assert_eq!(
+            harness.app.composer_text(),
+            ".mesh envoy answer q-1 \"\"",
+            "turn {turn}"
+        );
+        if turn {
+            assert_eq!(
+                harness.app.queued,
+                vec![QueuedLine {
+                    text: ".keys".to_string(),
+                    images: Vec::new(),
+                    command: true,
+                }]
+            );
+        } else {
+            assert!(harness.app.queued.is_empty());
+            assert_eq!(harness.app.history.prev(""), Some(".keys"));
+        }
+
+        harness.type_text("yes");
+        assert_eq!(
+            harness.app.composer_text(),
+            ".mesh envoy answer q-1 \"yes\"",
+            "turn {turn}"
+        );
+    }
+}
+
 /// A notice read or dismissed in the list is not toasted after it.
 #[test]
 fn notices_seen_in_the_list_are_withdrawn_from_the_toasts() {

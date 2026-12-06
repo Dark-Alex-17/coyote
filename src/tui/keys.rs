@@ -860,7 +860,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(NoticeList, "Mouse wheel", "Move the selection"),
         row(
             NoticeList,
-            "q / Esc / Ctrl+C / Alt+A",
+            "q / Alt+Q / Esc / Ctrl+C / Alt+A",
             "Close the list and go back",
         ),
         row(
@@ -897,7 +897,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         ),
         row(
             NoticeOpen,
-            "q / Esc / Ctrl+C",
+            "q / Alt+Q / Esc / Ctrl+C",
             "Close the notification and go back to the list",
         ),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
@@ -1280,6 +1280,7 @@ fn notices_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Esc => Action::CloseNotices,
         KeyCode::Char('c') if ctrl => Action::CloseNotices,
         KeyCode::Char('a') if alt && !ctrl => Action::CloseNotices,
+        KeyCode::Char('q') if alt && !ctrl => Action::CloseNotices,
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') => Action::CloseNotices,
         KeyCode::Down | KeyCode::Char('j') => Action::NoticesMove(1),
@@ -1304,6 +1305,7 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
     match code {
         KeyCode::Esc => Action::CloseNotice,
         KeyCode::Char('c') if ctrl => Action::CloseNotice,
+        KeyCode::Char('q') if alt && !ctrl => Action::CloseNotice,
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') => Action::CloseNotice,
         KeyCode::Char('c') => Action::NoticeToComposer,
@@ -4258,9 +4260,10 @@ mod tests {
             (H::NoticeList, "Mouse wheel", vec![]),
             (
                 H::NoticeList,
-                "q / Esc / Ctrl+C / Alt+A",
+                "q / Alt+Q / Esc / Ctrl+C / Alt+A",
                 vec![
                     (letter('q'), NOTICES, Action::CloseNotices),
+                    (alt(KeyCode::Char('q')), NOTICES, Action::CloseNotices),
                     (plain(KeyCode::Esc), NOTICES, Action::CloseNotices),
                     (ctrl('c'), NOTICES, Action::CloseNotices),
                     (alt(KeyCode::Char('a')), NOTICES, Action::CloseNotices),
@@ -4339,12 +4342,14 @@ mod tests {
             (H::NoticeOpen, "Mouse wheel", vec![]),
             (
                 H::NoticeOpen,
-                "q / Esc / Ctrl+C",
+                "q / Alt+Q / Esc / Ctrl+C",
                 vec![
                     (letter('q'), NOTICE_BODY, Action::CloseNotice),
+                    (alt(KeyCode::Char('q')), NOTICE_BODY, Action::CloseNotice),
                     (plain(KeyCode::Esc), NOTICE_BODY, Action::CloseNotice),
                     (ctrl('c'), NOTICE_BODY, Action::CloseNotice),
                     (letter('q'), NOTICE_LIST, Action::CloseNotice),
+                    (alt(KeyCode::Char('q')), NOTICE_LIST, Action::CloseNotice),
                     (plain(KeyCode::Esc), NOTICE_LIST, Action::CloseNotice),
                     (ctrl('c'), NOTICE_LIST, Action::CloseNotice),
                 ],
@@ -5115,6 +5120,9 @@ mod tests {
             (ROSTER, Action::ToggleRoster),
             (TODO, Action::ToggleTodoPopup),
             (PICKER, Action::CloseThreadPicker),
+            (NOTICES, Action::CloseNotices),
+            (NOTICE_BODY, Action::CloseNotice),
+            (NOTICE_LIST, Action::CloseNotice),
         ];
         for (ctx, closes) in cases {
             assert_eq!(map_key(plain(KeyCode::Char('q')), &ctx), closes, "{ctx:?}");

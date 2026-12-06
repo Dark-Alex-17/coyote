@@ -1422,6 +1422,12 @@ impl App {
         if self.take_ui_command() {
             return None;
         }
+        self.hold_draft_line()
+    }
+
+    /// Holds the draft for the running turn as it stands, without
+    /// opening the view a `.keys` or `.threads` draft names.
+    fn hold_draft_line(&mut self) -> Option<QueuedLine> {
         let images = self.pasted_images.clone();
         let line = self.take_composer_line()?;
         let command = is_command(&line, self.config.command_prefix);
@@ -1471,7 +1477,7 @@ impl App {
             return None;
         }
         let draft = if self.turn.is_some() {
-            self.hold_composer_line()
+            self.hold_draft_line()
         } else {
             self.take_composer_line();
             None
