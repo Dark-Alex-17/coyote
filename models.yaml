@@ -4010,11 +4010,11 @@
     - max
   - name: global.xai.grok-4.7
     type: chat
-    max_input_tokens: 500000
+    max_input_tokens: 524288
     input_price: 2.0
     output_price: 6.0
     cache_read_price: 0.5
-    max_output_tokens: 500000
+    max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -4025,11 +4025,11 @@
     - xhigh
   - name: us.xai.grok-4.7
     type: chat
-    max_input_tokens: 500000
+    max_input_tokens: 524288
     input_price: 2.2
     output_price: 6.6
     cache_read_price: 0.55
-    max_output_tokens: 500000
+    max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -6493,6 +6493,20 @@
     - low
     - high
     - xhigh
+  - name: glm-5.4
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 1.4
+    output_price: 4.4
+    cache_read_price: 0.28
+    max_output_tokens: 131072
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+    reasoning_levels:
+    - low
+    - high
+    - max
   - name: qwen4-max
     type: chat
     max_input_tokens: 1000000
@@ -6794,7 +6808,7 @@
     max_input_tokens: 262144
     input_price: 0.375
     output_price: 2.25
-    cache_read_price: 0.098
+    cache_read_price: 0.104
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -8390,9 +8404,9 @@
   - name: deepseek/deepseek-chat
     type: chat
     max_input_tokens: 163840
-    input_price: 0.2574
-    output_price: 1.0287
-    max_output_tokens: 16000
+    input_price: 0.32
+    output_price: 0.89
+    max_output_tokens: 16384
     supports_function_calling: true
   - name: deepseek/deepseek-chat-v3-0324
     type: chat
@@ -8450,10 +8464,10 @@
   - name: deepseek/deepseek-v4-flash-0731
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.0458
-    output_price: 0.27
-    cache_read_price: 0.035
-    max_output_tokens: 943718
+    input_price: 0.06
+    output_price: 0.18
+    cache_read_price: 0.015
+    max_output_tokens: 384000
     supports_function_calling: true
   - name: deepseek/deepseek-v4-flash-0731:batch
     type: chat
@@ -8475,9 +8489,9 @@
   - name: deepseek/deepseek-v4-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.2705
-    output_price: 1.5638
-    cache_read_price: 0.24
+    input_price: 0.89
+    output_price: 1.5069
+    cache_read_price: 0.2
     max_output_tokens: 393216
     supports_function_calling: true
   - name: deepseek/deepseek-v4-pro-0813
@@ -9345,9 +9359,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.015
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0075
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -9388,15 +9402,6 @@
     max_output_tokens: 204800
     supports_function_calling: true
     supports_structured_output: true
-  - name: mistralai/devstral-2512
-    type: chat
-    max_input_tokens: 262144
-    input_price: 0.4
-    output_price: 2.0
-    cache_read_price: 0.04
-    max_output_tokens: 209715
-    supports_function_calling: true
-    supports_structured_output: true
   - name: mistralai/ministral-14b-2512
     type: chat
     max_input_tokens: 262144
@@ -9435,24 +9440,6 @@
     cache_read_price: 0.0075
     max_output_tokens: 209715
     supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: mistralai/mistral-large
-    type: chat
-    max_input_tokens: 128000
-    input_price: 2.0
-    output_price: 6.0
-    cache_read_price: 0.2
-    max_output_tokens: 102400
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: mistralai/mistral-large-2407
-    type: chat
-    max_input_tokens: 131072
-    input_price: 2.0
-    output_price: 6.0
-    cache_read_price: 0.2
-    max_output_tokens: 104857
     supports_function_calling: true
     supports_structured_output: true
   - name: mistralai/mistral-large-2512
@@ -9511,15 +9498,6 @@
     max_output_tokens: 16384
     supports_function_calling: true
     supports_structured_output: true
-  - name: mistralai/mistral-saba
-    type: chat
-    max_input_tokens: 32768
-    input_price: 0.2
-    output_price: 0.6
-    cache_read_price: 0.02
-    max_output_tokens: 26214
-    supports_function_calling: true
-    supports_structured_output: true
   - name: mistralai/mistral-small-24b-instruct-2501
     type: chat
     max_input_tokens: 32768
@@ -9563,15 +9541,6 @@
     output_price: 0.2
     max_output_tokens: 16384
     supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: mistralai/mixtral-8x22b-instruct
-    type: chat
-    max_input_tokens: 65536
-    input_price: 2.0
-    output_price: 6.0
-    cache_read_price: 0.2
-    max_output_tokens: 52428
     supports_function_calling: true
     supports_structured_output: true
   - name: mistralai/pixtral-large-2502
@@ -9634,7 +9603,7 @@
     type: chat
     max_input_tokens: 1048576
     input_price: 0.253
-    output_price: 8.8
+    output_price: 8.1
     cache_read_price: 0.18
     max_output_tokens: 943718
     supports_vision: true
@@ -9783,29 +9752,6 @@
   - name: nvidia/switchyard
     type: chat
     max_input_tokens: 1000000
-  - name: openai/gpt-3.5-turbo-0613
-    type: chat
-    max_input_tokens: 4095
-    input_price: 1.0
-    output_price: 2.0
-    max_output_tokens: 3685
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: openai/gpt-3.5-turbo-16k
-    type: chat
-    max_input_tokens: 16385
-    input_price: 3.0
-    output_price: 4.0
-    max_output_tokens: 4096
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: openai/gpt-4
-    type: chat
-    max_input_tokens: 8191
-    input_price: 30.0
-    output_price: 60.0
-    max_output_tokens: 4096
-    supports_function_calling: true
   - name: openai/gpt-4.1
     type: chat
     max_input_tokens: 1047576
@@ -10923,10 +10869,10 @@
   - name: openai/gpt-oss-20b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.17
-    output_price: 0.36
-    cache_read_price: 0.09
-    max_output_tokens: 65536
+    input_price: 0.03
+    output_price: 0.13
+    cache_read_price: 0.03
+    max_output_tokens: 117964
     supports_function_calling: true
     supports_structured_output: true
   - name: openai/gpt-oss-20b:batch
@@ -11348,9 +11294,9 @@
   - name: qwen/qwen3.6-35b-a3b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.109
-    output_price: 0.815
-    cache_read_price: 0.098
+    input_price: 0.116
+    output_price: 0.867
+    cache_read_price: 0.104
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
