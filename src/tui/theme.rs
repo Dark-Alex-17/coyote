@@ -380,8 +380,9 @@ pub(super) struct Theme {
     pub(super) thread_failed: Style,
     /// A notice's kind wherever it is drawn: the toast, the list row and
     /// the opened notice. A request waiting on the user, a finished job or
-    /// a mesh event, a message or a reply, a failed job; the other kinds
-    /// are drawn in `faded`.
+    /// a mesh event (and a kind this version does not know), a message or
+    /// a reply, a failed job; mail syncs and connection changes
+    /// (`Propagation`, `Relay`) are drawn in `faded`.
     pub(super) notice_attention: Style,
     pub(super) notice_event: Style,
     pub(super) notice_message: Style,

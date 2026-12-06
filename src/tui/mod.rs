@@ -3065,8 +3065,13 @@ impl App {
     fn covers_transcript(&self) -> bool {
         matches!(
             self.overlay,
-            Some(Overlay::Help(_) | Overlay::Tasks(_) | Overlay::Threads(_) | Overlay::Todo(_))
-                | Some(Overlay::Notices(_))
+            Some(
+                Overlay::Help(_)
+                    | Overlay::Tasks(_)
+                    | Overlay::Threads(_)
+                    | Overlay::Todo(_)
+                    | Overlay::Notices(_)
+            )
         )
     }
 

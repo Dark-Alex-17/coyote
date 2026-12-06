@@ -1130,6 +1130,21 @@ fn notices_filed_while_the_list_is_open_stay_unread_until_it_is_reopened() {
 }
 
 #[test]
+fn reopening_the_list_with_nothing_unread_queues_no_change() {
+    let mut ctx = chat_ctx();
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
+    open_the_list(&mut harness);
+    harness.press(KeyCode::Esc);
+    harness.app.notices.sync_with(&mut ctx);
+    assert_eq!(ctx.notices.unread(), 0);
+
+    open_the_list(&mut harness);
+    assert!(harness.app.notices.pending().is_empty());
+}
+
+#[test]
 fn an_opened_notice_sits_over_the_list_on_a_narrow_frame() {
     for (width, height) in [(80, 24), (40, 20)] {
         let mut harness = Harness::standalone(width, height);
@@ -1555,6 +1570,9 @@ fn list_rows_colour_the_needs_you_mark_bold_the_unread_label_and_fade_read_rows(
     let frame = harness.draw();
     let theme = &harness.app.theme;
 
+    let selection = cell_at(&harness, 2, "▸");
+    assert_eq!(selection.fg, theme.notice_frame.fg.unwrap(), "{frame}");
+    assert!(selection.modifier.contains(Modifier::BOLD), "{frame}");
     let mark = cell_at(&harness, 2, "●");
     assert_eq!(mark.fg, theme.notice_needs_you.fg.unwrap(), "{frame}");
     let unread_label = cell_at(&harness, 2, "Contact request");
