@@ -1595,6 +1595,97 @@ fn degraded_aux_lanes_reach_the_gauntlet() {
     );
 }
 
+/// A dead context brief degrades the code-review row the same way a dead aux
+/// lane does, ahead of any aux lane, and never changes the verdict; a marker
+/// that is not a bool still degrades it.
+#[test]
+fn degraded_context_brief_reaches_the_gauntlet() {
+    if !python_available() {
+        return;
+    }
+    let faulted = run_script(
+        "code-reviewer/scripts/context_fault.py",
+        &json!({"context_failure": "LLM node failed: timed out"}),
+    )["context_faulted"]
+        .clone();
+    // (label, context_faulted, aux_faulted, code-review row, degraded lanes)
+    for (label, context_faulted, aux_faulted, row, lanes) in [
+        (
+            "context brief faulted",
+            faulted.clone(),
+            json!([]),
+            "| code-review | DEGRADED | MERGE-READY; degraded: context-brief |",
+            "context-brief",
+        ),
+        (
+            "context brief and an aux lane faulted",
+            faulted,
+            json!(["prior-art"]),
+            "| code-review | DEGRADED | MERGE-READY; degraded: context-brief, prior-art |",
+            "context-brief, prior-art",
+        ),
+        (
+            "context brief marker not a bool",
+            json!("true"),
+            json!([]),
+            "| code-review | DEGRADED | MERGE-READY; degraded: context-brief |",
+            "context-brief",
+        ),
+        (
+            "context brief not faulted",
+            json!(false),
+            json!([]),
+            "| code-review | GREEN | MERGE-READY |",
+            "",
+        ),
+    ] {
+        let state = json!({
+            "changed_files": ["internal/plan.go"],
+            "domain_reports": ["clean report. DOMAIN_REVIEW_COMPLETE"],
+            "findings": [],
+            "verifier_output": "[]",
+            "context_faulted": context_faulted,
+            "aux_faulted": aux_faulted
+        });
+        let (verdict, report, gauntlet) = review_round(state);
+        assert_eq!(verdict["verdict"], "MERGE-READY", "{label}: {verdict}");
+        assert_eq!(gauntlet["gauntlet_verdict"], "PASS", "{label}: {gauntlet}");
+        assert_eq!(code_review_row(&gauntlet), row, "{label}: {gauntlet}");
+        let under_verdict = report.lines().nth(3).unwrap_or_default();
+        let text = gauntlet["gauntlet_report"].as_str().unwrap();
+        if lanes.is_empty() {
+            assert!(
+                !under_verdict.starts_with("Degraded lanes:"),
+                "{label}: {report}"
+            );
+            assert_eq!(
+                gauntlet["gauntlet_degraded_line"], "",
+                "{label}: {gauntlet}"
+            );
+            assert!(!text.contains("DEGRADED"), "{label}: {text}");
+        } else {
+            assert_eq!(
+                under_verdict,
+                format!(
+                    "Degraded lanes: {lanes} -- faulted; their context is missing from this review"
+                ),
+                "{label}: {report}"
+            );
+            assert_eq!(
+                gauntlet["gauntlet_degraded_line"],
+                format!("\nGAUNTLET_DEGRADED: code-review ({lanes})"),
+                "{label}: {gauntlet}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "- code-review: sub-lane(s) {lanes} faulted -- their context is missing from this review"
+                )),
+                "{label}: {text}"
+            );
+        }
+    }
+}
+
 /// The gauntlet's reply carries the degraded machine line right after the
 /// incomplete line, and the state default keeps it empty when the gate never
 /// ran.

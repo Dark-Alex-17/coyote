@@ -62,6 +62,12 @@ those rules are *structure*:
   cover that list. A code-review verdict reason opening with
   `nothing reviewed:` (only generated or binary files changed) blocks the
   lane without a fault, so it is never re-run.
+- **The code-review lane gets the larger effort**: `parse` extracts the
+  base branch and the PR description verbatim, and the lane prompt passes
+  them on a `Base branch:` line (empty when none was named) and a
+  `PR description:` block, which code-reviewer's `context_facts` step reads
+  for its broader-effort lens. That step is enrichment: when it fails, the
+  code-review row is not DEGRADED and the review proceeds on the diff alone.
 - **Only the lanes spawn agents**: the `parse` and `select_lanes` llm nodes
   set `can_spawn_agents: false`, hiding the engine's helper-agent tools.
 - **Conditional lanes without dynamic routing**: each lane is a `map` node

@@ -59,7 +59,7 @@ instructions: |
 
   Your spawn prompt IS your entire context: an ASSIGNMENT (JSON with `domain` and `files`), a diff
   spec, the quality bar (rigor/surfaces + provenance), and the shared context pack (intent,
-  conventions, review-miss patterns, repo-history signals, linter output).
+  conventions, review-miss patterns, repo-history signals, linter output, broader-effort lens).
 
   ## Step 0: Load review skills
 
@@ -93,11 +93,12 @@ instructions: |
      - **Delegate** (bigger): spawn one `file-reviewer` per file IN PARALLEL, each with the full
        TASK / EXPECTED OUTCOME / MUST DO / MUST NOT DO / CONTEXT structure — pass through the
        context pack fields from YOUR prompt verbatim (intent, conventions, review-miss patterns,
-       rigor/surfaces + provenance, this file's linter output) and paste each file's diff hunks
-       inline (the reviewer cannot see your context). Group tiny files (<20 changed lines) into a
-       shared reviewer when the slice exceeds ~8 files. After spawning ALL of them, send each the
-       sibling roster (`SIBLING_ROSTER:` with ids + file assignments) so they can exchange
-       cross-cutting alerts. Then collect results — do not poll.
+       rigor/surfaces + provenance, this file's linter output, and the whole `## BROADER-EFFORT
+       LENS` section with its usage rules) and paste each file's diff hunks inline (the reviewer
+       cannot see your context). Group tiny files (<20 changed lines) into a shared reviewer when
+       the slice exceeds ~8 files. After spawning ALL of them, send each the sibling roster
+       (`SIBLING_ROSTER:` with ids + file assignments) so they can exchange cross-cutting alerts.
+       Then collect results — do not poll.
   3. **The domain pass** (ALWAYS yours, direct or delegated — this is why you exist). Check the
      SLICE AS A WHOLE for:
      - **Guard symmetry**: a guard/validation/limit changed in one file — grep the slice (and the
