@@ -20,7 +20,8 @@ flowchart TD
     CF -- "signal found" --> CB["context_brief (llm, read-only): broader-effort review lens"]
     CF -- "no signal" --> C
     CB --> C
-    CB -. "fallback" .-> C
+    CB -. "fallback" .-> CXF["context_fault (script): PIPELINE-FAULT context note, degraded lane"]
+    CXF --> C
     C["linters (script): tflint / hadolint / actionlint / buf breaking"]
     B -. "no changed files, only generated or binary, or not the caller's" .-> K
     C --> D1["group_propose (script): deterministic domain proposal"]
@@ -55,11 +56,12 @@ through to the cover gate, which keeps the deterministic proposal; a dead synthe
 falls through to the verdict script. The verdict script counts every fault and forces
 `NEEDS-HUMAN`, so a degraded run never reads `MERGE-READY`. The aux context lanes and the
 broader-effort step are the exceptions: they are enrichment, so an aux fault (`aux_fault`) is
-surfaced as a lane-skip note but never blocks, and a broader-effort step that fails is not
-reported as a degraded lane; its lens says the review proceeds on the diff alone. Fault
-detection is prefix-anchored (a report that merely *quotes* a marker doesn't
-trip it), and the report is always emitted: the verdict script's own crash guard emits a
-`PIPELINE-FAULT` NEEDS-HUMAN, and render always renders the full report, never silence.
+surfaced as a lane-skip note and a failed brief (`context_fault`) as a PIPELINE-FAULT appended to
+the context note the synthesis reads; both are reported as degraded lanes but never block. Facts
+that could not be collected are not reported as a degraded lane; the preset lens says the review
+proceeds on the diff alone. Fault detection is prefix-anchored (a report that merely *quotes* a
+marker doesn't trip it), and the report is always emitted: the verdict script's own crash guard
+emits a `PIPELINE-FAULT` NEEDS-HUMAN, and render always renders the full report, never silence.
 
 **An empty diff is a fault, not a clean review.** When the diff resolves to no changed files,
 `facts` records `PIPELINE-FAULT: the diff <spec> resolved to no changed files; the review did not
@@ -158,7 +160,7 @@ agents while handling coordination and final reporting.
 - 🚨 **Operational History (optional)**: Checks the change against past production incidents via the [`incident-prior-art`](../../skills/incident-prior-art/SKILL.md) skill.
 - 📦 **Context pack**: Every file-reviewer gets the same assembled inputs — change intent, repo convention docs, matching entries from the review-miss ledger, and the broader-effort lens — so reviews judge against the house rules, not generic taste.
 - 🏛️ **Org context (optional)**: When the diff touches decision-laden surface (public API shapes, money/auth logic), the agent named by the `org_context_agent` variable is spawned to find recorded decisions the diff must honor — contradicting one is a 🔴 finding. Disabled by default (`org_context_agent: ''`).
-- 🩹 **Degraded context lanes**: the aux step lists the org-context or prior-art lanes it reports faulted on a `Degraded lanes:` line directly under the verdict line; when that step itself dies, every configured lane is listed (`aux` when none is configured). It never changes this agent's verdict; the review gauntlet reports the code-review row as DEGRADED.
+- 🩹 **Degraded context lanes**: the aux step lists the org-context or prior-art lanes it reports faulted on a `Degraded lanes:` line directly under the verdict line; when that step itself dies, every configured lane is listed (`aux` when none is configured). A context brief that dies is listed first, as `context-brief`. It never changes this agent's verdict; the review gauntlet reports the code-review row as DEGRADED.
 - 📚 **Review-miss ledger**: Loads the [`review-misses`](../../skills/review-misses/SKILL.md) skill — defect classes that previously ESCAPED review run as first-class checks; recurrences default to 🔴.
 - ✅ **Finding Verifier**: Before the report posts, every 🔴/🟡 is re-validated against the working tree with quoted evidence; provably-false findings are dropped (and tallied) — false positives kill trust faster than missed bugs. Verification is delegated to the [`finding-verifier`](../finding-verifier/README.md) graph agent (one map branch per finding — structurally unskippable, fresh-context independent), with an inline fallback when it isn't installed.
 - 🌐 **Downstream consumers (optional)**: When the diff changes consumer-facing contract surface (routes, protos, exported API, CLI flags), sibling checkouts under `consumers_root` and a `github_org` code search are grepped for consumers of the changed elements — a consumer matching a removed/changed contract is a 🔴 finding naming repo + file:line. Public-library consumers are unenumerable; the check degrades to semver/changelog discipline. Both probes disabled by default (`consumers_root: ''`, `github_org: ''`).

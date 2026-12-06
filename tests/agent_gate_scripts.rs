@@ -4806,6 +4806,69 @@ fn code_reviewer_context_facts_keeps_in_hunk_plus_lines_in_their_file() {
     assert!(!facts.contains("  - elsewhere.txt"), "{facts}");
 }
 
+/// Runs context_fault.py with `GRAPH_STATE` set to `raw` verbatim.
+#[cfg(unix)]
+fn context_fault_raw(raw: &str) -> Value {
+    let out = Command::new("python3")
+        .arg("-B")
+        .arg(asset("code-reviewer/scripts/context_fault.py"))
+        .env("GRAPH_STATE", raw)
+        .env_remove("GRAPH_STATE_FILE")
+        .output()
+        .expect("spawn python3");
+    let (code, stdout, stderr) = run(out);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+}
+
+/// A dead brief keeps context_facts' note, appends a capped ASCII fault
+/// detail and marks the brief faulted; even a state that is not JSON is
+/// marked faulted.
+#[cfg(unix)]
+#[test]
+fn code_reviewer_context_fault_keeps_the_facts_note_and_marks_the_brief() {
+    if which::which("python3").is_err() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let failure = format!("LLM node failed: timed out \u{2014}\n{}", "x".repeat(2_000));
+    let out = context_fault_raw(
+        &serde_json::json!({
+            "context_note": "design doc scan skipped",
+            "context_failure": failure,
+        })
+        .to_string(),
+    );
+    assert_eq!(out["context_faulted"], true, "{out}");
+    let note = str_field(&out, "context_note");
+    assert!(
+        note.starts_with(
+            "design doc scan skipped; PIPELINE-FAULT: context brief failed - LLM node failed: timed out ? x"
+        ),
+        "{note}"
+    );
+    assert!(note.is_ascii(), "{note}");
+    assert!(note.ends_with("x..."), "{note}");
+    let detail = note.split(" failed - ").nth(1).unwrap();
+    assert_eq!(detail.len(), 500, "{note}");
+
+    let out = context_fault_raw(&serde_json::json!({"context_failure": "boom"}).to_string());
+    assert_eq!(
+        str_field(&out, "context_note"),
+        "PIPELINE-FAULT: context brief failed - boom",
+        "{out}"
+    );
+
+    let out = context_fault_raw("not json");
+    assert_eq!(out["context_faulted"], true, "{out}");
+    let note = str_field(&out, "context_note");
+    assert!(
+        note.starts_with("PIPELINE-FAULT: context brief failed - "),
+        "{note}"
+    );
+    assert!(note.contains("fault-marker script error"), "{note}");
+}
+
 /// downstream_sweep.py extracts definitions of any language (Python `def`,
 /// a Go method with a receiver, a snake_case `pub fn`) and the changed
 /// files' import paths, finds them in a sibling checkout with word

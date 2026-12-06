@@ -32,16 +32,19 @@ def one_line(x):
 AUX_LANES = ("org-context", "prior-art")
 
 
-# The names come from the model and the schema enum is not enforced by every
-# provider, so anything unexpected shows as the generic `aux` lane: it keeps
-# the gate's grammar intact and never reads as a clean review.
+# The aux names come from the model and the schema enum is not enforced by
+# every provider, so anything unexpected shows as the generic `aux` lane: it
+# keeps the gate's grammar intact and never reads as a clean review.
+# context_faulted fails closed the same way: any value but absent, None or
+# False marks the brief degraded.
 def degraded_lanes(state):
+    faulted = state.get("context_faulted")
+    names = [] if faulted is None or faulted is False else ["context-brief"]
     if "aux_faulted" not in state:
-        return []
+        return names
     raw = state["aux_faulted"]
     if not isinstance(raw, list):
-        return ["aux"]
-    names = []
+        return names + ["aux"]
     for item in raw:
         name = item if item in AUX_LANES else "aux"
         if name not in names:

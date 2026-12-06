@@ -5,7 +5,7 @@
 //!   context_facts script, whose declared edge leads to the brief (it skips
 //!   to linters by `_next` and falls back to linters when it dies), and the
 //!   brief node is a read-only llm node bounded by time and iterations that
-//!   falls back to linters.
+//!   falls back to the context_fault script, which goes on to linters.
 //! - `review_lanes_read_the_lens`: the domain lanes and the synthesis carry
 //!   the lens and the rules for using it.
 //! - `domain_reviewer_delegate_passes_the_lens`: a domain lead that delegates
@@ -16,7 +16,7 @@
 //! - `gauntlet_prompt_reaches_context_facts`: the rendered lane prompt, fed
 //!   to context_facts.py, yields the description and no base quoted inside it.
 //! - `broader_context_text_is_ascii`: the new node texts, the lens section
-//!   and the script hold no non-ASCII character.
+//!   and the scripts hold no non-ASCII character.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -100,12 +100,18 @@ fn context_step_sits_between_facts_and_linters() {
         iterations <= 12,
         "context_brief max_iterations {iterations}"
     );
-    assert_eq!(brief["fallback"].as_str(), Some("linters"));
+    assert_eq!(brief["fallback"].as_str(), Some("context_fault"));
     assert_eq!(brief["next"].as_str(), Some("linters"));
     assert_eq!(
         brief["output_schema"]["required"][0].as_str(),
         Some("review_lens")
     );
+
+    let fault = &nodes["context_fault"];
+    assert_eq!(fault["type"].as_str(), Some("script"));
+    assert_eq!(fault["script"].as_str(), Some("scripts/context_fault.py"));
+    assert_eq!(fault["next"].as_str(), Some("linters"));
+    assert!(agent_path("code-reviewer/scripts/context_fault.py").is_file());
 
     let global: Vec<&str> = doc["global_tools"]
         .as_sequence()
@@ -158,6 +164,10 @@ fn context_step_sits_between_facts_and_linters() {
     );
     assert_eq!(
         doc["initial_state"]["context_signal"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        doc["initial_state"]["context_faulted"].as_bool(),
         Some(false)
     );
 
@@ -373,12 +383,20 @@ fn broader_context_text_is_ascii() {
             serde_yaml::to_string(&nodes["context_brief"]).unwrap(),
         ),
         (
+            "context_fault node",
+            serde_yaml::to_string(&nodes["context_fault"]).unwrap(),
+        ),
+        (
             "review_domain lens",
             lens_section(&review_prompt).to_string(),
         ),
         (
             "context_facts.py",
             agent_file("code-reviewer/scripts/context_facts.py"),
+        ),
+        (
+            "context_fault.py",
+            agent_file("code-reviewer/scripts/context_fault.py"),
         ),
     ];
     for (label, text) in texts {

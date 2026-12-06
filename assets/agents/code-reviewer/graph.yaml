@@ -90,6 +90,7 @@ initial_state:
   context_note: ''
   review_lens: Facts could not be collected; the review proceeds on the diff alone.
   context_failure: ''
+  context_faulted: false
   conventions: ''
   ledger_matches: ''
   history_notes: ''
@@ -223,7 +224,7 @@ nodes:
   context_brief:
     id: context_brief
     type: llm
-    description: Read-only brief on the larger effort the change belongs to, written from the context facts; it becomes the review lens of the domain lanes and the synthesis. It judges nothing in the diff.
+    description: Read-only brief on the larger effort the change belongs to, written from the context facts; it becomes the review lens of the domain lanes and the synthesis. It judges nothing in the diff. A failed brief routes to context_fault.
     instructions: |
       You write a SHORT brief on the larger effort a code change belongs to. The
       brief becomes a review lens for the reviewers; you do NOT review the diff.
@@ -269,7 +270,15 @@ nodes:
     timeout: 600
     state_updates:
       context_failure: '{{output}}'
-    fallback: linters
+    fallback: context_fault
+    next: linters
+
+  context_fault:
+    id: context_fault
+    type: script
+    description: Fault marker for a dead context brief (reached only via context_brief's fallback) -- appends the failure as a PIPELINE-FAULT to context_note, which synthesize sees, and sets context_faulted, which the report and the review gauntlet show as the degraded context-brief lane. The preset lens already says the brief failed; the degradation never blocks this graph's verdict.
+    script: scripts/context_fault.py
+    timeout: 30
     next: linters
 
   linters:
