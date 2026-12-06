@@ -2509,6 +2509,12 @@ mod binary_menus {
             );
             let secrets = walk(&dir)
                 .into_iter()
+                // The first run installs the built-in agents, whose shipped
+                // scripts (pass_condition.py) are not secrets it wrote.
+                .filter(|p| {
+                    !p.strip_prefix(&dir)
+                        .is_ok_and(|rel| rel.starts_with("agents"))
+                })
                 .filter(|p| {
                     let text = p.to_string_lossy().to_ascii_lowercase();
                     text.contains("vault")

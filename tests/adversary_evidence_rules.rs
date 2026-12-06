@@ -1461,8 +1461,7 @@ fn planning_drift_complaints() -> Value {
          "fix": "keep the task inside its file list",
          "blocking": true},
         {"kind": "Scope drift / out-of-scope",
-         "location": "plans/PLAN-subscription-discounts.md:363 (also :288, \
-    plans/tasks/TASK-004-store-discounts-repository/index.md:43)",
+         "location": "plans/PLAN-subscription-discounts.md:363 (also :288, plans/tasks/TASK-004-store-discounts-repository/index.md:43)",
          "violation": "TASK-004's file list is store/discounts.go, store/discounts_test.go and \
     billing/service.go (plan row T4 at :242, index.md:9-12). The diff goes beyond that and rewrites \
     acceptance criteria in the plan",
@@ -1484,8 +1483,7 @@ fn scope_drift_confined_to_the_planning_dirs_is_advisory() {
     assert!(text.starts_with("ADVERSARIAL_REVIEW: CONFORMS"), "{text}");
     assert!(
         text.contains(
-            "Non-blocking holistic complaints:\n\
-             - Scope drift / out-of-scope -- plans/tasks/TASK-005-entitlements-time-accessors/log.md:17"
+            "Non-blocking holistic complaints:\n- Scope drift / out-of-scope -- plans/tasks/TASK-005-entitlements-time-accessors/log.md:17"
         ),
         "{text}"
     );
