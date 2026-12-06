@@ -3256,6 +3256,31 @@ mod peer_side_refusal_tests {
         }
     }
 
+    /// A refusal that opens on another session's hash keeps its words as they stand, and
+    /// one that opens on the session itself is opened on its `<user> / <session>` name.
+    #[test]
+    fn a_refusal_opens_on_the_sessions_name_only_when_it_opens_on_the_session() {
+        let destination = "ab".repeat(16);
+        let other = "cd".repeat(16);
+        let refusal = |hash: &str| format!("{} {STATUS_UNREACHABLE_TAIL}", unreachable_head(hash));
+        assert_eq!(
+            shown_as(
+                session_led_or_plain(refusal(&other), "Ann / laptop", &destination),
+                None,
+                CommandPrefix::Dot
+            ),
+            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+        );
+        assert_eq!(
+            shown_as(
+                session_led_or_plain(refusal(&destination), "Ann / laptop", &destination),
+                None,
+                CommandPrefix::Dot
+            ),
+            "Error: Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+        );
+    }
+
     /// A fetch the session refused or left unanswered names it the way the fetch line
     /// named it, `<user> / <session>`, whatever name the transport's error carried.
     #[test]
