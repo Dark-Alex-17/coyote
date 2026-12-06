@@ -12299,6 +12299,7 @@ const OTHER_LABEL: &str = "this node";
             "file_share/wording.rs",
             "message.rs",
             "card.rs",
+            "card_memory.rs",
             "access.rs",
             "knock.rs",
             "idle.rs",
@@ -58440,7 +58441,7 @@ mod tests {
                         let now = SystemTime::now();
                         let memory = fx.started.runtime.memory();
 
-                        memory.remember_card(
+                        fx.started.runtime.card_memory().remember_card(
                             &dest,
                             build_card(None, None, None, None, None, &[], now),
                         );

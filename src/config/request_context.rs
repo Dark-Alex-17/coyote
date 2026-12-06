@@ -37945,7 +37945,7 @@ mod tests {
                     SystemTime::now(),
                 );
             }
-            runtime.memory().remember_card(
+            runtime.card_memory().remember_card(
                 &trusted,
                 build_card(
                     None,
@@ -42544,7 +42544,9 @@ mod tests {
         );
         assert_eq!(completion_description(&fresh, &second), second_untagged);
 
-        runtime.memory().remember_card(&trusted, card(&["fetch"]));
+        runtime
+            .card_memory()
+            .remember_card(&trusted, card(&["fetch"]));
         let capable = fixture.complete(&["files", "fetch", ""]);
         assert_eq!(
             completion_values(&capable),
@@ -42563,7 +42565,7 @@ mod tests {
         );
 
         runtime
-            .memory()
+            .card_memory()
             .remember_card(&trusted, card(&["list", "message"]));
         assert_eq!(
             fixture.complete(&["files", "fetch", ""]),

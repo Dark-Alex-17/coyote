@@ -1,6 +1,5 @@
 use super::serve::CURSOR_MAX_BYTES;
 use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
-use crate::mesh::card::StatusCard;
 use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::inbox::StageError;
 use crate::mesh::message::{PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PEER_WIRE_VERSION, Route};
@@ -467,12 +466,6 @@ impl MeshRuntime {
             FetchReply::InvalidPath { rule } => Ok(Fetched::InvalidPath { rule }),
             FetchReply::TooLarge { limit } => Ok(Fetched::TooLarge { limit }),
         }
-    }
-
-    /// The status card `destination` last answered with, if it is among the last
-    /// `LAST_CARD_CACHE_PEERS` peers asked.
-    pub(crate) fn last_card(&self, destination_hex: &str) -> Option<StatusCard> {
-        self.memory().cards.get(destination_hex)
     }
 
     /// The last listing page `destination` answered with, sizes and when it was heard

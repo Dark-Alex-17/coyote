@@ -1,7 +1,6 @@
 #[cfg(all(test, unix))]
 use super::client::ListedFile;
 use super::client::Listing;
-use crate::mesh::card::StatusCard;
 use crate::mesh::events::AccessDecision;
 use crate::mesh::message::Part;
 use crate::mesh::short;
@@ -11,8 +10,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// How many peers' last status card and last listing are kept, oldest out first.
-const LAST_CARD_CACHE_PEERS: usize = 32;
+/// How many peers' last listing are kept, oldest out first.
 const LAST_LIST_CACHE_PEERS: usize = 32;
 /// How many paths listed by one peer are kept across its listing pages, oldest out
 /// first, so a path read on a later page still counts as served.
@@ -88,14 +86,13 @@ struct PendingAccessClaim {
     paths: Vec<String>,
 }
 
-/// The last status card, the last listing page and the claims per peer destination, so
+/// The last listing page and the claims per peer destination, so
 /// a REPL or tool can show them without another round trip. Bounded per kind, oldest
 /// insert out. Memory only: a restart forgets it all. The claims answer a fetch of a
 /// one-time attachment this node already fetched before the peer is asked (see
 /// `spent_attachment`); for any other fetch the peer's answer is what counts.
 #[derive(Default)]
 pub(crate) struct PeerMemory {
-    pub(super) cards: Recent<StatusCard>,
     pub(super) lists: Recent<Listing>,
     /// Every path heard across the peer's listing pages since its last unprefixed
     /// first page, which starts the set again so a path the peer stopped sharing drops
@@ -107,11 +104,6 @@ pub(crate) struct PeerMemory {
 }
 
 impl PeerMemory {
-    pub(crate) fn remember_card(&self, destination_hex: &str, card: StatusCard) {
-        self.cards
-            .remember(destination_hex, card, LAST_CARD_CACHE_PEERS);
-    }
-
     /// `from_the_start` is a page read with no cursor and no prefix.
     pub(super) fn remember_list(
         &self,
@@ -476,7 +468,7 @@ pub(crate) fn spent_attachment(
     Some(NotSharedReason::AlreadyFetched { message_id, staged })
 }
 
-pub(super) struct Recent<T> {
+pub(crate) struct Recent<T> {
     entries: parking_lot::Mutex<VecDeque<(String, T)>>,
 }
 
@@ -489,7 +481,7 @@ impl<T> Default for Recent<T> {
 }
 
 impl<T: Clone> Recent<T> {
-    fn remember(&self, key: &str, value: T, capacity: usize) {
+    pub(crate) fn remember(&self, key: &str, value: T, capacity: usize) {
         let mut entries = self.entries.lock();
         entries.retain(|(known, _)| known != key);
         entries.push_back((key.to_string(), value));
@@ -498,12 +490,17 @@ impl<T: Clone> Recent<T> {
         }
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<T> {
+    pub(crate) fn get(&self, key: &str) -> Option<T> {
         self.entries
             .lock()
             .iter()
             .find(|(known, _)| known == key)
             .map(|(_, value)| value.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().len()
     }
 
     fn contains(&self, key: &str) -> bool {
@@ -564,14 +561,14 @@ mod tests {
     use super::super::ListedFile;
     use super::*;
     use crate::mesh::card::build_card;
+    use crate::mesh::card_memory::CardMemory;
     use crate::mesh::message::PEER_WIRE_VERSION;
     use crate::mesh::test_support::map;
     use rmpv::Value;
 
     #[test]
-    fn last_card_and_last_list_are_bounded_and_keyed_by_destination() {
+    fn last_card_and_last_list_are_bounded_and_keyed_by_destination_lists() {
         let memory = PeerMemory::default();
-        let card = build_card(None, None, None, None, None, &[], SystemTime::now());
         let key = |n: usize| format!("{n:032x}");
         let heard_at = SystemTime::now();
         let listing = |paths: &[&str]| Listing {
@@ -585,35 +582,24 @@ mod tests {
             heard_at,
         };
         let remember = |n: usize, paths: &[&str]| {
-            memory.remember_card(&key(n), card.clone());
             memory.remember_list(&key(n), listing(paths), true);
         };
-        for n in 0..=LAST_CARD_CACHE_PEERS {
+        for n in 0..=LAST_LIST_CACHE_PEERS {
             remember(n, &["first"]);
         }
 
-        assert_eq!(memory.cards.get(&key(0)), None);
         assert_eq!(memory.lists.get(&key(0)), None);
-        assert!(memory.cards.get(&key(LAST_CARD_CACHE_PEERS)).is_some());
         assert_eq!(
             memory.lists.get(&key(LAST_LIST_CACHE_PEERS)),
             Some(listing(&["first"]))
         );
-        assert_eq!(memory.cards.get("unknown"), None);
         assert_eq!(memory.lists.get("unknown"), None);
 
         remember(2, &["refreshed"]);
-        assert_eq!(memory.cards.entries.lock().len(), LAST_CARD_CACHE_PEERS);
         assert_eq!(memory.lists.entries.lock().len(), LAST_LIST_CACHE_PEERS);
-        remember(LAST_CARD_CACHE_PEERS + 1, &["later"]);
-        remember(LAST_CARD_CACHE_PEERS + 2, &["later"]);
+        remember(LAST_LIST_CACHE_PEERS + 1, &["later"]);
+        remember(LAST_LIST_CACHE_PEERS + 2, &["later"]);
 
-        assert_eq!(
-            memory.cards.get(&key(3)),
-            None,
-            "the oldest untouched key goes"
-        );
-        assert!(memory.cards.get(&key(2)).is_some());
         assert_eq!(memory.lists.get(&key(3)), None);
         assert_eq!(memory.lists.get(&key(2)), Some(listing(&["refreshed"])));
     }
@@ -933,11 +919,12 @@ mod tests {
     #[test]
     fn a_not_shared_answer_is_read_against_the_claims_alone() {
         let memory = PeerMemory::default();
+        let cards = CardMemory::default();
         let now = SystemTime::now();
         let reason = |path: &str| not_shared_reason(&memory, PEER_DEST, PEER_IDENTITY, path, now);
         assert_eq!(reason("docs/a.md"), NotSharedReason::Unknown);
 
-        memory.remember_card(
+        cards.remember_card(
             PEER_DEST,
             build_card(None, None, None, None, None, &[], now),
         );

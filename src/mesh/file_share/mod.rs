@@ -21,7 +21,7 @@ pub(crate) use client::{FetchReply, ListedFile, SharedEntry, field, read_fetch_r
 #[cfg(test)]
 pub(crate) use memory::LISTED_PATHS_PER_PEER;
 pub(crate) use memory::{
-    NotSharedReason, PeerMemory, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at,
+    NotSharedReason, PeerMemory, Recent, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at,
     not_shared_reason, spent_attachment,
 };
 #[cfg(test)]

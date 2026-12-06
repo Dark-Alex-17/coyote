@@ -15,6 +15,7 @@ use crate::mesh::card::{CardSource, DISPLAY_NAME_MAX_CHARS, StatusHandler, build
 use crate::mesh::card_cadence::{
     CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger, drive_card_cadence,
 };
+use crate::mesh::card_memory::CardMemory;
 use crate::mesh::card_refusals::card_refusals_path;
 use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
@@ -822,6 +823,7 @@ pub(crate) struct MeshRuntime {
     /// grants: `rebind_sent_threads` re-points it at the fork's file on a re-key.
     sent_threads: ArcSwap<SentThreads>,
     memory: PeerMemory,
+    card_memory: CardMemory,
     card_cadence: CardCadence,
     /// Every configured interface with what it is doing, in config order.
     interface_states: RwLock<Vec<InterfaceStatus>>,
@@ -1165,6 +1167,7 @@ impl MeshRuntime {
             envoy_memory_config: config.envoy_memory.clone(),
             sent_threads: ArcSwap::from_pointee(sent_threads),
             memory: PeerMemory::default(),
+            card_memory: CardMemory::default(),
             card_cadence,
             interface_states: RwLock::new(states),
             watched_interfaces: watched,
@@ -1656,9 +1659,14 @@ impl MeshRuntime {
         &self.serving
     }
 
-    /// What this node last heard from each peer: status cards and listing pages.
+    /// What this node last heard from each peer: listing pages.
     pub(crate) fn memory(&self) -> &PeerMemory {
         &self.memory
+    }
+
+    /// The last status card heard from each peer.
+    pub(crate) fn card_memory(&self) -> &CardMemory {
+        &self.card_memory
     }
 
     /// When the background card fetch last asked each session, and which refused it.

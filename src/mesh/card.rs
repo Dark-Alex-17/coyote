@@ -745,7 +745,8 @@ impl MeshRuntime {
             return Err(StatusError::NotServed(error));
         }
         let card = StatusCard::from_value(&reply)?;
-        self.memory().remember_card(&destination_hex, card.clone());
+        self.card_memory()
+            .remember_card(&destination_hex, card.clone());
         self.peers().mark_served(&destination_hex);
         self.card_cadence().note_heard(&destination_hex);
         self.keep_advertised_names(destination, &card);
