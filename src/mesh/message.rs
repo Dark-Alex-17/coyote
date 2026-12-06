@@ -2471,8 +2471,9 @@ fn recipient_outcome(sent: Result<SendOutcome, SendError>) -> RecipientOutcome {
 mod recipient_outcome_tests {
     use super::*;
 
-    /// A send failure that opens on the session leads with `Session <hash>` as typed, or
-    /// the short hash when the session is busy; the rest have no lead.
+    /// A send failure that opens on the session leads with `Session <hash>` as typed, the
+    /// short hash when the session is busy, or the name it was given when it left with no
+    /// propagation node to hold the message; the rest have no lead.
     #[test]
     fn a_send_failure_that_names_the_session_has_a_lead() {
         let typed = "AB".repeat(16);
@@ -2495,6 +2496,14 @@ mod recipient_outcome_tests {
                     destination: typed.clone(),
                 },
                 Some("ABABABAB".to_string()),
+            ),
+            (
+                SendError::LeftNoPropagationNode {
+                    destination: typed.clone(),
+                    who: "Bob / desk".to_string(),
+                    age: "2m ago".to_string(),
+                },
+                Some("Bob / desk".to_string()),
             ),
             (
                 SendError::IncompatibleVersion {

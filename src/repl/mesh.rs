@@ -3217,7 +3217,8 @@ mod peer_side_refusal_tests {
     }
 
     /// The lines each send and access failure that opens on the session reads in full,
-    /// and an untrusted access request, which keeps the error's own words.
+    /// an untrusted access request included, whose trust command names the full session
+    /// hash.
     #[test]
     fn a_send_or_access_failure_that_opens_on_the_session_reads_in_full() {
         let destination = "ab".repeat(16);
@@ -3245,7 +3246,7 @@ mod peer_side_refusal_tests {
             ),
             (
                 quoted_access_failure(AccessError::Untrusted, &destination, "Ann / laptop"),
-                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have heard.",
+                "Session Ann / laptop (abababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have heard.",
             ),
         ];
         for (shown, expected) in cases {
@@ -15324,10 +15325,58 @@ mod broadcast_row_tests {
         .plain();
 
         let expected = format!(
-            "  cdcdcdcd / aaaaaaaa: delivered\n  cdcdcdcd / bbbbbbbb: throttled, not stored: bbbbbbbb refused it: busy. Try again in a minute.\n  cdcdcdcd / cccccccc: not stored: The message could not be sent: slow. Try again in a minute\nBulletin {}: 1 delivered, 0 store-and-forward, 0 unreachable, 0 refused, 1 throttled, 1 to retry.",
+            "  cdcdcdcd / aaaaaaaa: delivered\n  cdcdcdcd / bbbbbbbb: throttled, not stored: refused it: busy. Try again in a minute.\n  cdcdcdcd / cccccccc: not stored: The message could not be sent: slow. Try again in a minute\nBulletin {}: 1 delivered, 0 store-and-forward, 0 unreachable, 0 refused, 1 throttled, 1 to retry.",
             short(&"b1".repeat(16))
         );
         assert_eq!(text, expected);
+    }
+
+    /// An unreachable or refused row whose reason opens on `Session <hash>` for that
+    /// session drops those words, since the row already names it; a reason that opens
+    /// on anything else, another session's hash included, reads as it stands.
+    #[test]
+    fn unreachable_and_refused_rows_name_the_session_once() {
+        let destination = "ab".repeat(16);
+        let other = "ef".repeat(16);
+        let row = |outcome: RecipientOutcome| RecipientReport {
+            destination: destination.clone(),
+            display_name: None,
+            outcome,
+        };
+        let unknown = |destination: &str| SendError::UnknownDestination {
+            destination: destination.to_string(),
+            recently_seen: false,
+        };
+        let outcome = BroadcastOutcome {
+            id: "b1".repeat(16),
+            recipients: vec![
+                row(RecipientOutcome::Unreachable {
+                    reason: unknown(&destination).to_string(),
+                }),
+                row(RecipientOutcome::Refused {
+                    reason: SendError::IncompatibleVersion {
+                        destination: destination.clone(),
+                        found: Some(9),
+                        min: 1,
+                        max: 2,
+                    }
+                    .to_string(),
+                }),
+                row(RecipientOutcome::Unreachable {
+                    reason: unknown(&other).to_string(),
+                }),
+                row(RecipientOutcome::Unreachable {
+                    reason: SendError::NoPropagationNode.to_string(),
+                }),
+            ],
+        };
+
+        let text = render_broadcast(&outcome, |_| "Ann / laptop".to_string()).plain();
+
+        assert_eq!(
+            text,
+            "  Ann / laptop (abababab): unreachable: could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.\n  Ann / laptop (abababab): refused: and this Coyote speak incompatible mesh protocol versions: version 9 was refused by the side that supports 1..=2. One of the two needs upgrading before they can talk; `.mesh people list` names which.\n  Ann / laptop (abababab): unreachable: Session efefefefefefefefefefefefefefefef could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.\n  Ann / laptop (abababab): unreachable: That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard.\nBulletin b1b1b1b1: 0 delivered, 0 store-and-forward, 3 unreachable, 1 refused."
+        );
     }
 }
 

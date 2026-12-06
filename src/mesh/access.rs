@@ -615,7 +615,11 @@ mod session_lead_tests {
             max: 2,
         };
         let cases = [
-            (&AccessError::Untrusted, Some("The session"), None),
+            (
+                &AccessError::Untrusted,
+                Some("The session"),
+                Some("The session"),
+            ),
             (&unknown, Some("The session"), Some("The session")),
             (&throttled, Some("abababab"), Some("abababab")),
             (&incompatible, None, None),

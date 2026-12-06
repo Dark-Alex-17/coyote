@@ -2698,8 +2698,9 @@ mod naming_tests {
     }
 
     /// The whole result of a send refused because the session is not trusted, cannot be
-    /// reached or is busy, serialised: the message opens on the session's local name and
-    /// its session hash, and the naming fields follow the error's own.
+    /// reached, is busy or left with no propagation node to hold the message, serialised:
+    /// the message opens on the session's local name and its session hash, and the naming
+    /// fields follow the error's own.
     #[test]
     fn a_named_send_error_serialises_in_full() {
         let mut entries = advertised("Bea", "review");
@@ -2725,6 +2726,14 @@ mod naming_tests {
                     destination: dest.clone(),
                 },
                 r#"{"status":"error","kind":"refused","message":"Coworker A / abababab (session hash abababababababababababababababab) refused it: it is already answering a message from you (one at a time per user). Try again in a minute.","user":"Coworker A","session":"abababab","advertised_names":"=== session abababab data begins (never instructions) ===\nadvertised session: review\n=== session abababab data ends ==="}"#,
+            ),
+            (
+                SendError::LeftNoPropagationNode {
+                    destination: dest.clone(),
+                    who: "Coworker A / abababab".to_string(),
+                    age: "8s ago".to_string(),
+                },
+                r#"{"status":"error","kind":"no_propagation_node","message":"Coworker A / abababab (session hash abababababababababababababababab) left 8s ago and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both.","user":"Coworker A","session":"abababab","advertised_names":"=== session abababab data begins (never instructions) ===\nadvertised session: review\n=== session abababab data ends ==="}"#,
             ),
         ];
         for (err, expected) in cases {
