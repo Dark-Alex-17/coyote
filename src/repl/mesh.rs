@@ -9,6 +9,7 @@ use crate::mesh::brief::{Brief, BriefSource};
 use crate::mesh::card::{
     CardSource, DISPLAY_NAME_MAX_CHARS, StatusError, StatusHandler, render_for_human,
 };
+use crate::mesh::decline::PeerDecline;
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoySessions, RememberedOf};
 use crate::mesh::events::TrustHookObserver;
 use crate::mesh::file_share::{
@@ -54,10 +55,10 @@ use crate::mesh::{
     HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState, InterfaceStatus,
     LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON, MeshPaths,
     MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
-    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError, age_text,
-    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
-    rfc3339_utc, short, span_text,
+    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, Surface, SyncError,
+    age_text, canonical_hash, canonicalize, decode_hex, destination_address, display_text,
+    hex_lower, human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes,
+    refuse_symlink, rfc3339_utc, session_tail, short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -2823,12 +2824,18 @@ fn quoted_peer_side(
     QuotingError::wrap(text)
 }
 
+/// A peer-side refusal or silence quoted as `quoted_peer_side` quotes it, with the peer
+/// named `who`.
+fn quoted_failure(err: &dyn std::fmt::Display, d: &PeerDecline, who: &str) -> anyhow::Error {
+    quoted_peer_side(err, d, d.clone().named(Some(who)).notice())
+}
+
 /// A status failure as the REPL shows it: a peer-side refusal or silence quoted as
 /// `quoted_peer_side` quotes it, the session named `who`, its `<user> / <session>`
 /// name, as the progress line named it.
 fn quoted_status_failure(err: StatusError, who: &str) -> anyhow::Error {
     match &err {
-        StatusError::Declined(d) => quoted_peer_side(&err, d, d.clone().named(Some(who)).notice()),
+        StatusError::Declined(d) => quoted_failure(&err, d, who),
         _ => err.into(),
     }
 }
@@ -2838,10 +2845,8 @@ fn quoted_status_failure(err: StatusError, who: &str) -> anyhow::Error {
 /// session's hash (busy, unreachable, not trusted) opened on `who`, its
 /// `<user> / <session>` name, quoted as it stands, with the short hash after it.
 fn quoted_send_failure(err: anyhow::Error, who: &str) -> anyhow::Error {
-    let (word, lead, destination) = match err.downcast_ref::<SendError>() {
-        Some(send @ SendError::Declined(d)) => {
-            return quoted_peer_side(send, d, d.clone().named(Some(who)).notice());
-        }
+    let send = match err.downcast_ref::<SendError>() {
+        Some(send @ SendError::Declined(d)) => return quoted_failure(send, d, who),
         Some(SendError::LeftNoPropagationNode { who: owner_who, .. }) => {
             let text = err.to_string();
             return match text.strip_prefix(owner_who.as_str()) {
@@ -2849,19 +2854,17 @@ fn quoted_send_failure(err: anyhow::Error, who: &str) -> anyhow::Error {
                 None => err,
             };
         }
-        Some(SendError::Throttled { destination }) => {
-            ("", short(destination).to_string(), destination.clone())
-        }
-        Some(
-            SendError::UnknownDestination { destination, .. }
-            | SendError::NotTrusted { destination },
-        ) => (
-            "Session ",
-            format!("Session {destination}"),
-            destination.clone(),
-        ),
-        _ => return err,
+        Some(send) => send,
+        None => return err,
     };
+    let Some((destination, lead)) = send.session_lead() else {
+        return err;
+    };
+    let word = match send {
+        SendError::Throttled { .. } => "",
+        _ => "Session ",
+    };
+    let destination = destination.to_string();
     session_led(&err.to_string(), &lead, word, who, &destination).unwrap_or(err)
 }
 
@@ -2875,7 +2878,7 @@ fn session_led(
     who: &str,
     destination: &str,
 ) -> Option<anyhow::Error> {
-    let tail = text.strip_prefix(lead)?;
+    let tail = session_tail(text, lead)?;
     let hash = hash_after(who, destination);
     Some(QuotingError::wrap(
         NoticeText::from(word)
@@ -2898,10 +2901,8 @@ fn session_led_or_plain(text: String, who: &str, destination: &str) -> anyhow::E
 /// session named by `who`, its `<user> / <session>` name, as `quoted_send_failure` names
 /// it.
 fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyhow::Error {
-    let (word, lead) = match &err {
-        AccessError::Declined(d) => {
-            return quoted_peer_side(&err, d, d.clone().named(Some(who)).notice());
-        }
+    match &err {
+        AccessError::Declined(d) => return quoted_failure(&err, d, who),
         AccessError::Direct(RequestError::LinkDropped) => {
             return answer_dropped_failure(
                 "access request",
@@ -2912,9 +2913,14 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
                 ),
             );
         }
-        AccessError::Throttled { destination } => ("", short(destination).to_string()),
-        AccessError::UnknownDestination { .. } => ("Session ", "The session".to_string()),
-        _ => return anyhow!(err.to_string()),
+        _ => {}
+    }
+    let Some(lead) = err.session_lead(Surface::Repl) else {
+        return anyhow!(err.to_string());
+    };
+    let word = match err {
+        AccessError::Throttled { .. } => "",
+        _ => "Session ",
     };
     let text = err.to_string();
     session_led(&text, &lead, word, who, destination).unwrap_or_else(|| anyhow!(text))
@@ -2925,9 +2931,7 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
 /// it.
 fn quoted_fetch_failure(err: FileShareError, who: &str) -> anyhow::Error {
     match &err {
-        FileShareError::Declined(d) => {
-            quoted_peer_side(&err, d, d.clone().named(Some(who)).notice())
-        }
+        FileShareError::Declined(d) => quoted_failure(&err, d, who),
         _ => anyhow!(err.to_string()),
     }
 }

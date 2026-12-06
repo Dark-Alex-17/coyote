@@ -8,7 +8,7 @@ use crate::mesh::card::{
     ADVERTISED_SESSION_LABEL, ADVERTISED_USER_LABEL, DISPLAY_NAME_MAX_CHARS,
     STATUS_MAX_CONCURRENCY, StatusCard, StatusError, state_label,
 };
-use crate::mesh::decline::DeclineKind;
+use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::file_share::{
     Fetched, FileShareError, GONE_COPY_TAIL, NotSharedReason, SharesPage, grant_expires_at,
     not_shared_reason, not_shared_tool_message, spent_attachment, spent_attachment_tool_message,
@@ -16,7 +16,7 @@ use crate::mesh::file_share::{
 use crate::mesh::message::{
     CHECK_INBOX_NEXT_ACTION, Departure, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
     HELD_REPLY_FOR_DEPARTED, OutboundPeer, PEER_CONTENT_MAX_CHARS, PEER_TITLE_MAX_CHARS, PeerKind,
-    RecipientOutcome, Route, SendError, collect_next_action, left_mesh_hint, unreachable_head,
+    RecipientReport, Route, SendError, collect_next_action, left_mesh_hint, unreachable_head,
 };
 use crate::mesh::pending::{
     CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION,
@@ -26,8 +26,8 @@ use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;
 use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict, same_hash};
 use crate::mesh::{
-    InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions, canonical_hash, decode_hex,
-    display_text, hex_lower, redact_hashes, rfc3339_utc,
+    InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions, Surface, canonical_hash,
+    decode_hex, display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
 };
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::untrusted_content::{wrap, wrap_own, wrap_short};
@@ -934,10 +934,7 @@ fn send_error(err: &SendError) -> Value {
         "message": err.to_string(),
     });
     match err {
-        SendError::Declined(d) => {
-            result["next_action"] = json!(d.next_action());
-            result[PEER_SIDE_REMEDY] = json!(d.to_string());
-        }
+        SendError::Declined(d) => peer_side_fields(&mut result, d),
         SendError::UnknownThread(_) => {
             result["next_action"] = json!(UNKNOWN_THREAD_NEXT_ACTION);
         }
@@ -947,6 +944,13 @@ fn send_error(err: &SendError) -> Value {
         _ => {}
     }
     result
+}
+
+/// Sets `next_action` and then the peer-side remedy on `result`, a failure whose remedy
+/// is on the peer's side: it refused, or did not answer.
+fn peer_side_fields(result: &mut Value, decline: &PeerDecline) {
+    result["next_action"] = json!(decline.next_action());
+    result[PEER_SIDE_REMEDY] = json!(decline.to_string());
 }
 
 /// What a result calls a session beside its hashes, read once per result. `user` and
@@ -1020,7 +1024,7 @@ impl Naming {
 /// session's local `<user> / <session>` name and its full session hash; `text` as it is
 /// when it does not open on `lead`.
 fn session_led(text: &str, lead: &str, who: &Who, destination: &str) -> String {
-    match text.strip_prefix(lead) {
+    match session_tail(text, lead) {
         Some(tail) => format!("{who} (session hash {destination}){tail}"),
         None => text.to_string(),
     }
@@ -1031,13 +1035,8 @@ fn session_led(text: &str, lead: &str, who: &Who, destination: &str) -> String {
 /// session hash rather than by the hash alone, and the result carries the names.
 fn named_send_error(err: &SendError, naming: &Naming, identity: Option<&str>) -> Value {
     let mut result = send_error(err);
-    let (destination, lead) = match err {
-        SendError::NotTrusted { destination }
-        | SendError::UnknownDestination { destination, .. } => {
-            (destination, format!("Session {destination}"))
-        }
-        SendError::Throttled { destination } => (destination, short(destination).to_string()),
-        _ => return result,
+    let Some((destination, lead)) = err.session_lead() else {
+        return result;
     };
     let Some(destination) = canonical_hash(destination) else {
         return result;
@@ -1778,24 +1777,8 @@ async fn handle_broadcast(runtime: &MeshRuntime, args: &Value) -> Result<Value> 
     let naming = Naming::of_runtime(runtime);
     let mut recipients = Vec::with_capacity(outcome.recipients.len());
     for report in &outcome.recipients {
-        let destination = &report.destination;
-        let identity = runtime.identity_at(destination);
-        let mut row = serde_json::to_value(report)?;
-        let lead = match &report.outcome {
-            RecipientOutcome::Throttled { reason } => {
-                Some((reason, short(destination).to_string()))
-            }
-            RecipientOutcome::Unreachable { reason } | RecipientOutcome::Refused { reason } => {
-                Some((reason, format!("Session {destination}")))
-            }
-            _ => None,
-        };
-        if let Some((reason, lead)) = lead {
-            let who = naming.local(identity.as_deref(), destination);
-            row["reason"] = json!(session_led(reason, &lead, &who, destination));
-        }
-        naming.name(&mut row, identity.as_deref(), destination);
-        recipients.push(row);
+        let identity = runtime.identity_at(&report.destination);
+        recipients.push(recipient_row(report, &naming, identity.as_deref())?);
     }
     Ok(json!({
         "status": "sent",
@@ -1810,6 +1793,24 @@ async fn handle_broadcast(runtime: &MeshRuntime, args: &Value) -> Result<Value> 
         "retry_later": tally.retry_later,
         "note": PEER_TEXT_IS_DATA,
     }))
+}
+
+/// One recipient's row of a broadcast result: a reason that opens on the session is
+/// opened on its local `<user> / <session>` name and session hash instead, and the row
+/// carries the names.
+fn recipient_row(
+    report: &RecipientReport,
+    naming: &Naming,
+    identity: Option<&str>,
+) -> Result<Value> {
+    let destination = &report.destination;
+    let mut row = serde_json::to_value(report)?;
+    if let Some((reason, lead)) = report.outcome.session_lead(destination) {
+        let who = naming.local(identity, destination);
+        row["reason"] = json!(session_led(reason, &lead, &who, destination));
+    }
+    naming.name(&mut row, identity, destination);
+    Ok(row)
 }
 
 /// Everything the peer wrote into a message (`title`, `content`, `fields` and its text
@@ -2019,13 +2020,7 @@ async fn handle_request_access(slot: &MeshSlot, args: &Value) -> Result<Value> {
 /// The words an access failure opens on that stand for the session it was sent to, for
 /// the failures that name one.
 fn access_error_lead(err: &AccessError) -> Option<String> {
-    match err {
-        AccessError::Untrusted | AccessError::UnknownDestination { .. } => {
-            Some("The session".to_string())
-        }
-        AccessError::Throttled { destination } => Some(short(destination).to_string()),
-        _ => None,
-    }
+    err.session_lead(Surface::Tool)
 }
 
 /// What a propagation node holds for a session that had gone: a reply, which only the
@@ -2355,8 +2350,7 @@ fn fetch_error(err: &FileShareError, verb: FetchVerb) -> Value {
         "message": message,
     });
     if let FileShareError::Declined(d) = err {
-        result["next_action"] = json!(d.next_action());
-        result[PEER_SIDE_REMEDY] = json!(d.to_string());
+        peer_side_fields(&mut result, d);
     }
     result
 }
@@ -2395,8 +2389,7 @@ fn access_result(outcome: Result<AccessRequestOutcome, AccessError>) -> Value {
                 "message": err.to_string(),
             });
             if let AccessError::Declined(d) = &err {
-                result["next_action"] = json!(d.next_action());
-                result[PEER_SIDE_REMEDY] = json!(d.to_string());
+                peer_side_fields(&mut result, d);
             }
             return result;
         }
@@ -2470,7 +2463,7 @@ mod no_answer_tests {
 #[cfg(test)]
 mod naming_tests {
     use super::*;
-    use crate::mesh::message::{FirstContactMiss, RecipientReport};
+    use crate::mesh::message::{FirstContactMiss, RecipientOutcome};
     use crate::mesh::people::{People, PersonEntry, SessionNames};
     use crate::utils::untrusted_content::{short_begin_line, short_end_line};
     use std::collections::{BTreeMap, HashMap};
@@ -2837,31 +2830,14 @@ mod naming_tests {
         ]
     }
 
-    /// The rows `broadcast_rows` lists, built the way `handle_broadcast` builds each one,
-    /// serialise to the strings it pins.
+    /// `recipient_row` writes each row `broadcast_rows` lists as it pins it.
     #[test]
-    fn a_broadcast_row_serialises_in_full() {
+    fn recipient_row_writes_each_pinned_broadcast_row() {
         let mut entries = advertised("Bea", "review");
         entries.get_mut(&identity()).unwrap().alias = Some("Coworker A".to_string());
         let naming = naming(&entries);
-        let identity = Some(identity());
         for (report, expected) in broadcast_rows() {
-            let destination = &report.destination;
-            let mut row = serde_json::to_value(&report).unwrap();
-            let lead = match &report.outcome {
-                RecipientOutcome::Throttled { reason } => {
-                    Some((reason, short(destination).to_string()))
-                }
-                RecipientOutcome::Unreachable { reason } | RecipientOutcome::Refused { reason } => {
-                    Some((reason, format!("Session {destination}")))
-                }
-                _ => None,
-            };
-            if let Some((reason, lead)) = lead {
-                let who = naming.local(identity.as_deref(), destination);
-                row["reason"] = json!(session_led(reason, &lead, &who, destination));
-            }
-            naming.name(&mut row, identity.as_deref(), destination);
+            let row = recipient_row(&report, &naming, Some(&identity())).unwrap();
             assert_eq!(serde_json::to_string(&row).unwrap(), expected, "{report:?}");
         }
     }
