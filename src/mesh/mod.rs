@@ -6,6 +6,7 @@ mod bounded_fifo;
 pub(crate) mod brief;
 pub(crate) mod card;
 pub(crate) mod card_cadence;
+mod card_memory;
 pub(crate) mod card_refusals;
 #[cfg(test)]
 pub(crate) mod conformance;
@@ -13,7 +14,7 @@ pub(crate) mod decline;
 pub(crate) mod envoy;
 pub(crate) mod envoy_sessions;
 pub(crate) mod events;
-pub(crate) mod fetch;
+pub(crate) mod file_share;
 #[cfg(test)]
 mod fuzz;
 pub(crate) mod grants;
@@ -1793,7 +1794,7 @@ mod tests {
         use crate::mesh::access::AccessError;
         use crate::mesh::card::StatusError;
         use crate::mesh::decline::PeerDecline;
-        use crate::mesh::fetch::FileShareError;
+        use crate::mesh::file_share::FileShareError;
         use crate::mesh::message::SendError;
 
         let peer = "ab".repeat(16);

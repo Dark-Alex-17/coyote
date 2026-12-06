@@ -37914,7 +37914,7 @@ mod tests {
         #[serial]
         async fn fetch_and_request_complete_the_destination_a_name_stands_for() {
             use crate::mesh::card::build_card;
-            use crate::mesh::fetch::ListedFile;
+            use crate::mesh::file_share::ListedFile;
             use crate::mesh::trust::TrustOptions;
 
             let _guard = HelperConfigDirGuard::new();
@@ -37945,7 +37945,7 @@ mod tests {
                     SystemTime::now(),
                 );
             }
-            runtime.memory().remember_card(
+            runtime.card_memory().remember_card(
                 &trusted,
                 build_card(
                     None,
@@ -41344,7 +41344,7 @@ mod tests {
     mod mesh_request_completion {
         use super::*;
         #[cfg(unix)]
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         #[cfg(unix)]
         fn seed_listing(fixture: &MeshCompletionFixture, paths: &[&str]) {
@@ -42031,7 +42031,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_offers_trusted_heard_peers_then_the_last_listing() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch").await;
@@ -42170,7 +42170,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_describes_the_last_listing_by_size_and_age() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-listing").await;
@@ -42215,7 +42215,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_orders_references_grants_then_the_listing_once_each() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-order").await;
@@ -42281,7 +42281,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_omits_hostile_peer_paths_and_keeps_the_clean_ones() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-hostile").await;
@@ -42362,7 +42362,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_drops_the_claims_of_a_rotated_peer_identity_unwritten() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
         use crate::mesh::test_support::PeerSighting;
 
         let _guard = HelperConfigDirGuard::new();
@@ -42429,7 +42429,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_keeps_a_clean_twin_of_an_omitted_hostile_path() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-clean-twin").await;
@@ -42544,7 +42544,9 @@ mod tests {
         );
         assert_eq!(completion_description(&fresh, &second), second_untagged);
 
-        runtime.memory().remember_card(&trusted, card(&["fetch"]));
+        runtime
+            .card_memory()
+            .remember_card(&trusted, card(&["fetch"]));
         let capable = fixture.complete(&["files", "fetch", ""]);
         assert_eq!(
             completion_values(&capable),
@@ -42563,7 +42565,7 @@ mod tests {
         );
 
         runtime
-            .memory()
+            .card_memory()
             .remember_card(&trusted, card(&["list", "message"]));
         assert_eq!(
             fixture.complete(&["files", "fetch", ""]),

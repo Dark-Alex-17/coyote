@@ -97,9 +97,9 @@ mod tests {
     use crate::mesh::message::{MAX_PARTS, MAX_PARTS_BYTES};
     use crate::mesh::request::{MAX_FETCH_RESPONSE_BYTES, RefusalCode, RequestId, ResponseFrame};
     use crate::mesh::{
-        access, announce, card, envoy_sessions, fetch, grants, identity, knock, knocks, limits,
-        message, node, peers, pending, propagation, propagation_fetch, propagation_nodes, protocol,
-        request, shares, trust, wire_path,
+        access, announce, card, envoy_sessions, file_share, grants, identity, knock, knocks,
+        limits, message, node, peers, pending, propagation, propagation_fetch, propagation_nodes,
+        protocol, request, shares, trust, wire_path,
     };
     use crate::source_scan::{self, needles};
     use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
@@ -410,11 +410,14 @@ mod tests {
                 "DEFAULT_LIST_WALK_BOUND",
                 shares::DEFAULT_LIST_WALK_BOUND.to_string(),
             ),
-            ("CURSOR_MAX_BYTES", fetch::CURSOR_MAX_BYTES.to_string()),
-            ("LIST_PAGE_HEADROOM", fetch::LIST_PAGE_HEADROOM.to_string()),
+            ("CURSOR_MAX_BYTES", file_share::CURSOR_MAX_BYTES.to_string()),
+            (
+                "LIST_PAGE_HEADROOM",
+                file_share::LIST_PAGE_HEADROOM.to_string(),
+            ),
             (
                 "FILE_FETCH_REQUEST_TIMEOUT",
-                secs(fetch::FILE_FETCH_REQUEST_TIMEOUT),
+                secs(file_share::FILE_FETCH_REQUEST_TIMEOUT),
             ),
             (
                 "DEFAULT_FETCH_MAX_BYTES",
@@ -1009,7 +1012,7 @@ mod tests {
         ReplPrinter,
         Render,
         MeshAccess,
-        MeshFetch,
+        MeshFileShare,
         MeshKnock,
         MeshNode,
         MeshNotify,
@@ -1027,7 +1030,7 @@ mod tests {
                 Self::ReplPrinter => (REPL, "printer"),
                 Self::Render => (&["src"], "render"),
                 Self::MeshAccess => (MESH, "access"),
-                Self::MeshFetch => (MESH, "fetch"),
+                Self::MeshFileShare => (MESH, "file_share"),
                 Self::MeshKnock => (MESH, "knock"),
                 Self::MeshNode => (MESH, "node"),
                 Self::MeshNotify => (MESH, "notify"),
@@ -1576,7 +1579,7 @@ mod tests {
             (Module::ReplMesh, "request", Kind::Text),
             (Module::ReplMesh, "send_request", Kind::Text),
             (Module::MeshKnock, "notice", Kind::Text),
-            (Module::MeshFetch, "not_shared_sentence", Kind::Text),
+            (Module::MeshFileShare, "not_shared_sentence", Kind::Text),
             (Module::ReplMesh, "resolve_pending_id", Kind::Error),
             (Module::ReplMesh, "whole_id_refusal", Kind::Error),
             (Module::ReplMesh, "quoted_peer_side", Kind::Error),

@@ -15,7 +15,7 @@
 use crate::mesh::canonical_hash;
 use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent};
-use crate::mesh::fetch::{
+use crate::mesh::file_share::{
     FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;

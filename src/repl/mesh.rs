@@ -11,7 +11,7 @@ use crate::mesh::card::{
 };
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoySessions, RememberedOf};
 use crate::mesh::events::TrustHookObserver;
-use crate::mesh::fetch::{
+use crate::mesh::file_share::{
     FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, GONE_COPY_TAIL, NotSharedReason,
     SharesPage, grant_expires_at, not_shared_reason, not_shared_sentence, spent_attachment,
 };
@@ -12292,9 +12292,14 @@ const OTHER_LABEL: &str = "this node";
         for kept in [
             "request/error.rs",
             "decline.rs",
-            "fetch.rs",
+            "file_share/mod.rs",
+            "file_share/serve.rs",
+            "file_share/client.rs",
+            "file_share/memory.rs",
+            "file_share/wording.rs",
             "message.rs",
             "card.rs",
+            "card_memory.rs",
             "access.rs",
             "knock.rs",
             "idle.rs",
@@ -58436,7 +58441,7 @@ mod tests {
                         let now = SystemTime::now();
                         let memory = fx.started.runtime.memory();
 
-                        memory.remember_card(
+                        fx.started.runtime.card_memory().remember_card(
                             &dest,
                             build_card(None, None, None, None, None, &[], now),
                         );
@@ -58813,7 +58818,7 @@ mod tests {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
                     run_async(async {
-                        use crate::mesh::fetch::ListedFile;
+                        use crate::mesh::file_share::ListedFile;
                         use crate::mesh::test_support::PeerSighting;
 
                         let mut fx =
@@ -59016,7 +59021,7 @@ mod tests {
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
                     run_async(async {
-                        use crate::mesh::fetch::ListedFile;
+                        use crate::mesh::file_share::ListedFile;
 
                         let mut fx =
                             FetchFixture::new("repl-mesh-fetch-swept-row-claims", true).await;

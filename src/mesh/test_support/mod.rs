@@ -8,7 +8,7 @@ use super::access::{AccessOutcome, ValidAccess, access_reply, decode_access};
 #[cfg(unix)]
 use super::announce::AnnounceAppData;
 #[cfg(unix)]
-use super::fetch::versioned_reader;
+use super::file_share::versioned_reader;
 use super::hex_lower;
 use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
