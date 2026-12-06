@@ -15,7 +15,7 @@ use crate::mesh::announce::{
     ANNOUNCE_MAGIC, AnnounceAppData, MAX_DISPLAY_NAME_BYTES, is_control_or_invisible,
 };
 use crate::mesh::card::{STATUS_CARD_VERSION, StatusCard, StatusError};
-use crate::mesh::fetch::{
+use crate::mesh::file_share::{
     CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, read_fetch_reply,
 };
 use crate::mesh::knock::{KNOCK_TYPE, KnockMessage, decode_knock_message, intro_from_request_body};

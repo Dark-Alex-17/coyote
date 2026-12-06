@@ -498,7 +498,9 @@ pub(crate) mod network {
     use crate::mesh::envoy::{EnvoyJob, EnvoySink};
     use crate::mesh::envoy_sessions::{EnvoyRole, EnvoyTurn, RememberedOf};
     use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
-    use crate::mesh::fetch::{FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, ListedFile};
+    use crate::mesh::file_share::{
+        FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, ListedFile,
+    };
     use crate::mesh::identity::load_or_mint_identity;
     use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
     use crate::mesh::knock::{

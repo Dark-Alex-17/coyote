@@ -25,7 +25,7 @@ use crate::mesh::envoy_sessions::{
 use crate::mesh::events::{
     BriefUpdateSource, MeshEvent, MeshHookSink, MeshHooks, NodeFacts, Routed, TrustHookObserver,
 };
-use crate::mesh::fetch::{FetchHandler, FetchServing, ListHandler, PeerMemory, ShareSource};
+use crate::mesh::file_share::{FetchHandler, FetchServing, ListHandler, PeerMemory, ShareSource};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::identity::IdentityLock;
 use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
@@ -20773,7 +20773,7 @@ mod tests {
     mod reconnect_line_tests {
         use super::*;
         use crate::mesh::card::StatusError;
-        use crate::mesh::fetch::FileShareError;
+        use crate::mesh::file_share::FileShareError;
 
         /// A node configured not to announce still says its relay is back, that nothing
         /// was sent over it, and how to turn announcing on.

@@ -17,7 +17,7 @@ use crate::hooks::HookEvent;
 use crate::mesh::access::validate_access;
 use crate::mesh::card::{STATE_IDLE, STATUS_CARD_VERSION, StatusCard};
 use crate::mesh::events::{MeshHooks, RecordingHookSink, env_value};
-use crate::mesh::fetch::{
+use crate::mesh::file_share::{
     CURSOR_MAX_BYTES, FILE_FETCH_REQUEST_TIMEOUT, FetchHandler, FetchReply, FetchServing, Fetched,
     FileReader, FileShareError, LIST_PAGE_HEADROOM, ListHandler, ShareSource, SharesPage, field,
     read_fetch_reply, rule_of,

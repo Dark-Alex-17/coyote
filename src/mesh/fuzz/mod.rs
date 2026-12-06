@@ -710,7 +710,7 @@ fn fuzz_codec_corpus_share_and_access_seeds_reach_the_outcome_their_name_claims(
         ACCESS_MAX_PATHS, ACCESS_TYPE, AccessError, AccessMessage, decode_access,
         decode_access_message, read_access_reply,
     };
-    use super::fetch::{
+    use super::file_share::{
         CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, read_fetch_reply,
     };
     use super::message::PEER_WIRE_VERSION;

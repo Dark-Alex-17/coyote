@@ -46,7 +46,7 @@ use crate::mesh::card::{
 };
 use crate::mesh::decline::PeerDecline;
 use crate::mesh::envoy::fence_peer_text;
-use crate::mesh::fetch::{
+use crate::mesh::file_share::{
     FILE_FETCH_REQUEST_TIMEOUT, GONE_COPY_TAIL, LISTED_PATHS_PER_PEER, NotSharedReason,
     not_shared_sentence,
 };
@@ -13275,7 +13275,10 @@ mod mesh_docs {
                 "src/mesh/node.rs",
                 &["fn record_human_reply(", "fn announce_expired("][..],
             ),
-            ("src/mesh/fetch.rs", &["fn not_shared_sentence("][..]),
+            (
+                "src/mesh/file_share/mod.rs",
+                &["fn not_shared_sentence("][..],
+            ),
             (
                 "src/repl/mesh.rs",
                 &["fn render_pending(", "fn answer_footer("][..],

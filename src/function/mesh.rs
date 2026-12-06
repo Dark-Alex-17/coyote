@@ -9,7 +9,7 @@ use crate::mesh::card::{
     STATUS_MAX_CONCURRENCY, StatusCard, StatusError, state_label,
 };
 use crate::mesh::decline::DeclineKind;
-use crate::mesh::fetch::{
+use crate::mesh::file_share::{
     Fetched, FileShareError, GONE_COPY_TAIL, NotSharedReason, SharesPage, grant_expires_at,
     not_shared_reason, not_shared_tool_message, spent_attachment, spent_attachment_tool_message,
 };
@@ -5588,13 +5588,13 @@ mod tests {
         let peer = hex_lower(&[0xab; 16]);
         let page = SharesPage {
             entries: vec![
-                crate::mesh::fetch::SharedEntry {
+                crate::mesh::file_share::SharedEntry {
                     path: "docs/a.md".into(),
                     size: 12,
                     sha256: [0x11; 32],
                     mtime: 1_700_000_000.5,
                 },
-                crate::mesh::fetch::SharedEntry {
+                crate::mesh::file_share::SharedEntry {
                     path: "docs/b.md".into(),
                     size: 0,
                     sha256: [0x22; 32],
@@ -5627,7 +5627,7 @@ mod tests {
     #[test]
     fn a_page_cursor_is_passed_on_only_when_it_is_shaped_like_one() {
         let peer = hex_lower(&[0xab; 16]);
-        let entry = crate::mesh::fetch::SharedEntry {
+        let entry = crate::mesh::file_share::SharedEntry {
             path: "docs/a.md".into(),
             size: 1,
             sha256: [0x11; 32],
@@ -7233,7 +7233,7 @@ mod tests {
             let cursor = crate::mesh::shares::list_cursor(path);
             assert!(is_cursor_shaped(&cursor), "{path:?} -> {cursor:?}");
             let page = SharesPage {
-                entries: vec![crate::mesh::fetch::SharedEntry {
+                entries: vec![crate::mesh::file_share::SharedEntry {
                     path: "docs/a.md".into(),
                     size: 1,
                     sha256: [0x11; 32],
@@ -7455,7 +7455,7 @@ mod tests {
     mod with_a_node {
         use super::*;
         use crate::mesh::access::access_reply;
-        use crate::mesh::fetch::versioned_reader;
+        use crate::mesh::file_share::versioned_reader;
         use crate::mesh::test_support::{
             ACCESS_PATH, AdmittedRequest, Compatibility, FETCH_PATH, Handler, LIST_PATH,
             PeerSighting, PeerStub, RecordingIdleSink, RefusalCode, Reply, ScriptedAccess,

@@ -22,7 +22,7 @@ use super::access::{
 };
 use super::card::build_card;
 use super::events::{AccessDecision, MeshHooks};
-use super::fetch::{FetchHandler, FetchServing, ListHandler, ShareSource};
+use super::file_share::{FetchHandler, FetchServing, ListHandler, ShareSource};
 use super::grants::GrantStore;
 use super::knock::{KnockIntro, knock_message};
 use super::message::{

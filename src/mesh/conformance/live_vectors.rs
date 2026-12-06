@@ -457,7 +457,7 @@ mod loopback {
     use crate::mesh::access::{AccessDecisionReport, GrantKind};
     use crate::mesh::envoy::EnvoySink;
     use crate::mesh::events::{RecordedFire, RecordingHookSink, env_value};
-    use crate::mesh::fetch::{Fetched, FileShareError};
+    use crate::mesh::file_share::{Fetched, FileShareError};
     use crate::mesh::grants::GrantRecord;
     use crate::mesh::hex_lower;
     use crate::mesh::message::{
