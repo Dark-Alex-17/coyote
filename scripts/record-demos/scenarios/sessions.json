@@ -1,0 +1,19 @@
+{
+  "replies": [
+    {
+      "match": "What is a lexer",
+      "pace_ms": 15,
+      "text": "A lexer splits text into tokens: words, numbers and symbols."
+    },
+    {
+      "match": "What does a parser do",
+      "pace_ms": 15,
+      "text": "A parser takes the tokens and builds a tree from them."
+    },
+    {
+      "match": "Show a tiny example",
+      "pace_ms": 15,
+      "text": "`1 + 2` lexes to `1`, `+`, `2` and parses to `Add(1, 2)`."
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "config": "function_calling_support: false\n",
+  "replies": [
+    {
+      "match": "Run the tests",
+      "tool_calls": [
+        {
+          "name": "run_tests",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "match_tool": "test result",
+      "pace_ms": 20,
+      "text": "All **6 tests pass**."
+    }
+  ]
+}

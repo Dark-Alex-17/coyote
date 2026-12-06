@@ -1,0 +1,14 @@
+{
+  "replies": [
+    {
+      "match": "Good morning",
+      "pace_ms": 40,
+      "text": "Buenos días, espero que estés bien."
+    },
+    {
+      "match": "train station",
+      "pace_ms": 40,
+      "text": "Estoy buscando la estación de tren."
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "replies": [
+    {
+      "match": "in Spanish",
+      "pace_ms": 25,
+      "text": "The most common way to say \"thank you\" in Spanish is **gracias** (GRAH-see-ahs).\n\n* **Muchas gracias** means \"thank you very much\".\n* **Gracias, muy amable** is a warm thanks you might use in a shop."
+    },
+    {
+      "match": "in Japanese",
+      "pace_ms": 25,
+      "text": "In Japanese, \"thank you\" is **arigatou** (ah-ree-GAH-toh).\n\n* **Arigatou gozaimasu** is more polite."
+    }
+  ]
+}

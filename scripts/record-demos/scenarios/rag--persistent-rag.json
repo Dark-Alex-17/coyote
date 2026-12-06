@@ -1,0 +1,9 @@
+{
+  "replies": [
+    {
+      "match": "export",
+      "pace_ms": 25,
+      "text": "Run `notes export --format html` to write every note as a web page into `export/`, or `--format pdf` for a single PDF with a table of contents. Notes tagged `private` are skipped unless you add `--all`."
+    }
+  ]
+}

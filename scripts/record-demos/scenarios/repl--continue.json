@@ -1,0 +1,14 @@
+{
+  "replies": [
+    {
+      "match": "poem about curiosity",
+      "pace_ms": 40,
+      "text": "A world unfolds in vibrant hue,\nWith questions blooming, fresh and true.\nA ladybug's slow, painted flight,\nA dandelion"
+    },
+    {
+      "match": "poem about curiosity",
+      "pace_ms": 40,
+      "text": " drifting out of sight.\n\nEach stone is turned, each puddle tried,\nEach door is opened wide.\nThe world is big, the reasons high,\nSo small explorers keep asking why."
+    }
+  ]
+}

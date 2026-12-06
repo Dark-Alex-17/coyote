@@ -1,0 +1,19 @@
+{
+  "config": "auto_continue: true\nmax_auto_continues: 0\n",
+  "replies": [
+    {
+      "match": "Plan the release",
+      "tool_calls": [{"name": "todo__init", "arguments": {"goal": "Ship notes 0.2"}}]
+    },
+    {"tool_calls": [{"name": "todo__add", "arguments": {"task": "Write tests for parse"}}]},
+    {"tool_calls": [{"name": "todo__add", "arguments": {"task": "Align the table columns"}}]},
+    {"tool_calls": [{"name": "todo__add", "arguments": {"task": "Update the changelog"}}]},
+    {"tool_calls": [{"name": "todo__add", "arguments": {"task": "Tag and publish 0.2"}}]},
+    {"tool_calls": [{"name": "run_tests", "arguments": {}}]},
+    {"tool_calls": [{"name": "todo__done", "arguments": {"id": 1}}]},
+    {
+      "pace_ms": 20,
+      "text": "The plan has four steps. The tests already pass, so the first one is ticked off."
+    }
+  ]
+}

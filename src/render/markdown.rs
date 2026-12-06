@@ -8,10 +8,11 @@ use crossterm::terminal;
 use fancy_regex::{Captures, Regex};
 use std::collections::HashMap;
 use std::iter;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use syntect::highlighting::{Color as SyntectColor, FontStyle, Style, Theme, ThemeItem};
 use syntect::parsing::SyntaxSet;
 use syntect::{easy::HighlightLines, parsing::SyntaxReference};
+use unicode_width::UnicodeWidthChar;
 
 /// Comes from <https://github.com/sharkdp/bat/raw/5e77ca37e89c873e4490b42ff556370dc5c6ba4f/assets/syntaxes.bin>
 const SYNTAXES: &[u8] = include_bytes!("../../assets/syntaxes.bin");
@@ -23,12 +24,15 @@ static LANG_MAPS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
     m
 });
 
-static HEADING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(#{1,6}) +.+").unwrap());
+pub(crate) static HEADING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(#{1,6}) +.+").unwrap());
 static BLOCKQUOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*>").unwrap());
 static TASK_ITEM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[-*+] \[([ xX])\] +.+").unwrap());
-static BULLET_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[-*+] +.+").unwrap());
-static NUMBERED_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\d+\. +.+").unwrap());
+pub(crate) static BULLET_ITEM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[-*+] +.+").unwrap());
+pub(crate) static NUMBERED_ITEM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+\. +.+").unwrap());
 static HRULE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(-{3,}|_{3,}|\*{3,})\s*$").unwrap());
 static TABLE_SEPARATOR_RE: LazyLock<Regex> =
@@ -39,17 +43,19 @@ static TABLE_CELL_TOKEN_RE: LazyLock<Regex> =
 static OL_START_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bstart\s*=\s*["']?(\d+)"#).unwrap());
 
-static INLINE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
-static IMAGE_RE: LazyLock<Regex> =
+pub(crate) static INLINE_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
+pub(crate) static IMAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").unwrap());
-static LINK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
-static BOLD_AST_RE: LazyLock<Regex> =
+pub(crate) static LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
+pub(crate) static BOLD_AST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\*((?:[^*\n]|\*(?!\*))+?)\*\*").unwrap());
-static BOLD_US_RE: LazyLock<Regex> =
+pub(crate) static BOLD_US_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"__((?:[^_\n]|_(?!_))+?)__").unwrap());
-static ITALIC_AST_RE: LazyLock<Regex> =
+pub(crate) static ITALIC_AST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?<![*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)").unwrap());
-static ITALIC_US_RE: LazyLock<Regex> =
+pub(crate) static ITALIC_US_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?<![_\w])_(?!\s)([^_\n]+?)(?<!\s)_(?!_)").unwrap());
 static STRIKETHROUGH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"~~([^~\n]+)~~").unwrap());
 static CODE_PLACEHOLDER_RE: LazyLock<Regex> =
@@ -286,12 +292,25 @@ fn render_markdown_line(
     styles: &MarkdownStyles,
     wrap_width: Option<u16>,
 ) -> String {
+    render_marked_markdown_line(line, kind, styles, wrap_width, false)
+}
+
+/// `render_markdown_line`, with each row a list item or a quote wraps
+/// onto led by a soft-break mark when `soft_breaks` is set.
+fn render_marked_markdown_line(
+    line: &str,
+    kind: LineKind,
+    styles: &MarkdownStyles,
+    wrap_width: Option<u16>,
+    soft_breaks: bool,
+) -> String {
+    let wrap = wrap_width.map(|width| (width, soft_breaks));
     match kind {
         LineKind::Heading(level) => render_heading(line, level, styles),
-        LineKind::Blockquote => render_blockquote(line, styles, wrap_width),
-        LineKind::BulletItem => render_bullet(line, styles, wrap_width),
-        LineKind::NumberedItem => render_numbered(line, styles, wrap_width),
-        LineKind::TaskItem(checked) => render_task(line, checked, styles, wrap_width),
+        LineKind::Blockquote => render_blockquote(line, styles, wrap),
+        LineKind::BulletItem => render_bullet(line, styles, wrap),
+        LineKind::NumberedItem => render_numbered(line, styles, wrap),
+        LineKind::TaskItem(checked) => render_task(line, checked, styles, wrap),
         LineKind::HorizontalRule => render_hrule(styles),
         LineKind::TableRow | LineKind::TableSeparator => apply_inline(line, styles),
         LineKind::Paragraph => apply_inline(line, styles),
@@ -308,13 +327,67 @@ fn kind_pre_wraps(kind: LineKind) -> bool {
     )
 }
 
-fn wrap_styled_content(styled: &str, effective_width: usize) -> Vec<String> {
+/// Leads a row a wrap continued, when the renderer is asked to mark soft
+/// breaks: the first where the wrap took out a space, the second where it
+/// broke inside a word. Both are Unicode noncharacters, which text meant
+/// for display never holds (private-use code points do: icon fonts draw
+/// them), and the TUI strips them from its input before rendering.
+pub(crate) const SOFT_BREAK_SPACE: char = '\u{FDD0}';
+pub(crate) const SOFT_BREAK_WORD: char = '\u{FDD1}';
+
+/// Whether textwrap took out whitespace before `piece`, a row it cut from
+/// `source`. `cursor` is where the previous row ended in `source`, so it
+/// must see every row in order, the first included. A row textwrap copied
+/// rather than borrowed is looked up from the cursor; one found nowhere
+/// (a row it indented) counts as a break at whitespace.
+pub(crate) fn broke_at_space(source: &str, piece: &str, cursor: &mut usize) -> bool {
+    let borrowed = (piece.as_ptr() as usize)
+        .checked_sub(source.as_ptr() as usize)
+        .filter(|&offset| {
+            offset >= *cursor
+                && offset + piece.len() <= source.len()
+                && source.is_char_boundary(offset)
+        });
+    let offset = borrowed.or_else(|| {
+        let at = source.get(*cursor..)?.find(piece)?;
+        Some(*cursor + at)
+    });
+    let Some(offset) = offset else {
+        return true;
+    };
+    *cursor = offset + piece.len();
+    source[..offset].ends_with(char::is_whitespace)
+}
+
+fn soft_break_mark(broke_at_space: bool) -> char {
+    if broke_at_space {
+        SOFT_BREAK_SPACE
+    } else {
+        SOFT_BREAK_WORD
+    }
+}
+
+fn wrap_styled_content(styled: &str, effective_width: usize, soft_breaks: bool) -> Vec<String> {
     let effective_width = effective_width.max(1);
-    let wrapped: Vec<String> = textwrap::wrap(styled, effective_width)
-        .into_iter()
-        .map(|c| c.into_owned())
+    let pieces = textwrap::wrap(styled, effective_width);
+    let mut cursor = 0;
+    let marks: Vec<Option<char>> = pieces
+        .iter()
+        .enumerate()
+        .map(|(i, piece)| {
+            let space = broke_at_space(styled, piece, &mut cursor);
+            (soft_breaks && i > 0).then(|| soft_break_mark(space))
+        })
         .collect();
-    reflow_ansi_state(wrapped)
+    let wrapped = reflow_ansi_state(pieces.into_iter().map(|c| c.into_owned()).collect());
+    wrapped
+        .into_iter()
+        .zip(marks)
+        .map(|(line, mark)| match mark {
+            Some(mark) => format!("{mark}{line}"),
+            None => line,
+        })
+        .collect()
 }
 
 fn apply_base_style(styled: &str, fg: Color, bold: bool) -> String {
@@ -494,21 +567,21 @@ fn render_heading(line: &str, level: u8, styles: &MarkdownStyles) -> String {
     format!("{indent}{}", apply_base_style(&body, color, true))
 }
 
-fn render_blockquote(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16>) -> String {
+fn render_blockquote(line: &str, styles: &MarkdownStyles, wrap: Option<(u16, bool)>) -> String {
     let (indent, rest) = split_indent(line);
     let content = rest.trim_start_matches('>').trim_start();
     let prefix = "│ ".with(styles.blockquote).to_string();
 
     let styled = apply_base_style(&apply_inline(content, styles), styles.blockquote, false);
 
-    let Some(wrap_width) = wrap_width else {
+    let Some((wrap_width, soft_breaks)) = wrap else {
         return format!("{indent}{prefix}{styled}");
     };
 
     let prefix_width = 2;
     let leading_width = indent.chars().count();
     let effective_width = (wrap_width as usize).saturating_sub(leading_width + prefix_width);
-    let wrapped = wrap_styled_content(&styled, effective_width);
+    let wrapped = wrap_styled_content(&styled, effective_width, soft_breaks);
     if wrapped.is_empty() {
         return format!("{indent}{prefix}");
     }
@@ -524,12 +597,12 @@ fn render_blockquote(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16
     out
 }
 
-fn render_bullet(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16>) -> String {
+fn render_bullet(line: &str, styles: &MarkdownStyles, wrap: Option<(u16, bool)>) -> String {
     let (indent, rest) = split_indent(line);
     let content = rest.get(2..).unwrap_or("");
     let bullet = "•".with(styles.list_bullet).to_string();
 
-    let Some(wrap_width) = wrap_width else {
+    let Some((wrap_width, soft_breaks)) = wrap else {
         return format!("{indent}{bullet} {}", apply_inline(content, styles));
     };
 
@@ -537,7 +610,7 @@ fn render_bullet(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16>) -
     let leading_width = indent.chars().count();
     let effective_width = (wrap_width as usize).saturating_sub(leading_width + prefix_width);
     let styled = apply_inline(content, styles);
-    let wrapped = wrap_styled_content(&styled, effective_width);
+    let wrapped = wrap_styled_content(&styled, effective_width, soft_breaks);
     if wrapped.is_empty() {
         return format!("{indent}{bullet} ");
     }
@@ -558,7 +631,7 @@ fn render_bullet(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16>) -
     out
 }
 
-fn render_numbered(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16>) -> String {
+fn render_numbered(line: &str, styles: &MarkdownStyles, wrap: Option<(u16, bool)>) -> String {
     let (indent, rest) = split_indent(line);
     let Some(dot_pos) = rest.find('.') else {
         return format!("{indent}{}", apply_inline(rest, styles));
@@ -567,7 +640,7 @@ fn render_numbered(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16>)
     let after = rest[dot_pos + 1..].trim_start();
     let styled_dot = ".".with(styles.list_bullet).to_string();
 
-    let Some(wrap_width) = wrap_width else {
+    let Some((wrap_width, soft_breaks)) = wrap else {
         return format!(
             "{indent}{number}{styled_dot} {}",
             apply_inline(after, styles)
@@ -578,7 +651,7 @@ fn render_numbered(line: &str, styles: &MarkdownStyles, wrap_width: Option<u16>)
     let leading_width = indent.chars().count();
     let effective_width = (wrap_width as usize).saturating_sub(leading_width + prefix_width);
     let styled = apply_inline(after, styles);
-    let wrapped = wrap_styled_content(&styled, effective_width);
+    let wrapped = wrap_styled_content(&styled, effective_width, soft_breaks);
     if wrapped.is_empty() {
         return format!("{indent}{number}{styled_dot} ");
     }
@@ -603,7 +676,7 @@ fn render_task(
     line: &str,
     checked: bool,
     styles: &MarkdownStyles,
-    wrap_width: Option<u16>,
+    wrap: Option<(u16, bool)>,
 ) -> String {
     let (indent, rest) = split_indent(line);
     let after_bullet = rest.get(2..).unwrap_or("");
@@ -611,7 +684,7 @@ fn render_task(
     let glyph = if checked { "[✓]" } else { "[ ]" };
     let styled_brackets = glyph.with(styles.list_bullet).to_string();
 
-    let Some(wrap_width) = wrap_width else {
+    let Some((wrap_width, soft_breaks)) = wrap else {
         return format!(
             "{indent}{styled_brackets} {}",
             apply_inline(after_brackets, styles)
@@ -622,7 +695,7 @@ fn render_task(
     let leading_width = indent.chars().count();
     let effective_width = (wrap_width as usize).saturating_sub(leading_width + prefix_width);
     let styled = apply_inline(after_brackets, styles);
-    let wrapped = wrap_styled_content(&styled, effective_width);
+    let wrapped = wrap_styled_content(&styled, effective_width, soft_breaks);
     if wrapped.is_empty() {
         return format!("{indent}{styled_brackets} ");
     }
@@ -759,21 +832,37 @@ enum TableAction {
 
 pub struct MarkdownRender {
     options: RenderOptions,
-    syntax_set: SyntaxSet,
+    syntax_set: Arc<SyntaxSet>,
     code_color: Option<Color>,
     md_syntax: SyntaxReference,
     code_syntax: Option<SyntaxReference>,
     prev_line_type: LineType,
     wrap_width: Option<u16>,
+    soft_breaks: bool,
     styles: MarkdownStyles,
     table_state: Option<TableState>,
 }
 
 impl MarkdownRender {
     pub fn init(options: RenderOptions) -> Result<Self> {
-        let syntax_set: SyntaxSet =
-            decode_bin(SYNTAXES).with_context(|| "MarkdownRender: invalid syntaxes binary")?;
+        Self::with_syntax_set(options, Self::syntax_set()?)
+    }
 
+    /// The bundled syntaxes, decoded on first use and shared by every
+    /// renderer in the process.
+    pub fn syntax_set() -> Result<Arc<SyntaxSet>> {
+        static SYNTAX_SET: LazyLock<Result<Arc<SyntaxSet>, String>> = LazyLock::new(|| {
+            decode_bin(SYNTAXES)
+                .map(Arc::new)
+                .map_err(|err| format!("{err:#}"))
+        });
+        SYNTAX_SET
+            .clone()
+            .map_err(|err| anyhow!(err))
+            .context("MarkdownRender: invalid syntaxes binary")
+    }
+
+    pub fn with_syntax_set(options: RenderOptions, syntax_set: Arc<SyntaxSet>) -> Result<Self> {
         let code_color = options
             .theme
             .as_ref()
@@ -804,10 +893,60 @@ impl MarkdownRender {
             code_syntax: None,
             prev_line_type: line_type,
             wrap_width,
+            soft_breaks: false,
             styles,
             table_state: None,
             options,
         })
+    }
+
+    /// Overrides the width `init` derived from the terminal; `None` turns
+    /// wrapping off. Tables and lists are laid out to this width too.
+    pub fn set_wrap_width(&mut self, width: Option<u16>) {
+        self.wrap_width = width;
+    }
+
+    /// Leads every row a wrap continues with [`SOFT_BREAK_SPACE`] or
+    /// [`SOFT_BREAK_WORD`], so a reader of the output can join the rows
+    /// back into their source line. Tables are not marked.
+    pub(crate) fn mark_soft_breaks(&mut self) {
+        self.soft_breaks = true;
+    }
+
+    /// The theme's heading colour, `Reset` when no theme is loaded.
+    pub(crate) fn heading_color(&self) -> Color {
+        self.styles.heading.0
+    }
+
+    /// The theme's inline code colour, `Reset` when no theme is loaded.
+    pub(crate) fn inline_code_color(&self) -> Color {
+        self.styles.inline_code_fg
+    }
+
+    /// The theme's bold colour, `Reset` when no theme is loaded.
+    pub(crate) fn bold_color(&self) -> Color {
+        self.styles.bold
+    }
+
+    /// The theme's italic colour, `Reset` when no theme is loaded.
+    pub(crate) fn italic_color(&self) -> Color {
+        self.styles.italic
+    }
+
+    /// The theme's list bullet colour, `Reset` when no theme is loaded.
+    pub(crate) fn list_bullet_color(&self) -> Color {
+        self.styles.list_bullet
+    }
+
+    /// The theme's link text colour, `Reset` when no theme is loaded.
+    pub(crate) fn link_color(&self) -> Color {
+        self.styles.link_text
+    }
+
+    /// An RGB colour as this terminal can show it: unchanged under
+    /// truecolor, the nearest 256-colour palette entry otherwise.
+    pub(crate) fn rgb_color(&self, r: u8, g: u8, b: u8) -> Color {
+        convert_color(SyntectColor { r, g, b, a: 0xff }, self.options.truecolor)
     }
 
     pub fn render(&mut self, text: &str) -> String {
@@ -945,7 +1084,13 @@ impl MarkdownRender {
     }
 
     fn render_rich_markdown_line(&self, line: &str, kind: LineKind) -> String {
-        let styled = render_markdown_line(line, kind, &self.styles, self.wrap_width);
+        let styled = render_marked_markdown_line(
+            line,
+            kind,
+            &self.styles,
+            self.wrap_width,
+            self.soft_breaks,
+        );
         if kind_pre_wraps(kind) {
             styled
         } else {
@@ -1074,9 +1219,16 @@ impl MarkdownRender {
     fn wrap_line(&self, line: String, is_code: bool) -> String {
         if let Some(width) = self.wrap_width {
             if is_code && !self.options.wrap_code {
-                return line;
+                // A terminal soft-wraps a long code line by itself, but the
+                // TUI, which asks for marked soft breaks, would clip it, so
+                // it gets the terminal's break by column.
+                return if self.soft_breaks {
+                    break_at_columns(&line, width as usize)
+                } else {
+                    line
+                };
             }
-            wrap(&line, width as usize)
+            wrap(&line, width as usize, self.soft_breaks)
         } else {
             line
         }
@@ -1093,12 +1245,102 @@ impl MarkdownRender {
     }
 }
 
-fn wrap(text: &str, width: usize) -> String {
+fn wrap(text: &str, width: usize, soft_breaks: bool) -> String {
     let indent: usize = text.chars().take_while(|c| *c == ' ').count();
+    let body = &text[indent..];
     let wrap_options = textwrap::Options::new(width)
         .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit)
         .initial_indent(&text[0..indent]);
-    textwrap::wrap(&text[indent..], wrap_options).join("\n")
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (i, piece) in textwrap::wrap(body, wrap_options).iter().enumerate() {
+        // The first row carries the indent, which `body` does not: it is
+        // looked up without it so the cursor moves past that row.
+        let found = if i == 0 {
+            piece.strip_prefix(&text[..indent]).unwrap_or(piece)
+        } else {
+            piece
+        };
+        let space = broke_at_space(body, found, &mut cursor);
+        if i > 0 {
+            out.push('\n');
+            if soft_breaks {
+                out.push(soft_break_mark(space));
+            }
+        }
+        out.push_str(piece);
+    }
+    out
+}
+
+/// Byte length of the escape sequence at the start of `text`: a CSI up to
+/// its final byte, or an OSC up to BEL or ST. Anything else counts as the
+/// ESC alone.
+fn escape_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    match bytes.get(1) {
+        Some(b'[') => bytes[2..]
+            .iter()
+            .position(|b| (0x40..=0x7e).contains(b))
+            .map_or(bytes.len(), |at| at + 3),
+        Some(b']') => {
+            let mut i = 2;
+            while i < bytes.len() {
+                match bytes[i] {
+                    0x07 => return i + 1,
+                    0x1b if bytes.get(i + 1) == Some(&b'\\') => return i + 2,
+                    _ => i += 1,
+                }
+            }
+            bytes.len()
+        }
+        _ => 1,
+    }
+}
+
+/// Breaks `text` into rows of at most `width` columns, wherever the column
+/// runs out, the way a terminal soft-wraps. Escape sequences take no
+/// column and are never split; one between two characters goes with the
+/// character after it. Each row reopens the SGR state the row before left
+/// open, and each row after the first is led by [`SOFT_BREAK_WORD`].
+fn break_at_columns(text: &str, width: usize) -> String {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut pending = String::new();
+    let mut used = 0;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '\x1b' {
+            let len = escape_len(rest);
+            pending.push_str(&rest[..len]);
+            rest = &rest[len..];
+            continue;
+        }
+        let columns = c.width().unwrap_or(0);
+        if used + columns > width && used > 0 {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push_str(&std::mem::take(&mut pending));
+        row.push(c);
+        used += columns;
+        rest = &rest[c.len_utf8()..];
+    }
+    row.push_str(&pending);
+    rows.push(row);
+    if rows.len() == 1 {
+        return rows.swap_remove(0);
+    }
+    let mut out = String::with_capacity(text.len() + rows.len() * 8);
+    for (i, row) in reflow_ansi_state(rows).into_iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+            out.push(SOFT_BREAK_WORD);
+        }
+        out.push_str(&row);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1361,6 +1603,77 @@ impl MarkdownStyles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An indented line marks each wrap where it really broke: at the
+    /// spaces between words, and inside a word too long for the row.
+    #[test]
+    fn an_indented_line_marks_its_soft_breaks_where_it_broke() {
+        let wrapped = wrap("  ab ab cd", 5, true);
+        let rows: Vec<&str> = wrapped.split('\n').collect();
+        assert_eq!(rows[0], "  ab", "{wrapped:?}");
+        for row in &rows[1..] {
+            assert!(row.starts_with(SOFT_BREAK_SPACE), "{row:?} in {wrapped:?}");
+        }
+        let wrapped = wrap("  abcdefgh", 5, true);
+        let rows: Vec<&str> = wrapped.split('\n').collect();
+        assert!(
+            rows[1..].iter().all(|row| row.starts_with(SOFT_BREAK_WORD)),
+            "{wrapped:?}"
+        );
+    }
+
+    /// A line is broken wherever the column runs out, each row after the
+    /// first marked as a break inside a word; one that fits is unchanged.
+    #[test]
+    fn breaking_at_columns_cuts_where_the_width_runs_out() {
+        let w = SOFT_BREAK_WORD;
+        assert_eq!(
+            break_at_columns("abcdefgh", 3),
+            format!("abc\n{w}def\n{w}gh")
+        );
+        assert_eq!(break_at_columns("abc", 3), "abc");
+        assert_eq!(
+            break_at_columns("\u{65e5}\u{672c}\u{8a9e}", 4),
+            format!("\u{65e5}\u{672c}\n{w}\u{8a9e}")
+        );
+        assert_eq!(break_at_columns("ab", 0), format!("a\n{w}b"));
+    }
+
+    /// Escapes take no column and are never split: a colour open at a
+    /// break is closed on its row and reopened on the next, and a
+    /// hyperlink's OSC sequences come through whole.
+    #[test]
+    fn breaking_at_columns_keeps_escape_sequences_whole() {
+        let w = SOFT_BREAK_WORD;
+        assert_eq!(
+            break_at_columns("\x1b[31mabcd\x1b[39mef", 3),
+            format!("\x1b[31mabc\x1b[0m\n{w}\x1b[31md\x1b[39mef")
+        );
+        assert_eq!(
+            break_at_columns("\x1b]8;;http://x\x1b\\abcd\x1b]8;;\x1b\\", 2),
+            format!("\x1b]8;;http://x\x1b\\ab\n{w}cd\x1b]8;;\x1b\\")
+        );
+    }
+
+    /// With `wrap_code` off a long code line is broken by column only when
+    /// soft breaks are marked; otherwise it is left for the terminal.
+    #[test]
+    fn a_long_code_line_breaks_by_column_only_when_soft_breaks_are_marked() {
+        let source = format!("```\n{}\n```", "x".repeat(25));
+        let mut render = MarkdownRender::init(RenderOptions::default()).unwrap();
+        render.set_wrap_width(Some(10));
+        let output = render.render(&source);
+        assert!(output.contains(&"x".repeat(25)), "{output:?}");
+        let mut render = MarkdownRender::init(RenderOptions::default()).unwrap();
+        render.set_wrap_width(Some(10));
+        render.mark_soft_breaks();
+        let w = SOFT_BREAK_WORD;
+        let x = "x".repeat(10);
+        assert_eq!(
+            render.render(&source),
+            format!("```\n{x}\n{w}{x}\n{w}xxxxx\n```")
+        );
+    }
 
     const TEXT: &str = r#"
 To unzip a file in Rust, you can use the `zip` crate. Here's an example code that shows how to unzip a file:
@@ -3133,5 +3446,27 @@ std::error::Error>> {
         assert_eq!(styles.strikethrough, rgb(0xff, 0x00, 0x00));
         assert_eq!(styles.hrule, rgb(0x88, 0x88, 0x88));
         assert_eq!(styles.table_border, rgb(0x77, 0x77, 0x77));
+    }
+
+    #[test]
+    fn broke_at_space_finds_an_owned_row_from_the_cursor() {
+        let source = "abc def abcdef";
+        let pieces: Vec<String> = ["abc", "def", "abc", "def"].map(String::from).into();
+        let mut cursor = 0;
+        let found: Vec<bool> = pieces
+            .iter()
+            .map(|piece| broke_at_space(source, piece, &mut cursor))
+            .collect();
+        assert_eq!(found, [false, true, true, false]);
+        assert_eq!(cursor, source.len());
+    }
+
+    #[test]
+    fn broke_at_space_reads_a_borrowed_row_by_its_offset() {
+        let source = "zzzz zzzz";
+        let mut cursor = 0;
+        assert!(!broke_at_space(source, &source[..2], &mut cursor));
+        assert!(!broke_at_space(source, &source[2..4], &mut cursor));
+        assert!(broke_at_space(source, &source[5..], &mut cursor));
     }
 }

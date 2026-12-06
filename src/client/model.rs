@@ -1,8 +1,9 @@
 use super::{
     ApiPatch, MessageContentToolCalls, RequestPatch,
     catalog::{ALL_QUIRKS, apply_rules, quirks_for},
-    list_all_models, list_client_names,
+    client_provider, list_all_models, list_client_names,
     message::{Message, MessageContent, MessageContentPart},
+    vertexai::ModelCategory,
 };
 
 use crate::config::AppConfig;
@@ -14,6 +15,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt::Display;
+use std::str::FromStr;
 
 const PER_MESSAGES_TOKENS: usize = 5;
 const BASIS_TOKENS: usize = 2;
@@ -21,6 +23,7 @@ const BASIS_TOKENS: usize = 2;
 #[derive(Debug, Clone)]
 pub struct Model {
     client_name: String,
+    provider: String,
     data: ModelData,
 }
 
@@ -34,18 +37,36 @@ impl Model {
     pub fn new(client_name: &str, name: &str) -> Self {
         Self {
             client_name: client_name.into(),
+            provider: client_name.into(),
             data: ModelData::new(name),
         }
     }
 
+    #[cfg(test)]
     pub fn from_config(client_name: &str, models: &[ModelData]) -> Vec<Self> {
+        Self::from_provider_config(client_name, client_name, models)
+    }
+
+    pub fn from_provider_config(
+        client_name: &str,
+        provider: &str,
+        models: &[ModelData],
+    ) -> Vec<Self> {
         models
             .iter()
             .map(|v| Model {
                 client_name: client_name.to_string(),
+                provider: provider.to_string(),
                 data: v.clone(),
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refusing_user_after_tool(client_name: &str, name: &str) -> Self {
+        let mut model = Self::new(client_name, name);
+        model.data.no_user_after_tool = true;
+        model
     }
 
     pub fn retrieve_model(
@@ -83,6 +104,9 @@ impl Model {
                     && model_type.can_create_from_name()
                 {
                     let mut new_model = Self::new(client_name, model_name);
+                    if let Some(provider) = client_provider(config, client_name) {
+                        new_model.provider = provider.to_string();
+                    }
                     new_model.data.model_type = model_type.to_string();
                     if let Some(quirks) = quirks_for(&ALL_QUIRKS, client_name) {
                         apply_rules(quirks, &mut new_model.data);
@@ -112,6 +136,12 @@ impl Model {
 
     pub fn client_name(&self) -> &str {
         &self.client_name
+    }
+
+    /// The provider the catalog resolved this model's client to; unlike the
+    /// client name, renaming the client does not change it.
+    pub fn provider(&self) -> &str {
+        &self.provider
     }
 
     pub fn name(&self) -> &str {
@@ -230,6 +260,34 @@ impl Model {
 
     pub fn no_system_message(&self) -> bool {
         self.data.no_system_message
+    }
+
+    /// Whether the API accepts a user message (or text block) right after tool results.
+    /// The rule covers any user content there, images included: a refusing
+    /// model gets the mid-turn text only as the copy in the tool output, and
+    /// on the chat-completions and Gemini paths, which carry images in that
+    /// trailing user message, it loses the images attached to tool results
+    /// and gets a note in their place. Only hosts that proxy Mistral's API
+    /// refuse (the mistral provider, OpenRouter's `mistralai/` names, the models
+    /// Vertex AI routes to Mistral, `mistral.` models on Bedrock, region-prefixed
+    /// inference profiles included), plus models flagged `no_user_after_tool`;
+    /// Mistral weights behind any other host, `mistralai/` names included, are
+    /// accepted. The match is on the provider, so a renamed client keeps it.
+    pub fn accepts_user_after_tool(&self) -> bool {
+        if self.data.no_user_after_tool {
+            return false;
+        }
+        let real_name = self.real_name();
+        let name = real_name.to_ascii_lowercase();
+        // The Mistral API rejects a user turn after a tool turn whatever model
+        // it serves, so every model on the mistral provider refuses.
+        match self.provider() {
+            "mistral" => false,
+            "openrouter" => !name.starts_with("mistralai/"),
+            "vertexai" => ModelCategory::from_str(real_name).ok() != Some(ModelCategory::Mistral),
+            "bedrock" => !name.contains("mistral."),
+            _ => true,
+        }
     }
 
     pub fn system_prompt_prefix(&self) -> Option<&str> {
@@ -375,6 +433,8 @@ pub struct ModelData {
     pub(crate) no_stream: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_system_message: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_user_after_tool: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) system_prompt_prefix: Option<String>,
 
@@ -407,18 +467,49 @@ pub struct ProviderModels {
 
 pub fn tool_result_tokens(result: &ToolResult) -> usize {
     // Attachments are sent as image blocks, not text, so each is charged a
-    // flat image estimate instead of the length of its base64.
+    // flat image estimate instead of the length of its base64. The user's
+    // mid-turn text rides in the output's notification copy and, for most
+    // models, again in the user turn after the round, so it is charged once
+    // more on top of the output.
     let without_attachments = ToolResult {
         call: result.call.clone(),
         output: result.output.clone(),
         text: result.text.clone(),
         thinking: result.thinking.clone(),
         attachments: vec![],
+        user_messages: vec![],
+        user_images: vec![],
+        user_message_images: vec![],
     };
     let text_tokens = serde_json::to_string(&without_attachments)
         .map(|v| estimate_token_length(&v))
         .unwrap_or_default();
-    text_tokens + IMAGE_TOKEN_ESTIMATE * result.attachments.len()
+    let user_turn_tokens = result
+        .user_turn_text()
+        .map_or(0, |text| estimate_token_length(&text));
+    text_tokens + user_turn_tokens + IMAGE_TOKEN_ESTIMATE * result.attachments.len()
+}
+
+/// Logs the trailing user message a serializer leaves out because `model`
+/// refuses user content after tool results.
+pub fn log_dropped_user_turn(model: &Model, tool_results: &[ToolResult]) {
+    let images: usize = tool_results.iter().map(|r| r.attachments.len()).sum();
+    let user_text = tool_results.iter().any(|r| !r.user_messages.is_empty());
+    if images > 0 || user_text {
+        debug!(
+            "dropping trailing user message for '{}': {images} image(s), user text: {user_text}",
+            model.id()
+        );
+    }
+}
+
+/// What a serializer appends to a tool result whose images it leaves out
+/// along with the trailing user message, so the model knows they existed.
+pub fn dropped_images_note(result: &ToolResult) -> Option<String> {
+    let images = result.attachments.len();
+    (images > 0).then(|| {
+        format!("[{images} image(s) from this tool result could not be sent to this model.]")
+    })
 }
 
 fn default_model_type() -> String {
@@ -557,6 +648,132 @@ reasoning_levels: [none, low, medium, high]
         let data: ModelData = serde_yaml::from_str(yaml).unwrap();
 
         assert_eq!(data.default_reasoning_effort.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn only_hosts_proxying_the_mistral_api_refuse_a_user_turn_after_tool_results() {
+        for (client, name, accepts) in [
+            ("mistral", "deepseek-v3", false),
+            ("mistral", "mistral-large-latest", false),
+            ("openrouter", "mistralai/devstral-small", false),
+            ("openrouter", "MistralAI/Mistral-Large", false),
+            ("openai-compatible", "MistralAI/Mistral-Large", true),
+            (
+                "deepinfra",
+                "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+                true,
+            ),
+            ("vertexai", "mistral-large", false),
+            ("vertexai", "codestral-2501", false),
+            ("vertexai", "gemini-2.5-pro", true),
+            ("bedrock", "mistral.mistral-large-2407-v1:0", false),
+            ("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0", true),
+            ("bedrock", "us.mistral.pixtral-large-2502-v1:0", false),
+            (
+                "bedrock",
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                true,
+            ),
+            ("openai-compatible", "pixtral-12b", true),
+            ("openai", "mistral-large-latest", true),
+            ("ollama", "devstral", true),
+            ("deepseek", "deepseek-v3", true),
+            ("openai", "gpt-4o", true),
+        ] {
+            assert_eq!(
+                Model::new(client, name).accepts_user_after_tool(),
+                accepts,
+                "{client}:{name}"
+            );
+        }
+
+        assert!(!Model::refusing_user_after_tool("openai", "gpt-4o").accepts_user_after_tool());
+    }
+
+    fn listed_model(yaml: &str) -> Model {
+        let models = match serde_yaml::from_str::<ClientConfig>(yaml).unwrap() {
+            ClientConfig::VertexAIConfig(c) => crate::client::VertexAIClient::list_models(&c),
+            ClientConfig::BedrockConfig(c) => crate::client::BedrockClient::list_models(&c),
+            ClientConfig::OpenAICompatibleConfig(c) => {
+                crate::client::OpenAICompatibleClient::list_models(&c)
+            }
+            other => panic!("unexpected client config: {other:?}"),
+        };
+        models.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_renamed_client_keeps_its_providers_user_after_tool_rule() {
+        for (yaml, provider, accepts) in [
+            (
+                "type: vertexai\nname: vertex-eu\nmodels:\n  - name: mistral-large\n",
+                "vertexai",
+                false,
+            ),
+            (
+                "type: openai-compatible\nname: mistral-eu\nmodels:\n  - name: deepseek-v3\n",
+                "mistral",
+                false,
+            ),
+            (
+                "type: bedrock\nname: bedrock-us\nmodels:\n  - name: mistral.mistral-large-2407-v1:0\n",
+                "bedrock",
+                false,
+            ),
+            (
+                "type: openai-compatible\nname: my-host\nmodels:\n  - name: pixtral-12b\n",
+                "my-host",
+                true,
+            ),
+        ] {
+            let model = listed_model(yaml);
+            assert_eq!(model.provider(), provider, "{yaml}");
+            assert_eq!(model.accepts_user_after_tool(), accepts, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn client_provider_resolves_a_configured_client_by_name() {
+        let clients: Vec<ClientConfig> = serde_yaml::from_str(
+            "- type: vertexai\n  name: vertex-eu\n- type: openai-compatible\n  name: mistral-eu\n",
+        )
+        .unwrap();
+        let config = AppConfig {
+            clients,
+            ..AppConfig::default()
+        };
+        assert_eq!(client_provider(&config, "vertex-eu"), Some("vertexai"));
+        assert_eq!(client_provider(&config, "mistral-eu"), Some("mistral"));
+        assert_eq!(client_provider(&config, "unknown"), None);
+    }
+
+    #[test]
+    fn dropped_images_note_counts_the_results_images() {
+        use crate::function::{ImageAttachment, ToolCall};
+        use serde_json::json;
+
+        let result = ToolResult::new(
+            ToolCall::new("t".into(), json!({}), Some("id-1".into())),
+            json!("done"),
+        );
+        assert_eq!(dropped_images_note(&result), None);
+
+        let image = || ImageAttachment {
+            source: "/tmp/a.png".into(),
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        let with_images = result.with_attachments(vec![image(), image()]);
+        assert_eq!(
+            dropped_images_note(&with_images).as_deref(),
+            Some("[2 image(s) from this tool result could not be sent to this model.]")
+        );
+    }
+
+    #[test]
+    fn model_data_reads_no_user_after_tool() {
+        let data: ModelData = serde_yaml::from_str("name: x\nno_user_after_tool: true\n").unwrap();
+        assert!(data.no_user_after_tool);
     }
 
     #[test]
@@ -785,6 +1002,24 @@ reasoning_levels: [none, low, medium, high]
         assert_eq!(
             tool_result_tokens(&with_image) - tool_result_tokens(&result),
             IMAGE_TOKEN_ESTIMATE
+        );
+    }
+
+    #[test]
+    fn tool_result_tokens_charges_the_user_turn_text() {
+        use crate::function::ToolCall;
+        use serde_json::json;
+
+        let result = ToolResult::new(
+            ToolCall::new("t".into(), json!({}), Some("id-1".into())),
+            json!("done"),
+        );
+        let mut with_message = result.clone();
+        with_message.user_messages = vec!["also check the tests".into()];
+
+        assert_eq!(
+            tool_result_tokens(&with_message) - tool_result_tokens(&result),
+            estimate_token_length(&with_message.user_turn_text().unwrap())
         );
     }
 }

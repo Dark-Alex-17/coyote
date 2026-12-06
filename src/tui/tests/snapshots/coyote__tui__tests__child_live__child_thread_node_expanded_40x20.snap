@@ -1,0 +1,24 @@
+---
+source: src/tui/tests/child_live.rs
+expression: harness.draw()
+---
+"Thread: ... > planner (ro) ...6e 1-13/13"
+"Read-only. Tool calls show live; replies"
+"show up at the child's next checkpoint. "
+"                                        "
+"> build it                              "
+"                                        "
+"▾ node pla...  completed in 0s  4 too..."
+"  ▾ execute_command({"path":...)  0s  ok"
+"    execute_command {"path":"src/lib.rs""
+"    }                                   "
+"    node-out-0                          "
+"  ▸ execute_command({"path":...)  0s  ok"
+"  ▸ execute_command({"path":...)  0s  ok"
+"  ▸ execute_command({"path":...)  0s  ok"
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"q close  Tab threads  / find  n/N  j/k  "

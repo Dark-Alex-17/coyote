@@ -2,21 +2,26 @@ use super::mcp_tool_policy::expand_mcp_server_alias;
 use super::role::{Role, RoleLike};
 use super::skill::Skill;
 use super::skill_policy::SkillPolicy;
-use super::{Agent, AppConfig};
+use super::{Agent, AppConfig, CommandPrefix};
 
 use anyhow::{Result, anyhow, bail};
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashSet};
 
 /// Holds a skill's grants to what the active agent declares: a skill must never
-/// give the model tools or MCP servers the agent definition does not.
+/// give the model tools or MCP servers the agent definition does not, beyond
+/// the MCP servers the user enabled on top of it with `.mcp enable`.
 pub struct AgentToolGate<'a> {
     agent_name: &'a str,
     declared_tools: HashSet<String>,
     mapping_tools: &'a IndexMap<String, String>,
-    /// `None` when the agent declares `all`.
+    /// The agent's servers plus any the user enabled on top of them; `None`
+    /// when the agent declares `all`.
     declared_mcp_servers: Option<BTreeSet<String>>,
     mapping_mcp_servers: &'a IndexMap<String, String>,
+    /// Set for an agent `.mcp enable` can add servers to, so denied-server
+    /// warnings can suggest that command in the user's command prefix.
+    mcp_enable_prefix: Option<CommandPrefix>,
 }
 
 impl<'a> AgentToolGate<'a> {
@@ -45,7 +50,33 @@ impl<'a> AgentToolGate<'a> {
             mapping_tools: &app.mapping_tools,
             declared_mcp_servers,
             mapping_mcp_servers: &app.mapping_mcp_servers,
+            mcp_enable_prefix: None,
         }
+    }
+
+    /// Also lets through `servers`, the ones the user added on top of the
+    /// agent's declaration; an `all` among them is ignored. Marks the gate as
+    /// one `.mcp enable` can add to, even for an empty `servers`.
+    pub fn with_extra_mcp_servers(mut self, servers: &[String], prefix: CommandPrefix) -> Self {
+        self.mcp_enable_prefix = Some(prefix);
+        if let Some(declared) = self.declared_mcp_servers.as_mut() {
+            for entry in servers.iter().map(|entry| entry.trim()) {
+                if entry.is_empty() || entry == "all" {
+                    continue;
+                }
+                let members = expand_mcp_server_alias(self.mapping_mcp_servers, entry);
+                if members.is_empty() {
+                    declared.insert(entry.to_string());
+                } else {
+                    declared.extend(members);
+                }
+            }
+        }
+        self
+    }
+
+    pub fn agent_name(&self) -> &'a str {
+        self.agent_name
     }
 
     pub fn partition(&self, granted: &[String]) -> (Vec<String>, Vec<String>) {
@@ -83,6 +114,18 @@ impl<'a> AgentToolGate<'a> {
         self.declared_mcp_servers
             .as_ref()
             .is_none_or(|servers| servers.contains(server))
+    }
+
+    /// Whether every server `entry` names, itself or an alias's members,
+    /// passes the gate.
+    pub fn allows_mcp_entry(&self, entry: &str) -> bool {
+        let entry = entry.trim();
+        let members = expand_mcp_server_alias(self.mapping_mcp_servers, entry);
+        if members.is_empty() {
+            self.allows_mcp_server(entry)
+        } else {
+            members.iter().all(|server| self.allows_mcp_server(server))
+        }
     }
 
     pub fn partition_mcp_servers(&self, granted: &[String]) -> (Vec<String>, Vec<String>) {
@@ -124,9 +167,14 @@ impl<'a> AgentToolGate<'a> {
         let tool_warnings = denied
             .iter()
             .map(|tool| not_enabled_warning(skill.name(), tool, self.agent_name));
-        let server_warnings = denied_servers
-            .iter()
-            .map(|server| mcp_not_enabled_warning(skill.name(), server, self.agent_name));
+        let server_warnings = denied_servers.iter().map(|server| {
+            mcp_not_enabled_warning(
+                skill.name(),
+                server,
+                self.agent_name,
+                self.mcp_enable_prefix,
+            )
+        });
         tool_warnings.chain(server_warnings).collect()
     }
 }
@@ -138,11 +186,23 @@ pub fn not_enabled_warning(skill: &str, tool: &str, agent: &str) -> String {
     )
 }
 
-pub fn mcp_not_enabled_warning(skill: &str, server: &str, agent: &str) -> String {
-    format!(
+pub fn mcp_not_enabled_warning(
+    skill: &str,
+    server: &str,
+    agent: &str,
+    mcp_enable_prefix: Option<CommandPrefix>,
+) -> String {
+    let warning = format!(
         "Skill '{skill}' grants MCP server '{server}', but it is not enabled for agent '{agent}' and will not be offered. \
-         To use it with this skill, add {server} to {agent}'s mcp_servers in the agent definition."
-    )
+         To use it with this skill, add {server} to {agent}'s mcp_servers in the agent definition"
+    );
+    match mcp_enable_prefix {
+        Some(prefix) => {
+            let hint = format!(", or the user can run `.mcp enable {server}` to add it for now.");
+            format!("{warning}{}", prefix.render_hints(&hint))
+        }
+        None => format!("{warning}."),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -519,6 +579,101 @@ mod tests {
             ..Default::default()
         });
         assert!(AgentToolGate::new(&open, &app).allows_mcp_server("slack"));
+    }
+
+    #[test]
+    fn agent_gate_lets_through_the_servers_the_user_added() {
+        let app = AppConfig {
+            mapping_mcp_servers: IndexMap::from([("gh".to_string(), "github, gitlab".to_string())]),
+            ..AppConfig::default()
+        };
+        let agent = Agent::test_new(super::super::AgentConfig {
+            name: "gated".into(),
+            mcp_servers: vec!["jira".into()],
+            ..Default::default()
+        });
+
+        let gate = AgentToolGate::new(&agent, &app)
+            .with_extra_mcp_servers(&["gh".to_string()], CommandPrefix::Dot);
+
+        let granted = ["jira", "github", "gitlab", "slack"].map(String::from);
+        assert_eq!(
+            gate.partition_mcp_servers(&granted),
+            (
+                vec![
+                    "jira".to_string(),
+                    "github".to_string(),
+                    "gitlab".to_string()
+                ],
+                vec!["slack".to_string()]
+            )
+        );
+        assert!(gate.allows_mcp_entry("gh"));
+        assert!(gate.allows_mcp_entry(" gh "));
+        assert!(!AgentToolGate::new(&agent, &app).allows_mcp_entry("gh"));
+        assert!(
+            !AgentToolGate::new(&agent, &app)
+                .with_extra_mcp_servers(&["all".to_string()], CommandPrefix::Dot)
+                .allows_mcp_server("slack")
+        );
+    }
+
+    #[test]
+    fn an_alias_the_agent_declares_only_part_of_passes_once_the_user_adds_it() {
+        let app = AppConfig {
+            mapping_mcp_servers: IndexMap::from([("gh".to_string(), "github, gitlab".to_string())]),
+            ..AppConfig::default()
+        };
+        let agent = Agent::test_new(super::super::AgentConfig {
+            name: "gated".into(),
+            mcp_servers: vec!["github".into()],
+            ..Default::default()
+        });
+
+        assert!(!AgentToolGate::new(&agent, &app).allows_mcp_entry("gh"));
+        assert!(
+            AgentToolGate::new(&agent, &app)
+                .with_extra_mcp_servers(&["gh".to_string()], CommandPrefix::Dot)
+                .allows_mcp_entry("gh")
+        );
+    }
+
+    #[test]
+    fn mcp_warnings_offer_mcp_enable_only_on_a_gate_that_accepts_additions() {
+        let app = AppConfig::default();
+        let agent = Agent::test_new(super::super::AgentConfig {
+            name: "gated".into(),
+            mcp_servers: vec!["jira".into()],
+            ..Default::default()
+        });
+        let skill = make_skill("grants-mcp", "enabled_mcp_servers: jira, slack", "body");
+        let fixed = "Skill 'grants-mcp' grants MCP server 'slack', but it is not enabled for agent 'gated' and will not be offered. \
+                     To use it with this skill, add slack to gated's mcp_servers in the agent definition";
+
+        assert_eq!(
+            AgentToolGate::new(&agent, &app).warnings(&skill),
+            vec![format!("{fixed}.")]
+        );
+        assert_eq!(
+            AgentToolGate::new(&agent, &app)
+                .with_extra_mcp_servers(&[], CommandPrefix::Dot)
+                .warnings(&skill),
+            vec![format!(
+                "{fixed}, or the user can run `.mcp enable slack` to add it for now."
+            )]
+        );
+        assert_eq!(
+            AgentToolGate::new(&agent, &app)
+                .with_extra_mcp_servers(&[], CommandPrefix::Slash)
+                .warnings(&skill),
+            vec![format!(
+                "{fixed}, or the user can run `/mcp enable slack` to add it for now."
+            )]
+        );
+        assert_eq!(
+            mcp_not_enabled_warning("grants-mcp", "slack", "gated", None),
+            format!("{fixed}.")
+        );
     }
 
     #[test]
