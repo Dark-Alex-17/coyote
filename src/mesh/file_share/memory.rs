@@ -468,7 +468,7 @@ pub(crate) fn spent_attachment(
     Some(NotSharedReason::AlreadyFetched { message_id, staged })
 }
 
-pub(crate) struct Recent<T> {
+pub(in crate::mesh) struct Recent<T> {
     entries: parking_lot::Mutex<VecDeque<(String, T)>>,
 }
 
@@ -481,7 +481,7 @@ impl<T> Default for Recent<T> {
 }
 
 impl<T: Clone> Recent<T> {
-    pub(crate) fn remember(&self, key: &str, value: T, capacity: usize) {
+    pub(in crate::mesh) fn remember(&self, key: &str, value: T, capacity: usize) {
         let mut entries = self.entries.lock();
         entries.retain(|(known, _)| known != key);
         entries.push_back((key.to_string(), value));
@@ -490,7 +490,7 @@ impl<T: Clone> Recent<T> {
         }
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<T> {
+    pub(in crate::mesh) fn get(&self, key: &str) -> Option<T> {
         self.entries
             .lock()
             .iter()
@@ -499,7 +499,7 @@ impl<T: Clone> Recent<T> {
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    pub(in crate::mesh) fn len(&self) -> usize {
         self.entries.lock().len()
     }
 
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(memory.lists.get("unknown"), None);
 
         remember(2, &["refreshed"]);
-        assert_eq!(memory.lists.entries.lock().len(), LAST_LIST_CACHE_PEERS);
+        assert_eq!(memory.lists.len(), LAST_LIST_CACHE_PEERS);
         remember(LAST_LIST_CACHE_PEERS + 1, &["later"]);
         remember(LAST_LIST_CACHE_PEERS + 2, &["later"]);
 

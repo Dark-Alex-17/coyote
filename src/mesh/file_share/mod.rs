@@ -20,8 +20,9 @@ pub(crate) use client::{FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, Sha
 pub(crate) use client::{FetchReply, ListedFile, SharedEntry, field, read_fetch_reply, rule_of};
 #[cfg(test)]
 pub(crate) use memory::LISTED_PATHS_PER_PEER;
+pub(in crate::mesh) use memory::Recent;
 pub(crate) use memory::{
-    NotSharedReason, PeerMemory, Recent, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at,
+    NotSharedReason, PeerMemory, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at,
     not_shared_reason, spent_attachment,
 };
 #[cfg(test)]
