@@ -9948,7 +9948,8 @@ local_hello() {\n\
         );
 
         // The full-screen UI joins inside tui::run under the same gate, before its loop
-        // takes the first line, and its host hands a refusal back as a notice.
+        // takes the first line, and its host hands a refusal back as a notice, except
+        // one for want of a session, which it holds back as a note.
         let run_loop = strip(include_str!("../tui/run_loop.rs"));
         let in_run_loop = |needle: &str| unique_at(&run_loop, &strip(needle), "tui/run_loop.rs");
         let tui_run = in_run_loop(&["pub async fn run(", "mut ctx: RequestContext)"].concat());
@@ -9963,16 +9964,23 @@ local_hello() {\n\
         let host = strip(include_str!("../tui/mesh_host.rs"));
         let in_host = |needle: &str| unique_at(&host, &strip(needle), "tui/mesh_host.rs");
         let host_join = in_host(&autostart);
+        let host_held = in_host(
+            &[
+                "if let Err(err) = result { if err.root_cause().to_string() == MESH_NEEDS_",
+                "SESSION { host.session_note.store(true, Ordering::SeqCst);",
+            ]
+            .concat(),
+        );
         let host_surfaced = in_host(
             &[
-                "if let Err(err) = result { let text = command_",
-                "error_text(",
+                "} else { let text = command_",
+                "error_text(&MeshVerbError::wrap(err),",
             ]
             .concat(),
         );
         assert!(
-            host_join < host_surfaced,
-            "an autostart failure in the TUI is rendered as a notice"
+            host_join < host_held && host_held < host_surfaced,
+            "an autostart failure in the TUI other than the session refusal is rendered as a notice"
         );
         assert_in_order(
             "the TUI host's join brackets autostart like a turn and refreshes like the REPL",

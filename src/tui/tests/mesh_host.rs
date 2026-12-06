@@ -7,7 +7,7 @@ use crate::mesh::snapshot::TurnState;
 use crate::mesh::test_support::snapshot_fixture;
 #[cfg(unix)]
 use crate::testing::write_fd1;
-use crate::tui::mesh_host::MeshHost;
+use crate::tui::mesh_host::{JoinNotices, MeshHost};
 use crate::tui::mesh_log::MeshNoticeLog;
 use crate::tui::redirect::FdRedirect;
 use std::time::Instant;
@@ -284,33 +284,122 @@ fn leaving_the_task_behind_aborts_a_generation_in_flight() {
     });
 }
 
-/// A join config.yaml asks for without a session is refused the way a typed
-/// `.mesh on` is, and the refusal comes back as one notice rather than on the
-/// terminal; the context comes back with the mesh still off. The outer capture
-/// also takes the harness's own reports, which are passed through afterwards.
+const SESSION_NOTE: &str = "The mesh starts with a session; start or resume one with .session to join. (mesh.enabled is on in your config.)";
+
+/// Runs the host's start-up join on `ctx` under an outer capture, which also takes the
+/// harness's own reports; they are passed through afterwards and the capture returned.
+async fn autostart_captured(
+    ctx: RequestContext,
+) -> (Arc<MeshHost>, RequestContext, JoinNotices, String) {
+    let mesh = MeshHost::start(&ctx);
+    let (tx, _rx) = unbounded_channel();
+    let outer = FdRedirect::begin(|_| {}).unwrap();
+    let (returned, notices) = mesh.autostart(ctx, tx).await.unwrap();
+    let leaked = outer.finish();
+    pass_through(&leaked);
+    (mesh, returned, notices, leaked)
+}
+
+/// A join config.yaml asks for without a session is refused quietly: nothing on the
+/// terminal, no notice for the transcript, the mesh still off, and the note held for
+/// the first finished line.
 #[test]
 #[serial]
-fn a_refused_autostart_comes_back_as_a_notice() {
+fn a_refused_autostart_without_a_session_holds_the_note_back() {
     run_async(async {
-        let ctx = mesh_enabled_ctx();
-        let mesh = MeshHost::start(&ctx);
-        let (tx, _rx) = unbounded_channel();
-
-        let outer = FdRedirect::begin(|_| {}).unwrap();
-        let (returned, notices) = mesh.autostart(ctx, tx).await.unwrap();
-        let leaked = outer.finish();
-        pass_through(&leaked);
+        let (mesh, returned, notices, leaked) = autostart_captured(mesh_enabled_ctx()).await;
 
         assert!(!leaked.contains("Mesh needs a session"), "{leaked}");
         assert!(!leaked.contains("Error:"), "{leaked}");
+        assert!(notices.is_empty(), "{notices:?}");
         assert!(returned.app.mesh.get().is_none());
-        let warnings: Vec<&String> = notices
-            .iter()
-            .filter(|(kind, _)| *kind == NoticeKind::ToolWarning)
-            .map(|(_, text)| text)
-            .collect();
-        assert_eq!(warnings.len(), 1, "{notices:?}");
-        assert!(warnings[0].contains("Mesh needs a session"), "{notices:?}");
+        assert_eq!(
+            mesh.take_session_note(&returned).as_deref(),
+            Some(SESSION_NOTE)
+        );
+    });
+}
+
+/// Any other refusal still comes back as one warning notice rather than on the
+/// terminal, and holds no note.
+#[test]
+#[serial]
+fn an_autostart_refused_for_another_reason_comes_back_as_a_notice() {
+    run_async(async {
+        let mut ctx = mesh_enabled_ctx();
+        ctx.update_app_config(|config| config.mesh.interfaces.clear());
+
+        let (mesh, returned, notices, leaked) = autostart_captured(ctx).await;
+
+        assert!(!leaked.contains("mesh.interfaces is empty"), "{leaked}");
+        assert!(!leaked.contains("Error:"), "{leaked}");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].0, NoticeKind::ToolWarning);
+        assert!(
+            notices[0].1.contains("mesh.interfaces is empty"),
+            "{notices:?}"
+        );
+        assert!(returned.app.mesh.get().is_none());
+        assert_eq!(mesh.take_session_note(&returned), None);
+    });
+}
+
+/// The note is given once per run: later lines, and a session entered and left
+/// again, never bring it back.
+#[test]
+#[serial]
+fn the_session_note_is_taken_once() {
+    run_async(async {
+        let (mesh, mut returned, _, _) = autostart_captured(mesh_enabled_ctx()).await;
+
+        assert!(mesh.take_session_note(&returned).is_some());
+        assert_eq!(mesh.take_session_note(&returned), None);
+        assert_eq!(mesh.take_session_note(&returned), None);
+        returned.session = Some(Session::default());
+        assert_eq!(mesh.take_session_note(&returned), None);
+        returned.session = None;
+        assert_eq!(mesh.take_session_note(&returned), None);
+    });
+}
+
+/// The note names the session command in the prefix in force when it is shown.
+#[test]
+#[serial]
+fn the_session_note_follows_the_live_prefix() {
+    run_async(async {
+        let (mesh, mut returned, _, _) = autostart_captured(mesh_enabled_ctx()).await;
+        returned.update_app_config(|config| {
+            config.command_prefix = crate::config::CommandPrefix::Slash;
+        });
+
+        assert_eq!(
+            mesh.take_session_note(&returned).as_deref(),
+            Some(SESSION_NOTE.replace(".session", "/session").as_str())
+        );
+    });
+}
+
+/// A node already up when the first line finishes (that line entered a session and
+/// joined) makes the note moot; the one chance is spent all the same.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_node_up_by_the_first_take_spends_the_note_silently() {
+    let _guard = TestConfigDirGuard::new("tui-mesh-host-note-node");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mesh, returned, _, _) = autostart_captured(mesh_enabled_ctx()).await;
+        let started = crate::mesh::test_support::started_runtime("tui-note").await;
+        returned.app.mesh.install(started.runtime.clone()).unwrap();
+
+        assert_eq!(mesh.take_session_note(&returned), None);
+        assert!(returned.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+        assert_eq!(mesh.take_session_note(&returned), None);
     });
 }
 
@@ -360,6 +449,43 @@ fn run_loop_hands_every_returned_context_to_the_host() {
         ]
         .concat(),
     );
+}
+
+/// The note is taken at one site, right after the finished line's `after_line`, only
+/// when no quit is pending, and pushed as a Checkpoint notice.
+#[test]
+fn the_session_note_follows_only_a_finished_line_that_does_not_quit() {
+    let code = run_loop_code();
+    let take = ["mesh.take_session_", "note("].concat();
+    assert_eq!(
+        code.matches(&take).count(),
+        1,
+        "take_session_note call sites"
+    );
+    let finished = squeezed_code(&["mesh.after_", "line(line_ctx, quit_requested);"].concat());
+    let shown = squeezed_code(
+        &[
+            "if !quit_requested && let Some(note) = mesh.take_session_",
+            "note(line_ctx) { app.transcript.push_notice( app.notice_merge_from(), NoticeKind::Checkpoint, note, ); }",
+        ]
+        .concat(),
+    );
+    assert_eq!(code.matches(&[finished, shown].concat()).count(), 1);
+}
+
+/// Without a session the start-up join only refuses, so no frame announces it and the
+/// splash stays up.
+#[test]
+fn only_a_join_with_a_session_announces_itself() {
+    let code = run_loop_code();
+    let announced = squeezed_code(
+        &[
+            "if ctx.session.is_some() { app.transcript.push_notice( app.notice_merge_from(), ",
+            "NoticeKind::Routing, render::plain_text(\"Joining the mesh...\"), );",
+        ]
+        .concat(),
+    );
+    assert_eq!(code.matches(&announced).count(), 1);
 }
 
 /// A lost task, or a join that panicked, leaves the process without the exit work,

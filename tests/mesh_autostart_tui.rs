@@ -233,6 +233,14 @@ fn the_tui_with_mesh_enabled_joins_before_the_first_prompt_and_stops_the_node_on
 /// The refusal a typed `.mesh on` gives without a session.
 const NEEDS_SESSION: &str = "Mesh needs a session";
 
+/// The start of the note the first finished line gets when the start-up join
+/// had no session to join with.
+const SESSION_NOTE: &str = "The mesh starts with a session";
+
+/// The run of the wide welcome wordmark's fifth row before its first space.
+const WORDMARK_ROW: &str = "╚██████╗╚██████╔╝";
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Waits, as long as a join may take, until the squeezed text written at or
 /// after raw offset `from` contains `needle`.
 fn wait_for_mesh_text(pty: &mut Pty, needle: &str, from: usize, what: &str) {
@@ -252,30 +260,46 @@ fn printed_before_the_screen(pty: &Pty) -> String {
     squeezed(&strip_ansi(&String::from_utf8_lossy(&pty.raw()[..entered])))
 }
 
+/// Squeezed text of a full repaint, tall enough for a few exchanges.
+fn squeezed_frame(pty: &mut Pty) -> String {
+    squeezed(&flipped_frame(pty))
+}
+
 /// Failed precondition through the full-screen UI: `mesh.enabled: true`
-/// with no session gets the `.mesh on` refusal as a notice on the screen,
-/// never on the terminal before or after it, and no node starts. The UI
+/// with no session refuses the join quietly. The welcome is drawn as it is
+/// without the mesh, no refusal, note or join notice is drawn or printed on
+/// the terminal before or after the screen, and no node starts. The UI
 /// stays usable and a quit exits 0 with the tty restored.
 #[test]
-fn the_tui_with_mesh_enabled_but_no_session_shows_the_refusal_on_screen_and_stays_off() {
+fn the_tui_with_mesh_enabled_but_no_session_keeps_the_welcome_and_stays_off() {
     let relay = SilentRelay::start();
     let dir = fresh_config_dir("mesh-autostart-no-session");
     let _guard = TempDirGuard(dir.clone());
     write_config(&dir, &mesh_config(&dir, relay.port));
     let mut pty = spawn_mesh_tui(&dir, &[]);
 
-    wait_for_mesh_text(&mut pty, NEEDS_SESSION, 0, "the refusal notice");
+    wait_for_mesh_text(&mut pty, "no session", 0, "the first frame");
+    // The first frames show the wordmark building in; once they stop a repaint
+    // shows it whole.
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(2));
+    let booted = squeezed(&strip_ansi(&ctrl_l_frame(&mut pty)));
     assert!(
-        !printed_before_the_screen(&pty).contains(&squeezed(NEEDS_SESSION)),
-        "the refusal must be drawn on the screen, not printed before it"
+        booted.contains(WORDMARK_ROW) && booted.contains(VERSION),
+        "the welcome is drawn whole with the mesh enabled and no session:\n{booted}"
     );
+    for quiet in [NEEDS_SESSION, SESSION_NOTE, "Joining the mesh"] {
+        assert!(
+            !squeezed(&pty.transcript()).contains(&squeezed(quiet)),
+            "nothing about the refused join is shown at start-up ({quiet:?}):\n{booted}"
+        );
+    }
     let typed_at = pty.raw().len();
     pty.send(b".info\r").unwrap();
     wait_for_mesh_text(
         &mut pty,
         INFO_LAST_ROW,
         typed_at,
-        "`.info` after the refusal",
+        "`.info` after the refused join",
     );
 
     pty.send(b"\x04").unwrap();
@@ -283,8 +307,58 @@ fn the_tui_with_mesh_enabled_but_no_session_shows_the_refusal_on_screen_and_stay
 
     assert_eq!(exit_code(&transcript), 0, "{transcript}");
     assert_tty_restored(&transcript);
+    assert!(
+        !printed_before_the_screen(&pty).contains(&squeezed(NEEDS_SESSION)),
+        "the refusal is never printed before the screen"
+    );
     let after = printed_after_the_leave(&pty);
-    assert!(!after.contains(NEEDS_SESSION), "{after:?}");
+    assert!(!after.to_lowercase().contains("mesh"), "{after:?}");
+    assert_eq!(marker_count(&dir, "MESH_STARTED"), 0, "no node was started");
+    assert_eq!(relay.accepted.load(Ordering::SeqCst), 0, "{transcript}");
+}
+
+/// Without a session, the reply to the first message is followed by the one
+/// note that the mesh starts with a session; the second message's reply is
+/// not, so the note is on screen exactly once. The dry-run echo renders the
+/// markdown, so the asterisk-free form of a message is its reply.
+#[test]
+fn without_a_session_the_first_reply_is_followed_by_the_session_note_once() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-autostart-session-note");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &[]);
+    let note = squeezed(SESSION_NOTE);
+
+    wait_for_mesh_text(&mut pty, "no session", 0, "the first frame");
+    submit_and_settle(&mut pty, "**first** qz-note-a", "the first message");
+    let frame = squeezed_frame(&mut pty);
+    let reply = frame.find("firstqz-note-a").expect("the first reply");
+    let shown = frame.find(&note).unwrap_or_else(|| {
+        panic!("the note does not follow the first reply:\n{frame}");
+    });
+    assert!(reply < shown, "the note comes after the reply:\n{frame}");
+    assert!(
+        frame.contains(&squeezed(".session to join")),
+        "the note names the session command:\n{frame}"
+    );
+
+    submit_and_settle(&mut pty, "**second** qz-note-b", "the second message");
+    let frame = squeezed_frame(&mut pty);
+    assert!(
+        frame.contains("secondqz-note-b"),
+        "the second reply:\n{frame}"
+    );
+    assert_eq!(
+        frame.matches(&note).count(),
+        1,
+        "the note is given once:\n{frame}"
+    );
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
     assert_eq!(marker_count(&dir, "MESH_STARTED"), 0, "no node was started");
     assert_eq!(relay.accepted.load(Ordering::SeqCst), 0, "{transcript}");
 }

@@ -781,15 +781,18 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     // REPL. Nothing polls the termination streams while it runs, so a signal
     // sent during it is latched, and the loop takes the orderly leave (which
     // stops the node) as soon as the join returns. One frame announcing the
-    // join goes up first so the wait is visible.
+    // join goes up first so the wait is visible. Without a session the join
+    // refuses at once, so there is no wait to show and the splash stays up.
     let joined = if crate::repl::mesh::autostart_wanted(&ctx) {
-        app.transcript.push_notice(
-            app.notice_merge_from(),
-            NoticeKind::Routing,
-            render::plain_text("Joining the mesh..."),
-        );
-        if let Err(err) = screen.draw(|frame| app.render(frame)) {
-            warn!("Failed to draw a frame: {err}");
+        if ctx.session.is_some() {
+            app.transcript.push_notice(
+                app.notice_merge_from(),
+                NoticeKind::Routing,
+                render::plain_text("Joining the mesh..."),
+            );
+            if let Err(err) = screen.draw(|frame| app.render(frame)) {
+                warn!("Failed to draw a frame: {err}");
+            }
         }
         mesh.autostart(ctx, tx.clone())
             .await
@@ -1424,6 +1427,16 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             let (AfterTurn::Idle(line_ctx) | AfterTurn::Next(line_ctx, ..)) =
                                 &after;
                             mesh.after_line(line_ctx, quit_requested);
+                            if !quit_requested && let Some(note) = mesh.take_session_note(line_ctx)
+                            {
+                                // Dim, like the engine's own status notices: the
+                                // note informs and is not a failure.
+                                app.transcript.push_notice(
+                                    app.notice_merge_from(),
+                                    NoticeKind::Checkpoint,
+                                    note,
+                                );
+                            }
                             match after {
                                 AfterTurn::Idle(returned) => ctx = Some(returned),
                                 AfterTurn::Next(returned, line, images) => {

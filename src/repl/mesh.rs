@@ -338,6 +338,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str, &str)] = &[
 ];
 
 pub(crate) const MESH_OFF: &str = "Mesh is off. Run `.mesh on` first.";
+pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
 const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; the key is replaced only while no session on this config dir is on the mesh, then `.mesh on` announces the new one.";
 const BROADCAST_NOTICE: &str = "This sends a bulletin to every session you trust that has a known path right now. Sessions you have not trusted receive nothing.";
 const MESSAGE_REFUSAL_TAIL: &str = "Nothing is sent to a session you do not trust.";
@@ -577,9 +578,7 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         .as_ref()
         .map(|session| session.name().to_string())
     else {
-        bail!(
-            "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first."
-        );
+        bail!(MESH_NEEDS_SESSION);
     };
     let cwd = env::current_dir()?;
     if preview {

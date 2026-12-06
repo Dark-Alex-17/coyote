@@ -19,8 +19,9 @@ use crate::mesh::message::FAREWELL_BUDGET;
 use crate::mesh::snapshot::TurnState;
 use crate::mesh::{MeshSlot, POST_STOP_GRACE, SHUTDOWN_GRACE};
 use crate::render::{MeshVerbError, command_error_text, render_command_error};
-use crate::repl::mesh;
+use crate::repl::mesh::{self, MESH_NEEDS_SESSION};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
@@ -28,6 +29,10 @@ use tokio::task::JoinHandle;
 /// What the join at start-up leaves for the transcript: what it printed, then the error
 /// it failed with.
 pub(super) type JoinNotices = Vec<(NoticeKind, String)>;
+
+/// Shown once in place of the start-up refusal of a join that had no session to
+/// join with, so that refusal does not replace the splash.
+const SESSION_NOTE: &str = "The mesh starts with a session; start or resume one with .session to join. (mesh.enabled is on in your config.)";
 
 /// The most `shutdown` waits: the envoy's worker, then the node's farewell to its
 /// peers and its runtime's stop. That stop opens two `SHUTDOWN_GRACE` windows, one for
@@ -45,6 +50,7 @@ pub(super) struct MeshHost {
     hooks: Arc<MeshHookBridge>,
     digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
     envoy: Arc<EnvoyRunner>,
+    session_note: AtomicBool,
 }
 
 impl MeshHost {
@@ -67,12 +73,14 @@ impl MeshHost {
             hooks,
             digest,
             envoy,
+            session_note: AtomicBool::new(false),
         })
     }
 
     /// The join config.yaml asks for, on a work task with fds 1 and 2 captured like a
     /// turn's: the join prints, and the screen is up. The context comes back with the
-    /// notices.
+    /// notices. A refusal for want of a session adds none and holds a note for
+    /// `take_session_note` instead.
     pub(super) fn autostart(
         self: &Arc<Self>,
         mut ctx: RequestContext,
@@ -101,14 +109,28 @@ impl MeshHost {
                 notices.push((NoticeKind::Routing, render::plain_text(&captured)));
             }
             if let Err(err) = result {
-                let text = command_error_text(
-                    &MeshVerbError::wrap(err),
-                    ctx.app.mesh.command_prefix().load(),
-                );
-                notices.push((NoticeKind::ToolWarning, render::plain_text(&text)));
+                if err.root_cause().to_string() == MESH_NEEDS_SESSION {
+                    host.session_note.store(true, Ordering::SeqCst);
+                } else {
+                    let text = command_error_text(
+                        &MeshVerbError::wrap(err),
+                        ctx.app.mesh.command_prefix().load(),
+                    );
+                    notices.push((NoticeKind::ToolWarning, render::plain_text(&text)));
+                }
             }
             (ctx, notices)
         })
+    }
+
+    /// The note a session-less start-up join held back, in `ctx`'s command prefix, on
+    /// the first call only. A node already up by then (the line entered a session and
+    /// joined) makes the note moot, and the one chance is spent all the same.
+    pub(super) fn take_session_note(&self, ctx: &RequestContext) -> Option<String> {
+        if !self.session_note.swap(false, Ordering::SeqCst) || ctx.app.mesh.get().is_some() {
+            return None;
+        }
+        Some(ctx.render_hints(SESSION_NOTE).into_owned())
     }
 
     /// Seeds the digest's boundary fingerprint once the join is done, so the first turn's
