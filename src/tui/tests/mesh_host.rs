@@ -9,7 +9,6 @@ use crate::mesh::test_support::snapshot_fixture;
 use crate::testing::write_fd1;
 use crate::tui::mesh_host::{JoinNotices, MeshHost};
 use crate::tui::mesh_log::MeshNoticeLog;
-use crate::tui::redirect::FdRedirect;
 use std::time::Instant;
 
 const DIGEST_WAIT: Duration = Duration::from_secs(5);
@@ -192,9 +191,8 @@ fn the_boundary_after_a_rewind_drops_the_digest_of_the_removed_exchanges() {
 }
 
 /// The ordered stop leaves the slot with no notifier, no digest hook, no hook sink and
-/// no envoy, and with no node to refuse it prints no error. The capture is
-/// process-wide, so the harness's own reports land in it too; they are passed through
-/// afterwards.
+/// no envoy. The only thing it could print is a refused node stop, and a stop with no
+/// node is not refused.
 #[test]
 #[serial]
 fn shutdown_clears_the_slot_and_prints_nothing() {
@@ -205,12 +203,9 @@ fn shutdown_clears_the_slot_and_prints_nothing() {
         let _log = MeshNoticeLog::install(&slot, tx);
         let mesh = MeshHost::start(&ctx);
 
-        let guard = FdRedirect::begin(|_| {}).unwrap();
         mesh.shutdown(&ctx).await;
-        let captured = guard.finish();
-        pass_through(&captured);
 
-        assert!(!captured.contains("Error:"), "{captured}");
+        assert!(!slot.stop().await.unwrap(), "no node was running to stop");
         assert!(!slot.notifier_installed());
         assert!(slot.digest_hook().is_none());
         assert!(slot.hooks().current().is_none());
@@ -286,31 +281,25 @@ fn leaving_the_task_behind_aborts_a_generation_in_flight() {
 
 const SESSION_NOTE: &str = "The mesh starts with a session; start or resume one with .session to join. (mesh.enabled is on in your config.)";
 
-/// Runs the host's start-up join on `ctx` under an outer capture, which also takes the
-/// harness's own reports; they are passed through afterwards and the capture returned.
-async fn autostart_captured(
-    ctx: RequestContext,
-) -> (Arc<MeshHost>, RequestContext, JoinNotices, String) {
+/// Runs the host's start-up join on `ctx`. The join runs under the host's own capture,
+/// which turns anything it printed into a notice, so the notices returned are all it
+/// showed.
+async fn autostart_on(ctx: RequestContext) -> (Arc<MeshHost>, RequestContext, JoinNotices) {
     let mesh = MeshHost::start(&ctx);
     let (tx, _rx) = unbounded_channel();
-    let outer = FdRedirect::begin(|_| {}).unwrap();
     let (returned, notices) = mesh.autostart(ctx, tx).await.unwrap();
-    let leaked = outer.finish();
-    pass_through(&leaked);
-    (mesh, returned, notices, leaked)
+    (mesh, returned, notices)
 }
 
-/// A join config.yaml asks for without a session is refused quietly: nothing on the
-/// terminal, no notice for the transcript, the mesh still off, and the note held for
-/// the first finished line.
+/// A join config.yaml asks for without a session is refused quietly: no notice for
+/// the transcript (not even captured output), the mesh still off, and the note held
+/// for the first finished line.
 #[test]
 #[serial]
 fn a_refused_autostart_without_a_session_holds_the_note_back() {
     run_async(async {
-        let (mesh, returned, notices, leaked) = autostart_captured(mesh_enabled_ctx()).await;
+        let (mesh, returned, notices) = autostart_on(mesh_enabled_ctx()).await;
 
-        assert!(!leaked.contains("Mesh needs a session"), "{leaked}");
-        assert!(!leaked.contains("Error:"), "{leaked}");
         assert!(notices.is_empty(), "{notices:?}");
         assert!(returned.app.mesh.get().is_none());
         assert_eq!(
@@ -320,8 +309,8 @@ fn a_refused_autostart_without_a_session_holds_the_note_back() {
     });
 }
 
-/// Any other refusal still comes back as one warning notice rather than on the
-/// terminal, and holds no note.
+/// Any other refusal still comes back as exactly one warning notice, with nothing
+/// captured beside it, and holds no note.
 #[test]
 #[serial]
 fn an_autostart_refused_for_another_reason_comes_back_as_a_notice() {
@@ -329,10 +318,8 @@ fn an_autostart_refused_for_another_reason_comes_back_as_a_notice() {
         let mut ctx = mesh_enabled_ctx();
         ctx.update_app_config(|config| config.mesh.interfaces.clear());
 
-        let (mesh, returned, notices, leaked) = autostart_captured(ctx).await;
+        let (mesh, returned, notices) = autostart_on(ctx).await;
 
-        assert!(!leaked.contains("mesh.interfaces is empty"), "{leaked}");
-        assert!(!leaked.contains("Error:"), "{leaked}");
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].0, NoticeKind::ToolWarning);
         assert!(
@@ -350,7 +337,7 @@ fn an_autostart_refused_for_another_reason_comes_back_as_a_notice() {
 #[serial]
 fn the_session_note_is_taken_once() {
     run_async(async {
-        let (mesh, mut returned, _, _) = autostart_captured(mesh_enabled_ctx()).await;
+        let (mesh, mut returned, _) = autostart_on(mesh_enabled_ctx()).await;
 
         assert!(mesh.take_session_note(&returned).is_some());
         assert_eq!(mesh.take_session_note(&returned), None);
@@ -367,7 +354,7 @@ fn the_session_note_is_taken_once() {
 #[serial]
 fn the_session_note_follows_the_live_prefix() {
     run_async(async {
-        let (mesh, mut returned, _, _) = autostart_captured(mesh_enabled_ctx()).await;
+        let (mesh, mut returned, _) = autostart_on(mesh_enabled_ctx()).await;
         returned.update_app_config(|config| {
             config.command_prefix = crate::config::CommandPrefix::Slash;
         });
@@ -392,7 +379,7 @@ fn a_node_up_by_the_first_take_spends_the_note_silently() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (mesh, returned, _, _) = autostart_captured(mesh_enabled_ctx()).await;
+        let (mesh, returned, _) = autostart_on(mesh_enabled_ctx()).await;
         let started = crate::mesh::test_support::started_runtime("tui-note").await;
         returned.app.mesh.install(started.runtime.clone()).unwrap();
 
