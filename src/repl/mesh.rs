@@ -3212,6 +3212,46 @@ mod peer_side_refusal_tests {
         assert_eq!(other.to_string(), AccessError::NotRunning.to_string());
     }
 
+    /// The lines each send and access failure that opens on the session reads in full,
+    /// and an untrusted access request, which keeps the error's own words.
+    #[test]
+    fn a_send_or_access_failure_that_opens_on_the_session_reads_in_full() {
+        let destination = "ab".repeat(16);
+        let cases: Vec<(anyhow::Error, &str)> = vec![
+            (
+                quoted_send_failure(
+                    SendError::UnknownDestination {
+                        destination: destination.clone(),
+                        recently_seen: false,
+                    }
+                    .into(),
+                    "Ann / laptop",
+                ),
+                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.",
+            ),
+            (
+                quoted_access_failure(
+                    AccessError::UnknownDestination {
+                        recently_seen: false,
+                    },
+                    &destination,
+                    "Ann / laptop",
+                ),
+                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+            ),
+            (
+                quoted_access_failure(AccessError::Untrusted, &destination, "Ann / laptop"),
+                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have heard.",
+            ),
+        ];
+        for (shown, expected) in cases {
+            assert_eq!(
+                shown_as(shown, None, CommandPrefix::Dot),
+                format!("Error: {expected}")
+            );
+        }
+    }
+
     /// A fetch the session refused or left unanswered names it the way the fetch line
     /// named it, `<user> / <session>`, whatever name the transport's error carried.
     #[test]
