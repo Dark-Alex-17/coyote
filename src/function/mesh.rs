@@ -640,8 +640,11 @@ mod peer_text_prefix_tests {
         }
     }
 
-    /// `with_prose_hints` takes the remedy off with a swap-remove; it is the last key, so
-    /// what the model sees keeps the other keys in the order the builders wrote them.
+    /// `with_prose_hints` takes the remedy off with a swap-remove; on the bare builder
+    /// output it is the last key, so the other keys keep the order the builders wrote
+    /// them. This pins the builder output alone: the live access request appends names
+    /// after the remedy, and the order the model sees for it is pinned by
+    /// `every_tool_asking_a_peer_that_has_not_trusted_this_instance_names_both_sides`.
     #[test]
     fn a_declined_result_after_the_prose_hints_serialises_in_a_fixed_order() {
         let refused = r#"{"status":"error","kind":"refused","message":"\"Bea\" (bbbbbbbb) refused the request: it has not trusted this session (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa). Its user can run .mesh access trust session aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (or .mesh access unblock session aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa if they blocked this session). (You do trust them.)","next_action":"Nothing on your side unblocks it: ask the user of \"Bea\" (bbbbbbbb) to run .mesh access trust session aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; unless they blocked this session or saw your key change, the request already reached them as a request to be trusted (.mesh access requests on their side)."}"#;
@@ -10621,6 +10624,35 @@ mod tests {
                 assert!(!text.contains("0xf1"), "{tool}: {text}");
                 assert!(!text.contains("no access"), "{tool}: {text}");
                 assert!(!text.contains('`'), "{tool}: {text}");
+                if tool == "request_access" {
+                    // The handler names the session after the remedy, so the prose hints'
+                    // swap-remove moves the last name into the remedy's slot.
+                    let keys: Vec<&str> = result
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    assert_eq!(
+                        keys,
+                        [
+                            "status",
+                            "kind",
+                            "message",
+                            "next_action",
+                            "session",
+                            "peer",
+                            "user"
+                        ],
+                        "{result}"
+                    );
+                    assert_eq!(
+                        serde_json::to_string(&result).unwrap(),
+                        format!(
+                            r#"{{"status":"error","kind":"refused","message":"\"{i8} / {d8}\" refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)","next_action":"Nothing on your side unblocks it: ask the user of \"{i8} / {d8}\" to run .mesh access trust session {own}; unless they blocked this session or saw your key change, the request already reached them as a request to be trusted (.mesh access requests on their side).","session":"{d8}","peer":"{to}","user":"{i8}"}}"#
+                        )
+                    );
+                }
             }
 
             let peers = handle_mesh_tool(

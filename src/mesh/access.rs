@@ -598,7 +598,8 @@ mod session_lead_tests {
     use super::*;
 
     /// The tool and the REPL share the busy and unreachable leads; only the tool leads an
-    /// untrusted request with the session.
+    /// untrusted request with the session. An incompatible version has no lead on either,
+    /// though its text opens on the session.
     #[test]
     fn an_access_failure_leads_with_the_session_as_each_surface_shows_it() {
         let throttled = AccessError::Throttled {
@@ -607,10 +608,17 @@ mod session_lead_tests {
         let unknown = AccessError::UnknownDestination {
             recently_seen: false,
         };
+        let incompatible = AccessError::IncompatibleVersion {
+            destination: "ab".repeat(16),
+            found: None,
+            min: 1,
+            max: 2,
+        };
         let cases = [
             (&AccessError::Untrusted, Some("The session"), None),
             (&unknown, Some("The session"), Some("The session")),
             (&throttled, Some("abababab"), Some("abababab")),
+            (&incompatible, None, None),
             (&AccessError::NotRunning, None, None),
         ];
         for (err, tool, repl) in cases {
