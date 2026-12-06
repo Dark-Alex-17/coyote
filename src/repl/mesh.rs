@@ -55,10 +55,10 @@ use crate::mesh::{
     HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState, InterfaceStatus,
     LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON, MeshPaths,
     MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
-    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, Surface, SyncError,
-    age_text, canonical_hash, canonicalize, decode_hex, destination_address, display_text,
-    hex_lower, human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes,
-    refuse_symlink, rfc3339_utc, session_tail, short, span_text,
+    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError, age_text,
+    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
+    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
+    rfc3339_utc, session_tail, short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -2897,9 +2897,10 @@ fn session_led_or_plain(text: String, who: &str, destination: &str) -> anyhow::E
 }
 
 /// An access request failure as the REPL shows it: a peer-side refusal or silence quoted
-/// as `quoted_peer_side` quotes it, and the peer of that refusal or a busy or unreachable
-/// session named by `who`, its `<user> / <session>` name, as `quoted_send_failure` names
-/// it.
+/// as `quoted_peer_side` quotes it, and the peer of that refusal or a busy, unreachable
+/// or not trusted session named by `who`, its `<user> / <session>` name, as
+/// `quoted_send_failure` names it. The trust command a not trusted line suggests names
+/// the session by its full hash, `destination`.
 fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyhow::Error {
     match &err {
         AccessError::Declined(d) => return quoted_failure(&err, d, who),
@@ -2915,14 +2916,16 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
         }
         _ => {}
     }
-    let Some(lead) = err.session_lead(Surface::Repl) else {
+    let Some(lead) = err.session_lead() else {
         return anyhow!(err.to_string());
     };
     let word = match err {
         AccessError::Throttled { .. } => "",
         _ => "Session ",
     };
-    let text = err.to_string();
+    let text = err
+        .to_string()
+        .replace("session <who>", &format!("session {destination}"));
     session_led(&text, &lead, word, who, destination).unwrap_or_else(|| anyhow!(text))
 }
 
@@ -3217,7 +3220,8 @@ mod peer_side_refusal_tests {
     }
 
     /// The lines each send and access failure that opens on the session reads in full,
-    /// and an untrusted access request, which keeps the error's own words.
+    /// an untrusted access request included, whose trust command names the full session
+    /// hash.
     #[test]
     fn a_send_or_access_failure_that_opens_on_the_session_reads_in_full() {
         let destination = "ab".repeat(16);
@@ -3245,7 +3249,7 @@ mod peer_side_refusal_tests {
             ),
             (
                 quoted_access_failure(AccessError::Untrusted, &destination, "Ann / laptop"),
-                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have heard.",
+                "Session Ann / laptop (abababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have heard.",
             ),
         ];
         for (shown, expected) in cases {
@@ -15076,18 +15080,25 @@ pub(crate) const PENDING_OWN_MARK: &str = "-> ";
 /// The `.mesh messaging broadcast` report: one row per recipient, named by `who` from its
 /// destination as every other line names a session, then the tally.
 /// The peers' names and their owners' remedies are quoted as they stand; the counts and
-/// this node's own hints follow the prefix.
+/// this node's own hints follow the prefix. A throttled or unreachable reason that opens
+/// on the words standing for the row's session drops them, since the row already names
+/// it. A refused reason keeps them: there the session is half of a joint subject ("Session
+/// <hash> and this Coyote speak ..."), so the rest cannot stand without it.
 fn render_broadcast(outcome: &BroadcastOutcome, who: impl Fn(&str) -> String) -> NoticeText {
     if outcome.recipients.is_empty() {
         return "No trusted session has a known path right now; nothing was sent. `.mesh people list` lists the sessions you have heard.".into();
     }
     let mut report = NoticeText::default();
     for recipient in &outcome.recipients {
+        let after_lead = recipient
+            .outcome
+            .session_lead(&recipient.destination)
+            .and_then(|(reason, lead)| session_tail(reason, &lead)?.strip_prefix(' '));
         let status = match &recipient.outcome {
             RecipientOutcome::Delivered => NoticeText::from("delivered"),
             RecipientOutcome::StoreAndForward => NoticeText::from("store-and-forward"),
             RecipientOutcome::Unreachable { reason } => {
-                NoticeText::from(format!("unreachable: {reason}"))
+                NoticeText::from(format!("unreachable: {}", after_lead.unwrap_or(reason)))
             }
             RecipientOutcome::Refused { reason } => NoticeText::from(format!("refused: {reason}")),
             RecipientOutcome::NotTrustedByPeer(refusal) => {
@@ -15096,9 +15107,10 @@ fn render_broadcast(outcome: &BroadcastOutcome, who: impl Fn(&str) -> String) ->
             RecipientOutcome::NoAnswer(no_answer) => {
                 NoticeText::default().peer(no_answer.unnamed_text())
             }
-            RecipientOutcome::Throttled { reason } => {
-                NoticeText::from(format!("throttled, not stored: {reason}"))
-            }
+            RecipientOutcome::Throttled { reason } => NoticeText::from(format!(
+                "throttled, not stored: {}",
+                after_lead.unwrap_or(reason)
+            )),
             RecipientOutcome::RetryLater { reason } => {
                 NoticeText::from(format!("not stored: {reason}"))
             }
@@ -15324,10 +15336,59 @@ mod broadcast_row_tests {
         .plain();
 
         let expected = format!(
-            "  cdcdcdcd / aaaaaaaa: delivered\n  cdcdcdcd / bbbbbbbb: throttled, not stored: bbbbbbbb refused it: busy. Try again in a minute.\n  cdcdcdcd / cccccccc: not stored: The message could not be sent: slow. Try again in a minute\nBulletin {}: 1 delivered, 0 store-and-forward, 0 unreachable, 0 refused, 1 throttled, 1 to retry.",
+            "  cdcdcdcd / aaaaaaaa: delivered\n  cdcdcdcd / bbbbbbbb: throttled, not stored: refused it: busy. Try again in a minute.\n  cdcdcdcd / cccccccc: not stored: The message could not be sent: slow. Try again in a minute\nBulletin {}: 1 delivered, 0 store-and-forward, 0 unreachable, 0 refused, 1 throttled, 1 to retry.",
             short(&"b1".repeat(16))
         );
         assert_eq!(text, expected);
+    }
+
+    /// An unreachable row whose reason opens on `Session <hash>` for that session drops
+    /// those words, since the row already names it. A refused row keeps them, because its
+    /// reason goes on with "and this Coyote" and needs its subject; a reason that opens
+    /// on anything else, another session's hash included, reads as it stands.
+    #[test]
+    fn unreachable_rows_name_the_session_once_and_refused_rows_keep_their_subject() {
+        let destination = "ab".repeat(16);
+        let other = "ef".repeat(16);
+        let row = |outcome: RecipientOutcome| RecipientReport {
+            destination: destination.clone(),
+            display_name: None,
+            outcome,
+        };
+        let unknown = |destination: &str| SendError::UnknownDestination {
+            destination: destination.to_string(),
+            recently_seen: false,
+        };
+        let outcome = BroadcastOutcome {
+            id: "b1".repeat(16),
+            recipients: vec![
+                row(RecipientOutcome::Unreachable {
+                    reason: unknown(&destination).to_string(),
+                }),
+                row(RecipientOutcome::Refused {
+                    reason: SendError::IncompatibleVersion {
+                        destination: destination.clone(),
+                        found: Some(9),
+                        min: 1,
+                        max: 2,
+                    }
+                    .to_string(),
+                }),
+                row(RecipientOutcome::Unreachable {
+                    reason: unknown(&other).to_string(),
+                }),
+                row(RecipientOutcome::Unreachable {
+                    reason: SendError::NoPropagationNode.to_string(),
+                }),
+            ],
+        };
+
+        let text = render_broadcast(&outcome, |_| "Ann / laptop".to_string()).plain();
+
+        assert_eq!(
+            text,
+            "  Ann / laptop (abababab): unreachable: could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.\n  Ann / laptop (abababab): refused: Session abababababababababababababababab and this Coyote speak incompatible mesh protocol versions: version 9 was refused by the side that supports 1..=2. One of the two needs upgrading before they can talk; `.mesh people list` names which.\n  Ann / laptop (abababab): unreachable: Session efefefefefefefefefefefefefefefef could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.\n  Ann / laptop (abababab): unreachable: That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard.\nBulletin b1b1b1b1: 0 delivered, 0 store-and-forward, 3 unreachable, 1 refused."
+        );
     }
 }
 

@@ -1895,16 +1895,19 @@ impl SendError {
         }
     }
 
-    /// The destination of a not trusted, unknown or unreachable, or busy failure, and the
-    /// words its text opens on that stand for that session. Every other failure gives
-    /// `None`, an incompatible version included, though its text also opens on the
-    /// session.
+    /// The destination of a not trusted, unknown or unreachable, or busy failure, or of a
+    /// session that left with no propagation node to hold the message, and the words its
+    /// text opens on that stand for that session. Every other failure gives `None`, an
+    /// incompatible version included, though its text also opens on the session.
     pub(crate) fn session_lead(&self) -> Option<(&str, String)> {
         match self {
             Self::NotTrusted { destination } | Self::UnknownDestination { destination, .. } => {
                 Some((destination, format!("Session {destination}")))
             }
             Self::Throttled { destination } => Some((destination, short(destination).to_string())),
+            Self::LeftNoPropagationNode {
+                destination, who, ..
+            } => Some((destination, who.clone())),
             _ => None,
         }
     }
@@ -2471,8 +2474,9 @@ fn recipient_outcome(sent: Result<SendOutcome, SendError>) -> RecipientOutcome {
 mod recipient_outcome_tests {
     use super::*;
 
-    /// A send failure that opens on the session leads with `Session <hash>` as typed, or
-    /// the short hash when the session is busy; the rest have no lead.
+    /// A send failure that opens on the session leads with `Session <hash>` as typed, the
+    /// short hash when the session is busy, or the name it was given when it left with no
+    /// propagation node to hold the message; the rest have no lead.
     #[test]
     fn a_send_failure_that_names_the_session_has_a_lead() {
         let typed = "AB".repeat(16);
@@ -2495,6 +2499,14 @@ mod recipient_outcome_tests {
                     destination: typed.clone(),
                 },
                 Some("ABABABAB".to_string()),
+            ),
+            (
+                SendError::LeftNoPropagationNode {
+                    destination: typed.clone(),
+                    who: "Bob / desk".to_string(),
+                    age: "2m ago".to_string(),
+                },
+                Some("Bob / desk".to_string()),
             ),
             (
                 SendError::IncompatibleVersion {
