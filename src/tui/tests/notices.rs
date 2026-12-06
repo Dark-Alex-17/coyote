@@ -266,7 +266,10 @@ fn a_crowded_footer_drops_the_label_before_the_mute() {
         file(&mut harness, NoticeSource::Job, "job_1", "done");
         let frame = harness.draw();
         assert_welcome_snapshot(&format!("narrow_footer_{width}x{height}"), &frame);
-        assert!(!frame.contains("notifications"), "{frame}");
+        assert!(
+            !row_text(&harness, height - 1).contains("notifications"),
+            "{frame}"
+        );
         if width == 80 {
             assert!(
                 row_text(&harness, height - 1).contains(" . ● 1 (muted)"),
@@ -971,14 +974,15 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
             .map(|line| line.to_string())
             .unwrap_or_default()
     };
-    let with_notices = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notices  Ctrl+X = todo";
+    let with_notices =
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo";
     let mut harness = Harness::standalone(80, 24);
     assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
 
     file(&mut harness, NoticeSource::Job, "job_1", "done");
     assert_eq!(status(&harness, 80), with_notices);
     assert!(harness.draw().contains(with_notices));
-    let without_todo = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notices";
+    let without_todo = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications";
     assert_eq!(status(&harness, without_todo.len() as u16), without_todo);
     assert_eq!(
         status(&harness, without_todo.len() as u16 - 1),
@@ -987,7 +991,7 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
     harness.type_text("draft");
     assert_eq!(
         status(&harness, 80),
-        "Alt+T = tasks  Alt+S = threads  Alt+A = notices  Ctrl+X = todo"
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo"
     );
     press_ctrl(&mut harness, 'c');
 

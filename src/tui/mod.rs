@@ -192,7 +192,7 @@ const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
 /// before it.
 const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
-const NOTICES_HINT: &str = "Alt+A = notices";
+const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
 
 /// The idle hint's `key = label` entries as key and label spans: each
