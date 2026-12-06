@@ -560,8 +560,6 @@ impl<T: Default> Recent<T> {
 mod tests {
     use super::super::ListedFile;
     use super::*;
-    use crate::mesh::card::build_card;
-    use crate::mesh::card_memory::CardMemory;
     use crate::mesh::message::PEER_WIRE_VERSION;
     use crate::mesh::test_support::map;
     use rmpv::Value;
@@ -919,20 +917,9 @@ mod tests {
     #[test]
     fn a_not_shared_answer_is_read_against_the_claims_alone() {
         let memory = PeerMemory::default();
-        let cards = CardMemory::default();
         let now = SystemTime::now();
         let reason = |path: &str| not_shared_reason(&memory, PEER_DEST, PEER_IDENTITY, path, now);
         assert_eq!(reason("docs/a.md"), NotSharedReason::Unknown);
-
-        cards.remember_card(
-            PEER_DEST,
-            build_card(None, None, None, None, None, &[], now),
-        );
-        assert_eq!(
-            reason("docs/a.md"),
-            NotSharedReason::Unknown,
-            "a card without `fetch` explains nothing: the peer answered, so it serves"
-        );
 
         memory.remember_reference(PEER_DEST, PEER_IDENTITY, "m-1", "docs/a.md");
         assert_eq!(
