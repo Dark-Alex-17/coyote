@@ -48,7 +48,7 @@ use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
-    Surface, already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
+    already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
     redact_hashes, rfc3339_utc, short,
 };
 use crate::render::{QuotingError, error_notice};
@@ -565,16 +565,12 @@ impl AccessError {
         self.decline_log_text()
     }
 
-    /// The words an unreachable or busy failure opens on that stand for the session, as
-    /// `surface` shows it, and on the tool a not trusted one too. The REPL shows an
-    /// untrusted request in the error's own words, so it has no lead there. Every other
-    /// failure gives `None`, an incompatible version included.
-    pub(crate) fn session_lead(&self, surface: Surface) -> Option<String> {
-        match (self, surface) {
-            (Self::Untrusted, Surface::Tool) | (Self::UnknownDestination { .. }, _) => {
-                Some("The session".to_string())
-            }
-            (Self::Throttled { destination }, _) => Some(short(destination).to_string()),
+    /// The words a not trusted, unreachable or busy failure opens on that stand for the
+    /// session. Every other failure gives `None`, an incompatible version included.
+    pub(crate) fn session_lead(&self) -> Option<String> {
+        match self {
+            Self::Untrusted | Self::UnknownDestination { .. } => Some("The session".to_string()),
+            Self::Throttled { destination } => Some(short(destination).to_string()),
             _ => None,
         }
     }
@@ -597,11 +593,10 @@ impl DeclineLog for AccessError {
 mod session_lead_tests {
     use super::*;
 
-    /// The tool and the REPL share the busy and unreachable leads; only the tool leads an
-    /// untrusted request with the session. An incompatible version has no lead on either,
-    /// though its text opens on the session.
+    /// A not trusted, unreachable or busy request leads with the session. An incompatible
+    /// version has no lead, though its text opens on the session.
     #[test]
-    fn an_access_failure_leads_with_the_session_as_each_surface_shows_it() {
+    fn an_access_failure_that_opens_on_the_session_has_a_lead() {
         let throttled = AccessError::Throttled {
             destination: "ab".repeat(16),
         };
@@ -615,19 +610,14 @@ mod session_lead_tests {
             max: 2,
         };
         let cases = [
-            (
-                &AccessError::Untrusted,
-                Some("The session"),
-                Some("The session"),
-            ),
-            (&unknown, Some("The session"), Some("The session")),
-            (&throttled, Some("abababab"), Some("abababab")),
-            (&incompatible, None, None),
-            (&AccessError::NotRunning, None, None),
+            (&AccessError::Untrusted, Some("The session")),
+            (&unknown, Some("The session")),
+            (&throttled, Some("abababab")),
+            (&incompatible, None),
+            (&AccessError::NotRunning, None),
         ];
-        for (err, tool, repl) in cases {
-            assert_eq!(err.session_lead(Surface::Tool).as_deref(), tool, "{err:?}");
-            assert_eq!(err.session_lead(Surface::Repl).as_deref(), repl, "{err:?}");
+        for (err, lead) in cases {
+            assert_eq!(err.session_lead().as_deref(), lead, "{err:?}");
         }
     }
 }

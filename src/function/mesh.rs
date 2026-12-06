@@ -26,8 +26,8 @@ use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;
 use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict, same_hash};
 use crate::mesh::{
-    InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions, Surface, canonical_hash,
-    decode_hex, display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
+    InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions, canonical_hash, decode_hex,
+    display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
 };
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::untrusted_content::{wrap, wrap_own, wrap_short};
@@ -1034,8 +1034,9 @@ fn session_led(text: &str, lead: &str, who: &Who, destination: &str) -> String {
 }
 
 /// `send_error` for a failure that names the session it was sent to: a session that is
-/// not trusted, cannot be reached or is busy is named by `<user> / <session>` and its
-/// session hash rather than by the hash alone, and the result carries the names.
+/// not trusted, cannot be reached, is busy or left with no propagation node to hold the
+/// message is named by `<user> / <session>` and its session hash rather than by the hash
+/// or its own names alone, and the result carries the names.
 fn named_send_error(err: &SendError, naming: &Naming, identity: Option<&str>) -> Value {
     let mut result = send_error(err);
     let Some((destination, lead)) = err.session_lead() else {
@@ -2023,7 +2024,7 @@ async fn handle_request_access(slot: &MeshSlot, args: &Value) -> Result<Value> {
 /// The words an access failure opens on that stand for the session it was sent to, for
 /// the failures that name one.
 fn access_error_lead(err: &AccessError) -> Option<String> {
-    err.session_lead(Surface::Tool)
+    err.session_lead()
 }
 
 /// What a propagation node holds for a session that had gone: a reply, which only the
