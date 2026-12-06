@@ -13276,9 +13276,10 @@ mod mesh_docs {
                 &["fn record_human_reply(", "fn announce_expired("][..],
             ),
             (
-                "src/mesh/file_share/mod.rs",
-                &["fn not_shared_sentence("][..],
+                "src/mesh/file_share/memory.rs",
+                &["fn forget_identity("][..],
             ),
+            ("src/mesh/file_share/client.rs", &["fn rule_of("][..]),
             (
                 "src/repl/mesh.rs",
                 &["fn render_pending(", "fn answer_footer("][..],
