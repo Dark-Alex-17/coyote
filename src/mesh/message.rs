@@ -1895,6 +1895,20 @@ impl SendError {
         }
     }
 
+    /// The destination of a not trusted, unknown or unreachable, or busy failure, and the
+    /// words its text opens on that stand for that session. Every other failure gives
+    /// `None`, an incompatible version included, though its text also opens on the
+    /// session.
+    pub(crate) fn session_lead(&self) -> Option<(&str, String)> {
+        match self {
+            Self::NotTrusted { destination } | Self::UnknownDestination { destination, .. } => {
+                Some((destination, format!("Session {destination}")))
+            }
+            Self::Throttled { destination } => Some((destination, short(destination).to_string())),
+            _ => None,
+        }
+    }
+
     /// The sentence as a log line carries it: the peer is named by its short hash alone.
     pub(crate) fn log_text(&self) -> String {
         match self {
@@ -2349,6 +2363,20 @@ pub(crate) enum RecipientOutcome {
     },
 }
 
+impl RecipientOutcome {
+    /// The reason of an outcome whose text opens on the session at `destination`, and the
+    /// words it opens on that stand for that session; `None` for the rest.
+    pub(crate) fn session_lead(&self, destination: &str) -> Option<(&str, String)> {
+        match self {
+            Self::Throttled { reason } => Some((reason, short(destination).to_string())),
+            Self::Unreachable { reason } | Self::Refused { reason } => {
+                Some((reason, format!("Session {destination}")))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RecipientReport {
     pub destination: String,
@@ -2442,6 +2470,90 @@ fn recipient_outcome(sent: Result<SendOutcome, SendError>) -> RecipientOutcome {
 #[cfg(test)]
 mod recipient_outcome_tests {
     use super::*;
+
+    /// A send failure that opens on the session leads with `Session <hash>` as typed, or
+    /// the short hash when the session is busy; the rest have no lead.
+    #[test]
+    fn a_send_failure_that_names_the_session_has_a_lead() {
+        let typed = "AB".repeat(16);
+        let cases = [
+            (
+                SendError::NotTrusted {
+                    destination: typed.clone(),
+                },
+                Some(format!("Session {typed}")),
+            ),
+            (
+                SendError::UnknownDestination {
+                    destination: typed.clone(),
+                    recently_seen: true,
+                },
+                Some(format!("Session {typed}")),
+            ),
+            (
+                SendError::Throttled {
+                    destination: typed.clone(),
+                },
+                Some("ABABABAB".to_string()),
+            ),
+            (
+                SendError::IncompatibleVersion {
+                    destination: typed.clone(),
+                    found: None,
+                    min: 1,
+                    max: 2,
+                },
+                None,
+            ),
+            (SendError::NotRunning, None),
+        ];
+        for (err, lead) in cases {
+            let found = err.session_lead();
+            assert_eq!(
+                found.as_ref().map(|(_, lead)| lead),
+                lead.as_ref(),
+                "{err:?}"
+            );
+            if let Some((destination, _)) = found {
+                assert_eq!(destination, typed, "{err:?}");
+            }
+        }
+    }
+
+    /// A broadcast row's reason leads with the short hash when the session is busy and
+    /// with `Session <hash>` when it was unreachable or refused; the rest have no lead.
+    #[test]
+    fn a_recipient_outcome_that_names_the_session_has_a_lead() {
+        let destination = "ab".repeat(16);
+        let reason = || "why".to_string();
+        let cases = [
+            (
+                RecipientOutcome::Throttled { reason: reason() },
+                Some("abababab".to_string()),
+            ),
+            (
+                RecipientOutcome::Unreachable { reason: reason() },
+                Some(format!("Session {destination}")),
+            ),
+            (
+                RecipientOutcome::Refused { reason: reason() },
+                Some(format!("Session {destination}")),
+            ),
+            (RecipientOutcome::RetryLater { reason: reason() }, None),
+            (RecipientOutcome::Delivered, None),
+        ];
+        for (outcome, lead) in cases {
+            let found = outcome.session_lead(&destination);
+            assert_eq!(
+                found.as_ref().map(|(_, lead)| lead),
+                lead.as_ref(),
+                "{outcome:?}"
+            );
+            if let Some((reason, _)) = found {
+                assert_eq!(reason, "why", "{outcome:?}");
+            }
+        }
+    }
 
     /// Every wait that ran out short of the peer's silence and was not stored, and an
     /// answer cut off on its way back, is the retry in a broadcast row too, with the

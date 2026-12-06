@@ -1583,6 +1583,7 @@ mod tests {
             (Module::ReplMesh, "resolve_pending_id", Kind::Error),
             (Module::ReplMesh, "whole_id_refusal", Kind::Error),
             (Module::ReplMesh, "quoted_peer_side", Kind::Error),
+            (Module::ReplMesh, "quoted_failure", Kind::Error),
             (Module::ReplMesh, "quoted_status_failure", Kind::Error),
             (Module::ReplMesh, "quoted_send_failure", Kind::Error),
             (Module::ReplMesh, "quoted_access_failure", Kind::Error),

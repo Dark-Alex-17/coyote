@@ -9,6 +9,7 @@ use crate::mesh::brief::{Brief, BriefSource};
 use crate::mesh::card::{
     CardSource, DISPLAY_NAME_MAX_CHARS, StatusError, StatusHandler, render_for_human,
 };
+use crate::mesh::decline::PeerDecline;
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoySessions, RememberedOf};
 use crate::mesh::events::TrustHookObserver;
 use crate::mesh::file_share::{
@@ -54,10 +55,10 @@ use crate::mesh::{
     HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState, InterfaceStatus,
     LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON, MeshPaths,
     MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
-    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError, age_text,
-    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
-    rfc3339_utc, short, span_text,
+    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, Surface, SyncError,
+    age_text, canonical_hash, canonicalize, decode_hex, destination_address, display_text,
+    hex_lower, human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes,
+    refuse_symlink, rfc3339_utc, session_tail, short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -2823,12 +2824,18 @@ fn quoted_peer_side(
     QuotingError::wrap(text)
 }
 
+/// A peer-side refusal or silence quoted as `quoted_peer_side` quotes it, with the peer
+/// named `who`.
+fn quoted_failure(err: &dyn std::fmt::Display, d: &PeerDecline, who: &str) -> anyhow::Error {
+    quoted_peer_side(err, d, d.clone().named(Some(who)).notice())
+}
+
 /// A status failure as the REPL shows it: a peer-side refusal or silence quoted as
 /// `quoted_peer_side` quotes it, the session named `who`, its `<user> / <session>`
 /// name, as the progress line named it.
 fn quoted_status_failure(err: StatusError, who: &str) -> anyhow::Error {
     match &err {
-        StatusError::Declined(d) => quoted_peer_side(&err, d, d.clone().named(Some(who)).notice()),
+        StatusError::Declined(d) => quoted_failure(&err, d, who),
         _ => err.into(),
     }
 }
@@ -2838,10 +2845,8 @@ fn quoted_status_failure(err: StatusError, who: &str) -> anyhow::Error {
 /// session's hash (busy, unreachable, not trusted) opened on `who`, its
 /// `<user> / <session>` name, quoted as it stands, with the short hash after it.
 fn quoted_send_failure(err: anyhow::Error, who: &str) -> anyhow::Error {
-    let (word, lead, destination) = match err.downcast_ref::<SendError>() {
-        Some(send @ SendError::Declined(d)) => {
-            return quoted_peer_side(send, d, d.clone().named(Some(who)).notice());
-        }
+    let send = match err.downcast_ref::<SendError>() {
+        Some(send @ SendError::Declined(d)) => return quoted_failure(send, d, who),
         Some(SendError::LeftNoPropagationNode { who: owner_who, .. }) => {
             let text = err.to_string();
             return match text.strip_prefix(owner_who.as_str()) {
@@ -2849,19 +2854,17 @@ fn quoted_send_failure(err: anyhow::Error, who: &str) -> anyhow::Error {
                 None => err,
             };
         }
-        Some(SendError::Throttled { destination }) => {
-            ("", short(destination).to_string(), destination.clone())
-        }
-        Some(
-            SendError::UnknownDestination { destination, .. }
-            | SendError::NotTrusted { destination },
-        ) => (
-            "Session ",
-            format!("Session {destination}"),
-            destination.clone(),
-        ),
-        _ => return err,
+        Some(send) => send,
+        None => return err,
     };
+    let Some((destination, lead)) = send.session_lead() else {
+        return err;
+    };
+    let word = match send {
+        SendError::Throttled { .. } => "",
+        _ => "Session ",
+    };
+    let destination = destination.to_string();
     session_led(&err.to_string(), &lead, word, who, &destination).unwrap_or(err)
 }
 
@@ -2875,7 +2878,7 @@ fn session_led(
     who: &str,
     destination: &str,
 ) -> Option<anyhow::Error> {
-    let tail = text.strip_prefix(lead)?;
+    let tail = session_tail(text, lead)?;
     let hash = hash_after(who, destination);
     Some(QuotingError::wrap(
         NoticeText::from(word)
@@ -2898,10 +2901,8 @@ fn session_led_or_plain(text: String, who: &str, destination: &str) -> anyhow::E
 /// session named by `who`, its `<user> / <session>` name, as `quoted_send_failure` names
 /// it.
 fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyhow::Error {
-    let (word, lead) = match &err {
-        AccessError::Declined(d) => {
-            return quoted_peer_side(&err, d, d.clone().named(Some(who)).notice());
-        }
+    match &err {
+        AccessError::Declined(d) => return quoted_failure(&err, d, who),
         AccessError::Direct(RequestError::LinkDropped) => {
             return answer_dropped_failure(
                 "access request",
@@ -2912,9 +2913,14 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
                 ),
             );
         }
-        AccessError::Throttled { destination } => ("", short(destination).to_string()),
-        AccessError::UnknownDestination { .. } => ("Session ", "The session".to_string()),
-        _ => return anyhow!(err.to_string()),
+        _ => {}
+    }
+    let Some(lead) = err.session_lead(Surface::Repl) else {
+        return anyhow!(err.to_string());
+    };
+    let word = match err {
+        AccessError::Throttled { .. } => "",
+        _ => "Session ",
     };
     let text = err.to_string();
     session_led(&text, &lead, word, who, destination).unwrap_or_else(|| anyhow!(text))
@@ -2925,9 +2931,7 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
 /// it.
 fn quoted_fetch_failure(err: FileShareError, who: &str) -> anyhow::Error {
     match &err {
-        FileShareError::Declined(d) => {
-            quoted_peer_side(&err, d, d.clone().named(Some(who)).notice())
-        }
+        FileShareError::Declined(d) => quoted_failure(&err, d, who),
         _ => anyhow!(err.to_string()),
     }
 }
@@ -3210,6 +3214,71 @@ mod peer_side_refusal_tests {
         assert!(!text.contains(&destination), "{text}");
         let other = quoted_access_failure(AccessError::NotRunning, &destination, "Ann / laptop");
         assert_eq!(other.to_string(), AccessError::NotRunning.to_string());
+    }
+
+    /// The lines each send and access failure that opens on the session reads in full,
+    /// and an untrusted access request, which keeps the error's own words.
+    #[test]
+    fn a_send_or_access_failure_that_opens_on_the_session_reads_in_full() {
+        let destination = "ab".repeat(16);
+        let cases: Vec<(anyhow::Error, &str)> = vec![
+            (
+                quoted_send_failure(
+                    SendError::UnknownDestination {
+                        destination: destination.clone(),
+                        recently_seen: false,
+                    }
+                    .into(),
+                    "Ann / laptop",
+                ),
+                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.",
+            ),
+            (
+                quoted_access_failure(
+                    AccessError::UnknownDestination {
+                        recently_seen: false,
+                    },
+                    &destination,
+                    "Ann / laptop",
+                ),
+                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+            ),
+            (
+                quoted_access_failure(AccessError::Untrusted, &destination, "Ann / laptop"),
+                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have heard.",
+            ),
+        ];
+        for (shown, expected) in cases {
+            assert_eq!(
+                shown_as(shown, None, CommandPrefix::Dot),
+                format!("Error: {expected}")
+            );
+        }
+    }
+
+    /// A refusal that opens on another session's hash keeps its words as they stand, and
+    /// one that opens on the session itself is opened on its `<user> / <session>` name.
+    #[test]
+    fn a_refusal_opens_on_the_sessions_name_only_when_it_opens_on_the_session() {
+        let destination = "ab".repeat(16);
+        let other = "cd".repeat(16);
+        let refusal = |hash: &str| format!("{} {STATUS_UNREACHABLE_TAIL}", unreachable_head(hash));
+        assert_eq!(
+            shown_as(
+                session_led_or_plain(refusal(&other), "Ann / laptop", &destination),
+                None,
+                CommandPrefix::Dot
+            ),
+            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+        );
+        assert_eq!(
+            shown_as(
+                session_led_or_plain(refusal(&destination), "Ann / laptop", &destination),
+                None,
+                CommandPrefix::Dot
+            ),
+            "Error: Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+        );
     }
 
     /// A fetch the session refused or left unanswered names it the way the fetch line

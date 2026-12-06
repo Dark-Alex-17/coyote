@@ -221,6 +221,20 @@ pub(crate) fn canonical_hash(text: &str) -> Option<String> {
         .then(|| text.to_ascii_lowercase())
 }
 
+/// Where a failure is shown: a mesh tool's result or a REPL line. A failure that names
+/// the session may open on different words in each.
+#[derive(Clone, Copy)]
+pub(crate) enum Surface {
+    Tool,
+    Repl,
+}
+
+/// What follows in `text` after `lead`, the words that stand for the session it names;
+/// `None` when `text` does not open on `lead`.
+pub(crate) fn session_tail<'a>(text: &'a str, lead: &str) -> Option<&'a str> {
+    text.strip_prefix(lead)
+}
+
 /// Peer or local text as this node may show or send it: terminal escape sequences stripped,
 /// every other control character and the line and paragraph separators a space, the
 /// invisible formatting characters and variation selectors dropped, trimmed, and cut to
