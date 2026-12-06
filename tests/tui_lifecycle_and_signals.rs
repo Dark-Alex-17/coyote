@@ -25,6 +25,7 @@ mod binary_lifecycle {
     use std::path::Path;
     use std::time::Duration;
 
+    use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
 
@@ -709,9 +710,12 @@ mod binary_lifecycle {
         }
     }
 
-    /// A streamed dry-run reply: the turn shows its working status row, then
-    /// the rendered reply lands in the transcript while the UI stays live
-    /// enough to take Ctrl+D afterwards.
+    /// A streamed dry-run reply lands rendered in the transcript and the UI
+    /// stays live enough to take Ctrl+D afterwards. Whether its working row
+    /// is ever drawn depends on the host: frames fold every change made
+    /// within one frame interval, and a dry-run turn can begin and end
+    /// inside one. The working row is checked on a held stream instead, in
+    /// `a_turn_shows_the_working_row_before_its_reply_lands`.
     #[test]
     fn a_typed_prompt_gets_a_dry_run_reply_in_the_transcript() {
         let dir = fresh_config_dir("reply");
@@ -722,17 +726,6 @@ mod binary_lifecycle {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.send(MARKDOWN_PROMPT).unwrap();
         let transcript = wait_for_rendered_reply(&mut pty);
-        let working = transcript
-            .find("Working")
-            .unwrap_or_else(|| panic!("no working status row was shown:\n{transcript}"));
-        let squeezed_after: String = transcript[working..]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            squeezed_after.contains("zebraandquartzmarker"),
-            "the reply was painted before the working row:\n{transcript}"
-        );
         assert!(
             transcript.contains("**zebra**"),
             "the user's own prompt never reached the screen:\n{transcript}"
@@ -742,6 +735,46 @@ mod binary_lifecycle {
         let transcript_end = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
         assert_eq!(exit_code(&transcript_end), 0, "{transcript_end}");
         assert_tty_restored(&transcript_end);
+    }
+
+    /// A turn shows its working status row while its reply is still to come,
+    /// and the reply lands after it. The fake holds the stream at a gate, so
+    /// the turn outlasts any frame interval and the order does not depend on
+    /// how fast the host is.
+    #[test]
+    fn a_turn_shows_the_working_row_before_its_reply_lands() {
+        let dir = fresh_config_dir("working-row");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+            Chunk::WaitFor(release.clone()),
+            Chunk::Text("the held reply wr7-r".to_string()),
+        ])]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_tui(&dir, &[]);
+
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        let sent_at = pty.raw().len();
+        pty.send(b"hold the reply\r").unwrap();
+        let before_gate = wait_for_squeezed_after(&mut pty, "Working", sent_at, "the working row");
+        assert!(
+            !squeezed(&strip_ansi(&before_gate)).contains(&squeezed("the held reply wr7-r")),
+            "the reply was on screen before the stream let it through:\n{before_gate}"
+        );
+        let gate_at = pty.raw().len();
+        fs::write(&release, b"").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            "the held reply wr7-r",
+            gate_at,
+            "the reply once the stream goes on",
+        );
+
+        pty.send(b"\x04").unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+        assert_tty_restored(&transcript);
+        assert_eq!(fake.served(), 1, "{transcript}");
     }
 
     /// A `.exit session` command turn renders its "Save session?" modal and
