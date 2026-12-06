@@ -378,12 +378,17 @@ pub(super) struct Theme {
     pub(super) thread_running: Style,
     pub(super) thread_completed: Style,
     pub(super) thread_failed: Style,
-    /// A notice's kind in its toast: a request waiting on the user, a
-    /// finished job or a mesh event, a message or a reply. The other kinds
+    /// A notice's kind wherever it is drawn: the toast, the list row and
+    /// the opened notice. A request waiting on the user, a finished job or
+    /// a mesh event, a message or a reply, a failed job; the other kinds
     /// are drawn in `faded`.
-    pub(super) notice_orange: Style,
-    pub(super) notice_green: Style,
-    pub(super) notice_accent: Style,
+    pub(super) notice_attention: Style,
+    pub(super) notice_event: Style,
+    pub(super) notice_message: Style,
+    pub(super) notice_failed: Style,
+    /// The notification list's selection mark and the opened notice's
+    /// border.
+    pub(super) notice_frame: Style,
     /// The dot that marks notices waiting on an answer, in the toast and
     /// the footer.
     pub(super) notice_needs_you: Style,
@@ -463,9 +468,11 @@ impl Theme {
             thread_running: thread(threads.running),
             thread_completed: thread(threads.completed),
             thread_failed: thread(threads.failed),
-            notice_orange: thread(threads.running),
-            notice_green: thread(threads.completed),
-            notice_accent: thread(your_turn.accent),
+            notice_attention: thread(threads.running),
+            notice_event: thread(threads.completed),
+            notice_message: thread(your_turn.accent),
+            notice_failed: thread(threads.failed),
+            notice_frame: thread(your_turn.accent),
             notice_needs_you: paint(BOLD, rgb(threads.running)),
             selection: if no_color {
                 Style::new().add_modifier(Modifier::REVERSED)
@@ -578,6 +585,7 @@ mod tests {
                 Style::new().fg(rgb(threads.completed))
             );
             assert_eq!(theme.thread_failed, Style::new().fg(rgb(threads.failed)));
+            assert_eq!(theme.notice_failed, theme.thread_failed);
             let plain = Theme::new(truecolor.markdown_render(), true, light);
             for style in [
                 plain.thread_running,
@@ -685,9 +693,11 @@ mod tests {
             (coloured.user_prompt_tint, plain.user_prompt_tint),
             (coloured.user_prompt_bar, plain.user_prompt_bar),
             (coloured.image_placeholder, plain.image_placeholder),
-            (coloured.notice_orange, plain.notice_orange),
-            (coloured.notice_green, plain.notice_green),
-            (coloured.notice_accent, plain.notice_accent),
+            (coloured.notice_attention, plain.notice_attention),
+            (coloured.notice_event, plain.notice_event),
+            (coloured.notice_message, plain.notice_message),
+            (coloured.notice_failed, plain.notice_failed),
+            (coloured.notice_frame, plain.notice_frame),
             (coloured.notice_needs_you, plain.notice_needs_you),
         ];
         for (coloured, plain) in pairs {
@@ -725,14 +735,18 @@ mod tests {
         assert!(coloured.image_placeholder.fg.is_some());
         assert_eq!(plain.image_placeholder, Style::new());
         for notice in [
-            coloured.notice_orange,
-            coloured.notice_green,
-            coloured.notice_accent,
+            coloured.notice_attention,
+            coloured.notice_event,
+            coloured.notice_message,
+            coloured.notice_failed,
+            coloured.notice_frame,
             coloured.notice_needs_you,
         ] {
             assert!(notice.fg.is_some(), "{notice:?}");
         }
         assert_eq!(plain.notice_needs_you, BOLD);
+        assert_eq!(coloured.notice_failed, coloured.thread_failed);
+        assert_eq!(plain.notice_failed, plain.thread_failed);
     }
 
     /// The box waits on the user whenever no turn runs or a question is

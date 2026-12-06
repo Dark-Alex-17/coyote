@@ -182,12 +182,12 @@ fn an_escalated_question_files_exactly_one_notice() {
     assert_eq!(store.unread(), 1);
     assert_eq!(store.unread_needing_you(), 1);
     let filed = store.newest_first();
-    assert_eq!(filed[0].source, NoticeSource::Escalation);
-    assert_eq!(filed[0].who, "Priya / reviewer");
+    assert_eq!(filed[0].source(), NoticeSource::Escalation);
+    assert_eq!(filed[0].who(), "Priya / reviewer");
     assert!(
-        filed[0].summary.starts_with("Asks: share docs/plan.md?"),
+        filed[0].summary().starts_with("Asks: share docs/plan.md?"),
         "{}",
-        filed[0].summary
+        filed[0].summary()
     );
 }
 
@@ -532,7 +532,7 @@ fn the_toast_takes_its_source_colour_and_the_mark_its_own() {
     let theme = &harness.app.theme;
     let buffer = harness.terminal.backend().buffer();
     let glyph = &buffer[(TOAST_X + 1, 0)];
-    assert_eq!(glyph.fg, theme.notice_orange.fg.unwrap(), "{frame}");
+    assert_eq!(glyph.fg, theme.notice_attention.fg.unwrap(), "{frame}");
     assert!(glyph.modifier.contains(Modifier::BOLD), "{frame}");
     let mark = (TOAST_X..80)
         .map(|x| &buffer[(x, 0)])
@@ -752,11 +752,11 @@ fn a_finished_job_files_a_notice_and_no_cell() {
     assert_eq!(store.unread(), 2);
     assert_eq!(store.unread_needing_you(), 0);
     let newest_first = store.newest_first();
-    assert_eq!(newest_first[0].summary, "web_search finished");
-    assert_eq!(newest_first[0].source, NoticeSource::Job);
-    assert_eq!(newest_first[1].source, NoticeSource::JobFailed);
-    assert_eq!(newest_first[1].who, "job_unknown");
-    assert_eq!(newest_first[1].summary, "execute_command failed: exit 1");
+    assert_eq!(newest_first[0].summary(), "web_search finished");
+    assert_eq!(newest_first[0].source(), NoticeSource::Job);
+    assert_eq!(newest_first[1].source(), NoticeSource::JobFailed);
+    assert_eq!(newest_first[1].who(), "job_unknown");
+    assert_eq!(newest_first[1].summary(), "execute_command failed: exit 1");
     assert!(harness.app.transcript.welcome_only());
 }
 
@@ -805,13 +805,13 @@ fn a_failed_job_notice_sums_up_in_the_error_s_first_line() {
     assert!(
         newest_first
             .iter()
-            .all(|notice| notice.source == NoticeSource::JobFailed)
+            .all(|notice| notice.source() == NoticeSource::JobFailed)
     );
-    assert_eq!(newest_first[0].summary, "web_search failed");
-    assert_eq!(newest_first[0].body, "web_search failed");
-    assert_eq!(newest_first[1].summary, "execute_command failed: exit 1");
+    assert_eq!(newest_first[0].summary(), "web_search failed");
+    assert_eq!(newest_first[0].body(), "web_search failed");
+    assert_eq!(newest_first[1].summary(), "execute_command failed: exit 1");
     assert_eq!(
-        newest_first[1].body,
+        newest_first[1].body(),
         "execute_command failed: exit 1\nstderr: boom"
     );
 }
@@ -842,9 +842,9 @@ fn a_mesh_notice_lands_in_the_store_and_prints_nothing() {
     assert_eq!(store.unread(), 1);
     assert_eq!(store.unread_needing_you(), 1);
     let filed = store.newest_first();
-    assert_eq!(filed[0].source, NoticeSource::Knock);
-    assert_eq!(filed[0].who, "Contact request");
-    assert_eq!(filed[0].summary, "notice-probe-k7w asks to be trusted");
+    assert_eq!(filed[0].source(), NoticeSource::Knock);
+    assert_eq!(filed[0].who(), "Contact request");
+    assert_eq!(filed[0].summary(), "notice-probe-k7w asks to be trusted");
     assert!(harness.app.transcript.welcome_only());
 }
 
@@ -903,7 +903,7 @@ fn reading_notices_in_the_list_dirties_the_session_with_them_read() {
 /// More filed while the context is away than the store holds: the newest
 /// reach it.
 #[test]
-fn past_the_cap_the_newest_unsynced_notices_reach_the_context() {
+fn past_the_cap_the_newest_pending_notices_reach_the_context() {
     let mut ctx = chat_ctx();
     let mut harness = Harness::for_ctx(&ctx);
     harness.app.sync_from_ctx(&mut ctx);
@@ -924,7 +924,7 @@ fn past_the_cap_the_newest_unsynced_notices_reach_the_context() {
         .notices
         .newest_first()
         .into_iter()
-        .map(|notice| notice.summary.as_str())
+        .map(|notice| notice.summary())
         .collect();
     assert_eq!(summaries[0], format!("job {} done", filed - 1));
     assert_eq!(summaries[NOTICES_MAX - 1], "job 2 done");
@@ -1301,7 +1301,7 @@ fn d_dismisses_the_selected_or_opened_notice_and_shift_d_all_of_them() {
     assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Notices));
     let remaining = harness.app.notices.store().newest_first();
     assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].who, "Mail sync");
+    assert_eq!(remaining[0].who(), "Mail sync");
 
     harness.press_event(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
     let frame = harness.draw();
@@ -1331,8 +1331,8 @@ fn a_notice_read_or_dismissed_while_the_context_is_away_stays_so_once_it_is_back
 
     let kept = ctx.notices.newest_first();
     assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].who, "Jo");
-    assert!(kept[0].read);
+    assert_eq!(kept[0].who(), "Jo");
+    assert!(kept[0].read());
     assert_eq!(shown, ctx.notices);
 }
 
@@ -1344,10 +1344,7 @@ fn c_puts_an_escalation_s_answer_command_in_the_composer() {
     let mut harness = Harness::standalone(80, 24);
     escalate_through_the_slot(&mut harness, "Priya / reviewer", "share docs/plan.md?");
     let filed = harness.app.notices.store().newest_first();
-    assert_eq!(
-        filed[0].next_step.as_deref(),
-        Some(".mesh envoy answer q-1 \"\"")
-    );
+    assert_eq!(filed[0].next_step(), Some(".mesh envoy answer q-1 \"\""));
 
     open_the_list(&mut harness);
     open_the_selected(&mut harness);
@@ -1430,7 +1427,7 @@ fn shift_d_on_an_empty_list_queues_no_change() {
     let mut harness = Harness::standalone(80, 24);
     open_the_list(&mut harness);
     harness.press_event(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
-    assert!(harness.app.notices.unsynced().is_empty());
+    assert!(harness.app.notices.pending().is_empty());
 }
 
 /// The pager opened over a notice takes the list under it along, so
@@ -1466,6 +1463,7 @@ fn a_failed_job_toasts_as_failed_in_its_own_colour() {
     harness.render();
     let glyph = cell_at(&harness, 0, "✗ Job failed");
     assert_eq!(glyph.fg, harness.app.theme.thread_failed.fg.unwrap());
+    assert_eq!(glyph.fg, harness.app.theme.notice_failed.fg.unwrap());
 }
 
 /// Opening the list reads what is in it, which takes its toasts down, so
@@ -1585,7 +1583,7 @@ fn an_opened_notice_has_an_accent_border_over_or_beside_the_list() {
         assert_eq!(cell.symbol(), "┌", "{frame}");
         assert_eq!(
             cell.fg,
-            harness.app.theme.notice_accent.fg.unwrap(),
+            harness.app.theme.notice_frame.fg.unwrap(),
             "{frame}"
         );
     }
@@ -1754,7 +1752,7 @@ fn beside_an_opened_notice_the_focused_list_acts_on_d_shift_d_and_c() {
         .store()
         .newest_first()
         .into_iter()
-        .map(|notice| notice.who.as_str())
+        .map(|notice| notice.who())
         .collect();
     assert_eq!(left, ["Sam / build-bot", "Mail sync"]);
 
@@ -1883,14 +1881,6 @@ fn the_title_counts_need_you_read_or_not_and_the_footer_mark_only_unread() {
     assert!(frame.contains(" 0 unread . 1 need you "), "{frame}");
 }
 
-fn names(change: &NoticeChange, id: &str) -> bool {
-    match change {
-        NoticeChange::Filed(notice) => notice.id == id,
-        NoticeChange::Read(named) | NoticeChange::Dismissed(named) => named == id,
-        NoticeChange::ReadAll(ids) | NoticeChange::DismissAll(ids) => ids.iter().any(|n| n == id),
-    }
-}
-
 fn id_from(harness: &Harness, who: &str) -> String {
     harness
         .app
@@ -1898,10 +1888,10 @@ fn id_from(harness: &Harness, who: &str) -> String {
         .store()
         .newest_first()
         .into_iter()
-        .find(|notice| notice.who == who)
+        .find(|notice| notice.who() == who)
         .unwrap()
-        .id
-        .clone()
+        .id()
+        .to_string()
 }
 
 fn file_jobs(harness: &mut Harness, who: &str, count: usize) {
@@ -1910,11 +1900,11 @@ fn file_jobs(harness: &mut Harness, who: &str, count: usize) {
     }
 }
 
-/// Changes to every notice replace the queued ones they override, and
-/// filings while the context is away leave what was dismissed or read so
-/// once the context is back. The flood is short of the store's cap, so a
-/// dismissed notice would still be in the context's store had the dismissal
-/// not reached it.
+/// Dismissals and reads of every notice made while the context is away
+/// reach it past a flood of filings, and both stores end equal. The flood
+/// is short of the store's cap, so a dismissed notice would still be in the
+/// context's store had the dismissal not reached it. The override rules
+/// are tested on `PendingNoticeChanges` in `config::notices`.
 #[test]
 fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
     let flood = NOTICES_MAX / 4;
@@ -1929,15 +1919,6 @@ fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
     harness.press_event(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
     harness.press(KeyCode::Esc);
     file_jobs(&mut harness, "job_1", flood);
-    let queued = harness.app.notices.unsynced();
-    assert!(
-        matches!(&queued[0], NoticeChange::DismissAll(ids) if ids == &[jo.clone(), lee.clone()])
-    );
-    assert!(
-        !queued[1..]
-            .iter()
-            .any(|change| names(change, &jo) || names(change, &lee))
-    );
 
     let shown = harness.app.notices.store().clone();
     harness.app.notices.sync_with(&mut ctx);
@@ -1953,14 +1934,14 @@ fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
     file_jobs(&mut harness, "job_2", flood);
     let shown = harness.app.notices.store().clone();
     harness.app.notices.sync_with(&mut ctx);
-    assert!(ctx.notices.get(&again).unwrap().read);
+    assert!(ctx.notices.get(&again).unwrap().read());
     assert_eq!(ctx.notices.unread_needing_you(), 0);
     assert_eq!(shown, ctx.notices);
 }
 
-/// A dismissal of one notice drops the queued filing, reads and dismissals
-/// of it, and a read of one drops the queued reads of it, with filings
-/// coming in between.
+/// Single dismissals and reads made while the context is away reach it
+/// past floods of filings, and both stores end equal. The override rules
+/// are tested on `PendingNoticeChanges` in `config::notices`.
 #[test]
 fn a_flood_between_single_dismissals_and_reads_keeps_them_in_force() {
     let flood = NOTICES_MAX / 4;
@@ -1978,33 +1959,23 @@ fn a_flood_between_single_dismissals_and_reads_keeps_them_in_force() {
     );
 
     let notices = &mut harness.app.notices;
-    notices.change(NoticeChange::Read(jo.clone()));
-    notices.change(NoticeChange::Read(lee.clone()));
+    notices.change(NoticeChange::read(jo.clone()));
+    notices.change(NoticeChange::read(lee.clone()));
     file_jobs(&mut harness, "job_1", flood);
     let notices = &mut harness.app.notices;
-    notices.change(NoticeChange::Dismissed(lee.clone()));
-    notices.change(NoticeChange::Read(sam.clone()));
+    notices.change(NoticeChange::dismissed(lee.clone()));
+    notices.change(NoticeChange::read(sam.clone()));
     file_jobs(&mut harness, "job_2", flood);
-    let notices = &mut harness.app.notices;
-    notices.change(NoticeChange::Read(sam.clone()));
-    notices.change(NoticeChange::Dismissed(jo.clone()));
-
-    let queued = harness.app.notices.unsynced();
-    let naming = |id: &str| -> Vec<&NoticeChange> {
-        queued.iter().filter(|change| names(change, id)).collect()
-    };
-    assert_eq!(naming(&jo), [&NoticeChange::Dismissed(jo.clone())]);
-    assert_eq!(naming(&lee), [&NoticeChange::Dismissed(lee.clone())]);
-    let sam_changes = naming(&sam);
-    assert_eq!(sam_changes.len(), 2);
-    assert!(matches!(sam_changes[0], NoticeChange::Filed(_)));
-    assert_eq!(sam_changes[1], &NoticeChange::Read(sam.clone()));
+    harness
+        .app
+        .notices
+        .change(NoticeChange::dismissed(jo.clone()));
 
     let shown = harness.app.notices.store().clone();
     harness.app.notices.sync_with(&mut ctx);
     assert!(ctx.notices.get(&jo).is_none());
     assert!(ctx.notices.get(&lee).is_none());
-    assert!(ctx.notices.get(&sam).unwrap().read);
+    assert!(ctx.notices.get(&sam).unwrap().read());
     assert_eq!(ctx.notices.newest_first().len(), 2 * flood + 1);
     assert_eq!(shown, ctx.notices);
 }
@@ -2249,9 +2220,7 @@ fn c_spells_the_command_in_the_slash_prefix() {
     let mut harness = Harness::new(80, 24, config, footer);
     escalate_through_the_slot(&mut harness, "Priya", "share it?");
     assert_eq!(
-        harness.app.notices.store().newest_first()[0]
-            .next_step
-            .as_deref(),
+        harness.app.notices.store().newest_first()[0].next_step(),
         Some(".mesh envoy answer q-1 \"\"")
     );
     open_the_list(&mut harness);

@@ -7,7 +7,7 @@ use super::FOOTER_SEPARATOR;
 use super::theme::Theme;
 use crate::config::RequestContext;
 use crate::config::notices::{
-    ELLIPSIS, NOTICES_MAX, Notice, NoticeChange, NoticeSource, NoticeStore,
+    ELLIPSIS, Notice, NoticeChange, NoticeSource, NoticeStore, PendingNoticeChanges,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -38,8 +38,8 @@ pub(super) const OPEN_KEY: &str = "Alt+A";
 #[derive(Default)]
 pub(super) struct Notices {
     store: NoticeStore,
-    /// Made since the context was last in hand, oldest first.
-    unsynced: Vec<NoticeChange>,
+    /// Made since the context was last in hand.
+    pending: PendingNoticeChanges,
     toasts: Toasts,
     /// For the run only. Notices filed while muted are kept and counted but
     /// never toasted, so unmuting replays nothing.
@@ -55,64 +55,29 @@ impl Notices {
     }
 
     /// Makes `change` to the store the UI shows and keeps it for the
-    /// context's. A notice read or dismissed is not toasted any more. A read
-    /// or dismissal, of one notice or all, replaces the kept changes it
-    /// overrides for the notices it names, and past `NOTICES_MAX` kept
-    /// filings only the oldest filing is dropped, so the context never
-    /// misses a read or a dismissal and cannot bring a dismissed notice back.
+    /// context's; a change that changes nothing is not kept. A notice read
+    /// or dismissed is not toasted any more. A change that changes nothing
+    /// can skip that: the toasts are only ever fed from this same store, so
+    /// the notices it names were already read or gone, and their toasts
+    /// forgotten then. `PendingNoticeChanges` says what the kept changes
+    /// guarantee.
     pub(super) fn change(&mut self, change: NoticeChange) {
-        match &change {
-            NoticeChange::Read(id) | NoticeChange::Dismissed(id) => self.toasts.forget(id),
-            NoticeChange::ReadAll(ids) | NoticeChange::DismissAll(ids) => {
-                for id in ids {
-                    self.toasts.forget(id);
-                }
-            }
-            NoticeChange::Filed(_) => {}
+        if !self.store.apply(change.clone()) {
+            return;
         }
-        self.store.apply(change.clone());
-        match &change {
-            NoticeChange::Dismissed(id) => self.drop_overridden(std::slice::from_ref(id), true),
-            NoticeChange::DismissAll(ids) => self.drop_overridden(ids, true),
-            NoticeChange::Read(id) => self.drop_overridden(std::slice::from_ref(id), false),
-            NoticeChange::ReadAll(ids) => self.drop_overridden(ids, false),
-            NoticeChange::Filed(_) => {}
-        }
-        self.unsynced.push(change);
-        let is_filed = |kept: &NoticeChange| matches!(kept, NoticeChange::Filed(_));
-        while self.unsynced.iter().filter(|kept| is_filed(kept)).count() > NOTICES_MAX {
-            let Some(oldest) = self.unsynced.iter().position(is_filed) else {
-                break;
-            };
-            self.unsynced.remove(oldest);
-        }
-    }
-
-    /// Drops the kept changes about `ids` that a read of them, or with
-    /// `dismissal` a dismissal of them, makes pointless; a read leaves a
-    /// kept filing or dismissal alone.
-    fn drop_overridden(&mut self, ids: &[String], dismissal: bool) {
-        self.unsynced.retain_mut(|kept| match kept {
-            NoticeChange::Read(id) => !ids.contains(id),
-            NoticeChange::ReadAll(kept_ids) => {
-                kept_ids.retain(|id| !ids.contains(id));
-                !kept_ids.is_empty()
+        if !matches!(change, NoticeChange::Filed(_)) {
+            for id in change.names() {
+                self.toasts.forget(id);
             }
-            NoticeChange::Filed(notice) => !(dismissal && ids.contains(&notice.id)),
-            NoticeChange::Dismissed(id) => !(dismissal && ids.contains(id)),
-            NoticeChange::DismissAll(kept_ids) if dismissal => {
-                kept_ids.retain(|id| !ids.contains(id));
-                !kept_ids.is_empty()
-            }
-            NoticeChange::DismissAll(_) => true,
-        });
+        }
+        self.pending.push(change);
     }
 
     /// Hands `ctx` the changes made since the last call, then shows the
     /// context's store, which a session switch may have replaced. Notices
     /// a session brought back are counted but never toasted.
     pub(super) fn sync_with(&mut self, ctx: &mut RequestContext) {
-        ctx.apply_notice_changes(self.unsynced.drain(..));
+        ctx.apply_notice_changes(self.pending.drain());
         self.store = ctx.notices.clone();
     }
 
@@ -128,8 +93,8 @@ impl Notices {
     }
 
     #[cfg(test)]
-    pub(super) fn unsynced(&self) -> &[NoticeChange] {
-        &self.unsynced
+    pub(super) fn pending(&self) -> &PendingNoticeChanges {
+        &self.pending
     }
 
     /// Moves the toast clock to `now` and draws the toast at the top right
@@ -154,7 +119,7 @@ impl Notices {
                 notice,
                 self.toasts.fading(),
                 self.toasts.waiting.len(),
-                &age(wall, notice.received),
+                &age(wall, notice.received()),
                 theme,
             );
         }
@@ -254,7 +219,7 @@ impl Toasts {
             let oldest = self
                 .waiting
                 .iter()
-                .position(|waiting| !waiting.needs_you)
+                .position(|waiting| !waiting.needs_you())
                 .unwrap_or(0);
             self.waiting.remove(oldest);
         }
@@ -279,8 +244,8 @@ impl Toasts {
     }
 
     fn forget(&mut self, id: &str) {
-        self.waiting.retain(|notice| notice.id != id);
-        if self.shown.as_ref().is_some_and(|notice| notice.id == id) {
+        self.waiting.retain(|notice| notice.id() != id);
+        if self.shown.as_ref().is_some_and(|notice| notice.id() == id) {
             self.shown = None;
         }
     }
@@ -288,13 +253,13 @@ impl Toasts {
 
 pub(super) fn source_style(source: NoticeSource, theme: &Theme) -> Style {
     match source {
-        NoticeSource::Message | NoticeSource::Reply => theme.notice_accent,
+        NoticeSource::Message | NoticeSource::Reply => theme.notice_message,
         NoticeSource::Knock | NoticeSource::Access | NoticeSource::Escalation => {
-            theme.notice_orange
+            theme.notice_attention
         }
         NoticeSource::Propagation | NoticeSource::Relay => theme.faded,
-        NoticeSource::Mesh | NoticeSource::Job | NoticeSource::Unknown => theme.notice_green,
-        NoticeSource::JobFailed => theme.thread_failed,
+        NoticeSource::Mesh | NoticeSource::Job | NoticeSource::Unknown => theme.notice_event,
+        NoticeSource::JobFailed => theme.notice_failed,
     }
 }
 
@@ -345,10 +310,10 @@ fn draw_card(
     theme: &Theme,
 ) {
     let inner = usize::from(TOAST_WIDTH - 2);
-    let words = if notice.body.is_empty() {
-        &notice.summary
+    let words = if notice.body().is_empty() {
+        notice.summary()
     } else {
-        &notice.body
+        notice.body()
     };
     let wrapped = textwrap::wrap(words, inner);
     let mut text: Vec<String> = wrapped
@@ -388,7 +353,7 @@ fn draw_card(
             style
         }
     };
-    let colour = source_style(notice.source, theme);
+    let colour = source_style(notice.source(), theme);
     let border = dim(colour);
     let right = x + TOAST_WIDTH - 1;
     let bottom = y + rows - 1;
@@ -416,9 +381,9 @@ fn draw_card(
             style.add_modifier(Modifier::BOLD)
         }
     };
-    let title = format!("{} {} ", notice.source.glyph(), notice.source.label());
+    let title = format!("{} {} ", notice.source().glyph(), notice.source().label());
     let (after_title, _) = buf.set_stringn(x + 1, y, &title, inner, bold(colour));
-    if notice.needs_you {
+    if notice.needs_you() {
         let mark = if fading {
             theme.notice_needs_you.add_modifier(Modifier::DIM)
         } else {
@@ -434,7 +399,7 @@ fn draw_card(
     buf.set_stringn(
         x + 1,
         y + 1,
-        cut(&notice.who, inner),
+        cut(notice.who(), inner),
         inner,
         bold(Style::new()),
     );

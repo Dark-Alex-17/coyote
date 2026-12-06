@@ -26438,14 +26438,14 @@ mod tests {
         ctx.apply_notice_changes([knock_filed(), knock_filed()]);
         let ids = ctx.notices.ids();
 
-        ctx.apply_notice_changes([NoticeChange::Read(ids[0].clone())]);
+        ctx.apply_notice_changes([NoticeChange::read(ids[0].clone())]);
         let session = ctx.session.as_ref().unwrap();
         assert!(session.dirty());
         let yaml = serde_yaml::to_string(session).unwrap();
         assert!(yaml.contains("read: true"), "{yaml}");
 
         ctx.session = Some(Session::default());
-        ctx.apply_notice_changes([NoticeChange::Dismissed(ids[1].clone())]);
+        ctx.apply_notice_changes([NoticeChange::dismissed(ids[1].clone())]);
         let session = ctx.session.as_ref().unwrap();
         assert!(session.dirty());
         let yaml = serde_yaml::to_string(session).unwrap();
@@ -26459,14 +26459,14 @@ mod tests {
         ctx.session = Some(Session::default());
         ctx.apply_notice_changes([knock_filed()]);
         let ids = ctx.notices.ids();
-        ctx.apply_notice_changes([NoticeChange::Read(ids[0].clone())]);
+        ctx.apply_notice_changes([NoticeChange::read(ids[0].clone())]);
         ctx.session = Some(Session::default());
 
         ctx.apply_notice_changes([
-            NoticeChange::Read(ids[0].clone()),
-            NoticeChange::ReadAll(ids),
-            NoticeChange::Dismissed("no-such-id".to_string()),
-            NoticeChange::DismissAll(vec!["no-such-id".to_string()]),
+            NoticeChange::read(ids[0].clone()),
+            NoticeChange::Read(ids),
+            NoticeChange::dismissed("no-such-id"),
+            NoticeChange::Dismissed(vec!["no-such-id".to_string()]),
         ]);
 
         assert!(!ctx.session.as_ref().unwrap().dirty());
@@ -26560,8 +26560,8 @@ mod tests {
         run_async(ctx.use_session(&app, Some("other-notices"), utils::create_abort_signal()))
             .unwrap();
         ctx.apply_notice_changes([
-            NoticeChange::ReadAll(seen.clone()),
-            NoticeChange::DismissAll(seen),
+            NoticeChange::Read(seen.clone()),
+            NoticeChange::Dismissed(seen),
         ]);
         assert_eq!(ctx.notices.ids(), ["n1"]);
         assert_eq!(ctx.notices.unread(), 1);

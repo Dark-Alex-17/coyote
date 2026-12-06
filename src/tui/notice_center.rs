@@ -5,7 +5,7 @@
 
 use super::cells::LineCache;
 use super::help::{MARGIN, fitting_hint};
-use super::keys::NoticeFocus;
+use super::keys::{NoticeFocus, OverlayKind};
 use super::notices::{NEEDS_YOU_MARK, age, cut, source_style};
 use super::render::{self, Renderer};
 use super::theme::{DIM, Theme};
@@ -76,11 +76,18 @@ pub(super) fn side_by_side(width: u16) -> bool {
 
 /// The list's area in `upper`, the screen above the status line, and the
 /// opened notification's when one is open.
-pub(super) fn areas(upper: Rect, notice_open: bool) -> (Rect, Option<Rect>) {
-    let list = upper.inner(MARGIN);
-    if !notice_open {
-        return (list, None);
+fn areas(upper: Rect, notice_open: bool) -> (Rect, Option<Rect>) {
+    if notice_open {
+        let (list, notice) = open_areas(upper);
+        (list, Some(notice))
+    } else {
+        (upper.inner(MARGIN), None)
     }
+}
+
+/// The list's area in `upper` and the opened notification's.
+fn open_areas(upper: Rect) -> (Rect, Rect) {
+    let list = upper.inner(MARGIN);
     if side_by_side(upper.width) {
         let width = SIDE_LIST_COLUMNS.min(list.width);
         let beside = Rect {
@@ -88,10 +95,10 @@ pub(super) fn areas(upper: Rect, notice_open: bool) -> (Rect, Option<Rect>) {
             width: list.width - width,
             ..list
         };
-        return (Rect { width, ..list }, Some(beside));
+        return (Rect { width, ..list }, beside);
     }
     if list.width < INSET_MIN_WIDTH || list.height < INSET_MIN_HEIGHT {
-        return (list, Some(list));
+        return (list, list);
     }
     let inset = Rect {
         x: list.x + INSET_COLUMNS,
@@ -99,13 +106,13 @@ pub(super) fn areas(upper: Rect, notice_open: bool) -> (Rect, Option<Rect>) {
         width: list.width - 2 * INSET_COLUMNS,
         height: list.height - INSET_ROWS_TOP - INSET_ROWS_BOTTOM,
     };
-    (list, Some(inset))
+    (list, inset)
 }
 
 /// Where an opened notification's text goes in its area: inside the
 /// borders, a blank column at each side, under the header row and its
 /// rule. None when the area is too small for any text.
-pub(super) fn body_area(area: Rect) -> Option<Rect> {
+fn body_area(area: Rect) -> Option<Rect> {
     let inner = area.inner(Margin::new(1, 1));
     (inner.height >= 3 && inner.width >= 3).then(|| Rect {
         x: inner.x + 1,
@@ -131,13 +138,13 @@ pub(super) struct NoticeList {
 }
 
 impl NoticeList {
-    pub(super) fn new(store: &NoticeStore) -> Self {
+    fn new(store: &NoticeStore) -> Self {
         Self {
             fresh: store
                 .newest_first()
                 .into_iter()
-                .filter(|notice| !notice.read)
-                .map(|notice| notice.id.clone())
+                .filter(|notice| !notice.read())
+                .map(|notice| notice.id().to_string())
                 .collect(),
             ..Self::default()
         }
@@ -148,19 +155,20 @@ impl NoticeList {
         Some(
             self.selected
                 .as_ref()
-                .and_then(|id| notices.iter().position(|notice| &notice.id == id))
+                .and_then(|id| notices.iter().position(|notice| notice.id() == id))
                 .unwrap_or(self.row.min(last)),
         )
     }
 
     fn select(&mut self, index: usize, notices: &[&Notice]) {
         self.row = index;
-        self.selected = notices.get(index).map(|notice| notice.id.clone());
+        self.selected = notices.get(index).map(|notice| notice.id().to_string());
     }
 
-    pub(super) fn selected_id(&self, store: &NoticeStore) -> Option<String> {
+    fn selected_id(&self, store: &NoticeStore) -> Option<String> {
         let notices = store.newest_first();
-        self.index(&notices).map(|index| notices[index].id.clone())
+        self.index(&notices)
+            .map(|index| notices[index].id().to_string())
     }
 
     pub(super) fn move_by(&mut self, delta: i32, store: &NoticeStore) {
@@ -179,25 +187,25 @@ impl NoticeList {
     }
 
     fn shows_unread(&self, notice: &Notice) -> bool {
-        !notice.read || self.fresh.contains(&notice.id)
+        !notice.read() || self.fresh.contains(notice.id())
     }
 }
 
 /// What the list is drawn beside, which decides its hints and its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ListMode {
+enum ListMode {
     Alone,
     UnderNotice,
     BesideNotice(NoticeFocus),
 }
 
-pub(super) struct NoticeListView<'a> {
-    pub(super) list: &'a mut NoticeList,
-    pub(super) store: &'a NoticeStore,
-    pub(super) mode: ListMode,
+struct NoticeListView<'a> {
+    list: &'a mut NoticeList,
+    store: &'a NoticeStore,
+    mode: ListMode,
     /// Unix seconds now, for the ages.
-    pub(super) wall: i64,
-    pub(super) theme: &'a Theme,
+    wall: i64,
+    theme: &'a Theme,
 }
 
 impl Widget for NoticeListView<'_> {
@@ -223,7 +231,7 @@ impl Widget for NoticeListView<'_> {
             .iter()
             .filter(|notice| list.shows_unread(notice))
             .count();
-        let need_you = notices.iter().filter(|notice| notice.needs_you).count();
+        let need_you = notices.iter().filter(|notice| notice.needs_you()).count();
         let room = usize::from(area.width.saturating_sub(2)).saturating_sub(TITLE.width() + 1);
         if !notices.is_empty()
             && let Some(counts) = counts_title(unread, need_you, room)
@@ -267,7 +275,7 @@ impl Widget for NoticeListView<'_> {
                     selected: index == selected,
                     unread: list.shows_unread(notice),
                     labels,
-                    age: age(self.wall, notice.received),
+                    age: age(self.wall, notice.received()),
                 },
                 theme,
             );
@@ -309,10 +317,10 @@ fn draw_row(buf: &mut Buffer, area: Rect, row: &Row, theme: &Theme) {
             area.y,
             SELECTED_MARK,
             1,
-            theme.notice_accent.add_modifier(Modifier::BOLD),
+            theme.notice_frame.add_modifier(Modifier::BOLD),
         );
     }
-    if notice.needs_you {
+    if notice.needs_you() {
         buf.set_stringn(
             area.x + 1,
             area.y,
@@ -322,7 +330,7 @@ fn draw_row(buf: &mut Buffer, area: Rect, row: &Row, theme: &Theme) {
         );
     }
     let right = area.right();
-    let colour = source_style(notice.source, theme);
+    let colour = source_style(notice.source(), theme);
     let (unread_style, text_style) = if row.unread {
         (
             colour.add_modifier(Modifier::BOLD),
@@ -338,13 +346,13 @@ fn draw_row(buf: &mut Buffer, area: Rect, row: &Row, theme: &Theme) {
     let (after_glyph, _) = buf.set_stringn(
         glyph_x,
         area.y,
-        notice.source.glyph(),
+        notice.source().glyph(),
         usize::from(right - glyph_x),
         colour.add_modifier(Modifier::BOLD),
     );
     let mut x = after_glyph + 1;
     if row.labels {
-        let label = cut(notice.source.label(), LABEL_COLUMNS);
+        let label = cut(notice.source().label(), LABEL_COLUMNS);
         buf.set_stringn(x, area.y, label, LABEL_COLUMNS, unread_style);
         x += u16::try_from(LABEL_COLUMNS + 1).unwrap_or(0);
     }
@@ -354,10 +362,10 @@ fn draw_row(buf: &mut Buffer, area: Rect, row: &Row, theme: &Theme) {
         buf.set_stringn(age_x, area.y, &row.age, row.age.width(), theme.faded);
     }
     let room = usize::from(age_x.saturating_sub(x + 1));
-    let text = if notice.who == notice.source.label() {
-        notice.summary.clone()
+    let text = if notice.who() == notice.source().label() {
+        notice.summary().to_string()
     } else {
-        format!("{}: {}", notice.who, notice.summary)
+        format!("{}: {}", notice.who(), notice.summary())
     };
     buf.set_stringn(x, area.y, cut(&text, room), room, text_style);
 }
@@ -377,7 +385,7 @@ pub(super) struct NoticeDetail {
 }
 
 impl NoticeDetail {
-    pub(super) fn new(id: String) -> Self {
+    fn new(id: String) -> Self {
         Self {
             id,
             focus: NoticeFocus::Body,
@@ -392,16 +400,12 @@ impl NoticeDetail {
         &self.id
     }
 
-    pub(super) fn focus(&self) -> NoticeFocus {
-        self.focus
-    }
-
     pub(super) fn set_focus(&mut self, focus: NoticeFocus) {
         self.focus = focus;
     }
 
     /// Shows the notice `id` from its top, keeping the focus.
-    pub(super) fn show(&mut self, id: String) {
+    fn show(&mut self, id: String) {
         if id != self.id {
             *self = Self {
                 focus: self.focus,
@@ -433,7 +437,7 @@ impl NoticeDetail {
 
     /// Lays the notice's whole text out as Markdown at `width`, wrapped and
     /// never cut.
-    pub(super) fn lay_out(&mut self, notice: &Notice, width: u16, renderer: &mut Renderer) {
+    fn lay_out(&mut self, notice: &Notice, width: u16, renderer: &mut Renderer) {
         self.text.get(width, || {
             render::hard_wrap(renderer.markdown_source(full_text(notice), width), width)
         });
@@ -442,22 +446,22 @@ impl NoticeDetail {
 
 /// The summary stands in for a notice with no body.
 fn full_text(notice: &Notice) -> &str {
-    if notice.body.is_empty() {
-        &notice.summary
+    if notice.body().is_empty() {
+        notice.summary()
     } else {
-        &notice.body
+        notice.body()
     }
 }
 
-pub(super) struct NoticeDetailView<'a> {
-    pub(super) detail: &'a mut NoticeDetail,
-    pub(super) notice: &'a Notice,
-    pub(super) side: bool,
+struct NoticeDetailView<'a> {
+    detail: &'a mut NoticeDetail,
+    notice: &'a Notice,
+    side: bool,
     /// False while the list beside it has the keys.
-    pub(super) focused: bool,
+    focused: bool,
     /// Unix seconds now, for the age.
-    pub(super) wall: i64,
-    pub(super) theme: &'a Theme,
+    wall: i64,
+    theme: &'a Theme,
 }
 
 impl Widget for NoticeDetailView<'_> {
@@ -471,15 +475,15 @@ impl Widget for NoticeDetailView<'_> {
         let theme = self.theme;
         let notice = self.notice;
         let detail = self.detail;
-        let hints = match (self.focused, notice.next_step.is_some(), self.side) {
+        let hints = match (self.focused, notice.next_step().is_some(), self.side) {
             (false, _, _) => NOTICE_UNFOCUSED_HINTS,
             (true, true, true) => &NOTICE_COMMAND_HINTS[1..],
             (true, true, false) => NOTICE_COMMAND_HINTS,
             (true, false, _) => NOTICE_HINTS,
         };
-        let label = notice.source.label();
+        let label = notice.source().label();
         let mut block = Block::bordered()
-            .border_style(theme.notice_accent)
+            .border_style(theme.notice_frame)
             .title(Span::styled(label, theme.heading))
             .title_bottom(Line::styled(fitting_hint(area.width, hints), DIM));
         let inner = block.inner(area);
@@ -507,20 +511,20 @@ impl Widget for NoticeDetailView<'_> {
         }
         block.render(area, buf);
 
-        let age = match age(self.wall, notice.received).as_str() {
+        let age = match age(self.wall, notice.received()).as_str() {
             "now" => "now".to_string(),
             ago => format!("{ago} ago"),
         };
         let age_width = u16::try_from(age.width()).unwrap_or(0);
         let age_x = inner.right().saturating_sub(age_width + 1);
         let header_room = usize::from(age_x.saturating_sub(body.x + 1));
-        let header = format!("{} {}", notice.source.glyph(), notice.who);
+        let header = format!("{} {}", notice.source().glyph(), notice.who());
         buf.set_stringn(
             body.x,
             inner.y,
             cut(&header, header_room),
             header_room,
-            source_style(notice.source, theme).add_modifier(Modifier::BOLD),
+            source_style(notice.source(), theme).add_modifier(Modifier::BOLD),
         );
         if age_x > body.x {
             buf.set_stringn(age_x, inner.y, &age, age.width(), theme.faded);
@@ -534,6 +538,154 @@ impl Widget for NoticeDetailView<'_> {
         );
         let visible: Vec<Line<'static>> = text.into_iter().skip(start).take(rows).collect();
         Paragraph::new(visible).render(body, buf);
+    }
+}
+
+/// The notifications list and the notification opened from it, which
+/// closes before the list does.
+pub(super) struct NoticeCenter {
+    list: NoticeList,
+    opened: Option<NoticeDetail>,
+}
+
+impl NoticeCenter {
+    pub(super) fn new(store: &NoticeStore) -> Self {
+        Self {
+            list: NoticeList::new(store),
+            opened: None,
+        }
+    }
+
+    pub(super) fn kind(&self) -> OverlayKind {
+        match &self.opened {
+            Some(detail) => OverlayKind::Notice(detail.focus),
+            None => OverlayKind::Notices,
+        }
+    }
+
+    pub(super) fn opened(&self) -> Option<&NoticeDetail> {
+        self.opened.as_ref()
+    }
+
+    pub(super) fn opened_mut(&mut self) -> Option<&mut NoticeDetail> {
+        self.opened.as_mut()
+    }
+
+    /// Opens the list's selection unless a notification is open already;
+    /// the id of the one opened.
+    pub(super) fn open_selected(&mut self, store: &NoticeStore) -> Option<String> {
+        if self.opened.is_some() {
+            return None;
+        }
+        let id = self.list.selected_id(store)?;
+        self.opened = Some(NoticeDetail::new(id.clone()));
+        Some(id)
+    }
+
+    /// Moves the list's selection with `step`. An opened notification
+    /// then shows the new selection, whose id is given back.
+    pub(super) fn move_selection(
+        &mut self,
+        store: &NoticeStore,
+        step: impl FnOnce(&mut NoticeList, &NoticeStore),
+    ) -> Option<String> {
+        step(&mut self.list, store);
+        let detail = self.opened.as_mut()?;
+        let id = self.list.selected_id(store)?;
+        detail.show(id.clone());
+        Some(id)
+    }
+
+    /// A wheel notch: the opened notification scrolls, or the list's
+    /// selection steps one row.
+    pub(super) fn scroll(&mut self, delta: i32, store: &NoticeStore) {
+        match &mut self.opened {
+            Some(detail) => detail.scroll(delta),
+            None => self.list.move_by(delta.signum(), store),
+        }
+    }
+
+    /// The notice `d` dismisses: the opened one, or the list's selection
+    /// while the list has the keys.
+    pub(super) fn dismiss_target(&self, store: &NoticeStore) -> Option<String> {
+        match &self.opened {
+            Some(detail) if detail.focus == NoticeFocus::Body => Some(detail.id.clone()),
+            _ => self.list.selected_id(store),
+        }
+    }
+
+    pub(super) fn close_opened(&mut self) {
+        self.opened = None;
+    }
+
+    /// Closes the opened notification, or with none open returns true:
+    /// the whole center closes.
+    pub(super) fn close_one_layer(&mut self) -> bool {
+        self.opened.take().is_none()
+    }
+
+    /// Lays the opened notification's text out at this frame's width in
+    /// `upper`, and gives the focus back to it once the list is no longer
+    /// beside it. A notification the store no longer holds is closed.
+    pub(super) fn lay_out(&mut self, upper: Rect, store: &NoticeStore, renderer: &mut Renderer) {
+        let Some(detail) = self.opened.as_mut() else {
+            return;
+        };
+        let Some(notice) = store.get(detail.id()) else {
+            self.opened = None;
+            return;
+        };
+        let (_, area) = open_areas(upper);
+        if !side_by_side(upper.width) {
+            detail.set_focus(NoticeFocus::Body);
+        }
+        if let Some(body) = body_area(area) {
+            detail.lay_out(notice, body.width, renderer);
+        }
+    }
+}
+
+/// The list, and the opened notification over it or beside it.
+pub(super) struct NoticeCenterView<'a> {
+    pub(super) center: &'a mut NoticeCenter,
+    pub(super) store: &'a NoticeStore,
+    /// Unix seconds now, for the ages.
+    pub(super) wall: i64,
+    pub(super) theme: &'a Theme,
+}
+
+impl Widget for NoticeCenterView<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let center = self.center;
+        let side = side_by_side(area.width);
+        let (list_area, notice_area) = areas(area, center.opened.is_some());
+        let mode = match (&center.opened, side) {
+            (None, _) => ListMode::Alone,
+            (Some(detail), true) => ListMode::BesideNotice(detail.focus),
+            (Some(_), false) => ListMode::UnderNotice,
+        };
+        NoticeListView {
+            list: &mut center.list,
+            store: self.store,
+            mode,
+            wall: self.wall,
+            theme: self.theme,
+        }
+        .render(list_area, buf);
+        if let (Some(detail), Some(area)) = (center.opened.as_mut(), notice_area)
+            && let Some(notice) = self.store.get(detail.id())
+        {
+            let focused = detail.focus == NoticeFocus::Body;
+            NoticeDetailView {
+                detail,
+                notice,
+                side,
+                focused,
+                wall: self.wall,
+                theme: self.theme,
+            }
+            .render(area, buf);
+        }
     }
 }
 
