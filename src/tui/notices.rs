@@ -79,6 +79,7 @@ impl Notices {
     pub(super) fn sync_with(&mut self, ctx: &mut RequestContext) {
         ctx.apply_notice_changes(self.pending.drain());
         self.store = ctx.notices.clone();
+        self.pending.rebase(self.store.ids());
     }
 
     pub(super) fn toggle_mute(&mut self) {

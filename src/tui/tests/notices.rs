@@ -1139,9 +1139,14 @@ fn reopening_the_list_with_nothing_unread_queues_no_change() {
     harness.press(KeyCode::Esc);
     harness.app.notices.sync_with(&mut ctx);
     assert_eq!(ctx.notices.unread(), 0);
+    assert_eq!(harness.app.notices.store().newest_first().len(), 1);
 
     open_the_list(&mut harness);
-    assert!(harness.app.notices.pending().is_empty());
+    assert!(
+        harness.app.notices.pending().is_empty(),
+        "{:?}",
+        harness.app.notices.pending()
+    );
 }
 
 #[test]
@@ -1923,6 +1928,7 @@ fn file_jobs(harness: &mut Harness, who: &str, count: usize) {
 /// is short of the store's cap, so a dismissed notice would still be in the
 /// context's store had the dismissal not reached it. The override rules
 /// are tested on `PendingNoticeChanges` in `config::notices`.
+/// `PendingNoticeChanges` says why equality is claimed only below the cap.
 #[test]
 fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
     let flood = NOTICES_MAX / 4;
@@ -1960,6 +1966,7 @@ fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
 /// Single dismissals and reads made while the context is away reach it
 /// past floods of filings, and both stores end equal. The override rules
 /// are tested on `PendingNoticeChanges` in `config::notices`.
+/// `PendingNoticeChanges` says why equality is claimed only below the cap.
 #[test]
 fn a_flood_between_single_dismissals_and_reads_keeps_them_in_force() {
     let flood = NOTICES_MAX / 4;
