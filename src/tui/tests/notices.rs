@@ -802,6 +802,11 @@ fn a_failed_job_notice_sums_up_in_the_error_s_first_line() {
     });
 
     let newest_first = harness.app.notices.store().newest_first();
+    assert!(
+        newest_first
+            .iter()
+            .all(|notice| notice.source == NoticeSource::JobFailed)
+    );
     assert_eq!(newest_first[0].summary, "web_search failed");
     assert_eq!(newest_first[0].body, "web_search failed");
     assert_eq!(newest_first[1].summary, "execute_command failed: exit 1");
@@ -1307,6 +1312,80 @@ fn c_on_a_notice_with_no_command_does_nothing() {
         Layer::Overlay(OverlayKind::Notice(NoticeFocus::Body))
     );
     assert_eq!(harness.app.composer_text(), "");
+}
+
+/// The cursor lands between the empty quotes, so what is typed next is
+/// the answer the `.mesh` parser reads.
+#[test]
+fn c_leaves_the_cursor_between_the_quotes_for_the_answer() {
+    let mut harness = Harness::standalone(80, 24);
+    escalate_through_the_slot(&mut harness, "Priya / reviewer", "share docs/plan.md?");
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    harness.press(KeyCode::Char('c'));
+    assert_eq!(harness.app.composer_text(), ".mesh envoy answer q-1 \"\"");
+
+    harness.type_text("yes");
+    assert_eq!(
+        harness.app.composer_text(),
+        ".mesh envoy answer q-1 \"yes\""
+    );
+}
+
+/// A pending question hides the composer, so `c` writes nothing there, as
+/// a paste would not. A question arriving closes every view, so the views
+/// are put back over it by hand.
+#[test]
+fn c_under_a_pending_question_leaves_the_hidden_composer_alone() {
+    let mut harness = Harness::standalone(80, 24);
+    escalate_through_the_slot(&mut harness, "Priya", "share it?");
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let overlay = harness.app.overlay.take();
+    let overlay_stack = std::mem::take(&mut harness.app.overlay_stack);
+    let asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    harness.app.overlay = overlay;
+    harness.app.overlay_stack = overlay_stack;
+
+    assert!(harness.press(KeyCode::Char('c')).is_none());
+    assert_eq!(harness.app.composer_text(), "");
+    assert_eq!(
+        harness.app.layer(),
+        Layer::Overlay(OverlayKind::Notice(NoticeFocus::Body))
+    );
+
+    harness.press(KeyCode::Esc);
+    harness.press(KeyCode::Esc);
+    assert!(matches!(
+        harness.app.layer(),
+        Layer::Modal(ModalKind::Confirm { .. })
+    ));
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+    assert_eq!(harness.app.composer_text(), "");
+}
+
+#[test]
+fn shift_d_on_an_empty_list_queues_no_change() {
+    let mut harness = Harness::standalone(80, 24);
+    open_the_list(&mut harness);
+    harness.press_event(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    assert!(harness.app.notices.unsynced().is_empty());
+}
+
+/// The pager opened over a notice takes the list under it along, so
+/// closing the pager leaves no list behind.
+#[test]
+fn the_pager_opened_over_a_notice_closes_back_to_the_composer() {
+    let mut harness = Harness::standalone(80, 24);
+    file_three(&mut harness);
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+
+    harness.app.open_pager(Pager::root());
+    assert!(harness.app.pager().is_some());
+    harness.app.close_pager();
+    assert_eq!(harness.app.layer(), Layer::Composer);
 }
 
 #[test]

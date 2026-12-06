@@ -880,6 +880,10 @@ impl App {
 
     pub(crate) fn set_composer_text(&mut self, text: &str) {
         self.composer.set_text(text);
+        self.composer_text_replaced();
+    }
+
+    fn composer_text_replaced(&mut self) {
         // Text put there by anything but the walk ends the walk: the next
         // Up starts from the newest entry again.
         self.end_history_walk();
@@ -1456,6 +1460,10 @@ impl App {
     /// where Up brings it back. A draft the model cannot take stays, and
     /// the refusal shows over the transcript the views closed to reveal.
     fn next_step_to_composer(&mut self, next_step: &str) -> Option<Command> {
+        // The composer is hidden under a pending question.
+        if self.prompts.front().is_some() {
+            return None;
+        }
         while matches!(self.overlay, Some(Overlay::Notice(_) | Overlay::Notices(_))) {
             self.pop_overlay();
         }
@@ -1473,7 +1481,8 @@ impl App {
             .command_prefix
             .render_hints(next_step)
             .into_owned();
-        self.set_composer_text(&command);
+        self.composer.set_text_to_fill_in(&command);
+        self.composer_text_replaced();
         self.forget_pasted_images();
         draft.map(|draft| Command::Unqueue {
             held: None,
@@ -2280,8 +2289,10 @@ impl App {
                 if matches!(self.overlay, Some(Overlay::Notice(_))) {
                     self.pop_overlay();
                 }
-                self.notices
-                    .change(NoticeChange::DismissAll(self.notices.store().ids()));
+                let ids = self.notices.store().ids();
+                if !ids.is_empty() {
+                    self.notices.change(NoticeChange::DismissAll(ids));
+                }
                 None
             }
             Action::NoticeScroll(delta) => {
@@ -2682,10 +2693,12 @@ impl App {
                 }
                 _ => {}
             },
-            Some(
-                Overlay::Help(_) | Overlay::Todo(_) | Overlay::Notices(_) | Overlay::Notice(_),
-            )
-            | None => {}
+            Some(Overlay::Notice(_)) => {
+                if matches!(self.overlay_stack.last(), Some(Overlay::Notices(_))) {
+                    self.overlay_stack.pop();
+                }
+            }
+            Some(Overlay::Help(_) | Overlay::Todo(_) | Overlay::Notices(_)) | None => {}
         }
         self.overlay = Some(Overlay::Pager(Box::new(pager)));
     }

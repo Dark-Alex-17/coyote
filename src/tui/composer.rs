@@ -112,6 +112,15 @@ impl Composer {
         self.mouse_selecting = false;
     }
 
+    /// Like `set_text`, but a draft ending in an empty `""` gets the cursor
+    /// between the quotes, where the argument to type goes.
+    pub(super) fn set_text_to_fill_in(&mut self, text: &str) {
+        self.set_text(text);
+        if text.ends_with("\"\"") {
+            self.textarea.move_cursor(CursorMove::Back);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.textarea = Self::textarea(
             Vec::new(),

@@ -263,14 +263,25 @@ impl NoticeStore {
     /// Past `NOTICES_MAX` the oldest read notice goes, or the oldest of all
     /// when every one is unread.
     fn shrink_to_cap(&mut self) {
-        while self.notices.len() > NOTICES_MAX {
-            let oldest = self
-                .notices
-                .iter()
-                .position(|notice| notice.read)
-                .unwrap_or(0);
-            self.notices.remove(oldest);
+        let excess = self.notices.len().saturating_sub(NOTICES_MAX);
+        if excess == 0 {
+            return;
         }
+        let read = self.notices.iter().filter(|notice| notice.read).count();
+        let mut read_to_drop = excess.min(read);
+        let mut unread_to_drop = excess - read_to_drop;
+        self.notices.retain(|notice| {
+            let to_drop = if notice.read {
+                &mut read_to_drop
+            } else {
+                &mut unread_to_drop
+            };
+            if *to_drop == 0 {
+                return true;
+            }
+            *to_drop -= 1;
+            false
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -628,6 +639,29 @@ mod tests {
             assert!(!ids.iter().any(|id| id == gone), "{gone}");
         }
         assert!(ids.iter().any(|id| id == "n5"));
+    }
+
+    #[test]
+    fn a_store_ten_times_the_cap_drops_read_notices_first_then_the_oldest_unread() {
+        let total = NOTICES_MAX * 10;
+        let read = |i: usize| i.is_multiple_of(10);
+        let yaml: String = (0..total)
+            .map(|i| {
+                let read = read(i);
+                format!(
+                    "- id: n{i}\n  source: job\n  who: job_1\n  summary: done\n  read: {read}\n  received: {i}\n"
+                )
+            })
+            .collect();
+        let store: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(store.notices.len(), NOTICES_MAX);
+        assert_eq!(store.unread(), NOTICES_MAX);
+        let unread: Vec<String> = (0..total)
+            .filter(|&i| !read(i))
+            .map(|i| format!("n{i}"))
+            .collect();
+        let expected = unread[unread.len() - NOTICES_MAX..].to_vec();
+        assert_eq!(store.ids(), expected);
     }
 
     #[test]

@@ -121,6 +121,11 @@ impl Notices {
         &self.store
     }
 
+    #[cfg(test)]
+    pub(super) fn unsynced(&self) -> &[NoticeChange] {
+        &self.unsynced
+    }
+
     /// Moves the toast clock to `now` and draws the toast at the top right
     /// of `area`. With no area, or one too small, nothing is drawn and the
     /// clock stands still until the toast can be seen again.
