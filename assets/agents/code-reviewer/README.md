@@ -88,10 +88,10 @@ section is capped, and the description and doc excerpts are fenced as quoted dat
 is a resolved non-default branch, or it finds a description, design doc or replacement
 candidate, the read-only `context_brief` node writes a short brief on the larger effort and the
 invariants it implies, each with its `path:line` evidence; otherwise the brief is skipped. The
-`review_domain` lanes and `synthesize` read it as a lens: a finding still anchors on a diff line
-and cites the lens evidence it rests on, and the lens alone is never a finding. A skipped or
-failed brief, or facts that could not be collected, leave a lens saying the review proceeds on
-the diff alone.
+`review_domain` lanes and `synthesize` read it as a lens, and the domain leads pass it on to the
+file-reviewers they spawn: a finding still anchors on a diff line and cites the lens evidence it
+rests on, and the lens alone is never a finding. A skipped or failed brief, or facts that could
+not be collected, leave a lens saying the review proceeds on the diff alone.
 
 **Only the verifier removes a finding.** A 🔴/🟡 finding whose verification did not complete
 keeps its stated severity and its rigor section, is counted (an unverified 🔴 blocks), and
@@ -156,7 +156,7 @@ agents while handling coordination and final reporting.
 - 📊 **Unified Reporting**: Synthesizes findings into a structured, easy-to-read summary with severity levels.
 - ⚡ **Parallel Execution**: Runs reviews concurrently for maximum speed.
 - 🚨 **Operational History (optional)**: Checks the change against past production incidents via the [`incident-prior-art`](../../skills/incident-prior-art/SKILL.md) skill.
-- 📦 **Context pack**: Every file-reviewer gets the same assembled inputs — change intent, repo convention docs, and matching entries from the review-miss ledger — so reviews judge against the house rules, not generic taste.
+- 📦 **Context pack**: Every file-reviewer gets the same assembled inputs — change intent, repo convention docs, matching entries from the review-miss ledger, and the broader-effort lens — so reviews judge against the house rules, not generic taste.
 - 🏛️ **Org context (optional)**: When the diff touches decision-laden surface (public API shapes, money/auth logic), the agent named by the `org_context_agent` variable is spawned to find recorded decisions the diff must honor — contradicting one is a 🔴 finding. Disabled by default (`org_context_agent: ''`).
 - 🩹 **Degraded context lanes**: the aux step lists the org-context or prior-art lanes it reports faulted on a `Degraded lanes:` line directly under the verdict line; when that step itself dies, every configured lane is listed (`aux` when none is configured). It never changes this agent's verdict; the review gauntlet reports the code-review row as DEGRADED.
 - 📚 **Review-miss ledger**: Loads the [`review-misses`](../../skills/review-misses/SKILL.md) skill — defect classes that previously ESCAPED review run as first-class checks; recurrences default to 🔴.

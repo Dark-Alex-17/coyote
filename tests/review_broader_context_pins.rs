@@ -8,6 +8,8 @@
 //!   falls back to linters.
 //! - `review_lanes_read_the_lens`: the domain lanes and the synthesis carry
 //!   the lens and the rules for using it.
+//! - `domain_reviewer_delegate_passes_the_lens`: a domain lead that delegates
+//!   hands each file-reviewer the lens section and its rules.
 //! - `gauntlet_passes_base_branch_and_description`: the gauntlet extracts
 //!   the base branch and the PR description and passes both on fixed
 //!   prompt lines.
@@ -191,6 +193,24 @@ fn review_lanes_read_the_lens() {
     assert!(prompt.contains("{{facts_note}} {{context_note}}"));
     let instructions = flat(&node_text(synthesize, "instructions"));
     assert!(instructions.contains("The lens alone never becomes a finding"));
+}
+
+#[test]
+fn domain_reviewer_delegate_passes_the_lens() {
+    let config: serde_yaml::Value =
+        serde_yaml::from_str(&agent_file("domain-reviewer/config.yaml")).unwrap();
+    let instructions = flat(config["instructions"].as_str().expect("instructions"));
+    let delegate = instructions
+        .split_once("- **Delegate**")
+        .expect("domain-reviewer Delegate step")
+        .1
+        .split_once("Group tiny files")
+        .expect("Delegate step ends at the tiny-files grouping")
+        .0;
+    assert!(
+        delegate.contains("the whole `## BROADER-EFFORT LENS` section with its usage rules"),
+        "{delegate}"
+    );
 }
 
 #[test]
