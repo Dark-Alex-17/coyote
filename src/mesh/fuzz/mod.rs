@@ -710,7 +710,9 @@ fn fuzz_codec_corpus_share_and_access_seeds_reach_the_outcome_their_name_claims(
         ACCESS_MAX_PATHS, ACCESS_TYPE, AccessError, AccessMessage, decode_access,
         decode_access_message, read_access_reply,
     };
-    use super::fetch::{CURSOR_MAX_BYTES, FetchError, FetchReply, SharesPage, read_fetch_reply};
+    use super::fetch::{
+        CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, read_fetch_reply,
+    };
     use super::message::PEER_WIRE_VERSION;
     use super::request::NAME_HASH_LEN;
     use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
@@ -870,7 +872,7 @@ fn fuzz_codec_corpus_share_and_access_seeds_reach_the_outcome_their_name_claims(
             Outcome::ListMalformedNext => {
                 let observed = SharesPage::from_value(&value, "seed");
                 assert!(
-                    matches!(observed, Err(FetchError::Malformed("next"))),
+                    matches!(observed, Err(FileShareError::Malformed("next"))),
                     "codecs/{name}: read as {observed:?}"
                 );
             }
@@ -882,14 +884,14 @@ fn fuzz_codec_corpus_share_and_access_seeds_reach_the_outcome_their_name_claims(
             Outcome::FetchUnknownStatus => {
                 let observed = read_fetch_reply(&value);
                 assert!(
-                    matches!(observed, Err(FetchError::UnknownStatus)),
+                    matches!(observed, Err(FileShareError::UnknownStatus)),
                     "codecs/{name}: read as {observed:?}"
                 );
             }
             Outcome::FetchCorrupt => {
                 let observed = read_fetch_reply(&value);
                 assert!(
-                    matches!(observed, Err(FetchError::Corrupt)),
+                    matches!(observed, Err(FileShareError::Corrupt)),
                     "codecs/{name}: read as {observed:?}"
                 );
             }

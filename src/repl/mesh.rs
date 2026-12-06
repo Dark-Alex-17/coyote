@@ -12,9 +12,8 @@ use crate::mesh::card::{
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoySessions, RememberedOf};
 use crate::mesh::events::TrustHookObserver;
 use crate::mesh::fetch::{
-    FILE_FETCH_REQUEST_TIMEOUT, FetchError as FileFetchError, Fetched, GONE_COPY_TAIL,
-    NotSharedReason, SharesPage, grant_expires_at, not_shared_reason, not_shared_sentence,
-    spent_attachment,
+    FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, GONE_COPY_TAIL, NotSharedReason,
+    SharesPage, grant_expires_at, not_shared_reason, not_shared_sentence, spent_attachment,
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::identity::{self, Predecessor, fingerprint};
@@ -51,11 +50,11 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
-    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchError, FetchReport,
-    HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState,
-    InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON,
-    MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER,
-    PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, age_text,
+    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchReport, HEARTBEAT_PERIOD_SECS,
+    HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState, InterfaceStatus,
+    LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON, MeshPaths,
+    MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
+    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError, age_text,
     canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
     human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
     rfc3339_utc, short, span_text,
@@ -2924,9 +2923,9 @@ fn quoted_access_failure(err: AccessError, destination: &str, who: &str) -> anyh
 /// A fetch failure as the REPL shows it: a peer-side refusal or silence quoted as
 /// `quoted_peer_side` quotes it, with the peer named `who` as `quoted_send_failure` names
 /// it.
-fn quoted_fetch_failure(err: FileFetchError, who: &str) -> anyhow::Error {
+fn quoted_fetch_failure(err: FileShareError, who: &str) -> anyhow::Error {
     match &err {
-        FileFetchError::Declined(d) => {
+        FileShareError::Declined(d) => {
             quoted_peer_side(&err, d, d.clone().named(Some(who)).notice())
         }
         _ => anyhow!(err.to_string()),
@@ -3010,7 +3009,7 @@ mod peer_side_refusal_tests {
         );
         assert!(!text.contains("resource"), "{text}");
         let fallback = quoted_fetch_failure(
-            FileFetchError::Transport(RequestError::LinkDropped),
+            FileShareError::Transport(RequestError::LinkDropped),
             "Maki / m",
         )
         .to_string();
@@ -3219,13 +3218,13 @@ mod peer_side_refusal_tests {
     fn a_refused_or_unanswered_fetch_names_the_session_by_user_and_session() {
         let destination = "ab".repeat(16);
         let refused = quoted_fetch_failure(
-            FileFetchError::Declined(PeerDecline::refused(&destination, None, "cd".repeat(16))),
+            FileShareError::Declined(PeerDecline::refused(&destination, None, "cd".repeat(16))),
             "Ann / laptop",
         )
         .to_string();
         assert!(refused.contains("\"Ann / laptop\" (abababab)"), "{refused}");
         let unanswered = quoted_fetch_failure(
-            FileFetchError::Declined(PeerDecline::silent(&destination, "cd".repeat(16))),
+            FileShareError::Declined(PeerDecline::silent(&destination, "cd".repeat(16))),
             "Ann / laptop",
         )
         .to_string();
@@ -3274,11 +3273,11 @@ mod peer_side_refusal_tests {
                 ),
             ),
             (
-                quoted_fetch_failure(FileFetchError::Declined(refusal.clone()), who),
+                quoted_fetch_failure(FileShareError::Declined(refusal.clone()), who),
                 refused.clone(),
             ),
             (
-                quoted_fetch_failure(FileFetchError::Declined(silence.clone()), who),
+                quoted_fetch_failure(FileShareError::Declined(silence.clone()), who),
                 silent.clone(),
             ),
             (
@@ -3304,7 +3303,7 @@ mod peer_side_refusal_tests {
         let refused = refusal().to_string();
         let cases: [(fn() -> anyhow::Error, String); 4] = [
             (
-                || quoted_fetch_failure(FileFetchError::Declined(refusal()), ".session"),
+                || quoted_fetch_failure(FileShareError::Declined(refusal()), ".session"),
                 refused.clone(),
             ),
             (
@@ -4003,7 +4002,7 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
         // Another fetch holds the mailbox: every later round would say so again.
         let held = matches!(
             outcome,
-            Err(FetchError::AlreadyRunning | FetchError::HeldByOtherProcess { .. })
+            Err(SyncError::AlreadyRunning | SyncError::HeldByOtherProcess { .. })
         );
         match sync_outcome_text(outcome) {
             Ok(text) => out_text(&text),
@@ -4034,13 +4033,13 @@ pub(crate) const SYNC_EACH_TAIL: &str =
 /// What `.mesh messaging sync` prints for a fetch that ended: the report, or a notice for a fetch
 /// already running here or in another process. Every other failure, a propagation node
 /// that refused or did not answer included, is the command's error in the fetch's words.
-fn sync_outcome_text(outcome: Result<FetchReport, FetchError>) -> Result<String> {
+fn sync_outcome_text(outcome: Result<FetchReport, SyncError>) -> Result<String> {
     match outcome {
         Ok(report) => Ok(render_sync(&report)),
-        Err(FetchError::AlreadyRunning) => {
+        Err(SyncError::AlreadyRunning) => {
             Ok("A sync is already running; wait for it to finish.".to_string())
         }
-        Err(err @ FetchError::HeldByOtherProcess { .. }) => Ok(err.to_string()),
+        Err(err @ SyncError::HeldByOtherProcess { .. }) => Ok(err.to_string()),
         Err(err) => bail!(err.to_string()),
     }
 }
@@ -4567,7 +4566,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         Ok(Fetched::TooLarge { limit }) => {
             return Err(too_large_refusal(&named, &shown, limit));
         }
-        Err(FileFetchError::NotServed) => {
+        Err(FileShareError::NotServed) => {
             return Err(QuotingError::wrap(not_shared_sentence(
                 &named,
                 peer,
@@ -4579,14 +4578,14 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         // A reply this Coyote could not read is a fragment that names the fault and
         // nothing else; the other arms already carry a whole sentence of their own.
         Err(
-            err @ (FileFetchError::Malformed(_)
-            | FileFetchError::Oversize { .. }
-            | FileFetchError::Corrupt
-            | FileFetchError::UnknownStatus),
+            err @ (FileShareError::Malformed(_)
+            | FileShareError::Oversize { .. }
+            | FileShareError::Corrupt
+            | FileShareError::UnknownStatus),
         ) => {
             return Err(undelivered_refusal(&named, peer, &shown, &args.path, &err));
         }
-        Err(FileFetchError::Transport(RequestError::LinkDropped)) => {
+        Err(FileShareError::Transport(RequestError::LinkDropped)) => {
             return Err(fetch_link_dropped_failure(
                 &named,
                 &typed_session(&args.destination, &destination),
@@ -4653,7 +4652,7 @@ fn undelivered_refusal(
     peer: &str,
     shown: &str,
     path: &str,
-    err: &FileFetchError,
+    err: &FileShareError,
 ) -> anyhow::Error {
     QuotingError::wrap(NoticeText::from_template(
         "{named} did not deliver `{shown}`: {err}. Try `.mesh files fetch {peer} {path}` again; if it repeats, that session may run a different Coyote.",
@@ -4686,9 +4685,9 @@ mod fetch_path_refusal_tests {
             ),
         ];
         for err in [
-            FileFetchError::Malformed("sha256"),
-            FileFetchError::Corrupt,
-            FileFetchError::UnknownStatus,
+            FileShareError::Malformed("sha256"),
+            FileShareError::Corrupt,
+            FileShareError::UnknownStatus,
         ] {
             let fault = err.to_string();
             cases.push((
@@ -7078,7 +7077,7 @@ async fn list_remote(
     };
     let page = match outcome {
         Ok(page) => page,
-        Err(FileFetchError::NotServed) => {
+        Err(FileShareError::NotServed) => {
             return Err(QuotingError::wrap(NoticeText::from_template(
                 "{named} does not share files: it may run an older Coyote or have sharing off. Nothing was listed.",
                 &[],
@@ -7086,10 +7085,10 @@ async fn list_remote(
             )));
         }
         Err(
-            err @ (FileFetchError::Malformed(_)
-            | FileFetchError::Oversize { .. }
-            | FileFetchError::Corrupt
-            | FileFetchError::UnknownStatus),
+            err @ (FileShareError::Malformed(_)
+            | FileShareError::Oversize { .. }
+            | FileShareError::Corrupt
+            | FileShareError::UnknownStatus),
         ) => {
             return Err(QuotingError::wrap(NoticeText::from_template(
                 "{named} did not list its files: {err}. Try `.mesh files list {peer}` again; if it repeats, that session may run a different Coyote.",
@@ -7097,7 +7096,7 @@ async fn list_remote(
                 &[("named", &named)],
             )));
         }
-        Err(FileFetchError::Transport(RequestError::LinkDropped)) => {
+        Err(FileShareError::Transport(RequestError::LinkDropped)) => {
             let mut retry = NoticeText::from(format!(
                 ".mesh files list {}",
                 typed_session(token, &destination)
@@ -21866,19 +21865,19 @@ mod tests {
         #[test]
         fn sync_ends_in_the_fetchs_own_error_for_a_node_that_refused_or_did_not_answer() {
             for err in [
-                FetchError::ListLinkTimeout {
+                SyncError::ListLinkTimeout {
                     node: "9af2fd91".to_string(),
                     after: std::time::Duration::from_secs(10),
                     retry_every: None,
                 },
-                FetchError::ListUnanswered {
+                SyncError::ListUnanswered {
                     node: "9af2fd91".to_string(),
                     after: std::time::Duration::from_secs(60),
                 },
-                FetchError::ListLinkClosed {
+                SyncError::ListLinkClosed {
                     node: "9af2fd91".to_string(),
                 },
-                FetchError::NodeRefusedAccess {
+                SyncError::NodeRefusedAccess {
                     node: "9af2fd91".to_string(),
                     identity_hash: "9b94bf6062cfae7c15f04d2d28a51f4f".to_string(),
                 },
@@ -21888,7 +21887,7 @@ mod tests {
                 assert_eq!(shown.to_string(), err.to_string());
             }
             assert_eq!(
-                sync_outcome_text(Err(FetchError::AlreadyRunning)).unwrap(),
+                sync_outcome_text(Err(SyncError::AlreadyRunning)).unwrap(),
                 "A sync is already running; wait for it to finish."
             );
         }
@@ -59320,7 +59319,7 @@ mod tests {
                             assert_eq!(err.lines().count(), 1, "{err}");
                             assert!(
                                 !err.contains("MARKER")
-                                    && !err.contains("FetchError")
+                                    && !err.contains("FileShareError")
                                     && !err.contains("Corrupt"),
                                 "words for a human, no bytes and no Debug: {err}"
                             );

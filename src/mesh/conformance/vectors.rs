@@ -59,12 +59,12 @@ use crate::mesh::propagation::{
     prepare_envelope,
 };
 use crate::mesh::propagation_fetch::{
-    Delivery, Discard, FetchError, InboundMessage, InboundSink, MAX_FETCHED_MESSAGE_BYTES,
+    Delivery, Discard, InboundMessage, InboundSink, MAX_FETCHED_MESSAGE_BYTES,
     MIN_FETCHED_MESSAGE_BYTES, PROPAGATION_STORE_VERSION, check_bounds,
 };
 use crate::mesh::propagation_nodes::{
-    PROPAGATION_NODE_TABLE_MAX_ENTRIES, PROPAGATION_NODE_TABLE_VERSION, PROPAGATION_NODE_TTL,
-    PropagationNodeFile, PropagationNodeTable, StoredNode,
+    NodeSelectionError, PROPAGATION_NODE_TABLE_MAX_ENTRIES, PROPAGATION_NODE_TABLE_VERSION,
+    PROPAGATION_NODE_TTL, PropagationNodeFile, PropagationNodeTable, StoredNode,
 };
 use crate::mesh::protocol::{
     Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION, VersionRefusal,
@@ -2573,7 +2573,7 @@ fn pn_vectors() -> Vec<Vector> {
                     "skipped once the ttl has run out",
                     aged.select()
                         .map(|node| node.destination.address_hash.to_hex_string()),
-                    Err(FetchError::NoPropagationNode),
+                    Err(NodeSelectionError::NoPropagationNode),
                 )
             }),
         ),

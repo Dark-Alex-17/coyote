@@ -18,9 +18,9 @@ use crate::mesh::access::validate_access;
 use crate::mesh::card::{STATE_IDLE, STATUS_CARD_VERSION, StatusCard};
 use crate::mesh::events::{MeshHooks, RecordingHookSink, env_value};
 use crate::mesh::fetch::{
-    CURSOR_MAX_BYTES, FILE_FETCH_REQUEST_TIMEOUT, FetchError, FetchHandler, FetchReply,
-    FetchServing, Fetched, FileReader, LIST_PAGE_HEADROOM, ListHandler, ShareSource, SharesPage,
-    field, read_fetch_reply, rule_of,
+    CURSOR_MAX_BYTES, FILE_FETCH_REQUEST_TIMEOUT, FetchHandler, FetchReply, FetchServing, Fetched,
+    FileReader, FileShareError, LIST_PAGE_HEADROOM, ListHandler, ShareSource, SharesPage, field,
+    read_fetch_reply, rule_of,
 };
 use crate::mesh::grants::{
     DEFAULT_GRANT_TTL, DEFAULT_GRANT_USES, GRANT_MAX_PATHS, GRANT_RECORD_VERSION, GrantStore,
@@ -264,7 +264,7 @@ enum ClientProbe {
     Check(Check),
 }
 
-/// The `FetchError` a reply reader can end in, comparable; `Transport`, `Declined` and
+/// The `FileShareError` a reply reader can end in, comparable; `Transport`, `Declined` and
 /// `Stage` never come out of a pure read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplyError {
@@ -275,14 +275,14 @@ enum ReplyError {
     UnknownStatus,
 }
 
-fn reply_error(err: &FetchError) -> Result<ReplyError, String> {
+fn reply_error(err: &FileShareError) -> Result<ReplyError, String> {
     Ok(match err {
-        FetchError::NotServed => ReplyError::NotServed,
-        FetchError::Malformed(key) => ReplyError::Malformed(key),
-        FetchError::Oversize { len } => ReplyError::Oversize(*len),
-        FetchError::Corrupt => ReplyError::Corrupt,
-        FetchError::UnknownStatus => ReplyError::UnknownStatus,
-        FetchError::Transport(_) | FetchError::Declined(_) | FetchError::Stage(_) => {
+        FileShareError::NotServed => ReplyError::NotServed,
+        FileShareError::Malformed(key) => ReplyError::Malformed(key),
+        FileShareError::Oversize { len } => ReplyError::Oversize(*len),
+        FileShareError::Corrupt => ReplyError::Corrupt,
+        FileShareError::UnknownStatus => ReplyError::UnknownStatus,
+        FileShareError::Transport(_) | FileShareError::Declined(_) | FileShareError::Stage(_) => {
             return Err(format!("a pure read ended in {err:?}"));
         }
     })
@@ -633,7 +633,7 @@ fn run_client(probe: &ClientProbe) -> Result<(), String> {
                     same("entries kept", page.entries.len(), *kept)?;
                     same("next", page.next.as_deref(), next.as_deref())
                 }
-                (Err(FetchError::Malformed(key)), Err(expected)) => {
+                (Err(FileShareError::Malformed(key)), Err(expected)) => {
                     same("malformed key", key, *expected)
                 }
                 (Ok(page), Err(expected)) => Err(format!(
@@ -2875,7 +2875,7 @@ fn a_card_with_a_malformed_about_or_caps_keeps_the_rest() -> Result<(), String> 
 fn an_unknown_status_is_a_client_error_with_the_pinned_wording() -> Result<(), String> {
     same(
         "wording",
-        FetchError::UnknownStatus.to_string(),
+        FileShareError::UnknownStatus.to_string(),
         "that session sent an unknown status".to_string(),
     )
 }

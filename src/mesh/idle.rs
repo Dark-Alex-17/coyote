@@ -5,7 +5,7 @@
 
 use crate::config::mesh_config::propagation_sync_every;
 use crate::mesh::notify::{NoticeText, Notification, Source};
-use crate::mesh::propagation_fetch::{ASKED_FOR_SOURCE, FetchError, FetchReport};
+use crate::mesh::propagation_fetch::{ASKED_FOR_SOURCE, FetchReport, SyncError};
 use crate::mesh::request::{RequestError, redact_hashes, short};
 use crate::supervisor::notification::SystemNotification;
 
@@ -402,7 +402,7 @@ impl SyncSchedule {
     /// without filling it.
     pub(crate) fn finished(
         &mut self,
-        outcome: &Result<FetchReport, FetchError>,
+        outcome: &Result<FetchReport, SyncError>,
         now: Instant,
     ) -> Option<String> {
         let node = self.in_flight.take().unwrap_or_default();
@@ -424,15 +424,15 @@ impl SyncSchedule {
                 self.told_failures.remove(&node);
                 (report.received > 0).then(|| synced_line(report))
             }
-            Err(FetchError::NoPropagationNode) => {
+            Err(SyncError::NoPropagationNode(_)) => {
                 self.no_node(now);
                 None
             }
             Err(
-                FetchError::AlreadyRunning
-                | FetchError::HeldByOtherProcess { .. }
-                | FetchError::Cancelled
-                | FetchError::Link(RequestError::NotRunning | RequestError::Shutdown),
+                SyncError::AlreadyRunning
+                | SyncError::HeldByOtherProcess { .. }
+                | SyncError::Cancelled
+                | SyncError::Link(RequestError::NotRunning | RequestError::Shutdown),
             ) => {
                 self.re_arm(now);
                 None
@@ -446,9 +446,9 @@ impl SyncSchedule {
                 );
                 let silent = matches!(
                     err,
-                    FetchError::ListLinkTimeout { .. }
-                        | FetchError::ListUnanswered { .. }
-                        | FetchError::ListLinkClosed { .. }
+                    SyncError::ListLinkTimeout { .. }
+                        | SyncError::ListUnanswered { .. }
+                        | SyncError::ListLinkClosed { .. }
                 );
                 if silent {
                     self.log_silence(&node, err, now);
@@ -486,7 +486,7 @@ impl SyncSchedule {
         true
     }
 
-    fn log_silence(&mut self, node: &str, err: &FetchError, now: Instant) {
+    fn log_silence(&mut self, node: &str, err: &SyncError, now: Instant) {
         self.silence_logged
             .retain(|_, at| now.saturating_duration_since(*at) < SILENCE_LOG_PERIOD);
         if !self.silence_logged.contains_key(node) {
@@ -721,6 +721,7 @@ mod synced_ask_line_tests {
 mod tests {
     use super::*;
     use crate::mesh::propagation_fetch::MAX_WANTS_PER_FETCH;
+    use crate::mesh::propagation_nodes::NodeSelectionError;
 
     #[test]
     fn a_burst_admits_exactly_the_bucket_capacity() {
@@ -969,8 +970,8 @@ mod tests {
         }
     }
 
-    fn link_failure(text: &str) -> Result<FetchReport, FetchError> {
-        Err(FetchError::Link(RequestError::LinkFailed(text.to_string())))
+    fn link_failure(text: &str) -> Result<FetchReport, SyncError> {
+        Err(SyncError::Link(RequestError::LinkFailed(text.to_string())))
     }
 
     /// Many pinned nodes split the interval no finer than the short retry, and an
@@ -1036,8 +1037,10 @@ mod tests {
         let now = Instant::now();
         for outcome in [
             Ok(report(0, 0, 0)),
-            Err(FetchError::Cancelled),
-            Err(FetchError::NoPropagationNode),
+            Err(SyncError::Cancelled),
+            Err(SyncError::NoPropagationNode(
+                NodeSelectionError::NoPropagationNode,
+            )),
             link_failure("the relay hung up"),
         ] {
             let mut schedule = SyncSchedule::new(300, true);
@@ -1322,7 +1325,12 @@ mod tests {
         let mut raced = SyncSchedule::new(300, true);
         raced.started(NODE.to_string());
         assert_eq!(
-            raced.finished(&Err(FetchError::NoPropagationNode), now),
+            raced.finished(
+                &Err(SyncError::NoPropagationNode(
+                    NodeSelectionError::NoPropagationNode
+                )),
+                now
+            ),
             None
         );
         assert_eq!(
@@ -1345,14 +1353,16 @@ mod tests {
         replay_owed.started(NODE.to_string());
         assert!(!replay_owed.accepts_request());
         replay_owed.mesh_off();
-        replay_owed.finished(&Err(FetchError::Cancelled), now);
+        replay_owed.finished(&Err(SyncError::Cancelled), now);
         assert_eq!(
             replay_owed.due_at(),
             None,
             "a replay owed before the mesh went off is forgotten with it"
         );
         for outcome in [
-            Err(FetchError::NoPropagationNode),
+            Err(SyncError::NoPropagationNode(
+                NodeSelectionError::NoPropagationNode,
+            )),
             Ok(FetchReport {
                 deferred: 1,
                 ..report(1, 0, 0)
@@ -1476,8 +1486,8 @@ mod tests {
         crate::testing::install_log_collector();
         let node = "5e1e07ce".repeat(4);
         let other = "0dd5e1e0".repeat(4);
-        let silent = |node: &str| -> Result<FetchReport, FetchError> {
-            Err(FetchError::ListUnanswered {
+        let silent = |node: &str| -> Result<FetchReport, SyncError> {
+            Err(SyncError::ListUnanswered {
                 node: short(node).to_string(),
                 after: Duration::from_secs(60),
             })
@@ -1533,7 +1543,7 @@ mod tests {
         assert_eq!(schedule.silence_logged.len(), 2);
 
         let closed_node = "c105edc1".repeat(4);
-        let closed = Err(FetchError::ListLinkClosed {
+        let closed = Err(SyncError::ListLinkClosed {
             node: short(&closed_node).to_string(),
         });
         let closed_logged = || {
@@ -1573,12 +1583,12 @@ mod tests {
         let now = Instant::now();
         let mut schedule = SyncSchedule::new(60, true);
         let node = short(NODE).to_string();
-        let unanswered = Err(FetchError::ListUnanswered {
+        let unanswered = Err(SyncError::ListUnanswered {
             node: node.clone(),
             after: Duration::from_secs(60),
         });
-        let closed = Err(FetchError::ListLinkClosed { node: node.clone() });
-        let no_link = Err(FetchError::ListLinkTimeout {
+        let closed = Err(SyncError::ListLinkClosed { node: node.clone() });
+        let no_link = Err(SyncError::ListLinkTimeout {
             node: node.clone(),
             after: Duration::from_secs(10),
             retry_every: Some(Duration::from_secs(60)),
@@ -1618,7 +1628,7 @@ mod tests {
     fn a_node_that_brings_no_link_up_is_said_once_and_logged_once_per_node_per_hour() {
         crate::testing::install_log_collector();
         let node = "11a7e0ff".repeat(4);
-        let no_link = Err(FetchError::ListLinkTimeout {
+        let no_link = Err(SyncError::ListLinkTimeout {
             node: short(&node).to_string(),
             after: Duration::from_secs(10),
             retry_every: Some(Duration::from_secs(60)),
@@ -1661,14 +1671,14 @@ mod tests {
     fn sync_schedule_is_silent_about_a_fetch_running_elsewhere_or_a_stopped_node() {
         let now = Instant::now();
         for err in [
-            FetchError::AlreadyRunning,
-            FetchError::HeldByOtherProcess {
+            SyncError::AlreadyRunning,
+            SyncError::HeldByOtherProcess {
                 path: std::path::PathBuf::from("/x/propagation.json"),
                 pid: Some(7),
             },
-            FetchError::Cancelled,
-            FetchError::Link(RequestError::NotRunning),
-            FetchError::Link(RequestError::Shutdown),
+            SyncError::Cancelled,
+            SyncError::Link(RequestError::NotRunning),
+            SyncError::Link(RequestError::Shutdown),
         ] {
             let mut schedule = SyncSchedule::new(300, true);
             schedule.started(NODE.to_string());

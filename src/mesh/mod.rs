@@ -85,7 +85,7 @@ pub(crate) use node::{
 };
 pub(crate) use peers::{PEER_STALE_AFTER, PEER_TTL, PeerRecord};
 pub(crate) use propagation_fetch::{
-    FetchError, FetchReport, LoggingInboundSink, MAX_WANTS_PER_FETCH,
+    FetchReport, LoggingInboundSink, MAX_WANTS_PER_FETCH, SyncError,
 };
 pub(crate) use propagation_nodes::{
     CONFIGURED_NODE_ASK_GAP, NodePurpose, PROPAGATION_NODE_TTL, PropagationNodeRecord,
@@ -1793,7 +1793,7 @@ mod tests {
         use crate::mesh::access::AccessError;
         use crate::mesh::card::StatusError;
         use crate::mesh::decline::PeerDecline;
-        use crate::mesh::fetch::FetchError;
+        use crate::mesh::fetch::FileShareError;
         use crate::mesh::message::SendError;
 
         let peer = "ab".repeat(16);
@@ -1819,11 +1819,11 @@ mod tests {
                 (err.to_string(), err.log_text())
             },
             {
-                let err = FetchError::Declined(refusal.clone());
+                let err = FileShareError::Declined(refusal.clone());
                 (err.to_string(), err.log_text())
             },
             {
-                let err = FetchError::Declined(silence.clone());
+                let err = FileShareError::Declined(silence.clone());
                 (err.to_string(), err.log_text())
             },
             {

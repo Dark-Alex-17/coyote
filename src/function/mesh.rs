@@ -10,9 +10,8 @@ use crate::mesh::card::{
 };
 use crate::mesh::decline::DeclineKind;
 use crate::mesh::fetch::{
-    FetchError as FileFetchError, Fetched, GONE_COPY_TAIL, NotSharedReason, SharesPage,
-    grant_expires_at, not_shared_reason, not_shared_tool_message, spent_attachment,
-    spent_attachment_tool_message,
+    Fetched, FileShareError, GONE_COPY_TAIL, NotSharedReason, SharesPage, grant_expires_at,
+    not_shared_reason, not_shared_tool_message, spent_attachment, spent_attachment_tool_message,
 };
 use crate::mesh::message::{
     CHECK_INBOX_NEXT_ACTION, Departure, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
@@ -2045,7 +2044,7 @@ fn request_access_call(peer: &str, path: &str) -> String {
 fn list_result(
     peer: &str,
     prefix: Option<&str>,
-    outcome: Result<SharesPage, FileFetchError>,
+    outcome: Result<SharesPage, FileShareError>,
 ) -> Value {
     let page = match outcome {
         Ok(page) => page,
@@ -2130,7 +2129,7 @@ async fn fetch_result(
     peer: &str,
     who: &str,
     path: &str,
-    outcome: Result<Fetched, FileFetchError>,
+    outcome: Result<Fetched, FileShareError>,
     not_shared: &NotSharedReason,
 ) -> Value {
     match outcome {
@@ -2254,19 +2253,19 @@ pub(crate) const NOT_SHARED_ALREADY_FETCHED: &str = "already_fetched";
 pub(crate) const NOT_SHARED_GRANT_EXPIRED: &str = "grant_expired";
 pub(crate) const NOT_SHARED_UNKNOWN: &str = "unknown";
 
-fn fetch_error_kind(err: &FileFetchError) -> &'static str {
+fn fetch_error_kind(err: &FileShareError) -> &'static str {
     match err {
-        FileFetchError::Transport(_) => "transport",
-        FileFetchError::Declined(d) => match d.kind() {
+        FileShareError::Transport(_) => "transport",
+        FileShareError::Declined(d) => match d.kind() {
             DeclineKind::Refused => "refused",
             DeclineKind::Silent => "no_answer",
         },
-        FileFetchError::NotServed => "not_served",
-        FileFetchError::Malformed(_) => "malformed",
-        FileFetchError::Oversize { .. } => "oversize",
-        FileFetchError::Corrupt => "corrupt",
-        FileFetchError::UnknownStatus => "unknown_status",
-        FileFetchError::Stage(_) => "stage",
+        FileShareError::NotServed => "not_served",
+        FileShareError::Malformed(_) => "malformed",
+        FileShareError::Oversize { .. } => "oversize",
+        FileShareError::Corrupt => "corrupt",
+        FileShareError::UnknownStatus => "unknown_status",
+        FileShareError::Stage(_) => "stage",
     }
 }
 
@@ -2278,17 +2277,17 @@ enum FetchVerb {
     List,
 }
 
-fn fetch_error(err: &FileFetchError, verb: FetchVerb) -> Value {
+fn fetch_error(err: &FileShareError, verb: FetchVerb) -> Value {
     let message = match err {
-        FileFetchError::NotServed => format!(
+        FileShareError::NotServed => format!(
             "{err}; it may run an older Coyote or have sharing off. Nothing can be listed or fetched from it until it does; mesh__request_access asks its human, who may also need to turn sharing on."
         ),
         // A reply this Coyote could not read is a fragment that names the fault and
         // nothing else; the other errors already carry a whole sentence of their own.
-        FileFetchError::Malformed(_)
-        | FileFetchError::Oversize { .. }
-        | FileFetchError::Corrupt
-        | FileFetchError::UnknownStatus => {
+        FileShareError::Malformed(_)
+        | FileShareError::Oversize { .. }
+        | FileShareError::Corrupt
+        | FileShareError::UnknownStatus => {
             let (did_not, tool) = match verb {
                 FetchVerb::Fetch => ("deliver the file", "mesh__fetch"),
                 FetchVerb::List => ("list its shares", "mesh__list"),
@@ -2304,7 +2303,7 @@ fn fetch_error(err: &FileFetchError, verb: FetchVerb) -> Value {
         "kind": fetch_error_kind(err),
         "message": message,
     });
-    if let FileFetchError::Declined(d) = err {
+    if let FileShareError::Declined(d) = err {
         result["next_action"] = json!(d.next_action());
         result[PEER_SIDE_REMEDY] = json!(d.to_string());
     }
@@ -2398,7 +2397,7 @@ mod no_answer_tests {
     fn a_silent_peer_is_no_answer_with_a_next_action_from_each_error_builder() {
         let no_answer = PeerDecline::silent(&hex_lower(&[0xbb; 16]), hex_lower(&[0xaa; 16]));
         let sent_err = SendError::Declined(no_answer.clone());
-        let fetched_err = FileFetchError::Declined(no_answer.clone());
+        let fetched_err = FileShareError::Declined(no_answer.clone());
         let asked_err = AccessError::Declined(no_answer.clone());
         let sent = send_error(&sent_err);
         let fetched = fetch_error(&fetched_err, FetchVerb::Fetch);
@@ -2791,7 +2790,7 @@ mod tests {
     async fn fetch_result(
         peer: &str,
         path: &str,
-        outcome: Result<Fetched, FileFetchError>,
+        outcome: Result<Fetched, FileShareError>,
         not_shared: &NotSharedReason,
     ) -> Value {
         super::fetch_result(peer, short(peer), path, outcome, not_shared).await
@@ -4876,7 +4875,7 @@ mod tests {
         path
     }
 
-    fn staged(path: &Path, bytes: &[u8]) -> Result<Fetched, FileFetchError> {
+    fn staged(path: &Path, bytes: &[u8]) -> Result<Fetched, FileShareError> {
         Ok(Fetched::Staged {
             path: path.to_path_buf(),
             size: bytes.len() as u64,
@@ -5528,7 +5527,7 @@ mod tests {
         assert_eq!(not_modified["status"], "not_modified");
         assert_eq!(not_modified["sha256"], "cd".repeat(32));
 
-        let not_served = fetched(Err(FileFetchError::NotServed)).await;
+        let not_served = fetched(Err(FileShareError::NotServed)).await;
         assert_eq!(not_served["status"], "error");
         assert_eq!(not_served["kind"], "not_served");
         let message = not_served["message"].as_str().unwrap();
@@ -5540,22 +5539,22 @@ mod tests {
 
         for (err, kind, fault) in [
             (
-                FileFetchError::UnknownStatus,
+                FileShareError::UnknownStatus,
                 "unknown_status",
                 "that session sent an unknown status",
             ),
             (
-                FileFetchError::Corrupt,
+                FileShareError::Corrupt,
                 "corrupt",
                 "that session's bytes do not match the hash it sent",
             ),
             (
-                FileFetchError::Malformed("size"),
+                FileShareError::Malformed("size"),
                 "malformed",
                 "that session's reply could not be read: `size`",
             ),
             (
-                FileFetchError::Oversize { len: 9 },
+                FileShareError::Oversize { len: 9 },
                 "oversize",
                 "that session sent 9 bytes, above the 4194304-byte limit; discarded",
             ),
@@ -5572,7 +5571,7 @@ mod tests {
             );
         }
 
-        let staged = fetched(Err(FileFetchError::Stage(
+        let staged = fetched(Err(FileShareError::Stage(
             crate::mesh::inbox::StageError::Collision,
         )))
         .await;
@@ -5764,17 +5763,17 @@ mod tests {
                 .contains("mesh__request_access")
         );
 
-        let not_served = list_result(&peer, None, Err(FileFetchError::NotServed));
+        let not_served = list_result(&peer, None, Err(FileShareError::NotServed));
         assert_eq!(not_served["status"], "error");
         assert_eq!(not_served["kind"], "not_served");
-        let unknown = list_result(&peer, None, Err(FileFetchError::UnknownStatus));
+        let unknown = list_result(&peer, None, Err(FileShareError::UnknownStatus));
         assert_eq!(unknown["kind"], "unknown_status", "{unknown}");
         assert_eq!(
             unknown["message"],
             "That session did not list its shares: that session sent an unknown status. Call mesh__list again; if it repeats, that session may run a different Coyote.",
             "{unknown}"
         );
-        let malformed = list_result(&peer, None, Err(FileFetchError::Malformed("entries")));
+        let malformed = list_result(&peer, None, Err(FileShareError::Malformed("entries")));
         assert_eq!(malformed["kind"], "malformed", "{malformed}");
         assert_eq!(
             malformed["message"],
@@ -5886,7 +5885,7 @@ mod tests {
             "aa".repeat(16)
         );
         let sent = send_error(&SendError::Declined(refusal.clone()));
-        let fetched = fetch_error(&FileFetchError::Declined(refusal.clone()), FetchVerb::Fetch);
+        let fetched = fetch_error(&FileShareError::Declined(refusal.clone()), FetchVerb::Fetch);
         let asked = access_result(Err(AccessError::Declined(refusal.clone())));
         for result in [&sent, &fetched, &asked] {
             assert_eq!(result["status"], "error", "{result}");
@@ -5909,7 +5908,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            fetch_error(&FileFetchError::NotServed, FetchVerb::List)
+            fetch_error(&FileShareError::NotServed, FetchVerb::List)
                 .get("next_action")
                 .is_none()
         );
@@ -5966,7 +5965,7 @@ mod tests {
             )
         );
         assert_eq!(
-            fetch_error(&FileFetchError::Declined(refusal.clone()), FetchVerb::Fetch),
+            fetch_error(&FileShareError::Declined(refusal.clone()), FetchVerb::Fetch),
             expected(
                 "refused",
                 refused_text.clone(),
@@ -5975,7 +5974,7 @@ mod tests {
             )
         );
         assert_eq!(
-            fetch_error(&FileFetchError::Declined(silence.clone()), FetchVerb::Fetch),
+            fetch_error(&FileShareError::Declined(silence.clone()), FetchVerb::Fetch),
             expected(
                 "no_answer",
                 silent_text.clone(),

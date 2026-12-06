@@ -9,7 +9,6 @@ use crate::mesh::peers::PeerChange;
 use crate::mesh::propagation::{
     MAX_ACCEPTED_STAMP_COST, PropagationNode, PropagationNodeError, propagation_node_destination,
 };
-use crate::mesh::propagation_fetch::FetchError;
 use crate::mesh::request::{redact_hashes, short};
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::write_atomically;
@@ -21,6 +20,7 @@ use rns_transport::identity::Identity;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -148,6 +148,26 @@ pub(crate) enum PersistTrigger {
     Timer,
     Stop,
 }
+
+/// Returned by both pickers, `select` and `select_for_posting`. The sentence is worded for
+/// the fetch path, so posting callers map it to their own error rather than showing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NodeSelectionError {
+    NoPropagationNode,
+}
+
+impl fmt::Display for NodeSelectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPropagationNode => write!(
+                f,
+                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NodeSelectionError {}
 
 /// Keyed by destination hash and mirrored to `path` as JSON. Writes and `load` take the time
 /// so ordering is testable without a clock; the pickers read the clock, so no caller can
@@ -446,7 +466,7 @@ impl PropagationNodeTable {
     /// (`LXMRouter.py:309`), which gates posting only, since `message_get_request` never
     /// reads it (`LXMRouter.py:1427-1429`), and a fetch mines no stamp. Both stay on the
     /// record for the posting picker.
-    pub(crate) fn select(&self) -> Result<PropagationNode, FetchError> {
+    pub(crate) fn select(&self) -> Result<PropagationNode, NodeSelectionError> {
         let now = SystemTime::now();
         let pinned = self.filed_pinned(now);
         if !pinned.is_empty() {
@@ -459,7 +479,7 @@ impl PropagationNodeTable {
             .filter(|record| !record.is_expired(now))
             .min_by_key(|record| (record.hops, Reverse(record.last_seen)))
             .map(|record| record.node.clone())
-            .ok_or(FetchError::NoPropagationNode)
+            .ok_or(NodeSelectionError::NoPropagationNode)
     }
 
     /// The node a post should go to: nearest by hops and most recently heard, as `select`,
@@ -468,7 +488,7 @@ impl PropagationNodeTable {
     /// dear node nearby does not hide an affordable one further off. While any pinned
     /// node is filed only pinned nodes are considered, so held mail never goes to a
     /// stranger's node that the owner's other machines do not fetch from.
-    pub(crate) fn select_for_posting(&self) -> Result<PropagationNode, FetchError> {
+    pub(crate) fn select_for_posting(&self) -> Result<PropagationNode, NodeSelectionError> {
         let now = SystemTime::now();
         let pinned = self.filed_pinned(now);
         let candidates = if pinned.is_empty() {
@@ -485,7 +505,7 @@ impl PropagationNodeTable {
             })
             .min_by_key(|record| (record.hops, Reverse(record.last_seen)))
             .map(|record| record.node.clone())
-            .ok_or(FetchError::NoPropagationNode)
+            .ok_or(NodeSelectionError::NoPropagationNode)
     }
 
     pub(crate) fn snapshot(&self) -> Vec<PropagationNodeRecord> {
@@ -1090,7 +1110,7 @@ mod tests {
         .desc
     }
 
-    fn select_error(table: &PropagationNodeTable) -> FetchError {
+    fn select_error(table: &PropagationNodeTable) -> NodeSelectionError {
         match table.select() {
             Ok(node) => panic!("expected no node, got {}", hex(&node)),
             Err(err) => err,
@@ -1101,13 +1121,17 @@ mod tests {
     fn empty_table_selects_nothing_with_the_teaching_error() {
         let table = PropagationNodeTable::new();
         let err = select_error(&table);
-        assert_eq!(err, FetchError::NoPropagationNode);
+        assert_eq!(err, NodeSelectionError::NoPropagationNode);
         let text = err.to_string();
         assert!(
             text.contains("No LXMF propagation node has announced"),
             "{text}"
         );
         assert!(text.contains("interfaces"), "{text}");
+        assert_eq!(
+            text,
+            "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+        );
     }
 
     #[test]
@@ -1150,7 +1174,7 @@ mod tests {
         let table = PropagationNodeTable::new();
         assert!(matches!(
             table.select_for_posting(),
-            Err(FetchError::NoPropagationNode)
+            Err(NodeSelectionError::NoPropagationNode)
         ));
         let disabled_near = node(false);
         let mut dear_near = node(true);

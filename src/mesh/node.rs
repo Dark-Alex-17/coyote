@@ -64,10 +64,10 @@ use crate::mesh::propagation::{
     self, OutboundMessage, PropagationError, PropagationNode, PropagationNodeError,
     PropagationOptions,
 };
-use crate::mesh::propagation_fetch::{self, FetchError, FetchOptions, FetchReport, InboundSink};
+use crate::mesh::propagation_fetch::{self, FetchOptions, FetchReport, InboundSink, SyncError};
 use crate::mesh::propagation_nodes::{
-    CONFIGURED_NODE_ASK_GAP, ConfiguredPropagationNodes, NodePurpose, PROPAGATION_NODE_TABLE_FILE,
-    PersistTrigger, PropagationNodeTable,
+    CONFIGURED_NODE_ASK_GAP, ConfiguredPropagationNodes, NodePurpose, NodeSelectionError,
+    PROPAGATION_NODE_TABLE_FILE, PersistTrigger, PropagationNodeTable,
 };
 use crate::mesh::protocol::{Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION};
 #[cfg(all(test, unix))]
@@ -2343,7 +2343,7 @@ impl MeshRuntime {
     pub(crate) async fn propagation_node_for(
         &self,
         purpose: NodePurpose,
-    ) -> Result<PropagationNode, FetchError> {
+    ) -> Result<PropagationNode, NodeSelectionError> {
         let selected = match purpose {
             NodePurpose::Posting => self.propagation_nodes.select_for_posting(),
             NodePurpose::Fetching => self.propagation_nodes.select(),
@@ -2818,7 +2818,7 @@ impl MeshRuntime {
     pub(crate) async fn fetch_propagated(
         &self,
         sink: &dyn InboundSink,
-    ) -> Result<FetchReport, FetchError> {
+    ) -> Result<FetchReport, SyncError> {
         self.fetch_propagated_from(sink, None).await
     }
 
@@ -2828,9 +2828,9 @@ impl MeshRuntime {
         &self,
         sink: &dyn InboundSink,
         node: Option<PropagationNode>,
-    ) -> Result<FetchReport, FetchError> {
+    ) -> Result<FetchReport, SyncError> {
         let Ok(_fetching) = self.fetching.try_lock() else {
-            return Err(FetchError::AlreadyRunning);
+            return Err(SyncError::AlreadyRunning);
         };
         let lock = propagation_fetch::FetchLock::acquire(&self.cache_dir)?;
         let transport = self
@@ -2838,7 +2838,7 @@ impl MeshRuntime {
             .lock()
             .await
             .clone()
-            .ok_or(FetchError::Link(RequestError::NotRunning))?;
+            .ok_or(SyncError::Link(RequestError::NotRunning))?;
         let rotating = node.is_none();
         let node = match node {
             Some(node) => node,
@@ -2857,10 +2857,10 @@ impl MeshRuntime {
         transport: &Arc<Transport>,
         node: &PropagationNode,
         lock: propagation_fetch::FetchLock,
-    ) -> Result<FetchReport, FetchError> {
+    ) -> Result<FetchReport, SyncError> {
         let store = propagation_fetch::FetchStore::open_locked(lock, SystemTime::now())?;
         let cancel = self.cancellation_token();
-        let asked = request_path_to_node(transport, node, &cancel, FetchError::Cancelled).await?;
+        let asked = request_path_to_node(transport, node, &cancel, SyncError::Cancelled).await?;
         let peers = PeerRouting {
             trust: &self.trust,
             surface: self.peer_surface.lock().as_ref().and_then(Weak::upgrade),
@@ -5517,7 +5517,7 @@ async fn sweep_pending(slot: Weak<MeshSlot>, cancel: CancellationToken) {
 /// Whether a fetch moves the pinned rotation on: a rotating fetch does unless it left
 /// more to come there, which the drain that follows takes from the same node; a fetch
 /// from a named node, as a typed sync makes, never does.
-fn moves_fetch_turn(rotating: bool, outcome: &Result<FetchReport, FetchError>) -> bool {
+fn moves_fetch_turn(rotating: bool, outcome: &Result<FetchReport, SyncError>) -> bool {
     rotating && !outcome.as_ref().is_ok_and(FetchReport::more_to_come)
 }
 
@@ -15349,6 +15349,10 @@ mod tests {
         let waited = asked.elapsed();
 
         assert_eq!(err, SendError::NoPropagationNode);
+        assert_eq!(
+            err.to_string(),
+            "That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard."
+        );
         assert!(
             waited >= PATH_REQUEST_TIMEOUT
                 && waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(3),
@@ -20769,7 +20773,7 @@ mod tests {
     mod reconnect_line_tests {
         use super::*;
         use crate::mesh::card::StatusError;
-        use crate::mesh::fetch::FetchError as FileFetchError;
+        use crate::mesh::fetch::FileShareError;
 
         /// A node configured not to announce still says its relay is back, that nothing
         /// was sent over it, and how to turn announcing on.
@@ -20868,7 +20872,7 @@ mod tests {
                 SendError::Declined(no_answer.clone()).to_string(),
                 StatusError::Declined(no_answer.clone()).to_string(),
                 StatusError::Transport(never_linked.clone()).to_string(),
-                FileFetchError::Transport(never_linked.clone()).to_string(),
+                FileShareError::Transport(never_linked.clone()).to_string(),
                 SendError::Propagation(PropagationError::Link(never_linked)).to_string(),
             ]);
             for sentence in sentences {
@@ -21931,7 +21935,7 @@ mod tests {
             let waited = asked.elapsed();
 
             assert!(
-                matches!(&err, FetchError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+                matches!(&err, SyncError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
                 "{err:?}"
             );
             assert!(
@@ -21952,7 +21956,7 @@ mod tests {
                 .await
                 .expect("stopping the node must end the fetch's path-request wait")
                 .unwrap();
-            assert!(matches!(outcome, Err(FetchError::Cancelled)), "{outcome:?}");
+            assert!(matches!(outcome, Err(SyncError::Cancelled)), "{outcome:?}");
             assert!(
                 stopping.elapsed() < Duration::from_secs(3),
                 "{:?}",
@@ -22336,7 +22340,12 @@ mod tests {
                 !moves_fetch_turn(true, &Ok(report(3, 1))),
                 "a deferred body"
             );
-            assert!(moves_fetch_turn(true, &Err(FetchError::NoPropagationNode)));
+            assert!(moves_fetch_turn(
+                true,
+                &Err(SyncError::NoPropagationNode(
+                    NodeSelectionError::NoPropagationNode
+                ))
+            ));
             assert!(!moves_fetch_turn(false, &Ok(report(3, 0))), "a named node");
         }
 
@@ -22409,7 +22418,7 @@ mod tests {
 
                 let picked = runtime.propagation_node_for(purpose).await;
                 assert!(
-                    matches!(picked, Err(FetchError::NoPropagationNode)),
+                    matches!(picked, Err(NodeSelectionError::NoPropagationNode)),
                     "{purpose:?}"
                 );
                 wait_until("the configured node to be filed", || {
@@ -22591,7 +22600,7 @@ mod tests {
             let sink = Arc::new(CountingSink::default());
 
             let err = runtime.fetch_propagated(&*sink).await.unwrap_err();
-            assert!(matches!(err, FetchError::NoPropagationNode), "{err:?}");
+            assert!(matches!(err, SyncError::NoPropagationNode(_)), "{err:?}");
             wait_until("the configured node to be filed after the sync", || {
                 runtime.propagation_nodes().holds(&hex, SystemTime::now())
             })
