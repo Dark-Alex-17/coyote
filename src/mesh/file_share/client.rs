@@ -164,6 +164,14 @@ pub(crate) enum FetchReply {
     },
 }
 
+/// Reads a `/list` reply body; a dispatch error there means the peer serves no files.
+fn read_list_reply(value: &Value, dest8: &str) -> Result<SharesPage, FileShareError> {
+    if DispatchError::from_value(value).is_some() {
+        return Err(FileShareError::NotServed);
+    }
+    SharesPage::from_value(value, dest8)
+}
+
 /// Reads a `/fetch` reply body; a dispatch error there means the peer serves no files.
 pub(crate) fn read_fetch_reply(value: &Value) -> Result<FetchReply, FileShareError> {
     if DispatchError::from_value(value).is_some() {
@@ -371,11 +379,8 @@ impl MeshRuntime {
             .request(destination, LIST_PATH, body, options)
             .await
             .map_err(|err| self.fetch_failure(destination, err))?;
-        if DispatchError::from_value(&reply).is_some() {
-            return Err(FileShareError::NotServed);
-        }
         let destination_hex = destination.address_hash.to_hex_string();
-        let page = SharesPage::from_value(&reply, short(&destination_hex))?;
+        let page = read_list_reply(&reply, short(&destination_hex))?;
         self.memory().remember_list(
             &destination_hex,
             Listing {
@@ -633,6 +638,7 @@ mod tests {
     use super::super::serve::status_reply;
     use super::super::sha256_of;
     use super::*;
+    use crate::mesh::request::PathHash;
     use crate::mesh::test_support::map;
 
     /// What a fetch shows and logs for a peer that refused it and for one that stayed
@@ -874,5 +880,43 @@ mod tests {
             .map(|entry| entry.path.as_str())
             .collect();
         assert_eq!(paths, ["docs/b.md"]);
+    }
+
+    #[test]
+    fn a_list_reply_that_is_a_dispatch_error_is_not_served_and_a_page_reads_as_a_page() {
+        for refusal in [
+            DispatchError::UnknownPath {
+                path_hash: PathHash::of(LIST_PATH).to_string(),
+            },
+            DispatchError::NoProvider {
+                path: LIST_PATH.to_string(),
+            },
+        ] {
+            let read = read_list_reply(&refusal.to_value(), "dest8");
+            assert!(matches!(read, Err(FileShareError::NotServed)), "{read:?}");
+        }
+
+        let page = map(vec![
+            ("v", Value::from(PEER_WIRE_VERSION)),
+            (
+                "entries",
+                Value::Array(vec![map(vec![
+                    ("path", Value::from("docs/a.md")),
+                    ("size", Value::from(1u64)),
+                    ("sha256", Value::Binary(vec![7; 32])),
+                    ("mtime", Value::F64(1.0)),
+                ])]),
+            ),
+            ("next", Value::from("c".repeat(32))),
+        ]);
+        let read = read_list_reply(&page, "dest8").unwrap();
+        assert_eq!(read, SharesPage::from_value(&page, "dest8").unwrap());
+        assert_eq!(read.entries.len(), 1);
+
+        let wrong_version = map(vec![("v", Value::from(2u64))]);
+        assert!(matches!(
+            read_list_reply(&wrong_version, "dest8"),
+            Err(FileShareError::Malformed("v"))
+        ));
     }
 }
