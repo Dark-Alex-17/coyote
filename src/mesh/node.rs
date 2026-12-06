@@ -6595,10 +6595,28 @@ impl MeshSlot {
     /// flood heavy enough to fill the queue skip the driver's rate limiter. `false` only
     /// for that drop.
     pub(crate) fn push_idle(&self, note: IdleNotify) -> bool {
+        self.push_idle_marked(note, |notification| notification)
+    }
+
+    /// `push_idle` for the line saying the envoy put a peer's question to the human.
+    /// With no driver the line keeps that mark on its way to the sink, which shows it
+    /// as needing an answer; a driver coalesces it as the plain message line it is.
+    pub(crate) fn push_idle_escalation(&self, note: IdleNotify) -> bool {
+        self.push_idle_marked(note, Notification::escalated)
+    }
+
+    /// `push_idle` for a line repeating what another line already put to the human.
+    /// With no driver it reaches the sink marked log-only; a driver coalesces it as
+    /// any other line.
+    fn push_idle_log_only(&self, note: IdleNotify) -> bool {
+        self.push_idle_marked(note, Notification::log_only)
+    }
+
+    fn push_idle_marked(&self, note: IdleNotify, mark: fn(Notification) -> Notification) -> bool {
         match self.idle.load_full() {
             Some(sink) => sink.push(note).is_ok(),
             None => {
-                self.notify(Notification::new(note.source, note.text));
+                self.notify(mark(Notification::new(note.source, note.text)));
                 true
             }
         }
@@ -7281,7 +7299,8 @@ impl MeshSlot {
             true,
             format!("the human was asked; wait for `.mesh envoy answer {id}` instead of replying"),
         ));
-        self.push_idle(IdleNotify {
+        // The envoy's own escalation line already asked the human.
+        self.push_idle_log_only(IdleNotify {
             source: Source::Message,
             origin: Origin::Peer(id8),
             text: NoticeText::default()
@@ -11669,6 +11688,41 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The TUI installs no idle driver, so the escalation line goes straight to the
+    /// notifier and must arrive there still marked as one. The envoy's own question
+    /// line carries the mark, so the later escalated record only repeats it and is
+    /// marked log-only.
+    #[test]
+    fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
+        let slot = MeshSlot::default();
+        let sink = Arc::new(RecordingSink::default());
+        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+
+        slot.push_idle_escalation(IdleNotify {
+            source: Source::Message,
+            origin: Origin::Peer("abababab".to_string()),
+            text: NoticeText::from("Priya asks: share it?"),
+            model_note: None,
+        });
+        slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
+        slot.push_idle(IdleNotify {
+            source: Source::Message,
+            origin: Origin::Peer("cdcdcdcd".to_string()),
+            text: NoticeText::from("an ordinary message"),
+            model_note: None,
+        });
+
+        let received = sink.0.lock();
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0].source(), Source::Message);
+        assert!(received[0].is_escalation());
+        assert!(!received[0].is_log_only());
+        assert!(!received[1].is_escalation());
+        assert!(received[1].is_log_only());
+        assert!(!received[2].is_escalation());
+        assert!(!received[2].is_log_only());
     }
 
     fn inbound_record(id: &str) -> InboundRecord {

@@ -8,6 +8,7 @@ mod lend;
 mod mesh_host;
 mod modal;
 mod mouse_and_copy;
+mod notices;
 mod rewind;
 mod rich_blocks;
 mod run_loop;
@@ -25,6 +26,7 @@ use crate::tui::control::{
     TurnOutcome, late_output, spawn_control_request, spawn_turn, spawn_work,
 };
 use crate::tui::events::SystemClock;
+use crate::tui::notices::{TOAST_FADE, TOAST_SHOW};
 use crate::tui::queued::{carry_over, reconcile_queue, take_user_messages};
 use crate::tui::run_now::CommandOutput;
 use crate::tui::sink::{TuiPrompter, TuiSink};
@@ -2189,9 +2191,20 @@ fn a_running_job_row_animates_while_idle() {
 
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_1a2b3c4d".to_string(),
+        tool: "execute_command".to_string(),
         ok: true,
         error: None,
+        root: true,
     });
+    harness.draw();
+    harness.app.frame_drawn();
+    // The job's toast still asks for the frames that fade and close it.
+    assert_eq!(
+        harness.app.frames.due_at(),
+        Some(harness.clock.now() + TOAST_SHOW - TOAST_FADE)
+    );
+    // The toast would cover the row, so it is let run out first.
+    harness.clock.advance(TOAST_SHOW);
     let frame = harness.draw();
     assert!(frame.contains("job_1a2b3c4d  done"), "{frame}");
     harness.app.frame_drawn();
@@ -3097,8 +3110,10 @@ fn a_job_takes_its_start_calls_row_and_folds_the_checks_in() {
     finish_tool(&mut harness, "call-2", true, None);
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_1a2b3c4d".to_string(),
+        tool: "execute_command".to_string(),
         ok: true,
         error: None,
+        root: true,
     });
     harness.app.end_turn(false, &TurnOutcome::default());
 
@@ -3113,6 +3128,9 @@ fn a_job_takes_its_start_calls_row_and_folds_the_checks_in() {
     assert_eq!(row.calls[0].tail.lines, ["started"]);
     assert_eq!(row.calls[1].tail.lines, ["still running"]);
 
+    // The job's toast would cover the row, so it is let run out first.
+    harness.render();
+    harness.clock.advance(TOAST_SHOW);
     let frame = harness.draw();
     insta::assert_snapshot!("job_row_80x24", &frame);
     assert!(
@@ -3524,8 +3542,10 @@ fn anonymous_tool_output_never_joins_a_finished_job_row() {
     });
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_1a2b3c4d".to_string(),
+        tool: "execute_command".to_string(),
         ok: true,
         error: None,
+        root: true,
     });
     harness.app.handle_msg(UiMsg::ToolOutput {
         call_id: None,
@@ -3549,7 +3569,7 @@ fn anonymous_tool_output_never_joins_a_finished_job_row() {
 }
 
 #[test]
-fn an_end_for_an_unknown_job_or_agent_changes_nothing() {
+fn an_end_for_an_unknown_job_or_agent_leaves_the_transcript_and_roster_unchanged() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.begin_turn("background", false);
     harness.app.handle_msg(UiMsg::JobStarted {
@@ -3565,8 +3585,10 @@ fn an_end_for_an_unknown_job_or_agent_changes_nothing() {
     });
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_other".to_string(),
+        tool: "execute_command".to_string(),
         ok: false,
         error: Some("boom".to_string()),
+        root: true,
     });
     harness.app.handle_msg(UiMsg::AgentFinished {
         agent_id: "agent_other".to_string(),
@@ -3594,6 +3616,7 @@ fn an_end_for_an_unknown_job_or_agent_changes_nothing() {
             ..
         }
     ));
+    assert_eq!(harness.app.notices.store().unread(), 1);
 
     harness.app.handle_msg(UiMsg::JobCancelled {
         job_id: "job_1a2b3c4d".to_string(),

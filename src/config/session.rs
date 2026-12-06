@@ -1,5 +1,6 @@
 use super::input::*;
 use super::memory::Truncated;
+use super::notices::NoticeStore;
 use super::todo::TodoList;
 use super::*;
 
@@ -477,6 +478,8 @@ pub struct Session {
     todo_list: TodoList,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_continue_paused: Option<String>,
+    #[serde(default, skip_serializing_if = "NoticeStore::is_empty")]
+    notifications: NoticeStore,
     #[serde(default, skip_serializing_if = "TokenUsage::is_empty")]
     token_usage: TokenUsage,
     #[serde(default, skip_serializing_if = "cost_is_zero")]
@@ -571,12 +574,14 @@ impl Session {
             save_session: app.save_session,
             todo_list: ctx.todo_list.clone(),
             auto_continue_paused: ctx.auto_continue_paused.clone(),
+            notifications: ctx.notices.clone(),
             ..Default::default()
         };
         session.set_role(role);
         // Undo set_role's dirtying, but stay dirty when carrying in-flight
         // todo/pause state: `Session::exit` only saves dirty sessions, and a
         // create-then-exit must not destroy the sole copy of that state.
+        // Notices alone never make a session worth saving.
         session.dirty = !ctx.todo_list.is_default() || ctx.auto_continue_paused.is_some();
         Ok(session)
     }
@@ -704,6 +709,16 @@ impl Session {
         self.todo_list = todo_list.clone();
         self.auto_continue_paused = auto_continue_paused.map(str::to_string);
         self.dirty = true;
+    }
+
+    pub fn notices(&self) -> &NoticeStore {
+        &self.notifications
+    }
+
+    /// Leaves the session clean: notices ride along with whatever saves it
+    /// next but never prompt a save or an auto-saved file of their own.
+    pub fn sync_notices(&mut self, notices: &NoticeStore) {
+        self.notifications = notices.clone();
     }
 
     pub fn name(&self) -> &str {
@@ -4960,6 +4975,45 @@ last_run:
     }
 
     #[test]
+    fn session_notices_survive_yaml_round_trip() {
+        use crate::config::notices::{Notice, NoticeSource};
+        let mut session = Session::default();
+        let mut notices = NoticeStore::default();
+        notices.add(Notice::new(
+            NoticeSource::Escalation,
+            "Priya",
+            "Priya asks: share the plan?",
+            "Priya asks: share the plan?\nanswer with `.mesh envoy answer q-1`",
+            1_700_000_000,
+        ));
+        notices.add(Notice::new(
+            NoticeSource::Job,
+            "job_1",
+            "execute_command finished",
+            "",
+            1_700_000_060,
+        ));
+        session.sync_notices(&notices);
+        assert!(!session.dirty());
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.notices(), &notices);
+        assert_eq!(reloaded.notices().unread_needing_you(), 1);
+    }
+
+    #[test]
+    fn session_without_notifications_loads_an_empty_store_and_writes_none() {
+        let session: Session = serde_yaml::from_str("model: provider:test\nmessages: []").unwrap();
+
+        assert!(session.notices().is_empty());
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        assert!(!yaml.contains("notifications"));
+    }
+
+    #[test]
     fn session_mcp_tools_survives_yaml_round_trip() {
         let mut session = Session::default();
         let mut mcp_tools = IndexMap::new();
@@ -5071,6 +5125,19 @@ last_run:
             session.dirty(),
             "carried-in todo state must mark the session dirty, or a create-then-exit skips the only save of it"
         );
+    }
+
+    #[test]
+    fn session_new_from_ctx_carries_the_notices_and_stays_clean() {
+        use crate::config::notices::{Notice, NoticeSource};
+        let app_config = Arc::new(AppConfig::default());
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.file_notices([Notice::new(NoticeSource::Knock, "Jo", "Jo knocks", "", 1)]);
+
+        let session = Session::new_from_ctx(&ctx, &app_config, "with-notices").unwrap();
+
+        assert_eq!(session.notices(), &ctx.notices);
+        assert!(!session.dirty());
     }
 
     /// The prompt additions are layered on per request, so a new session

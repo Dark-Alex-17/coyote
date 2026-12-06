@@ -23,6 +23,7 @@ pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
 pub(crate) mod mesh_hooks;
 pub(crate) mod mesh_snapshot;
+pub(crate) mod notices;
 pub(crate) mod paths;
 pub(crate) mod prompts;
 mod rag_cache;

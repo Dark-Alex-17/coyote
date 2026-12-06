@@ -33,7 +33,7 @@ const ALLOW_LISTED_DIRS: [&str; 3] = [
 
 /// Branch-owned files outside those directories, plus the CI workflow: the one entry that
 /// also exists on `main`, whose main-side lines carry no hit.
-const ALLOW_LISTED_FILES: [&str; 42] = [
+const ALLOW_LISTED_FILES: [&str; 57] = [
     CI_WORKFLOW,
     "LICENSE-BSD-3-Clause",
     "LICENSE-GPL-2.0",
@@ -50,6 +50,7 @@ const ALLOW_LISTED_FILES: [&str; 42] = [
     "src/config/mesh_envoy.rs",
     "src/config/mesh_hooks.rs",
     "src/config/mesh_snapshot.rs",
+    "src/config/notices.rs",
     "src/config/reserved_agents.rs",
     "src/function/mesh.rs",
     PINS_FILE,
@@ -59,7 +60,21 @@ const ALLOW_LISTED_FILES: [&str; 42] = [
     "src/repl/printer.rs",
     "src/tui/mesh_host.rs",
     "src/tui/mesh_log.rs",
+    "src/tui/notices.rs",
     "src/tui/tests/mesh_host.rs",
+    "src/tui/tests/notices.rs",
+    "src/tui/tests/snapshots/coyote__tui__tests__fading_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__fading_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__muted_footer_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__muted_footer_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__narrow_footer_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__narrow_footer_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__needs_you_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__needs_you_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__toast_more_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__toast_more_80x24.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__under_60_40x20.snap",
+    "src/tui/tests/snapshots/coyote__tui__tests__under_60_59x24.snap",
     "src/utils/untrusted_content.rs",
     "src/utils/windows_acl.rs",
     "tests/docker_entrypoint_script.rs",

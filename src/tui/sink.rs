@@ -8,6 +8,7 @@ use super::run_now::CommandOutput;
 use crate::client::SseEvent;
 use crate::config::AppConfig;
 use crate::config::child_sessions::ChildSessionRoot;
+use crate::config::notices::NoticeSource;
 use crate::config::todo::TodoItem;
 pub(crate) use crate::events::AgentOutcome;
 use crate::events::{Event, EventSink, NoticeKind, Origin, OutputStream};
@@ -100,10 +101,13 @@ pub(crate) enum UiMsg {
         job_id: String,
         tool: String,
     },
+    /// `root` is whether the root turn started the job.
     JobFinished {
         job_id: String,
+        tool: String,
         ok: bool,
         error: Option<String>,
+        root: bool,
     },
     JobCancelled {
         job_id: String,
@@ -166,6 +170,14 @@ pub(crate) enum UiMsg {
     CommandRan {
         line: String,
         result: Result<CommandOutput, String>,
+    },
+    /// A mesh notification, already rendered and cleaned, for the notice
+    /// store; it leaves nothing in the transcript.
+    MeshNotice {
+        source: NoticeSource,
+        who: String,
+        summary: String,
+        body: String,
     },
 }
 
@@ -462,11 +474,17 @@ impl EventSink for TuiSink {
             // A job's end and cancel are matched by id from any origin: a
             // job a child started can still end on a row the root shows.
             Event::JobFinished {
-                job_id, ok, error, ..
+                origin,
+                job_id,
+                tool,
+                ok,
+                error,
             } => self.send(UiMsg::JobFinished {
                 job_id: plain(job_id),
+                tool: plain(tool),
                 ok: *ok,
                 error: plain_opt(error),
+                root: is_root(origin),
             }),
             Event::JobCancelled { job_id, .. } => self.send(UiMsg::JobCancelled {
                 job_id: job_id.clone(),
@@ -626,7 +644,7 @@ mod tests {
         Event::JobFinished {
             origin,
             job_id: job_id.to_string(),
-            tool: String::new(),
+            tool: "execute_command".to_string(),
             ok: error.is_none(),
             error: error.map(str::to_string),
         }
@@ -877,12 +895,12 @@ mod tests {
         ));
         assert!(matches!(
             &msgs[1],
-            UiMsg::JobFinished { job_id, ok: false, error: Some(error) }
-                if job_id == "job_1a2b" && error == "exit 1"
+            UiMsg::JobFinished { job_id, tool, ok: false, error: Some(error), root: true }
+                if job_id == "job_1a2b" && tool == "execute_command" && error == "exit 1"
         ));
         assert!(matches!(
             &msgs[2],
-            UiMsg::JobFinished { job_id, ok: true, error: None } if job_id == "job_3c4d"
+            UiMsg::JobFinished { job_id, ok: true, error: None, root: false, .. } if job_id == "job_3c4d"
         ));
         assert!(matches!(&msgs[3], UiMsg::JobCancelled { job_id } if job_id == "job_5e6f"));
         assert_eq!(msgs.len(), 4);

@@ -1013,7 +1013,7 @@ impl EnvoyRunner {
             }
         };
         app.mesh.announce_expired(displaced);
-        app.mesh.push_idle(IdleNotify {
+        app.mesh.push_idle_escalation(IdleNotify {
             source: Source::Message,
             origin: Origin::Peer(short(&message.source_identity).to_string()),
             text: escalation_line(&app.mesh.sender(message), question, &message.message_id),
@@ -1239,7 +1239,7 @@ impl EnvoyRunner {
             } else {
                 NoticeText::default()
             };
-            app.mesh.push_idle(IdleNotify {
+            let line = IdleNotify {
                 source: Source::Message,
                 origin: Origin::Peer(short(&message.source_identity).to_string()),
                 text: NoticeText::default()
@@ -1248,7 +1248,12 @@ impl EnvoyRunner {
                     .frame(format!(" could not be sent: {why}"))
                     .then(retry),
                 model_note: None,
-            });
+            };
+            if settles_question {
+                app.mesh.push_idle_escalation(line);
+            } else {
+                app.mesh.push_idle(line);
+            }
         } else if settles_question {
             self.forget_question(&id);
         }
@@ -1724,6 +1729,7 @@ mod tests {
         PeerMessageHandler, PeerRouting, PeerSurface, RawPeerMessage, is_received_reply,
         peer_lxmf_message, to_request_body,
     };
+    use crate::mesh::notify::{NotificationSink, RenderedNotification};
     use crate::mesh::pending::InboundStore;
     use crate::mesh::test_support::{
         AdmittedRequest, Delivery, Handler, InboundMessage, InboundSink, MESSAGE_PATH,
@@ -2658,6 +2664,72 @@ mod tests {
         source.remove_dir();
     }
 
+    #[derive(Default)]
+    struct RecordingNotifier(Mutex<Vec<RenderedNotification>>);
+
+    impl NotificationSink for RecordingNotifier {
+        fn notify(&self, rendered: RenderedNotification) {
+            self.0.lock().push(rendered);
+        }
+    }
+
+    /// The full-screen UI installs a notifier and no idle driver: an escalated
+    /// question reaches it as exactly one line marked as needing the human, led
+    /// by the asking peer; the escalation record's line repeats it and is marked
+    /// to be logged only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_escalated_question_reaches_a_driverless_notifier_marked_once() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-escalate-once");
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-esc-once");
+        let app = test_app();
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+        let notifier = Arc::new(RecordingNotifier::default());
+        app.mesh
+            .set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| format!("got {value}")),
+        );
+        runner.attach();
+        let message = job(PeerKind::Ask, "msg-once-1", "merge the branch").message;
+        let asker = app.mesh.sender(&message);
+        app.mesh.deliver_peer(message);
+        wait_until("the escalation to be recorded", || {
+            notifier.0.lock().iter().any(|rendered| {
+                rendered
+                    .lines()
+                    .iter()
+                    .any(|line| line.contains("envoy escalated to the human"))
+            })
+        })
+        .await;
+        runner.stop().await;
+
+        let received = notifier.0.lock();
+        let lines: Vec<Vec<String>> = received.iter().map(|rendered| rendered.lines()).collect();
+        let marked: Vec<_> = received
+            .iter()
+            .filter(|rendered| rendered.is_escalation())
+            .collect();
+        assert_eq!(marked.len(), 1, "{lines:?}");
+        assert!(!marked[0].is_log_only(), "{lines:?}");
+        assert_eq!(marked[0].leading_peer(), Some(asker.as_str()));
+        assert!(
+            marked[0].lines()[0].contains("asks: Should we merge?"),
+            "{lines:?}"
+        );
+        let record = received
+            .iter()
+            .find(|rendered| rendered.lines()[0].contains("envoy escalated to the human"))
+            .expect("the escalation is recorded");
+        assert!(record.is_log_only(), "{lines:?}");
+        drop(received);
+        source.remove_dir();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn a_held_escalation_answered_in_time_relays_the_human_s_words_to_the_peer() {
@@ -2706,6 +2778,62 @@ mod tests {
             "{:?}",
             idle.texts()
         );
+        source.remove_dir();
+    }
+
+    /// With no idle driver, the line saying the human's answer could not be sent
+    /// asks the human to answer again, so it reaches the notifier marked as needing
+    /// them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn an_unsent_human_answer_reaches_a_driverless_notifier_as_needing_the_human() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-unsent");
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-held-unsent");
+        let app = app_holding_for(30);
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+        let notifier = Arc::new(RecordingNotifier::default());
+        app.mesh
+            .set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| value["answer"].as_str().unwrap_or("?").to_string()),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-unsent-held", "merge the branch").message);
+        let says = |needle: &str| {
+            notifier
+                .0
+                .lock()
+                .iter()
+                .any(|rendered| rendered.lines().iter().any(|line| line.contains(needle)))
+        };
+        wait_until("the question to reach the human", || {
+            says("asks: Should we merge?")
+        })
+        .await;
+        assert!(runner.answer("msg-unsent-held", "yes, merge"));
+        wait_until("the unsent reply to be reported", || {
+            says("could not be sent")
+        })
+        .await;
+        runner.stop().await;
+
+        let received = notifier.0.lock();
+        let unsent: Vec<_> = received
+            .iter()
+            .filter(|rendered| rendered.lines()[0].contains("could not be sent"))
+            .collect();
+        assert_eq!(unsent.len(), 1);
+        assert!(unsent[0].is_escalation());
+        assert!(!unsent[0].is_log_only());
+        assert!(
+            unsent[0].lines()[0]
+                .contains("the question stays open for `.mesh envoy answer msg-unsent-held`")
+        );
+        drop(received);
         source.remove_dir();
     }
 

@@ -378,6 +378,15 @@ pub(super) struct Theme {
     pub(super) thread_running: Style,
     pub(super) thread_completed: Style,
     pub(super) thread_failed: Style,
+    /// A notice's kind in its toast: a request waiting on the user, a
+    /// finished job or a mesh event, a message or a reply. The other kinds
+    /// are drawn in `faded`.
+    pub(super) notice_orange: Style,
+    pub(super) notice_green: Style,
+    pub(super) notice_accent: Style,
+    /// The dot that marks notices waiting on an answer, in the toast and
+    /// the footer.
+    pub(super) notice_needs_you: Style,
     /// Text selected with the mouse; reversed under `NO_COLOR`.
     pub(super) selection: Style,
     /// The welcome wordmark's colours, from the running thread colour on
@@ -454,6 +463,10 @@ impl Theme {
             thread_running: thread(threads.running),
             thread_completed: thread(threads.completed),
             thread_failed: thread(threads.failed),
+            notice_orange: thread(threads.running),
+            notice_green: thread(threads.completed),
+            notice_accent: thread(your_turn.accent),
+            notice_needs_you: paint(BOLD, rgb(threads.running)),
             selection: if no_color {
                 Style::new().add_modifier(Modifier::REVERSED)
             } else {
@@ -672,6 +685,10 @@ mod tests {
             (coloured.user_prompt_tint, plain.user_prompt_tint),
             (coloured.user_prompt_bar, plain.user_prompt_bar),
             (coloured.image_placeholder, plain.image_placeholder),
+            (coloured.notice_orange, plain.notice_orange),
+            (coloured.notice_green, plain.notice_green),
+            (coloured.notice_accent, plain.notice_accent),
+            (coloured.notice_needs_you, plain.notice_needs_you),
         ];
         for (coloured, plain) in pairs {
             assert_eq!((plain.fg, plain.bg), (None, None), "{plain:?}");
@@ -707,6 +724,15 @@ mod tests {
         assert_eq!(plain.user_prompt_bar, Style::new());
         assert!(coloured.image_placeholder.fg.is_some());
         assert_eq!(plain.image_placeholder, Style::new());
+        for notice in [
+            coloured.notice_orange,
+            coloured.notice_green,
+            coloured.notice_accent,
+            coloured.notice_needs_you,
+        ] {
+            assert!(notice.fg.is_some(), "{notice:?}");
+        }
+        assert_eq!(plain.notice_needs_you, BOLD);
     }
 
     /// The box waits on the user whenever no turn runs or a question is

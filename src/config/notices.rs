@@ -1,0 +1,495 @@
+//! Notices filed for the person at the keyboard: mesh events, finished jobs and the like.
+//! The full-screen UI files them as they happen; a session keeps them, read or not, so
+//! they outlive the run that saw them.
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::mesh::display_chars;
+
+/// The same bound as the mesh's inbound store.
+pub const NOTICES_MAX: usize = 256;
+/// Job errors are filed verbatim, so the text a notice keeps is bounded.
+pub const SUMMARY_MAX_CHARS: usize = 512;
+pub const BODY_MAX_BYTES: usize = 8 * 1024;
+pub const ELLIPSIS: char = '\u{2026}'; // debris-exempt: the cut marker is the ellipsis glyph
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoticeSource {
+    Message,
+    Reply,
+    Knock,
+    Access,
+    Propagation,
+    Relay,
+    Mesh,
+    Escalation,
+    Job,
+    /// A kind written by a newer version; drawn as a mesh notice. The kind
+    /// it had is not kept, so saving the session writes it back as `unknown`.
+    #[serde(other)]
+    Unknown,
+}
+
+impl NoticeSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            NoticeSource::Message => "Message",
+            NoticeSource::Reply => "Reply",
+            NoticeSource::Knock => "Contact request",
+            NoticeSource::Access => "File request",
+            NoticeSource::Propagation => "Mail sync",
+            NoticeSource::Relay => "Connection",
+            NoticeSource::Mesh | NoticeSource::Unknown => "Mesh",
+            NoticeSource::Escalation => "Envoy needs you",
+            NoticeSource::Job => "Job finished",
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            NoticeSource::Message => "✉",
+            NoticeSource::Reply => "↩",
+            NoticeSource::Knock => "⚑",
+            NoticeSource::Access => "▣",
+            NoticeSource::Propagation => "⟳",
+            NoticeSource::Relay => "⇄",
+            NoticeSource::Mesh | NoticeSource::Unknown => "◆",
+            NoticeSource::Escalation => "?",
+            NoticeSource::Job => "✓",
+        }
+    }
+
+    /// Whether a notice of this kind waits on an answer from the user.
+    pub fn needs_you(self) -> bool {
+        match self {
+            NoticeSource::Escalation | NoticeSource::Knock | NoticeSource::Access => true,
+            NoticeSource::Message
+            | NoticeSource::Reply
+            | NoticeSource::Propagation
+            | NoticeSource::Relay
+            | NoticeSource::Mesh
+            | NoticeSource::Job
+            | NoticeSource::Unknown => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub id: String,
+    pub source: NoticeSource,
+    pub who: String,
+    /// One line; the full text is `body`, which may be Markdown.
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// A command the user can run to act on the notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    #[serde(default)]
+    pub needs_you: bool,
+    #[serde(default)]
+    pub read: bool,
+    /// Unix seconds.
+    pub received: i64,
+}
+
+impl Notice {
+    /// The text is cleaned as the mesh cleans peer text, so no escape
+    /// sequence, control or bidi character is kept; the body keeps its
+    /// newlines. The summary keeps its first line, it and `who` trimmed and
+    /// cut to `SUMMARY_MAX_CHARS`, and the body loses its trailing whitespace
+    /// and is cut to `BODY_MAX_BYTES`; a cut ends in an ellipsis.
+    pub fn new(
+        source: NoticeSource,
+        who: impl Into<String>,
+        summary: impl Into<String>,
+        body: impl Into<String>,
+        received: i64,
+    ) -> Self {
+        let summary: String = summary.into();
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            source,
+            who: cut_line(&who.into()),
+            summary: cut_line(summary.lines().next().unwrap_or_default()),
+            body: cut_body(clean_body(&body.into())),
+            next_step: None,
+            needs_you: source.needs_you(),
+            read: false,
+            received,
+        }
+    }
+}
+
+fn cut_line(text: &str) -> String {
+    let line = display_chars(text).trim().to_string();
+    if line.chars().count() <= SUMMARY_MAX_CHARS {
+        return line;
+    }
+    let mut out: String = line.chars().take(SUMMARY_MAX_CHARS - 1).collect();
+    out.push(ELLIPSIS);
+    out
+}
+
+fn clean_body(body: &str) -> String {
+    let cleaned = body
+        .split('\n')
+        .map(display_chars)
+        .collect::<Vec<_>>()
+        .join("\n");
+    cleaned.trim_end().to_string()
+}
+
+fn cut_body(mut body: String) -> String {
+    if body.len() <= BODY_MAX_BYTES {
+        return body;
+    }
+    let mut end = BODY_MAX_BYTES - ELLIPSIS.len_utf8();
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body.truncate(end);
+    body.push(ELLIPSIS);
+    body
+}
+
+/// The most recent `NOTICES_MAX` notices, oldest first as filed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct NoticeStore {
+    notices: Vec<Notice>,
+}
+
+/// A notice of a kind that needs the user still does after a load, even
+/// when it was saved without the flag.
+impl<'de> Deserialize<'de> for NoticeStore {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut notices = Vec::<Notice>::deserialize(deserializer)?;
+        for notice in &mut notices {
+            notice.needs_you |= notice.source.needs_you();
+        }
+        Ok(Self { notices })
+    }
+}
+
+impl NoticeStore {
+    /// Past `NOTICES_MAX` the oldest read notice goes, or the oldest of all
+    /// when every one is unread.
+    pub fn add(&mut self, notice: Notice) {
+        self.notices.push(notice);
+        while self.notices.len() > NOTICES_MAX {
+            let oldest = self
+                .notices
+                .iter()
+                .position(|notice| notice.read)
+                .unwrap_or(0);
+            self.notices.remove(oldest);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.notices.is_empty()
+    }
+
+    pub fn unread(&self) -> usize {
+        self.notices.iter().filter(|notice| !notice.read).count()
+    }
+
+    pub fn unread_needing_you(&self) -> usize {
+        self.notices
+            .iter()
+            .filter(|notice| !notice.read && notice.needs_you)
+            .count()
+    }
+
+    /// `false` when no notice has that id.
+    #[cfg(test)]
+    pub fn mark_read(&mut self, id: &str) -> bool {
+        match self.notices.iter_mut().find(|notice| notice.id == id) {
+            Some(notice) => {
+                notice.read = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Newest received first; of two received in the same second, the one filed later.
+    #[cfg(test)]
+    pub fn newest_first(&self) -> Vec<&Notice> {
+        let mut notices: Vec<&Notice> = self.notices.iter().rev().collect();
+        notices.sort_by_key(|notice| std::cmp::Reverse(notice.received));
+        notices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(source: NoticeSource, received: i64) -> Notice {
+        Notice::new(
+            source,
+            "Sam",
+            "Can you look?",
+            "Can you look at **CI**?",
+            received,
+        )
+    }
+
+    #[test]
+    fn a_new_notice_is_unread_with_an_id_of_its_own() {
+        let first = notice(NoticeSource::Message, 10);
+        let second = notice(NoticeSource::Message, 10);
+        assert!(!first.read);
+        assert!(!first.id.is_empty());
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.next_step, None);
+    }
+
+    #[test]
+    fn only_escalations_knocks_and_access_requests_need_you() {
+        use NoticeSource::*;
+        for source in [
+            Message,
+            Reply,
+            Knock,
+            Access,
+            Propagation,
+            Relay,
+            Mesh,
+            Escalation,
+            Job,
+        ] {
+            let wanted = matches!(source, Escalation | Knock | Access);
+            assert_eq!(notice(source, 0).needs_you, wanted, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn every_kind_has_its_label() {
+        use NoticeSource::*;
+        let labels = [
+            (Message, "Message"),
+            (Reply, "Reply"),
+            (Knock, "Contact request"),
+            (Access, "File request"),
+            (Propagation, "Mail sync"),
+            (Relay, "Connection"),
+            (Mesh, "Mesh"),
+            (Escalation, "Envoy needs you"),
+            (Job, "Job finished"),
+        ];
+        for (source, label) in labels {
+            assert_eq!(source.label(), label);
+            assert!(!source.glyph().is_empty());
+        }
+    }
+
+    #[test]
+    fn adding_counts_unread_and_unread_needing_you() {
+        let mut store = NoticeStore::default();
+        assert!(store.is_empty());
+        store.add(notice(NoticeSource::Message, 1));
+        store.add(notice(NoticeSource::Knock, 2));
+        store.add(notice(NoticeSource::Escalation, 3));
+        assert!(!store.is_empty());
+        assert_eq!(store.unread(), 3);
+        assert_eq!(store.unread_needing_you(), 2);
+    }
+
+    #[test]
+    fn marking_read_takes_a_notice_out_of_both_counts() {
+        let mut store = NoticeStore::default();
+        let knock = notice(NoticeSource::Knock, 1);
+        let id = knock.id.clone();
+        store.add(knock);
+        store.add(notice(NoticeSource::Job, 2));
+
+        assert!(store.mark_read(&id));
+        assert_eq!(store.unread(), 1);
+        assert_eq!(store.unread_needing_you(), 0);
+        assert!(!store.mark_read("no-such-id"));
+    }
+
+    #[test]
+    fn newest_first_orders_by_received_then_by_filing() {
+        let mut store = NoticeStore::default();
+        let old = notice(NoticeSource::Mesh, 5);
+        let tied_first = notice(NoticeSource::Reply, 9);
+        let tied_second = notice(NoticeSource::Job, 9);
+        let late_filed_older = notice(NoticeSource::Relay, 1);
+        for n in [&old, &tied_first, &tied_second, &late_filed_older] {
+            store.add(n.clone());
+        }
+        let ids: Vec<&str> = store
+            .newest_first()
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                tied_second.id.as_str(),
+                tied_first.id.as_str(),
+                old.id.as_str(),
+                late_filed_older.id.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_store_is_a_plain_yaml_list() {
+        let mut store = NoticeStore::default();
+        store.add(notice(NoticeSource::Escalation, 42));
+        let yaml = serde_yaml::to_string(&store).unwrap();
+        assert!(yaml.starts_with("- id: "), "{yaml}");
+        assert!(yaml.contains("source: escalation"), "{yaml}");
+        let reloaded: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded, store);
+    }
+
+    #[test]
+    fn a_notice_reads_with_its_optional_fields_left_out() {
+        let yaml = "- id: n1\n  source: job\n  who: job_1\n  summary: done\n  received: 7\n- id: n2\n  source: knock\n  who: Jo\n  summary: knocks\n  received: 8\n";
+        let store: NoticeStore = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(store.unread(), 2);
+        assert_eq!(store.unread_needing_you(), 1);
+        assert!(store.newest_first()[0].needs_you);
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_version_reads_as_unknown_and_draws_as_mesh() {
+        let yaml = "- id: n1\n  source: carrier-pigeon\n  who: Sam\n  summary: coo\n  received: 7\n- id: n2\n  source: job\n  who: job_1\n  summary: done\n  received: 8\n";
+        let store: NoticeStore = serde_yaml::from_str(yaml).unwrap();
+        let notices = store.newest_first();
+        assert_eq!(notices[1].source, NoticeSource::Unknown);
+        assert_eq!(notices[1].source.label(), NoticeSource::Mesh.label());
+        assert_eq!(notices[1].source.glyph(), NoticeSource::Mesh.glyph());
+        assert!(!NoticeSource::Unknown.needs_you());
+        assert_eq!(notices[0].source, NoticeSource::Job);
+
+        let written = serde_yaml::to_string(&store).unwrap();
+        assert!(written.contains("source: unknown"), "{written}");
+        assert!(!written.contains("carrier-pigeon"), "{written}");
+        let reread: NoticeStore = serde_yaml::from_str(&written).unwrap();
+        assert_eq!(reread, store);
+    }
+
+    #[test]
+    fn a_long_summary_keeps_its_first_line_cut_and_a_long_body_is_cut() {
+        let long_line = "x".repeat(SUMMARY_MAX_CHARS + 10);
+        let notice = Notice::new(
+            NoticeSource::Job,
+            "job_1",
+            format!("{long_line}\nsecond line"),
+            "é".repeat(BODY_MAX_BYTES),
+            0,
+        );
+        assert_eq!(notice.summary.chars().count(), SUMMARY_MAX_CHARS);
+        assert!(notice.summary.ends_with(ELLIPSIS));
+        assert!(notice.body.len() <= BODY_MAX_BYTES);
+        assert!(notice.body.ends_with(ELLIPSIS));
+
+        let short = Notice::new(NoticeSource::Job, "job_1", "first\nsecond", "body", 0);
+        assert_eq!(short.summary, "first");
+        assert_eq!(short.body, "body");
+    }
+
+    #[test]
+    fn a_notice_keeps_no_escape_control_or_bidi_character() {
+        let notice = Notice::new(
+            NoticeSource::Job,
+            "\u{1b}[31mjob\u{1b}[0m\r_1\u{0}",
+            "\u{1b}[2Jexit 1\r\u{202e}gnp.exe",
+            "\u{1b}[31mred\u{1b}[0m\nexit\u{0}1\r\nsafe\u{202e}txt",
+            0,
+        );
+        assert_eq!(notice.who, "job _1");
+        assert_eq!(notice.summary, "exit 1 gnp.exe");
+        assert_eq!(notice.body, "red\nexit 1 \nsafetxt");
+
+        let again = Notice::new(
+            NoticeSource::Job,
+            notice.who.clone(),
+            notice.summary.clone(),
+            notice.body.clone(),
+            0,
+        );
+        assert_eq!(again.who, notice.who);
+        assert_eq!(again.summary, notice.summary);
+        assert_eq!(again.body, notice.body);
+    }
+
+    #[test]
+    fn a_notice_trims_its_sender_and_summary_and_the_end_of_its_body() {
+        let notice = Notice::new(
+            NoticeSource::Message,
+            "  Lee \t",
+            " \u{1b}[1m hi \u{0}",
+            "\n  first\nsecond  \n\n",
+            0,
+        );
+        assert_eq!(notice.who, "Lee");
+        assert_eq!(notice.summary, "hi");
+        assert_eq!(notice.body, "\n  first\nsecond");
+    }
+
+    #[test]
+    fn a_long_sender_is_cut_like_the_summary() {
+        let notice = Notice::new(
+            NoticeSource::Message,
+            "s".repeat(SUMMARY_MAX_CHARS + 1),
+            "hi",
+            "",
+            0,
+        );
+        assert_eq!(notice.who.chars().count(), SUMMARY_MAX_CHARS);
+        assert!(notice.who.ends_with(ELLIPSIS));
+    }
+
+    #[test]
+    fn an_oversized_store_shrinks_to_the_cap_on_the_next_add() {
+        let yaml: String = (0..NOTICES_MAX + 5)
+            .map(|i| {
+                format!(
+                    "- id: n{i}\n  source: job\n  who: job_1\n  summary: done\n  received: {i}\n"
+                )
+            })
+            .collect();
+        let mut store: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
+        store.add(notice(NoticeSource::Job, 1_000));
+        assert_eq!(store.notices.len(), NOTICES_MAX);
+        assert!(store.notices.iter().all(|n| n.id != "n5"));
+        assert!(store.notices.iter().any(|n| n.id == "n6"));
+    }
+
+    #[test]
+    fn past_the_cap_read_notices_go_first_then_the_oldest_unread() {
+        let mut store = NoticeStore::default();
+        for received in 0..NOTICES_MAX as i64 {
+            store.add(notice(NoticeSource::Message, received));
+        }
+        let read_id = store.notices[10].id.clone();
+        let later_read_id = store.notices[20].id.clone();
+        store.mark_read(&later_read_id);
+        store.mark_read(&read_id);
+        let first_id = store.notices[0].id.clone();
+
+        store.add(notice(NoticeSource::Job, 1_000));
+        assert_eq!(store.notices.len(), NOTICES_MAX);
+        assert!(store.notices.iter().all(|n| n.id != read_id));
+        assert!(store.notices.iter().any(|n| n.id == later_read_id));
+
+        store.add(notice(NoticeSource::Job, 1_001));
+        assert!(store.notices.iter().all(|n| n.id != later_read_id));
+        assert!(store.notices.iter().any(|n| n.id == first_id));
+
+        store.add(notice(NoticeSource::Job, 1_002));
+        assert_eq!(store.notices.len(), NOTICES_MAX);
+        assert!(store.notices.iter().all(|n| n.id != first_id));
+        assert_eq!(store.unread(), NOTICES_MAX);
+    }
+}

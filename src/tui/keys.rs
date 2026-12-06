@@ -273,6 +273,10 @@ pub(crate) enum Action {
     TodoPage(i32),
     /// Open the todo pop-up, or close it when it is open.
     ToggleTodoPopup,
+    /// Stop the notice toasts for the rest of the run, or start them again.
+    ToggleNoticeMute,
+    /// Kept for the notifications list; does nothing yet.
+    OpenNotices,
     /// Move the todo pop-up by this many lines, down when positive.
     TodoPopupScroll(i32),
     /// Move the todo pop-up by this many pages, down when positive.
@@ -516,6 +520,8 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Alt+X",
             "Open the todo list in a pop-up; a click on the todo panel's title does the same",
         ),
+        row(Composer, "Alt+Z", "Mute or unmute notifications"),
+        row(Composer, "Alt+A", "Open the notifications list"),
         row(Composer, "?", "Show this help, on an empty composer"),
         row(
             Composer,
@@ -898,10 +904,17 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
                 KeyCode::Up if ctx.question_overflows => Action::QuestionScroll(-1),
                 KeyCode::Down if ctx.question_overflows => Action::QuestionScroll(1),
                 _ if !answerable => Action::Nothing,
-                KeyCode::Enter => Action::Answer(PromptAnswer::Confirmed(default)),
-                KeyCode::Char('y') if !ctrl => Action::Answer(PromptAnswer::Confirmed(true)),
-                KeyCode::Char('n') if !ctrl => Action::Answer(PromptAnswer::Confirmed(false)),
-                KeyCode::Char('a') if !ctrl && tool => Action::AnswerYesForSession,
+                // An Alt chord is a composer binding (Alt+A opens the
+                // notifications, Alt+Enter is a newline), so it never
+                // answers a modal for the user.
+                KeyCode::Enter if !alt => Action::Answer(PromptAnswer::Confirmed(default)),
+                KeyCode::Char('y') if !ctrl && !alt => {
+                    Action::Answer(PromptAnswer::Confirmed(true))
+                }
+                KeyCode::Char('n') if !ctrl && !alt => {
+                    Action::Answer(PromptAnswer::Confirmed(false))
+                }
+                KeyCode::Char('a') if !ctrl && !alt && tool => Action::AnswerYesForSession,
                 _ => Action::Nothing,
             }
         }
@@ -915,11 +928,13 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Esc => Action::Answer(PromptAnswer::Cancelled),
             KeyCode::Char('c') if ctrl => Action::Answer(PromptAnswer::Interrupted),
             // The field is one line, so the composer's newline chords have
-            // nothing to insert: Enter submits however it is held, once
-            // the modal has settled; a gated Enter is swallowed rather
-            // than typed.
+            // nothing to insert: Enter submits with Shift or Ctrl held too,
+            // once the modal has settled. Alt+Enter, like every Alt chord,
+            // never answers a modal. A gated or Alt Enter is swallowed
+            // rather than typed.
             KeyCode::Enter if !(ctx.field_settled && ctx.question_fully_shown) => Action::Nothing,
-            KeyCode::Enter => Action::SubmitModalInput,
+            KeyCode::Enter if !alt => Action::SubmitModalInput,
+            KeyCode::Enter => Action::Nothing,
             KeyCode::Char('j') if ctrl => Action::Nothing,
             KeyCode::Char('u') if ctrl => Action::DeleteToLineHead,
             KeyCode::Char('_' | '/' | '7') if ctrl => Action::Undo,
@@ -944,11 +959,12 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
                 KeyCode::Up => Action::ModalMove(-1),
                 KeyCode::Down => Action::ModalMove(1),
                 _ if !answerable => Action::Nothing,
-                KeyCode::Char(' ') if checkbox => Action::ModalToggle,
-                KeyCode::Enter => Action::SubmitModalChoice,
+                // As under a confirm, no Alt chord answers.
+                KeyCode::Char(' ') if checkbox && !alt => Action::ModalToggle,
+                KeyCode::Enter if !alt => Action::SubmitModalChoice,
                 KeyCode::Char('k') if !ctrl => Action::ModalMove(-1),
                 KeyCode::Char('j') if !ctrl => Action::ModalMove(1),
-                KeyCode::Char(digit @ '1'..='9') if !ctrl && !checkbox => {
+                KeyCode::Char(digit @ '1'..='9') if !ctrl && !alt && !checkbox => {
                     Action::ModalJump(usize::from(digit as u8 - b'1'))
                 }
                 _ => Action::Nothing,
@@ -958,6 +974,8 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Char('t') if alt && !ctrl => Action::ToggleRoster,
             KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
             KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
+            KeyCode::Char('z') if alt && !ctrl => Action::ToggleNoticeMute,
+            KeyCode::Char('a') if alt && !ctrl => Action::OpenNotices,
             KeyCode::Char('t') if ctrl => Action::OpenPager,
             // A band is the innermost thing open, so the quit chords
             // close it first, as Esc does.
@@ -2281,6 +2299,41 @@ mod tests {
             ),
             (ctrl('c'), modal, Action::Answer(PromptAnswer::Interrupted)),
             (plain(KeyCode::Char('x')), modal, Action::Nothing),
+            (
+                press(KeyCode::Char('a'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('z'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('y'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('n'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('A'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                no_tool,
+                Action::Nothing,
+            ),
         ];
         for (key, ctx, expected) in cases {
             assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
@@ -2299,17 +2352,17 @@ mod tests {
             map_key(plain(KeyCode::Enter), &modal),
             Action::SubmitModalInput
         );
-        for modifiers in [
-            KeyModifiers::SHIFT,
-            KeyModifiers::ALT,
-            KeyModifiers::CONTROL,
-        ] {
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::CONTROL] {
             assert_eq!(
                 map_key(press(KeyCode::Enter, modifiers), &modal),
                 Action::SubmitModalInput,
                 "{modifiers:?}"
             );
         }
+        assert_eq!(
+            map_key(press(KeyCode::Enter, KeyModifiers::ALT), &modal),
+            Action::Nothing
+        );
         assert_eq!(
             map_key(press(KeyCode::Char('j'), KeyModifiers::CONTROL), &modal),
             Action::Nothing
@@ -2354,6 +2407,11 @@ mod tests {
             let cases = [
                 (plain(KeyCode::Enter), modal, Action::SubmitModalInput),
                 (plain(KeyCode::Enter), busy_typing, Action::SubmitModalInput),
+                (
+                    press(KeyCode::Enter, KeyModifiers::ALT),
+                    modal,
+                    Action::Nothing,
+                ),
                 (plain(KeyCode::Enter), unsettled, Action::Nothing),
                 (plain(KeyCode::Enter), clipped, Action::Nothing),
                 (typed, unsettled, Action::ModalInput(typed)),
@@ -2426,6 +2484,31 @@ mod tests {
             (plain(KeyCode::Enter), select_busy, Action::Nothing),
             (plain(KeyCode::Enter), select_clipped, Action::Nothing),
             (plain(KeyCode::Enter), checkbox_busy, Action::Nothing),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                select,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                checkbox,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('1'), KeyModifiers::ALT),
+                select,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char(' '), KeyModifiers::ALT),
+                checkbox,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('a'), KeyModifiers::ALT),
+                select,
+                Action::Nothing,
+            ),
             (plain(KeyCode::Char('x')), select, Action::Nothing),
             (
                 plain(KeyCode::Esc),
@@ -3210,6 +3293,22 @@ mod tests {
                 vec![
                     (alt(KeyCode::Char('x')), IDLE, Action::ToggleTodoPopup),
                     (alt(KeyCode::Char('x')), TYPING, Action::ToggleTodoPopup),
+                ],
+            ),
+            (
+                H::Composer,
+                "Alt+Z",
+                vec![
+                    (alt(KeyCode::Char('z')), IDLE, Action::ToggleNoticeMute),
+                    (alt(KeyCode::Char('z')), RUNNING, Action::ToggleNoticeMute),
+                ],
+            ),
+            (
+                H::Composer,
+                "Alt+A",
+                vec![
+                    (alt(KeyCode::Char('a')), IDLE, Action::OpenNotices),
+                    (alt(KeyCode::Char('a')), TYPING, Action::OpenNotices),
                 ],
             ),
             (
@@ -4269,6 +4368,22 @@ mod tests {
             };
             assert_eq!(map_key(key, &ctx), Action::Nothing, "{modal:?}");
         }
+    }
+
+    /// The toast's `+N more` line names the key the help lists for the
+    /// notifications list, and that key opens it.
+    #[test]
+    fn the_toast_names_the_key_that_opens_the_notifications() {
+        use crate::tui::notices::OPEN_KEY;
+        let open = KEY_HELP
+            .iter()
+            .find(|row| row.does == "Open the notifications list")
+            .expect("the help lists the notifications list");
+        assert_eq!(open.keys, OPEN_KEY);
+        let named = label_keys(OPEN_KEY);
+        assert_eq!(named.len(), 1, "{named:?}");
+        let (code, modifiers) = named[0];
+        assert_eq!(map_key(press(code, modifiers), &IDLE), Action::OpenNotices);
     }
 
     /// Every binding the key map reaches, in every swept context, is

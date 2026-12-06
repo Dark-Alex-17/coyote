@@ -886,8 +886,10 @@ fn a_prompt_is_cancelled_when_its_asker_ends() {
     fn job_finished(job_id: &str) -> UiMsg {
         UiMsg::JobFinished {
             job_id: job_id.to_string(),
+            tool: "execute_command".to_string(),
             ok: false,
             error: Some("boom".to_string()),
+            root: true,
         }
     }
     fn job_cancelled(job_id: &str) -> UiMsg {

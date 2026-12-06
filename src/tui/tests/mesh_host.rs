@@ -17,14 +17,14 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// Hands what a finished capture took from the harness back to the real stdout.
 #[cfg(unix)]
-fn pass_through(captured: &str) {
+pub(super) fn pass_through(captured: &str) {
     write_fd1(captured.as_bytes());
 }
 
 /// Hands what a finished capture took from the harness back to the real stdout.
 /// The std handle is restored once the guard finishes, so `io::stdout` reaches it.
 #[cfg(not(unix))]
-fn pass_through(captured: &str) {
+pub(super) fn pass_through(captured: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(captured.as_bytes());
@@ -201,7 +201,8 @@ fn shutdown_clears_the_slot_and_prints_nothing() {
     run_async(async {
         let ctx = chat_ctx();
         let slot = Arc::clone(&ctx.app.mesh);
-        let _log = MeshNoticeLog::install(&slot);
+        let (tx, _rx) = unbounded_channel();
+        let _log = MeshNoticeLog::install(&slot, tx);
         let mesh = MeshHost::start(&ctx);
 
         let guard = FdRedirect::begin(|_| {}).unwrap();

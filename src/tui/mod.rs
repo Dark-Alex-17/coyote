@@ -29,6 +29,7 @@ mod lend;
 mod mesh_host;
 mod mesh_log;
 mod modal;
+mod notices;
 mod pager;
 mod queued;
 mod redirect;
@@ -49,6 +50,7 @@ mod todo;
 mod transcript;
 
 use crate::config::child_sessions::ChildSessionRoot;
+use crate::config::notices::{Notice, NoticeSource};
 use crate::config::{AppConfig, RequestContext, jobs_enabled, vision_unsupported_message};
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
@@ -82,6 +84,7 @@ pub(crate) use lend::{
     table_width,
 };
 use modal::{PendingPrompt, PromptModal};
+use notices::{Notices, TOAST_MIN_COLUMNS};
 use pager::{Pager, PagerView, text_area};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
@@ -492,6 +495,7 @@ fn new_field(masked: bool) -> TextArea<'static> {
 pub(crate) struct App {
     transcript: Transcript,
     todo: TodoPanel,
+    notices: Notices,
     composer: Composer,
     /// The images pasted into the draft, by path; its `[Image #N]` names
     /// the Nth. Emptied whenever the draft is sent or replaced.
@@ -669,6 +673,7 @@ impl App {
         Ok(Self {
             transcript: Transcript::new(),
             todo: TodoPanel::default(),
+            notices: Notices::default(),
             composer,
             pasted_images: Vec::new(),
             stashed_pasted_images: Vec::new(),
@@ -905,6 +910,7 @@ impl App {
         }
         self.todo
             .set(ctx.todo_list.goal.clone(), ctx.todo_list.todos.clone());
+        self.notices.sync_with(ctx);
         // Read again on every return, never kept from the start: `.agent`
         // swaps the supervisor and drops the queue. The queue is made here
         // rather than by the first spawn, so the one a turn hands to its
@@ -2073,6 +2079,11 @@ impl App {
                 }
                 None
             }
+            Action::ToggleNoticeMute => {
+                self.notices.toggle_mute();
+                None
+            }
+            Action::OpenNotices => None,
             Action::TodoPopupScroll(delta) => {
                 if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
                     popup.scroll(delta);
@@ -2449,6 +2460,12 @@ impl App {
         self.push_overlay(Overlay::Threads(threads));
     }
 
+    fn file_notice(&mut self, source: NoticeSource, who: String, summary: String, body: String) {
+        let received = self.wall().timestamp();
+        self.notices
+            .file(Notice::new(source, who, summary, body, received));
+    }
+
     pub(crate) fn handle_msg(&mut self, msg: UiMsg) {
         if let Some(turn) = self.turn.as_mut()
             && matches!(
@@ -2586,7 +2603,23 @@ impl App {
                 },
                 "job__start",
             ),
-            UiMsg::JobFinished { job_id, ok, error } => {
+            UiMsg::JobFinished {
+                job_id,
+                tool,
+                ok,
+                error,
+                root,
+            } => {
+                // Filed for the root's jobs whether or not the transcript has a row
+                // for the job; a child's job reports back to the child.
+                if root {
+                    let body = match (ok, &error) {
+                        (true, _) => format!("{tool} finished"),
+                        (false, Some(error)) => format!("{tool} failed: {error}"),
+                        (false, None) => format!("{tool} failed"),
+                    };
+                    self.file_notice(NoticeSource::Job, job_id.clone(), body.clone(), body);
+                }
                 self.transcript.set_job_status(
                     &job_id,
                     if ok {
@@ -2736,6 +2769,12 @@ impl App {
                     .push_notice(self.notice_merge_from(), kind, text);
             }
             UiMsg::CommandRan { line, result } => self.push_command_result(&line, result),
+            UiMsg::MeshNotice {
+                source,
+                who,
+                summary,
+                body,
+            } => self.file_notice(source, who, summary, body),
         }
         self.schedule_frame();
     }
@@ -2909,6 +2948,8 @@ impl App {
                     body,
                 );
             }
+            self.notices
+                .draw_toast(frame.buffer_mut(), None, now, wall.timestamp(), &self.theme);
             return;
         }
         // The roster is read on every frame it is up: the tasks move on
@@ -3021,6 +3062,16 @@ impl App {
                 Overlay::Pager(_) => {}
             }
         }
+        // Over the transcript only, so it never covers the todo panel's border.
+        let toast_area = (transcript.width >= TOAST_MIN_COLUMNS && self.layer() == Layer::Composer)
+            .then_some(transcript);
+        self.notices.draw_toast(
+            frame.buffer_mut(),
+            toast_area,
+            now,
+            wall.timestamp(),
+            &self.theme,
+        );
 
         // A line between the transcript and the status row, so the
         // transcript's last line never reads as part of the hint under it.
@@ -3110,15 +3161,16 @@ impl App {
         self.origin_area = modal_areas.map(|(origin, _)| origin);
         self.question_area = modal_areas.map(|(_, question)| question);
 
-        frame.render_widget(
-            FooterBar {
-                left: self
-                    .footer
-                    .line(self.roster_sources.running_counts(), &self.theme),
-                right: footer_right(&self.usage),
-            },
-            footer,
-        );
+        let right = footer_right(&self.usage);
+        let mut left = self
+            .footer
+            .line(self.roster_sources.running_counts(), &self.theme);
+        let room = usize::from(footer.width)
+            .saturating_sub(right.width() + 1)
+            .saturating_sub(left.width());
+        left.spans
+            .extend(self.notices.footer_spans(room, &self.theme));
+        frame.render_widget(FooterBar { left, right }, footer);
     }
 
     /// Records the draw and asks for the next tick here, after the
@@ -3132,6 +3184,8 @@ impl App {
     /// covers them: an agent reports finished before its join handle
     /// does, and nested spawns send no message. Nothing can spawn while
     /// the counts are zero and no turn runs, so idle stops there.
+    /// A toast on screen asks, besides, for the frame where it fades or
+    /// gives way.
     pub(crate) fn frame_drawn(&mut self) {
         self.frames.frame_drawn();
         let transcript_shown = self.pager().is_none_or(Pager::shows_root);
@@ -3156,6 +3210,9 @@ impl App {
             // The threads pop-up re-lists on its tick so its times and
             // states move, over whatever screen it was opened from.
             self.frames.schedule_frame_in(STATUS_TICK);
+        }
+        if let Some(wakeup) = self.notices.next_wakeup() {
+            self.frames.schedule_frame_in(wakeup);
         }
     }
 }

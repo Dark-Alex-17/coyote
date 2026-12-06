@@ -3,6 +3,7 @@ use super::child_sessions::{self, ChildSessionRoot, RootFile};
 use super::input::TOOL_LOOP_CHECKPOINT_TEXT;
 use super::mcp_tool_policy::{McpToolPolicy, SkillMcpLayer, ToolFilter, expand_mcp_server_alias};
 use super::mesh_config::{MeshBrief, render_mesh_info};
+use super::notices::{Notice, NoticeStore};
 use super::rag_cache::{RagCache, RagKey};
 use super::run_stats::{RunCallOutcome, RunStats};
 use super::session::{
@@ -1438,6 +1439,9 @@ pub struct RequestContext {
     pub auto_continue_count: usize,
     pub pending_tasks_guardrail_count: u32,
     pub todo_list: TodoList,
+    /// The notices the full-screen UI filed, kept in the session as the
+    /// todo list is.
+    pub notices: NoticeStore,
     pub skill_registry: SkillRegistry,
     pub last_continuation_response: Option<String>,
     pub auto_continue_paused: Option<String>,
@@ -1548,6 +1552,7 @@ impl RequestContext {
             auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
             todo_list: TodoList::default(),
+            notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
             last_continuation_response: None,
             auto_continue_paused: None,
@@ -1652,6 +1657,7 @@ impl RequestContext {
             auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
             todo_list: TodoList::default(),
+            notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
             last_continuation_response: None,
             auto_continue_paused: None,
@@ -1789,6 +1795,7 @@ impl RequestContext {
             auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
             todo_list: self.todo_list.clone(),
+            notices: self.notices.clone(),
             skill_registry: self.skill_registry.clone(),
             last_continuation_response: None,
             auto_continue_paused: self.auto_continue_paused.clone(),
@@ -1877,6 +1884,7 @@ impl RequestContext {
             auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
             todo_list: TodoList::default(),
+            notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
             last_continuation_response: None,
             auto_continue_paused: None,
@@ -2129,6 +2137,23 @@ impl RequestContext {
     fn sync_todo_state_to_session(&mut self) {
         if let Some(session) = self.session.as_mut() {
             session.sync_todo_state(&self.todo_list, self.auto_continue_paused.as_deref());
+        }
+    }
+
+    pub(crate) fn file_notices(&mut self, notices: impl IntoIterator<Item = Notice>) {
+        let mut added = false;
+        for notice in notices {
+            self.notices.add(notice);
+            added = true;
+        }
+        if added {
+            self.sync_notices_to_session();
+        }
+    }
+
+    fn sync_notices_to_session(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.sync_notices(&self.notices);
         }
     }
 
@@ -2697,12 +2722,14 @@ impl RequestContext {
             // so the message that belonged to it stops being continuous
             // either way, and the turn state it scoped goes with it: a todo
             // list or pause left behind would steer continuation in the now
-            // sessionless context.
+            // sessionless context. Its notices go too, or the next new
+            // session would carry them in as its own.
             self.discontinuous_last_message();
             self.last_graph_branch = None;
             self.graph_chat_fc_warned = false;
             self.replace_todo_list(TodoList::default());
             self.auto_continue_paused = None;
+            self.notices = NoticeStore::default();
             if let Some(delegate) = self.delegate_agent_mut() {
                 delegate.exit_session();
             }
@@ -8995,6 +9022,11 @@ impl RequestContext {
         };
         self.replace_todo_list(todo_list);
         self.auto_continue_paused = auto_continue_paused;
+        self.notices = self
+            .session
+            .as_ref()
+            .map(|session| session.notices().clone())
+            .unwrap_or_default();
         self.refresh_mcp_tool_filters();
         self.init_agent_session_variables(new_session)?;
         if created_new_session {
@@ -26366,6 +26398,96 @@ mod tests {
         assert!(ctx.session.is_none());
         assert_eq!(ctx.todo_list, TodoList::default());
         assert!(ctx.auto_continue_paused.is_none());
+    }
+
+    fn knock_notice() -> Notice {
+        Notice::new(
+            crate::config::notices::NoticeSource::Knock,
+            "Jo",
+            "Jo wants to message you",
+            "",
+            1,
+        )
+    }
+
+    #[test]
+    fn filed_notices_sync_to_the_session_without_dirtying_it() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+
+        ctx.file_notices([knock_notice()]);
+
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.notices(), &ctx.notices);
+        assert_eq!(session.notices().unread(), 1);
+        assert!(!session.dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn a_filed_notice_rides_along_with_the_next_save_and_comes_back_on_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let session_path = ctx.session_file("rides-along");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            "model: test-seeded:test-chat\nmessages: []\n",
+        )
+        .unwrap();
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("rides-along"), utils::create_abort_signal()))
+            .unwrap();
+
+        ctx.file_notices([knock_notice()]);
+        assert!(!ctx.session.as_ref().unwrap().dirty());
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .save("rides-along", &session_path, false)
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&session_path)
+                .unwrap()
+                .contains("notifications:")
+        );
+
+        ctx.exit_session().unwrap();
+        assert!(ctx.notices.is_empty());
+        run_async(ctx.use_session(&app, Some("rides-along"), utils::create_abort_signal()))
+            .unwrap();
+        assert_eq!(ctx.notices.unread(), 1);
+        assert_eq!(ctx.notices.unread_needing_you(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn use_session_adopts_its_notices_and_a_plain_one_resets_them() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let session_path = ctx.session_file("with-notices");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            "model: test-seeded:test-chat\nmessages: []\nnotifications:\n- id: n1\n  source: job\n  who: job_1\n  summary: execute_command finished\n  received: 7\n",
+        )
+        .unwrap();
+        let plain_path = ctx.session_file("no-notices");
+        write(&plain_path, "model: test-seeded:test-chat\nmessages: []\n").unwrap();
+        ctx.file_notices([knock_notice()]);
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_session(&app, Some("with-notices"), utils::create_abort_signal()))
+            .unwrap();
+        assert_eq!(ctx.notices.unread(), 1);
+        assert_eq!(ctx.notices.unread_needing_you(), 0);
+
+        ctx.exit_session().unwrap();
+        assert!(ctx.notices.is_empty());
+
+        ctx.file_notices([knock_notice()]);
+        run_async(ctx.use_session(&app, Some("no-notices"), utils::create_abort_signal())).unwrap();
+        assert!(ctx.notices.is_empty());
     }
 
     #[test]

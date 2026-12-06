@@ -278,6 +278,7 @@ fn start_turn(
     images: Vec<String>,
 ) -> Task {
     abort.reset();
+    app.notices.sync_with(&mut ctx);
     let command = is_command(&line, ctx.app.config.command_prefix);
     app.begin_turn_with_images(&line, command, images.len());
     ctx.pasted_images = images;
@@ -737,7 +738,7 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     ctx.ui = Arc::clone(&sink) as Arc<dyn crate::turn::UiSink>;
     ctx.prompter = Arc::new(TuiPrompter::new(tx.clone(), Arc::clone(&auto_cancel)));
     let _subscription = BusSubscription::new(sink as Arc<dyn EventSink>);
-    let _mesh_notices = super::mesh_log::MeshNoticeLog::install(&ctx.app.mesh);
+    let _mesh_notices = super::mesh_log::MeshNoticeLog::install(&ctx.app.mesh, tx.clone());
     let abort = create_abort_signal();
     let mut app = App::new(
         Arc::new(SystemClock),
@@ -846,9 +847,11 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
         // gives it; a teardown that never returns ends the process the
         // way an outlived task does instead of hanging a bare terminal.
         Leave::Abandoned(ctx) => {
+            let mut ctx = *ctx;
+            app.notices.sync_with(&mut ctx);
             let (joined, mut late) = join_unattended(
                 spawn_exit(
-                    *ctx,
+                    ctx,
                     std::mem::take(&mut app.control_tasks),
                     abort.clone(),
                     tx.clone(),
@@ -1506,9 +1509,11 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
         }
         if quit_requested
             && task.is_none()
-            && let Some(ctx) = ctx.take()
+            && let Some(mut ctx) = ctx.take()
         {
             app.begin_exit();
+            // Before the exit work saves the session.
+            app.notices.sync_with(&mut ctx);
             let controls = std::mem::take(&mut app.control_tasks);
             task = Some(Task::Exit(spawn_exit(
                 ctx,
