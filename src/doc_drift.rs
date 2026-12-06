@@ -13277,7 +13277,7 @@ mod mesh_docs {
             ),
             (
                 "src/mesh/file_share/memory.rs",
-                &["fn forget_identity("][..],
+                &["fn forget_identity(", "fn edit_existing("][..],
             ),
             ("src/mesh/file_share/client.rs", &["fn rule_of("][..]),
             (

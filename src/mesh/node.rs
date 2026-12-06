@@ -1659,7 +1659,7 @@ impl MeshRuntime {
         &self.serving
     }
 
-    /// What this node last heard from each peer: listing pages.
+    /// What this node last heard from each peer: listing pages and claims.
     pub(crate) fn memory(&self) -> &PeerMemory {
         &self.memory
     }

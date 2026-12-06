@@ -5,7 +5,7 @@ use crate::mesh::card::StatusCard;
 use crate::mesh::file_share::Recent;
 use crate::mesh::node::MeshRuntime;
 
-/// How many peers' last status card are kept, oldest out first.
+/// How many peers' last status cards are kept, oldest out first.
 const LAST_CARD_CACHE_PEERS: usize = 32;
 
 #[derive(Default)]
@@ -35,7 +35,7 @@ mod tests {
     use std::time::SystemTime;
 
     #[test]
-    fn last_card_and_last_list_are_bounded_and_keyed_by_destination_cards() {
+    fn the_last_card_is_bounded_and_keyed_by_destination() {
         let memory = CardMemory::default();
         let card = build_card(None, None, None, None, None, &[], SystemTime::now());
         let key = |n: usize| format!("{n:032x}");

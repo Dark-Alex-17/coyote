@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// How many peers' last listing are kept, oldest out first.
+/// How many peers' last listings are kept, oldest out first.
 const LAST_LIST_CACHE_PEERS: usize = 32;
 /// How many paths listed by one peer are kept across its listing pages, oldest out
 /// first, so a path read on a later page still counts as served.
@@ -86,11 +86,11 @@ struct PendingAccessClaim {
     paths: Vec<String>,
 }
 
-/// The last listing page and the claims per peer destination, so
-/// a REPL or tool can show them without another round trip. Bounded per kind, oldest
-/// insert out. Memory only: a restart forgets it all. The claims answer a fetch of a
-/// one-time attachment this node already fetched before the peer is asked (see
-/// `spent_attachment`); for any other fetch the peer's answer is what counts.
+/// The last listing page and the claims per peer destination, so a REPL or tool can
+/// show them without another round trip. Bounded per kind, oldest insert out. Memory
+/// only: a restart forgets it all. The claims answer a fetch of a one-time attachment
+/// this node already fetched before the peer is asked (see `spent_attachment`); for
+/// any other fetch the peer's answer is what counts.
 #[derive(Default)]
 pub(crate) struct PeerMemory {
     pub(super) lists: Recent<Listing>,
@@ -567,7 +567,7 @@ mod tests {
     use rmpv::Value;
 
     #[test]
-    fn last_card_and_last_list_are_bounded_and_keyed_by_destination_lists() {
+    fn the_last_listing_is_bounded_and_keyed_by_destination() {
         let memory = PeerMemory::default();
         let key = |n: usize| format!("{n:032x}");
         let heard_at = SystemTime::now();
