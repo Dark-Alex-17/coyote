@@ -26,8 +26,9 @@ use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;
 use crate::mesh::trust::{Decision, same_hash, trust_label};
 use crate::mesh::{
-    CorrelationOpen, InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions,
-    canonical_hash, decode_hex, display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
+    Background, CorrelationOpen, InstanceSession, MeshRuntime, MeshSlot, PeerRecord,
+    RequestOptions, TrackedOpen, TrackedSend, canonical_hash, decode_hex, display_text, hex_lower,
+    redact_hashes, rfc3339_utc, session_tail,
 };
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::untrusted_content::{wrap, wrap_own, wrap_short};
@@ -1164,24 +1165,47 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
             None,
         ));
     }
-    if let Some(identity) = runtime.identity_at(&destination) {
-        slot.open_message_correlation(&destination, &identity, &out, SystemTime::now());
-    }
-    let sent = runtime.send_peer(to, &out).await;
-    let identity = runtime.identity_at(&destination);
-    match sent {
-        Ok(outcome) => {
-            let thread = sent_thread(&out);
-            if let Some(thread) = thread {
-                slot.remember_sent_thread(thread);
-                if out.kind == PeerKind::Message && out.in_reply_to.is_none() {
-                    slot.remember_sent_recipient(
-                        thread,
-                        &destination,
-                        identity.as_deref().unwrap_or_default(),
+    let known = runtime.identity_at(&destination);
+    let thread = sent_thread(&out);
+    let (sent, identity) = slot
+        .send_tracked(
+            runtime,
+            Background,
+            TrackedSend {
+                open: known.as_deref().map(|identity| TrackedOpen::Message {
+                    destination: &destination,
+                    identity,
+                }),
+                to,
+                out: &out,
+                thread,
+            },
+            |sent| {
+                let identity = runtime.identity_at(&destination);
+                if let Err(err) = sent {
+                    debug!(
+                        "Mesh tool send to {} failed: {}",
+                        short(&destination),
+                        redact_hashes(&err.log_text())
                     );
                 }
-            }
+                identity
+            },
+            |identity| {
+                thread
+                    .filter(|_| out.kind == PeerKind::Message && out.in_reply_to.is_none())
+                    .map(|thread| {
+                        (
+                            thread,
+                            destination.as_str(),
+                            identity.clone().unwrap_or_default(),
+                        )
+                    })
+            },
+        )
+        .await?;
+    match sent {
+        Ok(outcome) => {
             let mut result = json!({
                 "status": "sent",
                 "id": outcome.id,
@@ -1208,15 +1232,7 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
             }
             Ok(result)
         }
-        Err(err) => {
-            debug!(
-                "Mesh tool send to {} failed: {}",
-                short(&destination),
-                redact_hashes(&err.log_text())
-            );
-            slot.correlations().abandon(&out.id);
-            Ok(named_send_error(&err, &naming, identity.as_deref()))
-        }
+        Err(err) => Ok(named_send_error(&err, &naming, identity.as_deref())),
     }
 }
 
@@ -1271,24 +1287,33 @@ async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -
 
     let now = SystemTime::now();
     let thread = out.thread.clone().unwrap_or_else(|| out.id.clone());
-    slot.open_correlation(CorrelationOpen {
-        kind: CorrelationKind::Ask,
-        destination: &destination,
-        identity: &peer.identity_hash,
-        id: &out.id,
-        thread: &thread,
-        question: message,
-        now,
-        timeout,
-    })?;
-    let outcome = match runtime.send_peer(&destination, &out).await {
+    let (sent, ()) = slot
+        .send_tracked(
+            runtime,
+            Background,
+            TrackedSend {
+                open: Some(TrackedOpen::Required(CorrelationOpen {
+                    kind: CorrelationKind::Ask,
+                    destination: &destination,
+                    identity: &peer.identity_hash,
+                    id: &out.id,
+                    thread: &thread,
+                    question: message,
+                    now,
+                    timeout,
+                })),
+                to: &destination,
+                out: &out,
+                thread: Some(&thread),
+            },
+            |_| (),
+            |()| None,
+        )
+        .await?;
+    let outcome = match sent {
         Ok(outcome) => outcome,
-        Err(err) => {
-            slot.correlations().abandon(&out.id);
-            return Ok(named_send_error(&err, &naming, identity.as_deref()));
-        }
+        Err(err) => return Ok(named_send_error(&err, &naming, identity.as_deref())),
     };
-    slot.remember_sent_thread(&thread);
 
     // A peer that said it left answers nothing until it is back, so the wait would only run
     // out; the question stays open and is collected as any other.

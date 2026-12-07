@@ -52,14 +52,14 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
-    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchReport, HEARTBEAT_PERIOD_SECS,
-    HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState, InterfaceStatus,
-    LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON, MeshPaths,
-    MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
-    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError, age_text,
-    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
-    rfc3339_utc, session_tail, short, span_text,
+    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchReport, ForegroundLending,
+    HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState,
+    InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON,
+    MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER,
+    PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError,
+    TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize, decode_hex,
+    destination_address, display_text, hex_lower, human_size, known_host_total, loopback_endpoint,
+    parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail, short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -2009,25 +2009,35 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 &runtime.part_limits(),
             )?
             .with_thread(Some(sent.thread.clone()))?;
-            ctx.app.mesh.open_message_correlation(
-                destination,
-                &sent.identity,
-                &out,
-                SystemTime::now(),
-            );
-            let outcome = match runtime.send_peer_lending_reference(destination, &out).await {
+            let (sent_out, ()) = ctx
+                .app
+                .mesh
+                .send_tracked(
+                    &runtime,
+                    ForegroundLending,
+                    TrackedSend {
+                        open: Some(TrackedOpen::Message {
+                            destination,
+                            identity: &sent.identity,
+                        }),
+                        to: destination,
+                        out: &out,
+                        thread: Some(&sent.thread),
+                    },
+                    |_| (),
+                    |()| {
+                        sent.inferred.then_some((
+                            sent.thread.as_str(),
+                            destination.as_str(),
+                            sent.identity.clone(),
+                        ))
+                    },
+                )
+                .await?;
+            let outcome = match sent_out {
                 Ok(outcome) => outcome,
-                Err(err) => {
-                    ctx.app.mesh.correlations().abandon(&out.id);
-                    return Err(quoted_send_failure(err, &who));
-                }
+                Err(err) => return Err(quoted_send_failure(err, &who)),
             };
-            ctx.app.mesh.remember_sent_thread(&sent.thread);
-            if sent.inferred {
-                ctx.app
-                    .mesh
-                    .remember_sent_recipient(&sent.thread, destination, &sent.identity);
-            }
             out_path_text(
                 &thread_follow_up_line(
                     &outcome,
@@ -2714,26 +2724,35 @@ async fn message(
         parts_of(attachment),
         &runtime.part_limits(),
     )?;
-    ctx.app.mesh.open_message_correlation(
-        &destination,
-        &peer.identity_hash,
-        &out,
-        SystemTime::now(),
-    );
-    let outcome = match runtime
-        .send_peer_lending_reference(&destination, &out)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            ctx.app.mesh.correlations().abandon(&out.id);
-            return Err(message_send_failure(err, &name, &destination, target));
-        }
-    };
-    ctx.app.mesh.remember_sent_thread(&out.id);
-    ctx.app
+    let (sent, ()) = ctx
+        .app
         .mesh
-        .remember_sent_recipient(&out.id, &destination, &peer.identity_hash);
+        .send_tracked(
+            &runtime,
+            ForegroundLending,
+            TrackedSend {
+                open: Some(TrackedOpen::Message {
+                    destination: &destination,
+                    identity: &peer.identity_hash,
+                }),
+                to: &destination,
+                out: &out,
+                thread: Some(&out.id),
+            },
+            |_| (),
+            |()| {
+                Some((
+                    out.id.as_str(),
+                    destination.as_str(),
+                    peer.identity_hash.clone(),
+                ))
+            },
+        )
+        .await?;
+    let outcome = match sent {
+        Ok(outcome) => outcome,
+        Err(err) => return Err(message_send_failure(err, &name, &destination, target)),
+    };
     out_path_text(
         &sent_line(&outcome, &destination, &name, &who.user, SystemTime::now())
             .render(live_prefix()),

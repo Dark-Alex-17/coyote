@@ -11715,19 +11715,33 @@ mod mesh_docs {
     }
 
     /// A `mesh__send` that fails logs the failure before it abandons the message's
-    /// correlation. No log line marks the abandon, so the order is read from the source;
-    /// `abandon` names the call wherever the failure path makes it.
+    /// correlation. No log line marks the abandon, so the order is read from the source:
+    /// `handle_send` logs in the hook it hands `send_tracked`, which calls that hook before
+    /// it abandons. The same hook reads the session's identity, so the one read the result
+    /// and the kept recipient share comes after the send.
     #[test]
     fn a_failed_mesh_send_logs_before_it_abandons_its_correlation() {
         let send = fn_body("src/function/mesh.rs", "handle_send");
-        let abandon = "slot.correlations().abandon(&out.id);";
         assert_in_squeezed_source_order(
             "handle_send",
             &send,
             &[
-                "Err(err) => {",
+                ".send_tracked(",
+                "|sent| {",
+                "let identity = runtime.identity_at(&destination);",
+                "if let Err(err) = sent {",
                 "debug!(\"Mesh tool send to {} failed: {}\",",
-                abandon,
+                ".await?;",
+            ],
+        );
+        let tracked = method_body("src/mesh/node.rs", "send_tracked");
+        assert_in_squeezed_source_order(
+            "send_tracked",
+            &tracked,
+            &[
+                "let sent = mode.send(runtime, send.to, send.out).await;",
+                "let after = after_send(&sent);",
+                "self.correlations().abandon(&send.out.id);",
             ],
         );
     }
