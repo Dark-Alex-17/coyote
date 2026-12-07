@@ -5939,7 +5939,7 @@ impl SendMode for ForegroundLending {
 /// The correlation `MeshSlot::send_tracked` opens before the send.
 pub(crate) enum TrackedOpen<'a> {
     /// `MeshSlot::open_message_correlation`: a store that cannot be written is logged and
-    /// the send goes ahead.
+    /// the send goes ahead, so this open never fails the call.
     Message {
         destination: &'a str,
         identity: &'a str,

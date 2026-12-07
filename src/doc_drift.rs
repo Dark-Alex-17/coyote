@@ -11717,8 +11717,9 @@ mod mesh_docs {
     /// A `mesh__send` that fails logs the failure before it abandons the message's
     /// correlation. No log line marks the abandon, so the order is read from the source:
     /// `handle_send` logs in the hook it hands `send_tracked`, which calls that hook before
-    /// it abandons. The same hook reads the session's identity, so the one read the result
-    /// and the kept recipient share comes after the send.
+    /// it abandons. The same hook reads the session's identity, so the single read that the
+    /// result and the kept recipient share happens after the send. `send_tracked` opens the
+    /// correlation before it sends, so a reply that beats the acknowledgement still matches.
     #[test]
     fn a_failed_mesh_send_logs_before_it_abandons_its_correlation() {
         let send = fn_body("src/function/mesh.rs", "handle_send");
@@ -11739,6 +11740,8 @@ mod mesh_docs {
             "send_tracked",
             &tracked,
             &[
+                "self.open_message_correlation(destination, identity, send.out, SystemTime::now())",
+                "Some(TrackedOpen::Required(open)) => self.open_correlation(open)?,",
                 "let sent = mode.send(runtime, send.to, send.out).await;",
                 "let after = after_send(&sent);",
                 "self.correlations().abandon(&send.out.id);",
