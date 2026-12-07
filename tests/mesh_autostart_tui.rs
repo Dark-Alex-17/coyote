@@ -389,6 +389,65 @@ fn the_tui_with_mesh_disabled_never_joins() {
     assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
 }
 
+/// The full-screen UI cannot ask whether to send, so a bulletin without `--yes` is
+/// refused with the verb's usage in the slash sigil, and the same bulletin with a
+/// `--yes` after its quoted text is confirmed: with no trusted session it reports
+/// that nothing was sent, and no refusal follows it.
+#[test]
+fn a_tui_broadcast_takes_yes_after_the_quoted_text_and_its_refusal_says_so() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-tui-broadcast-yes");
+    let _guard = TempDirGuard(dir.clone());
+    let config = format!("command_prefix: slash\n{}", mesh_config(&dir, relay.port));
+    write_config(&dir, &config);
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
+
+    let typed_at = pty.raw().len();
+    pty.send(b"/mesh messaging broadcast \"hi\"\r").unwrap();
+    wait_for_mesh_text(&mut pty, "cannot ask this yet", typed_at, "the refusal");
+    repainted_frame_showing(
+        &mut pty,
+        "Send the bulletin? The full-screen UI cannot ask this yet; pass --yes before the text, \
+         or after it when the text is quoted, to confirm: /mesh messaging broadcast [--yes] \"text\"",
+        "the refusal spelled with the slash usage",
+    );
+
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
+    let typed_at = pty.raw().len();
+    pty.send(b"/mesh messaging broadcast \"hi\" --yes\r")
+        .unwrap();
+    let sent_nothing = "No trusted session has a known path right now";
+    wait_for_mesh_text(
+        &mut pty,
+        sent_nothing,
+        typed_at,
+        "the empty bulletin report",
+    );
+    let frame = squeezed(&repainted_frame_showing(
+        &mut pty,
+        sent_nothing,
+        "the empty bulletin report",
+    ));
+    let confirmed = frame
+        .rfind(&squeezed("\"hi\" --yes"))
+        .unwrap_or_else(|| panic!("the confirmed line is not in the transcript: {frame}"));
+    let after = &frame[confirmed..];
+    assert!(after.contains(&squeezed(sent_nothing)), "{after}");
+    assert!(
+        !after.contains(&squeezed("cannot ask this yet")),
+        "a --yes after the quoted text confirms: {after}"
+    );
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+}
+
 /// After the join, lines typed into the UI keep the mesh hosted: a chat turn
 /// leaves the node up, a typed `.mesh off --yes` runs the `mesh.stopped` hook
 /// through the hook bridge, and a typed `.exit` then leaves with exit 0,

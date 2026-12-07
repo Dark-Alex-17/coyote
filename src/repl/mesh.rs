@@ -2646,7 +2646,13 @@ async fn message(
     if let Some(attachment) = &attachment {
         out_path_text(&attaching_notice(attachment, &destination));
     }
-    if !confirm_or_flag("Send it?", "--yes", yes_first || outgoing.yes)? {
+    if !confirm_or_flag_for_text(
+        "Send it?",
+        "--yes",
+        yes_first || outgoing.yes,
+        "messaging",
+        "send",
+    )? {
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
@@ -3853,7 +3859,13 @@ async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     };
     let runtime = live(ctx)?;
     out_text(BROADCAST_NOTICE);
-    if !confirm_or_flag("Send the bulletin?", "--yes", outgoing.yes)? {
+    if !confirm_or_flag_for_text(
+        "Send the bulletin?",
+        "--yes",
+        outgoing.yes,
+        "messaging",
+        "broadcast",
+    )? {
         out_text("Nothing was sent.");
         return Ok(());
     }
@@ -10611,8 +10623,8 @@ fn message_text(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-/// `flag` counts only as the first word of `text`; anywhere else, a trailing one
-/// included, it is text to send.
+/// `flag` counts only as the first word of `text`; anywhere else it is text to send,
+/// unless `take_trailing_flag` finds it after a quoted text.
 fn take_flag<'a>(text: &'a str, flag: &str) -> (bool, &'a str) {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix(flag)
@@ -10623,15 +10635,33 @@ fn take_flag<'a>(text: &'a str, flag: &str) -> (bool, &'a str) {
     (false, text)
 }
 
+/// `flag` as the last word of `text`, standing after the closing quote of a wholly
+/// quoted text, the way `--attach` is found outside the quotes. Unquoted text has no
+/// quote to stand after, so there a trailing `flag` stays text to send.
+fn take_trailing_flag<'a>(text: &'a str, flag: &str) -> (bool, &'a str) {
+    let text = text.trim();
+    if let Some(index) = unquoted_word(text, flag)
+        && text[index + flag.len()..].trim().is_empty()
+        && quoted(text[..index].trim_end()).is_some()
+    {
+        return (true, text[..index].trim_end());
+    }
+    (false, text)
+}
+
 struct Outgoing<'a> {
     yes: bool,
     text: &'a str,
 }
 
 fn parse_outgoing(rest: &str) -> Option<Outgoing<'_>> {
-    let (yes, rest) = take_flag(rest, "--yes");
+    let (leading, rest) = take_flag(rest, "--yes");
+    let (trailing, rest) = take_trailing_flag(rest, "--yes");
     let text = message_text(rest)?;
-    Some(Outgoing { yes, text })
+    Some(Outgoing {
+        yes: leading || trailing,
+        text,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10710,11 +10740,43 @@ fn dropped_warning(dropped: usize) -> String {
 /// Asks the human when nothing already said yes: `flag_given` skips the prompt, no
 /// terminal on stdin is an error naming the flag rather than a hang, and any prompt
 /// failure (Ctrl-C, EOF, a broken terminal) counts as no.
+pub(crate) fn confirm_or_flag(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
+    confirm_or_flag_refusing(question, flag, flag_given, || {
+        format!("{question} The full-screen UI cannot ask this yet; pass {flag} to confirm.")
+    })
+}
+
+/// `confirm_or_flag` for a verb that takes free text, whose refusal under the
+/// full-screen UI shows where `flag` goes with the verb's usage line.
+fn confirm_or_flag_for_text(
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+    group: &str,
+    verb: &str,
+) -> Result<bool> {
+    confirm_or_flag_refusing(question, flag, flag_given, || {
+        flag_around_text_refusal(question, flag, group, verb)
+    })
+}
+
+fn flag_around_text_refusal(question: &str, flag: &str, group: &str, verb: &str) -> String {
+    let usage = NoticeText::from(verb_usage(group, verb)).render(live_prefix());
+    format!(
+        "{question} The full-screen UI cannot ask this yet; pass {flag} before the text, or after it when the text is quoted, to confirm: {usage}"
+    )
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "an inquire prompt on the REPL's terminal; under the TUI the prompt is refused before it is drawn"
 )]
-pub(crate) fn confirm_or_flag(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
+fn confirm_or_flag_refusing(
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+    tui_refusal: impl FnOnce() -> String,
+) -> Result<bool> {
     #[cfg(test)]
     if let Some(forced_tty) = prompt_script::forced_tty() {
         return confirm_or_flag_with(question, flag, flag_given, forced_tty, |question| {
@@ -10722,7 +10784,7 @@ pub(crate) fn confirm_or_flag(question: &str, flag: &str, flag_given: bool) -> R
         });
     }
     if !flag_given && crate::tui::active() {
-        bail!("{question} The full-screen UI cannot ask this yet; pass {flag} to confirm.");
+        bail!(tui_refusal());
     }
     confirm_or_flag_with(
         question,
@@ -12335,6 +12397,14 @@ fn render_verb_help(group: &str, verb: &str) -> String {
         },
         None => render_help(),
     }
+}
+
+fn verb_usage(group: &str, verb: &str) -> &'static str {
+    COMMANDS
+        .iter()
+        .find(|(g, v, _, _)| *g == group && *v == verb)
+        .map(|(_, _, usage, _)| *usage)
+        .unwrap_or_default()
 }
 
 /// What a command's `--help` says after its one-line summary: one or two plain
@@ -20556,6 +20626,75 @@ mod tests {
         assert_eq!(out.text, "please say --yes");
         assert!(parse_outgoing("--yes").is_none());
         assert!(parse_outgoing("\"\"").is_none());
+    }
+
+    #[test]
+    fn yes_after_a_quoted_text_is_the_flag_and_after_unquoted_text_is_words() {
+        let out = parse_outgoing("\"ship it\" --yes").unwrap();
+        assert!(out.yes, "a --yes after the closing quote confirms");
+        assert_eq!(out.text, "ship it");
+        let out = parse_outgoing("ship it --yes").unwrap();
+        assert!(
+            !out.yes,
+            "unquoted text has no closing quote to stand after"
+        );
+        assert_eq!(out.text, "ship it --yes");
+        let out = parse_outgoing("\"ship it --yes\"").unwrap();
+        assert!(!out.yes, "a --yes inside the quotes is text");
+        assert_eq!(out.text, "ship it --yes");
+        let out = parse_outgoing("\"say --yes\" --yes").unwrap();
+        assert!(out.yes);
+        assert_eq!(out.text, "say --yes");
+        let out = parse_outgoing("\"ship it\" --yes now").unwrap();
+        assert!(!out.yes, "the flag stands last, after the quoted text");
+        assert_eq!(out.text, "\"ship it\" --yes now");
+        assert!(parse_outgoing("\"\" --yes").is_none());
+    }
+
+    /// `messaging send` lifts `--attach` before it reads the text, so a trailing `--yes`
+    /// counts on either side of the attachment.
+    #[test]
+    fn send_takes_a_trailing_yes_on_either_side_of_an_attachment() {
+        for line in [
+            "\"see this\" --attach docs/a.md --yes",
+            "\"see this\" --yes --attach docs/a.md",
+        ] {
+            let (attach, rest) = take_attach(line, "messaging", "send").unwrap();
+            assert_eq!(attach.unwrap().path, "docs/a.md", "{line}");
+            let out = parse_outgoing(&rest).unwrap();
+            assert!(out.yes, "{line}");
+            assert_eq!(out.text, "see this", "{line}");
+        }
+        let (_, rest) =
+            take_attach("see this --attach docs/a.md --yes", "messaging", "send").unwrap();
+        let out = parse_outgoing(&rest).unwrap();
+        assert!(!out.yes, "unquoted text keeps a trailing --yes as words");
+        assert_eq!(out.text, "see this --yes");
+    }
+
+    /// The full-screen UI's refusal for a text verb shows where `--yes` goes with the
+    /// verb's usage line, spelled in the live prefix.
+    #[test]
+    #[serial_test::serial]
+    fn text_verb_refusal_shows_where_the_flag_goes_in_the_live_prefix() {
+        use crate::config::{LivePrefix, live_prefix_override};
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        for (question, verb) in [("Send it?", "send"), ("Send the bulletin?", "broadcast")] {
+            let usage = verb_usage("messaging", verb);
+            let slashed = format!("/{}", usage.strip_prefix('.').unwrap());
+            assert_eq!(
+                flag_around_text_refusal(question, "--yes", "messaging", verb),
+                format!(
+                    "{question} The full-screen UI cannot ask this yet; pass --yes before the text, or after it when the text is quoted, to confirm: {slashed}"
+                )
+            );
+        }
+        assert_eq!(
+            flag_around_text_refusal("Send it?", "--yes", "messaging", "send"),
+            "Send it? The full-screen UI cannot ask this yet; pass --yes before the text, or after it when the text is quoted, to confirm: /mesh messaging send <session> [--yes] \"text\" [--attach <path> [--force]]"
+        );
     }
 
     fn recipient(name: Option<&str>, outcome: RecipientOutcome) -> RecipientReport {
@@ -29364,8 +29503,9 @@ mod tests {
                 });
             }
 
-            /// `--yes` is consent only as the leading token, so without a terminal the send
-            /// is refused naming the flag, no prompt is asked, and nothing leaves the node;
+            /// `--yes` is consent only as the leading token or after a quoted text, so
+            /// without a terminal these sends are refused naming the flag, no prompt is
+            /// asked, and nothing leaves the node;
             /// a leading `--yes` on the same node proceeds to the send path (which then
             /// fails at the link, since the trusted peer has not announced, still naming the
             /// destination rather than the flag).
@@ -29413,6 +29553,46 @@ mod tests {
                     assert!(
                         err.contains(short(&hash)),
                         "a leading --yes consents and the send reaches trust: {err}"
+                    );
+                    assert_eq!(prompt_script::prompts_asked(), 0);
+
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    started.relay_handle.abort();
+                });
+            }
+
+            /// A `--yes` after a quoted bulletin consents, so with no terminal and no
+            /// trusted session the broadcast runs to its empty report; after unquoted
+            /// words it is text, and the broadcast is refused naming the flag.
+            #[test]
+            #[serial]
+            fn broadcast_takes_a_trailing_yes_only_after_a_quoted_text() {
+                let _guard = TestConfigDirGuard::new("repl-mesh-broadcast-trailing-yes");
+                let _script = prompt_script::install_non_interactive();
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-broadcast-trailing-yes").await;
+                    let mut ctx = ctx_with(MeshConfig::default(), true);
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+                    run(&mut ctx, ".mesh messaging broadcast \"hi\" --yes")
+                        .await
+                        .unwrap();
+                    let out = stdout_lines();
+                    index_of(&out, "No trusted session has a known path right now");
+                    let before = out.len();
+
+                    let err = run(&mut ctx, ".mesh messaging broadcast hi --yes")
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                    assert!(err.starts_with("Send the bulletin?"), "{err}");
+                    assert!(err.ends_with("pass --yes to confirm."), "{err}");
+                    let out = stdout_lines()[before..].to_vec();
+                    assert!(
+                        !out.iter().any(|line| line.contains("No trusted session")
+                            || line.starts_with("Bulletin ")),
+                        "nothing was sent: {out:?}"
                     );
                     assert_eq!(prompt_script::prompts_asked(), 0);
 
