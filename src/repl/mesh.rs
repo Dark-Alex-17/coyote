@@ -1,6 +1,5 @@
 use crate::config::mesh_config::{MeshBrief, MeshInterface, mesh_settings_rows};
 use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
-use crate::function::mesh::{is_cursor_shaped, open_message_correlation, trust_label};
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, AccessError, AccessOutcome, AccessRefusal, AccessRequestOutcome, GrantKind,
     ValidAccess, validate_access,
@@ -14,7 +13,8 @@ use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoySessions, RememberedOf}
 use crate::mesh::events::TrustHookObserver;
 use crate::mesh::file_share::{
     FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, GONE_COPY_TAIL, NotSharedReason,
-    SharesPage, grant_expires_at, not_shared_reason, not_shared_sentence, spent_attachment,
+    SharesPage, grant_expires_at, is_cursor_shaped, not_shared_reason, not_shared_sentence,
+    spent_attachment,
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::identity::{self, Predecessor, fingerprint};
@@ -46,8 +46,9 @@ use crate::mesh::shares::{
 };
 use crate::mesh::trust::{
     BindingConflict, Decision, Forgotten, IdentityStanding, KeyChange, LiveMesh, Rule,
-    SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, Tier, TrustChange, TrustOptions, TrustOutcome,
-    TrustRecord, TrustStore, Verdict, decode_name_hash, parse_hash, row_derives, same_hash,
+    SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions,
+    TrustOutcome, TrustRecord, TrustStore, Verdict, decode_name_hash, parse_hash, row_derives,
+    same_hash, trust_label,
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
@@ -2008,8 +2009,7 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 &runtime.part_limits(),
             )?
             .with_thread(Some(sent.thread.clone()))?;
-            open_message_correlation(
-                &ctx.app.mesh,
+            ctx.app.mesh.open_message_correlation(
                 destination,
                 &sent.identity,
                 &out,
@@ -2714,8 +2714,7 @@ async fn message(
         parts_of(attachment),
         &runtime.part_limits(),
     )?;
-    open_message_correlation(
-        &ctx.app.mesh,
+    ctx.app.mesh.open_message_correlation(
         &destination,
         &peer.identity_hash,
         &out,
@@ -13750,8 +13749,7 @@ fn deny_only_label() -> &'static str {
 
 /// What each word of the `.mesh people list` trust column means, in `TRUST_LABELS` order.
 fn trust_concepts() -> [(&'static str, &'static str); 5] {
-    let [trusted, known, untrusted, blocked_session, blocked_user] =
-        crate::function::mesh::TRUST_LABELS;
+    let [trusted, known, untrusted, blocked_session, blocked_user] = TRUST_LABELS;
     [
         (
             trusted,
@@ -17842,8 +17840,6 @@ mod tests {
     /// the help, and a deny-only row carries the blocked-session word and no other.
     #[test]
     fn the_trust_legend_and_the_deny_only_row_use_only_the_trust_label_words() {
-        use crate::function::mesh::TRUST_LABELS;
-
         let words: Vec<&str> = trust_concepts().iter().map(|(word, _)| *word).collect();
         assert_eq!(words, TRUST_LABELS);
         let help = render_group_help("people");

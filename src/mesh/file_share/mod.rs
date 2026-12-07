@@ -15,7 +15,9 @@ mod memory;
 mod serve;
 mod wording;
 
-pub(crate) use client::{FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, SharesPage};
+pub(crate) use client::{
+    FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, SharesPage, is_cursor_shaped,
+};
 #[cfg(test)]
 pub(crate) use client::{FetchReply, ListedFile, SharedEntry, field, read_fetch_reply, rule_of};
 #[cfg(test)]

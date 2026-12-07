@@ -36,7 +36,7 @@ use crate::function::FunctionDeclaration;
 use crate::function::mesh::{
     ALREADY_STAGED_AT_KEY, ALREADY_STAGED_PRESENT_KEY, ANSWERED_FROM_LOCAL_CLAIMS, EXPIRED_AT_KEY,
     LIST_PEER_CALL_LEAD, MESH_FUNCTION_PREFIX, MESSAGE_ID_KEY, NOT_SHARED_ALREADY_FETCHED,
-    NOT_SHARED_GRANT_EXPIRED, NOT_SHARED_UNKNOWN, TRUST_LABELS, mesh_function_declarations,
+    NOT_SHARED_GRANT_EXPIRED, NOT_SHARED_UNKNOWN, mesh_function_declarations,
 };
 use crate::hooks::HookEvent;
 use crate::mesh::brief::{Digest, assemble_brief};
@@ -70,7 +70,7 @@ use crate::mesh::request::{
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
-    PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT,
+    PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
 };
 use crate::mesh::{
     CONNECTED_IDLE_TAIL, CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice,

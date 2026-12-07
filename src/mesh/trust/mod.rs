@@ -515,6 +515,40 @@ pub(crate) enum IdentityStanding {
     Trusted { all_destinations: bool },
 }
 
+/// The words the trust column can show, spelled once; `trust_label` picks among them and
+/// the REPL's legend and deny-only rows reuse them.
+pub(crate) const TRUST_LABELS: [&str; 5] = [
+    "trusted",
+    "known",
+    "untrusted",
+    "blocked (session)",
+    "blocked (user)",
+];
+
+/// The trust column's word for one instance. `known` is the standing a refused instance
+/// has when its identity was trusted through another instance: the list knows the
+/// identity, but has no record for this destination and no all-destinations grant.
+pub(crate) fn trust_label(verdict: Verdict, standing: IdentityStanding) -> &'static str {
+    let [
+        trusted,
+        known,
+        untrusted,
+        blocked_instance,
+        blocked_identity,
+    ] = TRUST_LABELS;
+    match (verdict.decision, verdict.rule) {
+        (Decision::Allow, _) => trusted,
+        (Decision::Refuse, Rule::DestinationDenied) => blocked_instance,
+        (Decision::Refuse, Rule::IdentityBlocked) => blocked_identity,
+        (Decision::Refuse, _) => match standing {
+            IdentityStanding::Trusted {
+                all_destinations: false,
+            } => known,
+            _ => untrusted,
+        },
+    }
+}
+
 /// Why a request is dropped at the identity tier, before anything else is judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DropReason {

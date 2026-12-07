@@ -481,7 +481,6 @@ pub(crate) mod network {
     use super::request_frame;
     use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, MeshInterface};
     use crate::config::{ForkRekey, MeshConfig, Session};
-    use crate::function::mesh::{inherit_reply_thread, outbound_from_args};
     use crate::hooks::HookEvent;
     use crate::mesh::access::{
         AccessError, AccessMessage, AccessOptions, AccessOutcome, AccessRequestOutcome, GrantKind,
@@ -10506,9 +10505,9 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node A asks node B a question and files it; B answers the way the send tool builds
-    /// an answer, a message with the question's id as `in_reply_to`, so the slot answers
-    /// the correlation, wakes the waiter and hands the answer over once.
+    /// Node A asks node B a question and files it; B answers with the reply the send tool
+    /// would build, the question's id as `in_reply_to` and no thread of its own, so the
+    /// slot answers the correlation, wakes the waiter and hands the answer over once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ask_is_answered_by_a_reply_that_resolves_the_correlation() {
         let pair = NodePair::start_with("request-peer-ask-reply", |_| {}, trusting_b).await;
@@ -10538,12 +10537,8 @@ pub(crate) mod network {
         assert_eq!(pair.recorder_b.last().path_hash, PathHash::of(MESSAGE_PATH));
         assert!(slot.correlations().is_open(&ask.id));
 
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "all good here",
-            &serde_json::json!({ "in_reply_to": ask.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "all good here", None, Some(&ask.id), None).unwrap();
         assert_eq!(reply.kind, PeerKind::Reply);
         let outcome = b_sends_to_a(&pair, &reply).await.unwrap();
         assert!(is_received_reply(&outcome, &reply.id));
@@ -10584,8 +10579,10 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node A asks in thread `t-1`; node B answers through the send tool without naming
-    /// a thread and knows nothing of the ask beyond its id, so the wire carries none.
+    /// Node A asks in thread `t-1`; node B answers with the reply the send tool would
+    /// build, the question's id as `in_reply_to` and no thread of its own. B knows
+    /// nothing of the ask beyond its id, so `inherit_reply_thread` finds no thread and
+    /// the wire carries none.
     /// A files the answer under `t-1` from its own correlation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reply_naming_no_thread_lands_in_the_thread_the_ask_was_sent_in() {
@@ -10610,16 +10607,11 @@ pub(crate) mod network {
             .await
             .unwrap();
 
-        let reply = inherit_reply_thread(
-            &MeshSlot::default(),
-            outbound_from_args(
-                PeerKind::Message,
-                "this one",
-                &serde_json::json!({ "in_reply_to": ask.id }),
+        let reply = MeshSlot::default()
+            .inherit_reply_thread(
+                OutboundPeer::new(PeerKind::Reply, "this one", None, Some(&ask.id), None).unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap();
         assert_eq!(reply.thread, None, "B knows no thread to put on the wire");
         let outcome = b_sends_to_a(&pair, &reply).await.unwrap();
         assert!(is_received_reply(&outcome, &reply.id));
@@ -10932,12 +10924,8 @@ pub(crate) mod network {
             None,
         )
         .unwrap();
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "all good here",
-            &serde_json::json!({ "in_reply_to": ask.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "all good here", None, Some(&ask.id), None).unwrap();
         assert_eq!(reply.kind, PeerKind::Reply);
         for message in [&bulletin, &notice, &reply] {
             let outcome = b_sends_to_a(&pair, message).await.unwrap();
@@ -11106,12 +11094,8 @@ pub(crate) mod network {
             None,
         )
         .unwrap();
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "here you go",
-            &serde_json::json!({ "in_reply_to": ours.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "here you go", None, Some(&ours.id), None).unwrap();
         for message in [&bulletin, &notice, &reply] {
             let outcome = b_sends_to_a(&pair, message).await.unwrap();
             assert!(
