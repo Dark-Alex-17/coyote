@@ -35,7 +35,9 @@ rounds. If that blocks, the refactor is reverted to the passing tree and its ite
 as follow-ups, so the retrospective never loops a passing run.
 
 The caller passes the project, the diff range, what the work set out to do, and optionally the
-plans dir (read as bookkeeping, never reviewed as code).
+plans dir (read as bookkeeping, never reviewed as code) and the advised design the implementers
+were given. With an advised design, the change is reviewed against it for drift or a flaw in the
+design itself, rather than redesigned from scratch.
 
 ## Output contract
 
@@ -49,7 +51,8 @@ DESIGN_RETROSPECTIVE: CLEAN
 Then `## Refactor items`: numbered items, each with **Title**, **Where** (file:line), **Today**
 (the current shape and its friction), **Better shape**, **Why** (maintainability, reuse, or the
 bug class it prevents), **Size** (small / medium / large) and **Confidence** (Strong / Worth
-doing / Speculative). Then `## Choices I would make again`, which a `CLEAN` report carries too.
+doing / Speculative) and **Against the advised design** (drift / design flaw / n/a (no advised
+design)). Then `## Choices I would make again`, which a `CLEAN` report carries too.
 
 ## How it works
 

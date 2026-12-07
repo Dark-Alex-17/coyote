@@ -875,7 +875,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    Project: {{project_dir}}
    Diff: $base..HEAD
    What the work set out to do: <the plan's Problem/Approach, verbatim>
-   Plans dir: {{plans_dir}} (bookkeeping, not code under review)"
+   Plans dir: {{plans_dir}} (bookkeeping, not code under review)
+   Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan has none>"
    --variables {"project_dir": "{{project_dir}}"}
    ```
 

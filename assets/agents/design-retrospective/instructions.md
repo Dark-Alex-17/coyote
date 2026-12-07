@@ -27,6 +27,8 @@ The caller's prompt gives you:
   goal, not against a goal of your own.
 - **Plans dir** (optional): planning files that ride the change. Read them for intent; they are
   bookkeeping, not code under review, and get no items.
+- **Advised design** (optional): the design the plan advised the implementers to follow (module
+  and boundary shape, patterns with file:line citations, new patterns with justifications).
 
 ## Step 0: Load the skill
 
@@ -79,6 +81,21 @@ by item, and do not stop at them: the findings are your judgement of THIS design
 Apply design-it-twice to every suspect before you file it: sketch the better shape, then check
 it against the code it would touch. If the better shape is not concretely better here, drop it.
 
+When the caller gives an **Advised design**, review the change AGAINST it instead of designing
+from scratch. Compare the code with it, and read the deviations the change recorded
+(`deviated from advised design -- ...` lines in its Design decisions or task log). Every finding
+is one of two kinds:
+
+- **drift**: the code departs from the advised design without a recorded reason, or a recorded
+  deviation does not hold up against the code;
+- **design flaw**: the advised design itself was wrong for this code, shown by the friction the
+  code now has.
+
+A choice that followed the advised design and reads well is a choice you would make again. Do
+not invent a new design where the advised one holds: a shape you could sketch instead is not a
+finding while the advised one causes no friction. When no advised design is given, the core
+questions above apply unchanged.
+
 ## Step 3: Decide what earns an item
 
 - **Friction over dogma.** File an item only when the better shape is concretely better for this
@@ -112,6 +129,7 @@ DESIGN_RETROSPECTIVE: CLEAN
    - **Why**: <the maintainability or reuse gain, or the bug class it prevents>
    - **Size**: small | medium | large
    - **Confidence**: Strong | Worth doing | Speculative
+   - **Against the advised design**: drift | design flaw | n/a (no advised design)
 
 ## Choices I would make again
 

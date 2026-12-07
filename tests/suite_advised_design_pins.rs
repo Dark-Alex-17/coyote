@@ -12,6 +12,12 @@
 //! `Design:` heading, and its self-review carries those lines into
 //! `design_notes`; the coder README documents the line.
 //!
+//! Finally it pins how the design retrospective reviews the finished change
+//! against the advised design: the optional `Advised design` input, the
+//! drift and design-flaw findings in place of a fresh design, the item field
+//! that labels each finding, the README's account of both, and the line each
+//! spawn template uses to pass the design in.
+//!
 //! The architect and Sisyphus prose applies in every mode, so it must sit
 //! outside the `<!-- when:` blocks.
 
@@ -427,6 +433,118 @@ fn coder_readme_documents_the_deviation_line() {
         &[
             "the block also carries one `deviated from advised design -- <what> -- <reason>` line \
            per place the code departed from it, declared by the implementer or found in the diff.",
+        ],
+    );
+}
+
+const RETROSPECTIVE: &str = "design-retrospective/instructions.md";
+const RETRO_SPAWN: &str = "agent__spawn --agent design-retrospective";
+const RETRO_SPAWN_END: &str = "--variables";
+
+#[test]
+fn design_retrospective_takes_an_optional_advised_design_input() {
+    let text = agent_file(RETROSPECTIVE);
+    let input = section(&text, "## Input", "## Step 0");
+    assert_section_anchors(
+        "design-retrospective ## Input",
+        input,
+        &[
+            "- **Advised design** (optional): the design the plan advised the implementers to \
+             follow (module and boundary shape, patterns with file:line citations, new patterns \
+             with justifications).",
+        ],
+    );
+}
+
+#[test]
+fn design_retrospective_reviews_against_the_advised_design() {
+    let text = agent_file(RETROSPECTIVE);
+    let core_questions = section(&text, "## Step 2", "## Step 3");
+    assert_section_anchors(
+        "design-retrospective Step 2",
+        core_questions,
+        &[
+            "When the caller gives an **Advised design**, review the change AGAINST it instead of \
+             designing from scratch.",
+            "`deviated from advised design -- ...` lines in its Design decisions or task log",
+            "- **drift**: the code departs from the advised design without a recorded reason, or \
+             a recorded deviation does not hold up against the code;",
+            "- **design flaw**: the advised design itself was wrong for this code, shown by the \
+             friction the code now has.",
+            "A choice that followed the advised design and reads well is a choice you would make \
+             again.",
+            "Do not invent a new design where the advised one holds",
+            "When no advised design is given, the core questions above apply unchanged.",
+            "Apply design-it-twice to every suspect before you file it",
+        ],
+    );
+}
+
+#[test]
+fn design_retrospective_items_label_their_relation_to_the_advised_design() {
+    let text = agent_file(RETROSPECTIVE);
+    let contract = section(&text, "## Output contract", "## Rules");
+    let item = section(
+        contract,
+        "## Refactor items",
+        "## Choices I would make again",
+    );
+    assert_section_anchors(
+        "design-retrospective refactor item",
+        item,
+        &["- **Against the advised design**: drift | design flaw | n/a (no advised design)"],
+    );
+}
+
+#[test]
+fn design_retrospective_readme_documents_the_advised_design() {
+    let text = agent_file("design-retrospective/README.md");
+    let callers = section(&text, "## When callers spawn it", "## Output contract");
+    assert_section_anchors(
+        "design-retrospective README callers",
+        callers,
+        &[
+            "and the advised design the implementers were given.",
+            "the change is reviewed against it for drift or a flaw in the design itself, rather \
+             than redesigned from scratch.",
+        ],
+    );
+    let contract = section(&text, "## Output contract", "## How it works");
+    assert_section_anchors(
+        "design-retrospective README output contract",
+        contract,
+        &["**Against the advised design** (drift / design flaw / n/a (no advised design))"],
+    );
+}
+
+#[test]
+fn sisyphus_passes_the_advised_design_to_the_retrospective() {
+    let text = agent_file(SISYPHUS);
+    let retro = section(
+        &text,
+        "### Design retrospective (after a large body of work)",
+        "### Continuous improvement (whetstone)",
+    );
+    assert_section_anchors(
+        "sisyphus design-retrospective spawn",
+        section(retro, RETRO_SPAWN, RETRO_SPAWN_END),
+        &["Advised design: <the advised design the coder was given, verbatim; omit when none>"],
+    );
+}
+
+#[test]
+fn architect_passes_the_advised_design_to_the_retrospective() {
+    let text = agent_file(ARCHITECT);
+    let retro = section(
+        &text,
+        "2. **Run-closing design retrospective.**",
+        "3. **Run-closing hygiene pass.**",
+    );
+    assert_section_anchors(
+        "architect design-retrospective spawn",
+        section(retro, RETRO_SPAWN, RETRO_SPAWN_END),
+        &[
+            "Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan has none>",
         ],
     );
 }
