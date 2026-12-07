@@ -40,7 +40,7 @@ use log::{debug, warn};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
 pub const MESH_FUNCTION_PREFIX: &str = "mesh__";
@@ -1025,7 +1025,11 @@ fn named_send_error(err: &SendError, naming: &Naming, identity: Option<&str>) ->
 /// in each. The two advertised names never get a bare key of their own and read
 /// `advertised session:` and `advertised user:` inside the block: `session` and `user`
 /// on a row are always your own words.
-fn card_value(card: &StatusCard, destination: &str) -> Value {
+///
+/// The card carries two instants as Unix seconds, when its state began and when it was
+/// served; they reach the model as ages against `now_unix`, as `state.since_secs_ago` and
+/// `served_secs_ago`, and a peer whose clock runs ahead reads 0 rather than wrapping.
+fn card_value(card: &StatusCard, destination: &str, now_unix: u64) -> Value {
     let state_name = match card.state.code {
         STATE_UNKNOWN => "unknown",
         STATE_IDLE => "idle",
@@ -1059,12 +1063,13 @@ fn card_value(card: &StatusCard, destination: &str) -> Value {
     } else {
         Value::String(wrap_short(short(destination), &lines.join("\n")))
     };
+    let ago = |at: u64| now_unix.saturating_sub(at);
     json!({
         "display_name": card.display_name,
         "state": {
             "code": card.state.code,
             "name": state_name,
-            "since_secs": card.state.since_secs,
+            "since_secs_ago": card.state.since_secs.map(ago),
         },
         "todo": card.todo.as_ref().map(|todo| json!({
             "done": todo.done,
@@ -1072,7 +1077,7 @@ fn card_value(card: &StatusCard, destination: &str) -> Value {
         })),
         "caps": card.caps,
         "age_secs": card.snapshot_age_secs,
-        "served_at_secs": card.served_at_secs,
+        "served_secs_ago": ago(card.served_at_secs),
         "text": text,
     })
 }
@@ -1178,7 +1183,11 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
         for (index, outcome) in cards {
             match outcome {
                 Ok(card) => {
-                    peers[index]["status"] = card_value(&card, &records[index].destination_hash);
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs());
+                    peers[index]["status"] =
+                        card_value(&card, &records[index].destination_hash, now_unix);
                     // The link that served the card lifted any failed-link mark.
                     peers[index]["reachable"] = json!(true);
                 }
@@ -3724,13 +3733,13 @@ mod tests {
             snapshot_age_secs: None,
             served_at_secs: 1,
         };
-        let bare = card_value(&card, &destination);
+        let bare = card_value(&card, &destination, 1);
         assert_eq!(bare["text"], Value::Null, "{bare}");
         assert_eq!(bare["caps"], json!([]));
 
         card.about = Some("reviews Rust".into());
         card.caps = vec!["review".into(), "rust".into()];
-        let full = card_value(&card, &destination);
+        let full = card_value(&card, &destination, 1);
         assert_eq!(full["text"], wrap_short("abababab", "about: reviews Rust"));
         assert_eq!(full["caps"], json!(["review", "rust"]));
     }
@@ -3768,7 +3777,7 @@ mod tests {
             snapshot_age_secs: Some(2),
             served_at_secs: 1,
         };
-        let value = card_value(&card, &destination);
+        let value = card_value(&card, &destination, 10);
         let text = value["text"]
             .as_str()
             .expect("the free text is one fenced block");
@@ -3812,7 +3821,7 @@ mod tests {
             about: None,
             ..card
         };
-        let value = card_value(&sparse, &destination);
+        let value = card_value(&sparse, &destination, 10);
         assert_eq!(value["text"], wrap_short(d8, "repo: widgets"), "{value}");
         assert_eq!(value["todo"], json!({"done": 0, "total": 0}), "{value}");
 
@@ -3820,7 +3829,7 @@ mod tests {
             repo: None,
             ..sparse
         };
-        assert_eq!(card_value(&empty, &destination)["text"], Value::Null);
+        assert_eq!(card_value(&empty, &destination, 10)["text"], Value::Null);
     }
 
     #[test]
@@ -3849,9 +3858,8 @@ mod tests {
             snapshot_age_secs: None,
             served_at_secs: 1,
         };
-        let value = card_value(&card, &hex_lower(&[0xab; 16]));
+        let value = card_value(&card, &hex_lower(&[0xab; 16]), 10);
         assert_eq!(value["state"]["code"].as_u64(), Some(1 << 40));
-        assert_eq!(value["state"]["since_secs"].as_u64(), Some(3));
         assert_eq!(value["state"]["name"], "unknown");
         assert_eq!(value["todo"]["done"].as_u64(), Some(u64::from(u32::MAX)));
         assert_eq!(value["todo"]["total"].as_u64(), Some(u64::from(u32::MAX)));
@@ -3867,9 +3875,57 @@ mod tests {
             ..card
         };
         assert_eq!(
-            card_value(&max, &hex_lower(&[0xab; 16]))["state"]["code"].as_u64(),
+            card_value(&max, &hex_lower(&[0xab; 16]), 10)["state"]["code"].as_u64(),
             Some(u64::MAX)
         );
+    }
+
+    /// The card's two instants are Unix seconds on the wire; the model reads them as ages
+    /// beside `last_seen_secs_ago`, never as the raw timestamp, and a peer whose clock
+    /// runs ahead of this one reads 0 rather than wrapping.
+    #[test]
+    fn card_value_reads_the_cards_instants_as_ages() {
+        let now = 1_796_624_211;
+        let card = StatusCard {
+            display_name: None,
+            session: None,
+            person_name: None,
+            objective: None,
+            state: CardState {
+                code: STATE_IDLE,
+                since_secs: Some(now - 420),
+            },
+            repo: None,
+            todo: None,
+            about: None,
+            caps: Vec::new(),
+            snapshot_age_secs: Some(12),
+            served_at_secs: now - 3,
+        };
+        let value = card_value(&card, &hex_lower(&[0xab; 16]), now);
+        assert_eq!(value["state"]["since_secs_ago"], 420, "{value}");
+        assert_eq!(value["served_secs_ago"], 3, "{value}");
+        assert_eq!(value["age_secs"], 12, "{value}");
+        for raw in ["since_secs", "served_at_secs"] {
+            assert!(
+                value.get(raw).is_none() && value["state"].get(raw).is_none(),
+                "{raw} is not passed through raw: {value}"
+            );
+        }
+
+        let ahead = card_value(&card, &hex_lower(&[0xab; 16]), now - 1_000);
+        assert_eq!(ahead["state"]["since_secs_ago"], 0, "{ahead}");
+        assert_eq!(ahead["served_secs_ago"], 0, "{ahead}");
+
+        let unstarted = StatusCard {
+            state: CardState {
+                code: STATE_UNKNOWN,
+                since_secs: None,
+            },
+            ..card
+        };
+        let value = card_value(&unstarted, &hex_lower(&[0xab; 16]), now);
+        assert_eq!(value["state"]["since_secs_ago"], Value::Null, "{value}");
     }
 
     #[test]
@@ -6478,7 +6534,7 @@ mod tests {
                     "first_seen": "2024-01-01T00:00:00Z",
                     "hops": 1,
                     "reachable": true,
-                    "status": card_value(card, destination),
+                    "status": card_value(card, destination, 1_700_000_500),
                 })
             })
             .collect();
@@ -8000,7 +8056,12 @@ mod tests {
                     objective: Some(self.forged_end.clone()),
                     state: CardState {
                         code: STATE_WORKING,
-                        since_secs: Some(7),
+                        since_secs: Some(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map_or(0, |elapsed| elapsed.as_secs())
+                                .saturating_sub(7),
+                        ),
                     },
                     repo: Some(CardRepo {
                         name: "widgets".into(),
@@ -8099,7 +8160,13 @@ mod tests {
             assert_eq!(status["display_name"], forged_begin, "{row}");
             assert_eq!(status["caps"], json!(["review", cut_end, "rust"]), "{row}");
             assert_eq!(status["state"]["name"], "working", "{row}");
-            assert_eq!(status["state"]["since_secs"], 7, "{row}");
+            let since_ago = status["state"]["since_secs_ago"]
+                .as_u64()
+                .unwrap_or_default();
+            assert!(
+                (7..60).contains(&since_ago),
+                "the state's start reads as an age: {row}"
+            );
             assert_eq!(status["todo"]["done"], 1, "{row}");
             assert_eq!(status["todo"]["total"], 3, "{row}");
 
