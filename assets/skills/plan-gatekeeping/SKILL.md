@@ -38,7 +38,7 @@ Not every category applies to every plan (a docs-only plan has no data layer). M
 
 For category 11 specifically: a missing Quality bar declaration is FRICTION when the plan is plausibly `surfaces: []` (a docs-only or pure-refactor plan), BLOCKING when the plan self-evidently builds an enum surface (an HTTP API, a CLI, migrations…) but declares none.
 
-For category 12 specifically: an ungrounded or wrong citation, or an unjustified new pattern, is BLOCKING; a missing Advised design section is FRICTION for a small or docs-only plan, BLOCKING when the plan adds modules or boundaries.
+For category 12 specifically: an ungrounded or wrong citation, or an unjustified new pattern, is BLOCKING; a missing Advised design section is BLOCKING; a section whose body is `nothing to advise -- <reason>` is fine.
 
 ## Pointer verification (do not trust, verify)
 
@@ -92,7 +92,7 @@ Every missing question must be phrased as the QUESTION the implementer would act
 - Flagging "missing context" without phrasing the actual question the implementer would ask.
 - Recommending a pointer you did not verify exists and covers the topic.
 - Treating an inapplicable category as a leak (demanding a data-layer section from a docs-only plan).
-- Re-reviewing executability/approach — that is `plan-review`'s lane.
+- Re-reviewing executability/approach: that is `plan-review`'s lane, except category 12's grounding and speculation checks, which both plan gates run by design.
 
 ## Micro-grain addendum (applies ONLY when the spawner names it)
 

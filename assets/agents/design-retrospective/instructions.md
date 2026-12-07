@@ -87,7 +87,8 @@ it against the code it would touch. If the better shape is not concretely better
 When the caller gives an **Advised design**, review the change AGAINST it instead of designing
 from scratch. Compare the code with it, and read the deviations the change recorded
 (`deviated from advised design -- ...` lines in its Design decisions or task log) from the
-**Recorded deviations** input. Each finding that touches the advised design is one of two kinds:
+**Recorded deviations** input. Each finding that touches the advised design carries one of the
+labels below:
 
 - **drift**: the code departs from the advised design without a recorded reason, or a recorded
   deviation does not hold up against the code;

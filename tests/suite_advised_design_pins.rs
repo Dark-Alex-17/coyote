@@ -1,9 +1,10 @@
 //! Pins the advised-design step of the architect's planning flow and the
 //! skills that define and audit it: the explore lanes report the repo's
-//! patterns, oracle drafts the PLAN's `## Advised design` section once for a
-//! plan that adds or reshapes modules or boundaries, both plan gates check it
-//! is grounded, Phase D slices it into every task's index.md and checks the
-//! slices, and the Sisyphus spawn passes the task's block on as guidance.
+//! patterns, oracle drafts the PLAN's `## Advised design` section once for
+//! every plan (`nothing to advise -- <reason>` for a small one), both plan
+//! gates check it is grounded, Phase D slices it into every task's index.md
+//! and checks the slices, the Sisyphus spawn passes the task's block on as
+//! guidance, and Phase E logs a deviation line as a `design-decision`.
 //!
 //! It also pins how the advised design reaches the coder: Sisyphus asks its
 //! explore lanes for the repo's patterns, uses a brief's block as given or,
@@ -163,8 +164,7 @@ const SPAWN_CONTEXT_END: &str = "\n   \"\n   ```\n";
 const PHASE_B_ANCHORS: [&str; 10] = [
     "Each explore lane also reports the repo's existing patterns and structure in the areas the \
      plan touches, each with a file:line example.",
-    "For a plan that adds or reshapes modules or boundaries, spawn `oracle` ONCE to draft the \
-     PLAN's `## Advised design` section",
+    "Spawn `oracle` ONCE to draft the PLAN's `## Advised design` section",
     "the module and boundary shape, the patterns to follow (the repo's own patterns first, each \
      cited file:line), and any new pattern with its justification.",
     "the repo's existing patterns come first, no speculative abstractions",
@@ -172,8 +172,8 @@ const PHASE_B_ANCHORS: [&str; 10] = [
     "Draft the ## Advised design section for the plan at",
     "Write oracle's draft into the PLAN as its `## Advised design` section.",
     "One draft, not an open loop",
-    "A small or docs-only plan may carry no `## Advised design` section and says so in the plan \
-     instead.",
+    "Every plan carries the section: for a small or docs-only plan its body may be `nothing to \
+     advise -- <reason>`, one line, and each task block then says the same.",
     "When a research burst's lanes are likely to feed each other, run it in **team mode**",
 ];
 
@@ -204,6 +204,11 @@ const SPAWN_CONTEXT_ANCHORS: [&str; 2] = [
      reason.",
 ];
 
+const PHASE_E_DECISIONS_ANCHORS: [&str; 1] = [
+    "A `deviated from advised design -- <what> -- <reason>` line under that heading is a decision \
+     like the rest: copy it verbatim as a `design-decision` line.",
+];
+
 #[test]
 fn architect_drafts_the_advised_design_in_phase_b() {
     let text = agent_file(ARCHITECT);
@@ -213,7 +218,7 @@ fn architect_drafts_the_advised_design_in_phase_b() {
         .find("**team mode**")
         .expect("Phase B describes team mode");
     let oracle = phase_b
-        .find("spawn `oracle` ONCE")
+        .find("Spawn `oracle` ONCE")
         .expect("Phase B spawns oracle");
     assert!(
         team_mode < oracle,
@@ -235,6 +240,17 @@ fn architect_materializes_and_checks_an_advised_design_block_per_task() {
     let text = agent_file(ARCHITECT);
     let phase_d = section(&text, PHASE_D, PHASE_E);
     assert_section_anchors("architect Phase D", phase_d, &PHASE_D_ANCHORS);
+}
+
+#[test]
+fn architect_logs_a_deviation_line_as_a_design_decision() {
+    let text = agent_file(ARCHITECT);
+    let phase_e = section(&text, PHASE_E, "**Execution mode");
+    assert_section_anchors(
+        "architect Phase E task completion",
+        phase_e,
+        &PHASE_E_DECISIONS_ANCHORS,
+    );
 }
 
 #[test]
@@ -260,6 +276,7 @@ fn architect_advised_design_prose_sits_outside_every_conditional_block() {
         .chain(&GATE_2_ANCHORS)
         .chain(&PHASE_D_ANCHORS)
         .chain(&SPAWN_CONTEXT_ANCHORS)
+        .chain(&PHASE_E_DECISIONS_ANCHORS)
         .copied()
         .collect();
     assert_outside_conditional_blocks(ARCHITECT, &anchors);
@@ -281,7 +298,8 @@ fn design_session_grounds_proposes_and_defines_the_advised_design() {
         &[
             "- **Advised design**: the module and boundary shape and the patterns the \
              implementers should follow, from the pattern examples Step 1 collected",
-            "A small or docs-only plan may carry none and says so.",
+            "The section is always present; a small or docs-only plan says `nothing to advise -- \
+             <reason>`.",
         ],
     );
     let step_3 = section(&text, "## Step 3", "## Anti-patterns");
@@ -298,6 +316,8 @@ fn design_session_grounds_proposes_and_defines_the_advised_design() {
              not yet have is marked new and carries its justification instead",
             "Every new pattern is justified by this change itself; no speculative abstractions",
             "as guidance rather than a hard rule.",
+            "The section is always present: for a small or docs-only plan its body may be \
+             `nothing to advise -- <reason>`, one line, and each task block then says the same.",
         ],
     );
     assert!(
@@ -307,7 +327,7 @@ fn design_session_grounds_proposes_and_defines_the_advised_design() {
 }
 
 #[test]
-fn task_tracking_index_schema_carries_an_optional_advised_design() {
+fn task_tracking_index_schema_always_carries_the_advised_design() {
     let text = skill_file("task-tracking");
     let schema = section(&text, "## index.md schema", "## log.md conventions");
     assert!(
@@ -318,8 +338,10 @@ fn task_tracking_index_schema_carries_an_optional_advised_design() {
         "task-tracking index.md schema",
         schema,
         &[
-            "Optional: present when the plan has an `## Advised design` section.",
-            "each with its file:line citation.",
+            "Always present in a task materialized from a plan that has an `## Advised design` \
+             section.",
+            "each with its file:line citation;",
+            "`nothing to advise -- <reason>` is a valid body.",
             "guidance the implementer follows unless the code forces a deviation; a deviation is \
              recorded with its reason",
             "as a `deviated from advised design -- <what> -- <reason>` line under the \
@@ -327,9 +349,14 @@ fn task_tracking_index_schema_carries_an_optional_advised_design() {
              entry.",
         ],
     );
-    assert!(
-        !schema.contains("`diverged`"),
-        "no orchestrator writes a diverged entry; the deviation line is the one channel"
+    let log = section(&text, "## log.md conventions", "## Numbering");
+    assert_section_anchors(
+        "task-tracking log.md conventions",
+        log,
+        &[
+            "`diverged` means the task diverged from its plan steps; a deviation from the advised \
+           design is a `design-decision` entry instead.",
+        ],
     );
 }
 
@@ -349,8 +376,8 @@ fn plan_gatekeeping_audits_the_advised_design_as_category_12() {
              future)?",
             "For category 12 specifically: an ungrounded or wrong citation, or an unjustified new \
              pattern, is BLOCKING;",
-            "FRICTION for a small or docs-only plan, BLOCKING when the plan adds modules or \
-             boundaries.",
+            "a missing Advised design section is BLOCKING; a section whose body is `nothing to \
+             advise -- <reason>` is fine.",
         ],
     );
 }
@@ -364,9 +391,11 @@ fn plan_review_checks_the_advised_design() {
         checklist,
         &[
             "### 8. Advised design",
-            "The `design-session` skill defines this section's schema.",
-            "An absent section is a complaint only when the plan adds or reshapes modules or \
-             boundaries; a small or docs-only plan may carry none and says so.",
+            "The section holds the module and boundary shape plus the patterns to follow, the \
+             repo's own first and each cited by file:line; a new pattern is marked new and \
+             carries its justification.",
+            "Every plan carries it, so an absent section is a complaint; a body of `nothing to \
+             advise -- <reason>` is fine for a small or docs-only plan.",
             "Is the `## Advised design` section grounded?",
             "Does it prefer repo precedent?",
             "a new pattern without a justification tied to this change",
@@ -390,7 +419,7 @@ const SISYPHUS_FAN_OUT_ANCHORS: [&str; 1] = [
      in the areas the change touches, each with a file:line example.",
 ];
 
-const SISYPHUS_PLANNING_ANCHORS: [&str; 9] = [
+const SISYPHUS_PLANNING_ANCHORS: [&str; 10] = [
     "When the brief already carries an `## Advised design` block (an architect-driven task), use \
      it as given and do not redraft it: pass it in the delegation template's `## ADVISED DESIGN` \
      section.",
@@ -398,6 +427,8 @@ const SISYPHUS_PLANNING_ANCHORS: [&str; 9] = [
      threshold and no keyword list.",
     "Use the patterns and structure the Phase 4 explore lanes reported for the touched areas (you \
      asked for them when you fanned the lanes out)",
+    "or, when you did not fan lanes out, the patterns you read yourself, each with its file:line \
+     example.",
     "Spawn `oracle` ONCE to draft an advised design from those findings: the module and boundary \
      shape, the patterns to follow (the repo's own patterns first, each cited file:line), and any \
      new pattern with its justification.",
@@ -580,8 +611,8 @@ fn coder_self_review_fault_carries_the_deviation_lines() {
         "self_review_fault.sh",
         &script,
         &[
-            "else sub(\"^[-*]\\\\s+\"; \"\") | ltrimstr(\"Design: \") | \
-             select(startswith(\"deviated from advised design -- \"))",
+            "startswith(\"ASK -- \")",
+            "startswith(\"deviated from advised design -- \")",
         ],
     );
     let readme = agent_file("coder/README.md");
@@ -591,7 +622,7 @@ fn coder_self_review_fault_carries_the_deviation_lines() {
         "Pre-existing failures",
     );
     assert_section_anchors(
-        "coder README Design: block",
+        "coder README Design: block, fault path",
         design_block,
         &[
             "The implementer's declared deviation lines survive a dead self-review the same way: \
@@ -609,7 +640,7 @@ fn coder_readme_documents_the_deviation_line() {
         "Pre-existing failures",
     );
     assert_section_anchors(
-        "coder README Design: block",
+        "coder README Design: block, deviation line",
         design_block,
         &[
             "the block also carries one `deviated from advised design -- <what> -- <reason>` line \
@@ -650,7 +681,7 @@ fn design_retrospective_reviews_against_the_advised_design() {
              designing from scratch.",
             "`deviated from advised design -- ...` lines in its Design decisions or task log) \
              from the **Recorded deviations** input.",
-            "Each finding that touches the advised design is one of two kinds:",
+            "Each finding that touches the advised design carries one of the labels below:",
             "- **drift**: the code departs from the advised design without a recorded reason, or \
              a recorded deviation does not hold up against the code;",
             "- **design flaw**: the advised design itself was wrong for this code, shown by the \
@@ -709,12 +740,14 @@ fn design_retrospective_readme_documents_the_advised_design() {
         "design-retrospective README output contract",
         contract,
         &[
+            "**Size** (small / medium / large), **Confidence** (Strong / Worth doing / \
+             Speculative) and **Against the advised design**",
             "**Against the advised design** (drift / design flaw / unverified / outside the \
              advised design / n/a (no advised design))",
         ],
     );
     assert!(
-        !flat(contract).contains("Speculative) and **Against"),
-        "the item field list joins its last entry with one `and`"
+        !flat(contract).contains("and **Confidence**"),
+        "the item field list has one `and`, before its last field"
     );
 }

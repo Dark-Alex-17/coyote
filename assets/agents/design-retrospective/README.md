@@ -52,8 +52,8 @@ DESIGN_RETROSPECTIVE: CLEAN
 
 Then `## Refactor items`: numbered items, each with **Title**, **Where** (file:line), **Today**
 (the current shape and its friction), **Better shape**, **Why** (maintainability, reuse, or the
-bug class it prevents), **Size** (small / medium / large) and **Confidence** (Strong / Worth
-doing / Speculative), and **Against the advised design** (drift / design flaw / unverified /
+bug class it prevents), **Size** (small / medium / large), **Confidence** (Strong / Worth
+doing / Speculative) and **Against the advised design** (drift / design flaw / unverified /
 outside the advised design / n/a (no advised design)). Then `## Choices I would make again`,
 which a `CLEAN` report carries too.
 

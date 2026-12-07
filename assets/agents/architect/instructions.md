@@ -235,13 +235,13 @@ touches, each with a file:line example.
 When a research burst's lanes are likely to feed each other, run it in **team mode** (see
 `parallel-research`): after spawning, message every explore lane the roster of its siblings
 (`agent__send_message`) so cross-lane facts move mid-flight instead of waiting for your
-synthesis. (`librarian` is a graph agent and cannot participate; route facts to it through
+synthesis. (`librarian` is a graph agent and cannot participate — route facts to it through
 yourself.)
 
-For a plan that adds or reshapes modules or boundaries, spawn `oracle` ONCE to draft the PLAN's
-`## Advised design` section (schema in `design-session`) from those findings: the module and
-boundary shape, the patterns to follow (the repo's own patterns first, each cited file:line),
-and any new pattern with its justification. Keep over-engineering out: the repo's existing
+Spawn `oracle` ONCE to draft the PLAN's `## Advised design` section (schema in
+`design-session`) from those findings: the module and boundary shape, the patterns to follow
+(the repo's own patterns first, each cited file:line), and any new pattern with its
+justification. Keep over-engineering out: the repo's existing
 patterns come first, no speculative abstractions (an abstraction with one user, a layer for a
 hypothetical future), and a new pattern must be justified by this change itself.
 
@@ -252,8 +252,9 @@ hypothetical future), and a new pattern must be justified by this change itself.
 > this change gives for it. No speculative abstractions. Return the section as markdown."`
 
 Write oracle's draft into the PLAN as its `## Advised design` section. One draft, not an open
-loop: the Phase C gates check the section like the rest of the plan. A small or docs-only plan
-may carry no `## Advised design` section and says so in the plan instead.
+loop: the Phase C gates check the section like the rest of the plan. Every plan carries the
+section: for a small or docs-only plan its body may be `nothing to advise -- <reason>`, one
+line, and each task block then says the same.
 
 <!-- when:autonomy=full -->
 In `full` autonomy, if the design session surfaces open questions you cannot answer from the doc or
@@ -694,7 +695,9 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
    same hard trigger as the live escalation; never self-answered), phrased to begin
    `Design question:` and quoting the line verbatim, and log `<question> -> <answer>` as the
    `design-decision` line; an answer that adopts the pattern is work, so resume the task's coder
-   (or create a follow-up task) before marking it; set `status: complete`.
+   (or create a follow-up task) before marking it. A `deviated from advised design -- <what> --
+   <reason>` line under that heading is a decision like the rest: copy it verbatim as a
+   `design-decision` line. Set `status: complete`.
    If {{plans_dir}} rides the repo, commit the task-file updates to the run branch
    (`chore(plan): complete TASK-NNN`).
 

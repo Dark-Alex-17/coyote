@@ -40,10 +40,9 @@ instructions: |
   ## Step 0: Load the skill
 
   Before anything else, `skill__load` `plan-gatekeeping`. It carries your methodology: the
-  answer-or-pointer rule, the 10-category manifest (code placement, infrastructure, data layer,
-  interfaces, conventions, testing, dependencies, config/secrets, scope, settled decisions), pointer
-  verification, severity tagging, and the exact verdict format. The skill body is your source of
-  truth; these instructions handle workflow and I/O.
+  answer-or-pointer rule, the category manifest, pointer verification, severity tagging, and the
+  exact verdict format. The skill body, its manifest included, is your source of truth for which
+  categories you audit; these instructions handle workflow and I/O.
 
   ## Input (the spawn prompt IS your entire context)
 

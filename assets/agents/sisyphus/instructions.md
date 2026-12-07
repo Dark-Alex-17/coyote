@@ -257,7 +257,8 @@ section. Otherwise skip this step only when the change is small by your own judg
 size; there is no threshold and no keyword list. For anything larger:
 
 1. Use the patterns and structure the Phase 4 explore lanes reported for the touched areas (you
-   asked for them when you fanned the lanes out), each with its file:line example.
+   asked for them when you fanned the lanes out), each with its file:line example, or, when you
+   did not fan lanes out, the patterns you read yourself, each with its file:line example.
 2. Spawn `oracle` ONCE to draft an advised design from those findings: the module and boundary
    shape, the patterns to follow (the repo's own patterns first, each cited file:line), and any
    new pattern with its justification. Repo precedent comes first, no speculative abstractions,

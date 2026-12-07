@@ -5722,9 +5722,9 @@ fn coder_route_review_result_design_notes_is_a_string_on_every_exit() {
 /// leaves `design_notes` at its empty seed and an implementer's
 /// `Design: ASK -- <question>` or `deviated from advised design -- ` line
 /// would vanish from CODER_COMPLETE. The fault script lifts those lines out
-/// of `design_trail` (ASK label stripped, trimmed, de-duplicated, oldest
-/// first), marks `review_notes`, and never touches the trail or the
-/// implementer's summary.
+/// of `design_trail` (one bullet and the `Design:` label stripped, trimmed,
+/// de-duplicated, oldest first), marks `review_notes`, and never touches the
+/// trail or the implementer's summary.
 #[test]
 fn coder_self_review_fault_carries_the_trail_ask_lines() {
     if tools_missing() {
@@ -5736,6 +5736,9 @@ fn coder_self_review_fault_carries_the_trail_ask_lines() {
     let none = "\nAdded the strategies.\nDesign: Strategy, src/pay/strategy.rs";
     let deviated = "\nAdded the parser.\nDesign:\n  deviated from advised design -- one parser module -- the codes table needs its own seam  \nDesign: ASK -- keep the codes table in its own module?\nFixed the test.\ndeviated from advised design -- one parser module -- the codes table needs its own seam\ndeviated from advised design -- no Strategy -- one caller";
     let labelled = "\nAdded the parser.\nDesign: deviated from advised design -- one parser module -- the codes table needs its own seam\n- deviated from advised design -- no Strategy -- one caller\nDesign: Strategy, src/pay/strategy.rs";
+    let bulleted_ask =
+        "\nAdded the parser.\n- Design: ASK -- q?\n* Design: Strategy, src/pay/strategy.rs";
+    let double_space = "\nAdded the parser.\nDesign:  deviated from advised design -- x -- y";
     let cases = [
         (
             serde_json::json!({"design_trail": one, "review_notes": ""}),
@@ -5760,6 +5763,16 @@ fn coder_self_review_fault_carries_the_trail_ask_lines() {
         (
             serde_json::json!({"design_trail": labelled, "review_notes": ""}),
             "deviated from advised design -- one parser module -- the codes table needs its own seam\ndeviated from advised design -- no Strategy -- one caller",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": bulleted_ask, "review_notes": ""}),
+            "ASK -- q?",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": double_space, "review_notes": ""}),
+            "deviated from advised design -- x -- y",
             "self-review did not run; ",
         ),
         (serde_json::json!({}), "", "self-review did not run; "),
@@ -7311,12 +7324,13 @@ fn usage_probe_coder_design_trail_keeps_the_first_pass_ask_across_both_loops() {
     );
 }
 
-/// The fault script's line grammar is "a trail line that, once
-/// trimmed, begins `Design: ASK -- `". A CRLF ending is whitespace and is
-/// trimmed; a bulleted or label-less variant, an ASK with no question text,
-/// and the review skill's own `Design: DO/DEFER/DON'T` verdict shapes are
-/// not ASK lines and never reach `design_notes`; a non-string review_notes
-/// is stringified rather than crashing the fallback path.
+/// The fault script's line grammar is "a trail line that, once trimmed and
+/// stripped of one list bullet and a `Design:` label, begins `ASK -- `". A
+/// CRLF ending is whitespace and is trimmed, so bulleted and label-less
+/// variants are carried; an ASK with no question text, a missing space after
+/// `--`, and the review skill's own `Design: DO/DEFER/DON'T` verdict shapes
+/// are not ASK lines and never reach `design_notes`; a non-string
+/// review_notes is stringified rather than crashing the fallback path.
 #[test]
 fn usage_probe_coder_self_review_fault_lifts_only_trimmed_ask_lines() {
     if tools_missing() {
@@ -7331,8 +7345,8 @@ fn usage_probe_coder_self_review_fault_lifts_only_trimmed_ask_lines() {
     assert_eq!(str_field(&out, "_next"), "end_success", "{out}");
     assert_eq!(
         str_field(&out, "design_notes"),
-        "ASK -- q1?\nASK -- q2?",
-        "CRLF and tab padding are trimmed, duplicates fold to the first, everything else is left behind: {out}"
+        "ASK -- q1?\nASK -- bulleted?\nASK -- label-less?\nASK -- q2?",
+        "CRLF and tab padding, a bullet and the label are stripped, duplicates fold to the first, everything else is left behind: {out}"
     );
     assert_eq!(
         str_field(&out, "review_notes"),

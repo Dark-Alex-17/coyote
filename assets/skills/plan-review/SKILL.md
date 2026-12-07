@@ -59,7 +59,7 @@ A plan that references phantom code is an automatic REJECT.
 
 ### 8. Advised design
 
-The `design-session` skill defines this section's schema. An absent section is a complaint only when the plan adds or reshapes modules or boundaries; a small or docs-only plan may carry none and says so.
+The section holds the module and boundary shape plus the patterns to follow, the repo's own first and each cited by file:line; a new pattern is marked new and carries its justification. Every plan carries it, so an absent section is a complaint; a body of `nothing to advise -- <reason>` is fine for a small or docs-only plan.
 
 - Is the `## Advised design` section grounded? `fs_read` its cited file:line examples and flag any that do not exist or do not show the claimed pattern.
 - Does it prefer repo precedent? A new pattern where the repo already has one for the job is a complaint, and so is a new pattern without a justification tied to this change.

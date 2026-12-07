@@ -257,6 +257,7 @@ fn task_tracking_skill_pins_debris_rules() {
             "## Where decisions go",
             "Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`)",
             "Two labels: a `decision` entry for a decision the run made (what was chosen, what was checked, why), and a `design-decision` entry for a pattern new to this repo that a coder introduced inside the new code",
+            "or for a `deviated from advised design -- <what> -- <reason>` line, copied verbatim, which the architect's closing pass rolls into the PR body's `## Design decisions`",
             "rolls into the PR body's `## Design decisions`",
         ],
     );

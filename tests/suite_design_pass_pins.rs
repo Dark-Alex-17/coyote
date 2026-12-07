@@ -149,8 +149,9 @@ fn coder_prompt_pins_structure_rule() {
         "coder/README.md",
         &[
             "Its `Design:` line carries the self-review's `design_notes`",
-            "empty when the change only followed precedent or when",
-            "the self-review did not run. It may also carry a `Design: ASK -- <question>`",
+            "It is empty when the change only followed precedent",
+            "and recorded no ASK or deviation line, or when the self-review did not run",
+            "and the implementer recorded neither. It may also carry a `Design: ASK -- <question>`",
             "line: a restructure beyond the task's scope the implementer could not get",
             "answered, for the orchestrator to put to the user. An ASK the implementer",
             "recorded survives even when the self-review did not run: `self_review_fault`",
@@ -258,8 +259,8 @@ fn coder_self_review_fault_carries_the_trail_ask() {
     );
     let script = agent_file("coder/scripts/self_review_fault.sh");
     for anchor in [
-        "startswith(\"Design: ASK -- \")",
-        "ltrimstr(\"Design: \")",
+        "startswith(\"ASK -- \")",
+        "ltrimstr(\"Design:\")",
         "\"_next\": \"end_success\"",
     ] {
         assert!(
@@ -349,7 +350,8 @@ fn orchestrators_carry_the_coder_design_disclosure() {
             "same hard trigger as the live escalation; never self-answered), phrased to begin",
             "`Design question:` and quoting the line verbatim, and log `<question> -> <answer>` as the",
             "`design-decision` line; an answer that adopts the pattern is work, so resume the task's coder",
-            "(or create a follow-up task) before marking it; set `status: complete`.",
+            "(or create a follow-up task) before marking it. A `deviated from advised design -- <what> --",
+            "`design-decision` line. Set `status: complete`.",
             "- a **`## Design decisions`** section: one line per `design-decision` entry collected from the",
         ],
     );
