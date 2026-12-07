@@ -5890,6 +5890,73 @@ pub(crate) struct CorrelationOpen<'a> {
     pub timeout: Duration,
 }
 
+/// How `MeshSlot::send_tracked` puts a message on the wire; `Error` is what the send
+/// fails with, for the caller to map into its own refusal.
+pub(crate) trait SendMode {
+    type Error;
+
+    async fn send(
+        &self,
+        runtime: &MeshRuntime,
+        to: &str,
+        out: &OutboundPeer,
+    ) -> Result<SendOutcome, Self::Error>;
+}
+
+/// `MeshRuntime::send_peer`: a send the model asked for.
+pub(crate) struct Background;
+
+impl SendMode for Background {
+    type Error = SendError;
+
+    async fn send(
+        &self,
+        runtime: &MeshRuntime,
+        to: &str,
+        out: &OutboundPeer,
+    ) -> Result<SendOutcome, SendError> {
+        runtime.send_peer(to, out).await
+    }
+}
+
+/// `MeshRuntime::send_peer_lending_reference`: a send the user typed, which may lend the
+/// file it carries.
+pub(crate) struct ForegroundLending;
+
+impl SendMode for ForegroundLending {
+    type Error = anyhow::Error;
+
+    async fn send(
+        &self,
+        runtime: &MeshRuntime,
+        to: &str,
+        out: &OutboundPeer,
+    ) -> Result<SendOutcome> {
+        runtime.send_peer_lending_reference(to, out).await
+    }
+}
+
+/// The correlation `MeshSlot::send_tracked` opens before the send.
+pub(crate) enum TrackedOpen<'a> {
+    /// `MeshSlot::open_message_correlation`: a store that cannot be written is logged and
+    /// the send goes ahead, so this open never fails the call.
+    Message {
+        destination: &'a str,
+        identity: &'a str,
+    },
+    /// `MeshSlot::open_correlation`: a failed open is returned and nothing is sent.
+    Required(CorrelationOpen<'a>),
+}
+
+/// What `MeshSlot::send_tracked` sends: `out` goes to `to`, and a send that succeeds
+/// remembers `thread`.
+pub(crate) struct TrackedSend<'a> {
+    pub open: Option<TrackedOpen<'a>>,
+    pub to: &'a str,
+    pub out: &'a OutboundPeer,
+    pub thread: Option<&'a str>,
+}
+
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
 /// every `AppState` clone so replacing the config never detaches the runtime.
 ///
@@ -6754,8 +6821,8 @@ impl MeshSlot {
     /// correlation of the peer's, and a bulletin goes to everyone. A store that cannot be
     /// written is only logged, since the message is still worth sending; its reply then
     /// arrives as a message. Opened before the send where the identity is known, so a
-    /// reply that beats the acknowledgement still matches; the caller abandons it when the
-    /// send fails.
+    /// reply that beats the acknowledgement still matches; `send_tracked` abandons it when
+    /// the send fails.
     pub(crate) fn open_message_correlation(
         &self,
         destination: &str,
@@ -6791,6 +6858,43 @@ impl MeshSlot {
         if let Some(store) = self.sent_threads() {
             store.record_recipient(thread, destination, identity);
         }
+    }
+
+    /// Opens the correlation, sends, and then keeps the records in step with the send's
+    /// result. `after_send` sees the result before anything is abandoned or remembered,
+    /// and its value comes back with the result. A failed send abandons the correlation
+    /// under `out.id`; one that succeeds remembers the thread and then records the
+    /// recipient `recipient` names as `(thread, destination, identity)`. The outer error
+    /// is only a `TrackedOpen::Required` open that failed, before anything was sent.
+    pub(crate) async fn send_tracked<'a, M: SendMode, H>(
+        &self,
+        runtime: &MeshRuntime,
+        mode: M,
+        send: TrackedSend<'a>,
+        after_send: impl FnOnce(&Result<SendOutcome, M::Error>) -> H,
+        recipient: impl FnOnce(&H) -> Option<(&'a str, &'a str, String)>,
+    ) -> Result<(Result<SendOutcome, M::Error>, H)> {
+        match send.open {
+            Some(TrackedOpen::Message {
+                destination,
+                identity,
+            }) => self.open_message_correlation(destination, identity, send.out, SystemTime::now()),
+            Some(TrackedOpen::Required(open)) => self.open_correlation(open)?,
+            None => {}
+        }
+        let sent = mode.send(runtime, send.to, send.out).await;
+        let after = after_send(&sent);
+        if sent.is_ok() {
+            if let Some(thread) = send.thread {
+                self.remember_sent_thread(thread);
+            }
+            if let Some((thread, destination, identity)) = recipient(&after) {
+                self.remember_sent_recipient(thread, destination, &identity);
+            }
+        } else {
+            self.correlations().abandon(&send.out.id);
+        }
+        Ok((sent, after))
     }
 
     /// Records `thread` as one a peer sent, so the tools accept it as a thread to

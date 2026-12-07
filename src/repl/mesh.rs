@@ -52,14 +52,14 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
-    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchReport, HEARTBEAT_PERIOD_SECS,
-    HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState, InterfaceStatus,
-    LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON, MeshPaths,
-    MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL,
-    PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError, age_text,
-    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
-    rfc3339_utc, session_tail, short, span_text,
+    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchReport, ForegroundLending,
+    HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState,
+    InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON,
+    MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER,
+    PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError,
+    TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize, decode_hex,
+    destination_address, display_text, hex_lower, human_size, known_host_total, loopback_endpoint,
+    parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail, short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -2009,25 +2009,35 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 &runtime.part_limits(),
             )?
             .with_thread(Some(sent.thread.clone()))?;
-            ctx.app.mesh.open_message_correlation(
-                destination,
-                &sent.identity,
-                &out,
-                SystemTime::now(),
-            );
-            let outcome = match runtime.send_peer_lending_reference(destination, &out).await {
+            let (sent_out, ()) = ctx
+                .app
+                .mesh
+                .send_tracked(
+                    &runtime,
+                    ForegroundLending,
+                    TrackedSend {
+                        open: Some(TrackedOpen::Message {
+                            destination,
+                            identity: &sent.identity,
+                        }),
+                        to: destination,
+                        out: &out,
+                        thread: Some(&sent.thread),
+                    },
+                    |_| (),
+                    |()| {
+                        sent.inferred.then_some((
+                            sent.thread.as_str(),
+                            destination.as_str(),
+                            sent.identity.clone(),
+                        ))
+                    },
+                )
+                .await?;
+            let outcome = match sent_out {
                 Ok(outcome) => outcome,
-                Err(err) => {
-                    ctx.app.mesh.correlations().abandon(&out.id);
-                    return Err(quoted_send_failure(err, &who));
-                }
+                Err(err) => return Err(quoted_send_failure(err, &who)),
             };
-            ctx.app.mesh.remember_sent_thread(&sent.thread);
-            if sent.inferred {
-                ctx.app
-                    .mesh
-                    .remember_sent_recipient(&sent.thread, destination, &sent.identity);
-            }
             out_path_text(
                 &thread_follow_up_line(
                     &outcome,
@@ -2714,26 +2724,35 @@ async fn message(
         parts_of(attachment),
         &runtime.part_limits(),
     )?;
-    ctx.app.mesh.open_message_correlation(
-        &destination,
-        &peer.identity_hash,
-        &out,
-        SystemTime::now(),
-    );
-    let outcome = match runtime
-        .send_peer_lending_reference(&destination, &out)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            ctx.app.mesh.correlations().abandon(&out.id);
-            return Err(message_send_failure(err, &name, &destination, target));
-        }
-    };
-    ctx.app.mesh.remember_sent_thread(&out.id);
-    ctx.app
+    let (sent, ()) = ctx
+        .app
         .mesh
-        .remember_sent_recipient(&out.id, &destination, &peer.identity_hash);
+        .send_tracked(
+            &runtime,
+            ForegroundLending,
+            TrackedSend {
+                open: Some(TrackedOpen::Message {
+                    destination: &destination,
+                    identity: &peer.identity_hash,
+                }),
+                to: &destination,
+                out: &out,
+                thread: Some(&out.id),
+            },
+            |_| (),
+            |()| {
+                Some((
+                    out.id.as_str(),
+                    destination.as_str(),
+                    peer.identity_hash.clone(),
+                ))
+            },
+        )
+        .await?;
+    let outcome = match sent {
+        Ok(outcome) => outcome,
+        Err(err) => return Err(message_send_failure(err, &name, &destination, target)),
+    };
     out_path_text(
         &sent_line(&outcome, &destination, &name, &who.user, SystemTime::now())
             .render(live_prefix()),
@@ -55992,6 +56011,272 @@ mod tests {
                             fx.ctx.app.mesh.correlations().list().is_empty(),
                             "the refused message abandons its correlation"
                         );
+                        fx.stop().await;
+                    });
+                }
+
+                /// A refused message keeps neither its thread nor a recipient; once one
+                /// goes out, its id is kept as the thread and the session it went to,
+                /// with that session's user, as the thread's recipient.
+                #[test]
+                #[serial]
+                fn a_messaging_send_keeps_its_thread_and_recipient_only_once_it_goes_out() {
+                    use crate::mesh::test_support::{Handler, MESSAGE_PATH};
+                    use lend_gate::Gate;
+                    use std::sync::atomic::Ordering;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-send-recipient");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-send-recipient").await;
+                        let gate = Arc::new(Gate::default());
+                        gate.armed.store(true, Ordering::SeqCst);
+                        fx.stub
+                            .serve(MESSAGE_PATH, gate.clone() as Arc<dyn Handler>);
+                        let to = fx.stub.destination_hex();
+                        let threads = fx.ctx.app.mesh.sent_threads().unwrap();
+                        let name = threads.path().file_name().unwrap().to_str().unwrap();
+                        let recipients = threads.path().with_file_name(name.replacen(
+                            "sent-threads",
+                            "sent-recipients",
+                            1,
+                        ));
+
+                        refusal(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging send {to} --yes \"x\""),
+                        )
+                        .await;
+
+                        assert!(threads.sent().is_empty(), "{:?}", threads.sent());
+                        assert!(
+                            !recipients.exists(),
+                            "the refused message keeps no recipient"
+                        );
+
+                        gate.armed.store(false, Ordering::SeqCst);
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging send {to} --yes \"y\""),
+                        )
+                        .await
+                        .unwrap();
+
+                        let sent = threads.sent();
+                        assert_eq!(sent.len(), 1, "{sent:?}");
+                        let kept = threads
+                            .recipient(&sent[0])
+                            .expect("the message keeps its recipient");
+                        assert_eq!(kept.thread, sent[0]);
+                        assert_eq!(kept.destination, to);
+                        assert_eq!(kept.identity, fx.stub.identity_hex());
+                        assert!(recipients.exists());
+                        fx.stop().await;
+                    });
+                }
+
+                /// A follow-up into a thread whose reply closed it, refused by the other
+                /// side, abandons the correlation it opened and leaves the thread and its
+                /// recipient as they were; one that goes out keeps the recipient on
+                /// record and adds no thread of its own.
+                #[test]
+                #[serial]
+                fn a_follow_up_into_a_closed_thread_the_peer_refuses_abandons_its_correlation() {
+                    use crate::mesh::test_support::{Handler, MESSAGE_PATH};
+                    use lend_gate::Gate;
+                    use std::sync::atomic::Ordering;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-abandon");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-follow-up-abandon").await;
+                        let to = fx.stub.destination_hex();
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging send {to} --yes \"can you review it?\""),
+                        )
+                        .await
+                        .unwrap();
+                        let id = fx.stub.seen()[0].id.clone();
+                        let reply = PeerMessage::fixture()
+                            .with_source_identity(fx.stub.identity_hex())
+                            .with_source_destination(to.clone())
+                            .with_destination(fx.started.runtime.current_destination_hash())
+                            .with_content("done")
+                            .with_timestamp(1_790_000_000.0)
+                            .with_message_id("7e".repeat(16))
+                            .with_in_reply_to(Some(id.clone()))
+                            .with_kind(PeerKind::Reply)
+                            .with_thread(Some(id.clone()))
+                            .with_disposition(Some(Disposition::Answered));
+                        fx.ctx.app.mesh.deliver_peer(reply);
+                        assert!(!fx.ctx.app.mesh.correlations().is_open(&id));
+                        let threads = fx.ctx.app.mesh.sent_threads().unwrap();
+                        let before = threads
+                            .recipient(&id)
+                            .expect("the message kept its recipient");
+                        let others = |fx: &PeerFixture| -> Vec<String> {
+                            fx.ctx
+                                .app
+                                .mesh
+                                .correlations()
+                                .list()
+                                .into_iter()
+                                .map(|correlation| correlation.record.id)
+                                .filter(|other| *other != id)
+                                .collect()
+                        };
+                        let gate = Arc::new(Gate::default());
+                        gate.armed.store(true, Ordering::SeqCst);
+                        fx.stub
+                            .serve(MESSAGE_PATH, gate.clone() as Arc<dyn Handler>);
+
+                        refusal(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging follow-up {id} \"and the tests too\""),
+                        )
+                        .await;
+
+                        assert_eq!(
+                            others(&fx),
+                            Vec::<String>::new(),
+                            "the refused follow-up abandons its correlation"
+                        );
+                        assert_eq!(threads.sent(), std::slice::from_ref(&id));
+                        assert_eq!(threads.recipient(&id), Some(before.clone()));
+
+                        gate.armed.store(false, Ordering::SeqCst);
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging follow-up {id} \"and the tests too\""),
+                        )
+                        .await
+                        .unwrap();
+
+                        let opened = others(&fx);
+                        assert_eq!(
+                            opened.len(),
+                            1,
+                            "the follow-up opens one correlation: {opened:?}"
+                        );
+                        assert_eq!(threads.sent(), std::slice::from_ref(&id));
+                        assert_eq!(threads.recipient(&id), Some(before));
+                        assert_eq!(threads.recipient(&opened[0]), None);
+                        fx.stop().await;
+                    });
+                }
+
+                /// A follow-up into a thread sent before recipients were kept, refused by
+                /// the one session that replied there, abandons its correlation and
+                /// keeps no recipient for the thread.
+                #[test]
+                #[serial]
+                fn a_refused_follow_up_keeps_no_inferred_recipient() {
+                    use crate::mesh::test_support::{Handler, MESSAGE_PATH};
+                    use lend_gate::Gate;
+                    use std::sync::atomic::Ordering;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-legacy-refused");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-follow-up-legacy-refused").await;
+                        let thread = "4d".repeat(16);
+                        fx.ctx.app.mesh.remember_sent_thread(&thread);
+                        let reply = reply_in_thread(
+                            &fx,
+                            &"7e".repeat(16),
+                            &thread,
+                            &thread,
+                            fx.stub.destination_hex(),
+                            fx.stub.identity_hex(),
+                        );
+                        fx.ctx.app.mesh.deliver_peer(reply);
+                        let gate = Arc::new(Gate::default());
+                        gate.armed.store(true, Ordering::SeqCst);
+                        fx.stub
+                            .serve(MESSAGE_PATH, gate.clone() as Arc<dyn Handler>);
+
+                        refusal(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging follow-up {} \"x\"", short(&thread)),
+                        )
+                        .await;
+
+                        let correlations: Vec<String> = fx
+                            .ctx
+                            .app
+                            .mesh
+                            .correlations()
+                            .list()
+                            .into_iter()
+                            .map(|correlation| correlation.record.id)
+                            .filter(|id| *id != thread)
+                            .collect();
+                        assert!(
+                            correlations.is_empty(),
+                            "the refused follow-up abandons its correlation: {correlations:?}"
+                        );
+                        let threads = fx.ctx.app.mesh.sent_threads().unwrap();
+                        assert_eq!(threads.recipient(&thread), None);
+                        assert_eq!(threads.sent(), std::slice::from_ref(&thread));
+                        fx.stop().await;
+                    });
+                }
+
+                /// A follow-up on a question this session asked, still open, is a reply
+                /// to it: it opens no correlation and keeps no thread or recipient.
+                #[test]
+                #[serial]
+                fn a_follow_up_on_an_open_question_opens_and_keeps_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-own-question");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-follow-up-own-question").await;
+                        let now = SystemTime::now();
+                        fx.ctx
+                            .app
+                            .mesh
+                            .correlations()
+                            .open(crate::mesh::pending::PendingRecord {
+                                version: crate::mesh::pending::PENDING_RECORD_VERSION,
+                                id: "q1".to_string(),
+                                peer_destination: fx.stub.destination_hex(),
+                                peer_identity: fx.stub.identity_hex(),
+                                thread: "q1".to_string(),
+                                question: "what now?".to_string(),
+                                sent_at: rfc3339_utc(now),
+                                timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                                state: PendingState::Open,
+                                reply: None,
+                                kind: CorrelationKind::Ask,
+                            })
+                            .unwrap();
+
+                        out_of(&mut fx.ctx, ".mesh messaging follow-up q1 \"here\"")
+                            .await
+                            .unwrap();
+
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(seen[0].kind, PeerKind::Reply);
+                        let correlations: Vec<String> = fx
+                            .ctx
+                            .app
+                            .mesh
+                            .correlations()
+                            .list()
+                            .into_iter()
+                            .map(|correlation| correlation.record.id)
+                            .collect();
+                        assert_eq!(correlations, ["q1"]);
+                        let threads = fx.ctx.app.mesh.sent_threads().unwrap();
+                        assert!(threads.sent().is_empty(), "{:?}", threads.sent());
+                        assert_eq!(threads.recipient("q1"), None);
+                        assert_eq!(threads.recipient(&seen[0].id), None);
                         fx.stop().await;
                     });
                 }
