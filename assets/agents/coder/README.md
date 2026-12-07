@@ -107,13 +107,21 @@ End nodes emit one of three sentinel outcomes for the caller:
   Its `Design:` line carries the self-review's `design_notes`: every pattern
   the diff introduced that the repo did not already use (pattern, files, call
   sites touched, one per line, reconciled against the implementer's own
-  `Design:` heading), empty when the change only followed precedent or when
-  the self-review did not run. It may also carry a `Design: ASK -- <question>`
+  `Design:` heading). It is empty when the change only followed precedent
+  and recorded no ASK or deviation line, or when the self-review did not run
+  and the implementer recorded neither. It may also carry a `Design: ASK -- <question>`
   line: a restructure beyond the task's scope the implementer could not get
   answered, for the orchestrator to put to the user. An ASK the implementer
   recorded survives even when the self-review did not run: `self_review_fault`
   copies the `ASK --` lines from the implement passes into `design_notes`. A
   disclosure for the orchestrator's report, not a verdict.
+  When the brief carried an advised design, the block also carries one
+  `deviated from advised design -- <what> -- <reason>` line per place the code
+  departed from it, declared by the implementer or found in the diff.
+  A brief carries an advised design when it has an `## ADVISED DESIGN` or
+  `## Advised design` block.
+  The implementer's declared deviation lines survive a dead self-review the
+  same way: `self_review_fault` copies them from the implement passes too.
   When the suite was already red before the run (see
   [Baseline tests](#baseline-tests)), a `Pre-existing failures: <ids>` line
   follows the `Tests:` line, naming the baseline failures that still fail, a

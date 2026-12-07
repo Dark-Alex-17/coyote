@@ -209,7 +209,16 @@ nodes:
       (a Strategy, a table dispatch, a factory, ...), end `plan_summary` with
       a `Design:` clause naming the pattern, the files it lives in and the
       call sites it touches. That clause is what the approval gate and the
-      orchestrator see. Omit it when the approach only follows precedent.
+      orchestrator see. A pattern new to this repo is named there even when
+      the advised design proposes it: the advised design excuses nothing
+      from disclosure. When the brief carries an advised design and the
+      approach will depart from it, the `Design:` clause also names each
+      planned deviation inline, in the form
+      `deviated from advised design -- <what> -- <reason>`, with `; `
+      between entries, so `plan_summary` stays one line. The implementer
+      still re-states each deviation on its own line under its summary's
+      `Design:` heading. Omit the clause only when the approach introduces
+      no pattern new to this repo and departs from no advised design.
 
       Project directory: {{project_dir}}
     prompt: |
@@ -228,7 +237,7 @@ nodes:
       properties:
         plan_summary:
           type: string
-          description: "1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo"
+          description: "1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo or departs from an advised design"
         files_to_modify:
           type: array
           items: { type: string }
@@ -495,6 +504,17 @@ nodes:
           `Design: ASK` line) on every pass: a fix-loop re-entry writes a
           fresh summary, and the self-review reads the latest one first and
           the earlier passes after it.
+          An `## ADVISED DESIGN` or `## Advised design` block in the brief
+          is guidance: follow it, and the repo patterns it cites count as
+          tier-1 precedent. When the code forces a deviation (a cited
+          pattern does not fit, a boundary is wrong), deviate and record one
+          line under your summary's `Design:` heading:
+          `deviated from advised design -- <what> -- <reason>`. Write that
+          line for EVERY deviation, planned or forced, so one the plan
+          summary already named is re-stated under your `Design:` heading
+          too. An advised pattern does not widen the scope: one whose
+          adoption would restructure code outside the task still goes
+          through tier 3.
       12. Tests listed under "Tests that already failed before this run"
           were red before you started: do not "fix" them unless the request
           asks you to, and never write a new test that encodes the
@@ -683,6 +703,14 @@ nodes:
       `Design: DO/DEFER/DON'T/n/a` verdict line goes in review_notes or
       your own note, never in design_notes. When there is nothing to
       disclose, `design_notes` is an empty string, never null.
+      When the brief carries an `## ADVISED DESIGN` or `## Advised design`
+      block, carry every `deviated from advised design -- <what> -- <reason>`
+      text (what follows `Design: `) from the implementer's summaries into
+      `design_notes` verbatim, one line each, so the rendered line is exactly
+      `Design: deviated from advised design -- <what> -- <reason>`, and add
+      any deviation from that block the diff shows that the implementer did
+      not declare, in the same form; when it carries none, there are no
+      deviation lines.
 
       Do NOT flag:
         - Style preferences if the pattern matches existing code in the repo
@@ -710,6 +738,9 @@ nodes:
 
       ## What the implementation was supposed to do
       {{plan_summary}}
+
+      ## The orchestrator's request
+      {{initial_prompt}}
 
       ## Build result
       {{build_verdict}}
@@ -745,7 +776,7 @@ nodes:
           description: Concrete issues found, one per line as file:line - description. Empty when review_clean is true.
         design_notes:
           type: string
-          description: "Patterns the diff introduces that the repo did not already use, one per line: pattern, files, call sites touched, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null."
+          description: "One per line: each pattern the diff introduces that the repo did not already use (pattern, files, call sites touched), the `ASK -- <question>` line, and each `deviated from advised design -- <what> -- <reason>` line, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null."
       required: [review_clean, review_notes, design_notes]
     state_updates:
       last_node_output: '{{output}}'
@@ -755,7 +786,7 @@ nodes:
   self_review_fault:
     id: self_review_fault
     type: script
-    description: "Reached when self_review dies (iteration cap, API failure). Carries the implementer's `Design: ASK -- <question>` lines from design_trail into design_notes so end_success still relays the open question. A crash of this script fails the run closed."
+    description: "Reached when self_review dies (iteration cap, API failure). Carries the implementer's `Design: ASK -- <question>` and `deviated from advised design -- <what> -- <reason>` lines from design_trail into design_notes so end_success still relays the open question and the recorded deviations. A crash of this script fails the run closed."
     script: scripts/self_review_fault.sh
     timeout: 5
     fallback: end_failure

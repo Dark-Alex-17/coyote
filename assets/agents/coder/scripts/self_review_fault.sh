@@ -10,9 +10,11 @@ else
 fi
 
 # self_review died (iteration cap, API failure) and the engine took its
-# fallback edge, so design_notes is still the empty seed. The implementer's
-# `Design: ASK -- <question>` lines live in design_trail; carry them, label
-# stripped, so end_success still renders `Design: ASK -- <question>`. Earlier
+# fallback edge, so design_notes is still the empty seed. Carry the
+# implementer's `Design: ASK -- <question>` and `deviated from advised design
+# -- ` lines out of design_trail so end_success still renders them. Each line
+# is normalized the same way first (one list bullet and a `Design:` label
+# stripped), so the line's form does not decide whether it survives. Earlier
 # review notes are indented under the Review: line so none reads as a field.
 printf '%s' "$state" | jq -c '
   def trimmed: sub("^\\s+"; "") | sub("\\s+$"; "");
@@ -20,7 +22,8 @@ printf '%s' "$state" | jq -c '
     "design_notes": (
       ((.design_trail // "") | tostring)
       | split("\n")
-      | map(trimmed | select(startswith("Design: ASK -- ")) | ltrimstr("Design: "))
+      | map(trimmed | sub("^[-*]\\s+"; "") | ltrimstr("Design:") | trimmed
+          | select(startswith("ASK -- ") or startswith("deviated from advised design -- ")))
       | reduce .[] as $line ([]; if any(.[]; . == $line) then . else . + [$line] end)
       | join("\n")
     ),

@@ -604,7 +604,9 @@ nodes:
       A non-empty `Design:` block in the "Coder result" below (the `Design:`
       line of the CODER_COMPLETE block and every continuation line under it:
       a pattern new to this repo the coder introduced inside the new code,
-      the files it lives in, the call sites it touched) is copied verbatim
+      the files it lives in, the call sites it touched, and each
+      `deviated from advised design -- <what> -- <reason>` line where the
+      code departed from the advised design it was given) is copied verbatim
       into Notes for next step, summarised in `step_summary`, and returned
       as `design_decisions` so the user sees the introduction at the
       approval gate. A bare `Design:` line with nothing under it leaves
@@ -668,7 +670,7 @@ nodes:
           description: 3-6 sentence summary of the step for the user's approval decision - what was done, deviations, anything needing their attention
         design_decisions:
           type: string
-          description: "The coder result's `Design:` block, verbatim, one pattern per line. Empty when the coder followed precedent."
+          description: "The coder result's `Design:` block, verbatim, one line each: every new pattern and every `deviated from advised design -- <what> -- <reason>` line. An `ASK --` line stays out until the user has answered it. Empty when the block carries no pattern and no deviation line."
       required: [step_summary, design_decisions]
     state_updates:
       handoff_failure: '{{output}}'

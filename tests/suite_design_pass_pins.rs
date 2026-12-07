@@ -122,7 +122,7 @@ fn coder_prompt_pins_structure_rule() {
             "the earlier passes after it.",
             "end `plan_summary` with",
             "a `Design:` clause naming the pattern, the files it lives in and the",
-            "description: \"1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo\"",
+            "description: \"1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo or departs from an advised design\"",
             "- Complexity a pattern this repo already uses would remove (name the",
             "repo precedent; set review_clean=false for this only when the",
             "precedent is local to the touched file; otherwise do not report",
@@ -141,7 +141,7 @@ fn coder_prompt_pins_structure_rule() {
             "      ## Implementer's summary\n      {{last_node_output}}\n\n      ## Every implement pass, oldest first (the fix loop re-enters implement)\n      {{design_trail}}\n\n      Read each file's changed region.",
             "  design_notes: ''",
             "  design_trail: ''",
-            "        design_notes:\n          type: string\n          description: \"Patterns the diff introduces that the repo did not already use, one per line: pattern, files, call sites touched, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null.\"\n      required: [review_clean, review_notes, design_notes]",
+            "        design_notes:\n          type: string\n          description: \"One per line: each pattern the diff introduces that the repo did not already use (pattern, files, call sites touched), the `ASK -- <question>` line, and each `deviated from advised design -- <what> -- <reason>` line, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null.\"\n      required: [review_clean, review_notes, design_notes]",
             "      Tests: {{tests_verdict}}{{baseline_report}}\n      Tier: {{tests_tier}}\n      Review: {{review_verdict}}\n      Design: {{design_notes}}",
         ],
     );
@@ -149,8 +149,9 @@ fn coder_prompt_pins_structure_rule() {
         "coder/README.md",
         &[
             "Its `Design:` line carries the self-review's `design_notes`",
-            "empty when the change only followed precedent or when",
-            "the self-review did not run. It may also carry a `Design: ASK -- <question>`",
+            "It is empty when the change only followed precedent",
+            "and recorded no ASK or deviation line, or when the self-review did not run",
+            "and the implementer recorded neither. It may also carry a `Design: ASK -- <question>`",
             "line: a restructure beyond the task's scope the implementer could not get",
             "answered, for the orchestrator to put to the user. An ASK the implementer",
             "recorded survives even when the self-review did not run: `self_review_fault`",
@@ -258,8 +259,8 @@ fn coder_self_review_fault_carries_the_trail_ask() {
     );
     let script = agent_file("coder/scripts/self_review_fault.sh");
     for anchor in [
-        "startswith(\"Design: ASK -- \")",
-        "ltrimstr(\"Design: \")",
+        "startswith(\"ASK -- \")",
+        "ltrimstr(\"Design:\")",
         "\"_next\": \"end_success\"",
     ] {
         assert!(
@@ -349,7 +350,8 @@ fn orchestrators_carry_the_coder_design_disclosure() {
             "same hard trigger as the live escalation; never self-answered), phrased to begin",
             "`Design question:` and quoting the line verbatim, and log `<question> -> <answer>` as the",
             "`design-decision` line; an answer that adopts the pattern is work, so resume the task's coder",
-            "(or create a follow-up task) before marking it; set `status: complete`.",
+            "(or create a follow-up task) before marking it. A `deviated from advised design -- <what> --",
+            "`design-decision` line. Set `status: complete`.",
             "- a **`## Design decisions`** section: one line per `design-decision` entry collected from the",
         ],
     );
@@ -364,12 +366,18 @@ fn orchestrators_carry_the_coder_design_disclosure() {
         &[
             "A non-empty `Design:` block in the \"Coder result\" below (the `Design:`",
             "line of the CODER_COMPLETE block and every continuation line under it:",
+            "the files it lives in, the call sites it touched, and each",
+            "`deviated from advised design -- <what> -- <reason>` line where the",
+            "code departed from the advised design it was given) is copied verbatim",
             "into Notes for next step, summarised in `step_summary`, and returned",
             "as `design_decisions` so the user sees the introduction at the",
             "`design_decisions` empty. A `Design:` block line beginning `ASK --`",
             "is an open question, not a decision: it goes into `step_summary`",
             "verbatim as its own `Design: ASK -- <question>` line for the approval",
             "gate and stays out of `design_decisions` until the user has answered it.",
+            "every new pattern and every `deviated from advised design -- <what> -- <reason>` \
+             line. An `ASK --` line stays out until the user has answered it. Empty when the \
+             block carries no pattern and no deviation line.\"",
             "  design_decisions: ''",
             "      required: [step_summary, design_decisions]",
             "      Downstream plan updates:\n      {{downstream_updates}}\n\n      Design decisions:\n      {{design_decisions}}\n",

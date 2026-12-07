@@ -5667,8 +5667,8 @@ fn coder_route_review_result_reports_an_unreadable_verdict_as_not_run() {
 /// JSON null as the literal word. Both end routes re-emit the self-review's
 /// value as a string (verbatim when present), and the loop back to implement
 /// clears it so a self_review that then faults cannot ship the previous
-/// pass's disclosure (self_review_fault rebuilds it from the trail's ASK
-/// lines alone).
+/// pass's disclosure (self_review_fault rebuilds it from the trail's ASK and
+/// deviation lines alone).
 #[test]
 fn coder_route_review_result_design_notes_is_a_string_on_every_exit() {
     if tools_missing() {
@@ -5720,10 +5720,11 @@ fn coder_route_review_result_design_notes_is_a_string_on_every_exit() {
 
 /// self_review's fallback edge carries no state_updates, so a dead review
 /// leaves `design_notes` at its empty seed and an implementer's
-/// `Design: ASK -- <question>` would vanish from CODER_COMPLETE. The fault
-/// script lifts those lines out of `design_trail` (label stripped, trimmed,
-/// de-duplicated, oldest first), marks `review_notes`, and never touches
-/// the trail or the implementer's summary.
+/// `Design: ASK -- <question>` or `deviated from advised design -- ` line
+/// would vanish from CODER_COMPLETE. The fault script lifts those lines out
+/// of `design_trail` (one bullet and the `Design:` label stripped, trimmed,
+/// de-duplicated, oldest first), marks `review_notes`, and never touches the
+/// trail or the implementer's summary.
 #[test]
 fn coder_self_review_fault_carries_the_trail_ask_lines() {
     if tools_missing() {
@@ -5733,6 +5734,11 @@ fn coder_self_review_fault_carries_the_trail_ask_lines() {
     let one = "\nAdded the strategies.\n  Design: ASK -- fold the two parsers into one trait?  \nDesign: Strategy, src/pay/strategy.rs";
     let two = "\nAdded the strategies.\nDesign: ASK -- fold the two parsers into one trait?\nFixed the test.\nDesign: ASK -- fold the two parsers into one trait?\nDesign: ASK -- keep the codes table in its own module?";
     let none = "\nAdded the strategies.\nDesign: Strategy, src/pay/strategy.rs";
+    let deviated = "\nAdded the parser.\nDesign:\n  deviated from advised design -- one parser module -- the codes table needs its own seam  \nDesign: ASK -- keep the codes table in its own module?\nFixed the test.\ndeviated from advised design -- one parser module -- the codes table needs its own seam\ndeviated from advised design -- no Strategy -- one caller";
+    let labelled = "\nAdded the parser.\nDesign: deviated from advised design -- one parser module -- the codes table needs its own seam\n- deviated from advised design -- no Strategy -- one caller\nDesign: Strategy, src/pay/strategy.rs";
+    let bulleted_ask =
+        "\nAdded the parser.\n- Design: ASK -- q?\n* Design: Strategy, src/pay/strategy.rs";
+    let double_space = "\nAdded the parser.\nDesign:  deviated from advised design -- x -- y";
     let cases = [
         (
             serde_json::json!({"design_trail": one, "review_notes": ""}),
@@ -5747,6 +5753,26 @@ fn coder_self_review_fault_carries_the_trail_ask_lines() {
         (
             serde_json::json!({"design_trail": none, "review_notes": null}),
             "",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": deviated, "review_notes": ""}),
+            "deviated from advised design -- one parser module -- the codes table needs its own seam\nASK -- keep the codes table in its own module?\ndeviated from advised design -- no Strategy -- one caller",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": labelled, "review_notes": ""}),
+            "deviated from advised design -- one parser module -- the codes table needs its own seam\ndeviated from advised design -- no Strategy -- one caller",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": bulleted_ask, "review_notes": ""}),
+            "ASK -- q?",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": double_space, "review_notes": ""}),
+            "deviated from advised design -- x -- y",
             "self-review did not run; ",
         ),
         (serde_json::json!({}), "", "self-review did not run; "),
@@ -7298,19 +7324,22 @@ fn usage_probe_coder_design_trail_keeps_the_first_pass_ask_across_both_loops() {
     );
 }
 
-/// The fault script's line grammar is "a trail line that, once
-/// trimmed, begins `Design: ASK -- `". A CRLF ending is whitespace and is
-/// trimmed; a bulleted or label-less variant, an ASK with no question text,
-/// and the review skill's own `Design: DO/DEFER/DON'T` verdict shapes are
-/// not ASK lines and never reach `design_notes`; a non-string review_notes
-/// is stringified rather than crashing the fallback path.
+/// The fault script's line grammar is "a trail line that, once trimmed and
+/// stripped of one `-` or `*` list bullet and a `Design:` label, begins
+/// `ASK -- ` or `deviated from advised design -- `". A CRLF ending is
+/// whitespace and is trimmed. Bulleted and label-less variants are carried.
+/// An ASK or deviation with nothing after its `--`, a missing space after
+/// `--`, a capitalised `Deviated`, a mid-sentence mention and the review
+/// skill's own `Design: DO/DEFER/DON'T` verdict shapes are not carried
+/// lines and never reach `design_notes`; a non-string review_notes is
+/// stringified rather than crashing the fallback path.
 #[test]
-fn usage_probe_coder_self_review_fault_lifts_only_trimmed_ask_lines() {
+fn usage_probe_coder_self_review_fault_lifts_only_normalized_carried_lines() {
     if tools_missing() {
         return;
     }
     let dir = fixture_dir("self-review-fault-grammar");
-    let trail = "\nSummary.\nDesign: ASK -- q1?\r\n- Design: ASK -- bulleted?\nASK -- label-less?\nDesign: ASK -- \nDesign: ASK --no-space?\nDesign: DO -- keep it\nDesign: DEFER -- later\nDesign: DON'T -- no\n\tDesign: ASK -- q2?\t\nDesign: ASK -- q1?";
+    let trail = "\nSummary.\nDesign: ASK -- q1?\r\n- Design: ASK -- bulleted?\n* Design: ASK -- starred?\nASK -- label-less?\nDesign: ASK -- \nDesign: ASK --no-space?\nDesign: DO -- keep it\nDesign: DEFER -- later\nDesign: DON'T -- no\n\tDesign: ASK -- q2?\t\nDesign: ASK -- q1?\nDesign: deviated from advised design --no-space -- why\nDesign: deviated from advised design -- \nDesign: Deviated from advised design -- what -- why\nThe coder deviated from advised design -- what -- why\n* deviated from advised design -- starred -- why";
     let mut state = project_state(&dir.0);
     state["design_trail"] = Value::String(trail.to_string());
     state["review_notes"] = Value::Number(7.into());
@@ -7318,8 +7347,8 @@ fn usage_probe_coder_self_review_fault_lifts_only_trimmed_ask_lines() {
     assert_eq!(str_field(&out, "_next"), "end_success", "{out}");
     assert_eq!(
         str_field(&out, "design_notes"),
-        "ASK -- q1?\nASK -- q2?",
-        "CRLF and tab padding are trimmed, duplicates fold to the first, everything else is left behind: {out}"
+        "ASK -- q1?\nASK -- bulleted?\nASK -- starred?\nASK -- label-less?\nASK -- q2?\ndeviated from advised design -- starred -- why",
+        "CRLF and tab padding, a bullet and the label are stripped, duplicates fold to the first, everything else is left behind: {out}"
     );
     assert_eq!(
         str_field(&out, "review_notes"),

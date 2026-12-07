@@ -15,7 +15,7 @@ You are decomposing a design doc (or topic) into an executable plan. The output 
 Plans written from memory rot on contact with the code. Before writing anything:
 
 - Read the project's own orientation docs (`CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING.md`, `README.md` at the project root) — conventions constrain the design.
-- Read the code the design touches: entry points, the modules to be changed, neighboring examples of the patterns to follow, existing tests.
+- Read the code the design touches: entry points, the modules to be changed, neighboring examples of the patterns to follow (note each with its file:line), existing tests.
 - `fs_grep` every symbol the design doc references — confirm it exists and is spelled right. Note explicitly: what already exists, what would be added, what would change.
 - Verify build/test commands actually exist (`Makefile`, `justfile`, `package.json` scripts, CI config).
 
@@ -26,6 +26,7 @@ Produce a structured proposal (iterate with the user when interactive — load t
 - **Problem** — one paragraph; state assumptions explicitly.
 - **Scope** — In / Out. Call out tempting adjacent work being deferred.
 - **Approach** — concrete: name files, symbols, data flow, migrations. Reference existing patterns by path.
+- **Advised design**: the module and boundary shape and the patterns the implementers should follow, from the pattern examples Step 1 collected (schema in Step 3). The section is always present; a small or docs-only plan says `nothing to advise -- <reason>`.
 - **Alternatives considered** — table of alternative → why rejected. Settled decisions carry their one-line reason (an unrecorded decision WILL be re-litigated by an implementer).
 - **Constraints and risks** — conventions the design must respect; ordering dependencies; things you're uncertain about, flagged clearly.
 - **Open questions** — ONLY questions the codebase cannot answer (business rules, priority calls). If none, say "No open questions."
@@ -72,6 +73,7 @@ surfaces: []         # from the closed enum and/or other:<label>; omitted = []
 ## Problem
 ## Scope (In / Out)
 ## Approach
+## Advised design
 ## Alternatives considered
 ## Constraints and risks
 ## Quality bar
@@ -88,6 +90,8 @@ surfaces: []         # from the closed enum and/or other:<label>; omitted = []
 ```
 
 `## Quality bar` records the quality-bar round in human-readable form: the rigor line with its one-line reason, the surfaces line, the dropped-practices list (each entry with its one-line reason and the date it was decided), and the long-tail criteria block (`none`, or the distilled checklist for each `other:<label>` surface). This section is the home for recorded decisions and evidence of what was checked (alongside `## Alternatives considered` and the task logs); never CONTRIBUTING, README or code comments.
+
+`## Advised design` is the design the implementers are advised to follow, drafted from the grounding research: the module and boundary shape and the patterns to follow (the repo's own patterns first, each cited by file:line; a pattern the repo does not yet have is marked new and carries its justification instead). Every new pattern is justified by this change itself; no speculative abstractions (an abstraction with one user, a layer for a hypothetical future). Each task's `index.md` carries the slice of this section that applies to it, as guidance rather than a hard rule. The section is always present: for a small or docs-only plan its body may be `nothing to advise -- <reason>`, one line, and each task block then says the same.
 
 `## Added artefacts` is the lifetime table from `plan-authoring` (`| Artefact | Lifetime | Removed by |`): every document, directory, example target, dependency added ahead of use or smoke test the plan introduces, each marked `permanent` or `replaced by <X> at <milestone>` with the task that removes it.
 

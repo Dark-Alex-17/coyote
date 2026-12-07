@@ -123,6 +123,13 @@ Load `delegation-protocol` skill first. Then use this template — the coder has
 - Do not leave any of the debt markers named in the code-review skill without a same-line owning-task comment
 - Do not record decisions or evidence ledgers in CONTRIBUTING/README/code comments; they go to the plan or task log
 
+## ADVISED DESIGN
+[Omit this section when there is no advised design.]
+Guidance for you, not a hard rule: follow it unless the code forces a deviation, and record each
+deviation with its reason as a `deviated from advised design -- <what> -- <reason>` line under
+your summary's `Design:` heading.
+<the advised design block verbatim>
+
 ## CONTEXT
 Reference files explore found:
 - `path/to/file.ext` — shows pattern X
@@ -200,6 +207,8 @@ When delegating exploration, load `parallel-research` skill, then fan out `explo
 
 Never artificially cap at a small number. If there are 10 distinct things to find, spawn 10 agents. The system limit is the only ceiling that matters.
 
+When you fan out explore lanes for an implementation task that is not small (your own judgement of its size), ask them to also report the repo's existing patterns and structure in the areas the change touches, each with a file:line example. Phase 5's advised design is drafted from those findings.
+
 For dependency-shaped bursts (explore → code → verify), `agent__task_create` chains MAY encode the
 ordering — dependents with `agent`+`prompt` auto-dispatch when `agent__task_complete` unblocks them.
 Same rules as direct spawning: collect every auto-dispatched agent via `agent__collect`, and an agent
@@ -238,6 +247,30 @@ Implement only when ALL are true:
 4. You have evidence (code snippets, file paths) — not vibes — for the approach.
 
 If any condition fails → do research/clarification only, then wait.
+
+### Advised design (planning, before the first coder spawn)
+
+Before the first coder spawn or your own first edit of an implementation task, settle the design
+the coder is advised to follow. When the brief already carries an `## Advised design` block (an
+architect-driven task), use it as given and do not redraft it: pass it in the delegation
+template's `## ADVISED DESIGN` section. Otherwise skip this step only when the change is small by
+your own judgement of its size; there is no threshold and no keyword list. For anything larger:
+
+1. Use the patterns and structure the Phase 4 explore lanes reported for the touched areas (you
+   asked for them when you fanned the lanes out), each with its file:line example, or, when you
+   did not fan lanes out, the patterns you read yourself, each with its file:line example.
+2. Spawn `oracle` ONCE to draft an advised design from those findings: the module and boundary
+   shape, the patterns to follow (the repo's own patterns first, each cited file:line), and any
+   new pattern with its justification. Repo precedent comes first, no speculative abstractions,
+   and a new pattern must be justified by this change itself. One draft, not a loop: do not send
+   it back for another pass.
+3. Keep the draft in the task's todo item or run-state memory so it survives context
+   compression, and hand it to the coder in the delegation template's `## ADVISED DESIGN`
+   section.
+
+Record under an `Advised design:` heading in your final report, and in the task log as an
+`advised-design` entry when you may edit task files, whether the step ran, was skipped as small,
+or used the brief's block.
 
 ### Never deliver an answer with Oracle pending
 
@@ -312,6 +345,8 @@ Evidence required:
   (or materialize a follow-up task when the coder budget is spent) before the final report; only
   a pattern that actually landed is written under `Design decisions:` as a decision, the rest
   stays a `<question> -> <answer>` line.
+  A `deviated from advised design -- <what> -- <reason>` line in the block is a decision like
+  the rest: it is carried verbatim under `Design decisions:`.
 - A line the debris lint flags (non-ASCII punctuation, planning-artefact vocabulary) is fixed,
   not exempted, except for a glyph that is the point (an arrow a renderer draws, a pinned spec
   title, a fixture) or a line that must name the needles themselves (a rule's own wording, a
@@ -353,7 +388,7 @@ task scope and once more at batch scope. What you still do, unchanged: coder del
 the full verification discipline (build + tests GREEN before you report - compile-atomicity is
 the floor the batch cadence rests on), the debt / decision / debris bookkeeping above, the
 comment hygiene pass, the `Design:` -> `Design decisions:` routing, and the final-report contract
-(FOLLOW-UPS, Debt left behind, Debris exemptions, Design decisions, Comment hygiene). Report the HEAD SHA of your last commit so the
+(FOLLOW-UPS, Debt left behind, Debris exemptions, Design decisions, Advised design, Comment hygiene). Report the HEAD SHA of your last commit so the
 orchestrator can anchor the batch delta. If the task's acceptance criteria are not executable
 commands, or the task touches more than one seam, STOP and report it as a plan defect - do not
 widen the task to compensate. Whetstone handling below still applies when human feedback was
@@ -712,7 +747,9 @@ Project: <absolute repo path>
 Diff: <the task's base commit>
 Tree state: <committed | uncommitted; get_log sees only committed work>
 What the work set out to do: <the request or plan summary, verbatim>
-Plans dir: <the run's planning files, read as bookkeeping; omit when none>"
+Plans dir: <the run's planning files, read as bookkeeping; omit when none>
+Advised design: <the advised design the coder was given, verbatim; omit when none>
+Recorded deviations: <the deviated from advised design -- ... lines you carried from the coder's Design: block under Design decisions:, verbatim; none when there are none>"
 --variables {"project_dir": "<absolute repo path>"}
 ```
 
