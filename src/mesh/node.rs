@@ -42,6 +42,8 @@ use crate::mesh::lan_count::{
 };
 use crate::mesh::limits::{FoldNotice, PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
 use crate::mesh::lock::InstanceLock;
+#[cfg(test)]
+use crate::mesh::message::HeldPathSource;
 use crate::mesh::message::{
     CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, HeldPathWarmUp, INBOX_FULL_TEXT_POINTER,
     ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part,
@@ -49,8 +51,6 @@ use crate::mesh::message::{
     PeerSurface, PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError,
     SendOutcome, collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
 };
-#[cfg(test)]
-use crate::mesh::message::HeldPathSource;
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
     AnnounceStamp, FarewellTime, LeftMark, PEER_STALE_AFTER, PEER_TABLE_MAX_ENTRIES, PEER_TTL,
@@ -1982,10 +1982,10 @@ impl MeshRuntime {
     }
 
     /// Starts a warm-up pass (`warm_held_paths`) on its own task unless one is running,
-    /// and for the join warm-up (`once`) unless one already got rnsd's answer, so the join
-    /// warm-up is tried again at each upstream poll until it does. Nothing starts before
-    /// rnsd is known or on a node that reaches the network other than through it. Whether
-    /// a pass started.
+    /// and for the join warm-up (`once`) unless one already warmed the paths, so the join
+    /// warm-up is tried again at each upstream poll only after a read went unanswered.
+    /// Nothing starts before rnsd is known or on a node that reaches the network other
+    /// than through it. Whether a pass started.
     fn warm_held_paths_in_background(self: &Arc<Self>, once: bool) -> bool {
         if !self.asks_rnsd_for_held_paths() {
             return false;
@@ -20902,6 +20902,35 @@ mod tests {
                 "the join warm-up ran"
             );
             assert_eq!(*answering.reads.lock(), 1);
+            runtime.shutdown().await.unwrap();
+        }
+
+        /// A join warm-up pass that finds every filed peer's path held here already has
+        /// nothing to ask rnsd, and the next call starts nothing.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_join_warm_up_stops_once_every_path_is_held_here() {
+            let started = started_runtime("node-join-warm-up-held").await;
+            let runtime = &started.runtime;
+            let (hash, _) =
+                rnsd_holding_a_filed_peer(runtime, "node-join-warm-up-held-peer", false);
+            let all_here = Arc::new(FakeSource {
+                held: HashSet::from([hash]),
+                local: parking_lot::Mutex::new(HashSet::from([hash])),
+                ..FakeSource::default()
+            });
+            runtime.set_held_path_source(all_here.clone());
+            assert!(runtime.warm_held_paths_in_background(true));
+            wait_until("the pass with nothing to ask to warm the paths", || {
+                runtime.held_path_warm_up.warmed()
+            })
+            .await;
+            assert!(
+                !runtime.warm_held_paths_in_background(true),
+                "the join warm-up ran"
+            );
+            assert_eq!(*all_here.reads.lock(), 0);
+            assert!(all_here.requested.lock().is_empty());
             runtime.shutdown().await.unwrap();
         }
 

@@ -577,10 +577,7 @@ pub(crate) async fn peers_tool_for_app(
     app: &std::sync::Arc<crate::config::AppState>,
     args: &Value,
 ) -> Result<Value> {
-    let mut ctx = RequestContext::new(
-        std::sync::Arc::clone(app),
-        crate::config::WorkingMode::Repl,
-    );
+    let mut ctx = RequestContext::new(std::sync::Arc::clone(app), crate::config::WorkingMode::Repl);
     handle_mesh_tool(&mut ctx, "mesh__peers", args).await
 }
 
@@ -8261,6 +8258,148 @@ mod tests {
                 started.runtime.peers().get(&destination).unwrap().last_seen,
                 last_seen
             );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// `mesh__peers` asks rnsd only for a listed peer that has not left and whose last
+        /// link did not fail; a failed peer whose path is held here again stays
+        /// `reachable: false` and keeps its failed link, and a left peer stays unreachable,
+        /// though rnsd holds both their paths.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_never_asks_for_a_failed_or_left_peer() {
+            use crate::mesh::message::held_path_fake::FakeSource;
+            use crate::mesh::test_support::{FarewellTime, derived_sighting};
+            use rns_transport::hash::AddressHash;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-held-skip");
+            let started = started_runtime("mesh-tool-peers-held-skip").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            let file = |aspect: &str| {
+                let sighting = derived_sighting(&format!("mesh-tool-held-skip-{aspect}"), None);
+                let destination = sighting.destination_hash.clone();
+                started.runtime.peers().observe(sighting, now);
+                let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+                (destination, hash)
+            };
+            let (live, live_hash) = file("live");
+            let (failed, failed_hash) = file("failed");
+            let (left, left_hash) = file("left");
+            started.runtime.peers().mark_link_failed(&failed);
+            started
+                .runtime
+                .peers()
+                .mark_left(&left, FarewellTime::Stamped(now + Duration::from_millis(1)));
+            let source = std::sync::Arc::new(FakeSource {
+                held: std::collections::HashSet::from([live_hash, failed_hash, left_hash]),
+                // The failed peer's path came back by other means: still no route.
+                local: parking_lot::Mutex::new(std::collections::HashSet::from([failed_hash])),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(source.clone());
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+
+            let row = |destination: &str| {
+                result["peers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["destination"] == destination)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{destination} missing from {result}"))
+            };
+            assert_eq!(row(&live)["reachable"], true, "{result}");
+            assert_eq!(row(&failed)["reachable"], false, "{result}");
+            assert_eq!(row(&left)["reachable"], false, "{result}");
+            assert!(row(&failed)["reachable"].is_boolean());
+            assert_eq!(*source.requested.lock(), [live_hash]);
+            assert!(
+                started.runtime.link_failed(&failed),
+                "a restored path must not clear link_failed"
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// A listing whose every peer already has a path here reads nothing from rnsd; a
+        /// peer rnsd holds no path to is asked of rnsd once, and a second listing inside the
+        /// refresh gap reads rnsd's table no more and still reports it `reachable: false`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_reads_rnsd_only_for_missing_paths_and_once_per_gap() {
+            use crate::mesh::message::held_path_fake::FakeSource;
+            use crate::mesh::test_support::derived_sighting;
+            use rns_transport::hash::AddressHash;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-held-gap");
+            let started = started_runtime("mesh-tool-peers-held-gap").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let file = |aspect: &str| {
+                let sighting = derived_sighting(&format!("mesh-tool-held-gap-{aspect}"), None);
+                let destination = sighting.destination_hash.clone();
+                started.runtime.peers().observe(sighting, SystemTime::now());
+                let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+                (destination, hash)
+            };
+            let (routed, routed_hash) = file("routed");
+            let peers_tool = format!("{MESH_FUNCTION_PREFIX}peers");
+
+            let all_held = std::sync::Arc::new(FakeSource {
+                local: parking_lot::Mutex::new(std::collections::HashSet::from([routed_hash])),
+                held: std::collections::HashSet::from([routed_hash]),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(all_held.clone());
+            let result = handle_mesh_tool(&mut ctx, &peers_tool, &json!({}))
+                .await
+                .unwrap();
+            assert_eq!(*all_held.reads.lock(), 0, "{result}");
+            assert!(all_held.requested.lock().is_empty());
+            let routed_row = result["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["destination"] == routed.as_str())
+                .cloned()
+                .unwrap();
+            assert_eq!(routed_row["reachable"], true);
+
+            let (lost, _) = file("lost");
+            let unheld = std::sync::Arc::new(FakeSource {
+                local: parking_lot::Mutex::new(std::collections::HashSet::from([routed_hash])),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(unheld.clone());
+            for listing in 0..2 {
+                let result = handle_mesh_tool(&mut ctx, &peers_tool, &json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(*unheld.reads.lock(), 1, "listing {listing}: {result}");
+                assert!(unheld.requested.lock().is_empty(), "rnsd holds no path");
+                let lost_row = result["peers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["destination"] == lost.as_str())
+                    .cloned()
+                    .unwrap();
+                assert_eq!(lost_row["reachable"], false, "listing {listing}");
+            }
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             started.relay_handle.abort();

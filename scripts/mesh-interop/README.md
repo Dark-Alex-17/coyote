@@ -46,7 +46,8 @@ Linux run of row 1 are covered by the `Mesh Interop` CI job), with the Rust side
 Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
 `Mesh Interop` job; none of those runs is part of this record.
 Row 1 was taken again on 2026-12-06, on the same host and pins, once the held path cases
-had joined the suite; rows 2 and 3 are from 2026-11-24.
+had joined the suite; rows 2 and 3 are from 2026-11-24 and predate those cases, so row 3's
+counts do not include them.
 Re-run the three commands and refresh this table whenever either side's pin moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip
@@ -81,7 +82,7 @@ Reticulum's interfaces and LXMF's router on first import starts late enough to m
 | `COYOTE_MESH_INTEROP_DIR` | Where the clones and venv live (default `~/.cache/coyote/mesh-interop`). |
 | `COYOTE_MESH_INTEROP_PYTHON` | The interpreter to spawn (default `<dir>/venv/bin/python`, else `python3`). |
 | `COYOTE_MESH_INTEROP_DEBUG` | Set to have the reference log at `RNS.LOG_DEBUG` on stderr, and to print this crate's captured `mesh` debug log to stderr when each reference shuts down. |
-| `COYOTE_WIKI_DIR` | A checkout of the project wiki (relative paths resolve against the crate root). Switches on `tests/mesh_wiki_docs.rs`, which pins the `Mesh*`, `Hooks` and `Home` wiki pages and the README to the REPL verb table, hook events, `mesh__*` tools and staging-inbox layout in the source; unset or blank, those tests print `skipping: ...` and pass. |
+| `COYOTE_WIKI_DIR` | A checkout of the project wiki (relative paths resolve against the crate root). Switches on `tests/mesh_wiki_docs.rs`, which pins the `Mesh*`, `Hooks` and `Home` wiki pages and the README to the REPL verb table, hook events, `mesh__*` tools and staging-inbox layout in the source; unset or blank, those tests print `skipping: ...` and pass, except the check of the `mesh__peers` declaration against the source's held path refresh numbers, which runs either way. |
 
 ## `reference_peer.py`
 

@@ -6228,8 +6228,8 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 /// listing refresh is told with the numbers the code holds (`PATH_REFRESH_WAIT`,
 /// `PATH_REFRESH_MAX`, `PATH_REFRESH_GAP`) by the `mesh__peers` declaration (checked on
 /// every run), the people list entry, the Timers section and Mesh.md's `mesh__peers` row,
-/// the Relay gotchas tell the background warm-up, and no page still says a listing
-/// only reads the paths held.
+/// that row and the Relay gotchas tell the background warm-up, and no page still says a
+/// listing only reads the paths held.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
     let refresh_wait = const_secs("src/mesh/message.rs", "PATH_REFRESH_WAIT");
@@ -6365,14 +6365,14 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         );
     }
     let peers_row = format!(
-        "a path this host's rnsd already holds is asked for before the rows are read, up to {refresh_wait} s in all"
+        "a path this host's rnsd already holds is asked for before the rows are read, up to {refresh_wait} s in all, and the session also asks rnsd for those paths in the background when it joins and when an rnsd interface comes back up, so a restarted session reaches the peers it already knew without a listing"
     );
     assert!(
         flat(&mesh_page).contains(&peers_row),
         "Mesh.md's mesh__peers row does not say {peers_row:?}"
     );
     let listing = format!(
-        "the listing first asks rnsd for the paths rnsd already holds and your session lost, up to {refresh_max} per listing and waiting up to {refresh_wait} s in all, and asks for the same path at most once every {refresh_gap} s"
+        "The listing never asks the network beyond this host's rnsd: when your session reaches it only through that rnsd, the listing first asks rnsd for the paths rnsd already holds and your session lost, up to {refresh_max} per listing and waiting up to {refresh_wait} s in all, and asks for the same path at most once every {refresh_gap} s"
     );
     assert!(
         flat(&section(

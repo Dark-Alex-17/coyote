@@ -12,9 +12,7 @@ use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
 use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
-use crate::mesh::message::{
-    OutboundPeer, PATH_REFRESH_WAIT, PEER_MESSAGE_TYPE, PeerKind, PeerVia,
-};
+use crate::mesh::message::{OutboundPeer, PATH_REFRESH_WAIT, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
     FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions, RecordingEnvoy,
     session_destination_name,
@@ -27,6 +25,7 @@ use crate::mesh::test_support::{
     private_config, snapshot_fixture, wait_until,
 };
 use crate::mesh::trust::TrustOptions;
+use crate::mesh::upstream::UPSTREAM_POLL;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short};
 use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
@@ -80,9 +79,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long a sighting must hold still to count as settled; longer than rnsd waits before
 /// it retransmits an announce it relayed.
 const ANNOUNCE_SETTLE: Duration = Duration::from_secs(3);
-/// What a listing may take past `PATH_REFRESH_WAIT`: the tool's own row building and the
-/// last poll of a path, which can end just after the deadline.
-const REFRESH_SLACK: Duration = Duration::from_secs(1);
+/// What a listing may take past `PATH_REFRESH_WAIT` on a loaded box: the tool's own row
+/// building and the last poll of a path. The unit tests pin the bound itself tightly.
+const REFRESH_SLACK: Duration = PATH_REFRESH_WAIT;
+/// How long a node waits on a relay that never answers before it joins without it.
+const UNANSWERED_RELAY_CONNECT: Duration = Duration::from_secs(1);
 
 const NO_ACCESS: u64 = 0xf1;
 const INVALID_DATA: u64 = 0xf4;
@@ -781,15 +782,24 @@ impl Node {
     /// ask rnsd for its path table; started again on the same `tmp`, it is the same user
     /// with the peer table it kept.
     async fn start_reading_rnsd(slot: Arc<MeshSlot>, rnsd: &Rnsd, tmp: Arc<TempDir>) -> Self {
-        Self::start_reading_rnsd_with(slot, rnsd, tmp, Vec::new()).await
+        Self::start_reading_rnsd_with(
+            slot,
+            rnsd,
+            tmp,
+            Vec::new(),
+            NodeOptions::default().connect_timeout,
+        )
+        .await
     }
 
-    /// `start_reading_rnsd` with `others` configured after the rnsd entry.
+    /// `start_reading_rnsd` with `others` configured after the rnsd entry, each dial
+    /// waiting up to `connect_timeout`.
     async fn start_reading_rnsd_with(
         slot: Arc<MeshSlot>,
         rnsd: &Rnsd,
         tmp: Arc<TempDir>,
         others: Vec<MeshInterface>,
+        connect_timeout: Duration,
     ) -> Self {
         let mut session = Session::default();
         let mut interfaces = vec![rnsd.entry()];
@@ -803,6 +813,7 @@ impl Node {
             &mut session,
             mesh_paths(&tmp),
             NodeOptions {
+                connect_timeout,
                 rnsd: RnsdLocator {
                     dir_override: Some(rnsd.config_dir.path.clone()),
                 },
@@ -2535,11 +2546,12 @@ async fn a_rejoined_node_gets_back_the_paths_rnsd_holds_without_a_listing() {
         peers.get(&b_hash).is_some(),
         "the peer table outlived the restart"
     );
-    let deadline = Instant::now() + LINK_TIMEOUT;
+    let budget = UPSTREAM_POLL * 2 + LINK_TIMEOUT;
+    let deadline = Instant::now() + budget;
     while !a.runtime.path_known(&b_hash).await {
         assert!(
             Instant::now() < deadline,
-            "A did not get its path to B back within {LINK_TIMEOUT:?}"
+            "A did not get its path to B back within {budget:?}"
         );
         sleep(POLL).await;
     }
@@ -2631,6 +2643,7 @@ async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
             host: "192.0.2.1".to_string(),
             port: 4242,
         }],
+        UNANSWERED_RELAY_CONNECT,
     )
     .await;
     let b = Node::start_local(

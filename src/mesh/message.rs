@@ -3090,8 +3090,8 @@ impl MeshRuntime {
 
     /// The listing refresh for every listed peer, most recently seen first and
     /// `PATH_REFRESH_MAX` at a time, so bulletins and card fetches, which skip a peer with
-    /// no path, reach the peers filed before this run; whether rnsd's path table was read
-    /// and answered every pass that asked it.
+    /// no path, reach the peers filed before this run; whether every pass that needed
+    /// rnsd's path table got its answer.
     pub(crate) async fn warm_held_paths(&self) -> bool {
         let mut records = self.listed_peers();
         records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
@@ -3146,7 +3146,8 @@ pub(crate) enum PathTableRead {
 }
 
 /// Whether a held path warm-up is running and whether one has warmed the paths, so
-/// warm-ups never stack and the join warm-up runs until a pass gets rnsd's answer.
+/// warm-ups never stack and the join warm-up runs until a pass needed no answer it did
+/// not get.
 #[derive(Default)]
 pub(crate) struct HeldPathWarmUp {
     warmed: AtomicBool,
@@ -3181,7 +3182,8 @@ impl HeldPathWarmUp {
 pub(crate) struct WarmUpPass(Arc<HeldPathWarmUp>);
 
 impl WarmUpPass {
-    /// Ends the pass; `warmed` when rnsd answered it, so the join warm-up is not run again.
+    /// Ends the pass; `warmed` when no read it needed went unanswered, so the join warm-up
+    /// is not run again.
     pub(crate) fn finish(self, warmed: bool) {
         if warmed {
             self.0.warmed.store(true, Ordering::Release);
@@ -3235,8 +3237,11 @@ impl HeldPathSource for Routes<'_> {
 /// gap, spending up to `PATH_REFRESH_WAIT` in all. The scan for missing paths stops at
 /// the cap. Nothing is read from rnsd for paths held already or asked within the gap,
 /// and nothing at all unless rnsd is known and is this node's only way into the network:
-/// a path request elsewhere would go out over a LAN or a public relay. A claim whose
-/// request is never sent, or whose read is not answered, is given back.
+/// a path request elsewhere would go out over a LAN or a public relay. A missing path
+/// another pass is still asking for is waited on within the same deadline, not asked
+/// again. A claim whose request is never sent, or whose read is not answered, is given
+/// back, also when the pass is dropped; a claim for a path rnsd does not hold, or one
+/// asked for, is kept for the gap.
 async fn restore_held(
     source: &dyn HeldPathSource,
     book: &RouteBook,
@@ -3249,13 +3254,17 @@ async fn restore_held(
     let deadline = started + PATH_REFRESH_WAIT;
     let now = std::time::Instant::now();
     let mut any_missing = false;
-    let mut claimed = Vec::new();
+    let mut claims = RefreshClaims {
+        book,
+        unsent: Vec::new(),
+        sent: Vec::new(),
+    };
+    let mut watched = Vec::new();
     for candidate in candidates {
-        if claimed.len() == PATH_REFRESH_MAX {
+        if claims.unsent.len() == PATH_REFRESH_MAX {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            release_refreshes(book, &claimed);
             return PathTableRead::Unanswered;
         }
         let Some(hash) =
@@ -3267,44 +3276,66 @@ async fn restore_held(
             continue;
         }
         any_missing = true;
-        if book.claim_refresh(&hash.to_hex_string(), now) {
-            claimed.push(hash);
+        let destination = hash.to_hex_string();
+        if book.claim_refresh(&destination, now) {
+            claims.unsent.push(hash);
+        } else if book.refresh_in_flight(&destination) {
+            watched.push(hash);
         }
     }
-    if claimed.is_empty() {
-        return if any_missing {
-            PathTableRead::Unanswered
-        } else {
-            PathTableRead::NotNeeded
-        };
+    if claims.unsent.is_empty() {
+        if !any_missing {
+            return PathTableRead::NotNeeded;
+        }
+        await_paths(source, watched, deadline).await;
+        return PathTableRead::Unanswered;
     }
-    let Ok(Some(held)) = tokio::time::timeout_at(deadline, source.rnsd_holds(&claimed)).await
+    let Ok(Some(held)) = tokio::time::timeout_at(deadline, source.rnsd_holds(&claims.unsent)).await
     else {
-        release_refreshes(book, &claimed);
         debug!(
             "Mesh got no answer from rnsd's path table for {} listed path(s)",
-            claimed.len()
+            claims.unsent.len()
         );
         return PathTableRead::Unanswered;
     };
-    let mut pending: Vec<AddressHash> = claimed
-        .into_iter()
-        .filter(|hash| held.contains(hash))
-        .collect();
-    if pending.is_empty() {
-        return PathTableRead::Answered;
-    }
-    let mut asked = 0;
+    claims.unsent.retain(|hash| {
+        let wanted = held.contains(hash);
+        if !wanted {
+            book.settle_refresh(&hash.to_hex_string());
+        }
+        wanted
+    });
     // One at a time: each request holds the transport's interface lock while it sends.
-    for hash in &pending {
+    while let Some(&hash) = claims.unsent.first() {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        source.request_path(hash).await;
-        asked += 1;
+        source.request_path(&hash).await;
+        claims.unsent.remove(0);
+        claims.sent.push(hash);
     }
-    release_refreshes(book, &pending[asked..]);
-    pending.truncate(asked);
+    let asked = claims.sent.len();
+    if asked == 0 && watched.is_empty() {
+        return PathTableRead::Answered;
+    }
+    let waited_on = watched.len();
+    watched.extend_from_slice(&claims.sent);
+    let restored = await_paths(source, watched, deadline).await;
+    debug!(
+        "Mesh asked rnsd for {asked} path(s) it holds and waited on {waited_on} asked \
+         already: {restored} came back in {} ms",
+        started.elapsed().as_millis()
+    );
+    PathTableRead::Answered
+}
+
+/// Polls for each path in `pending` until it arrives or `deadline` passes; how many
+/// arrived.
+async fn await_paths(
+    source: &dyn HeldPathSource,
+    mut pending: Vec<AddressHash>,
+    deadline: tokio::time::Instant,
+) -> usize {
     let mut restored = 0;
     while !pending.is_empty() {
         let mut unanswered = Vec::new();
@@ -3322,32 +3353,40 @@ async fn restore_held(
         }
         tokio::time::sleep_until((at + PATH_REFRESH_POLL).min(deadline)).await;
     }
-    debug!(
-        "Mesh asked rnsd for {asked} path(s) it holds: {restored} came back in {} ms",
-        started.elapsed().as_millis()
-    );
-    PathTableRead::Answered
+    restored
 }
 
-fn release_refreshes(book: &RouteBook, hashes: &[AddressHash]) {
-    for hash in hashes {
-        book.release_refresh(&hash.to_hex_string());
+/// The refresh claims one `restore_held` pass holds. Dropping it, finished or
+/// cancelled, gives back each claim whose request was not sent and ends the wait on the
+/// rest.
+struct RefreshClaims<'a> {
+    book: &'a RouteBook,
+    unsent: Vec<AddressHash>,
+    sent: Vec<AddressHash>,
+}
+
+impl Drop for RefreshClaims<'_> {
+    fn drop(&mut self) {
+        for hash in &self.unsent {
+            self.book.release_refresh(&hash.to_hex_string());
+        }
+        for hash in &self.sent {
+            self.book.settle_refresh(&hash.to_hex_string());
+        }
     }
 }
 
 /// `restore_held` over every one of `candidates`, `PATH_REFRESH_MAX` at a time; whether
-/// some pass read rnsd's path table and none went unanswered, so a warm-up that had
-/// nothing to ask is run again later.
+/// no pass went unanswered. A warm-up that found every path held here already, or had
+/// no candidates, has warmed them too.
 async fn warm_held(source: &dyn HeldPathSource, book: &RouteBook, candidates: &[String]) -> bool {
-    let (mut answered, mut unanswered) = (false, false);
+    let mut warmed = true;
     for chunk in candidates.chunks(PATH_REFRESH_MAX) {
-        match restore_held(source, book, chunk).await {
-            PathTableRead::Answered => answered = true,
-            PathTableRead::NotNeeded => {}
-            PathTableRead::Unanswered => unanswered = true,
+        if restore_held(source, book, chunk).await == PathTableRead::Unanswered {
+            warmed = false;
         }
     }
-    answered && !unanswered
+    warmed
 }
 
 #[cfg(test)]
@@ -3555,8 +3594,9 @@ mod held_path_tests {
     }
 
     /// A warm-up asks for every listed path, `PATH_REFRESH_MAX` at a time with one path
-    /// table read each, and is warmed only when a read was answered and none went
-    /// unanswered: a warm-up that read nothing is not.
+    /// table read each, and is warmed unless a read it needed went unanswered: one that
+    /// found every path held here already, or had nothing to warm, is warmed without
+    /// reading.
     #[tokio::test(start_paused = true)]
     async fn a_warm_up_asks_every_candidate_a_batch_at_a_time() {
         let count = PATH_REFRESH_MAX + 8;
@@ -3578,13 +3618,67 @@ mod held_path_tests {
             ..FakeSource::default()
         };
         assert!(!warm_held(&unread, &RouteBook::default(), &[hex(1)]).await);
-        assert!(!warm_held(&unread, &RouteBook::default(), &[]).await);
+        assert!(warm_held(&unread, &RouteBook::default(), &[]).await);
+        assert_eq!(*unread.reads.lock(), 1);
         let all_here = FakeSource {
             local: Mutex::new(HashSet::from([hash(1)])),
             ..FakeSource::default()
         };
-        assert!(!warm_held(&all_here, &RouteBook::default(), &[hex(1)]).await);
+        assert!(warm_held(&all_here, &RouteBook::default(), &[hex(1)]).await);
         assert_eq!(*all_here.reads.lock(), 0);
+    }
+
+    /// A listing whose missing path another pass is asking for sends no request of its
+    /// own but waits, within its own deadline, for the path that pass brings back.
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_waits_on_a_path_another_pass_is_asking_for() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            answer_after: Some(10),
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        let candidates = [hex(1)];
+        let first = restore_held(&source, &book, &candidates);
+        let concurrent = async {
+            while !source.polls.lock().contains_key(&hash(1)) {
+                tokio::time::sleep(PATH_REFRESH_POLL / 5).await;
+            }
+            let started = tokio::time::Instant::now();
+            let read = restore_held(&source, &book, &candidates).await;
+            let took = started.elapsed();
+            assert!(
+                source.local.lock().contains(&hash(1)),
+                "returned before the path came back, after {took:?}"
+            );
+            assert!(took < PATH_REFRESH_WAIT, "waited {took:?}");
+            read
+        };
+        let (first, concurrent) = tokio::join!(first, concurrent);
+        assert_eq!(first, PathTableRead::Answered);
+        assert_eq!(concurrent, PathTableRead::Unanswered);
+        assert_eq!(*source.requested.lock(), [hash(1)], "asked once");
+        assert_eq!(*source.reads.lock(), 1);
+        assert!(!book.refresh_in_flight(&hex(1)));
+    }
+
+    /// A pass dropped while it reads rnsd's table gives its claims back, so the next
+    /// listing asks again inside the gap.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_pass_gives_back_the_claims_it_never_sent() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            read_delay: PATH_REFRESH_WAIT / 2,
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        let cut = tokio::time::timeout(
+            PATH_REFRESH_WAIT / 4,
+            restore_held(&source, &book, &[hex(1)]),
+        )
+        .await;
+        assert!(cut.is_err(), "the pass was still reading");
+        assert!(book.claim_refresh(&hex(1), std::time::Instant::now()));
     }
 
     /// Slow path lookups and slow requests come out of the same wait as the read: the
