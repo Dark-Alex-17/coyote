@@ -4508,16 +4508,15 @@ mod tests {
         assert_eq!(filed.record.question, "can you review the branch?");
         assert_eq!(filed.reply, None);
 
-        open_correlation_in(&slot, "m-earlier", "t-1", CorrelationKind::Message);
-        let threaded = outbound_from_args(
+        let in_thread = outbound_from_args(
             PeerKind::Message,
             "  and then\nthe tests?  ",
             &json!({"thread": "t-1"}),
         )
         .unwrap();
-        slot.open_message_correlation(&destination, &identity, &threaded, now);
-        let filed = slot.correlations().get(&threaded.id).unwrap();
-        assert_eq!(filed.record, expected(&threaded, "t-1"));
+        slot.open_message_correlation(&destination, &identity, &in_thread, now);
+        let filed = slot.correlations().get(&in_thread.id).unwrap();
+        assert_eq!(filed.record, expected(&in_thread, "t-1"));
         assert_eq!(filed.record.question, "and then the tests?");
         assert_eq!(filed.reply, None);
     }

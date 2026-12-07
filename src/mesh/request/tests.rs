@@ -10505,9 +10505,9 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node A asks node B a question and files it; B answers the way the send tool builds
-    /// an answer, a message with the question's id as `in_reply_to`, so the slot answers
-    /// the correlation, wakes the waiter and hands the answer over once.
+    /// Node A asks node B a question and files it; B answers with the reply the send tool
+    /// would build, the question's id as `in_reply_to` and no thread of its own, so the
+    /// slot answers the correlation, wakes the waiter and hands the answer over once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ask_is_answered_by_a_reply_that_resolves_the_correlation() {
         let pair = NodePair::start_with("request-peer-ask-reply", |_| {}, trusting_b).await;
@@ -10579,8 +10579,10 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node A asks in thread `t-1`; node B answers through the send tool without naming
-    /// a thread and knows nothing of the ask beyond its id, so the wire carries none.
+    /// Node A asks in thread `t-1`; node B answers with the reply the send tool would
+    /// build, the question's id as `in_reply_to` and no thread of its own. B knows
+    /// nothing of the ask beyond its id, so `inherit_reply_thread` finds no thread and
+    /// the wire carries none.
     /// A files the answer under `t-1` from its own correlation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reply_naming_no_thread_lands_in_the_thread_the_ask_was_sent_in() {

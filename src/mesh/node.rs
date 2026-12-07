@@ -8856,16 +8856,12 @@ mod tests {
     use crate::mesh::peers::PEER_TTL;
     #[cfg(unix)]
     use crate::mesh::peers::{PEER_TABLE_VERSION, PeerTableFile};
-    use crate::mesh::pending::{
-        DEFAULT_COLLECT_TIMEOUT, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-        PENDING_RECORD_VERSION, PendingState,
-    };
+    use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
     use crate::mesh::propagation_fetch::InboundMessage;
     use crate::mesh::request::{
         AdmittedRequest, DEFAULT_LINK_TIMEOUT, Deadline, Handler, NAME_HASH_LEN, PathHash, Reply,
         RequestId,
     };
-    use crate::mesh::rfc3339_utc;
     #[cfg(unix)]
     use crate::mesh::test_support::{
         PeerStub, StartedRuntime, TestNodeHandle, TransportRelay, closed_port, held_port,
