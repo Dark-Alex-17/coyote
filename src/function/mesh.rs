@@ -131,8 +131,10 @@ pub fn mesh_function_declarations() -> Vec<FunctionDeclaration> {
                  `user`, `session`, display name, trust standing (`trusted`, `known`, `untrusted`, `blocked (session)`, \
                  `blocked (user)`), protocol compatibility \
                  (`compatible`, or `incompatible` with a `compatibility_note`), when each was last seen and \
-                 whether it is `reachable` right now (`false` when no path to it is known, its last link \
-                 failed, it said it was leaving the mesh, or it is a session of yours that has ended). A row \
+                 whether it is `reachable` right now, meaning a route to it is known, not that it is live \
+                 (`false` when no path to it is known, its last link \
+                 failed, it said it was leaving the mesh, or it is a session of yours that has ended; a path \
+                 the local rnsd already holds is asked for first, up to 2 s in all). A row \
                  with `left_secs_ago` is a session that said it was leaving the mesh that many seconds \
                  ago and has not announced since. A row whose `user` is `you` is one of your own sessions \
                  on this computer, its `session` the name it runs under; with `session_gone: true` that \
@@ -565,6 +567,21 @@ fn with_prose_hints(mut value: Value, prefix: CommandPrefix) -> Value {
         *text = rendered;
     }
     value
+}
+
+/// `handle_mesh_tool` for `mesh__peers` from a top-level REPL context on `app`, so the
+/// mesh module's interop tests can call the tool as the model does without naming the
+/// request context.
+#[cfg(test)]
+pub(crate) async fn peers_tool_for_app(
+    app: &std::sync::Arc<crate::config::AppState>,
+    args: &Value,
+) -> Result<Value> {
+    let mut ctx = RequestContext::new(
+        std::sync::Arc::clone(app),
+        crate::config::WorkingMode::Repl,
+    );
+    handle_mesh_tool(&mut ctx, "mesh__peers", args).await
 }
 
 #[cfg(test)]
@@ -1068,7 +1085,6 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
         .get("with_status")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let now = SystemTime::now();
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
 
@@ -1077,6 +1093,8 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
     let trust = runtime.trust();
     let sessions = runtime.registered_sessions();
     let naming = Naming::of_runtime(runtime);
+    runtime.refresh_listed_paths(&records, &sessions).await;
+    let now = SystemTime::now();
     for (index, peer) in records.iter().enumerate() {
         let grant = trust.authorize(&peer.identity_hash, &peer.destination_hash);
         let standing = trust.identity_standing(&peer.identity_hash);
@@ -8193,6 +8211,56 @@ mod tests {
                 "{warned}"
             );
             assert_eq!(warned["trust"], "untrusted", "{warned}");
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// `mesh__peers` asks rnsd for the path it holds to a filed peer this node has lost
+        /// before it builds the rows, so the row reads reachable, and the peer's last
+        /// sighting stays where it was.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_restores_a_path_rnsd_holds_before_building_rows() {
+            use crate::mesh::message::held_path_fake::FakeSource;
+            use crate::mesh::test_support::derived_sighting;
+            use rns_transport::hash::AddressHash;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-held-path");
+            let started = started_runtime("mesh-tool-peers-held-path").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let sighting = derived_sighting("mesh-tool-peers-held-path-peer", None);
+            let destination = sighting.destination_hash.clone();
+            let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+            started.runtime.peers().observe(sighting, SystemTime::now());
+            let last_seen = started.runtime.peers().get(&destination).unwrap().last_seen;
+            let source = std::sync::Arc::new(FakeSource {
+                held: std::collections::HashSet::from([hash]),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(source.clone());
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+
+            let rows = result["peers"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row["destination"] == destination.as_str())
+                .unwrap_or_else(|| panic!("{destination} missing from {result}"));
+            assert_eq!(row["reachable"], true, "{row}");
+            assert_eq!(*source.requested.lock(), [hash]);
+            assert_eq!(
+                started.runtime.peers().get(&destination).unwrap().last_seen,
+                last_seen
+            );
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             started.relay_handle.abort();

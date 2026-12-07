@@ -6215,9 +6215,27 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 /// and Platform pages tell the restart story as a path request, the Configuration page's
 /// Timers section names the wait and the sweep that skips it, the three REPL verbs' pages
 /// quote the line `route_request_line` prints before the wait, and no mesh page still
-/// says a route is learned only from an announce heard after this node started.
+/// says a route is learned only from an announce heard after this node started. The
+/// listing refresh is told with the numbers the code holds (`PATH_REFRESH_WAIT`,
+/// `PATH_REFRESH_MAX`, `PATH_REFRESH_GAP`) by the `mesh__peers` declaration (checked on
+/// every run), the people list entry, the Timers section and Mesh.md's `mesh__peers` row,
+/// the Relay gotchas tell the background warm-up, and no page still says a listing
+/// only reads the paths held.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
+    let refresh_wait = const_secs("src/mesh/message.rs", "PATH_REFRESH_WAIT");
+    let refresh_max = const_u64("src/mesh/message.rs", "PATH_REFRESH_MAX");
+    let refresh_gap = const_secs("src/mesh/routes.rs", "PATH_REFRESH_GAP");
+    let declarations = fn_body("src/function/mesh.rs", "mesh_function_declarations");
+    // A trailing backslash drops the newline and the next line's indent, so swapping the
+    // continuation for a newline and flattening reproduces the compiled string.
+    let declared = format!(
+        "a path the local rnsd already holds is asked for first, up to {refresh_wait} s in all"
+    );
+    assert!(
+        flat(&declarations.replace("\\\n", "\n")).contains(&declared),
+        "the mesh__peers declaration does not say {declared:?}"
+    );
     let Some(wiki) = wiki_dir() else { return };
     let timeout = const_secs("src/mesh/announce.rs", "PATH_REQUEST_TIMEOUT");
     let cause_template = string_literals(&fn_body("src/mesh/message.rs", "unreachable_cause"))
@@ -6337,6 +6355,25 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             "the mesh__peers description and Mesh.md's mesh__peers row do not both name {needle}"
         );
     }
+    let peers_row = format!(
+        "a path this host's rnsd already holds is asked for before the rows are read, up to {refresh_wait} s in all"
+    );
+    assert!(
+        flat(&mesh_page).contains(&peers_row),
+        "Mesh.md's mesh__peers row does not say {peers_row:?}"
+    );
+    let listing = format!(
+        "the listing first asks rnsd for the paths rnsd already holds and your session lost, up to {refresh_max} per listing and waiting up to {refresh_wait} s in all, and asks for the same path at most once every {refresh_gap} s"
+    );
+    assert!(
+        flat(&section(
+            "Mesh-Commands.md",
+            &commands,
+            "### `.mesh people list`"
+        ))
+        .contains(&listing),
+        "Mesh-Commands.md's `.mesh people list` entry does not say {listing:?}"
+    );
     assert!(
         status.contains(&format!("waits up to {timeout} s for the answer")),
         "Mesh-Commands.md's `.mesh status` entry does not say how long the path request waits"
@@ -6375,7 +6412,9 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         "a request to one peer (`.mesh people status`, `.mesh messaging send`, a `mesh__ask`) from a restarted node reaches a peer it already knew at once, without waiting for a heartbeat".to_string(),
         "A bulletin (`.mesh messaging broadcast`) still goes only to peers the transport already has a route to".to_string(),
         "The answer to a path request is not a sighting: `last seen` does not move, and `mesh.peer.discovered` does not fire".to_string(),
-        format!("reports such a peer unreachable at once rather than waiting {timeout} s for each"),
+        format!("ask this host's rnsd only for the paths it already holds, waiting up to {refresh_wait} s in total"),
+        format!("reports a peer rnsd holds no path to unreachable at once rather than waiting {timeout} s for each"),
+        "it asks rnsd at join, and again when an rnsd interface comes back up, for the paths rnsd already holds to the peers in the table, in the background".to_string(),
     ] {
         assert!(
             gotchas.contains(&needle),
@@ -6428,6 +6467,13 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         timers.contains(&format!("waits up to {timeout} s for the network to answer a path request; that wait is fixed, and the status sweep skips it")),
         "Mesh-Configuration.md's Timers section does not name the path-request wait and the sweep that skips it"
     );
+    let refresh = format!(
+        "asks this host's rnsd only for the paths it already holds, up to {refresh_max} per listing, waiting up to {refresh_wait} s in total for all of them, and asks the same path again at most once every {refresh_gap} s"
+    );
+    assert!(
+        timers.contains(&refresh),
+        "Mesh-Configuration.md's Timers section does not say {refresh:?}"
+    );
 
     for page in mesh_pages(&wiki) {
         let text = flat(&read(&page));
@@ -6439,6 +6485,8 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             "cannot be reached yet",
             "never requests a path",
             "needs W1's next heartbeat",
+            "such a peer unreachable at once",
+            "only reads the paths the transport already holds",
         ] {
             assert!(!text.contains(retired), "{name} still says {retired:?}");
         }

@@ -4,19 +4,23 @@ The interop half of the mesh conformance suite (`src/mesh/conformance/interop.rs
 test spawns the pinned Python Reticulum/LXMF reference as a subprocess, joins this crate's
 node to it as a TCP client (the production `rnsd` relay topology) and proves the two agree
 on the wire: announce filing, request replies, message delivery and store-and-forward
-through a real LXMF propagation node. Five cases spawn the pinned `rnsd` itself instead.
-Three attach this crate's nodes to it as `local` shared-instance clients: a knock lands
+through a real LXMF propagation node. Nine cases spawn the pinned `rnsd` itself instead.
+Seven attach this crate's nodes to it as `local` shared-instance clients: a knock lands
 through it and both rows follow it down when it is killed and back when it is restarted;
-two sessions of one user started together are both heard by a third user at once; and a
-link to the first of two sessions of one user still reaches it after the second attached.
-The fourth runs it as a transport relay with a TCP server interface that two sessions of
-one user and a third user dial with a `private` entry, and a link to either session
-reaches that session. The fifth runs it with an AutoInterface on a discovery group of its
-own: a node attached to it reads 0 LAN hosts over rnsd's RPC listener, and a wrong
-`rpc_key` leaves the count unknown, told once at debug, rather than warning. The
-vectors half, which needs nothing but Rust, lives next to it in the `*_vectors.rs` modules
-of that directory (and, for the REPL's attachment rules, in
-`src/repl/mesh_share_vectors.rs`).
+two sessions of one user started together are both heard by a third user at once; a
+link to the first of two sessions of one user still reaches it after the second attached;
+a listing (`mesh__peers`, with and without status cards, and `.mesh people list`) gets
+back a lost path rnsd still holds without moving the peer's last sighting; a second
+listing inside the refresh gap does not ask rnsd again; a node started again gets back
+the paths rnsd holds without any listing; and a node with a second interface that
+bypasses rnsd never asks it. The eighth runs it as a transport relay with a TCP server
+interface that two sessions of one user and a third user dial with a `private` entry,
+and a link to either session reaches that session. The ninth runs it with an
+AutoInterface on a discovery group of its own: a node attached to it reads 0 LAN hosts
+over rnsd's RPC listener, and a wrong `rpc_key` leaves the count unknown, told once at
+debug, rather than warning. The vectors half, which needs nothing but Rust, lives next to
+it in the `*_vectors.rs` modules of that directory (and, for the REPL's attachment rules,
+in `src/repl/mesh_share_vectors.rs`).
 
 ## Pins
 
@@ -35,12 +39,14 @@ Linux run of row 1 are covered by the `Mesh Interop` CI job), with the Rust side
 
 | Invocation | Result |
 |---|---|
-| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 81 passed, 0 ignored |
+| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 85 passed, 0 ignored |
 | `cargo test --all mesh::fuzz` | 21 passed |
 | `cargo test --all --no-fail-fast` | 9293 passed, 0 failed, 21 ignored in the unit binary; 718 passed, 0 failed, 1 ignored across the integration and doc binaries |
 
 Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
 `Mesh Interop` job; none of those runs is part of this record.
+Row 1 was taken again on 2026-12-06, on the same host and pins, once the held path cases
+had joined the suite; rows 2 and 3 are from 2026-11-24.
 Re-run the three commands and refresh this table whenever either side's pin moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip

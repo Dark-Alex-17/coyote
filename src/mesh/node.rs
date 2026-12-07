@@ -43,12 +43,14 @@ use crate::mesh::lan_count::{
 use crate::mesh::limits::{FoldNotice, PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
 use crate::mesh::lock::InstanceLock;
 use crate::mesh::message::{
-    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, INBOX_FULL_TEXT_POINTER, ModelNotes,
-    OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part, PartLimits,
-    PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting, PeerSurface,
-    PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError, SendOutcome,
-    collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
+    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, HeldPathWarmUp, INBOX_FULL_TEXT_POINTER,
+    ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part,
+    PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting,
+    PeerSurface, PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError,
+    SendOutcome, collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
 };
+#[cfg(test)]
+use crate::mesh::message::HeldPathSource;
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
     AnnounceStamp, FarewellTime, LeftMark, PEER_STALE_AFTER, PEER_TABLE_MAX_ENTRIES, PEER_TTL,
@@ -856,6 +858,9 @@ pub(crate) struct MeshRuntime {
     return_home_asked: parking_lot::Mutex<HashSet<String>>,
     /// When the return-home transition began, so sightings a read apart share it.
     return_home_began: parking_lot::Mutex<Option<std::time::Instant>>,
+    held_path_warm_up: Arc<HeldPathWarmUp>,
+    #[cfg(test)]
+    held_path_source: parking_lot::Mutex<Option<Arc<dyn HeldPathSource>>>,
     destination: Mutex<DestinationState>,
     /// Held shared for the node's lifetime so no process rotates the key it announces
     /// under; `None` once `shutdown` has released it. Outside `DestinationState` because a
@@ -1183,6 +1188,9 @@ impl MeshRuntime {
             route_book: RouteBook::default(),
             return_home_asked: parking_lot::Mutex::new(HashSet::new()),
             return_home_began: parking_lot::Mutex::new(None),
+            held_path_warm_up: Arc::default(),
+            #[cfg(test)]
+            held_path_source: parking_lot::Mutex::new(None),
             destination: Mutex::new(DestinationState {
                 dest,
                 hash,
@@ -1958,6 +1966,49 @@ impl MeshRuntime {
                     .await;
             }
         });
+        if !change.reconnected.is_empty() {
+            self.warm_held_paths_in_background(false);
+        }
+    }
+
+    /// Whether held path refreshes ask rnsd at all: it is known, and every interface of
+    /// this node reaches the network through it.
+    fn asks_rnsd_for_held_paths(&self) -> bool {
+        #[cfg(test)]
+        if let Some(source) = self.held_path_source() {
+            return source.rnsd_known() && source.own_via_rnsd();
+        }
+        self.own_paths_via_rnsd && self.rnsd_known().is_some()
+    }
+
+    /// Starts a warm-up pass (`warm_held_paths`) on its own task unless one is running,
+    /// and for the join warm-up (`once`) unless one already got rnsd's answer, so the join
+    /// warm-up is tried again at each upstream poll until it does. Nothing starts before
+    /// rnsd is known or on a node that reaches the network other than through it. Whether
+    /// a pass started.
+    fn warm_held_paths_in_background(self: &Arc<Self>, once: bool) -> bool {
+        if !self.asks_rnsd_for_held_paths() {
+            return false;
+        }
+        let Some(pass) = self.held_path_warm_up.claim(once) else {
+            return false;
+        };
+        self.spawn_route_work(
+            |runtime| async move { pass.finish(runtime.warm_held_paths().await) },
+        );
+        true
+    }
+
+    /// Replaces where held path refreshes read and ask for paths, and what `path_known`
+    /// reads, so a test can play rnsd without one.
+    #[cfg(test)]
+    pub(crate) fn set_held_path_source(&self, source: Arc<dyn HeldPathSource>) {
+        *self.held_path_source.lock() = Some(source);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_path_source(&self) -> Option<Arc<dyn HeldPathSource>> {
+        self.held_path_source.lock().clone()
     }
 
     /// After rnsd's interfaces `down` went down: what each offered is remembered, so return
@@ -4852,6 +4903,7 @@ async fn watch_interfaces(
                         runtime.interface_transitions(),
                     ) => change,
                 };
+                runtime.warm_held_paths_in_background(true);
                 // The paths over what changed are marked, and return home asks, at each
                 // sighting, whether or not the greeting waits for the transition to settle.
                 if !change.network_changed.is_empty() {
@@ -6104,7 +6156,9 @@ impl MeshSlot {
                 };
                 tokio::select! {
                     () = cancel.cancelled() => {}
-                    () = runtime.read_rnsd_once() => {}
+                    () = runtime.read_rnsd_once() => {
+                        runtime.warm_held_paths_in_background(true);
+                    }
                 }
             }));
         }
@@ -20693,6 +20747,8 @@ mod tests {
     /// network: once per transition, under the hourly cap, never moving the floor.
     mod upstream_greeting_tests {
         use super::*;
+        use crate::mesh::message::held_path_fake::FakeSource;
+        use crate::mesh::test_support::derived_sighting;
 
         const RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
 
@@ -20750,6 +20806,103 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// A filed peer whose path the runtime lacks and a stand-in rnsd that holds it,
+        /// answers the path request at once and is read `unreadable` or not.
+        fn rnsd_holding_a_filed_peer(
+            runtime: &MeshRuntime,
+            aspect: &str,
+            unreadable: bool,
+        ) -> (AddressHash, Arc<FakeSource>) {
+            let sighting = derived_sighting(aspect, None);
+            let hash = AddressHash::new_from_hex_string(&sighting.destination_hash).unwrap();
+            runtime.peers().observe(sighting, SystemTime::now());
+            let source = Arc::new(FakeSource {
+                held: HashSet::from([hash]),
+                answer_after: Some(0),
+                unreadable,
+                ..FakeSource::default()
+            });
+            runtime.set_held_path_source(source.clone());
+            (hash, source)
+        }
+
+        /// An upstream change that reconnected an interface starts a held path warm-up on
+        /// its own task, which asks rnsd for the filed peer's path, and one that only moved
+        /// the network starts none: the claim is taken before the task is spawned, so no
+        /// pass running and no read made right after the call means none started.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_upstream_reconnect_starts_a_held_path_warm_up() {
+            let started = started_runtime("node-upstream-warm-up").await;
+            let runtime = &started.runtime;
+            let (hash, source) =
+                rnsd_holding_a_filed_peer(runtime, "node-upstream-warm-up-peer", false);
+
+            let network_only = UpstreamChange {
+                reconnected: Vec::new(),
+                network_changed: vec!["en0".to_string()],
+            };
+            runtime.after_upstream_change(&network_only, false);
+            assert!(!runtime.held_path_warm_up.running(), "no warm-up started");
+            assert_eq!(*source.reads.lock(), 0, "no warm-up read rnsd");
+
+            runtime.after_upstream_change(&reconnected(), false);
+            wait_until("the reconnect warm-up to be answered", || {
+                runtime.held_path_warm_up.warmed()
+            })
+            .await;
+            assert_eq!(*source.requested.lock(), [hash]);
+            assert!(runtime.path_known(&hash.to_hex_string()).await);
+            runtime.shutdown().await.unwrap();
+        }
+
+        /// The join warm-up, which the first rnsd read and each upstream poll start, runs
+        /// once rnsd is known, on its own task so the caller goes on at once. A pass that
+        /// read nothing leaves it to run again at the next call, and once a pass got rnsd's
+        /// answer the next call starts nothing.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_join_warm_up_runs_until_rnsd_answers_and_then_not_again() {
+            let started = started_runtime("node-join-warm-up").await;
+            let runtime = &started.runtime;
+            assert!(
+                !runtime.warm_held_paths_in_background(true),
+                "nothing starts while rnsd is unknown"
+            );
+
+            let (hash, unread) = rnsd_holding_a_filed_peer(runtime, "node-join-warm-up-peer", true);
+            assert!(runtime.warm_held_paths_in_background(true));
+            wait_until("the unanswered pass to end", || {
+                !runtime.held_path_warm_up.running()
+            })
+            .await;
+            assert_eq!(*unread.reads.lock(), 1);
+            assert!(!runtime.held_path_warm_up.warmed());
+
+            let answering = Arc::new(FakeSource {
+                held: HashSet::from([hash]),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            runtime.set_held_path_source(answering.clone());
+            assert!(
+                runtime.warm_held_paths_in_background(true),
+                "an unanswered pass is retried"
+            );
+            wait_until("the retried pass to be answered", || {
+                runtime.held_path_warm_up.warmed()
+            })
+            .await;
+            assert_eq!(*answering.requested.lock(), [hash]);
+
+            assert!(
+                !runtime.warm_held_paths_in_background(true),
+                "the join warm-up ran"
+            );
+            assert_eq!(*answering.reads.lock(), 1);
+            runtime.shutdown().await.unwrap();
         }
 
         /// Five transitions in an hour: the first four are greeted with an announce each

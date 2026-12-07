@@ -710,11 +710,12 @@ async fn stop_node(ctx: &mut RequestContext) -> Result<()> {
 
 async fn peers(ctx: &RequestContext) -> Result<()> {
     let runtime = live(ctx)?;
-    let now = SystemTime::now();
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
     let sessions = runtime.registered_sessions();
     let namer = runtime.namer();
+    runtime.refresh_listed_paths(&records, &sessions).await;
+    let now = SystemTime::now();
     let mut facts = Vec::with_capacity(records.len());
     for peer in &records {
         let is_you = same_hash(&peer.identity_hash, runtime.fingerprint());
@@ -11039,6 +11040,37 @@ pub(crate) mod capture {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((stream, text.to_string()));
+    }
+
+    /// Runs `.mesh <line>` in a REPL context on `app` and returns what it printed, one
+    /// line per print, for callers outside the REPL that have no context of their own.
+    pub async fn run_line(app: &std::sync::Arc<crate::config::AppState>, line: &str) -> String {
+        assert!(
+            ACTIVE.load(Ordering::SeqCst),
+            "run_line reads what capture recorded; install it first"
+        );
+        let mut ctx = crate::config::RequestContext::new(
+            std::sync::Arc::clone(app),
+            crate::config::WorkingMode::Repl,
+        );
+        let before = LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        Box::pin(super::run(
+            &mut ctx,
+            crate::utils::create_abort_signal(),
+            Some(line),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!(".mesh {line} failed: {err}"));
+        LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[before..]
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -24297,6 +24329,46 @@ mod tests {
 
             mod peers_listing_tests {
                 use super::*;
+
+                /// `.mesh people list` asks rnsd for the path it holds to a filed peer this
+                /// node has lost before it builds the rows, so the row has a route.
+                #[test]
+                #[serial]
+                fn the_people_list_restores_a_path_rnsd_holds_before_building_rows() {
+                    use crate::mesh::message::held_path_fake::FakeSource;
+                    use crate::mesh::test_support::derived_sighting;
+                    use rns_transport::hash::AddressHash;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-held-path");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-peers-held-path").await;
+                        let mut ctx = ctx_with(MeshConfig::default(), true);
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let sighting = derived_sighting("repl-mesh-peers-held-path-peer", None);
+                        let destination = sighting.destination_hash.clone();
+                        let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+                        started.runtime.peers().observe(sighting, SystemTime::now());
+                        let source = Arc::new(FakeSource {
+                            held: std::collections::HashSet::from([hash]),
+                            answer_after: Some(0),
+                            ..FakeSource::default()
+                        });
+                        started.runtime.set_held_path_source(source.clone());
+
+                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
+
+                        let row = out
+                            .lines()
+                            .find(|line| line.contains(short(&destination)))
+                            .unwrap_or_else(|| panic!("no row for {destination} in {out}"));
+                        assert!(!row.contains("no route"), "{row}");
+                        assert_eq!(*source.requested.lock(), [hash]);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
 
                 /// A node that heard nobody, holds no peer on disk and sits on no relay
                 /// Two configured propagation nodes are filed beside a nearer stranger's and
