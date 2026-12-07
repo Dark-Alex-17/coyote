@@ -405,7 +405,7 @@ fn both_retrospective_spawns_pass_the_advised_design_and_recorded_deviations() {
     );
     for anchor in [
         "\n   Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan \
-         has none>\n",
+         has none\n   or its body is nothing to advise -- <reason>>\n",
         "\n   Recorded deviations: <the deviated from advised design -- ... lines from the tasks' \
          design-decision log entries, verbatim; none when they have none>\"\n",
     ] {

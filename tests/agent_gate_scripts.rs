@@ -7325,19 +7325,21 @@ fn usage_probe_coder_design_trail_keeps_the_first_pass_ask_across_both_loops() {
 }
 
 /// The fault script's line grammar is "a trail line that, once trimmed and
-/// stripped of one list bullet and a `Design:` label, begins `ASK -- `". A
-/// CRLF ending is whitespace and is trimmed, so bulleted and label-less
-/// variants are carried; an ASK with no question text, a missing space after
-/// `--`, and the review skill's own `Design: DO/DEFER/DON'T` verdict shapes
-/// are not ASK lines and never reach `design_notes`; a non-string
-/// review_notes is stringified rather than crashing the fallback path.
+/// stripped of one `-` or `*` list bullet and a `Design:` label, begins
+/// `ASK -- ` or `deviated from advised design -- `". A CRLF ending is
+/// whitespace and is trimmed. Bulleted and label-less variants are carried.
+/// An ASK or deviation with nothing after its `--`, a missing space after
+/// `--`, a capitalised `Deviated`, a mid-sentence mention and the review
+/// skill's own `Design: DO/DEFER/DON'T` verdict shapes are not carried
+/// lines and never reach `design_notes`; a non-string review_notes is
+/// stringified rather than crashing the fallback path.
 #[test]
-fn usage_probe_coder_self_review_fault_lifts_only_trimmed_ask_lines() {
+fn usage_probe_coder_self_review_fault_lifts_only_normalized_carried_lines() {
     if tools_missing() {
         return;
     }
     let dir = fixture_dir("self-review-fault-grammar");
-    let trail = "\nSummary.\nDesign: ASK -- q1?\r\n- Design: ASK -- bulleted?\nASK -- label-less?\nDesign: ASK -- \nDesign: ASK --no-space?\nDesign: DO -- keep it\nDesign: DEFER -- later\nDesign: DON'T -- no\n\tDesign: ASK -- q2?\t\nDesign: ASK -- q1?";
+    let trail = "\nSummary.\nDesign: ASK -- q1?\r\n- Design: ASK -- bulleted?\n* Design: ASK -- starred?\nASK -- label-less?\nDesign: ASK -- \nDesign: ASK --no-space?\nDesign: DO -- keep it\nDesign: DEFER -- later\nDesign: DON'T -- no\n\tDesign: ASK -- q2?\t\nDesign: ASK -- q1?\nDesign: deviated from advised design --no-space -- why\nDesign: deviated from advised design -- \nDesign: Deviated from advised design -- what -- why\nThe coder deviated from advised design -- what -- why\n* deviated from advised design -- starred -- why";
     let mut state = project_state(&dir.0);
     state["design_trail"] = Value::String(trail.to_string());
     state["review_notes"] = Value::Number(7.into());
@@ -7345,7 +7347,7 @@ fn usage_probe_coder_self_review_fault_lifts_only_trimmed_ask_lines() {
     assert_eq!(str_field(&out, "_next"), "end_success", "{out}");
     assert_eq!(
         str_field(&out, "design_notes"),
-        "ASK -- q1?\nASK -- bulleted?\nASK -- label-less?\nASK -- q2?",
+        "ASK -- q1?\nASK -- bulleted?\nASK -- starred?\nASK -- label-less?\nASK -- q2?\ndeviated from advised design -- starred -- why",
         "CRLF and tab padding, a bullet and the label are stripped, duplicates fold to the first, everything else is left behind: {out}"
     );
     assert_eq!(

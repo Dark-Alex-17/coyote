@@ -366,12 +366,18 @@ fn orchestrators_carry_the_coder_design_disclosure() {
         &[
             "A non-empty `Design:` block in the \"Coder result\" below (the `Design:`",
             "line of the CODER_COMPLETE block and every continuation line under it:",
+            "the files it lives in, the call sites it touched, and each",
+            "`deviated from advised design -- <what> -- <reason>` line where the",
+            "code departed from the advised design it was given) is copied verbatim",
             "into Notes for next step, summarised in `step_summary`, and returned",
             "as `design_decisions` so the user sees the introduction at the",
             "`design_decisions` empty. A `Design:` block line beginning `ASK --`",
             "is an open question, not a decision: it goes into `step_summary`",
             "verbatim as its own `Design: ASK -- <question>` line for the approval",
             "gate and stays out of `design_decisions` until the user has answered it.",
+            "every new pattern and every `deviated from advised design -- <what> -- <reason>` \
+             line. An `ASK --` line stays out until the user has answered it. Empty when the \
+             block carries no pattern and no deviation line.\"",
             "  design_decisions: ''",
             "      required: [step_summary, design_decisions]",
             "      Downstream plan updates:\n      {{downstream_updates}}\n\n      Design decisions:\n      {{design_decisions}}\n",

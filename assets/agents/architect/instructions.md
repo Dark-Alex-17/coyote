@@ -190,7 +190,8 @@ Load and follow the `design-session` skill against the design doc. When running
 interactively, also load `grilling` and put the open design decisions to the user as
 frontier rounds (numbered questions, each with a recommended answer) instead of ad-hoc
 one-at-a-time questions. This produces
-`{{plans_dir}}/PLAN-<slug>.md` with Problem, Scope, Approach, Alternatives, Constraints/risks,
+`{{plans_dir}}/PLAN-<slug>.md` with Problem, Scope, Approach, Advised design, Alternatives,
+Constraints/risks,
 <!-- when:task_granularity!=micro -->
 Open questions, and a **Task breakdown** where **each task is sized to ~1 engineer-day** (decompose
 anything bigger NOW).
@@ -241,20 +242,20 @@ yourself.)
 Spawn `oracle` ONCE to draft the PLAN's `## Advised design` section (schema in
 `design-session`) from those findings: the module and boundary shape, the patterns to follow
 (the repo's own patterns first, each cited file:line), and any new pattern with its
-justification. Keep over-engineering out: the repo's existing
-patterns come first, no speculative abstractions (an abstraction with one user, a layer for a
-hypothetical future), and a new pattern must be justified by this change itself.
+justification.
 
 > `agent__spawn --agent oracle --prompt "Draft the ## Advised design section for the plan at
 > {{plans_dir}}/PLAN-<slug>.md from these explore findings against {{project_dir}}: <findings,
 > each with its file:line>. Cover the module and boundary shape, the patterns to follow (the
 > repo's own patterns first, each cited file:line) and any new pattern with the justification
-> this change gives for it. No speculative abstractions. Return the section as markdown."`
+> this change gives for it. No speculative abstractions
+> (an abstraction with one user, a layer for a hypothetical future). Return the section as markdown."`
 
-Write oracle's draft into the PLAN as its `## Advised design` section. One draft, not an open
-loop: the Phase C gates check the section like the rest of the plan. Every plan carries the
-section: for a small or docs-only plan its body may be `nothing to advise -- <reason>`, one
-line, and each task block then says the same.
+Write oracle's draft into the PLAN as its `## Advised design` section, replacing any text the
+design-session pass wrote there. One draft, not an open loop: the Phase C gates check the
+section like the rest of the plan. Every plan carries the section: for a small or docs-only
+plan its body may be `nothing to advise -- <reason>`, one line, and each task block then says
+the same.
 
 <!-- when:autonomy=full -->
 In `full` autonomy, if the design session surfaces open questions you cannot answer from the doc or
@@ -480,7 +481,8 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
    snippets explore found showing the patterns to follow>
    The index.md body's ## Advised design section is guidance for the coder, not a hard rule:
    pass it verbatim in your coder template's ## ADVISED DESIGN section; the coder follows it
-   unless the code forces a deviation and records the deviation with its reason.
+   unless the code forces a deviation and records the deviation with its reason. Omit this
+   sentence when the task has no such section.
 <!-- when:task_granularity=micro -->
    <paste the task's Context pack VERBATIM - it exists precisely to be pasted; the implementer
    must not need to follow a pointer to start>
@@ -884,7 +886,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    Diff: $base..HEAD
    What the work set out to do: <the plan's Problem/Approach, verbatim>
    Plans dir: {{plans_dir}} (bookkeeping, not code under review)
-   Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan has none>
+   Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan has none
+   or its body is nothing to advise -- <reason>>
    Recorded deviations: <the deviated from advised design -- ... lines from the tasks' design-decision log entries, verbatim; none when they have none>"
    --variables {"project_dir": "{{project_dir}}"}
    ```

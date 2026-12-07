@@ -213,10 +213,12 @@ nodes:
       the advised design proposes it: the advised design excuses nothing
       from disclosure. When the brief carries an advised design and the
       approach will depart from it, the `Design:` clause also names each
-      planned deviation as one line:
-      `deviated from advised design -- <what> -- <reason>`. Omit the clause
-      only when the approach introduces no pattern new to this repo and
-      departs from no advised design.
+      planned deviation inline, in the form
+      `deviated from advised design -- <what> -- <reason>`, with `; `
+      between entries, so `plan_summary` stays one line. The implementer
+      still re-states each deviation on its own line under its summary's
+      `Design:` heading. Omit the clause only when the approach introduces
+      no pattern new to this repo and departs from no advised design.
 
       Project directory: {{project_dir}}
     prompt: |
@@ -701,10 +703,14 @@ nodes:
       `Design: DO/DEFER/DON'T/n/a` verdict line goes in review_notes or
       your own note, never in design_notes. When there is nothing to
       disclose, `design_notes` is an empty string, never null.
-      Carry every `deviated from advised design -- ...` line from the
-      implementer's summaries into `design_notes` verbatim, one per line, and
-      add any deviation from the brief's advised design the diff shows that
-      the implementer did not declare, in the same form.
+      When the brief carries an `## ADVISED DESIGN` or `## Advised design`
+      block, carry every `deviated from advised design -- <what> -- <reason>`
+      text (what follows `Design: `) from the implementer's summaries into
+      `design_notes` verbatim, one line each, so the rendered line is exactly
+      `Design: deviated from advised design -- <what> -- <reason>`, and add
+      any deviation from that block the diff shows that the implementer did
+      not declare, in the same form; when it carries none, there are no
+      deviation lines.
 
       Do NOT flag:
         - Style preferences if the pattern matches existing code in the repo
@@ -733,7 +739,7 @@ nodes:
       ## What the implementation was supposed to do
       {{plan_summary}}
 
-      ## The orchestrator's request (judge deviations against its advised design)
+      ## The orchestrator's request
       {{initial_prompt}}
 
       ## Build result

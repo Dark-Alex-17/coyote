@@ -250,11 +250,11 @@ If any condition fails → do research/clarification only, then wait.
 
 ### Advised design (planning, before the first coder spawn)
 
-Before the first coder spawn of an implementation task, settle the design the coder is advised to
-follow. When the brief already carries an `## Advised design` block (an architect-driven task),
-use it as given and do not redraft it: pass it in the delegation template's `## ADVISED DESIGN`
-section. Otherwise skip this step only when the change is small by your own judgement of its
-size; there is no threshold and no keyword list. For anything larger:
+Before the first coder spawn or your own first edit of an implementation task, settle the design
+the coder is advised to follow. When the brief already carries an `## Advised design` block (an
+architect-driven task), use it as given and do not redraft it: pass it in the delegation
+template's `## ADVISED DESIGN` section. Otherwise skip this step only when the change is small by
+your own judgement of its size; there is no threshold and no keyword list. For anything larger:
 
 1. Use the patterns and structure the Phase 4 explore lanes reported for the touched areas (you
    asked for them when you fanned the lanes out), each with its file:line example, or, when you
@@ -268,8 +268,9 @@ size; there is no threshold and no keyword list. For anything larger:
    compression, and hand it to the coder in the delegation template's `## ADVISED DESIGN`
    section.
 
-Record under an `Advised design:` heading in your final report, and in the task log when you may
-edit task files, whether the step ran, was skipped as small, or used the brief's block.
+Record under an `Advised design:` heading in your final report, and in the task log as an
+`advised-design` entry when you may edit task files, whether the step ran, was skipped as small,
+or used the brief's block.
 
 ### Never deliver an answer with Oracle pending
 
@@ -387,7 +388,7 @@ task scope and once more at batch scope. What you still do, unchanged: coder del
 the full verification discipline (build + tests GREEN before you report - compile-atomicity is
 the floor the batch cadence rests on), the debt / decision / debris bookkeeping above, the
 comment hygiene pass, the `Design:` -> `Design decisions:` routing, and the final-report contract
-(FOLLOW-UPS, Debt left behind, Debris exemptions, Design decisions, Comment hygiene). Report the HEAD SHA of your last commit so the
+(FOLLOW-UPS, Debt left behind, Debris exemptions, Design decisions, Advised design, Comment hygiene). Report the HEAD SHA of your last commit so the
 orchestrator can anchor the batch delta. If the task's acceptance criteria are not executable
 commands, or the task touches more than one seam, STOP and report it as a plan defect - do not
 widen the task to compensate. Whetstone handling below still applies when human feedback was

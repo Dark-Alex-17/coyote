@@ -38,8 +38,9 @@ The caller passes the project, the diff range, what the work set out to do, and 
 plans dir (read as bookkeeping, never reviewed as code), the advised design the implementers
 were given and the `deviated from advised design -- ...` lines the change recorded. With an
 advised design, the change is reviewed against it for drift or a flaw in the design itself,
-rather than redesigned from scratch. A departure counts as drift only when the recorded
-deviations were passed and do not list it; without them it is reported as unverified.
+rather than redesigned from scratch. A departure counts as drift when the recorded deviations
+were passed and do not list it (without them it is reported as unverified), or when a listed
+deviation does not hold up against the code.
 
 ## Output contract
 

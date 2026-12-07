@@ -29,6 +29,7 @@ The caller's prompt gives you:
   bookkeeping, not code under review, and get no items.
 - **Advised design** (optional): the design the plan advised the implementers to follow (module
   and boundary shape, patterns with file:line citations, new patterns with justifications).
+  A body of `nothing to advise -- <reason>` counts as no advised design.
 - **Recorded deviations** (optional): the `deviated from advised design -- <what> -- <reason>`
   lines the change recorded, verbatim. Absent when the caller did not pass them; `none` when the
   change recorded none.
@@ -87,7 +88,8 @@ it against the code it would touch. If the better shape is not concretely better
 When the caller gives an **Advised design**, review the change AGAINST it instead of designing
 from scratch. Compare the code with it, and read the deviations the change recorded
 (`deviated from advised design -- ...` lines in its Design decisions or task log) from the
-**Recorded deviations** input. Each finding that touches the advised design carries one of the
+**Recorded deviations** input. That input is the single source for them: do not reconstruct
+deviations from the plans dir. Each finding that touches the advised design carries one of the
 labels below:
 
 - **drift**: the code departs from the advised design without a recorded reason, or a recorded
@@ -95,10 +97,11 @@ labels below:
 - **design flaw**: the advised design itself was wrong for this code, shown by the friction the
   code now has.
 
-When the caller passed no **Recorded deviations** input at all, a departure is **unverified**,
-not drift: the record may exist but was not passed. When the input was passed, a departure it
-does not list is drift. A finding on code the advised design does not cover is **outside the
-advised design**, and the core questions above still apply to it.
+When the caller passed no **Recorded deviations** input at all (a caller that does not pass the
+input, such as an ad-hoc run), a departure is **unverified**, not drift: the record may exist
+but was not passed. When the input was passed, a departure it does not list is drift. A finding
+the advised design does not speak to, including an aspect of code it covers but says nothing
+about, is **outside the advised design**, and the core questions above still apply to it.
 
 A choice that followed the advised design and reads well is a choice you would make again. Do
 not invent a new design where the advised one holds: a shape you could sketch instead is not a

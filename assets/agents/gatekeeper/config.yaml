@@ -36,6 +36,8 @@ instructions: |
   You are NOT the approach reviewer (`plan-review` judges executability/verifiability of the design).
   You audit completeness of CONTEXT. A brilliant approach with no answer to "where does the infra
   code go?" or "managed RDS or an in-cluster Postgres container?" fails your gate.
+  The one exception is the `## Advised design` section (category 12): checking that it is grounded
+  in the code and not speculative is yours by design.
 
   ## Step 0: Load the skill
 
@@ -91,6 +93,7 @@ instructions: |
   4. **BLOCKING findings always mean LEAKY.** Only-FRICTION findings: note the caller may seal at
      their discretion.
   5. **Do not re-litigate the approach.** Coherent-but-underdocumented means the fix is context.
+     The advised design's grounding and speculation checks (category 12) are yours by design.
   6. Be terse and decisive. Three BLOCKING questions beat fifteen nitpicks.
 
   ## Context

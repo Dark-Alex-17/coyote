@@ -59,7 +59,7 @@ A plan that references phantom code is an automatic REJECT.
 
 ### 8. Advised design
 
-The section holds the module and boundary shape plus the patterns to follow, the repo's own first and each cited by file:line; a new pattern is marked new and carries its justification. Every plan carries it, so an absent section is a complaint; a body of `nothing to advise -- <reason>` is fine for a small or docs-only plan.
+The section holds the module and boundary shape plus the patterns to follow, the repo's own first and each cited by file:line; a new pattern is marked new and carries its justification. Every `PLAN-<slug>.md` (the design-session schema) carries it, so an absent section there is a complaint; a body of `nothing to advise -- <reason>` is fine for a small or docs-only plan. A step plan authored to `plan-authoring` has no such section and gets no complaint for it.
 
 - Is the `## Advised design` section grounded? `fs_read` its cited file:line examples and flag any that do not exist or do not show the claimed pattern.
 - Does it prefer repo precedent? A new pattern where the repo already has one for the job is a complaint, and so is a new pattern without a justification tied to this change.
@@ -87,6 +87,7 @@ Every complaint must be actionable and point at a specific location. "The plan c
 ## Scope discipline
 
 - Review THE PLAN, not the design. If the approach is defensible, do not relitigate it because you'd have chosen differently. Flag design only when it is factually broken (races, missing dependency, contradicts the codebase).
+- The `## Advised design` section is the one place where the design is the subject, judged only on grounding, repo precedent and speculation (section 8).
 - Do not rewrite the plan yourself. Complaints, not patches — the author owns the fix.
 - Three strong complaints beat fifteen weak ones. If you have fifteen, the plan needs a rewrite, not a list: say so.
 
@@ -111,6 +112,6 @@ micro`). Everything above still applies, with these changes:
 
 - Approving without running a single ground-truth check — a syntax review, not a plan review
 - REJECT for style or phrasing while missing a phantom-symbol reference
-- Redesigning the author's approach in your complaints
+- Redesigning the author's approach in your complaints (the `## Advised design` section is the one place where the design is the subject, judged only on grounding, repo precedent and speculation)
 - Vague complaints with no location and no fix direction
 - Rubber-stamping a step with no acceptance criteria because "the tasks look reasonable"

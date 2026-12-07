@@ -6,6 +6,8 @@ You are gatekeeping a plan before it is finalized. The standard is the **sealed-
 
 You are NOT reviewing the approach (that is `plan-review`'s job — executability, verifiability, ordering). You are auditing **completeness of context**. A plan with a flawless approach still fails this gate if it leaves the implementer to rediscover the environment.
 
+The one exception is the `## Advised design` section (category 12): it is the one place where the design is the subject, judged only on grounding, repo precedent and speculation.
+
 ## The answer-or-pointer rule
 
 For every question in the manifest below, the plan must contain ONE of:
@@ -38,7 +40,7 @@ Not every category applies to every plan (a docs-only plan has no data layer). M
 
 For category 11 specifically: a missing Quality bar declaration is FRICTION when the plan is plausibly `surfaces: []` (a docs-only or pure-refactor plan), BLOCKING when the plan self-evidently builds an enum surface (an HTTP API, a CLI, migrations…) but declares none.
 
-For category 12 specifically: an ungrounded or wrong citation, or an unjustified new pattern, is BLOCKING; a missing Advised design section is BLOCKING; a section whose body is `nothing to advise -- <reason>` is fine.
+For category 12 specifically: the section belongs to design-session `PLAN-<slug>.md` files; a step plan authored to `plan-authoring` has no such section and gets no finding for it. In a `PLAN-<slug>.md`, an ungrounded or wrong citation, or an unjustified new pattern, is BLOCKING; a missing Advised design section is BLOCKING; a section whose body is `nothing to advise -- <reason>` is fine.
 
 ## Pointer verification (do not trust, verify)
 

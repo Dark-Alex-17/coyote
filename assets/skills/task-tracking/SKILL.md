@@ -66,7 +66,7 @@ Append-only. Each entry is an H2: `## YYYY-MM-DD — <short label>` (`created`, 
 
 `diverged` means the task diverged from its plan steps; a deviation from the advised design is a `design-decision` entry instead.
 
-Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`, `retro-declined` and `retro-ran` (the design retrospective's declines and its once-per-run record).
+Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`, `retro-declined` and `retro-ran` (the design retrospective's declines and its once-per-run record), and `advised-design` (Sisyphus's record of whether its advised-design step ran, was skipped as small, or used the brief's block).
 
 ## Numbering
 
