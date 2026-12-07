@@ -2954,7 +2954,9 @@ mod tests {
         to_request_body,
     };
     use crate::mesh::notify::{NotificationSink, RenderedNotification};
-    use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore};
+    use crate::mesh::pending::{
+        INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PendingStore,
+    };
     use crate::mesh::test_support::TempDir;
     use crate::source_scan;
     use crate::supervisor::escalation::EscalationRequest;
@@ -4606,6 +4608,160 @@ mod tests {
         assert!(
             slot.correlations().is_open(&root.id),
             "a root message opens one"
+        );
+    }
+
+    /// A reply answers the peer's message, so nothing of ours waits on it.
+    #[test]
+    fn a_reply_opens_no_correlation() {
+        let slot = MeshSlot::default();
+        let reply = outbound_from_args(PeerKind::Message, "yes", &json!({"in_reply_to": "m-peer"}))
+            .unwrap();
+        assert_eq!(reply.kind, PeerKind::Reply);
+
+        open_message_correlation(
+            &slot,
+            &hex_lower(&[0xab; 16]),
+            &hex_lower(&[0xcd; 16]),
+            &reply,
+            SystemTime::now(),
+        );
+        assert_eq!(slot.correlations().list().len(), 0);
+    }
+
+    /// The record a root message files, field by field, as `mesh__collect`, `.mesh
+    /// messaging sent` and the reply routing read it: the message's own id as its thread
+    /// when it names none, the shortened content as the question, and the default collect
+    /// timeout rather than any caller's.
+    #[test]
+    fn a_root_message_files_its_correlation_record_exactly() {
+        let slot = MeshSlot::default();
+        let (destination, identity) = (hex_lower(&[0xab; 16]), hex_lower(&[0xcd; 16]));
+        let whole_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = UNIX_EPOCH + Duration::from_secs(whole_secs);
+        let expected = |out: &OutboundPeer, thread: &str| PendingRecord {
+            version: PENDING_RECORD_VERSION,
+            id: out.id.clone(),
+            peer_destination: destination.clone(),
+            peer_identity: identity.clone(),
+            thread: thread.to_string(),
+            question: display_text(&out.content, PENDING_QUESTION_MAX_CHARS).unwrap_or_default(),
+            sent_at: rfc3339_utc(now),
+            timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+            state: PendingState::Open,
+            reply: None,
+            kind: CorrelationKind::Message,
+        };
+
+        let root = outbound_from_args(PeerKind::Message, "can you review the branch?", &json!({}))
+            .unwrap();
+        open_message_correlation(&slot, &destination, &identity, &root, now);
+        let filed = slot.correlations().get(&root.id).unwrap();
+        assert_eq!(filed.record, expected(&root, &root.id));
+        assert_eq!(filed.record.question, "can you review the branch?");
+        assert_eq!(filed.reply, None);
+
+        open_correlation_in(&slot, "m-earlier", "t-1", CorrelationKind::Message);
+        let threaded = outbound_from_args(
+            PeerKind::Message,
+            "  and then\nthe tests?  ",
+            &json!({"thread": "t-1"}),
+        )
+        .unwrap();
+        open_message_correlation(&slot, &destination, &identity, &threaded, now);
+        let filed = slot.correlations().get(&threaded.id).unwrap();
+        assert_eq!(filed.record, expected(&threaded, "t-1"));
+        assert_eq!(filed.reply, None);
+    }
+
+    /// A correlation store that cannot be written costs the message its correlation, not
+    /// the send: the open logs and returns, and nothing is left waiting in memory for a
+    /// reply the store never heard of.
+    #[test]
+    fn a_message_whose_correlation_cannot_be_filed_opens_nothing_and_does_not_fail() {
+        let tmp = TempDir::new("mesh-tool-message-open-fails");
+        let slot = MeshSlot::default();
+        let store = PendingStore::new(&tmp.path, "inst");
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), "not a record\n").unwrap();
+        slot.correlations().adopt(store, Vec::new());
+
+        let root = outbound_from_args(PeerKind::Message, "hello", &json!({})).unwrap();
+        open_message_correlation(
+            &slot,
+            &hex_lower(&[0xab; 16]),
+            &hex_lower(&[0xcd; 16]),
+            &root,
+            SystemTime::now(),
+        );
+        assert_eq!(slot.correlations().get(&root.id), None);
+    }
+
+    fn threaded(thread: &str) -> OutboundPeer {
+        outbound_from_args(PeerKind::Message, "hi", &json!({"thread": thread})).unwrap()
+    }
+
+    #[test]
+    fn a_send_that_names_no_thread_is_never_refused_as_unseen() {
+        let slot = MeshSlot::default();
+        let root = outbound_from_args(PeerKind::Message, "hi", &json!({})).unwrap();
+        assert_eq!(refuse_unseen_thread(&slot, &root), Ok(()));
+    }
+
+    #[test]
+    fn a_thread_nothing_on_this_node_knows_is_refused_by_name() {
+        let slot = MeshSlot::default();
+        open_correlation_in(&slot, "m-1", "t-other", CorrelationKind::Message);
+        assert_eq!(
+            refuse_unseen_thread(&slot, &threaded("t-stranger")),
+            Err(SendError::UnknownThread("t-stranger".to_string()))
+        );
+    }
+
+    /// With no runtime installed there is no sent-threads list, so the correlation alone
+    /// is what lets the thread through.
+    #[test]
+    fn a_thread_with_a_correlation_in_flight_may_be_continued() {
+        let slot = MeshSlot::default();
+        open_correlation_in(&slot, "m-1", "t-asked", CorrelationKind::Ask);
+        assert_eq!(refuse_unseen_thread(&slot, &threaded("t-asked")), Ok(()));
+    }
+
+    /// An escalated question of the peer's is filed only in the inbound store, so a
+    /// follow-up in its thread is let through by that store alone.
+    #[test]
+    fn a_thread_of_a_filed_inbound_record_may_be_continued() {
+        let tmp = TempDir::new("mesh-tool-thread-filed");
+        let slot = MeshSlot::default();
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst"));
+        store
+            .upsert(
+                InboundRecord {
+                    version: INBOUND_RECORD_VERSION,
+                    id: "a-1".into(),
+                    peer_destination: hex_lower(&[0xab; 16]),
+                    peer_identity: hex_lower(&[0xcd; 16]),
+                    thread: "t-filed".into(),
+                    question: "may I?".into(),
+                    envoy_question: String::new(),
+                    received_at: rfc3339_utc(SystemTime::now()),
+                    kind: InboundKind::Question,
+                    paths: Vec::new(),
+                    reason: String::new(),
+                    session_thread: String::new(),
+                },
+                SystemTime::now(),
+            )
+            .unwrap();
+        slot.set_inbound_store_for_tests(store);
+
+        assert_eq!(refuse_unseen_thread(&slot, &threaded("t-filed")), Ok(()));
+        assert_eq!(
+            refuse_unseen_thread(&slot, &threaded("t-stranger")),
+            Err(SendError::UnknownThread("t-stranger".to_string()))
         );
     }
 
@@ -7661,6 +7817,7 @@ mod tests {
         use super::*;
         use crate::mesh::access::access_reply;
         use crate::mesh::file_share::versioned_reader;
+        use crate::mesh::parse_rfc3339;
         use crate::mesh::test_support::{
             ACCESS_PATH, AdmittedRequest, Compatibility, FETCH_PATH, Handler, LIST_PATH,
             PeerSighting, PeerStub, RecordingIdleSink, RefusalCode, Reply, ScriptedAccess,
@@ -9159,6 +9316,108 @@ mod tests {
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             stub.stop().await;
+        }
+
+        /// The record an ask files, field by field: unlike a message's, its deadline is the
+        /// caller's `timeout_secs`, and its question is the `message` argument shortened.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn ask_files_its_correlation_record_exactly_with_the_callers_timeout() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-ask-record");
+            let stub =
+                PeerStub::listen("mesh-tool-ask-record-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let started = started_runtime_on("mesh-tool-ask-record", stub.port()).await;
+            let runtime = started.runtime.clone();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(runtime.clone()).unwrap();
+            stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            let peers = runtime.peers();
+            stub.wait_to_be_filed(&peers, &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    ctx.app.mesh.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            ctx.app.mesh.remember_sent_thread("t-1");
+            let timeout = Duration::from_secs(120);
+            assert_ne!(timeout, DEFAULT_COLLECT_TIMEOUT);
+
+            for (message, args, thread) in [
+                (
+                    "may I merge?",
+                    json!({"to": to, "message": "may I merge?", "timeout_secs": 120}),
+                    None,
+                ),
+                (
+                    "  and then\nthe tests?  ",
+                    json!({
+                        "to": to,
+                        "message": "  and then\nthe tests?  ",
+                        "timeout_secs": 120,
+                        "thread": "t-1",
+                    }),
+                    Some("t-1"),
+                ),
+            ] {
+                let asked =
+                    handle_mesh_tool(&mut ctx, &format!("{MESH_FUNCTION_PREFIX}ask"), &args)
+                        .await
+                        .unwrap();
+                assert_eq!(asked["status"], "asked", "{asked}");
+                let id = asked["id"].as_str().unwrap();
+                let filed = ctx.app.mesh.correlations().get(id).unwrap();
+                let sent_at = parse_rfc3339(&filed.record.sent_at).unwrap();
+                assert_eq!(
+                    filed.record,
+                    PendingRecord {
+                        version: PENDING_RECORD_VERSION,
+                        id: id.to_string(),
+                        peer_destination: to.clone(),
+                        peer_identity: stub.identity_hex(),
+                        thread: thread.unwrap_or(id).to_string(),
+                        question: display_text(message, PENDING_QUESTION_MAX_CHARS)
+                            .unwrap_or_default(),
+                        sent_at: filed.record.sent_at.clone(),
+                        timeout_at: rfc3339_utc(sent_at + timeout),
+                        state: PendingState::Open,
+                        reply: None,
+                        kind: CorrelationKind::Ask,
+                    }
+                );
+                assert_eq!(filed.reply, None);
+            }
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            stub.stop().await;
+        }
+
+        /// The sent-threads list lives on the runtime, so this leg needs one installed;
+        /// nothing else on the node knows the thread, so the list alone lets it through.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_thread_on_the_sent_threads_list_may_be_continued() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-thread-sent");
+            let started = started_runtime("mesh-tool-thread-sent").await;
+            let ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let slot = ctx.app.mesh.as_ref();
+
+            assert_eq!(
+                refuse_unseen_thread(slot, &threaded("t-sent")),
+                Err(SendError::UnknownThread("t-sent".to_string()))
+            );
+            slot.remember_sent_thread("t-sent");
+            assert!(slot.correlations().list().is_empty());
+            assert_eq!(refuse_unseen_thread(slot, &threaded("t-sent")), Ok(()));
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
         }
 
         /// A root message is a correlation id like a question's: the envoy's reply names
