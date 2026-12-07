@@ -45,11 +45,11 @@ use crate::mesh::lan_count::{
 use crate::mesh::limits::{FoldNotice, PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
 use crate::mesh::lock::InstanceLock;
 use crate::mesh::message::{
-    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, INBOX_FULL_TEXT_POINTER, ModelNotes,
-    OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part, PartLimits,
-    PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting, PeerSurface,
-    PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError, SendOutcome,
-    collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
+    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, FirstContactMiss, INBOX_FULL_TEXT_POINTER,
+    ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part,
+    PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting,
+    PeerSurface, PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError,
+    SendOutcome, collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
 };
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
@@ -85,7 +85,8 @@ use crate::mesh::sent_threads::SentThreads;
 use crate::mesh::shares::ShareLocations;
 use crate::mesh::snapshot::MeshSnapshot;
 use crate::mesh::trust::{
-    Decision, InstancePresence, Mark, Tier, TrustStore, decode_name_hash, parse_hash, row_derives,
+    Decision, InstancePresence, Mark, Rule, Tier, TrustStore, Verdict, decode_name_hash,
+    parse_hash, row_derives,
 };
 use crate::mesh::upstream::{
     GREETING_DEBOUNCE, InterfaceTransitions, LanPresence, MoveGreeting, SETTLE_CAP,
@@ -792,6 +793,56 @@ pub(crate) fn peer_session_name<'a>(
     })
 }
 
+/// Who typed the destination a contact is for, which decides whether one the peer table
+/// lacks is asked of the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskPolicy {
+    /// A model's tool call: the network is asked only when
+    /// `TrustStore::may_be_asked_for` allows it, meaning a grant could cover the
+    /// destination, so a model cannot send path requests at will.
+    ModelCalled,
+    /// A command the user typed: the network is asked unless the trust list denies the
+    /// destination outright, whatever identity answers for it.
+    HumanTyped,
+}
+
+/// Why an `AskPolicy` will not ask the network for a destination the peer table lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskRefusal {
+    /// No grant could cover the destination.
+    NoGrant,
+    /// The trust list denies the destination; the verdict says so.
+    Denied(Verdict),
+}
+
+impl AskPolicy {
+    /// `None` when this policy asks the network for `destination`, unheard.
+    pub(crate) fn ask_refusal(self, trust: &TrustStore, destination: &str) -> Option<AskRefusal> {
+        match self {
+            Self::ModelCalled => {
+                (!trust.may_be_asked_for(destination)).then_some(AskRefusal::NoGrant)
+            }
+            Self::HumanTyped => {
+                let verdict = trust.authorize("", destination);
+                (verdict.rule == Rule::DestinationDenied).then_some(AskRefusal::Denied(verdict))
+            }
+        }
+    }
+}
+
+/// Why `MeshRuntime::contact` refused a destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContactRefusal {
+    /// Not a full session hash, not to be asked for, or not allowed for the identity
+    /// heard at it: one refusal for all, so a caller learns nothing about which.
+    NotTrusted,
+    /// The network was asked for the destination and no row was filed.
+    Unheard {
+        destination: String,
+        miss: FirstContactMiss,
+    },
+}
+
 /// One in-process Reticulum node: a transport over the configured interfaces, one destination
 /// derived from the session's mesh instance id, and the tasks that announce it and track peers.
 pub(crate) struct MeshRuntime {
@@ -1322,10 +1373,47 @@ impl MeshRuntime {
 
     /// `listed_peers`' row for `destination`: none for this session's own.
     pub(crate) fn listed_peer(&self, destination: &str) -> Option<PeerRecord> {
-        if destination.eq_ignore_ascii_case(&self.current_destination_hash()) {
+        if self.is_own_destination(destination) {
             return None;
         }
         self.peers.get(destination)
+    }
+
+    /// Whether `destination` is this session's own destination hash, in any case.
+    pub(crate) fn is_own_destination(&self, destination: &str) -> bool {
+        destination.eq_ignore_ascii_case(&self.current_destination_hash())
+    }
+
+    /// The one trust gate for contacting `destination`: it must be a full session hash,
+    /// and its peer-table row, or the row `policy` lets the network be asked for when the
+    /// table has none, must belong to an identity the trust list allows there. Every miss
+    /// but an unanswered ask is the same `NotTrusted`. Returns the canonical hash with
+    /// the row.
+    pub(crate) async fn contact(
+        &self,
+        destination: &str,
+        policy: AskPolicy,
+    ) -> Result<(String, PeerRecord), ContactRefusal> {
+        let destination = canonical_hash(destination).ok_or(ContactRefusal::NotTrusted)?;
+        let record = match self.peers.get(&destination) {
+            Some(record) => record,
+            None if policy.ask_refusal(&self.trust(), &destination).is_none() => {
+                match self.peer_asking_if_unheard(&destination).await {
+                    Ok(record) => record,
+                    Err(miss) => return Err(ContactRefusal::Unheard { destination, miss }),
+                }
+            }
+            None => return Err(ContactRefusal::NotTrusted),
+        };
+        if self
+            .trust()
+            .authorize(&record.identity_hash, &destination)
+            .decision
+            != Decision::Allow
+        {
+            return Err(ContactRefusal::NotTrusted);
+        }
+        Ok((destination, record))
     }
 
     /// The sessions of yours running on this cache dir, this one included, by the

@@ -52,14 +52,15 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
-    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchReport, ForegroundLending,
-    HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState,
-    InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON,
-    MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER,
-    PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError,
-    TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize, decode_hex,
-    destination_address, display_text, hex_lower, human_size, known_host_total, loopback_endpoint,
-    parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail, short, span_text,
+    AddressName, AlreadyClosed, AskPolicy, AskRefusal, DialAdvice, DialFailure, FetchReport,
+    ForegroundLending, HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession,
+    InterfaceState, InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH,
+    MESH_ALREADY_ON, MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT,
+    PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord,
+    ReadEffort, SyncError, TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize,
+    decode_hex, destination_address, display_text, hex_lower, human_size, known_host_total,
+    loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail,
+    short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -4027,10 +4028,11 @@ fn attaching_notice(attachment: &Attachment, destination: &str) -> String {
 /// The trust list's denial of a destination the peer table does not hold, when there is
 /// one; such a destination is not asked of the mesh.
 fn unheard_denial(runtime: &MeshRuntime, destination: &str, tail: &str) -> Option<String> {
-    let verdict = runtime.trust().authorize("", destination);
-    if verdict.rule != Rule::DestinationDenied {
+    let Some(AskRefusal::Denied(verdict)) =
+        AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), destination)
+    else {
         return None;
-    }
+    };
     let who = runtime.who_at(destination).to_string();
     trust_refusal(&who, verdict, IdentityStanding::Unknown, tail)
 }

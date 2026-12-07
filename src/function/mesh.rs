@@ -26,9 +26,9 @@ use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;
 use crate::mesh::trust::{Decision, same_hash, trust_label};
 use crate::mesh::{
-    Background, CorrelationOpen, InstanceSession, MeshRuntime, MeshSlot, PeerRecord,
-    RequestOptions, TrackedOpen, TrackedSend, canonical_hash, decode_hex, display_text, hex_lower,
-    redact_hashes, rfc3339_utc, session_tail,
+    AskPolicy, Background, ContactRefusal, CorrelationOpen, InstanceSession, MeshRuntime, MeshSlot,
+    PeerRecord, RequestOptions, TrackedOpen, TrackedSend, canonical_hash, decode_hex, display_text,
+    hex_lower, redact_hashes, rfc3339_utc, session_tail,
 };
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::untrusted_content::{wrap, wrap_own, wrap_short};
@@ -700,47 +700,30 @@ fn collect_timeout(args: &Value) -> Result<Duration> {
     Ok(timeout.min(MAX_COLLECT_TIMEOUT))
 }
 
-/// The one trust gate for a request addressed to a peer: `peer` must be the canonical
-/// hash of an instance this node trusts. One it has not heard announce is asked for
-/// only when the trust list could allow it, so the model cannot send path requests at
-/// will. That ask takes up to `PATH_REQUEST_TIMEOUT` and one that files no row is an
-/// `unknown_destination` envelope, so the delay and the kind tell a caller the trust
-/// list could allow the destination. Every miss it rules out unasked is the same
-/// immediate `not_trusted` envelope, so a caller learns nothing about which; only its
-/// naming fields differ, in your own words, as `mesh__peers` already shows them.
+/// `MeshRuntime::contact` for a model's call, as a tool result: one it has not heard
+/// announce is asked for only when the trust list could allow it. That ask takes up to
+/// `PATH_REQUEST_TIMEOUT` and one that files no row is an `unknown_destination`
+/// envelope, so the delay and the kind tell a caller the trust list could allow the
+/// destination. Every miss it rules out unasked is the same immediate `not_trusted`
+/// envelope, so a caller learns nothing about which; only its naming fields differ, in
+/// your own words, as `mesh__peers` already shows them.
 async fn trusted_peer(runtime: &MeshRuntime, peer: &str) -> Result<(String, PeerRecord), Value> {
     let refusal = |err: SendError| {
         let identity =
             canonical_hash(peer).and_then(|destination| runtime.identity_at(&destination));
         named_send_error(&err, &Naming::of_runtime(runtime), identity.as_deref())
     };
-    let not_trusted = || {
-        refusal(SendError::NotTrusted {
-            destination: peer.to_string(),
-        })
-    };
-    let Some(destination) = canonical_hash(peer) else {
-        return Err(not_trusted());
-    };
-    let record = match runtime.peers().get(&destination) {
-        Some(record) => record,
-        None if runtime.trust().may_be_asked_for(&destination) => {
-            match runtime.peer_asking_if_unheard(&destination).await {
-                Ok(record) => record,
-                Err(miss) => return Err(refusal(SendError::Unheard { destination, miss })),
+    runtime
+        .contact(peer, AskPolicy::ModelCalled)
+        .await
+        .map_err(|refused| match refused {
+            ContactRefusal::NotTrusted => refusal(SendError::NotTrusted {
+                destination: peer.to_string(),
+            }),
+            ContactRefusal::Unheard { destination, miss } => {
+                refusal(SendError::Unheard { destination, miss })
             }
-        }
-        None => return Err(not_trusted()),
-    };
-    if runtime
-        .trust()
-        .authorize(&record.identity_hash, &destination)
-        .decision
-        != Decision::Allow
-    {
-        return Err(not_trusted());
-    }
-    Ok((destination, record))
+        })
 }
 
 async fn trusted_destination(
@@ -1156,7 +1139,9 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
     // session's user is known and the correlation is open before anything goes out: a
     // reply over a fast link that beats the acknowledgement then still lands as a reply.
     if runtime.identity_at(&destination).is_none()
-        && runtime.trust().may_be_asked_for(&destination)
+        && AskPolicy::ModelCalled
+            .ask_refusal(&runtime.trust(), &destination)
+            .is_none()
         && let Err(miss) = runtime.peer_asking_if_unheard(&destination).await
     {
         return Ok(named_send_error(
@@ -12818,11 +12803,11 @@ mod tests {
         /// any path request, so a model cannot send path requests at will.
         mod first_contact_tests {
             use super::*;
-            use crate::mesh::PATH_REQUEST_TIMEOUT;
             use crate::mesh::identity::current_identity;
             use crate::mesh::message::unanswered_path_request;
             use crate::mesh::test_support::{mesh_paths, pair_where_b_has_not_heard_a, wait_until};
             use crate::mesh::trust::TRUST_FILE_VERSION;
+            use crate::mesh::{AskRefusal, PATH_REQUEST_TIMEOUT};
             use crate::supervisor::mailbox::EnvelopePayload;
             use rns_transport::hash::AddressHash;
             use std::time::Instant;
@@ -13145,6 +13130,99 @@ mod tests {
                     AccessError::Invalid("a path is not a wire path").to_string()
                 );
                 assert!(waited < Duration::from_secs(1), "{waited:?}");
+
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+
+            /// For an unheard destination no grant could cover, a model's contact is
+            /// refused at once with nothing asked, while a typed one would ask; a
+            /// destination the trust list denies is not asked for either way.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn a_model_asks_only_where_a_grant_could_cover_and_a_typed_contact_unless_denied()
+            {
+                let _guard = TestConfigDirGuard::new("mesh-tool-ask-policy");
+                let started = started_runtime("mesh-tool-ask-policy").await;
+                let ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                let runtime = started.runtime.clone();
+                let unheard = hex_lower(&[0x6e; 16]);
+
+                let asked = Instant::now();
+                assert_eq!(
+                    runtime
+                        .contact(&unheard, AskPolicy::ModelCalled)
+                        .await
+                        .unwrap_err(),
+                    ContactRefusal::NotTrusted
+                );
+                assert!(asked.elapsed() < Duration::from_secs(1));
+                assert!(runtime.peers().get(&unheard).is_none());
+                assert_eq!(
+                    AskPolicy::ModelCalled.ask_refusal(&runtime.trust(), &unheard),
+                    Some(AskRefusal::NoGrant)
+                );
+                assert_eq!(
+                    AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), &unheard),
+                    None
+                );
+
+                runtime
+                    .trust()
+                    .deny_destination(
+                        ctx.app.mesh.as_ref(),
+                        &unheard,
+                        None,
+                        SystemTime::now(),
+                        false,
+                    )
+                    .unwrap();
+                let Some(AskRefusal::Denied(verdict)) =
+                    AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), &unheard)
+                else {
+                    panic!("a typed contact is not asked for a denied destination");
+                };
+                assert_eq!(verdict.rule, Rule::DestinationDenied);
+                assert_eq!(
+                    AskPolicy::ModelCalled.ask_refusal(&runtime.trust(), &unheard),
+                    Some(AskRefusal::NoGrant)
+                );
+
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+
+            /// A typed contact for an unheard destination the trust list does not deny
+            /// asks the network and waits out the path request, where a model's contact
+            /// for the same destination is refused at once.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn a_typed_contact_asks_for_an_unheard_destination_a_model_contact_does_not() {
+                let _guard = TestConfigDirGuard::new("mesh-tool-ask-policy-typed");
+                let started = started_runtime("mesh-tool-ask-policy-typed").await;
+                let ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                let runtime = started.runtime.clone();
+                let unheard = hex_lower(&[0x6f; 16]);
+
+                let asked = Instant::now();
+                let refused = runtime.contact(&unheard, AskPolicy::ModelCalled).await;
+                assert_eq!(refused.unwrap_err(), ContactRefusal::NotTrusted);
+                assert!(asked.elapsed() < Duration::from_secs(1));
+
+                let asked = Instant::now();
+                let refused = runtime.contact(&unheard, AskPolicy::HumanTyped).await;
+                let waited = asked.elapsed();
+                let Err(ContactRefusal::Unheard { destination, .. }) = refused else {
+                    panic!("an unanswered typed contact is unheard: {refused:?}");
+                };
+                assert_eq!(destination, unheard);
+                assert!(
+                    waited >= PATH_REQUEST_TIMEOUT
+                        && waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(5),
+                    "the typed contact asked and waited: {waited:?}"
+                );
 
                 assert!(ctx.app.mesh.stop().await.unwrap());
                 started.relay_handle.abort();

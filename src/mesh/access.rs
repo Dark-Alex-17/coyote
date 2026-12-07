@@ -12,7 +12,6 @@
 //! to the inbound record and the human line and nowhere else, never to the envoy, a
 //! model note or a log line.
 
-use crate::mesh::canonical_hash;
 use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::file_share::{
@@ -27,7 +26,7 @@ use crate::mesh::message::{
     PEER_WIRE_VERSION, PartLimits, PeerKind, PeerVia, RawPart, Route, SendError, SendOutcome,
     is_wire_id, left_mesh_hint_when, propagation_remedy, unreachable_cause,
 };
-use crate::mesh::node::{MeshRuntime, MeshSlot};
+use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot};
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::pending::{
@@ -657,28 +656,15 @@ impl MeshSlot {
         let Some(runtime) = self.get() else {
             return Err(AccessError::NotRunning);
         };
-        let Some(destination) = canonical_hash(peer_destination) else {
-            return Err(AccessError::Untrusted);
-        };
-        let peer = match runtime.peers().get(&destination) {
-            Some(peer) => peer,
-            None if runtime.trust().may_be_asked_for(&destination) => runtime
-                .peer_asking_if_unheard(&destination)
-                .await
-                .map_err(|miss| AccessError::Unheard {
-                    destination: destination.clone(),
-                    miss,
-                })?,
-            None => return Err(AccessError::Untrusted),
-        };
-        if runtime
-            .trust()
-            .authorize(&peer.identity_hash, &destination)
-            .decision
-            != Decision::Allow
-        {
-            return Err(AccessError::Untrusted);
-        }
+        let (destination, peer) = runtime
+            .contact(peer_destination, AskPolicy::ModelCalled)
+            .await
+            .map_err(|refused| match refused {
+                ContactRefusal::NotTrusted => AccessError::Untrusted,
+                ContactRefusal::Unheard { destination, miss } => {
+                    AccessError::Unheard { destination, miss }
+                }
+            })?;
         let route = match route {
             Some(route) => route,
             None => runtime.resolve_route(&destination).await.ok_or_else(|| {
