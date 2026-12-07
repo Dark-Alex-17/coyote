@@ -4674,6 +4674,7 @@ mod tests {
         open_message_correlation(&slot, &destination, &identity, &threaded, now);
         let filed = slot.correlations().get(&threaded.id).unwrap();
         assert_eq!(filed.record, expected(&threaded, "t-1"));
+        assert_eq!(filed.record.question, "and then the tests?");
         assert_eq!(filed.reply, None);
     }
 
@@ -9348,14 +9349,16 @@ mod tests {
             let timeout = Duration::from_secs(120);
             assert_ne!(timeout, DEFAULT_COLLECT_TIMEOUT);
 
-            for (message, args, thread) in [
+            for (message, question, args, thread) in [
                 (
+                    "may I merge?",
                     "may I merge?",
                     json!({"to": to, "message": "may I merge?", "timeout_secs": 120}),
                     None,
                 ),
                 (
                     "  and then\nthe tests?  ",
+                    "and then the tests?",
                     json!({
                         "to": to,
                         "message": "  and then\nthe tests?  ",
@@ -9391,6 +9394,7 @@ mod tests {
                     }
                 );
                 assert_eq!(filed.reply, None);
+                assert_eq!(filed.record.question, question);
             }
 
             assert!(ctx.app.mesh.stop().await.unwrap());
