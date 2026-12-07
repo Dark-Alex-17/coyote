@@ -122,7 +122,7 @@ fn coder_prompt_pins_structure_rule() {
             "the earlier passes after it.",
             "end `plan_summary` with",
             "a `Design:` clause naming the pattern, the files it lives in and the",
-            "description: \"1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo\"",
+            "description: \"1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo or departs from an advised design\"",
             "- Complexity a pattern this repo already uses would remove (name the",
             "repo precedent; set review_clean=false for this only when the",
             "precedent is local to the touched file; otherwise do not report",
@@ -141,7 +141,7 @@ fn coder_prompt_pins_structure_rule() {
             "      ## Implementer's summary\n      {{last_node_output}}\n\n      ## Every implement pass, oldest first (the fix loop re-enters implement)\n      {{design_trail}}\n\n      Read each file's changed region.",
             "  design_notes: ''",
             "  design_trail: ''",
-            "        design_notes:\n          type: string\n          description: \"Patterns the diff introduces that the repo did not already use, one per line: pattern, files, call sites touched, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null.\"\n      required: [review_clean, review_notes, design_notes]",
+            "        design_notes:\n          type: string\n          description: \"One per line: each pattern the diff introduces that the repo did not already use (pattern, files, call sites touched), the `ASK -- <question>` line, and each `deviated from advised design -- <what> -- <reason>` line, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null.\"\n      required: [review_clean, review_notes, design_notes]",
             "      Tests: {{tests_verdict}}{{baseline_report}}\n      Tier: {{tests_tier}}\n      Review: {{review_verdict}}\n      Design: {{design_notes}}",
         ],
     );

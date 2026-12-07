@@ -55,7 +55,7 @@ boundaries this task touches, each with its file:line citation.
 
 Status lives in frontmatter — there are no lifecycle directories. `status: complete` plus all boxes checked IS done.
 
-`## Advised design` is guidance the implementer follows unless the code forces a deviation; a deviation is recorded with its reason (a `diverged` entry in `log.md`).
+`## Advised design` is guidance the implementer follows unless the code forces a deviation; a deviation is recorded with its reason as a `deviated from advised design -- <what> -- <reason>` line under the implementer's `Design:` heading, which the orchestrator logs as a `design-decision` entry.
 
 `surfaces` come from the plan's `## Quality bar`; rigor is run-level only — there is no per-task rigor.
 

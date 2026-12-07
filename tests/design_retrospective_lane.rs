@@ -1,8 +1,9 @@
 //! Pins the design-retrospective agent and its wiring into the closing steps
 //! of sisyphus and architect: the agent stays read-only with its output
 //! contract, both orchestrators can spawn it, and the architect's Phase F
-//! numbering survives the inserted step. Its read-only git scan also covers
-//! the review lanes' tools, which share the `_git` helper.
+//! numbering survives the inserted step. Both spawn templates pass the
+//! advised design and the deviations recorded against it. Its read-only git
+//! scan also covers the review lanes' tools, which share the `_git` helper.
 
 use std::fs;
 use std::path::Path;
@@ -60,6 +61,8 @@ const SISYPHUS_RETRO_END: &str = "### Continuous improvement (whetstone)";
 const ARCHITECT_RETRO: &str = "2. **Run-closing design retrospective.**";
 const ARCHITECT_HYGIENE: &str = "3. **Run-closing hygiene pass.**";
 const ARCHITECT_ROLLUP: &str = "4. **Roll up follow-ups";
+const RETRO_SPAWN: &str = "agent__spawn --agent design-retrospective";
+const RETRO_SPAWN_END: &str = "--variables";
 
 fn assert_anchors(rel: &str, anchors: &[&str]) {
     let text = agent_file(rel);
@@ -372,6 +375,45 @@ fn architect_runs_the_retrospective_before_the_hygiene_pass() {
         brief.contains("Do NOT run the design retrospective"),
         "the Phase E Sisyphus brief must hand the design retrospective to the orchestrator"
     );
+}
+
+/// Each spawn template passes the advised design and the deviations recorded
+/// against it, so the retrospective can tell drift from an unpassed record.
+#[test]
+fn both_retrospective_spawns_pass_the_advised_design_and_recorded_deviations() {
+    let sisyphus = agent_file("sisyphus/instructions.md");
+    let sisyphus_spawn = section(
+        section(&sisyphus, SISYPHUS_RETRO, SISYPHUS_RETRO_END),
+        RETRO_SPAWN,
+        RETRO_SPAWN_END,
+    );
+    for anchor in [
+        "\nAdvised design: <the advised design the coder was given, verbatim; omit when none>\n",
+        "\nRecorded deviations: <the deviated from advised design -- ... lines you carried from \
+         the coder's Design: block under Design decisions:, verbatim; none when there are none>\"\n",
+    ] {
+        assert!(
+            sisyphus_spawn.contains(anchor),
+            "sisyphus design-retrospective spawn lost anchor {anchor:?}"
+        );
+    }
+    let architect = agent_file("architect/instructions.md");
+    let architect_spawn = section(
+        section(&architect, ARCHITECT_RETRO, ARCHITECT_HYGIENE),
+        RETRO_SPAWN,
+        RETRO_SPAWN_END,
+    );
+    for anchor in [
+        "\n   Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan \
+         has none>\n",
+        "\n   Recorded deviations: <the deviated from advised design -- ... lines from the tasks' \
+         design-decision log entries, verbatim; none when they have none>\"\n",
+    ] {
+        assert!(
+            architect_spawn.contains(anchor),
+            "architect design-retrospective spawn lost anchor {anchor:?}"
+        );
+    }
 }
 
 /// A run that already passed review finishes with that change: refactor items

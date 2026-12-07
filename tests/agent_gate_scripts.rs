@@ -5667,8 +5667,8 @@ fn coder_route_review_result_reports_an_unreadable_verdict_as_not_run() {
 /// JSON null as the literal word. Both end routes re-emit the self-review's
 /// value as a string (verbatim when present), and the loop back to implement
 /// clears it so a self_review that then faults cannot ship the previous
-/// pass's disclosure (self_review_fault rebuilds it from the trail's ASK
-/// lines alone).
+/// pass's disclosure (self_review_fault rebuilds it from the trail's ASK and
+/// deviation lines alone).
 #[test]
 fn coder_route_review_result_design_notes_is_a_string_on_every_exit() {
     if tools_missing() {
@@ -5720,10 +5720,11 @@ fn coder_route_review_result_design_notes_is_a_string_on_every_exit() {
 
 /// self_review's fallback edge carries no state_updates, so a dead review
 /// leaves `design_notes` at its empty seed and an implementer's
-/// `Design: ASK -- <question>` would vanish from CODER_COMPLETE. The fault
-/// script lifts those lines out of `design_trail` (label stripped, trimmed,
-/// de-duplicated, oldest first), marks `review_notes`, and never touches
-/// the trail or the implementer's summary.
+/// `Design: ASK -- <question>` or `deviated from advised design -- ` line
+/// would vanish from CODER_COMPLETE. The fault script lifts those lines out
+/// of `design_trail` (ASK label stripped, trimmed, de-duplicated, oldest
+/// first), marks `review_notes`, and never touches the trail or the
+/// implementer's summary.
 #[test]
 fn coder_self_review_fault_carries_the_trail_ask_lines() {
     if tools_missing() {
@@ -5733,6 +5734,8 @@ fn coder_self_review_fault_carries_the_trail_ask_lines() {
     let one = "\nAdded the strategies.\n  Design: ASK -- fold the two parsers into one trait?  \nDesign: Strategy, src/pay/strategy.rs";
     let two = "\nAdded the strategies.\nDesign: ASK -- fold the two parsers into one trait?\nFixed the test.\nDesign: ASK -- fold the two parsers into one trait?\nDesign: ASK -- keep the codes table in its own module?";
     let none = "\nAdded the strategies.\nDesign: Strategy, src/pay/strategy.rs";
+    let deviated = "\nAdded the parser.\nDesign:\n  deviated from advised design -- one parser module -- the codes table needs its own seam  \nDesign: ASK -- keep the codes table in its own module?\nFixed the test.\ndeviated from advised design -- one parser module -- the codes table needs its own seam\ndeviated from advised design -- no Strategy -- one caller";
+    let labelled = "\nAdded the parser.\nDesign: deviated from advised design -- one parser module -- the codes table needs its own seam\n- deviated from advised design -- no Strategy -- one caller\nDesign: Strategy, src/pay/strategy.rs";
     let cases = [
         (
             serde_json::json!({"design_trail": one, "review_notes": ""}),
@@ -5747,6 +5750,16 @@ fn coder_self_review_fault_carries_the_trail_ask_lines() {
         (
             serde_json::json!({"design_trail": none, "review_notes": null}),
             "",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": deviated, "review_notes": ""}),
+            "deviated from advised design -- one parser module -- the codes table needs its own seam\nASK -- keep the codes table in its own module?\ndeviated from advised design -- no Strategy -- one caller",
+            "self-review did not run; ",
+        ),
+        (
+            serde_json::json!({"design_trail": labelled, "review_notes": ""}),
+            "deviated from advised design -- one parser module -- the codes table needs its own seam\ndeviated from advised design -- no Strategy -- one caller",
             "self-review did not run; ",
         ),
         (serde_json::json!({}), "", "self-review did not run; "),

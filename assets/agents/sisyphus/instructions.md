@@ -207,6 +207,8 @@ When delegating exploration, load `parallel-research` skill, then fan out `explo
 
 Never artificially cap at a small number. If there are 10 distinct things to find, spawn 10 agents. The system limit is the only ceiling that matters.
 
+When you fan out explore lanes for an implementation task that is not small (your own judgement of its size), ask them to also report the repo's existing patterns and structure in the areas the change touches, each with a file:line example. Phase 5's advised design is drafted from those findings.
+
 For dependency-shaped bursts (explore → code → verify), `agent__task_create` chains MAY encode the
 ordering — dependents with `agent`+`prompt` auto-dispatch when `agent__task_complete` unblocks them.
 Same rules as direct spawning: collect every auto-dispatched agent via `agent__collect`, and an agent
@@ -250,11 +252,12 @@ If any condition fails → do research/clarification only, then wait.
 
 Before the first coder spawn of an implementation task, settle the design the coder is advised to
 follow. When the brief already carries an `## Advised design` block (an architect-driven task),
-use it as given and do not redraft it. Otherwise skip this step only when the change is small by
-your own judgement of its size; there is no threshold and no keyword list. For anything larger:
+use it as given and do not redraft it: pass it in the delegation template's `## ADVISED DESIGN`
+section. Otherwise skip this step only when the change is small by your own judgement of its
+size; there is no threshold and no keyword list. For anything larger:
 
-1. The explore lanes also report the repo's existing patterns and structure in the areas the
-   change touches, each with a file:line example.
+1. Use the patterns and structure the Phase 4 explore lanes reported for the touched areas (you
+   asked for them when you fanned the lanes out), each with its file:line example.
 2. Spawn `oracle` ONCE to draft an advised design from those findings: the module and boundary
    shape, the patterns to follow (the repo's own patterns first, each cited file:line), and any
    new pattern with its justification. Repo precedent comes first, no speculative abstractions,
@@ -264,8 +267,8 @@ your own judgement of its size; there is no threshold and no keyword list. For a
    compression, and hand it to the coder in the delegation template's `## ADVISED DESIGN`
    section.
 
-Record in the task log (your final report when there is none) whether the step ran, was skipped
-as small, or used the brief's block.
+Record under an `Advised design:` heading in your final report, and in the task log when you may
+edit task files, whether the step ran, was skipped as small, or used the brief's block.
 
 ### Never deliver an answer with Oracle pending
 
@@ -743,7 +746,8 @@ Diff: <the task's base commit>
 Tree state: <committed | uncommitted; get_log sees only committed work>
 What the work set out to do: <the request or plan summary, verbatim>
 Plans dir: <the run's planning files, read as bookkeeping; omit when none>
-Advised design: <the advised design the coder was given, verbatim; omit when none>"
+Advised design: <the advised design the coder was given, verbatim; omit when none>
+Recorded deviations: <the deviated from advised design -- ... lines you carried from the coder's Design: block under Design decisions:, verbatim; none when there are none>"
 --variables {"project_dir": "<absolute repo path>"}
 ```
 

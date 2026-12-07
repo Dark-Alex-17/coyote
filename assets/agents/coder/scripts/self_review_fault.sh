@@ -12,15 +12,21 @@ fi
 # self_review died (iteration cap, API failure) and the engine took its
 # fallback edge, so design_notes is still the empty seed. The implementer's
 # `Design: ASK -- <question>` lines live in design_trail; carry them, label
-# stripped, so end_success still renders `Design: ASK -- <question>`. Earlier
-# review notes are indented under the Review: line so none reads as a field.
+# stripped, so end_success still renders `Design: ASK -- <question>`, and its
+# `deviated from advised design -- ` lines with any list bullet or `Design: `
+# label stripped; an ASK line must stand unbulleted. Earlier review notes are
+# indented under the Review: line so none reads as a field.
 printf '%s' "$state" | jq -c '
   def trimmed: sub("^\\s+"; "") | sub("\\s+$"; "");
   {
     "design_notes": (
       ((.design_trail // "") | tostring)
       | split("\n")
-      | map(trimmed | select(startswith("Design: ASK -- ")) | ltrimstr("Design: "))
+      | map(trimmed
+          | if startswith("Design: ASK -- ") then ltrimstr("Design: ")
+            else sub("^[-*]\\s+"; "") | ltrimstr("Design: ")
+              | select(startswith("deviated from advised design -- "))
+            end)
       | reduce .[] as $line ([]; if any(.[]; . == $line) then . else . + [$line] end)
       | join("\n")
     ),

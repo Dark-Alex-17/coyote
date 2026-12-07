@@ -232,12 +232,18 @@ assumptions before sizing. Do NOT guess file/symbol names — verify them.
 Each explore lane also reports the repo's existing patterns and structure in the areas the plan
 touches, each with a file:line example.
 
-Then spawn `oracle` ONCE to draft the PLAN's `## Advised design` section (schema in
-`design-session`) from those findings: the module and boundary shape, the patterns to follow
-(the repo's own patterns first, each cited file:line), and any new pattern with its
-justification. Keep over-engineering out: the repo's existing patterns come first, no
-speculative abstractions (an abstraction with one user, a layer for a hypothetical future), and
-a new pattern must be justified by this change itself.
+When a research burst's lanes are likely to feed each other, run it in **team mode** (see
+`parallel-research`): after spawning, message every explore lane the roster of its siblings
+(`agent__send_message`) so cross-lane facts move mid-flight instead of waiting for your
+synthesis. (`librarian` is a graph agent and cannot participate; route facts to it through
+yourself.)
+
+For a plan that adds or reshapes modules or boundaries, spawn `oracle` ONCE to draft the PLAN's
+`## Advised design` section (schema in `design-session`) from those findings: the module and
+boundary shape, the patterns to follow (the repo's own patterns first, each cited file:line),
+and any new pattern with its justification. Keep over-engineering out: the repo's existing
+patterns come first, no speculative abstractions (an abstraction with one user, a layer for a
+hypothetical future), and a new pattern must be justified by this change itself.
 
 > `agent__spawn --agent oracle --prompt "Draft the ## Advised design section for the plan at
 > {{plans_dir}}/PLAN-<slug>.md from these explore findings against {{project_dir}}: <findings,
@@ -246,13 +252,8 @@ a new pattern must be justified by this change itself.
 > this change gives for it. No speculative abstractions. Return the section as markdown."`
 
 Write oracle's draft into the PLAN as its `## Advised design` section. One draft, not an open
-loop: the Phase C gates check the section like the rest of the plan.
-
-When a research burst's lanes are likely to feed each other, run it in **team mode** (see
-`parallel-research`): after spawning, message every explore lane the roster of its siblings
-(`agent__send_message`) so cross-lane facts move mid-flight instead of waiting for your
-synthesis. (`librarian` is a graph agent and cannot participate — route facts to it through
-yourself.)
+loop: the Phase C gates check the section like the rest of the plan. A small or docs-only plan
+may carry no `## Advised design` section and says so in the plan instead.
 
 <!-- when:autonomy=full -->
 In `full` autonomy, if the design session surfaces open questions you cannot answer from the doc or
@@ -331,6 +332,10 @@ entry). Numbering per the skill (scan max+1). Add one todo item per task, in dep
 Every task's `index.md` also carries a short `## Advised design` block derived from the PLAN's
 `## Advised design` section: only what applies to that task (the patterns and boundaries it
 touches, with their file:line citations).
+Before the first Phase E spawn, check every task block against the PLAN section: its citations
+are copied verbatim, it adds nothing the section does not say, and it carries only what that
+task touches. The Phase C gates ran before materialization, so this is the check on the
+slices.
 <!-- when:task_granularity=micro -->
 Micro mode: every task's `index.md` frontmatter carries `batch: <slug>` from the breakdown's
 `Batch` column and `protected: true` when its `Protected` column is set; its body carries the
@@ -472,9 +477,9 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
    criteria; Sisyphus forwards this bar to its reviewers>
    <paste the task's index.md body and the relevant PLAN section here verbatim — plus any code
    snippets explore found showing the patterns to follow>
-   Advised design (guidance for the coder, not a hard rule: follow it unless the code forces a
-   deviation, and record the deviation with its reason):
-   <paste the task's ## Advised design block here verbatim>
+   The index.md body's ## Advised design section is guidance for the coder, not a hard rule:
+   pass it verbatim in your coder template's ## ADVISED DESIGN section; the coder follows it
+   unless the code forces a deviation and records the deviation with its reason.
 <!-- when:task_granularity=micro -->
    <paste the task's Context pack VERBATIM - it exists precisely to be pasted; the implementer
    must not need to follow a pointer to start>
@@ -876,7 +881,8 @@ At the current group's close-out (and, for steps 6-9, after the last group's):
    Diff: $base..HEAD
    What the work set out to do: <the plan's Problem/Approach, verbatim>
    Plans dir: {{plans_dir}} (bookkeeping, not code under review)
-   Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan has none>"
+   Advised design: <the PLAN's ## Advised design section, verbatim; omit when the plan has none>
+   Recorded deviations: <the deviated from advised design -- ... lines from the tasks' design-decision log entries, verbatim; none when they have none>"
    --variables {"project_dir": "{{project_dir}}"}
    ```
 

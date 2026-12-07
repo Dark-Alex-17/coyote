@@ -117,6 +117,8 @@ End nodes emit one of three sentinel outcomes for the caller:
   When the brief carried an advised design, the block also carries one
   `deviated from advised design -- <what> -- <reason>` line per place the code
   departed from it, declared by the implementer or found in the diff.
+  The implementer's declared deviation lines survive a dead self-review the
+  same way: `self_review_fault` copies them from the implement passes too.
   When the suite was already red before the run (see
   [Baseline tests](#baseline-tests)), a `Pre-existing failures: <ids>` line
   follows the `Tests:` line, naming the baseline failures that still fail, a

@@ -29,6 +29,9 @@ The caller's prompt gives you:
   bookkeeping, not code under review, and get no items.
 - **Advised design** (optional): the design the plan advised the implementers to follow (module
   and boundary shape, patterns with file:line citations, new patterns with justifications).
+- **Recorded deviations** (optional): the `deviated from advised design -- <what> -- <reason>`
+  lines the change recorded, verbatim. Absent when the caller did not pass them; `none` when the
+  change recorded none.
 
 ## Step 0: Load the skill
 
@@ -83,13 +86,18 @@ it against the code it would touch. If the better shape is not concretely better
 
 When the caller gives an **Advised design**, review the change AGAINST it instead of designing
 from scratch. Compare the code with it, and read the deviations the change recorded
-(`deviated from advised design -- ...` lines in its Design decisions or task log). Every finding
-is one of two kinds:
+(`deviated from advised design -- ...` lines in its Design decisions or task log) from the
+**Recorded deviations** input. Each finding that touches the advised design is one of two kinds:
 
 - **drift**: the code departs from the advised design without a recorded reason, or a recorded
   deviation does not hold up against the code;
 - **design flaw**: the advised design itself was wrong for this code, shown by the friction the
   code now has.
+
+When the caller passed no **Recorded deviations** input at all, a departure is **unverified**,
+not drift: the record may exist but was not passed. When the input was passed, a departure it
+does not list is drift. A finding on code the advised design does not cover is **outside the
+advised design**, and the core questions above still apply to it.
 
 A choice that followed the advised design and reads well is a choice you would make again. Do
 not invent a new design where the advised one holds: a shape you could sketch instead is not a
@@ -129,7 +137,7 @@ DESIGN_RETROSPECTIVE: CLEAN
    - **Why**: <the maintainability or reuse gain, or the bug class it prevents>
    - **Size**: small | medium | large
    - **Confidence**: Strong | Worth doing | Speculative
-   - **Against the advised design**: drift | design flaw | n/a (no advised design)
+   - **Against the advised design**: drift | design flaw | unverified | outside the advised design | n/a (no advised design)
 
 ## Choices I would make again
 
