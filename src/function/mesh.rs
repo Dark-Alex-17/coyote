@@ -9449,6 +9449,9 @@ mod tests {
                 "{:?}",
                 ctx.app.mesh.correlations().list()
             );
+            let threads = ctx.app.mesh.sent_threads().unwrap();
+            assert!(threads.sent().is_empty(), "{:?}", threads.sent());
+            assert!(!keeps_any_recipient(&ctx));
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             stub.stop().await;
