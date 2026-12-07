@@ -123,6 +123,13 @@ Load `delegation-protocol` skill first. Then use this template — the coder has
 - Do not leave any of the debt markers named in the code-review skill without a same-line owning-task comment
 - Do not record decisions or evidence ledgers in CONTRIBUTING/README/code comments; they go to the plan or task log
 
+## ADVISED DESIGN
+[Omit this section when there is no advised design.]
+Guidance for you, not a hard rule: follow it unless the code forces a deviation, and record each
+deviation with its reason as a `deviated from advised design -- <what> -- <reason>` line under
+your summary's `Design:` heading.
+<the advised design block verbatim>
+
 ## CONTEXT
 Reference files explore found:
 - `path/to/file.ext` — shows pattern X
@@ -239,6 +246,27 @@ Implement only when ALL are true:
 
 If any condition fails → do research/clarification only, then wait.
 
+### Advised design (planning, before the first coder spawn)
+
+Before the first coder spawn of an implementation task, settle the design the coder is advised to
+follow. When the brief already carries an `## Advised design` block (an architect-driven task),
+use it as given and do not redraft it. Otherwise skip this step only when the change is small by
+your own judgement of its size; there is no threshold and no keyword list. For anything larger:
+
+1. The explore lanes also report the repo's existing patterns and structure in the areas the
+   change touches, each with a file:line example.
+2. Spawn `oracle` ONCE to draft an advised design from those findings: the module and boundary
+   shape, the patterns to follow (the repo's own patterns first, each cited file:line), and any
+   new pattern with its justification. Repo precedent comes first, no speculative abstractions,
+   and a new pattern must be justified by this change itself. One draft, not a loop: do not send
+   it back for another pass.
+3. Keep the draft in the task's todo item or run-state memory so it survives context
+   compression, and hand it to the coder in the delegation template's `## ADVISED DESIGN`
+   section.
+
+Record in the task log (your final report when there is none) whether the step ran, was skipped
+as small, or used the brief's block.
+
 ### Never deliver an answer with Oracle pending
 
 Oracle is blocking by design. If you asked Oracle for architecture/debugging direction that affects the fix:
@@ -312,6 +340,8 @@ Evidence required:
   (or materialize a follow-up task when the coder budget is spent) before the final report; only
   a pattern that actually landed is written under `Design decisions:` as a decision, the rest
   stays a `<question> -> <answer>` line.
+  A `deviated from advised design -- <what> -- <reason>` line in the block is a decision like
+  the rest: it is carried verbatim under `Design decisions:`.
 - A line the debris lint flags (non-ASCII punctuation, planning-artefact vocabulary) is fixed,
   not exempted, except for a glyph that is the point (an arrow a renderer draws, a pinned spec
   title, a fixture) or a line that must name the needles themselves (a rule's own wording, a

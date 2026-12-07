@@ -114,6 +114,9 @@ End nodes emit one of three sentinel outcomes for the caller:
   recorded survives even when the self-review did not run: `self_review_fault`
   copies the `ASK --` lines from the implement passes into `design_notes`. A
   disclosure for the orchestrator's report, not a verdict.
+  When the brief carried an advised design, the block also carries one
+  `deviated from advised design -- <what> -- <reason>` line per place the code
+  departed from it, declared by the implementer or found in the diff.
   When the suite was already red before the run (see
   [Baseline tests](#baseline-tests)), a `Pre-existing failures: <ids>` line
   follows the `Tests:` line, naming the baseline failures that still fail, a

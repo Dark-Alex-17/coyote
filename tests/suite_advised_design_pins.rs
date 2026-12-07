@@ -3,8 +3,17 @@
 //! patterns, oracle drafts the PLAN's `## Advised design` section once, both
 //! plan gates check it is grounded, Phase D slices it into every task's
 //! index.md, and the Sisyphus spawn carries the task's block as guidance.
-//! The architect prose applies in every mode, so it must sit outside the
-//! `<!-- when:` blocks.
+//!
+//! It also pins how the advised design reaches the coder: Sisyphus uses a
+//! brief's block as given or, for a change it judges not small, has oracle
+//! draft one once, passes it in the coder template's `## ADVISED DESIGN`
+//! section and carries deviation lines under `Design decisions:`. The coder
+//! treats the block as tier-1 precedent, records each deviation under its
+//! `Design:` heading, and its self-review carries those lines into
+//! `design_notes`; the coder README documents the line.
+//!
+//! The architect and Sisyphus prose applies in every mode, so it must sit
+//! outside the `<!-- when:` blocks.
 
 use std::fs;
 use std::path::Path;
@@ -47,6 +56,36 @@ fn assert_section_anchors(what: &str, text: &str, anchors: &[&str]) {
     let prose = flat(text);
     for anchor in anchors {
         assert!(prose.contains(anchor), "{what} lost anchor {anchor:?}");
+    }
+}
+
+/// Asserts each anchor is found in the flattened `rel` and lies outside every
+/// `<!-- when:` ... `<!-- end -->` block.
+fn assert_outside_conditional_blocks(rel: &str, anchors: &[&str]) {
+    let prose = flat(&agent_file(rel));
+    let mut blocks = Vec::new();
+    let mut cursor = 0;
+    while let Some(i) = prose[cursor..].find("<!-- when:") {
+        let open = cursor + i;
+        let close = prose[open..]
+            .find("<!-- end -->")
+            .map(|j| open + j)
+            .unwrap_or_else(|| panic!("unclosed conditional block at byte {open} of {rel}"));
+        blocks.push(open..close);
+        cursor = close;
+    }
+    assert!(
+        !blocks.is_empty(),
+        "{rel} has no conditional blocks to check"
+    );
+    for anchor in anchors {
+        let at = prose
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{rel} lost anchor {anchor:?}"));
+        assert!(
+            !blocks.iter().any(|b| b.contains(&at)),
+            "{anchor:?} in {rel} must sit outside every conditional block"
+        );
     }
 }
 
@@ -131,37 +170,15 @@ fn architect_spawn_context_carries_the_block_as_guidance() {
 
 #[test]
 fn architect_advised_design_prose_sits_outside_every_conditional_block() {
-    let prose = flat(&agent_file(ARCHITECT));
-    let mut blocks = Vec::new();
-    let mut cursor = 0;
-    while let Some(i) = prose[cursor..].find("<!-- when:") {
-        let open = cursor + i;
-        let close = prose[open..]
-            .find("<!-- end -->")
-            .map(|j| open + j)
-            .unwrap_or_else(|| panic!("unclosed conditional block at byte {open}"));
-        blocks.push(open..close);
-        cursor = close;
-    }
-    assert!(
-        !blocks.is_empty(),
-        "the architect prompt has no conditional blocks to check"
-    );
-    for anchor in PHASE_B_ANCHORS
+    let anchors: Vec<&str> = PHASE_B_ANCHORS
         .iter()
         .chain(&GATE_1_ANCHORS)
         .chain(&GATE_2_ANCHORS)
         .chain(&PHASE_D_ANCHORS)
         .chain(&SPAWN_CONTEXT_ANCHORS)
-    {
-        let at = prose
-            .find(anchor)
-            .unwrap_or_else(|| panic!("architect prompt lost anchor {anchor:?}"));
-        assert!(
-            !blocks.iter().any(|b| b.contains(&at)),
-            "{anchor:?} must sit outside every conditional block"
-        );
-    }
+        .copied()
+        .collect();
+    assert_outside_conditional_blocks(ARCHITECT, &anchors);
 }
 
 #[test]
@@ -239,6 +256,177 @@ fn plan_review_checks_the_advised_design() {
             "Does it prefer repo precedent?",
             "a new pattern without a justification tied to this change",
             "does each task's `## Advised design` block match the PLAN section",
+        ],
+    );
+}
+
+const SISYPHUS: &str = "sisyphus/instructions.md";
+const SISYPHUS_PLANNING: &str = "### Advised design (planning, before the first coder spawn)";
+const SISYPHUS_ORACLE_PENDING: &str = "### Never deliver an answer with Oracle pending";
+const SISYPHUS_TEMPLATE: &str = "### Coder delegation format (MANDATORY)";
+const SISYPHUS_CONTINUITY: &str = "### Session continuity";
+const SISYPHUS_DEBT: &str = "### Debt and decisions after a coder returns";
+const SISYPHUS_COMMENT_HYGIENE: &str = "### Comment hygiene over the final diff";
+
+const SISYPHUS_PLANNING_ANCHORS: [&str; 9] = [
+    "When the brief already carries an `## Advised design` block (an architect-driven task), use \
+     it as given and do not redraft it.",
+    "skip this step only when the change is small by your own judgement of its size; there is no \
+     threshold and no keyword list.",
+    "The explore lanes also report the repo's existing patterns and structure in the areas the \
+     change touches, each with a file:line example.",
+    "Spawn `oracle` ONCE to draft an advised design from those findings: the module and boundary \
+     shape, the patterns to follow (the repo's own patterns first, each cited file:line), and any \
+     new pattern with its justification.",
+    "Repo precedent comes first, no speculative abstractions, and a new pattern must be justified \
+     by this change itself.",
+    "One draft, not a loop",
+    "Keep the draft in the task's todo item or run-state memory so it survives context compression",
+    "the delegation template's `## ADVISED DESIGN` section.",
+    "whether the step ran, was skipped as small, or used the brief's block.",
+];
+
+const SISYPHUS_TEMPLATE_ANCHORS: [&str; 4] = [
+    "[Omit this section when there is no advised design.]",
+    "Guidance for you, not a hard rule: follow it unless the code forces a deviation",
+    "record each deviation with its reason as a `deviated from advised design -- <what> -- \
+     <reason>` line under your summary's `Design:` heading.",
+    "<the advised design block verbatim>",
+];
+
+const SISYPHUS_DEBT_ANCHORS: [&str; 1] = [
+    "A `deviated from advised design -- <what> -- <reason>` line in the block is a decision like \
+     the rest: it is carried verbatim under `Design decisions:`.",
+];
+
+/// The coder graph node `name`, from its `  name:` heading to the heading of
+/// the node declared after it.
+fn coder_node<'a>(graph: &'a str, name: &str, next: &str) -> &'a str {
+    section(graph, &format!("\n  {name}:\n"), &format!("\n  {next}:\n"))
+}
+
+#[test]
+fn sisyphus_plans_an_advised_design_before_the_first_coder_spawn() {
+    let text = agent_file(SISYPHUS);
+    let implementation_gate = section(&text, "## Phase 5", "## Phase 6");
+    let planning = section(
+        implementation_gate,
+        SISYPHUS_PLANNING,
+        SISYPHUS_ORACLE_PENDING,
+    );
+    assert_section_anchors(
+        "sisyphus advised design planning",
+        planning,
+        &SISYPHUS_PLANNING_ANCHORS,
+    );
+}
+
+#[test]
+fn sisyphus_coder_template_carries_the_advised_design_as_guidance() {
+    let text = agent_file(SISYPHUS);
+    let template = section(&text, SISYPHUS_TEMPLATE, SISYPHUS_CONTINUITY);
+    let advised = section(template, "\n## ADVISED DESIGN\n", "\n## CONTEXT\n");
+    assert!(
+        section(template, "\n## MUST NOT DO\n", "\n## CONTEXT\n").contains("\n## ADVISED DESIGN\n"),
+        "the coder template's ## ADVISED DESIGN section sits between MUST NOT DO and CONTEXT"
+    );
+    assert_section_anchors(
+        "sisyphus coder template ## ADVISED DESIGN",
+        advised,
+        &SISYPHUS_TEMPLATE_ANCHORS,
+    );
+}
+
+#[test]
+fn sisyphus_carries_advised_design_deviations_under_design_decisions() {
+    let text = agent_file(SISYPHUS);
+    let debt = section(&text, SISYPHUS_DEBT, SISYPHUS_COMMENT_HYGIENE);
+    assert_section_anchors("sisyphus debt and decisions", debt, &SISYPHUS_DEBT_ANCHORS);
+}
+
+#[test]
+fn sisyphus_advised_design_prose_sits_outside_every_conditional_block() {
+    let anchors: Vec<&str> = SISYPHUS_PLANNING_ANCHORS
+        .iter()
+        .chain(&SISYPHUS_TEMPLATE_ANCHORS)
+        .chain(&SISYPHUS_DEBT_ANCHORS)
+        .copied()
+        .collect();
+    assert_outside_conditional_blocks(SISYPHUS, &anchors);
+}
+
+#[test]
+fn coder_plan_names_planned_advised_design_deviations() {
+    let graph = agent_file("coder/graph.yaml");
+    let analyze = coder_node(&graph, "analyze_request", "analyze_fault");
+    assert_section_anchors(
+        "coder analyze_request",
+        analyze,
+        &[
+            "the `Design:` clause also names each planned deviation from the advised design and its \
+           reason.",
+        ],
+    );
+}
+
+#[test]
+fn coder_structure_rule_treats_the_advised_design_as_precedent() {
+    let graph = agent_file("coder/graph.yaml");
+    let implement = coder_node(&graph, "implement", "implement_fault");
+    let rule_11 = section(
+        implement,
+        "11. Structure follows the repo:",
+        "12. Tests listed",
+    );
+    assert_section_anchors(
+        "coder implement rule 11",
+        rule_11,
+        &[
+            "An `## ADVISED DESIGN` or `## Advised design` block in the brief is guidance: follow \
+             it, and the repo patterns it cites count as tier-1 precedent.",
+            "When the code forces a deviation (a cited pattern does not fit, a boundary is wrong), \
+             deviate and record one line under your summary's `Design:` heading: `deviated from \
+             advised design -- <what> -- <reason>`.",
+            "An advised pattern does not widen the scope: one whose adoption would restructure \
+             code outside the task still goes through tier 3.",
+        ],
+    );
+}
+
+#[test]
+fn coder_self_review_carries_advised_design_deviations() {
+    let graph = agent_file("coder/graph.yaml");
+    let review = coder_node(&graph, "self_review", "self_review_fault");
+    assert_section_anchors(
+        "coder self_review",
+        review,
+        &[
+            "Carry every `deviated from advised design -- ...` line from the implementer's \
+             summaries into `design_notes` verbatim, one per line,",
+            "add any deviation from the brief's advised design the diff shows that the \
+             implementer did not declare, in the same form.",
+        ],
+    );
+    assert!(
+        review.contains("\n      {{initial_prompt}}\n"),
+        "self_review must see the brief to find an undeclared advised-design deviation"
+    );
+}
+
+#[test]
+fn coder_readme_documents_the_deviation_line() {
+    let text = agent_file("coder/README.md");
+    let design_block = section(
+        &text,
+        "The `Design:` block always comes last.",
+        "Pre-existing failures",
+    );
+    assert_section_anchors(
+        "coder README Design: block",
+        design_block,
+        &[
+            "the block also carries one `deviated from advised design -- <what> -- <reason>` line \
+           per place the code departed from it, declared by the implementer or found in the diff.",
         ],
     );
 }

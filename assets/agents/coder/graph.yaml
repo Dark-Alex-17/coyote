@@ -209,7 +209,10 @@ nodes:
       (a Strategy, a table dispatch, a factory, ...), end `plan_summary` with
       a `Design:` clause naming the pattern, the files it lives in and the
       call sites it touches. That clause is what the approval gate and the
-      orchestrator see. Omit it when the approach only follows precedent.
+      orchestrator see. When the brief carries an advised design and the
+      approach will depart from it, the `Design:` clause also names each
+      planned deviation from the advised design and its reason. Omit the
+      clause when the approach only follows precedent and the advised design.
 
       Project directory: {{project_dir}}
     prompt: |
@@ -495,6 +498,14 @@ nodes:
           `Design: ASK` line) on every pass: a fix-loop re-entry writes a
           fresh summary, and the self-review reads the latest one first and
           the earlier passes after it.
+          An `## ADVISED DESIGN` or `## Advised design` block in the brief
+          is guidance: follow it, and the repo patterns it cites count as
+          tier-1 precedent. When the code forces a deviation (a cited
+          pattern does not fit, a boundary is wrong), deviate and record one
+          line under your summary's `Design:` heading:
+          `deviated from advised design -- <what> -- <reason>`. An advised
+          pattern does not widen the scope: one whose adoption would
+          restructure code outside the task still goes through tier 3.
       12. Tests listed under "Tests that already failed before this run"
           were red before you started: do not "fix" them unless the request
           asks you to, and never write a new test that encodes the
@@ -683,6 +694,10 @@ nodes:
       `Design: DO/DEFER/DON'T/n/a` verdict line goes in review_notes or
       your own note, never in design_notes. When there is nothing to
       disclose, `design_notes` is an empty string, never null.
+      Carry every `deviated from advised design -- ...` line from the
+      implementer's summaries into `design_notes` verbatim, one per line, and
+      add any deviation from the brief's advised design the diff shows that
+      the implementer did not declare, in the same form.
 
       Do NOT flag:
         - Style preferences if the pattern matches existing code in the repo
@@ -710,6 +725,9 @@ nodes:
 
       ## What the implementation was supposed to do
       {{plan_summary}}
+
+      ## The orchestrator's request (judge deviations against its advised design)
+      {{initial_prompt}}
 
       ## Build result
       {{build_verdict}}
