@@ -2519,11 +2519,11 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let peers_section = section("Mesh-Commands.md", &page, "### `.mesh people list`");
-    let sample = peers_section
-        .split("```text\n")
-        .nth(1)
-        .and_then(|block| block.split("\n```").next())
-        .expect("the `.mesh people list` section opens with a text sample");
+    let (above_lines, lines_block) = peers_section.split_once("```text\n").expect(
+        "the `.mesh people list` section quotes the lines under its table in a text sample",
+    );
+    let lines_block = lines_block.split("\n```").next().unwrap();
+    let sample = format!("{above_lines}```text\n{lines_block}");
     let header = mesh_table_header("render_peers", "user", 7);
     assert_eq!(
         header,
@@ -2538,7 +2538,10 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
         ],
         "render_peers heads the table differently; update the sample and this test"
     );
-    let table = boxed_table("the `.mesh people list` sample", sample);
+    let table = markdown_table(
+        "Mesh-Commands.md's `.mesh people list` section",
+        above_lines,
+    );
     assert_eq!(table[0], header, "the sample's header:\n{sample}");
     for cells in &table[1..] {
         assert!(
@@ -2546,11 +2549,7 @@ fn the_mesh_peers_sample_rows_follow_the_marker_rule_the_code_applies() {
             "the key-changed remedy is a line under the table, not a state cell: {sample}"
         );
     }
-    let footer: Vec<&str> = sample
-        .lines()
-        .skip_while(|line| !line.starts_with('└'))
-        .skip(1)
-        .collect();
+    let footer: Vec<&str> = lines_block.lines().collect();
     let count_at = footer
         .iter()
         .position(|line| line.ends_with(" sessions."))
@@ -2785,12 +2784,10 @@ fn the_mesh_pages_name_sessions_and_labels_as_the_code_formats_them() {
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let peers_section = section("Mesh-Commands.md", &page, "### `.mesh people list`");
-    let sample = peers_section
-        .split("```text\n")
-        .nth(1)
-        .and_then(|block| block.split("\n```").next())
-        .expect("the `.mesh people list` section opens with a text sample");
-    let names: Vec<(String, String)> = boxed_table("the `.mesh people list` sample", sample)[1..]
+    let names: Vec<(String, String)> = markdown_table(
+        "Mesh-Commands.md's `.mesh people list` section",
+        &peers_section,
+    )[1..]
         .iter()
         .map(|cells| (cells[0].clone(), cells[1].clone()))
         .collect();
@@ -5152,53 +5149,81 @@ fn every_section_link_into_the_restructured_pages_resolves_to_a_heading() {
     );
 }
 
-/// The cells of a box-drawn table's line, trimmed: the `.mesh` tables draw the outer
-/// border with a solid vertical bar (U+2502) and the seams between cells with a dashed one (U+250A).
-fn boxed_cells(line: &str) -> Vec<String> {
-    let mut cells: Vec<String> = line
-        .split(['│', '┆'])
-        .map(|cell| cell.trim().to_string())
-        .collect();
-    cells.remove(0);
-    cells.pop();
-    cells
+/// The cells of a markdown table row as the page shows them: a cell that is one code span
+/// reads as the text inside it.
+fn shown_cells(row: &str) -> Vec<String> {
+    table_cells(row)
+        .into_iter()
+        .map(|cell| {
+            match cell
+                .strip_prefix('`')
+                .and_then(|code| code.strip_suffix('`'))
+            {
+                Some(code) if !code.contains('`') => code.to_string(),
+                _ => cell,
+            }
+        })
+        .collect()
 }
 
-/// The header and body rows of the box-drawn table in `sample`, one `Vec` of cells per
-/// row; the first row is the header. Every line of the table is the same width, as the
-/// renderer draws it, and every row has the header's cell count.
-fn boxed_table(label: &str, sample: &str) -> Vec<Vec<String>> {
-    let lines: Vec<&str> = sample
-        .lines()
-        .skip_while(|line| !line.starts_with('┌'))
-        .take_while(|line| !line.starts_with('└'))
-        .collect();
-    assert!(
-        !lines.is_empty(),
-        "{label}: no box-drawn table in the sample:\n{sample}"
-    );
-    let width = lines[0].chars().count();
-    for line in &lines {
+/// The markdown tables in `text` outside its fenced blocks, each as one `Vec` of cells per
+/// row with the header first: a header row, its `---` separator, then the body rows up to
+/// the first line that is not a row. The separator and every body row have the header's
+/// cell count.
+fn markdown_tables(label: &str, text: &str) -> Vec<Vec<Vec<String>>> {
+    let is_separator = |row: &str| {
+        row.starts_with('|')
+            && table_cells(row).iter().all(|cell| {
+                let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+                !dashes.is_empty() && dashes.chars().all(|c| c == '-')
+            })
+    };
+    let mut tables = Vec::new();
+    let mut in_fence = false;
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || !line.starts_with('|') {
+            continue;
+        }
+        let Some(separator) = lines.next_if(|next| is_separator(next)) else {
+            continue;
+        };
+        let header = shown_cells(line);
         assert_eq!(
-            line.chars().count(),
-            width,
-            "{label}: the table's lines are not all one width:\n{sample}"
+            table_cells(separator).len(),
+            header.len(),
+            "{label}: a table's separator has not the header's cell count: {separator:?}"
         );
+        let mut rows = vec![header];
+        while let Some(row) = lines.next_if(|next| next.starts_with('|')) {
+            let cells = shown_cells(row);
+            assert_eq!(
+                cells.len(),
+                rows[0].len(),
+                "{label}: a row has not the header's cell count: {cells:?}"
+            );
+            rows.push(cells);
+        }
+        tables.push(rows);
     }
-    let rows: Vec<Vec<String>> = lines
-        .iter()
-        .filter(|line| line.starts_with('│'))
-        .map(|line| boxed_cells(line))
-        .collect();
-    let columns = rows[0].len();
-    for row in &rows {
-        assert_eq!(
-            row.len(),
-            columns,
-            "{label}: a row has not the header's cell count: {row:?}"
-        );
-    }
-    rows
+    tables
+}
+
+/// The header and body rows of the first markdown table in `text`, as `markdown_tables`
+/// reads them.
+fn markdown_table(label: &str, text: &str) -> Vec<Vec<String>> {
+    markdown_tables(label, text)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            panic!(
+                "{label} has no markdown table (a header row, a `---` separator and body rows):\n{text}"
+            )
+        })
 }
 
 /// The `.mesh config show` sample on the Commands page is the key/value table
@@ -5235,14 +5260,8 @@ fn the_commands_page_info_sample_is_the_key_value_table_the_code_draws() {
     let Some(wiki) = wiki_dir() else { return };
     let page = read(wiki.join("Mesh-Commands.md"));
     let info = section("Mesh-Commands.md", &page, "### `.mesh config show`");
-    let sample = info
-        .split("```text\n")
-        .skip(1)
-        .map(|block| block.split("\n```").next().unwrap())
-        .find(|block| block.starts_with('┌'))
-        .expect("the `.mesh config show` section has a text block that is a table");
-    let rows = boxed_table("the `.mesh config show` sample", sample);
-    assert_eq!(rows[0], header, "the sample's header:\n{sample}");
+    let rows = markdown_table("Mesh-Commands.md's `.mesh config show` section", &info);
+    assert_eq!(rows[0], header, "the sample's header: {rows:?}");
     let interface_rows: Vec<&Vec<String>> = rows
         .iter()
         .filter(|row| row[0] == "interfaces[0]")
@@ -5250,7 +5269,7 @@ fn the_commands_page_info_sample_is_the_key_value_table_the_code_draws() {
     assert_eq!(
         interface_rows.len(),
         1,
-        "the `.mesh config show` sample shows one interfaces[0] row:\n{sample}"
+        "the `.mesh config show` sample shows one interfaces[0] row: {rows:?}"
     );
     assert_eq!(
         interface_rows[0][1], "local rnsd at 127.0.0.1:37428  connected",
@@ -5269,7 +5288,7 @@ fn the_commands_page_info_sample_is_the_key_value_table_the_code_draws() {
             "envoy memory",
             "propagation_nodes",
         ],
-        "the sample is the node facts of a fresh node, in the order the code draws them:\n{sample}"
+        "the sample is the node facts of a fresh node, in the order the code draws them: {rows:?}"
     );
     assert!(
         info.contains(&format!("`{node_off}`")),
@@ -5314,17 +5333,6 @@ fn the_commands_page_info_sample_is_the_key_value_table_the_code_draws() {
         !mesh.contains("`selection`"),
         "Mesh.md still points at a `selection` row"
     );
-}
-
-/// The ```text blocks of `section_text` that carry a box-drawn table, each with the plain
-/// lines around it.
-fn table_samples(section_text: &str) -> Vec<&str> {
-    section_text
-        .split("```text\n")
-        .skip(1)
-        .map(|block| block.split("\n```").next().unwrap())
-        .filter(|block| block.contains('┌'))
-        .collect()
 }
 
 /// The header `render` in `src/repl/mesh.rs` hands `mesh_table`: the `columns` literals
@@ -5379,54 +5387,55 @@ fn the_knocks_and_shares_samples_use_the_code_table_headers() {
     let Some(wiki) = wiki_dir() else { return };
     let commands = read(wiki.join("Mesh-Commands.md"));
     let knocks_section = section("Mesh-Commands.md", &commands, "### `.mesh access requests`");
-    let samples = table_samples(&knocks_section);
+    let samples = markdown_tables(
+        "Mesh-Commands.md's `.mesh access requests` section",
+        &knocks_section,
+    );
     assert_eq!(
         samples.len(),
         1,
         "the `.mesh access requests` section carries one table sample:\n{knocks_section}"
     );
     assert_eq!(
-        boxed_table("the `.mesh access requests` sample", samples[0])[0],
-        knocks,
-        "the `.mesh access requests` sample's header:\n{}",
+        samples[0][0], knocks,
+        "the `.mesh access requests` sample's header: {:?}",
         samples[0]
     );
 
     let sharing = read(wiki.join("Mesh-File-Sharing.md"));
     let shares_section = section("Mesh-File-Sharing.md", &sharing, "### `.mesh files list`");
-    let samples = table_samples(&shares_section);
+    let samples = markdown_tables(
+        "Mesh-File-Sharing.md's `.mesh files list` section",
+        &shares_section,
+    );
     assert_eq!(
         samples.len(),
         2,
         "the `.mesh files list` section carries the rules sample and the --effective sample:\n{shares_section}"
     );
     assert_eq!(
-        boxed_table("the `.mesh files list` sample", samples[0])[0],
-        rules,
-        "the `.mesh files list` sample's header:\n{}",
+        samples[0][0], rules,
+        "the `.mesh files list` sample's header: {:?}",
         samples[0]
     );
-    let effective_table = boxed_table("the `.mesh files list --effective` sample", samples[1]);
+    let effective_table = &samples[1];
     assert_eq!(
         effective_table[0], effective,
-        "the `.mesh files list --effective` sample's header:\n{}",
-        samples[1]
+        "the `.mesh files list --effective` sample's header: {effective_table:?}"
     );
     for cells in &effective_table[1..] {
         assert!(
             verdicts.contains(&cells[1]),
-            "the verdict {:?} of {:?} is not one render_effective_shares prints:\n{}",
+            "the verdict {:?} of {:?} is not one render_effective_shares prints: {effective_table:?}",
             cells[1],
-            cells[0],
-            samples[1]
+            cells[0]
         );
     }
     assert!(
         effective_table[1..]
             .iter()
             .any(|cells| cells[1] == "shared"),
-        "the `--effective` sample shows a file a fetch would get as `shared`:\n{}",
-        samples[1]
+        "the `--effective` sample shows a file a fetch would get as `shared`: {effective_table:?}"
     );
 }
 

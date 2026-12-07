@@ -266,7 +266,10 @@ fn a_crowded_footer_drops_the_label_before_the_mute() {
         file(&mut harness, NoticeSource::Job, "job_1", "done");
         let frame = harness.draw();
         assert_welcome_snapshot(&format!("narrow_footer_{width}x{height}"), &frame);
-        assert!(!frame.contains("notifications"), "{frame}");
+        assert!(
+            !row_text(&harness, height - 1).contains("notifications"),
+            "{frame}"
+        );
         if width == 80 {
             assert!(
                 row_text(&harness, height - 1).contains(" . ● 1 (muted)"),
@@ -971,14 +974,15 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
             .map(|line| line.to_string())
             .unwrap_or_default()
     };
-    let with_notices = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notices  Ctrl+X = todo";
+    let with_notices =
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo";
     let mut harness = Harness::standalone(80, 24);
     assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
 
     file(&mut harness, NoticeSource::Job, "job_1", "done");
     assert_eq!(status(&harness, 80), with_notices);
     assert!(harness.draw().contains(with_notices));
-    let without_todo = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notices";
+    let without_todo = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications";
     assert_eq!(status(&harness, without_todo.len() as u16), without_todo);
     assert_eq!(
         status(&harness, without_todo.len() as u16 - 1),
@@ -987,7 +991,7 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
     harness.type_text("draft");
     assert_eq!(
         status(&harness, 80),
-        "Alt+T = tasks  Alt+S = threads  Alt+A = notices  Ctrl+X = todo"
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo"
     );
     press_ctrl(&mut harness, 'c');
 
@@ -1126,6 +1130,26 @@ fn notices_filed_while_the_list_is_open_stay_unread_until_it_is_reopened() {
         !cell_at(&harness, 3, "Jo: knocks")
             .modifier
             .contains(Modifier::BOLD)
+    );
+}
+
+#[test]
+fn reopening_the_list_with_nothing_unread_queues_no_change() {
+    let mut ctx = chat_ctx();
+    let mut harness = Harness::for_ctx(&ctx);
+    harness.app.sync_from_ctx(&mut ctx);
+    file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
+    open_the_list(&mut harness);
+    harness.press(KeyCode::Esc);
+    harness.app.notices.sync_with(&mut ctx);
+    assert_eq!(ctx.notices.unread(), 0);
+    assert_eq!(harness.app.notices.store().newest_first().len(), 1);
+
+    open_the_list(&mut harness);
+    assert!(
+        harness.app.notices.pending().is_empty(),
+        "{:?}",
+        harness.app.notices.pending()
     );
 }
 
@@ -1555,6 +1579,9 @@ fn list_rows_colour_the_needs_you_mark_bold_the_unread_label_and_fade_read_rows(
     let frame = harness.draw();
     let theme = &harness.app.theme;
 
+    let selection = cell_at(&harness, 2, "▸");
+    assert_eq!(selection.fg, theme.notice_frame.fg.unwrap(), "{frame}");
+    assert!(selection.modifier.contains(Modifier::BOLD), "{frame}");
     let mark = cell_at(&harness, 2, "●");
     assert_eq!(mark.fg, theme.notice_needs_you.fg.unwrap(), "{frame}");
     let unread_label = cell_at(&harness, 2, "Contact request");
@@ -1905,6 +1932,7 @@ fn file_jobs(harness: &mut Harness, who: &str, count: usize) {
 /// is short of the store's cap, so a dismissed notice would still be in the
 /// context's store had the dismissal not reached it. The override rules
 /// are tested on `PendingNoticeChanges` in `config::notices`.
+/// `PendingNoticeChanges` says why equality is claimed only below the cap.
 #[test]
 fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
     let flood = NOTICES_MAX / 4;
@@ -1942,6 +1970,7 @@ fn a_flood_of_filings_after_dismiss_all_or_read_all_keeps_them_in_force() {
 /// Single dismissals and reads made while the context is away reach it
 /// past floods of filings, and both stores end equal. The override rules
 /// are tested on `PendingNoticeChanges` in `config::notices`.
+/// `PendingNoticeChanges` says why equality is claimed only below the cap.
 #[test]
 fn a_flood_between_single_dismissals_and_reads_keeps_them_in_force() {
     let flood = NOTICES_MAX / 4;

@@ -2,6 +2,8 @@
 //! The full-screen UI files them as they happen; a session keeps them, read or not, so
 //! they outlive the run that saw them.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::mesh::display_chars;
@@ -80,24 +82,61 @@ impl NoticeSource {
     }
 }
 
+/// Read back through `RawNotice`, so a loaded notice is cleaned and cut as
+/// a new one is, and one of a kind that needs the user still does, even
+/// when it was saved without the flag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawNotice")]
 pub struct Notice {
     id: String,
     source: NoticeSource,
     who: String,
     /// One line; the full text is `body`, which may be Markdown.
     summary: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     body: String,
     /// A command the user can run to act on the notice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_step: Option<String>,
+    needs_you: bool,
+    read: bool,
+    /// Unix seconds.
+    received: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "Notice")]
+struct RawNotice {
+    id: String,
+    source: NoticeSource,
+    who: String,
+    summary: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
     next_step: Option<String>,
     #[serde(default)]
     needs_you: bool,
     #[serde(default)]
     read: bool,
-    /// Unix seconds.
     received: i64,
+}
+
+impl From<RawNotice> for Notice {
+    fn from(raw: RawNotice) -> Self {
+        Self {
+            id: raw.id,
+            source: raw.source,
+            who: raw.who,
+            summary: raw.summary,
+            body: raw.body,
+            next_step: raw.next_step,
+            needs_you: raw.needs_you || raw.source.needs_you(),
+            read: raw.read,
+            received: raw.received,
+        }
+        .cleaned()
+    }
 }
 
 impl Notice {
@@ -228,20 +267,13 @@ pub struct NoticeStore {
     notices: Vec<Notice>,
 }
 
-/// A loaded notice is cleaned and cut as a new one is, and the store is held
-/// to `NOTICES_MAX`, since the session file may have been edited by hand. A
-/// notice of a kind that needs the user still does after a load, even when
-/// it was saved without the flag.
+/// The store is held to `NOTICES_MAX`, since the session file may have
+/// been edited by hand.
 impl<'de> Deserialize<'de> for NoticeStore {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let notices = Vec::<Notice>::deserialize(deserializer)?
-            .into_iter()
-            .map(|mut notice| {
-                notice.needs_you |= notice.source.needs_you();
-                notice.cleaned()
-            })
-            .collect();
-        let mut store = Self { notices };
+        let mut store = Self {
+            notices: Vec::<Notice>::deserialize(deserializer)?,
+        };
         store.shrink_to_cap();
         Ok(store)
     }
@@ -381,43 +413,122 @@ impl NoticeStore {
 }
 
 /// The changes made to one store and not yet made to another, oldest
-/// first. A read or dismissal replaces the kept changes it overrides for
-/// the notices it names, and past `NOTICES_MAX` kept filings only the
-/// oldest filing is dropped, so replaying them never misses a read or a
-/// dismissal and cannot bring a dismissed notice back. Replaying them
-/// leaves both stores the same while the kept filings stay under
-/// `NOTICES_MAX`; past it this queue drops the oldest filing while
-/// `NoticeStore` drops the oldest read notice first.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// first, for replaying onto the other store.
+///
+/// A read or dismissal leaves out the notices an earlier kept change
+/// already reads or dismisses, and a dismissal drops the kept reads of the
+/// notices it names. Neither changes what replay does: a kept filing
+/// stays, so a notice filed into a full store evicts the same notice on
+/// both sides. While no more than `NOTICES_MAX` notices are filed between
+/// drains, replaying the changes onto a store that was the same leaves the
+/// two the same. Past that the oldest filing is dropped, with the reads and
+/// dismissals of it, and the two still end the same while every notice is
+/// unread and none is dismissed; a read or dismissed notice can leave them
+/// different, since `NoticeStore` evicts the oldest read notice first.
+///
+/// `rebase` records the notices the other store holds when the two are
+/// made the same, and a read or dismissal leaves out every notice that is
+/// neither one of those nor filed by a kept change. The other store can
+/// hold no other notice, so a dismissal is never dropped while the notice
+/// it names can still be in the other store, and a dismissed notice cannot
+/// come back. The queue so keeps at most `NOTICES_MAX` filings, and each
+/// notice is named by at most one kept read and one kept dismissal: the
+/// kept reads name at most `2 * NOTICES_MAX` notices, and so do the kept
+/// dismissals.
+#[derive(Debug, Default)]
 pub struct PendingNoticeChanges {
     changes: Vec<NoticeChange>,
+    /// Empty until the first `rebase`.
+    base: HashSet<String>,
 }
 
 impl PendingNoticeChanges {
-    pub fn push(&mut self, change: NoticeChange) {
-        if !matches!(change, NoticeChange::Filed(_)) {
-            self.drop_overridden(change.names(), change.is_dismissal());
-        }
-        self.changes.push(change);
-        let is_filed = |kept: &NoticeChange| matches!(kept, NoticeChange::Filed(_));
-        while self.changes.iter().filter(|kept| is_filed(kept)).count() > NOTICES_MAX {
-            let Some(oldest) = self.changes.iter().position(is_filed) else {
-                break;
-            };
-            self.changes.remove(oldest);
-        }
+    /// Sets the notices the other store holds, once the two are the same.
+    pub fn rebase(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.base = ids.into_iter().collect();
     }
 
-    /// Drops the kept changes about `ids` that a read of them, or with
-    /// `dismissal` a dismissal of them, makes pointless; a read leaves a
-    /// kept filing or dismissal alone.
-    fn drop_overridden(&mut self, ids: &[String], dismissal: bool) {
+    pub fn push(&mut self, mut change: NoticeChange) {
+        let dismissal = change.is_dismissal();
+        match &mut change {
+            NoticeChange::Filed(_) => {}
+            NoticeChange::Read(ids) | NoticeChange::Dismissed(ids) => {
+                ids.retain(|id| self.may_be_held(id) && !self.already_named(id, dismissal));
+                if dismissal {
+                    self.drop_reads_of(ids);
+                }
+            }
+        }
+        if change.names().is_empty() {
+            return;
+        }
+        self.changes.push(change);
+        self.drop_oldest_filings();
+    }
+
+    /// Whether the other store can hold `id` once the kept changes are
+    /// replayed onto it.
+    fn may_be_held(&self, id: &str) -> bool {
+        self.base.contains(id)
+            || self
+                .changes
+                .iter()
+                .any(|kept| matches!(kept, NoticeChange::Filed(notice) if notice.id == id))
+    }
+
+    /// Whether a kept dismissal, or unless `dismissals_only` a kept read,
+    /// names `id`. A read or dismissal replayed after it changes nothing
+    /// for that notice, while dropping the earlier one would replay it
+    /// late, after filings that may evict by it.
+    fn already_named(&self, id: &str, dismissals_only: bool) -> bool {
+        self.changes.iter().any(|kept| match kept {
+            NoticeChange::Filed(_) => false,
+            NoticeChange::Read(_) if dismissals_only => false,
+            NoticeChange::Read(ids) | NoticeChange::Dismissed(ids) => {
+                ids.iter().any(|named| named == id)
+            }
+        })
+    }
+
+    /// The store evicts the oldest read notice first, so while a read
+    /// notice is held every notice evicted was a read one filed before it.
+    /// Replaying it unread up to its dismissal evicts the same notices.
+    fn drop_reads_of(&mut self, ids: &[String]) {
         self.changes.retain_mut(|kept| match kept {
-            NoticeChange::Filed(notice) => !(dismissal && ids.contains(&notice.id)),
-            NoticeChange::Dismissed(_) if !dismissal => true,
-            NoticeChange::Read(kept_ids) | NoticeChange::Dismissed(kept_ids) => {
+            NoticeChange::Read(kept_ids) => {
                 kept_ids.retain(|id| !ids.contains(id));
                 !kept_ids.is_empty()
+            }
+            NoticeChange::Filed(_) | NoticeChange::Dismissed(_) => true,
+        });
+    }
+
+    /// Past `NOTICES_MAX` kept filings the oldest go, and with them the
+    /// kept reads and dismissals of those notices, which the other store
+    /// will never hold.
+    fn drop_oldest_filings(&mut self) {
+        let filings = self
+            .changes
+            .iter()
+            .filter(|kept| matches!(kept, NoticeChange::Filed(_)))
+            .count();
+        let mut to_drop = filings.saturating_sub(NOTICES_MAX);
+        if to_drop == 0 {
+            return;
+        }
+        let mut dropped = Vec::with_capacity(to_drop);
+        self.changes.retain_mut(|kept| match kept {
+            NoticeChange::Filed(notice) => {
+                if to_drop == 0 {
+                    return true;
+                }
+                to_drop -= 1;
+                dropped.push(notice.id.clone());
+                false
+            }
+            NoticeChange::Read(ids) | NoticeChange::Dismissed(ids) => {
+                ids.retain(|id| !dropped.contains(id));
+                !ids.is_empty()
             }
         });
     }
@@ -822,6 +933,20 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_read_on_its_own_is_cleaned_like_a_new_one() {
+        let yaml = "id: n1\nsource: job\nwho: \"\\e[31mjob_1 \"\nsummary: \"\\e[2Jdone\\nsecond\"\nbody: \"ok\\u202e  \\n\"\nreceived: 1\n";
+        let loaded: Notice = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(loaded.who, "job_1");
+        assert_eq!(loaded.summary, "done");
+        assert_eq!(loaded.body, "ok");
+
+        let knock = "id: n2\nsource: knock\nwho: Jo\nsummary: knocks\nnext_step: \"\\e[2J.mesh envoy answer q-1\\nrm -rf ~\"\nreceived: 2\n";
+        let loaded: Notice = serde_yaml::from_str(knock).unwrap();
+        assert!(loaded.needs_you);
+        assert_eq!(loaded.next_step.as_deref(), Some(".mesh envoy answer q-1"));
+    }
+
+    #[test]
     fn past_the_cap_read_notices_go_first_then_the_oldest_unread() {
         let mut store = NoticeStore::default();
         for received in 0..NOTICES_MAX as i64 {
@@ -878,13 +1003,20 @@ mod tests {
             .collect()
     }
 
+    /// A copy of `shown` for the other store, with the queue emptied and
+    /// rebased on it, as `Notices::sync_with` leaves them.
+    fn synced(shown: &NoticeStore, pending: &mut PendingNoticeChanges) -> NoticeStore {
+        pending.drain();
+        pending.rebase(shown.ids());
+        shown.clone()
+    }
+
     #[test]
     fn below_the_cap_replaying_the_pending_changes_makes_the_other_store_the_same() {
         let mut shown = NoticeStore::default();
         let mut pending = PendingNoticeChanges::default();
         let kept = file(&mut shown, &mut pending, "Jo");
-        let mut other = shown.clone();
-        pending.drain();
+        let mut other = synced(&shown, &mut pending);
 
         let lee = file(&mut shown, &mut pending, "Lee");
         let sam = file(&mut shown, &mut pending, "Sam");
@@ -904,6 +1036,44 @@ mod tests {
     }
 
     #[test]
+    fn at_the_cap_a_notice_filed_and_dismissed_evicts_the_same_notice_on_replay() {
+        let mut shown = NoticeStore::default();
+        let mut pending = PendingNoticeChanges::default();
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX);
+        let mut other = synced(&shown, &mut pending);
+
+        let late = file(&mut shown, &mut pending, "Lee");
+        change(&mut shown, &mut pending, NoticeChange::dismissed(late));
+
+        for change in pending.drain() {
+            other.apply(change);
+        }
+        assert_eq!(other, shown);
+    }
+
+    #[test]
+    fn at_the_cap_a_read_named_again_still_evicts_the_notice_it_read_first_on_replay() {
+        let mut shown = NoticeStore::default();
+        let mut pending = PendingNoticeChanges::default();
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX);
+        let mut other = synced(&shown, &mut pending);
+        let ids = shown.ids();
+
+        change(&mut shown, &mut pending, NoticeChange::read(ids[5].clone()));
+        file(&mut shown, &mut pending, "Lee");
+        change(
+            &mut shown,
+            &mut pending,
+            NoticeChange::Read(vec![ids[5].clone(), ids[6].clone()]),
+        );
+
+        for change in pending.drain() {
+            other.apply(change);
+        }
+        assert_eq!(other, shown);
+    }
+
+    #[test]
     fn past_the_cap_only_the_newest_filings_are_kept() {
         let mut shown = NoticeStore::default();
         let mut pending = PendingNoticeChanges::default();
@@ -917,18 +1087,19 @@ mod tests {
         assert_eq!(other, shown);
     }
 
-    /// A dismissal of every notice drops the kept filings and reads of
-    /// them, so filings after it cannot push it out.
+    /// A dismissal of every notice drops the kept reads of them, and a
+    /// flood past the cap after it drops only filings.
     #[test]
     fn a_dismissal_of_all_replaces_what_it_overrides_and_outlasts_a_flood() {
         let mut shown = NoticeStore::default();
         let mut pending = PendingNoticeChanges::default();
         let jo = file(&mut shown, &mut pending, "Jo");
         let lee = file(&mut shown, &mut pending, "Lee");
+        let mut other = synced(&shown, &mut pending);
         let ids = shown.ids();
         change(&mut shown, &mut pending, NoticeChange::Read(ids.clone()));
         change(&mut shown, &mut pending, NoticeChange::Dismissed(ids));
-        file_jobs(&mut shown, &mut pending, NOTICES_MAX / 4);
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX + 1);
 
         assert!(
             matches!(&pending.changes[0], NoticeChange::Dismissed(ids) if ids == &[jo.clone(), lee.clone()])
@@ -938,17 +1109,21 @@ mod tests {
                 .iter()
                 .any(|change| change.names().contains(&jo) || change.names().contains(&lee))
         );
+        for change in pending.drain() {
+            other.apply(change);
+        }
+        assert_eq!(other, shown);
     }
 
-    /// A dismissal of one notice drops the kept filing, reads and
-    /// dismissals of it, and a read of one drops the kept reads of it,
-    /// with filings coming in between.
+    /// A dismissal of one notice drops the kept reads of it and keeps its
+    /// filing, and a read of one already read adds nothing, with filings
+    /// coming in between.
     #[test]
     fn single_dismissals_and_reads_replace_what_they_override() {
         let mut shown = NoticeStore::default();
         let mut pending = PendingNoticeChanges::default();
         let jo = file(&mut shown, &mut pending, "Jo");
-        pending.drain();
+        synced(&shown, &mut pending);
         let lee = file(&mut shown, &mut pending, "Lee");
         let sam = file(&mut shown, &mut pending, "Sam");
 
@@ -963,7 +1138,7 @@ mod tests {
         change(&mut shown, &mut pending, NoticeChange::read(sam.clone()));
         file_jobs(&mut shown, &mut pending, NOTICES_MAX / 4);
         // The UI never queues a read that changes nothing, so this repeated
-        // read goes straight in to check it still replaces the earlier one.
+        // read goes straight in to check it adds nothing to the earlier one.
         pending.push(NoticeChange::read(sam.clone()));
         change(
             &mut shown,
@@ -975,14 +1150,163 @@ mod tests {
             naming(&pending, &jo),
             [&NoticeChange::dismissed(jo.clone())]
         );
-        assert_eq!(
-            naming(&pending, &lee),
-            [&NoticeChange::dismissed(lee.clone())]
-        );
+        let lee_changes = naming(&pending, &lee);
+        assert_eq!(lee_changes.len(), 2);
+        assert!(matches!(lee_changes[0], NoticeChange::Filed(_)));
+        assert_eq!(lee_changes[1], &NoticeChange::dismissed(lee.clone()));
         let sam_changes = naming(&pending, &sam);
         assert_eq!(sam_changes.len(), 2);
         assert!(matches!(sam_changes[0], NoticeChange::Filed(_)));
         assert_eq!(sam_changes[1], &NoticeChange::read(sam.clone()));
+    }
+
+    #[test]
+    fn a_read_after_a_dismissal_of_the_same_notice_leaves_the_dismissal_in_force() {
+        let mut pending = PendingNoticeChanges::default();
+        pending.rebase(["n1".to_string()]);
+        pending.push(NoticeChange::dismissed("n1"));
+        pending.push(NoticeChange::read("n1"));
+        assert_eq!(pending.drain(), [NoticeChange::dismissed("n1")]);
+    }
+
+    #[test]
+    fn a_read_and_a_dismissal_of_a_notice_the_other_store_holds_are_kept() {
+        let mut pending = PendingNoticeChanges::default();
+        pending.rebase(["n1".to_string(), "n2".to_string()]);
+        pending.push(NoticeChange::read("n1"));
+        pending.push(NoticeChange::dismissed("n2"));
+        assert_eq!(
+            pending.drain(),
+            [NoticeChange::read("n1"), NoticeChange::dismissed("n2")]
+        );
+    }
+
+    #[test]
+    fn a_read_of_a_notice_neither_held_nor_filed_is_dropped() {
+        let mut pending = PendingNoticeChanges::default();
+        pending.rebase(["n1".to_string()]);
+        pending.push(NoticeChange::read("n9"));
+        assert!(pending.is_empty());
+        pending.push(NoticeChange::Read(vec!["n9".to_string(), "n1".to_string()]));
+        assert_eq!(pending.drain(), [NoticeChange::read("n1")]);
+    }
+
+    #[test]
+    fn past_the_cap_a_full_store_flooded_with_unread_notices_ends_the_same() {
+        let mut shown = NoticeStore::default();
+        let mut pending = PendingNoticeChanges::default();
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX);
+        let mut other = synced(&shown, &mut pending);
+
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX + 10);
+        assert_eq!(pending.changes.len(), NOTICES_MAX);
+        for change in pending.drain() {
+            other.apply(change);
+        }
+        assert_eq!(other, shown);
+    }
+
+    /// The store keeps an unread notice the queue has dropped and evicts a
+    /// newer one that was read, so past the cap a read can leave the two
+    /// different.
+    #[test]
+    fn past_the_cap_a_read_notice_can_leave_the_stores_different() {
+        let mut shown = NoticeStore::default();
+        let mut pending = PendingNoticeChanges::default();
+        let oldest = file(&mut shown, &mut pending, "Jo");
+        let read = file(&mut shown, &mut pending, "Lee");
+        change(&mut shown, &mut pending, NoticeChange::read(read.clone()));
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX - 1);
+
+        let mut other = NoticeStore::default();
+        for change in pending.drain() {
+            other.apply(change);
+        }
+        assert!(shown.get(&oldest).is_some() && shown.get(&read).is_none());
+        assert!(other.get(&oldest).is_none() && other.get(&read).is_some());
+    }
+
+    #[test]
+    fn a_long_run_of_single_reads_and_dismissals_keeps_the_queue_bounded() {
+        let mut shown = NoticeStore::default();
+        let mut pending = PendingNoticeChanges::default();
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX);
+        synced(&shown, &mut pending);
+        let held = shown.ids();
+
+        for _ in 0..NOTICES_MAX * 4 {
+            let id = file(&mut shown, &mut pending, "Lee");
+            change(&mut shown, &mut pending, NoticeChange::read(id.clone()));
+            change(&mut shown, &mut pending, NoticeChange::dismissed(id));
+        }
+        for id in held {
+            change(&mut shown, &mut pending, NoticeChange::read(id.clone()));
+            change(&mut shown, &mut pending, NoticeChange::dismissed(id));
+        }
+        assert!(
+            pending.changes.len() <= 5 * NOTICES_MAX,
+            "{}",
+            pending.changes.len()
+        );
+    }
+
+    /// How many names the kept reads, or the kept dismissals, carry, and
+    /// the distinct notices among them.
+    fn named_by_kind(pending: &PendingNoticeChanges, dismissals: bool) -> (usize, HashSet<&str>) {
+        let names: Vec<&str> = pending
+            .changes
+            .iter()
+            .filter(|change| match change {
+                NoticeChange::Filed(_) => false,
+                _ => change.is_dismissal() == dismissals,
+            })
+            .flat_map(|change| change.names().iter().map(String::as_str))
+            .collect();
+        (names.len(), names.into_iter().collect())
+    }
+
+    /// Below the cap replay still makes the stores the same; past it, where
+    /// read and dismissed notices leave that unclaimed, the queue stays
+    /// within its bound.
+    #[test]
+    fn a_flood_far_past_the_cap_with_everything_read_and_dismissed_keeps_the_queue_bounded() {
+        let batch = NOTICES_MAX / 4;
+        let mut shown = NoticeStore::default();
+        let mut pending = PendingNoticeChanges::default();
+        file_jobs(&mut shown, &mut pending, NOTICES_MAX);
+        let base = synced(&shown, &mut pending);
+
+        for filed in (batch..=3 * NOTICES_MAX).step_by(batch) {
+            file_jobs(&mut shown, &mut pending, batch);
+            for (n, id) in shown.ids().into_iter().enumerate() {
+                change(&mut shown, &mut pending, NoticeChange::read(id.clone()));
+                if n % 2 == 0 {
+                    change(&mut shown, &mut pending, NoticeChange::dismissed(id));
+                }
+            }
+
+            let filings = pending
+                .changes
+                .iter()
+                .filter(|change| matches!(change, NoticeChange::Filed(_)))
+                .count();
+            assert!(filings <= NOTICES_MAX, "{filings} filings");
+            for dismissals in [false, true] {
+                let (count, distinct) = named_by_kind(&pending, dismissals);
+                assert_eq!(count, distinct.len(), "dismissals: {dismissals}");
+                assert!(
+                    count <= 2 * NOTICES_MAX,
+                    "{count}, dismissals: {dismissals}"
+                );
+            }
+            if filed <= NOTICES_MAX {
+                let mut other = base.clone();
+                for change in pending.changes.clone() {
+                    other.apply(change);
+                }
+                assert_eq!(other, shown, "after {filed} filed");
+            }
+        }
     }
 
     #[test]
