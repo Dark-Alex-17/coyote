@@ -13091,6 +13091,65 @@ mod tests {
                 started.relay_handle.abort();
             }
 
+            /// A heard row is judged by `authorize` alone, before any thought of asking:
+            /// this node's own seeded grant never lets an unheard sibling destination be
+            /// asked for, yet it allows a sibling whose row is filed, so the tools pass the
+            /// trust gate and reach the route.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn a_heard_row_is_authorized_without_the_ask_decision() {
+                let _guard = TestConfigDirGuard::new("mesh-tool-first-contact-heard-row");
+                let started = started_runtime("mesh-tool-first-contact-heard-row").await;
+                let mut ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                let sibling = started.runtime.own_session_sighting("elsewhere", "Laptop");
+                let to = sibling.destination_hash.clone();
+                assert!(
+                    !started.runtime.trust().may_be_asked_for(&to),
+                    "the own grant alone would not ask for the sibling"
+                );
+                started.runtime.peers().observe(sibling, SystemTime::now());
+
+                for (tool, args) in calls(&to)
+                    .into_iter()
+                    .filter(|(tool, _)| matches!(*tool, "list" | "fetch" | "request_access"))
+                {
+                    let (result, _) = call(&mut ctx, tool, &args).await;
+                    assert_eq!(result["kind"], "unknown_destination", "{tool}: {result}");
+                }
+
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+
+            /// An access request's paths are checked before its destination's trust, so an
+            /// invalid path to a destination no grant could allow is refused as invalid.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn an_invalid_access_path_is_refused_before_the_trust_gate() {
+                let _guard = TestConfigDirGuard::new("mesh-tool-first-contact-invalid-path");
+                let started = started_runtime("mesh-tool-first-contact-invalid-path").await;
+                let mut ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                let unheard = hex_lower(&[0x3d; 16]);
+
+                let (result, waited) = call(
+                    &mut ctx,
+                    "request_access",
+                    &json!({"peer": unheard, "paths": ["../x.rs"], "reason": "probe"}),
+                )
+                .await;
+                assert_eq!(result["kind"], "invalid", "{result}");
+                assert_eq!(
+                    result["message"],
+                    AccessError::Invalid("a path is not a wire path").to_string()
+                );
+                assert!(waited < Duration::from_secs(1), "{waited:?}");
+
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+
             /// On a first contact the message's correlation is open before anything goes
             /// out: when A files B's message, which is before A acknowledges it, B already
             /// waits on it, so a reply A sent at once, ahead of the acknowledgement, would
