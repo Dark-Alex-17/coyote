@@ -1672,6 +1672,7 @@ impl MeshRuntime {
             link_timeout: PEER_LINK_TIMEOUT,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         }));
         let reply = self
             .request(destination, LIST_PATH, body, options)
@@ -1731,6 +1732,7 @@ impl MeshRuntime {
             link_timeout: PEER_LINK_TIMEOUT,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         });
         let reply = self
             .request(destination, FETCH_PATH, body, options)

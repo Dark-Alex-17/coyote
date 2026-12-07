@@ -842,6 +842,7 @@ mod no_answer_tests {
             link_timeout: Duration::from_secs(2),
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
 
         let err = runtime

@@ -311,6 +311,7 @@ impl Default for AccessOptions {
                 link_timeout: DEFAULT_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         }
@@ -512,7 +513,9 @@ impl MeshSlot {
     /// refusal on the wire is the whole answer, and a failed send asked nothing. The
     /// paths stay with the caller; the pending record keeps only the first words of
     /// what was asked. `route` is the one the caller already resolved for the peer, if
-    /// any, so the destination is not resolved (and asked for) a second time.
+    /// any, so the destination is not resolved (and asked for) a second time. Its
+    /// first-contact flag is kept as the caller set it: only a command that asked for
+    /// the peer marks a first contact, so an ask made here does not.
     pub(crate) async fn request_access(
         &self,
         peer_destination: &str,
@@ -533,6 +536,7 @@ impl MeshSlot {
             None if runtime.trust().may_be_asked_for(&destination) => runtime
                 .peer_asking_if_unheard(&destination)
                 .await
+                .map(|(peer, _)| peer)
                 .map_err(|miss| AccessError::Unheard {
                     destination: destination.clone(),
                     miss,
@@ -1819,6 +1823,7 @@ mod no_answer_tests {
                 link_timeout: Duration::from_secs(2),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         }

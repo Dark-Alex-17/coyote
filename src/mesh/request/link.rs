@@ -37,12 +37,16 @@ const UNACTIVATED_LINK_CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// during this request, so a link that finds no path fails without asking again.
 /// `foreground` marks a request the user typed, which waits briefly on the path to a
 /// peer that had gone rather than failing at once as a background request does.
+/// `first_contact` says the caller asked the mesh for an unheard peer just before this
+/// request, so its link is a first contact; how the link asks for a path is unchanged,
+/// and only a foreground request tries such a link once more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RequestOptions {
     pub request_timeout: Duration,
     pub link_timeout: Duration,
     pub path_requested: bool,
     pub foreground: bool,
+    pub first_contact: bool,
 }
 
 impl Default for RequestOptions {
@@ -52,6 +56,7 @@ impl Default for RequestOptions {
             link_timeout: DEFAULT_LINK_TIMEOUT,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         }
     }
 }

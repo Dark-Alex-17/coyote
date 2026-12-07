@@ -262,6 +262,7 @@ impl Default for KnockOptions {
                 link_timeout: KNOCK_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         }
@@ -297,8 +298,7 @@ impl RequestTimeouts {
             link_timeout: self.link.map_or(defaults.link_timeout, |configured| {
                 configured.max(defaults.link_timeout)
             }),
-            path_requested: defaults.path_requested,
-            foreground: defaults.foreground,
+            ..defaults
         }
     }
 }
@@ -1786,11 +1786,13 @@ impl MeshRuntime {
     /// attached: a file carried by reference is first lent to the peer as a one-off grant
     /// under the message's id, so the peer may fetch it once within the default TTL. A
     /// send that then fails takes the grant back: the peer never heard of the file. A
-    /// message with no reference part is sent as it is.
+    /// message with no reference part is sent as it is. `first_contact` is passed on to
+    /// `send_peer_foreground`.
     pub(crate) async fn send_peer_lending_reference(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
+        first_contact: bool,
     ) -> Result<SendOutcome> {
         let references: Vec<String> = message
             .parts
@@ -1813,7 +1815,10 @@ impl MeshRuntime {
                 SystemTime::now(),
             )?;
         }
-        match self.send_peer_foreground(destination_hex, message).await {
+        match self
+            .send_peer_foreground(destination_hex, message, first_contact)
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 if !references.is_empty()
@@ -2661,11 +2666,12 @@ impl MeshRuntime {
                 .get(&dest_hex)
                 .is_some_and(|row| row.left_at.is_some());
         // Whether a path request went out just before this request's link: the resolve
-        // sent one, or the request below does. Only then is a link that does not come up
-        // a first contact, tried once more for a request the user typed; a background
-        // request has its own retry (the card cadence asks again on the next hearing) and
-        // is not held up by a second link wait.
-        let mut asked = options.path_requested;
+        // sent one, the caller asked for the unheard peer (`first_contact`), or the
+        // request below does. Only then is a link that does not come up a first contact,
+        // tried once more for a request the user typed; a background request has its own
+        // retry (the card cadence asks again on the next hearing) and is not held up by a
+        // second link wait.
+        let mut asked = options.path_requested || options.first_contact;
         if gone && !transport.has_path(&destination.address_hash).await {
             asked = true;
             transport
@@ -7537,8 +7543,10 @@ impl MeshSlot {
             .with_thread(Some(record.thread.clone()))?
             .with_disposition(reply_kind.disposition(), None);
         take_question(store, record)?;
+        // The question came from this peer, so it was heard and is not asked for.
+        let first_contact = false;
         let outcome = match runtime
-            .send_peer_lending_reference(&record.peer_destination, &reply)
+            .send_peer_lending_reference(&record.peer_destination, &reply, first_contact)
             .await
         {
             Ok(outcome) => outcome,
@@ -8743,6 +8751,7 @@ mod no_answer_tests {
                 link_timeout: Duration::from_secs(2),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         };
@@ -8843,6 +8852,7 @@ mod tests {
             link_timeout: PEER_LINK_TIMEOUT,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         let access = AccessOptions::default().request;
         let status = RequestOptions::default();
@@ -8909,6 +8919,7 @@ mod tests {
                     link_timeout: Duration::from_secs(45),
                     path_requested: false,
                     foreground: false,
+                    first_contact: false,
                 }
             );
         }
@@ -15646,7 +15657,7 @@ mod tests {
             let pair = LateJoiner::start("first-contact-trust").await;
 
             let asked = Instant::now();
-            let row = pair
+            let (row, sent_a_path_request) = pair
                 .b
                 .runtime
                 .peer_asking_if_unheard(&pair.to_a)
@@ -15660,6 +15671,14 @@ mod tests {
             assert_eq!(row.destination_hash, pair.to_a);
             assert_eq!(row.identity_hash, pair.identity_of_a());
             assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+            assert!(sent_a_path_request);
+            let (_, asked_again) = pair
+                .b
+                .runtime
+                .peer_asking_if_unheard(&pair.to_a)
+                .await
+                .unwrap();
+            assert!(!asked_again, "a filed row is returned without asking");
 
             pair.b
                 .runtime
@@ -15681,6 +15700,21 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_send_to_an_unheard_instance_of_a_trusted_identity_asks_and_is_delivered() {
             let pair = LateJoiner::start("first-contact-send").await;
+            trust_both_ways(&pair);
+
+            let message =
+                OutboundPeer::new(PeerKind::Message, "first contact", None, None, None).unwrap();
+            let outcome = pair.b.runtime.send_peer(&pair.to_a, &message).await;
+            assert!(outcome.is_ok(), "the send reached A: {outcome:?}");
+            assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+            pair.stop().await;
+        }
+
+        /// B trusts A's identity for all destinations and A trusts B, so a send from B
+        /// is taken as soon as it links. B files A from an answered path request and A
+        /// has served B nothing, which admits no background card fetch, so no fetch's
+        /// pending link can be handed to the send under test.
+        fn trust_both_ways(pair: &LateJoiner) {
             pair.b
                 .runtime
                 .trust()
@@ -15701,13 +15735,167 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+        }
+
+        /// The options of each `/message` request B made.
+        fn messages_sent_by_b(pair: &LateJoiner) -> Vec<RequestOptions> {
+            pair.b
+                .runtime
+                .requests_made()
+                .into_iter()
+                .filter(|(path, _)| path == MESSAGE_PATH)
+                .map(|(_, options)| options)
+                .collect()
+        }
+
+        /// A send the user typed right after asking for an unheard instance goes out as a
+        /// first contact, so a link that does not come up is tried once more. The path
+        /// that ask brought back is known by then, so the route asked for nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_typed_send_to_an_unheard_instance_links_as_a_first_contact() {
+            let pair = LateJoiner::start("first-contact-typed-send").await;
+            trust_both_ways(&pair);
+            let (_, first_contact) = pair
+                .b
+                .runtime
+                .peer_asking_if_unheard(&pair.to_a)
+                .await
+                .unwrap();
+            assert!(first_contact, "B asked for A");
 
             let message =
                 OutboundPeer::new(PeerKind::Message, "first contact", None, None, None).unwrap();
-            let outcome = pair.b.runtime.send_peer(&pair.to_a, &message).await;
+            let outcome = pair
+                .b
+                .runtime
+                .send_peer_foreground(&pair.to_a, &message, first_contact)
+                .await;
             assert!(outcome.is_ok(), "the send reached A: {outcome:?}");
-            assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+            let sent = messages_sent_by_b(&pair);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(
+                sent[0].foreground && sent[0].first_contact,
+                "the send's link is a first contact: {sent:?}"
+            );
+            assert!(!sent[0].path_requested, "{sent:?}");
             pair.stop().await;
+        }
+
+        /// A first contact whose path has expired by the time it sends still has its
+        /// link ask for that path, so the send reaches A directly instead of failing for
+        /// want of one.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_first_contact_whose_path_expired_still_has_its_link_ask_for_it() {
+            let pair = LateJoiner::start("first-contact-expired-path").await;
+            trust_both_ways(&pair);
+            let (_, first_contact) = pair
+                .b
+                .runtime
+                .peer_asking_if_unheard(&pair.to_a)
+                .await
+                .unwrap();
+            assert!(first_contact, "B asked for A");
+            assert!(crate::mesh::test_support::expire_path(&pair.b.runtime, &pair.to_a).await);
+
+            let message =
+                OutboundPeer::new(PeerKind::Message, "first contact", None, None, None).unwrap();
+            let outcome = pair
+                .b
+                .runtime
+                .send_peer_foreground(&pair.to_a, &message, first_contact)
+                .await
+                .expect("the link asked for the expired path and reached A");
+            assert_eq!(outcome.via, PeerVia::Direct);
+            let sent = messages_sent_by_b(&pair);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].first_contact && !sent[0].path_requested, "{sent:?}");
+            pair.stop().await;
+        }
+
+        /// Whether a request to `desc` whose link never comes up was tried a second time:
+        /// only then does the error name the session it retried to.
+        async fn retried(
+            runtime: &MeshRuntime,
+            desc: &DestinationDesc,
+            foreground: bool,
+            first_contact: bool,
+        ) -> bool {
+            let options = RequestOptions {
+                link_timeout: Duration::from_secs(1),
+                path_requested: false,
+                foreground,
+                first_contact,
+                ..RequestOptions::default()
+            };
+            match runtime
+                .request(desc, "/echo", rmpv::Value::Nil, options)
+                .await
+            {
+                Err(RequestError::LinkActivationTimeout { retried_to, .. }) => retried_to.is_some(),
+                other => panic!("the link never comes up: {other:?}"),
+            }
+        }
+
+        /// A session announced over a sound path that no transport serves, so every link
+        /// to it stays pending: a foreground request marked a first contact, with no path
+        /// request of its own, is tried a second time, while the same request in the
+        /// background, or a foreground one not so marked, is tried once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn only_a_foreground_first_contact_has_its_link_tried_a_second_time() {
+            use crate::mesh::test_support::FakeNode;
+
+            let relay = FakeNode::listen().await;
+            let started = started_runtime_on("first-contact-retry", relay.listener.port).await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let mut unserved = SingleInputDestination::new(
+                TransportIdentity::new_from_rand(OsRng),
+                session_destination_name(&fresh_instance_id()),
+            );
+            let to = unserved.desc.address_hash.to_hex_string();
+            let app_data = AnnounceAppData {
+                version: 1,
+                display_name: Some("Far".to_string()),
+            }
+            .encode()
+            .unwrap();
+            // The relay's transport does not hold the session, so its announce goes out
+            // as a prepared packet, broadcast as it is; `send_packet` did not reach the
+            // node with it. One can leave before the node's client is registered, so it
+            // goes again each second until the node files the session.
+            let deadline = Instant::now() + INTEROP_TIMEOUT;
+            let mut next_announce = Instant::now();
+            while runtime.peers().get(&to).is_none() {
+                assert!(Instant::now() < deadline, "the node never filed {to}");
+                if Instant::now() >= next_announce {
+                    let packet = unserved.announce(OsRng, Some(&app_data)).unwrap();
+                    relay
+                        .listener
+                        .transport
+                        .send_prepared_packet_broadcast_with_trace(packet)
+                        .await;
+                    next_announce = Instant::now() + Duration::from_secs(1);
+                }
+                sleep(POLL).await;
+            }
+            let desc = runtime.resolve_destination(&to).await.unwrap();
+
+            assert!(
+                !retried(&runtime, &desc, true, false).await,
+                "a foreground request that is no first contact"
+            );
+            assert!(
+                !retried(&runtime, &desc, false, true).await,
+                "a background first contact"
+            );
+            assert!(
+                retried(&runtime, &desc, true, true).await,
+                "a foreground first contact"
+            );
+
+            assert!(slot.stop().await.unwrap());
+            relay.stop().await;
         }
 
         /// With no grant that could cover the destination, or with the destination
@@ -15823,7 +16011,7 @@ mod tests {
             );
 
             let asked = Instant::now();
-            let row = b
+            let (row, sent_a_path_request) = b
                 .runtime
                 .peer_asking_if_unheard(&to_a)
                 .await
@@ -15835,6 +16023,7 @@ mod tests {
             );
             assert_eq!(row.destination_hash, to_a);
             assert!(peers.get(&to_a).is_some());
+            assert!(sent_a_path_request, "a swept row is asked for again");
 
             for started in [b, a] {
                 let slot = Arc::new(MeshSlot::default());
@@ -16357,9 +16546,12 @@ mod tests {
             disposition: None,
             retry_after: None,
         };
+        // The send fails on trust before any link, so whether it is a first contact
+        // does not matter.
+        let first_contact = false;
 
         let err = runtime
-            .send_peer_lending_reference(&destination, &message)
+            .send_peer_lending_reference(&destination, &message, first_contact)
             .await
             .unwrap_err()
             .to_string();
@@ -18941,6 +19133,7 @@ mod tests {
                     link_timeout: Duration::from_millis(500),
                     path_requested: false,
                     foreground: false,
+                    first_contact: false,
                 },
                 propagation: crate::mesh::propagation::PropagationOptions::default(),
                 store_and_forward: false,
@@ -27842,6 +28035,7 @@ mod tests {
         link_timeout: Duration::from_secs(45),
         path_requested: false,
         foreground: false,
+        first_contact: false,
     };
 
     /// With both timers unset every path hands the client its own constants: 15 s / 10 s
@@ -27867,6 +28061,7 @@ mod tests {
             link_timeout: Duration::from_secs(10),
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         assert_eq!(
             runtime.requests_made(),
@@ -27882,6 +28077,7 @@ mod tests {
                         link_timeout: Duration::from_secs(10),
                         path_requested: false,
                         foreground: false,
+                        first_contact: false,
                     }
                 ),
                 (
@@ -27891,6 +28087,7 @@ mod tests {
                         link_timeout: Duration::from_secs(10),
                         path_requested: false,
                         foreground: false,
+                        first_contact: false,
                     }
                 ),
             ]
@@ -27910,6 +28107,7 @@ mod tests {
             desc,
             path_requested: true,
             foreground: false,
+            first_contact: false,
         };
         let paths = [KNOCK_PATH, LIST_PATH, ACCESS_PATH, STATUS_PATH, FETCH_PATH];
         for path in paths {
@@ -27995,6 +28193,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
         assert_eq!(
@@ -28004,6 +28203,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
         assert_eq!(
@@ -28013,6 +28213,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
     }
@@ -28029,6 +28230,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
     }
@@ -28049,6 +28251,7 @@ mod tests {
             link_timeout: Duration::from_secs(5),
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
 
         runtime.request_status_with(&desc, sweep).await.unwrap_err();

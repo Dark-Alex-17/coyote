@@ -1786,6 +1786,7 @@ impl Default for PeerSendOptions {
                 link_timeout: PEER_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
             store_and_forward: true,
@@ -2288,11 +2289,14 @@ pub(crate) fn unix_now() -> f64 {
 /// sent a path request for it during this request. A link opened on a route that asked
 /// fails at once for want of a path instead of asking a second time. `foreground` marks
 /// a route the user typed a command over, whose requests are foreground ones.
+/// `first_contact` marks a route whose command asked the mesh for the unheard peer just
+/// before; its requests carry that on as `RequestOptions::first_contact`.
 #[derive(Clone, Copy)]
 pub(crate) struct Route {
     pub(crate) desc: DestinationDesc,
     pub(crate) path_requested: bool,
     pub(crate) foreground: bool,
+    pub(crate) first_contact: bool,
 }
 
 impl Route {
@@ -2303,6 +2307,7 @@ impl Route {
             desc,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         }
     }
 
@@ -2314,11 +2319,21 @@ impl Route {
         }
     }
 
+    /// This route, marked as a first contact when `first_contact` holds. How its link
+    /// asks for a path is unchanged.
+    pub(crate) fn first_contact(self, first_contact: bool) -> Self {
+        Self {
+            first_contact: self.first_contact || first_contact,
+            ..self
+        }
+    }
+
     /// `options` for a request over this route.
     pub(crate) fn options(self, options: RequestOptions) -> RequestOptions {
         RequestOptions {
             path_requested: options.path_requested || self.path_requested,
             foreground: options.foreground || self.foreground,
+            first_contact: options.first_contact || self.first_contact,
             ..options
         }
     }
@@ -2331,6 +2346,7 @@ impl fmt::Debug for Route {
             .field("destination", &self.desc.address_hash.to_hex_string())
             .field("path_requested", &self.path_requested)
             .field("foreground", &self.foreground)
+            .field("first_contact", &self.first_contact)
             .finish()
     }
 }
@@ -2348,14 +2364,32 @@ impl MeshRuntime {
             .await
     }
 
+    /// `send_peer` for a caller that may have just asked the mesh for an unheard peer:
+    /// `first_contact` says it did, and the request carries it. Such a send is a
+    /// background one, so its link is not tried a second time for it.
+    pub(crate) async fn send_peer_first_contact(
+        &self,
+        destination_hex: &str,
+        message: &OutboundPeer,
+        first_contact: bool,
+    ) -> Result<SendOutcome, SendError> {
+        let mut options = self.peer_send_options();
+        options.request.first_contact = first_contact;
+        self.send_peer_with(destination_hex, message, options).await
+    }
+
     /// `send_peer` for a send the user typed, whose request is a foreground one.
+    /// `first_contact` says the command just asked the mesh for the unheard peer, so a
+    /// link that does not come up is tried once more.
     pub(crate) async fn send_peer_foreground(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
+        first_contact: bool,
     ) -> Result<SendOutcome, SendError> {
         let mut options = self.peer_send_options();
         options.request.foreground = true;
+        options.request.first_contact = first_contact;
         self.send_peer_with(destination_hex, message, options).await
     }
 
@@ -2367,7 +2401,10 @@ impl MeshRuntime {
 
     /// `send_peer` with its timeouts chosen. Trust is checked before anything touches
     /// the wire. A destination the peer table has never heard is first asked for on the
-    /// mesh when the trust list would let it through, and refused unasked otherwise.
+    /// mesh when the trust list would let it through, and refused unasked otherwise. A
+    /// peer asked for here is deliberately not marked a first contact: only a command
+    /// that asked for the peer itself sets `RequestOptions::first_contact`, so a send
+    /// with no such command behind it gets no second link try.
     /// Only the peer-unreachable errors and a silent peer fall back to store-and-forward:
     /// a refusal of any code means the peer heard and said no, and storing a message it
     /// has refused would deliver it behind its back. A wait that ran out on this node's
@@ -2428,13 +2465,15 @@ impl MeshRuntime {
         };
         let peer = match self.peers().get(&destination) {
             Some(peer) => peer,
-            None if self.trust().may_be_asked_for(&destination) => self
-                .peer_asking_if_unheard(&destination)
-                .await
-                .map_err(|miss| SendError::Unheard {
-                    destination: destination.clone(),
-                    miss,
-                })?,
+            None if self.trust().may_be_asked_for(&destination) => {
+                self.peer_asking_if_unheard(&destination)
+                    .await
+                    .map_err(|miss| SendError::Unheard {
+                        destination: destination.clone(),
+                        miss,
+                    })?
+                    .0
+            }
             None => return Err(not_trusted()),
         };
         if self
@@ -2730,6 +2769,7 @@ impl MeshRuntime {
                 link_timeout: FAREWELL_BUDGET / 2,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions {
                 link_timeout: FAREWELL_BUDGET / 2,
@@ -2925,6 +2965,7 @@ impl MeshRuntime {
                     desc,
                     path_requested: !known,
                     foreground: false,
+                    first_contact: false,
                 })
             }
             None => {
@@ -2952,15 +2993,17 @@ impl MeshRuntime {
     /// with one path request on the network, even when the transport still holds a path
     /// to it (a row swept after `PEER_TTL`), since only a fresh announce files a row. The
     /// answer is waited for up to `PATH_REQUEST_TIMEOUT`, and an announce that arrives is
-    /// given `PATH_RESPONSE_FILING_GRACE` to be filed by the announce receiver.
+    /// given `PATH_RESPONSE_FILING_GRACE` to be filed by the announce receiver. The row
+    /// comes with whether this call sent that path request, which makes the link that
+    /// follows a first contact; a row the table already held is returned unasked.
     pub(crate) async fn peer_asking_if_unheard(
         &self,
         destination_hex: &str,
-    ) -> Result<PeerRecord, FirstContactMiss> {
+    ) -> Result<(PeerRecord, bool), FirstContactMiss> {
         let destination = canonical_hash(destination_hex).ok_or(FirstContactMiss::NoAnswer)?;
         let peers = self.peers();
         if let Some(peer) = peers.get(&destination) {
-            return Ok(peer);
+            return Ok((peer, false));
         }
         let address_hash = AddressHash::new_from_hex_string(&destination)
             .map_err(|_| FirstContactMiss::NoAnswer)?;
@@ -2978,7 +3021,7 @@ impl MeshRuntime {
         let mut listening = true;
         loop {
             if let Some(peer) = peers.get(&destination) {
-                return Ok(peer);
+                return Ok((peer, true));
             }
             let now = tokio::time::Instant::now();
             let gave_up = match answered_at {
@@ -4742,6 +4785,7 @@ mod no_answer_tests {
                 link_timeout: Duration::from_secs(2),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
             store_and_forward: true,

@@ -1172,13 +1172,13 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
         (Some(peer), _) => peer.identity_hash.clone(),
         (None, KnockLookup::Knocked(knock)) => knock.identity_hash.clone(),
         (None, _) => {
-            let Some(asked) =
+            let Some(contact) =
                 heard_or_asked(&runtime, &destination, INFO_REFUSAL_TAIL, abort_signal).await?
             else {
                 return Ok(());
             };
-            let identity = asked.identity_hash.clone();
-            peer = Some(asked);
+            let identity = contact.peer.identity_hash.clone();
+            peer = Some(contact.peer);
             identity
         }
     };
@@ -1275,13 +1275,13 @@ async fn peer_status(
                 .frame(" ended (its process on this computer is gone), so it cannot answer; .mesh people list shows your running sessions."),
         ));
     }
-    let Some(peer) =
+    let Some(Contact { peer, asked }) =
         peer_for_contact(&runtime, &destination, STATUS_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
     };
     let who = runtime.who_at(&destination).to_string();
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -1899,6 +1899,9 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
             }
         },
     };
+    // A reply to a swept session is asked for by the send but not retried as a first
+    // contact; only a verb that asked for the session first does that.
+    let first_contact = false;
     match answering {
         Answering::Peer(destination) => {
             out_path_text(&sending_notice(&who, &destination).render(live_prefix()));
@@ -1931,7 +1934,7 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 &runtime.part_limits(),
             )?;
             let outcome = runtime
-                .send_peer_lending_reference(destination, &out)
+                .send_peer_lending_reference(destination, &out, first_contact)
                 .await
                 .map_err(|err| quoted_send_failure(err, &who))?;
             out_path_text(
@@ -1963,7 +1966,10 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 &out,
                 SystemTime::now(),
             );
-            let outcome = match runtime.send_peer_lending_reference(destination, &out).await {
+            let outcome = match runtime
+                .send_peer_lending_reference(destination, &out, first_contact)
+                .await
+            {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     ctx.app.mesh.correlations().abandon(&out.id);
@@ -2617,7 +2623,7 @@ async fn message(
         return Ok(());
     };
     let runtime = live(ctx)?;
-    let Some(peer) =
+    let Some(Contact { peer, asked }) =
         peer_for_contact(&runtime, &destination, MESSAGE_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
@@ -2661,7 +2667,7 @@ async fn message(
         SystemTime::now(),
     );
     let outcome = match runtime
-        .send_peer_lending_reference(&destination, &out)
+        .send_peer_lending_reference(&destination, &out, asked)
         .await
     {
         Ok(outcome) => outcome,
@@ -3322,18 +3328,25 @@ async fn peer_for_contact(
     destination: &str,
     only: &str,
     abort_signal: &AbortSignal,
-) -> Result<Option<PeerRecord>> {
-    let Some(peer) = heard_or_asked(runtime, destination, only, abort_signal).await? else {
+) -> Result<Option<Contact>> {
+    let Some(contact) = heard_or_asked(runtime, destination, only, abort_signal).await? else {
         return Ok(None);
     };
     let trust = runtime.trust();
-    let verdict = trust.authorize(&peer.identity_hash, destination);
-    let standing = trust.identity_standing(&peer.identity_hash);
+    let verdict = trust.authorize(&contact.peer.identity_hash, destination);
+    let standing = trust.identity_standing(&contact.peer.identity_hash);
     let who = runtime.who_at(destination).to_string();
     if let Some(refusal) = trust_refusal(&who, verdict, standing, only) {
         bail!(refusal);
     }
-    Ok(Some(peer))
+    Ok(Some(contact))
+}
+
+/// A peer's row, and whether this command sent the path request that filed it: the
+/// link that follows such an ask is a first contact.
+struct Contact {
+    peer: PeerRecord,
+    asked: bool,
 }
 
 /// The peer table's row for `destination`. One the table lacks is asked of the mesh with
@@ -3344,9 +3357,9 @@ async fn heard_or_asked(
     destination: &str,
     tail: &str,
     abort_signal: &AbortSignal,
-) -> Result<Option<PeerRecord>> {
+) -> Result<Option<Contact>> {
     if let Some(peer) = runtime.listed_peer(destination) {
-        return Ok(Some(peer));
+        return Ok(Some(Contact { peer, asked: false }));
     }
     if let Some(refusal) = unheard_denial(runtime, destination, tail) {
         bail!(refusal);
@@ -3358,7 +3371,7 @@ async fn heard_or_asked(
     result_follows();
     tokio::select! {
         peer = runtime.peer_asking_if_unheard(destination) => match peer {
-            Ok(peer) => Ok(Some(peer)),
+            Ok((peer, asked)) => Ok(Some(Contact { peer, asked })),
             Err(miss) => bail!(miss.refusal(destination)),
         },
         _ = wait_user_interrupt(Some(abort_signal)) => {
@@ -3384,9 +3397,12 @@ enum Unrouted {
 /// held description whose path expired is returned at once too, but the request's link
 /// asks for the path, so the same line is printed before that wait. Every route is a
 /// foreground one, since each verb that links over it is a command the user typed.
+/// `asked` says the command just asked the mesh for the unheard session, so the route
+/// is a first contact; it changes nothing about the path asking above.
 async fn route_to(
     runtime: &MeshRuntime,
     destination: &str,
+    asked: bool,
     abort_signal: &AbortSignal,
 ) -> Result<Route, Unrouted> {
     // A peer whose last link failed, or that said it left, is not waited on while anything
@@ -3397,7 +3413,7 @@ async fn route_to(
             out_text(&route_request_line(destination));
             result_follows();
         }
-        return Ok(Route::unasked(desc).foreground());
+        return Ok(Route::unasked(desc).foreground().first_contact(asked));
     }
     let key_held = runtime
         .peers()
@@ -3410,7 +3426,9 @@ async fn route_to(
     }
     tokio::select! {
         resolved = runtime.resolve_route(destination) => {
-            resolved.map(Route::foreground).ok_or(Unrouted::NoAnswer)
+            resolved
+                .map(|route| route.foreground().first_contact(asked))
+                .ok_or(Unrouted::NoAnswer)
         }
         _ = wait_user_interrupt(Some(abort_signal)) => Err(Unrouted::Interrupted),
     }
@@ -3939,7 +3957,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     };
     let destination = destination_hash(ctx, target)?;
     let runtime = live(ctx)?;
-    let Some(peer) = heard_or_asked(
+    let Some(Contact { peer, asked }) = heard_or_asked(
         &runtime,
         &destination,
         UNHEARD_KNOCK_REFUSAL_TAIL,
@@ -3974,7 +3992,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -4100,17 +4118,16 @@ async fn request(
         .filter(|identity| {
             runtime.trust().authorize(identity, &destination).rule == Rule::IdentityBlocked
         });
-    if peer_for_contact(
+    let Some(Contact { asked, .. }) = peer_for_contact(
         &runtime,
         &destination,
         &request_refusal_tail(&destination, blocked_identity.as_deref()),
         abort_signal,
     )
     .await?
-    .is_none()
-    {
+    else {
         return Ok(());
-    }
+    };
     let reason = args.reason.as_deref().unwrap_or("");
     // The id is only for the check; the send mints its own.
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -4131,21 +4148,32 @@ async fn request(
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
-    send_request(ctx, abort_signal, &runtime, &destination, &valid, reason).await
+    send_request(
+        ctx,
+        abort_signal,
+        &runtime,
+        &destination,
+        asked,
+        &valid,
+        reason,
+    )
+    .await
 }
 
-/// Links to the peer and sends the access request; prints the outcome.
+/// Links to the peer and sends the access request; prints the outcome. `asked` says the
+/// command just asked the mesh for the unheard peer, which makes the link a first contact.
 async fn send_request(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
     runtime: &MeshRuntime,
     destination: &str,
+    asked: bool,
     valid: &ValidAccess,
     reason: &str,
 ) -> Result<()> {
     // The route is handed to `request_access`, so the destination is resolved (and its
     // path asked for) once.
-    let route = match route_to(runtime, destination, abort_signal).await {
+    let route = match route_to(runtime, destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -4336,8 +4364,10 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     };
     let destination = destination_hash(ctx, &args.destination)?;
     let runtime = live(ctx)?;
-    let Some(record) =
-        peer_for_contact(&runtime, &destination, FETCH_REFUSAL_TAIL, abort_signal).await?
+    let Some(Contact {
+        peer: record,
+        asked,
+    }) = peer_for_contact(&runtime, &destination, FETCH_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
     };
@@ -4362,7 +4392,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
             ),
         ));
     }
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -6871,15 +6901,17 @@ async fn list_remote(
 ) -> Result<()> {
     let destination = destination_hash(ctx, token)?;
     let runtime = live(ctx)?;
-    let Some(record) =
-        peer_for_contact(&runtime, &destination, LIST_REFUSAL_TAIL, abort_signal).await?
+    let Some(Contact {
+        peer: record,
+        asked,
+    }) = peer_for_contact(&runtime, &destination, LIST_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
     };
     let peer = short(&destination);
     let who = runtime.who_at(&destination).to_string();
     let named = format!("{who}{}", hash_after(&who, &destination));
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -40814,6 +40846,42 @@ mod tests {
                             .unwrap();
                     }
 
+                    /// The options of each request the user typed on B at `path`. A
+                    /// background card fetch B starts on filing A is not one.
+                    fn typed_requests(&self, path: &str) -> Vec<crate::mesh::RequestOptions> {
+                        self.b
+                            .runtime
+                            .requests_made()
+                            .into_iter()
+                            .filter(|(made, options)| made == path && options.foreground)
+                            .map(|(_, options)| options)
+                            .collect()
+                    }
+
+                    /// Asserts B sent one request the user typed at `path`, as a first
+                    /// contact.
+                    fn b_linked_as_a_first_contact(&self, path: &str) {
+                        let sent = self.typed_requests(path);
+                        assert_eq!(sent.len(), 1, "{path}: {sent:?}");
+                        assert!(
+                            sent[0].first_contact,
+                            "{path}: the link is a first contact: {sent:?}"
+                        );
+                    }
+
+                    /// Asserts the last request the user typed on B at `path` is no first
+                    /// contact, as for a verb typed once B has filed A.
+                    fn b_linked_without_a_first_contact(&self, path: &str) {
+                        let sent = self.typed_requests(path);
+                        let last = sent
+                            .last()
+                            .unwrap_or_else(|| panic!("{path}: B typed no request"));
+                        assert!(
+                            !last.first_contact,
+                            "{path}: a filed A is no first contact: {sent:?}"
+                        );
+                    }
+
                     async fn stop(self) {
                         assert!(self.ctx.app.mesh.stop().await.unwrap());
                         assert!(self.slot_a.stop().await.unwrap());
@@ -40921,6 +40989,7 @@ mod tests {
                             )),
                             "A took the knock over the link and answered it: {out}"
                         );
+                        fx.b_linked_as_a_first_contact(crate::mesh::request::KNOCK_PATH);
                         fx.stop().await;
                     });
                 }
@@ -40971,6 +41040,16 @@ mod tests {
                             .collect();
                         assert_eq!(contents, ["hello"], "{delivered:?}");
                         assert_eq!(prompt_script::prompts_asked(), 0);
+                        fx.b_linked_as_a_first_contact(crate::mesh::request::MESSAGE_PATH);
+
+                        let again = out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging send {to_a} --yes again"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(!again.contains(&fx.waiting_line()), "{again}");
+                        fx.b_linked_without_a_first_contact(crate::mesh::request::MESSAGE_PATH);
                         fx.stop().await;
                     });
                 }
@@ -41143,6 +41222,54 @@ mod tests {
                             assert!(err.ends_with(&tail), "{line}: {err}");
                             assert!(!err.contains(" did not answer within "), "{err}");
                             assert!(!err.contains("not in the peer table"), "{err}");
+                            fx.stop().await;
+                        }
+                    });
+                }
+
+                /// Each verb that links to one session, typed as the first thing that
+                /// touches an unheard A whose identity B trusts, asks for A and then links
+                /// as a first contact.
+                #[test]
+                #[serial]
+                fn each_linking_verb_on_an_unheard_trusted_instance_links_as_a_first_contact() {
+                    use crate::mesh::request::{ACCESS_PATH, FETCH_PATH, LIST_PATH, STATUS_PATH};
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-first-contact-verbs");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        for (verb, path) in [
+                            (".mesh people status {}", STATUS_PATH),
+                            (".mesh files fetch {} docs/a.md", FETCH_PATH),
+                            (".mesh files request {} docs/a.md --yes", ACCESS_PATH),
+                            (".mesh files list {}", LIST_PATH),
+                        ] {
+                            let mut fx = LateJoiner::start("repl-first-contact-verbs").await;
+                            fx.a_trusts_b();
+                            let identity_of_a =
+                                current_identity(&mesh_paths(&fx.a.tmp).identity_path)
+                                    .unwrap()
+                                    .address_hash()
+                                    .to_hex_string();
+                            fx.b.runtime
+                                .trust()
+                                .trust_identity(
+                                    fx.ctx.app.mesh.as_ref(),
+                                    &identity_of_a,
+                                    TrustOptions::default(),
+                                    SystemTime::now(),
+                                )
+                                .unwrap();
+                            let line = verb.replace("{}", &fx.to_a);
+                            let before = stdout_lines().len();
+                            let outcome = fx.asks_for_a(&line).await;
+                            let printed = stdout_lines()[before..].join("\n");
+                            assert!(
+                                printed.contains(&fx.waiting_line()),
+                                "{line}: {printed} {outcome:?}"
+                            );
+                            fx.b_linked_as_a_first_contact(path);
                             fx.stop().await;
                         }
                     });

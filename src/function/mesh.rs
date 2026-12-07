@@ -667,7 +667,12 @@ fn collect_timeout(args: &Value) -> Result<Duration> {
 /// list could allow the destination. Every miss it rules out unasked is the same
 /// immediate `not_trusted` envelope, so a caller learns nothing about which; only its
 /// naming fields differ, in your own words, as `mesh__peers` already shows them.
-async fn trusted_peer(runtime: &MeshRuntime, peer: &str) -> Result<(String, PeerRecord), Value> {
+/// The flag returned with the row says this call sent the path request that filed it,
+/// so the link that follows is a first contact.
+async fn trusted_peer(
+    runtime: &MeshRuntime,
+    peer: &str,
+) -> Result<(String, PeerRecord, bool), Value> {
     let refusal = |err: SendError| {
         let identity =
             canonical_hash(peer).and_then(|destination| runtime.identity_at(&destination));
@@ -681,11 +686,11 @@ async fn trusted_peer(runtime: &MeshRuntime, peer: &str) -> Result<(String, Peer
     let Some(destination) = canonical_hash(peer) else {
         return Err(not_trusted());
     };
-    let record = match runtime.peers().get(&destination) {
-        Some(record) => record,
+    let (record, first_contact) = match runtime.peers().get(&destination) {
+        Some(record) => (record, false),
         None if runtime.trust().may_be_asked_for(&destination) => {
             match runtime.peer_asking_if_unheard(&destination).await {
-                Ok(record) => record,
+                Ok(found) => found,
                 Err(miss) => return Err(refusal(SendError::Unheard { destination, miss })),
             }
         }
@@ -699,20 +704,27 @@ async fn trusted_peer(runtime: &MeshRuntime, peer: &str) -> Result<(String, Peer
     {
         return Err(not_trusted());
     }
-    Ok((destination, record))
+    Ok((destination, record, first_contact))
 }
 
 async fn trusted_destination(
     runtime: &MeshRuntime,
     peer: &str,
 ) -> Result<(PeerRecord, Route), Value> {
-    let (destination, record) = trusted_peer(runtime, peer).await?;
-    Ok((record, resolved_destination(runtime, &destination).await?))
+    let (destination, record, first_contact) = trusted_peer(runtime, peer).await?;
+    Ok((
+        record,
+        resolved_destination(runtime, &destination, first_contact).await?,
+    ))
 }
 
-async fn resolved_destination(runtime: &MeshRuntime, destination: &str) -> Result<Route, Value> {
+async fn resolved_destination(
+    runtime: &MeshRuntime,
+    destination: &str,
+    first_contact: bool,
+) -> Result<Route, Value> {
     match runtime.resolve_route(destination).await {
-        Some(route) => Ok(route),
+        Some(route) => Ok(route.first_contact(first_contact)),
         None => Err(unreachable_live(runtime, destination)),
     }
 }
@@ -1161,6 +1173,7 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
             link_timeout: STATUS_REQUEST_TIMEOUT,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         let permits = runtime.card_cadence().status_permits();
         let cards: Vec<_> = stream::iter(status_lookups)
@@ -1231,20 +1244,26 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
     // A first contact is asked for before the send, as the send would ask, so the
     // session's user is known and the correlation is open before anything goes out: a
     // reply over a fast link that beats the acknowledgement then still lands as a reply.
-    if runtime.identity_at(&destination).is_none()
-        && runtime.trust().may_be_asked_for(&destination)
-        && let Err(miss) = runtime.peer_asking_if_unheard(&destination).await
+    let mut first_contact = false;
+    if runtime.identity_at(&destination).is_none() && runtime.trust().may_be_asked_for(&destination)
     {
-        return Ok(named_send_error(
-            &SendError::Unheard { destination, miss },
-            &naming,
-            None,
-        ));
+        match runtime.peer_asking_if_unheard(&destination).await {
+            Ok((_, asked)) => first_contact = asked,
+            Err(miss) => {
+                return Ok(named_send_error(
+                    &SendError::Unheard { destination, miss },
+                    &naming,
+                    None,
+                ));
+            }
+        }
     }
     if let Some(identity) = runtime.identity_at(&destination) {
         open_message_correlation(slot, &destination, &identity, &out, SystemTime::now());
     }
-    let sent = runtime.send_peer(to, &out).await;
+    let sent = runtime
+        .send_peer_first_contact(to, &out, first_contact)
+        .await;
     let identity = runtime.identity_at(&destination);
     match sent {
         Ok(outcome) => {
@@ -1381,7 +1400,7 @@ async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -
         Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
     };
-    let (destination, peer) = match trusted_peer(runtime, to).await {
+    let (destination, peer, first_contact) = match trusted_peer(runtime, to).await {
         Ok(trusted) => trusted,
         Err(refusal) => return Ok(refusal),
     };
@@ -1403,7 +1422,10 @@ async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -
         reply: None,
         kind: CorrelationKind::Ask,
     })?;
-    let outcome = match runtime.send_peer(&destination, &out).await {
+    let outcome = match runtime
+        .send_peer_first_contact(&destination, &out, first_contact)
+        .await
+    {
         Ok(outcome) => outcome,
         Err(err) => {
             slot.correlations().abandon(&out.id);
@@ -1898,7 +1920,7 @@ async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
     if canonical_hash(peer).is_none() {
         return Ok(not_a_session_hash("peer", peer, "Nothing was fetched."));
     }
-    let (destination, record) = match trusted_peer(runtime, peer).await {
+    let (destination, record, first_contact) = match trusted_peer(runtime, peer).await {
         Ok(trusted) => trusted,
         Err(refusal) => return Ok(refusal),
     };
@@ -1916,7 +1938,7 @@ async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
         naming.name(&mut result, identity.as_deref(), &destination);
         return Ok(result);
     }
-    let route = match resolved_destination(runtime, &destination).await {
+    let route = match resolved_destination(runtime, &destination, first_contact).await {
         Ok(route) => route,
         Err(refusal) => return Ok(refusal),
     };
@@ -7805,6 +7827,7 @@ mod tests {
                 link_timeout: Duration::from_secs(5),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             };
             assert_eq!(
                 runtime.requests_made(),
@@ -12756,6 +12779,18 @@ mod tests {
                     .get(&to_a)
                     .expect("B filed A's row from the answer");
                 assert_eq!(row.identity_hash, identity_of_a);
+                let linked: Vec<_> = b
+                    .runtime
+                    .requests_made()
+                    .into_iter()
+                    .filter(|(path, _)| path == crate::mesh::request::MESSAGE_PATH)
+                    .map(|(_, options)| options)
+                    .collect();
+                assert_eq!(linked.len(), 1, "{linked:?}");
+                assert!(
+                    linked[0].first_contact,
+                    "the send's link is a first contact: {linked:?}"
+                );
                 let opened = ctx
                     .app
                     .mesh
@@ -12786,6 +12821,70 @@ mod tests {
                 assert!(ctx.app.mesh.stop().await.unwrap());
                 slot_a.stop().await.unwrap();
                 relay.stop().await;
+            }
+
+            /// `mesh__ask` and `mesh__fetch` to an unheard instance of a trusted identity
+            /// ask for it, and the request that follows carries the first contact.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn ask_and_fetch_of_an_unheard_instance_link_as_a_first_contact() {
+                for (tool, path) in [
+                    ("ask", crate::mesh::request::MESSAGE_PATH),
+                    ("fetch", crate::mesh::request::FETCH_PATH),
+                ] {
+                    let tag = format!("mesh-tool-first-contact-{tool}");
+                    let _guard = TestConfigDirGuard::new(&tag);
+                    let (relay, a, b) = pair_where_b_has_not_heard_a(&tag).await;
+                    let to_a = a.runtime.current_destination_hash();
+                    let slot_a = Arc::new(MeshSlot::default());
+                    slot_a.install(a.runtime.clone()).unwrap();
+                    let mut ctx = plain_ctx();
+                    ctx.app.mesh.install(b.runtime.clone()).unwrap();
+                    let identity_of_a = current_identity(&mesh_paths(&a.tmp).identity_path)
+                        .unwrap()
+                        .address_hash()
+                        .to_hex_string();
+                    b.runtime
+                        .trust()
+                        .trust_identity(
+                            ctx.app.mesh.as_ref(),
+                            &identity_of_a,
+                            TrustOptions::default(),
+                            SystemTime::now(),
+                        )
+                        .unwrap();
+                    a.runtime
+                        .trust()
+                        .trust_destination(
+                            slot_a.as_ref(),
+                            &b.runtime.current_destination_hash(),
+                            TrustOptions::default(),
+                            SystemTime::now(),
+                        )
+                        .unwrap();
+
+                    let args = match tool {
+                        "ask" => json!({"to": to_a, "message": "first contact?"}),
+                        _ => json!({"peer": to_a, "path": "docs/a.md"}),
+                    };
+                    let (result, _) = call(&mut ctx, tool, &args).await;
+                    let linked: Vec<_> = b
+                        .runtime
+                        .requests_made()
+                        .into_iter()
+                        .filter(|(made, _)| made == path)
+                        .map(|(_, options)| options)
+                        .collect();
+                    assert_eq!(linked.len(), 1, "{tool}: {linked:?} {result}");
+                    assert!(
+                        linked[0].first_contact,
+                        "{tool}: the link is a first contact: {linked:?}"
+                    );
+
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    slot_a.stop().await.unwrap();
+                    relay.stop().await;
+                }
             }
 
             /// A grant for some other identity lets the unheard destination be asked for,

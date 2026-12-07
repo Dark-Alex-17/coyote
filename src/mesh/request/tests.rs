@@ -11058,6 +11058,7 @@ pub(crate) mod network {
             link_timeout: Duration::from_secs(MAX_TIMEOUT_SECS),
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         assert_eq!(
             pair.node_a.requests_made(),
@@ -13127,6 +13128,7 @@ pub(crate) mod network {
                 link_timeout: PEER_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
         )
         .await
@@ -13174,6 +13176,7 @@ pub(crate) mod network {
                     link_timeout: PEER_LINK_TIMEOUT,
                     path_requested: false,
                     foreground: false,
+                    first_contact: false,
                 },
             )
         };
