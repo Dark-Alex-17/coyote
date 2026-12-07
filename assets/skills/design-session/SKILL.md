@@ -72,6 +72,7 @@ surfaces: []         # from the closed enum and/or other:<label>; omitted = []
 ## Problem
 ## Scope (In / Out)
 ## Approach
+## Advised design
 ## Alternatives considered
 ## Constraints and risks
 ## Quality bar
@@ -88,6 +89,8 @@ surfaces: []         # from the closed enum and/or other:<label>; omitted = []
 ```
 
 `## Quality bar` records the quality-bar round in human-readable form: the rigor line with its one-line reason, the surfaces line, the dropped-practices list (each entry with its one-line reason and the date it was decided), and the long-tail criteria block (`none`, or the distilled checklist for each `other:<label>` surface). This section is the home for recorded decisions and evidence of what was checked (alongside `## Alternatives considered` and the task logs); never CONTRIBUTING, README or code comments.
+
+`## Advised design` is the design the implementers are advised to follow, drafted from the grounding research: the module and boundary shape, the patterns to follow (the repo's own patterns first, each cited by file:line where it can be seen), and any new pattern with its justification. Every new pattern is justified by this change itself; no speculative abstractions (an abstraction with one user, a layer for a hypothetical future). Each task's `index.md` carries the slice of this section that applies to it, as guidance rather than a hard rule.
 
 `## Added artefacts` is the lifetime table from `plan-authoring` (`| Artefact | Lifetime | Removed by |`): every document, directory, example target, dependency added ahead of use or smoke test the plan introduces, each marked `permanent` or `replaced by <X> at <milestone>` with the task that removes it.
 

@@ -229,6 +229,24 @@ broad-topic research and the default standard depth (3 searches / 8 fetches) sta
 Ground the breakdown in real code: fan out `explore` agents (load `parallel-research`) across
 {{project_dir}} — and `librarian` for unfamiliar external libraries — to confirm the design's
 assumptions before sizing. Do NOT guess file/symbol names — verify them.
+Each explore lane also reports the repo's existing patterns and structure in the areas the plan
+touches, each with a file:line example.
+
+Then spawn `oracle` ONCE to draft the PLAN's `## Advised design` section (schema in
+`design-session`) from those findings: the module and boundary shape, the patterns to follow
+(the repo's own patterns first, each cited file:line), and any new pattern with its
+justification. Keep over-engineering out: the repo's existing patterns come first, no
+speculative abstractions (an abstraction with one user, a layer for a hypothetical future), and
+a new pattern must be justified by this change itself.
+
+> `agent__spawn --agent oracle --prompt "Draft the ## Advised design section for the plan at
+> {{plans_dir}}/PLAN-<slug>.md from these explore findings against {{project_dir}}: <findings,
+> each with its file:line>. Cover the module and boundary shape, the patterns to follow (the
+> repo's own patterns first, each cited file:line) and any new pattern with the justification
+> this change gives for it. No speculative abstractions. Return the section as markdown."`
+
+Write oracle's draft into the PLAN as its `## Advised design` section. One draft, not an open
+loop: the Phase C gates check the section like the rest of the plan.
 
 When a research burst's lanes are likely to feed each other, run it in **team mode** (see
 `parallel-research`): after spawning, message every explore lane the roster of its siblings
@@ -252,7 +270,9 @@ pointer to code/docs (where infra code goes, DB tech/target, layout to mirror, t
 local-run recipe for any consumer-facing surface the plan creates, ...).
 
 > `agent__spawn --agent gatekeeper --prompt "Audit this plan for self-containedness. Return
-> SEALED/LEAKY. Plan: {{plans_dir}}/PLAN-<slug>.md. Target project: {{project_dir}}."`
+> SEALED/LEAKY. Plan: {{plans_dir}}/PLAN-<slug>.md. Target project: {{project_dir}}. Check that
+> its ## Advised design is grounded in the code, not speculative: every cited pattern exists at
+> its file:line and every new pattern carries a justification tied to the change."`
 <!-- when:task_granularity=micro -->
 
 Append to the gatekeeper prompt: "Audit to the **Micro-grain addendum** of `plan-gatekeeping`:
@@ -277,7 +297,9 @@ amended, self-contained plan:
 > `agent__spawn --agent oracle --prompt "Load skills plan-review and plan-authoring. Review the
 > plan at {{plans_dir}}/PLAN-<slug>.md — its task breakdown and approach — for ground-truth
 > accuracy against {{project_dir}}, one-engineer-day sizing, dependency ordering, and
-> verifiability. Return PLAN_REVIEW: OKAY or REJECT with line-referenced complaints."`
+> verifiability. Check that its ## Advised design is grounded in the code, not speculative, and
+> prefers the repo's own patterns. Return PLAN_REVIEW: OKAY or REJECT with line-referenced
+> complaints."`
 <!-- when:task_granularity=micro -->
 
 In the oracle prompt replace "one-engineer-day sizing" with "micro sizing per `plan-authoring`'s
@@ -306,6 +328,9 @@ Load `task-tracking`. For each row of the approved breakdown, create
 `{{plans_dir}}/tasks/TASK-NNN-<slug>/` (`index.md` with What/Steps/Acceptance criteria derived
 from the plan, `status: pending`, `blocked_by` from the breakdown; `log.md` with a `created`
 entry). Numbering per the skill (scan max+1). Add one todo item per task, in dependency order.
+Every task's `index.md` also carries a short `## Advised design` block derived from the PLAN's
+`## Advised design` section: only what applies to that task (the patterns and boundaries it
+touches, with their file:line citations).
 <!-- when:task_granularity=micro -->
 Micro mode: every task's `index.md` frontmatter carries `batch: <slug>` from the breakdown's
 `Batch` column and `protected: true` when its `Protected` column is set; its body carries the
@@ -447,6 +472,9 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
    criteria; Sisyphus forwards this bar to its reviewers>
    <paste the task's index.md body and the relevant PLAN section here verbatim — plus any code
    snippets explore found showing the patterns to follow>
+   Advised design (guidance for the coder, not a hard rule: follow it unless the code forces a
+   deviation, and record the deviation with its reason):
+   <paste the task's ## Advised design block here verbatim>
 <!-- when:task_granularity=micro -->
    <paste the task's Context pack VERBATIM - it exists precisely to be pasted; the implementer
    must not need to follow a pointer to start>

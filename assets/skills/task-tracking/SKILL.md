@@ -46,9 +46,16 @@ One paragraph: what this task produces, named concretely (files, symbols, behavi
 
 - [ ] Observable behavior, measurable ("returns 429 after 3 failed attempts")
 - [ ] ...
+
+## Advised design
+
+Optional: present when the plan has an `## Advised design` section. Only the patterns and
+boundaries this task touches, each with its file:line citation.
 ```
 
 Status lives in frontmatter — there are no lifecycle directories. `status: complete` plus all boxes checked IS done.
+
+`## Advised design` is guidance the implementer follows unless the code forces a deviation; a deviation is recorded with its reason (a `diverged` entry in `log.md`).
 
 `surfaces` come from the plan's `## Quality bar`; rigor is run-level only — there is no per-task rigor.
 

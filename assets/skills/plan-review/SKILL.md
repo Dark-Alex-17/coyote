@@ -57,6 +57,13 @@ A plan that references phantom code is an automatic REJECT.
 - Do scaffolding tasks ("add deps ahead of use", "smoke the deps") name the later task that deletes them, and do that task's acceptance criteria say so?
 - Are decisions recorded in the plan itself, not pointed at CONTRIBUTING or README? A plan that says "see CONTRIBUTING for why" has exported its rationale to a file that should hold contributor guidance.
 
+### 8. Advised design
+
+- Is the `## Advised design` section grounded? `fs_read` its cited file:line examples and flag any that do not exist or do not show the claimed pattern.
+- Does it prefer repo precedent? A new pattern where the repo already has one for the job is a complaint, and so is a new pattern without a justification tied to this change.
+- Is anything speculative: an abstraction with one user, a layer for a hypothetical future? Ask for it to be cut.
+- When task files exist, does each task's `## Advised design` block match the PLAN section, carrying only the patterns and boundaries that task touches?
+
 ## Verdict format
 
 End with exactly one of:
