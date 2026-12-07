@@ -12,6 +12,8 @@ use crate::mesh::announce::{
 };
 use crate::mesh::brief::{Brief, Digest, assemble_brief, digest_objective_for};
 use crate::mesh::card::{CardSource, DISPLAY_NAME_MAX_CHARS, StatusHandler, build_card};
+#[cfg(all(test, unix))]
+use crate::mesh::card_cadence::PendingGrants;
 use crate::mesh::card_cadence::{
     CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger, drive_card_cadence,
 };
@@ -935,9 +937,13 @@ impl MeshRuntime {
         let app_data = announce_app_data(config, options.agent.as_deref())?;
         let trust = Arc::new(TrustStore::open(&paths.config_dir)?);
         let (grants, granted) = mpsc::unbounded_channel();
+        #[cfg(all(test, unix))]
+        let pending_grants = PendingGrants::default();
         trust.set_observer(Arc::new(CadenceTrustObserver {
             inner: Arc::new(TrustHookObserver(options.hooks.clone())),
             grants,
+            #[cfg(all(test, unix))]
+            pending: pending_grants.clone(),
         }));
         trust.set_collision_protection(config.collision_protection);
 
@@ -963,6 +969,8 @@ impl MeshRuntime {
         let sent_threads = SentThreads::open(&paths.cache_dir, &instance_id)?;
         let card_cadence =
             CardCadence::persisted(card_refusals_path(&paths.cache_dir, &instance_id))?;
+        #[cfg(all(test, unix))]
+        let card_cadence = card_cadence.with_pending_grants(pending_grants);
         card_cadence.prune_refusals(|destination| peers.get(destination).is_some());
         let envoy_memory =
             EnvoySessions::open(&paths.cache_dir, &instance_id, &config.envoy_memory).map(Arc::new);
@@ -12097,6 +12105,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         store
             .upsert(
@@ -12167,6 +12176,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let idle = RecordingIdleSink::new(true);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
@@ -12389,6 +12399,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let from_stub = |id: &str| InboundRecord {
             peer_destination: to.clone(),
@@ -12594,6 +12605,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let memory = runtime
             .envoy_memory()
@@ -12719,6 +12731,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let memory = runtime
             .envoy_memory()
@@ -12820,6 +12833,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let memory = runtime
             .envoy_memory()
@@ -12911,6 +12925,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         store
             .upsert(
@@ -12997,6 +13012,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let record = InboundRecord {
             peer_destination: to.clone(),
@@ -13076,6 +13092,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let record = InboundRecord {
             peer_destination: to.clone(),
@@ -13180,6 +13197,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let admit = |id: &str, thread: Option<&str>| {
             PeerSurface::admit_peer_message(
@@ -16196,6 +16214,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let desc = runtime.resolve_destination(&to).await.unwrap();
         let transport = runtime.transport_handle().await.unwrap();
         assert!(
@@ -16607,6 +16626,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         sink.drain();
         let message = OutboundPeer {
             kind: PeerKind::Message,
@@ -27473,6 +27493,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let desc = runtime.resolve_destination(&to).await.unwrap();
         let newer = MESH_PROTOCOL_VERSION + 1;
         let mut envelope = runtime.envelope(rmpv::Value::Nil).await;
@@ -27890,6 +27911,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let desc = runtime.resolve_destination(&to).await.unwrap();
         peers.mark_incompatible(&to, 7);
         let mark = debug_snapshot().len();

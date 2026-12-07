@@ -1941,8 +1941,7 @@ mod tests {
     use crate::mesh::request::MESSAGE_PATH;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        INTEROP_TIMEOUT, POLL, PeerStub, derived_sighting, loopback_relay, mesh_paths,
-        private_config, wait_until,
+        PeerStub, derived_sighting, loopback_relay, mesh_paths, private_config, wait_until,
     };
     #[cfg(unix)]
     use crate::mesh::trust::TrustOptions;
@@ -3878,6 +3877,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&installed.runtime).await;
             installed.hooks.drain();
             installed
         }
@@ -3951,23 +3951,12 @@ mod tests {
 
         /// Hears `stub` announce, which is what gives the node a path to it. The peer
         /// table is persisted, so after a restart the stub is filed before the announce
-        /// even arrives; the wait is on what a send actually needs: the transport's
-        /// announce-learned identity behind `resolve_destination` and a route.
+        /// even arrives; the wait is on what a send actually needs: a path the announce
+        /// brought, which carries the identity behind `resolve_destination`, and no card
+        /// fetch the hearing started still holding a link.
         async fn learn(&self, stub: &PeerStub) {
             stub.announce(Some("Stub")).await;
-            let peers = self.runtime.peers();
-            let to = stub.destination_hex();
-            stub.wait_to_be_filed(&peers, &to).await;
-            let deadline = tokio::time::Instant::now() + INTEROP_TIMEOUT;
-            while self.runtime.resolve_destination(&to).await.is_none()
-                || !self.runtime.path_known(&to).await
-            {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for the node to learn a path to the stub"
-                );
-                tokio::time::sleep(POLL).await;
-            }
+            stub.wait_until_reachable(&self.runtime).await;
         }
 
         /// Files a pending access request from `stub` for `paths`.

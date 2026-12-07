@@ -27360,6 +27360,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
 
         let sent = handle_mesh_tool(&mut ctx, "mesh__send", &json!({"to": to, "message": "hi"}))
             .await

@@ -39090,8 +39090,7 @@ mod tests {
                         .set_person_alias(&stub.identity_hex(), Some("Tia"), &[])
                         .unwrap();
                     let peer = stub.destination_hex();
-                    let peers = started.runtime.peers();
-                    stub.wait_to_be_filed(&peers, &peer).await;
+                    stub.wait_until_reachable(&started.runtime).await;
 
                     run(
                         &mut ctx,
@@ -39161,8 +39160,7 @@ mod tests {
                         .set_person_alias(&stub.identity_hex(), Some("Tia"), &[])
                         .unwrap();
                     let peer = stub.destination_hex();
-                    stub.wait_to_be_filed(&runtime.peers(), &peer).await;
-                    assert!(runtime.path_known(&peer).await);
+                    stub.wait_until_reachable(&runtime).await;
                     runtime.peers().mark_link_failed(&peer);
                     let listed = |out: &str| -> Vec<String> {
                         table_rows(out)
@@ -39256,6 +39254,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                    stub.wait_until_reachable(&runtime).await;
                     let now = SystemTime::now();
                     ctx.app
                         .mesh
@@ -39430,7 +39429,7 @@ mod tests {
                     .set_person_alias(&stub.identity_hex(), Some("Tia"), &[])
                     .unwrap();
                 let peer = stub.destination_hex();
-                stub.wait_to_be_filed(&runtime.peers(), &peer).await;
+                stub.wait_until_reachable(&runtime).await;
                 // Trusted through the store rather than `.mesh access trust`, whose card
                 // fetch would leave a live link to the peer that these tests then mark gone.
                 runtime
@@ -39860,8 +39859,7 @@ mod tests {
                     stub.know_identity(started.runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
                     let peer = stub.destination_hex();
-                    let peers = started.runtime.peers();
-                    stub.wait_to_be_filed(&peers, &peer).await;
+                    stub.wait_until_reachable(&started.runtime).await;
                     assert!(crate::mesh::test_support::expire_path(&started.runtime, &peer).await);
                     assert!(!started.runtime.path_known(&peer).await);
 
@@ -39940,6 +39938,7 @@ mod tests {
                         "Trusted Tia / {d8} - added. Tia is now known - their other sessions may ask to be trusted - but only this session is trusted."
                     );
                     assert!(out.lines().any(|line| line == expected), "{out}");
+                    stub.wait_until_reachable(&started.runtime).await;
 
                     let listed = out_of(&mut ctx, ".mesh people list").await.unwrap();
                     let row = listed
@@ -40018,6 +40017,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        stub.wait_until_reachable(&started.runtime).await;
                         let own = started.runtime.current_destination_hash();
                         let who = started
                             .runtime
@@ -40102,6 +40102,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                    stub.wait_until_reachable(&started.runtime).await;
 
                     let before = stdout_lines().len();
                     let err = run(&mut ctx, &format!(".mesh people status {peer}"))
@@ -40166,6 +40167,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                    stub.wait_until_reachable(&started.runtime).await;
                     // The names its status card advertised, as a card fetched while
                     // it still trusted this session would have recorded them.
                     started
@@ -40253,6 +40255,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        stub.wait_until_reachable(&started.runtime).await;
                     }
                     let bea_d8 = short(&bea.destination_hex()).to_string();
                     let cee_d8 = short(&cee.destination_hex()).to_string();
@@ -42443,6 +42446,7 @@ mod tests {
                         .trust()
                         .set_person_alias(&stub.identity_hex(), Some("Stub"), &[])
                         .unwrap();
+                    stub.wait_until_reachable(&runtime).await;
                     let root = TempDir::new(&format!("{tag}-root"));
                     publish_root(&ctx, &root.path);
                     Self {
@@ -58014,6 +58018,7 @@ mod tests {
                                 SystemTime::now(),
                             )
                             .unwrap();
+                        stub.wait_until_reachable(&runtime).await;
                         Self {
                             stub,
                             script,
@@ -59224,7 +59229,7 @@ mod tests {
 
                         // The same identity heard again reads its own claims back.
                         fx.stub.announce(Some("Stub")).await;
-                        fx.stub.wait_to_be_filed(&peers, &dest).await;
+                        fx.stub.wait_until_reachable(&fx.started.runtime).await;
                         assert_eq!(
                             peers
                                 .get(&dest)

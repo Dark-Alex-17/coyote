@@ -9871,6 +9871,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
         }
         let bulletin =
             OutboundPeer::new(PeerKind::Bulletin, "to everyone", None, None, None).unwrap();

@@ -1528,6 +1528,9 @@ pub(crate) mod network {
         /// Announces node B so node A has a path to it, waiting until A files B as a peer.
         /// B counts as heard in A's run already, so the announce starts no background
         /// card fetch that would take one of B's scripted replies.
+        /// After the announce the row alone is enough to link: A files it from a direct
+        /// loopback announce its transport has already taken B's path from. A trust grant
+        /// made later can still start a fetch; `test_support::wait_for_peer` waits one out.
         pub(crate) async fn introduce_b_to_a(&self) {
             let b_app_data = AnnounceAppData {
                 version: 1,

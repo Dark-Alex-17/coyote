@@ -7563,6 +7563,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             TrustedStub {
                 _guard: guard,
                 started,
@@ -7788,6 +7789,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             let asked_at = std::time::Instant::now();
             let result = tokio::time::timeout(
@@ -9106,6 +9108,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             ctx.app.mesh.remember_sent_thread("t-1");
             let asked = handle_mesh_tool(
@@ -9166,6 +9169,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             let sent = handle_mesh_tool(
                 &mut ctx,
@@ -9248,6 +9252,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             let sent = handle_mesh_tool(
                 &mut ctx,
@@ -9298,6 +9303,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             ctx.app
                 .mesh
                 .inbound_store()
@@ -9598,6 +9604,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             ctx.app
                 .mesh
                 .inbound_store()
@@ -9836,7 +9843,7 @@ mod tests {
                 let mut c_ctx = plain_ctx();
                 c_ctx.app.mesh.install(c.clone()).unwrap();
                 live.stub.trust_identity(&identity);
-                live.stub.wait_to_be_filed(&c.peers(), &live.to).await;
+                live.stub.wait_until_reachable(&c).await;
                 let ask = format!("{MESH_FUNCTION_PREFIX}ask");
 
                 let asked = handle_mesh_tool(
@@ -9942,7 +9949,7 @@ mod tests {
                 let mut c_ctx = plain_ctx();
                 c_ctx.app.mesh.install(c.clone()).unwrap();
                 live.stub.trust_identity(c.fingerprint());
-                live.stub.wait_to_be_filed(&c.peers(), &live.to).await;
+                live.stub.wait_until_reachable(&c).await;
 
                 let sent = handle_mesh_tool(
                     &mut c_ctx,
@@ -10015,7 +10022,7 @@ mod tests {
                 assert_eq!(resumed.current_instance_id(), instance_id);
                 let mut resumed_ctx = plain_ctx();
                 resumed_ctx.app.mesh.install(resumed.clone()).unwrap();
-                live.stub.wait_to_be_filed(&resumed.peers(), &live.to).await;
+                live.stub.wait_until_reachable(&resumed).await;
 
                 let follow_up = handle_mesh_tool(
                     &mut resumed_ctx,
@@ -10744,6 +10751,7 @@ mod tests {
                         SystemTime::now(),
                     )
                     .unwrap();
+                stub.wait_until_reachable(&runtime).await;
             }
             let cee_d8 = short(&cee.destination_hex()).to_string();
             let cee_i8 = short(&cee.identity_hex()).to_string();

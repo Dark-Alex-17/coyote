@@ -3548,6 +3548,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         let store = app.mesh.inbound_store().expect("install opens the store");
 
@@ -3697,6 +3698,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         let runner = EnvoyRunner::start_with(
             Arc::clone(&app),
@@ -3776,6 +3778,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             Self { stub, started, to }
         }
 
@@ -5296,6 +5299,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         app.mesh.limits().configure(PeerLimitConfig {
             concurrency: 2,
@@ -5448,6 +5452,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         app.mesh.limits().configure(PeerLimitConfig {
             concurrency: 3,
@@ -5751,6 +5756,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let gate = Arc::new(Semaphore::new(0));
         let runs = Arc::new(AtomicUsize::new(0));
         let runner = EnvoyRunner::start_with(Arc::clone(&app), counting_parked_drive(&gate, &runs));
@@ -6349,6 +6355,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         app.mesh.limits().configure(PeerLimitConfig {
             messages_per_hour: 1,
@@ -8535,6 +8542,9 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            // Each grant can start a card fetch toward the other node; wait it out on both sides.
+            wait_for_peer(&a.runtime, &to_b).await;
+            wait_for_peer(&b.runtime, &to_a).await;
             let mut ctx = RequestContext::new(app_a, WorkingMode::Cmd);
             ctx.declared_function_names.extend(
                 mesh_function_declarations()
@@ -10717,6 +10727,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let store = runtime
             .envoy_memory()
