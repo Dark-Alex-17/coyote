@@ -2014,7 +2014,7 @@ impl MeshRuntime {
 
     /// Replaces where held path refreshes read and ask for paths, and what `path_known`
     /// reads, so a test can play rnsd without one.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_held_path_source(&self, source: Arc<dyn HeldPathSource>) {
         *self.held_path_source.lock() = Some(source);
     }
@@ -20960,7 +20960,9 @@ mod tests {
     /// network: once per transition, under the hourly cap, never moving the floor.
     mod upstream_greeting_tests {
         use super::*;
+        #[cfg(unix)]
         use crate::mesh::message::held_path_fake::FakeSource;
+        #[cfg(unix)]
         use crate::mesh::test_support::derived_sighting;
 
         const RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
@@ -21023,6 +21025,7 @@ mod tests {
 
         /// A filed peer whose path the runtime lacks and a stand-in rnsd that holds it,
         /// answers the path request at once and is read `unreadable` or not.
+        #[cfg(unix)]
         fn rnsd_holding_a_filed_peer(
             runtime: &MeshRuntime,
             aspect: &str,

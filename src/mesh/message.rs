@@ -3215,7 +3215,7 @@ impl HeldPathWarmUp {
         self.warmed.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
@@ -3514,6 +3514,7 @@ pub(crate) mod held_path_fake {
 mod held_path_tests {
     use super::held_path_fake::FakeSource;
     use super::*;
+    #[cfg(unix)]
     use std::collections::HashMap;
 
     fn hex(n: usize) -> String {

@@ -11076,6 +11076,7 @@ pub(crate) mod capture {
 
     /// Runs `.mesh <line>` in a REPL context on `app` and returns what it printed, one
     /// line per print, for callers outside the REPL that have no context of their own.
+    #[cfg(unix)]
     pub async fn run_line(app: &std::sync::Arc<crate::config::AppState>, line: &str) -> String {
         assert!(
             ACTIVE.load(Ordering::SeqCst),

@@ -572,7 +572,7 @@ fn with_prose_hints(mut value: Value, prefix: CommandPrefix) -> Value {
 /// `handle_mesh_tool` for `mesh__peers` from a top-level REPL context on `app`, so the
 /// mesh module's interop tests can call the tool as the model does without naming the
 /// request context.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn peers_tool_for_app(
     app: &std::sync::Arc<crate::config::AppState>,
     args: &Value,
