@@ -11,7 +11,8 @@ use crate::mesh::card::{
 use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::file_share::{
     Fetched, FileShareError, GONE_COPY_TAIL, NotSharedReason, SharesPage, grant_expires_at,
-    not_shared_reason, not_shared_tool_message, spent_attachment, spent_attachment_tool_message,
+    is_cursor_shaped, not_shared_reason, not_shared_tool_message, spent_attachment,
+    spent_attachment_tool_message,
 };
 use crate::mesh::message::{
     CHECK_INBOX_NEXT_ACTION, Departure, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
@@ -19,15 +20,14 @@ use crate::mesh::message::{
     RecipientReport, Route, SendError, collect_next_action, left_mesh_hint, unreachable_head,
 };
 use crate::mesh::pending::{
-    CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION,
-    PENDING_TTL, PendingRecord, PendingState, WaitOutcome,
+    CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_TTL, PendingState, WaitOutcome,
 };
 use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;
-use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict, same_hash};
+use crate::mesh::trust::{Decision, same_hash, trust_label};
 use crate::mesh::{
-    InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions, canonical_hash, decode_hex,
-    display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
+    CorrelationOpen, InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions,
+    canonical_hash, decode_hex, display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
 };
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::untrusted_content::{wrap, wrap_own, wrap_short};
@@ -36,7 +36,7 @@ use crate::utils::wait_user_interrupt;
 use anyhow::{Result, anyhow, bail};
 use futures_util::{StreamExt, stream};
 use indexmap::IndexMap;
-use log::{debug, warn};
+use log::debug;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::Path;
@@ -829,107 +829,6 @@ fn is_interim_note(out: &OutboundPeer) -> bool {
     out.kind == PeerKind::Message && out.in_reply_to.is_some()
 }
 
-/// A reply that names no thread inherits the answered message's when this node knows
-/// it: the filed inbound's thread when `.mesh envoy answer` still has it on record, the open
-/// question's when the reply answers one of ours. Otherwise the wire carries no thread
-/// and the receiver inherits from its own correlation, which knows the thread the ask
-/// was sent in where this node does not. A root message keeps `None` for the receiver
-/// to read as its id.
-pub(crate) fn inherit_reply_thread(
-    slot: &MeshSlot,
-    out: OutboundPeer,
-) -> Result<OutboundPeer, SendError> {
-    let Some(id) = out.in_reply_to.as_deref() else {
-        return Ok(out);
-    };
-    if out.thread.is_some() {
-        return Ok(out);
-    }
-    let filed = slot.inbound_store().and_then(|store| match store.get(id) {
-        Ok(record) => record.map(|record| record.thread),
-        Err(err) => {
-            debug!(
-                "Mesh reply to {id} could not read the inbound store for its thread: {}",
-                redact_hashes(&err.to_string())
-            );
-            None
-        }
-    });
-    match filed.or_else(|| slot.correlations().thread_of(id)) {
-        Some(thread) => out.with_thread(Some(thread)),
-        None => Ok(out),
-    }
-}
-
-/// A thread the caller names is continued, never authored: it must be one this session
-/// has sent or received (its own sent-threads list), or one this node has a question in
-/// flight or a filed inbound in. Another session's threads, even of the same identity,
-/// are refused: a conversation belongs to the session that had it. A thread
-/// `inherit_reply_thread` fills in comes from those same records and is not checked.
-/// Runs before anything reaches the wire, so a refusal sends nothing.
-fn refuse_unseen_thread(slot: &MeshSlot, out: &OutboundPeer) -> Result<(), SendError> {
-    let Some(thread) = out.thread.as_deref() else {
-        return Ok(());
-    };
-    let filed = || {
-        slot.inbound_store()
-            .is_some_and(|store| match store.list(SystemTime::now()) {
-                Ok(records) => records.iter().any(|record| record.thread == thread),
-                Err(err) => {
-                    debug!(
-                        "Mesh thread {thread} could not be looked up in the inbound store ({}), so an escalated question in it does not count as seen; the send goes ahead only if this node sent, received or asked in the thread. `.mesh envoy questions` reads the same store and shows whether it can be read.",
-                        redact_hashes(&err.to_string())
-                    );
-                    false
-                }
-            })
-    };
-    let seen = slot
-        .sent_threads()
-        .is_some_and(|store| store.contains(thread))
-        || slot.correlations().knows_thread(thread)
-        || filed();
-    if seen {
-        Ok(())
-    } else {
-        Err(SendError::UnknownThread(thread.to_string()))
-    }
-}
-
-/// The words the trust column can show, spelled once; `trust_label` picks among them and
-/// the REPL's legend and deny-only rows reuse them.
-pub(crate) const TRUST_LABELS: [&str; 5] = [
-    "trusted",
-    "known",
-    "untrusted",
-    "blocked (session)",
-    "blocked (user)",
-];
-
-/// The trust column's word for one instance. `known` is the standing a refused instance
-/// has when its identity was trusted through another instance: the list knows the
-/// identity, but has no record for this destination and no all-destinations grant.
-pub(crate) fn trust_label(verdict: Verdict, standing: IdentityStanding) -> &'static str {
-    let [
-        trusted,
-        known,
-        untrusted,
-        blocked_instance,
-        blocked_identity,
-    ] = TRUST_LABELS;
-    match (verdict.decision, verdict.rule) {
-        (Decision::Allow, _) => trusted,
-        (Decision::Refuse, Rule::DestinationDenied) => blocked_instance,
-        (Decision::Refuse, Rule::IdentityBlocked) => blocked_identity,
-        (Decision::Refuse, _) => match standing {
-            IdentityStanding::Trusted {
-                all_destinations: false,
-            } => known,
-            _ => untrusted,
-        },
-    }
-}
-
 fn send_error(err: &SendError) -> Value {
     let mut result = json!({
         "status": "error",
@@ -1245,8 +1144,8 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
         return Ok(not_a_session_hash("to", to, "Nothing was sent."));
     };
     let out = match outbound_from_args(PeerKind::Message, message, args)
-        .and_then(|out| refuse_unseen_thread(slot, &out).map(|()| out))
-        .and_then(|out| inherit_reply_thread(slot, out))
+        .and_then(|out| slot.refuse_unseen_thread(&out).map(|()| out))
+        .and_then(|out| slot.inherit_reply_thread(out))
     {
         Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
@@ -1266,7 +1165,7 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
         ));
     }
     if let Some(identity) = runtime.identity_at(&destination) {
-        open_message_correlation(slot, &destination, &identity, &out, SystemTime::now());
+        slot.open_message_correlation(&destination, &identity, &out, SystemTime::now());
     }
     let sent = runtime.send_peer(to, &out).await;
     let identity = runtime.identity_at(&destination);
@@ -1345,48 +1244,6 @@ fn sent_thread(out: &OutboundPeer) -> Option<&str> {
     }
 }
 
-/// Opens the correlation the reply to a root message answers, under the message's id
-/// and in its thread, so the reply lands as a reply in that thread rather than as a
-/// stray message. A message sent into an existing thread without `in_reply_to` is a
-/// root message too: it opens a correlation under its own id, so its reply lands in that
-/// thread. Anything else sent opens none: a reply or an interim note answers a
-/// correlation of the peer's, and a bulletin goes to everyone. A store that cannot be
-/// written is only logged, since the message is still worth sending; its reply then
-/// arrives as a message. Opened before the send where the identity is known, so a
-/// reply that beats the acknowledgement still matches; the caller abandons it when the
-/// send fails.
-pub(crate) fn open_message_correlation(
-    slot: &MeshSlot,
-    destination: &str,
-    identity: &str,
-    out: &OutboundPeer,
-    now: SystemTime,
-) {
-    if out.kind != PeerKind::Message || out.in_reply_to.is_some() {
-        return;
-    }
-    let opened = slot.correlations().open(PendingRecord {
-        version: PENDING_RECORD_VERSION,
-        id: out.id.clone(),
-        peer_destination: destination.to_string(),
-        peer_identity: identity.to_string(),
-        thread: out.thread.clone().unwrap_or_else(|| out.id.clone()),
-        question: display_text(&out.content, PENDING_QUESTION_MAX_CHARS).unwrap_or_default(),
-        sent_at: rfc3339_utc(now),
-        timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
-        state: PendingState::Open,
-        reply: None,
-        kind: CorrelationKind::Message,
-    });
-    if let Err(err) = opened {
-        warn!(
-            "Mesh message {} was not filed as awaiting a reply, so its reply will arrive as a message: {}",
-            out.id,
-            redact_hashes(&format!("{err:#}"))
-        );
-    }
-}
-
 /// The correlation is opened before the send so a reply that beats the send's
 /// acknowledgement still matches; a send that fails abandons it again.
 async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -> Result<Value> {
@@ -1400,7 +1257,7 @@ async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -
     }
     let slot = &ctx.app.mesh;
     let out = match outbound_from_args(PeerKind::Ask, message, args)
-        .and_then(|out| refuse_unseen_thread(slot, &out).map(|()| out))
+        .and_then(|out| slot.refuse_unseen_thread(&out).map(|()| out))
     {
         Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
@@ -1414,18 +1271,15 @@ async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -
 
     let now = SystemTime::now();
     let thread = out.thread.clone().unwrap_or_else(|| out.id.clone());
-    slot.correlations().open(PendingRecord {
-        version: PENDING_RECORD_VERSION,
-        id: out.id.clone(),
-        peer_destination: destination.clone(),
-        peer_identity: peer.identity_hash,
-        thread: thread.clone(),
-        question: display_text(message, PENDING_QUESTION_MAX_CHARS).unwrap_or_default(),
-        sent_at: rfc3339_utc(now),
-        timeout_at: rfc3339_utc(now + timeout),
-        state: PendingState::Open,
-        reply: None,
+    slot.open_correlation(CorrelationOpen {
         kind: CorrelationKind::Ask,
+        destination: &destination,
+        identity: &peer.identity_hash,
+        id: &out.id,
+        thread: &thread,
+        question: message,
+        now,
+        timeout,
     })?;
     let outcome = match runtime.send_peer(&destination, &out).await {
         Ok(outcome) => outcome,
@@ -2140,15 +1994,6 @@ fn list_result(
         None => {}
     }
     result
-}
-
-/// The cursor is the peer's own text and goes into a `next_action` the model will
-/// repeat, so only the unreserved URI alphabet passes.
-pub(crate) fn is_cursor_shaped(cursor: &str) -> bool {
-    (1..=64).contains(&cursor.len())
-        && cursor
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }
 
 /// The `not_shared` result for a spent attachment, marked as answered from this node's
@@ -2955,9 +2800,11 @@ mod tests {
     };
     use crate::mesh::notify::{NotificationSink, RenderedNotification};
     use crate::mesh::pending::{
-        INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PendingStore,
+        INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore,
+        PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord, PendingStore,
     };
     use crate::mesh::test_support::TempDir;
+    use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict};
     use crate::source_scan;
     use crate::supervisor::escalation::EscalationRequest;
     use crate::supervisor::notification::{
@@ -3811,11 +3658,8 @@ mod tests {
             .unwrap();
         slot.set_inbound_store_for_tests(store);
         let reply = |args: Value| {
-            inherit_reply_thread(
-                &slot,
-                outbound_from_args(PeerKind::Message, "yes", &args).unwrap(),
-            )
-            .unwrap()
+            slot.inherit_reply_thread(outbound_from_args(PeerKind::Message, "yes", &args).unwrap())
+                .unwrap()
         };
 
         let filed = reply(json!({"in_reply_to": "a-1"}));
@@ -3857,11 +3701,12 @@ mod tests {
             })
             .unwrap();
 
-        let out = inherit_reply_thread(
-            &slot,
-            outbound_from_args(PeerKind::Message, "more", &json!({"in_reply_to": "q-1"})).unwrap(),
-        )
-        .unwrap();
+        let out = slot
+            .inherit_reply_thread(
+                outbound_from_args(PeerKind::Message, "more", &json!({"in_reply_to": "q-1"}))
+                    .unwrap(),
+            )
+            .unwrap();
 
         assert_eq!(out.thread.as_deref(), Some("t-ours"));
         assert_eq!(body_thread(&out).as_deref(), Some("t-ours"));
@@ -4599,12 +4444,12 @@ mod tests {
             outbound_from_args(PeerKind::Bulletin, "deploy at noon", &json!({})).unwrap();
 
         for out in [&note, &bulletin] {
-            open_message_correlation(&slot, &destination, &identity, out, SystemTime::now());
+            slot.open_message_correlation(&destination, &identity, out, SystemTime::now());
         }
         assert_eq!(slot.correlations().list().len(), 0);
 
         let root = outbound_from_args(PeerKind::Message, "hello", &json!({})).unwrap();
-        open_message_correlation(&slot, &destination, &identity, &root, SystemTime::now());
+        slot.open_message_correlation(&destination, &identity, &root, SystemTime::now());
         assert!(
             slot.correlations().is_open(&root.id),
             "a root message opens one"
@@ -4619,8 +4464,7 @@ mod tests {
             .unwrap();
         assert_eq!(reply.kind, PeerKind::Reply);
 
-        open_message_correlation(
-            &slot,
+        slot.open_message_correlation(
             &hex_lower(&[0xab; 16]),
             &hex_lower(&[0xcd; 16]),
             &reply,
@@ -4658,7 +4502,7 @@ mod tests {
 
         let root = outbound_from_args(PeerKind::Message, "can you review the branch?", &json!({}))
             .unwrap();
-        open_message_correlation(&slot, &destination, &identity, &root, now);
+        slot.open_message_correlation(&destination, &identity, &root, now);
         let filed = slot.correlations().get(&root.id).unwrap();
         assert_eq!(filed.record, expected(&root, &root.id));
         assert_eq!(filed.record.question, "can you review the branch?");
@@ -4671,7 +4515,7 @@ mod tests {
             &json!({"thread": "t-1"}),
         )
         .unwrap();
-        open_message_correlation(&slot, &destination, &identity, &threaded, now);
+        slot.open_message_correlation(&destination, &identity, &threaded, now);
         let filed = slot.correlations().get(&threaded.id).unwrap();
         assert_eq!(filed.record, expected(&threaded, "t-1"));
         assert_eq!(filed.record.question, "and then the tests?");
@@ -4691,8 +4535,7 @@ mod tests {
         slot.correlations().adopt(store, Vec::new());
 
         let root = outbound_from_args(PeerKind::Message, "hello", &json!({})).unwrap();
-        open_message_correlation(
-            &slot,
+        slot.open_message_correlation(
             &hex_lower(&[0xab; 16]),
             &hex_lower(&[0xcd; 16]),
             &root,
@@ -4709,7 +4552,7 @@ mod tests {
     fn a_send_that_names_no_thread_is_never_refused_as_unseen() {
         let slot = MeshSlot::default();
         let root = outbound_from_args(PeerKind::Message, "hi", &json!({})).unwrap();
-        assert_eq!(refuse_unseen_thread(&slot, &root), Ok(()));
+        assert_eq!(slot.refuse_unseen_thread(&root), Ok(()));
     }
 
     #[test]
@@ -4717,7 +4560,7 @@ mod tests {
         let slot = MeshSlot::default();
         open_correlation_in(&slot, "m-1", "t-other", CorrelationKind::Message);
         assert_eq!(
-            refuse_unseen_thread(&slot, &threaded("t-stranger")),
+            slot.refuse_unseen_thread(&threaded("t-stranger")),
             Err(SendError::UnknownThread("t-stranger".to_string()))
         );
     }
@@ -4728,7 +4571,7 @@ mod tests {
     fn a_thread_with_a_correlation_in_flight_may_be_continued() {
         let slot = MeshSlot::default();
         open_correlation_in(&slot, "m-1", "t-asked", CorrelationKind::Ask);
-        assert_eq!(refuse_unseen_thread(&slot, &threaded("t-asked")), Ok(()));
+        assert_eq!(slot.refuse_unseen_thread(&threaded("t-asked")), Ok(()));
     }
 
     /// An escalated question of the peer's is filed only in the inbound store, so a
@@ -4759,9 +4602,9 @@ mod tests {
             .unwrap();
         slot.set_inbound_store_for_tests(store);
 
-        assert_eq!(refuse_unseen_thread(&slot, &threaded("t-filed")), Ok(()));
+        assert_eq!(slot.refuse_unseen_thread(&threaded("t-filed")), Ok(()));
         assert_eq!(
-            refuse_unseen_thread(&slot, &threaded("t-stranger")),
+            slot.refuse_unseen_thread(&threaded("t-stranger")),
             Err(SendError::UnknownThread("t-stranger".to_string()))
         );
     }
@@ -9413,12 +9256,12 @@ mod tests {
             let slot = ctx.app.mesh.as_ref();
 
             assert_eq!(
-                refuse_unseen_thread(slot, &threaded("t-sent")),
+                slot.refuse_unseen_thread(&threaded("t-sent")),
                 Err(SendError::UnknownThread("t-sent".to_string()))
             );
             slot.remember_sent_thread("t-sent");
             assert!(slot.correlations().list().is_empty());
-            assert_eq!(refuse_unseen_thread(slot, &threaded("t-sent")), Ok(()));
+            assert_eq!(slot.refuse_unseen_thread(&threaded("t-sent")), Ok(()));
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             started.relay_handle.abort();

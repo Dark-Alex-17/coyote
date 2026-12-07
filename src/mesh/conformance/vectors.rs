@@ -11,7 +11,6 @@
 use super::{Kind, Listed};
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL, MeshInterface};
 use crate::config::{MeshConfig, Session};
-use crate::function::mesh::inherit_reply_thread;
 use crate::mesh::access::{
     ACCESS_TYPE, AccessMessage, AccessOutcome, AccessRefusal, AccessRouting, ValidAccess,
     access_message, decode_access_message, validate_access,
@@ -10807,33 +10806,36 @@ fn disp_vectors() -> Vec<Vector> {
                     OutboundPeer::new(PeerKind::Reply, "a", None, Some(id), None)
                         .map_err(|err| err.to_string())
                 };
-                let inherited =
-                    inherit_reply_thread(&slot, reply_to("q-1")?).map_err(|err| err.to_string())?;
+                let inherited = slot
+                    .inherit_reply_thread(reply_to("q-1")?)
+                    .map_err(|err| err.to_string())?;
                 same(
                     "a reply to a question of ours takes its thread",
                     inherited.thread.as_deref(),
                     Some("t-1"),
                 )?;
-                let unknown =
-                    inherit_reply_thread(&slot, reply_to("q-9")?).map_err(|err| err.to_string())?;
+                let unknown = slot
+                    .inherit_reply_thread(reply_to("q-9")?)
+                    .map_err(|err| err.to_string())?;
                 same(
                     "to a message we do not know it omits thread",
                     unknown.thread,
                     None,
                 )?;
-                let named = inherit_reply_thread(
-                    &slot,
-                    reply_to("q-1")?
-                        .with_thread(Some("t-own".to_string()))
-                        .map_err(|err| err.to_string())?,
-                )
-                .map_err(|err| err.to_string())?;
+                let named = slot
+                    .inherit_reply_thread(
+                        reply_to("q-1")?
+                            .with_thread(Some("t-own".to_string()))
+                            .map_err(|err| err.to_string())?,
+                    )
+                    .map_err(|err| err.to_string())?;
                 same(
                     "a thread already named is kept",
                     named.thread.as_deref(),
                     Some("t-own"),
                 )?;
-                let root = inherit_reply_thread(&slot, outbound(PeerKind::Message, "hi"))
+                let root = slot
+                    .inherit_reply_thread(outbound(PeerKind::Message, "hi"))
                     .map_err(|err| err.to_string())?;
                 same(
                     "a message that answers nothing keeps none",

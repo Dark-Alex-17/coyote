@@ -57,8 +57,9 @@ use crate::mesh::peers::{
     PeerChange, PeerRecord, PeerSighting, PeerTable,
 };
 use crate::mesh::pending::{
-    Answered, CorrelationKind, Correlations, InboundKind, InboundRecord, InboundStore,
-    OtherSessionAsk, PendingRecord, PendingStore, access_not_a_question, other_sessions_asked,
+    Answered, CorrelationKind, Correlations, DEFAULT_COLLECT_TIMEOUT, InboundKind, InboundRecord,
+    InboundStore, OtherSessionAsk, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION,
+    PendingRecord, PendingState, PendingStore, access_not_a_question, other_sessions_asked,
 };
 use crate::mesh::people::{Namer, People, Who, YOU, hash_after};
 use crate::mesh::propagation::{
@@ -92,7 +93,7 @@ use crate::mesh::upstream::{
 };
 use crate::mesh::{
     PATH_REQUEST_TIMEOUT, age_text, canonical_hash, display_text, hex_lower, identity,
-    mesh_cache_dir, parse_rfc3339,
+    mesh_cache_dir, parse_rfc3339, rfc3339_utc,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::supervisor::notification::{SystemNotification, mesh_notification};
@@ -5876,6 +5877,19 @@ impl OwnEntryMarks {
     }
 }
 
+/// What `MeshSlot::open_correlation` files: the question sent to one peer and when its
+/// reply is due. `question` is the raw text; the opener shortens it for display.
+pub(crate) struct CorrelationOpen<'a> {
+    pub(crate) kind: CorrelationKind,
+    pub(crate) destination: &'a str,
+    pub(crate) identity: &'a str,
+    pub(crate) id: &'a str,
+    pub(crate) thread: &'a str,
+    pub(crate) question: &'a str,
+    pub(crate) now: SystemTime,
+    pub(crate) timeout: Duration,
+}
+
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
 /// every `AppState` clone so replacing the config never detaches the runtime.
 ///
@@ -6645,6 +6659,129 @@ impl MeshSlot {
     /// thread to continue.
     pub(crate) fn remember_sent_thread(&self, thread: &str) {
         self.remember_thread(|store| store.record_sent(thread));
+    }
+
+    /// A reply that names no thread inherits the answered message's when this node knows
+    /// it: the filed inbound's thread when `.mesh envoy answer` still has it on record, the open
+    /// question's when the reply answers one of ours. Otherwise the wire carries no thread
+    /// and the receiver inherits from its own correlation, which knows the thread the ask
+    /// was sent in where this node does not. A root message keeps `None` for the receiver
+    /// to read as its id.
+    pub(crate) fn inherit_reply_thread(
+        &self,
+        out: OutboundPeer,
+    ) -> Result<OutboundPeer, SendError> {
+        let Some(id) = out.in_reply_to.as_deref() else {
+            return Ok(out);
+        };
+        if out.thread.is_some() {
+            return Ok(out);
+        }
+        let filed = self.inbound_store().and_then(|store| match store.get(id) {
+            Ok(record) => record.map(|record| record.thread),
+            Err(err) => {
+                debug!(
+                    "Mesh reply to {id} could not read the inbound store for its thread: {}",
+                    redact_hashes(&err.to_string())
+                );
+                None
+            }
+        });
+        match filed.or_else(|| self.correlations().thread_of(id)) {
+            Some(thread) => out.with_thread(Some(thread)),
+            None => Ok(out),
+        }
+    }
+
+    /// A thread the caller names is continued, never authored: it must be one this session
+    /// has sent or received (its own sent-threads list), or one this node has a question in
+    /// flight or a filed inbound in. Another session's threads, even of the same identity,
+    /// are refused: a conversation belongs to the session that had it. A thread
+    /// `inherit_reply_thread` fills in comes from those same records and is not checked.
+    /// Runs before anything reaches the wire, so a refusal sends nothing.
+    pub(crate) fn refuse_unseen_thread(&self, out: &OutboundPeer) -> Result<(), SendError> {
+        let Some(thread) = out.thread.as_deref() else {
+            return Ok(());
+        };
+        let filed = || {
+            self.inbound_store()
+                .is_some_and(|store| match store.list(SystemTime::now()) {
+                    Ok(records) => records.iter().any(|record| record.thread == thread),
+                    Err(err) => {
+                        debug!(
+                            "Mesh thread {thread} could not be looked up in the inbound store ({}), so an escalated question in it does not count as seen; the send goes ahead only if this node sent, received or asked in the thread. `.mesh envoy questions` reads the same store and shows whether it can be read.",
+                            redact_hashes(&err.to_string())
+                        );
+                        false
+                    }
+                })
+        };
+        let seen = self
+            .sent_threads()
+            .is_some_and(|store| store.contains(thread))
+            || self.correlations().knows_thread(thread)
+            || filed();
+        if seen {
+            Ok(())
+        } else {
+            Err(SendError::UnknownThread(thread.to_string()))
+        }
+    }
+
+    /// Files an open correlation so the peer's reply lands as the answer to `open.id`.
+    pub(crate) fn open_correlation(&self, open: CorrelationOpen<'_>) -> Result<()> {
+        self.correlations().open(PendingRecord {
+            version: PENDING_RECORD_VERSION,
+            id: open.id.to_string(),
+            peer_destination: open.destination.to_string(),
+            peer_identity: open.identity.to_string(),
+            thread: open.thread.to_string(),
+            question: display_text(open.question, PENDING_QUESTION_MAX_CHARS).unwrap_or_default(),
+            sent_at: rfc3339_utc(open.now),
+            timeout_at: rfc3339_utc(open.now + open.timeout),
+            state: PendingState::Open,
+            reply: None,
+            kind: open.kind,
+        })
+    }
+
+    /// Opens the correlation the reply to a root message answers, under the message's id
+    /// and in its thread, so the reply lands as a reply in that thread rather than as a
+    /// stray message. A message sent into an existing thread without `in_reply_to` is a
+    /// root message too: it opens a correlation under its own id, so its reply lands in that
+    /// thread. Anything else sent opens none: a reply or an interim note answers a
+    /// correlation of the peer's, and a bulletin goes to everyone. A store that cannot be
+    /// written is only logged, since the message is still worth sending; its reply then
+    /// arrives as a message. Opened before the send where the identity is known, so a
+    /// reply that beats the acknowledgement still matches; the caller abandons it when the
+    /// send fails.
+    pub(crate) fn open_message_correlation(
+        &self,
+        destination: &str,
+        identity: &str,
+        out: &OutboundPeer,
+        now: SystemTime,
+    ) {
+        if out.kind != PeerKind::Message || out.in_reply_to.is_some() {
+            return;
+        }
+        let opened = self.open_correlation(CorrelationOpen {
+            kind: CorrelationKind::Message,
+            destination,
+            identity,
+            id: &out.id,
+            thread: out.thread.as_deref().unwrap_or(&out.id),
+            question: &out.content,
+            now,
+            timeout: DEFAULT_COLLECT_TIMEOUT,
+        });
+        if let Err(err) = opened {
+            warn!(
+                "Mesh message {} was not filed as awaiting a reply, so its reply will arrive as a message: {}",
+                out.id,
+                redact_hashes(&format!("{err:#}"))
+            );
+        }
     }
 
     /// Records where the message that opened `thread` went, so a follow-up after its

@@ -481,7 +481,6 @@ pub(crate) mod network {
     use super::request_frame;
     use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, MeshInterface};
     use crate::config::{ForkRekey, MeshConfig, Session};
-    use crate::function::mesh::{inherit_reply_thread, outbound_from_args};
     use crate::hooks::HookEvent;
     use crate::mesh::access::{
         AccessError, AccessMessage, AccessOptions, AccessOutcome, AccessRequestOutcome, GrantKind,
@@ -10538,12 +10537,8 @@ pub(crate) mod network {
         assert_eq!(pair.recorder_b.last().path_hash, PathHash::of(MESSAGE_PATH));
         assert!(slot.correlations().is_open(&ask.id));
 
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "all good here",
-            &serde_json::json!({ "in_reply_to": ask.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "all good here", None, Some(&ask.id), None).unwrap();
         assert_eq!(reply.kind, PeerKind::Reply);
         let outcome = b_sends_to_a(&pair, &reply).await.unwrap();
         assert!(is_received_reply(&outcome, &reply.id));
@@ -10610,16 +10605,11 @@ pub(crate) mod network {
             .await
             .unwrap();
 
-        let reply = inherit_reply_thread(
-            &MeshSlot::default(),
-            outbound_from_args(
-                PeerKind::Message,
-                "this one",
-                &serde_json::json!({ "in_reply_to": ask.id }),
+        let reply = MeshSlot::default()
+            .inherit_reply_thread(
+                OutboundPeer::new(PeerKind::Reply, "this one", None, Some(&ask.id), None).unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap();
         assert_eq!(reply.thread, None, "B knows no thread to put on the wire");
         let outcome = b_sends_to_a(&pair, &reply).await.unwrap();
         assert!(is_received_reply(&outcome, &reply.id));
@@ -10932,12 +10922,8 @@ pub(crate) mod network {
             None,
         )
         .unwrap();
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "all good here",
-            &serde_json::json!({ "in_reply_to": ask.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "all good here", None, Some(&ask.id), None).unwrap();
         assert_eq!(reply.kind, PeerKind::Reply);
         for message in [&bulletin, &notice, &reply] {
             let outcome = b_sends_to_a(&pair, message).await.unwrap();
@@ -11106,12 +11092,8 @@ pub(crate) mod network {
             None,
         )
         .unwrap();
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "here you go",
-            &serde_json::json!({ "in_reply_to": ours.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "here you go", None, Some(&ours.id), None).unwrap();
         for message in [&bulletin, &notice, &reply] {
             let outcome = b_sends_to_a(&pair, message).await.unwrap();
             assert!(

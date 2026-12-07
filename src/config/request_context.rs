@@ -37,7 +37,7 @@ use crate::function::{
     agents::AGENT_FUNCTION_PREFIX,
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
-    mesh::{MESH_FUNCTION_PREFIX, trust_label},
+    mesh::MESH_FUNCTION_PREFIX,
     rag_query::RAG_FUNCTION_PREFIX,
     skill::{SKILL_FUNCTION_PREFIX, report_withheld_tools},
     todo::TODO_FUNCTION_PREFIX,
@@ -59,7 +59,7 @@ use crate::mesh::people::UNNAMED;
 use crate::mesh::shares::GLOB_METACHARACTERS;
 use crate::mesh::trust::{
     Decision, IdentityStanding, OverlayRecord, Rule, Tier, TrustRecord, Verdict, row_derives,
-    same_hash,
+    same_hash, trust_label,
 };
 use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
 use crate::mesh::{
@@ -39989,7 +39989,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_destination_rows_share_one_shape_per_verb() {
-        use crate::function::mesh::TRUST_LABELS;
+        use crate::mesh::trust::TRUST_LABELS;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-shape").await;

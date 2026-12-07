@@ -121,6 +121,15 @@ impl SharesPage {
     }
 }
 
+/// The cursor is the peer's own text and goes into a `next_action` the model will
+/// repeat, so only the unreserved URI alphabet passes.
+pub(crate) fn is_cursor_shaped(cursor: &str) -> bool {
+    (1..=64).contains(&cursor.len())
+        && cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+}
+
 /// What a fetch came back with. Everything but `Staged` is the peer's typed answer;
 /// a path this node's own grammar refuses is `InvalidPath` without a round trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
