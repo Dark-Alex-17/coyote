@@ -841,6 +841,8 @@ pub(crate) enum ContactRefusal {
         destination: String,
         miss: FirstContactMiss,
     },
+    /// The destination is this session's own, `own`.
+    OwnSession { own: String },
 }
 
 /// One in-process Reticulum node: a transport over the configured interfaces, one destination
@@ -1384,18 +1386,21 @@ impl MeshRuntime {
         destination.eq_ignore_ascii_case(&self.current_destination_hash())
     }
 
-    /// The one trust gate for contacting `destination`: it must be a full session hash,
-    /// and its peer-table row, or the row `policy` lets the network be asked for when the
-    /// table has none, must belong to an identity the trust list allows there. Every miss
-    /// but an unanswered ask is the same `NotTrusted`. Returns the canonical hash with
-    /// the row.
+    /// The one trust gate for contacting `destination`: it must be a full session hash
+    /// other than this session's own, and its peer-table row, or the row `policy` lets
+    /// the network be asked for when the table has none, must belong to an identity the
+    /// trust list allows there. Every miss but this session's own and an unanswered ask
+    /// is the same `NotTrusted`. Returns the canonical hash with the row.
     pub(crate) async fn contact(
         &self,
         destination: &str,
         policy: AskPolicy,
     ) -> Result<(String, PeerRecord), ContactRefusal> {
         let destination = canonical_hash(destination).ok_or(ContactRefusal::NotTrusted)?;
-        let record = match self.peers.get(&destination) {
+        if self.is_own_destination(&destination) {
+            return Err(ContactRefusal::OwnSession { own: destination });
+        }
+        let record = match self.listed_peer(&destination) {
             Some(record) => record,
             None if policy.ask_refusal(&self.trust(), &destination).is_none() => {
                 match self.peer_asking_if_unheard(&destination).await {
@@ -1793,6 +1798,14 @@ impl MeshRuntime {
             protocol_version: 1,
             hops: 1,
         }
+    }
+
+    /// Takes `destination` as this session's own hash, so a test can make a row the
+    /// transport holds a path to read as the own row: the transport files no path to a
+    /// destination it serves, whoever announces it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn take_as_own_destination(&self, destination: &str) {
+        self.ids.write().destination_hash = destination.to_string();
     }
 
     pub(crate) fn self_trust_seeded_on_upgrade(&self) -> bool {
@@ -17021,6 +17034,82 @@ mod tests {
             runtime.peers().get(&stranger_dest)
         );
         assert!(runtime.listed_peer(&stranger_dest).is_some());
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// Files this session's own row as a sibling session sharing the home would, and
+    /// checks the own identity's grant lets it past the trust check.
+    #[cfg(unix)]
+    fn sibling_filed_own_row(runtime: &MeshRuntime) {
+        let own = runtime.current_destination_hash();
+        let sighting = runtime.own_session_sighting(&runtime.current_instance_id(), "me");
+        runtime.peers().observe(sighting, SystemTime::now());
+        let record = runtime
+            .peers()
+            .get(&own)
+            .expect("the sibling filed the own row");
+        assert_eq!(
+            runtime
+                .trust()
+                .authorize(&record.identity_hash, &own)
+                .decision,
+            Decision::Allow,
+            "the own row passes the trust check"
+        );
+    }
+
+    /// The own row is no bulletin recipient, even with a path to it. A trusted stub this
+    /// node holds a path to stands in for that row, since the transport files no path to
+    /// the destination it serves.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broadcast_sends_no_bulletin_to_the_own_row_it_holds_a_path_to() {
+        use crate::mesh::trust::TrustOptions;
+
+        let stub =
+            PeerStub::listen("node-own-row-bulletin-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on("node-own-row-bulletin", stub.port()).await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        stub.announce(Some("Stub")).await;
+        let own = stub.destination_hex();
+        stub.wait_to_be_filed(&runtime.peers(), &own).await;
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &own,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        runtime.take_as_own_destination(&own);
+        let bulletin =
+            OutboundPeer::new(PeerKind::Bulletin, "to everyone", None, None, None).unwrap();
+
+        let outcome = runtime.broadcast(&bulletin).await.unwrap();
+
+        assert!(
+            outcome.recipients.is_empty(),
+            "{own}: {:?}",
+            outcome.recipients
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// Leaving the mesh tells a sibling-filed own row nothing: it is not among the
+    /// farewell's audience, so no leg is built for it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_sends_no_farewell_to_a_sibling_filed_own_row() {
+        let started = crate::mesh::test_support::started_runtime("node-own-row-farewell").await;
+        let runtime = started.runtime.clone();
+        sibling_filed_own_row(&runtime);
+
+        let outcome = runtime.send_farewell().await;
+
+        assert_eq!(outcome, crate::mesh::message::FarewellOutcome::default());
         runtime.shutdown().await.unwrap();
     }
 

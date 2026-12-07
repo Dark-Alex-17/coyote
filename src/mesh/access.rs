@@ -24,7 +24,7 @@ use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
     Departure, Disposition, FirstContactMiss, NO_LINK_TRIED_TO_A_LEFT_PEER, OutboundPeer,
     PEER_WIRE_VERSION, PartLimits, PeerKind, PeerVia, RawPart, Route, SendError, SendOutcome,
-    is_wire_id, left_mesh_hint_when, propagation_remedy, unreachable_cause,
+    is_wire_id, left_mesh_hint_when, own_session_refusal, propagation_remedy, unreachable_cause,
 };
 use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot};
 use crate::mesh::notify::{NoticeText, Source};
@@ -472,6 +472,10 @@ pub(crate) enum AccessError {
     },
     NoPropagationNode,
     Propagation(PropagationError),
+    /// The destination is this session's own, `own`, so nothing was sent.
+    OwnSession {
+        own: String,
+    },
 }
 
 impl fmt::Display for AccessError {
@@ -554,6 +558,7 @@ impl fmt::Display for AccessError {
                 "That session is unreachable and the access request could not be stored: {err}. {}",
                 propagation_remedy(err)
             ),
+            Self::OwnSession { own } => write!(f, "{}", own_session_refusal(own)),
         }
     }
 }
@@ -570,6 +575,7 @@ impl AccessError {
         match self {
             Self::Untrusted | Self::UnknownDestination { .. } => Some("The session".to_string()),
             Self::Throttled { destination } => Some(short(destination).to_string()),
+            Self::OwnSession { .. } => None,
             _ => None,
         }
     }
@@ -593,7 +599,8 @@ mod session_lead_tests {
     use super::*;
 
     /// A not trusted, unreachable or busy request leads with the session. An incompatible
-    /// version has no lead, though its text opens on the session.
+    /// version has no lead, though its text opens on the session, and neither has this
+    /// session's own hash, whose text opens on that hash.
     #[test]
     fn an_access_failure_that_opens_on_the_session_has_a_lead() {
         let throttled = AccessError::Throttled {
@@ -608,11 +615,15 @@ mod session_lead_tests {
             min: 1,
             max: 2,
         };
+        let own = AccessError::OwnSession {
+            own: "ab".repeat(16),
+        };
         let cases = [
             (&AccessError::Untrusted, Some("The session")),
             (&unknown, Some("The session")),
             (&throttled, Some("abababab")),
             (&incompatible, None),
+            (&own, None),
             (&AccessError::NotRunning, None),
         ];
         for (err, lead) in cases {
@@ -664,6 +675,7 @@ impl MeshSlot {
                 ContactRefusal::Unheard { destination, miss } => {
                     AccessError::Unheard { destination, miss }
                 }
+                ContactRefusal::OwnSession { own } => AccessError::OwnSession { own },
             })?;
         let route = match route {
             Some(route) => route,

@@ -1668,6 +1668,18 @@ pub(crate) enum SendError {
         who: String,
         after: Duration,
     },
+    /// The destination is this session's own, `own`, so nothing was sent.
+    OwnSession {
+        own: String,
+    },
+}
+
+/// The refusal of a message, ask or request addressed to this session's own hash, `own`.
+pub(crate) fn own_session_refusal(own: &str) -> String {
+    format!(
+        "{} is this session's own hash; a session cannot message or ask itself.",
+        short(own)
+    )
 }
 
 impl fmt::Display for SendError {
@@ -1687,6 +1699,7 @@ impl fmt::Display for SendError {
                 left_mesh_hint_when(*recently_seen)
             ),
             Self::Unheard { destination, miss } => write!(f, "{}", miss.refusal(destination)),
+            Self::OwnSession { own } => write!(f, "{}", own_session_refusal(own)),
             Self::NotRunning => write!(
                 f,
                 "This session left the mesh; run `.mesh on` to join again"
@@ -1892,6 +1905,7 @@ impl SendError {
             Self::Propagation(_) => "propagation",
             Self::NotAcknowledged => "not_acknowledged",
             Self::MayHaveArrived { .. } => "may_have_arrived",
+            Self::OwnSession { .. } => "own_session",
         }
     }
 
@@ -1908,6 +1922,7 @@ impl SendError {
             Self::LeftNoPropagationNode {
                 destination, who, ..
             } => Some((destination, who.clone())),
+            Self::OwnSession { .. } => None,
             _ => None,
         }
     }
@@ -3049,7 +3064,7 @@ impl MeshRuntime {
         let transport = self.transport_handle().await?;
         let trust = self.trust();
         let mut recipients = Vec::new();
-        for peer in self.peers().snapshot() {
+        for peer in self.listed_peers() {
             if trust
                 .authorize(&peer.identity_hash, &peer.destination_hash)
                 .decision
@@ -3081,7 +3096,7 @@ impl MeshRuntime {
         };
         let trust = self.trust();
         let mut candidates = Vec::new();
-        for peer in self.peers().snapshot() {
+        for peer in self.listed_peers() {
             if peer.left_at.is_some()
                 || trust
                     .authorize(&peer.identity_hash, &peer.destination_hash)
@@ -6254,6 +6269,12 @@ mod tests {
                 "propagation",
             ),
             (SendError::NotAcknowledged, "not_acknowledged"),
+            (
+                SendError::OwnSession {
+                    own: hash_of("own"),
+                },
+                "own_session",
+            ),
         ];
 
         for (error, class) in table {

@@ -706,7 +706,8 @@ fn collect_timeout(args: &Value) -> Result<Duration> {
 /// envelope, so the delay and the kind tell a caller the trust list could allow the
 /// destination. Every miss it rules out unasked is the same immediate `not_trusted`
 /// envelope, so a caller learns nothing about which; only its naming fields differ, in
-/// your own words, as `mesh__peers` already shows them.
+/// your own words, as `mesh__peers` already shows them. This session's own hash is an
+/// immediate `own_session` envelope, with or without a row for it.
 async fn trusted_peer(runtime: &MeshRuntime, peer: &str) -> Result<(String, PeerRecord), Value> {
     let refusal = |err: SendError| {
         let identity =
@@ -723,6 +724,7 @@ async fn trusted_peer(runtime: &MeshRuntime, peer: &str) -> Result<(String, Peer
             ContactRefusal::Unheard { destination, miss } => {
                 refusal(SendError::Unheard { destination, miss })
             }
+            ContactRefusal::OwnSession { own } => refusal(SendError::OwnSession { own }),
         })
 }
 
@@ -1134,6 +1136,11 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
         Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
     };
+    // mesh__send does not pass trusted_peer, so the own-session refusal is checked here,
+    // after the message fields, as an access request checks its paths first.
+    if runtime.is_own_destination(&destination) {
+        return Ok(send_error(&SendError::OwnSession { own: destination }));
+    }
     let naming = Naming::of_runtime(runtime);
     // A first contact is asked for before the send, as the send would ask, so the
     // session's user is known and the correlation is open before anything goes out: a
@@ -2235,6 +2242,7 @@ fn access_error_kind(err: &AccessError) -> &'static str {
         AccessError::IncompatibleVersion { .. } => "incompatible_version",
         AccessError::NoPropagationNode => "no_propagation_node",
         AccessError::Propagation(_) => "propagation",
+        AccessError::OwnSession { .. } => "own_session",
     }
 }
 
@@ -13130,6 +13138,153 @@ mod tests {
                     AccessError::Invalid("a path is not a wire path").to_string()
                 );
                 assert!(waited < Duration::from_secs(1), "{waited:?}");
+
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+
+            fn own_session_message(own: &str) -> String {
+                format!(
+                    "{} is this session's own hash; a session cannot message or ask itself.",
+                    &own[..8]
+                )
+            }
+
+            /// Every tool addressed to `to`, this session's own hash `own` as typed, is
+            /// refused at once as `own_session`; an access request also names the session
+            /// it was meant for.
+            async fn refused_as_own_session(
+                ctx: &mut RequestContext,
+                to: &str,
+                own: &str,
+                case: &str,
+            ) {
+                for (tool, args) in calls(to) {
+                    let (result, waited) = call(ctx, tool, &args).await;
+                    assert!(waited < Duration::from_secs(1), "{case} {tool}: {waited:?}");
+                    let fields = result.as_object().unwrap();
+                    let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+                    if tool == "request_access" {
+                        assert_eq!(
+                            keys,
+                            ["status", "kind", "message", "peer", "user", "session"],
+                            "{case} {tool}: {result}"
+                        );
+                        assert_eq!(result["peer"], own, "{case} {tool}: {result}");
+                    } else {
+                        assert_eq!(
+                            keys,
+                            ["status", "kind", "message"],
+                            "{case} {tool}: {result}"
+                        );
+                    }
+                    assert_eq!(result["status"], "error", "{case} {tool}: {result}");
+                    assert_eq!(result["kind"], "own_session", "{case} {tool}: {result}");
+                    assert_eq!(
+                        result["message"],
+                        own_session_message(own),
+                        "{case} {tool}: {result}"
+                    );
+                }
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn this_sessions_own_hash_is_refused_as_own_session_with_no_row_for_it() {
+                let _guard = TestConfigDirGuard::new("mesh-tool-own-session-no-row");
+                let started = started_runtime("mesh-tool-own-session-no-row").await;
+                let mut ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                let own = started.runtime.current_destination_hash();
+                assert!(started.runtime.peers().get(&own).is_none());
+
+                refused_as_own_session(&mut ctx, &own, &own, "no row").await;
+                refused_as_own_session(&mut ctx, &own.to_uppercase(), &own, "upper case").await;
+
+                assert!(ctx.app.mesh.correlations().list().is_empty());
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+
+            /// A sibling session sharing the home files this session's own row, and this
+            /// node's own identity is trusted there, so without the own check every tool
+            /// would pass the trust gate and reach the route.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn this_sessions_own_hash_is_refused_as_own_session_with_a_sibling_filed_row() {
+                let _guard = TestConfigDirGuard::new("mesh-tool-own-session-sibling-row");
+                let started = started_runtime("mesh-tool-own-session-sibling-row").await;
+                let mut ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                let runtime = started.runtime.clone();
+                let own = runtime.current_destination_hash();
+                let sighting = runtime.own_session_sighting(&runtime.current_instance_id(), "me");
+                runtime.peers().observe(sighting, SystemTime::now());
+                let record = runtime
+                    .peers()
+                    .get(&own)
+                    .expect("the sibling filed the own row");
+                assert_eq!(
+                    runtime
+                        .trust()
+                        .authorize(&record.identity_hash, &own)
+                        .decision,
+                    Decision::Allow,
+                    "the own row passes the trust check"
+                );
+
+                refused_as_own_session(&mut ctx, &own, &own, "sibling row").await;
+
+                assert!(ctx.app.mesh.correlations().list().is_empty());
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+
+            /// mesh__broadcast sends nothing to the own row, even a trusted one with a
+            /// path to it. A trusted stub stands in for that row, since the transport files
+            /// no path to the destination it serves.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn a_broadcast_sends_no_bulletin_to_the_own_row_it_holds_a_path_to() {
+                let mut live = trusted_stub("mesh-tool-own-session-broadcast").await;
+                live.started.runtime.take_as_own_destination(&live.to);
+
+                let (result, _) = call(
+                    &mut live.ctx,
+                    "broadcast",
+                    &json!({"message": "to everyone"}),
+                )
+                .await;
+
+                assert_eq!(result["status"], "sent", "{result}");
+                assert_eq!(result["count"], 0, "{result}");
+                assert_eq!(result["recipients"], json!([]), "{result}");
+                assert!(live.stub.seen().is_empty());
+                assert!(live.ctx.app.mesh.stop().await.unwrap());
+            }
+
+            /// An access request's paths are checked before its destination, this
+            /// session's own included.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn an_invalid_access_path_to_this_sessions_own_hash_is_refused_as_invalid() {
+                let _guard = TestConfigDirGuard::new("mesh-tool-own-session-invalid-path");
+                let started = started_runtime("mesh-tool-own-session-invalid-path").await;
+                let mut ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                let own = started.runtime.current_destination_hash();
+
+                let (result, _) = call(
+                    &mut ctx,
+                    "request_access",
+                    &json!({"peer": own, "paths": ["../x.rs"], "reason": "probe"}),
+                )
+                .await;
+                assert_eq!(result["kind"], "invalid", "{result}");
+                assert_eq!(
+                    result["message"],
+                    AccessError::Invalid("a path is not a wire path").to_string()
+                );
 
                 assert!(ctx.app.mesh.stop().await.unwrap());
                 started.relay_handle.abort();
