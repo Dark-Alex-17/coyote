@@ -40779,7 +40779,7 @@ mod tests {
                 use super::*;
                 use crate::mesh::identity::current_identity;
                 use crate::mesh::test_support::{
-                    mesh_paths, pair_where_b_has_not_heard_a, wait_until,
+                    asks_then_links, mesh_paths, pair_where_b_has_not_heard_a, wait_until,
                 };
                 use crate::supervisor::mailbox::EnvelopePayload;
 
@@ -40835,6 +40835,23 @@ mod tests {
                             "{line}: B filed A from the path response"
                         );
                         out
+                    }
+
+                    /// Runs `line` on B, which must ask for A once and file it as
+                    /// `asks_for_a` does, then link to A over `link_timeout`.
+                    async fn asks_for_a_then_links(
+                        &mut self,
+                        line: &str,
+                        link_timeout: Duration,
+                    ) -> Result<String> {
+                        asks_then_links(
+                            &self.b.runtime,
+                            &self.to_a,
+                            link_timeout,
+                            line,
+                            out_of(&mut self.ctx, line),
+                        )
+                        .await
                     }
 
                     fn a_trusts_b(&self) {
@@ -40981,7 +40998,10 @@ mod tests {
                             .address_hash()
                             .to_hex_string();
                         let out = fx
-                            .asks_for_a(&format!(".mesh access ask {to_a} --yes"))
+                            .asks_for_a_then_links(
+                                &format!(".mesh access ask {to_a} --yes"),
+                                crate::mesh::knock::KNOCK_LINK_TIMEOUT,
+                            )
                             .await
                             .unwrap();
                         assert!(out.contains(&fx.waiting_line()), "{out}");
@@ -41026,7 +41046,10 @@ mod tests {
                             .unwrap();
 
                         let out = fx
-                            .asks_for_a(&format!(".mesh messaging send {to_a} --yes hello"))
+                            .asks_for_a_then_links(
+                                &format!(".mesh messaging send {to_a} --yes hello"),
+                                crate::mesh::message::PEER_LINK_TIMEOUT,
+                            )
                             .await
                             .unwrap();
                         assert!(out.contains(&fx.waiting_line()), "{out}");
@@ -41237,7 +41260,9 @@ mod tests {
                 #[test]
                 #[serial]
                 fn each_linking_verb_on_an_unheard_trusted_instance_links_as_a_first_contact() {
-                    use crate::mesh::request::{ACCESS_PATH, FETCH_PATH, LIST_PATH, STATUS_PATH};
+                    use crate::mesh::request::{
+                        ACCESS_PATH, DEFAULT_LINK_TIMEOUT, FETCH_PATH, LIST_PATH, STATUS_PATH,
+                    };
 
                     let _guard = TestConfigDirGuard::new("repl-mesh-first-contact-verbs");
                     let _capture = capture::install();
@@ -41267,7 +41292,8 @@ mod tests {
                                 .unwrap();
                             let line = verb.replace("{}", &fx.to_a);
                             let before = stdout_lines().len();
-                            let outcome = fx.asks_for_a(&line).await;
+                            let outcome =
+                                fx.asks_for_a_then_links(&line, DEFAULT_LINK_TIMEOUT).await;
                             let printed = stdout_lines()[before..].join("\n");
                             assert!(
                                 printed.contains(&fx.waiting_line()),

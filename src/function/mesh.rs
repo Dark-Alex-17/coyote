@@ -12436,8 +12436,10 @@ mod tests {
             use super::*;
             use crate::mesh::PATH_REQUEST_TIMEOUT;
             use crate::mesh::identity::current_identity;
-            use crate::mesh::message::unanswered_path_request;
-            use crate::mesh::test_support::{mesh_paths, pair_where_b_has_not_heard_a, wait_until};
+            use crate::mesh::message::{PEER_LINK_TIMEOUT, unanswered_path_request};
+            use crate::mesh::test_support::{
+                asks_then_links, mesh_paths, pair_where_b_has_not_heard_a, wait_until,
+            };
             use crate::mesh::trust::TRUST_FILE_VERSION;
             use crate::supervisor::mailbox::EnvelopePayload;
             use rns_transport::hash::AddressHash;
@@ -12835,19 +12837,21 @@ mod tests {
                     )
                     .unwrap();
 
-                let (sent, waited) = call(
-                    &mut ctx,
+                let (sent, _) = asks_then_links(
+                    &b.runtime,
+                    &to_a,
+                    PEER_LINK_TIMEOUT,
                     "send",
-                    &json!({"to": to_a, "message": "first contact"}),
+                    call(
+                        &mut ctx,
+                        "send",
+                        &json!({"to": to_a, "message": "first contact"}),
+                    ),
                 )
                 .await;
                 assert_eq!(sent["status"], "sent", "{sent}");
                 assert_eq!(sent["via"], "direct", "{sent}");
                 assert_eq!(sent["to"], to_a, "{sent}");
-                assert!(
-                    waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(5),
-                    "one path request, then the send: {waited:?}"
-                );
                 let row = b
                     .runtime
                     .peers()
@@ -13075,18 +13079,20 @@ mod tests {
                 assert!(trust.may_be_asked_for(&to_a), "A's destination is trusted");
                 assert!(b.runtime.peers().get(&to_a).is_none(), "B has not heard A");
 
-                let (sent, waited) = call(
-                    &mut ctx,
+                let (sent, _) = asks_then_links(
+                    &b.runtime,
+                    &to_a,
+                    PEER_LINK_TIMEOUT,
                     "send",
-                    &json!({"to": to_a, "message": "first contact"}),
+                    call(
+                        &mut ctx,
+                        "send",
+                        &json!({"to": to_a, "message": "first contact"}),
+                    ),
                 )
                 .await;
                 assert_eq!(sent["status"], "sent", "{sent}");
                 assert_eq!(sent["to"], to_a, "{sent}");
-                assert!(
-                    waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(5),
-                    "{waited:?}"
-                );
                 assert!(b.runtime.peers().get(&to_a).is_some(), "B filed A's row");
                 wait_until("A's inbox to hold B's message", || {
                     slot_a.peer_inbox().len() > 0

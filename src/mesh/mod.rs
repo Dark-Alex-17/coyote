@@ -1002,6 +1002,60 @@ pub(crate) mod test_support {
         (relay, a, b)
     }
 
+    /// Awaits `call`, a command on `runtime` that asks the mesh for the unheard
+    /// `destination` and then links to it, while polling the peer table every `POLL`.
+    /// Asserts the answer was filed within the bound of a command that only asks, the
+    /// whole call ended within the ask plus a first contact's link and its one retry
+    /// over `link_timeout`, and the row is still filed after it.
+    #[cfg(unix)]
+    pub(crate) async fn asks_then_links<T>(
+        runtime: &MeshRuntime,
+        destination: &str,
+        link_timeout: Duration,
+        what: &str,
+        call: impl std::future::Future<Output = T>,
+    ) -> T {
+        let started = tokio::time::Instant::now();
+        tokio::pin!(call);
+        let mut filed = None;
+        let out = loop {
+            tokio::select! {
+                out = &mut call => break out,
+                () = sleep(POLL), if filed.is_none() => {
+                    if runtime.peers().get(destination).is_some() {
+                        filed = Some(started.elapsed());
+                    }
+                }
+            }
+        };
+        let took = started.elapsed();
+        let filed_at_the_end = runtime.peers().get(destination).is_some();
+        // A row filed after the last poll counts as filed when the call ended.
+        let filed = filed.or(filed_at_the_end.then_some(took));
+        let ask_bound = super::PATH_REQUEST_TIMEOUT + Duration::from_secs(3);
+        assert!(
+            filed.is_some_and(|filed| filed < ask_bound),
+            "{what}: B filed A within {ask_bound:?} of asking: {filed:?}"
+        );
+        let whole = ask_then_link_bound(link_timeout);
+        assert!(took < whole, "{what}: {took:?}, bound {whole:?}");
+        assert!(filed_at_the_end, "{what}: B filed A from the path response");
+        out
+    }
+
+    /// The longest a command that asks for an unheard session and then links to it
+    /// should take: the path request, the second an answer gets to be filed
+    /// (`PATH_RESPONSE_FILING_GRACE` in message.rs, private there), the link, one
+    /// first-contact retry at its cap, and a request round trip on a slow runner.
+    #[cfg(unix)]
+    fn ask_then_link_bound(link_timeout: Duration) -> Duration {
+        let filing_grace = Duration::from_secs(1);
+        // A first hop as slow as twice the link timeout sizes the retry at its cap.
+        let retry = super::routes::retry_link_timeout(Some(link_timeout * 2), 1, link_timeout);
+        let round_trip = Duration::from_secs(3);
+        super::PATH_REQUEST_TIMEOUT + filing_grace + link_timeout + retry + round_trip
+    }
+
     /// A runtime that has filed and trusts a `PeerStub` whose trust list names nobody, so
     /// a link to the stub comes up and every request on it draws the silence a Coyote
     /// gives an identity it does not know. The slot holds the runtime, as a trust grant
