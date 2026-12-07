@@ -9557,6 +9557,59 @@ mod tests {
             stub.stop().await;
         }
 
+        /// A correlation store that cannot be written stops the ask before anything goes
+        /// out. The broken store is adopted after install, which files its own.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn mesh_ask_whose_correlation_cannot_be_filed_fails_and_sends_nothing() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-ask-open-fails");
+            let stub = PeerStub::listen(
+                "mesh-tool-ask-open-fails-stub",
+                TcpServer::DEFAULT_CLIENT_MTU,
+            )
+            .await;
+            let started = started_runtime_on("mesh-tool-ask-open-fails", stub.port()).await;
+            let runtime = started.runtime.clone();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(runtime.clone()).unwrap();
+            stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    ctx.app.mesh.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            let tmp = TempDir::new("mesh-tool-ask-open-fails-store");
+            let store = PendingStore::new(&tmp.path, "inst");
+            std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+            std::fs::write(store.path(), "not a record\n").unwrap();
+            ctx.app.mesh.correlations().adopt(store, Vec::new());
+
+            let asked = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}ask"),
+                &json!({"to": to, "message": "may I?"}),
+            )
+            .await;
+
+            assert!(asked.is_err(), "{asked:?}");
+            assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+            assert!(
+                ctx.app.mesh.correlations().list().is_empty(),
+                "{:?}",
+                ctx.app.mesh.correlations().list()
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            stub.stop().await;
+        }
+
         /// The correlation is opened before the send, since the identity is known, and the
         /// refusal abandons it, so no message nobody received waits for a reply.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
