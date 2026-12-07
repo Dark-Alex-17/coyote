@@ -17354,7 +17354,7 @@ mod tests {
             ("interfaces[0]", "local rnsd at 127.0.0.1:37428  connected"),
             ("joined", "<age>"),
             ("last announce", "<age> (next in <span>)"),
-            ("envoy memory", "off"),
+            ("envoy memory", "0 conversations, 0 users"),
             ("propagation_nodes", "none heard yet"),
         ]
         .map(|(key, value)| (key.to_string(), value.to_string()));
@@ -17416,7 +17416,7 @@ mod tests {
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ last announce     ┆ <age> (next in <span>)                   │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ envoy memory      ┆ off                                      │
+│ envoy memory      ┆ 0 conversations, 0 users                 │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ propagation_nodes ┆ none heard yet                           │
 └───────────────────┴──────────────────────────────────────────┘"#;
@@ -26959,7 +26959,10 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-envoy-memory-off-line");
                 let _capture = capture::install();
                 run_async(async {
-                    let started = started_runtime("repl-mesh-envoy-memory-off-line").await;
+                    let started = started_runtime_with("repl-mesh-envoy-memory-off-line", |c| {
+                        c.envoy_memory.enabled = false;
+                    })
+                    .await;
                     let mut ctx = ctx_with(MeshConfig::default(), true);
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     assert!(started.runtime.envoy_memory().is_none());
@@ -26974,9 +26977,9 @@ mod tests {
                 });
             }
 
-            /// With the memory on, `.mesh status` and `.mesh config show` count the conversations
-            /// and identities of the store the node serves, the count moving as the store
-            /// fills.
+            /// With the memory on, as it is by default, `.mesh status` and `.mesh config show`
+            /// count the conversations and identities of the store the node serves, the count
+            /// moving as the store fills.
             #[test]
             #[serial]
             fn status_and_info_count_the_remembered_envoy_conversations() {
@@ -26985,10 +26988,7 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-envoy-memory-line");
                 let _capture = capture::install();
                 run_async(async {
-                    let started = started_runtime_with("repl-mesh-envoy-memory-line", |c| {
-                        c.envoy_memory.enabled = true;
-                    })
-                    .await;
+                    let started = started_runtime("repl-mesh-envoy-memory-line").await;
                     let mut ctx = ctx_with(MeshConfig::default(), true);
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let store = started
@@ -35860,7 +35860,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime_with("repl-mesh-envoy-memory-sweep-off", |c| {
-                        assert!(!c.envoy_memory.enabled, "the memory is off by default");
+                        c.envoy_memory.enabled = false;
                     })
                     .await;
                     let mut ctx = ctx_with(MeshConfig::default(), true);
@@ -60261,6 +60261,16 @@ mod tests {
                 }
             }
 
+            fn mesh_with_the_memory_off() -> MeshConfig {
+                MeshConfig {
+                    envoy_memory: EnvoyMemoryConfig {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                    ..MeshConfig::default()
+                }
+            }
+
             /// Two instance stores under `cache_dir`: the first holds A's `a-first`
             /// and `a-second`, the second A's `a-first` again and B's `b-first`, so
             /// three threads are remembered across four records.
@@ -60564,7 +60574,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = ctx_with(mesh_with_the_memory_off(), true);
                 assert!(ctx.app.mesh.get().is_none());
                 assert!(!ctx.app.config.mesh.envoy_memory.enabled);
 
@@ -60803,7 +60813,7 @@ mod tests {
                 let _capture = capture::install();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = ctx_with(MeshConfig::default(), true);
+                let mut ctx = ctx_with(mesh_with_the_memory_off(), true);
                 assert!(ctx.app.mesh.get().is_none());
 
                 let out = run_async(out_of(&mut ctx, ".mesh config show")).unwrap();

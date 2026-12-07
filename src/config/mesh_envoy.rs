@@ -3756,12 +3756,22 @@ mod tests {
     #[cfg(unix)]
     impl LiveLink {
         async fn open(tag: &str, app: &Arc<AppState>) -> Self {
+            Self::open_with(tag, app, |_| {}).await
+        }
+
+        /// `open` with the node's config adjusted first.
+        async fn open_with(
+            tag: &str,
+            app: &Arc<AppState>,
+            adjust: impl FnOnce(&mut crate::config::mesh_config::MeshConfig),
+        ) -> Self {
             use crate::mesh::trust::TrustOptions;
             use rns_transport::iface::tcp_server::TcpServer;
 
             let stub =
                 PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
-            let started = started_runtime_on(&format!("{tag}-node"), stub.port()).await;
+            let started =
+                started_runtime_on_with(&format!("{tag}-node"), stub.port(), adjust).await;
             let runtime = started.runtime.clone();
             app.mesh.install(runtime.clone()).unwrap();
             stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
@@ -7289,7 +7299,10 @@ mod tests {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-probe-thread");
         let (source, _source) = stub_envoy_source();
         let app = app_holding_for(1);
-        let link = LiveLink::open("envoy-probe-thread", &app).await;
+        let link = LiveLink::open_with("envoy-probe-thread", &app, |config| {
+            config.envoy_memory.enabled = false;
+        })
+        .await;
         let idle = RecordingIdleSink::attach(&app);
         let store = app.mesh.inbound_store().expect("install opens the store");
         let runner = EnvoyRunner::start_with(
@@ -11850,13 +11863,31 @@ mod tests {
         source.remove_dir();
     }
 
+    #[test]
+    fn the_memory_is_on_by_default_and_an_explicit_false_opens_no_store() {
+        let tmp = TempDir::new("mesh-envoy-memory-default-on");
+        let default: crate::config::Config =
+            serde_yaml::from_str("model: provider:test\n").unwrap();
+        assert!(default.mesh.envoy_memory.enabled);
+        let store = EnvoySessions::open(&tmp.path, "inst-a", &default.mesh.envoy_memory)
+            .expect("the default config opens a store");
+        assert_eq!(store.stats().unwrap(), (0, 0));
+
+        let off_tmp = TempDir::new("mesh-envoy-memory-explicit-off");
+        let off: crate::config::Config =
+            serde_yaml::from_str("mesh:\n  envoy_memory:\n    enabled: false\n").unwrap();
+        assert!(!off.mesh.envoy_memory.enabled);
+        assert!(EnvoySessions::open(&off_tmp.path, "inst-a", &off.mesh.envoy_memory).is_none());
+        assert!(!off_tmp.path.join("mesh").join("envoy-sessions").exists());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn with_the_memory_off_nothing_is_loaded_or_saved() {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-off");
         let (source, _source) = stub_envoy_source();
         let tmp = TempDir::new("mesh-envoy-memory-off");
-        let app = test_app();
+        let app = app_configured(|config| config.mesh.envoy_memory.enabled = false);
         assert!(!app.config.mesh.envoy_memory.enabled);
         assert!(EnvoySessions::open(&tmp.path, "inst-a", &app.config.mesh.envoy_memory).is_none());
         assert!(app.mesh.envoy_memory().is_none());
@@ -12334,7 +12365,7 @@ mod tests {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-fresh-identical");
         let (source, _source) = stub_envoy_source();
         let tmp = TempDir::new("mesh-envoy-memory-fresh-identical");
-        let app = test_app();
+        let app = app_configured(|config| config.mesh.envoy_memory.enabled = false);
         assert!(app.mesh.envoy_memory().is_none(), "the memory starts off");
         let idle = RecordingIdleSink::attach(&app);
 

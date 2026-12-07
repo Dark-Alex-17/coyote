@@ -24887,7 +24887,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_with_envoy_memory_off_creates_no_store_directory() {
-        let started = started_runtime("node-envoy-memory-off").await;
+        let started = started_runtime_with("node-envoy-memory-off", |c| {
+            c.envoy_memory.enabled = false;
+        })
+        .await;
 
         assert!(started.runtime.envoy_memory().is_none());
         assert!(

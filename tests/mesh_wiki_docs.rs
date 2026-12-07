@@ -3173,9 +3173,9 @@ fn the_configuration_page_promises_the_budget_and_timer_semantics_the_code_enfor
 /// The `envoy_memory:` block is documented wherever the other mesh keys are: the template,
 /// the example, the README table and the Configuration page's yaml block and Keys table
 /// each carry all seven keys; every documented default is the `DEFAULT_ENVOY_MEMORY_*`
-/// constant (and `enabled` the `false` of the `Default` impl, `prune_unused_after_days`
+/// constant (and `enabled` the `true` of the `Default` impl, `prune_unused_after_days`
 /// its `None`); the template, example and wiki yaml lines are byte-equal; and `enabled`'s
-/// README and wiki rows say the memory is off by default. `prune_unused_after_days`
+/// README and wiki rows say what `false` does. `prune_unused_after_days`
 /// applies whether or not the memory is enabled, so its wiki condition says when set.
 #[test]
 fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_code_uses() {
@@ -3238,8 +3238,8 @@ fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_co
         .next()
         .unwrap();
     assert!(
-        default_impl.contains("enabled: false,"),
-        "EnvoyMemoryConfig::default no longer turns the memory off:\n{default_impl}"
+        default_impl.contains("enabled: true,"),
+        "EnvoyMemoryConfig::default no longer turns the memory on:\n{default_impl}"
     );
     assert!(
         default_impl.contains("prune_unused_after_days: None,"),
@@ -3247,7 +3247,7 @@ fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_co
     );
     let bound = |name: &str| const_u64("src/config/mesh_config.rs", name).to_string();
     let keys = [
-        ("enabled", "false".to_string()),
+        ("enabled", "true".to_string()),
         ("max_sessions", bound("DEFAULT_ENVOY_MEMORY_MAX_SESSIONS")),
         (
             "max_per_identity",
@@ -3298,8 +3298,8 @@ fn every_envoy_memory_key_is_documented_on_every_surface_with_the_default_the_co
                 ("Mesh-Configuration.md", wiki_row(key)),
             ] {
                 assert!(
-                    row.contains("off by default"),
-                    "{label}'s `envoy_memory.enabled` row does not say the memory is off by default: {row}"
+                    row.contains("`false`"),
+                    "{label}'s `envoy_memory.enabled` row does not say what `false` does: {row}"
                 );
             }
         } else {

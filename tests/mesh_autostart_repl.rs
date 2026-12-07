@@ -3085,7 +3085,11 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         "the probe's config has announce: false: {info}"
     );
     assert_eq!(table.value("propagation_nodes"), "none heard yet", "{info}");
-    assert_eq!(table.value("envoy memory"), "off", "{info}");
+    assert_eq!(
+        table.value("envoy memory"),
+        "0 conversations, 0 users",
+        "the memory is on by default and the fresh store is empty: {info}"
+    );
     assert!(
         keys[keys.len() - 1].starts_with("propagation_nodes"),
         "{info}"
