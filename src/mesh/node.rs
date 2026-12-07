@@ -2634,7 +2634,10 @@ impl MeshRuntime {
     /// request does not wait on it and fails at once, so a peer that is back is reached on
     /// the next attempt. A foreground request, one the user typed, waits on it for up to
     /// `GONE_PATH_GRACE` (never past its link timeout), fails only if no path arrives in
-    /// that time, and otherwise links once over the path that came back.
+    /// that time, and otherwise links over the path that came back. A link that then
+    /// fails is recovered alike for both kinds, as `Routes::recovering` says, so a
+    /// background request too may drop its path, ask once and try again; only the wait
+    /// for a gone peer's path is the foreground's.
     async fn request_envelope(
         &self,
         destination: &DestinationDesc,
@@ -2667,7 +2670,8 @@ impl MeshRuntime {
         let sent = envelope.version;
         // A peer whose last link failed, or that said it left, is sent a path request. A
         // foreground request, one the user typed, waits up to `GONE_PATH_GRACE` for the
-        // path; a background request does not wait and fails at once without one.
+        // path; a background request does not wait and fails at once without one. This
+        // grace is the foreground's alone: the recovery below runs for both.
         let gone = self.peers.link_failed(&dest_hex)
             || self
                 .peers
@@ -2676,9 +2680,7 @@ impl MeshRuntime {
         // Whether a path request went out just before this request's link: the resolve
         // sent one, the caller asked for the unheard peer (`first_contact`), or the
         // request below does. Only then is a link that does not come up a first contact,
-        // tried once more for a request the user typed; a background request has its own
-        // retry (the card cadence asks again on the next hearing) and is not held up by a
-        // second link wait.
+        // tried once more as it is rather than asked for a second time.
         let mut asked = options.path_requested || options.first_contact;
         if gone && !transport.has_path(&destination.address_hash).await {
             asked = true;
@@ -2715,7 +2717,7 @@ impl MeshRuntime {
             LinkTry {
                 link_timeout: options.link_timeout,
                 path_requested: options.path_requested,
-                asked: asked && options.foreground,
+                asked,
             },
             |link| {
                 link_request(
@@ -15854,23 +15856,16 @@ mod tests {
             }
         }
 
-        /// A session announced over a sound path that no transport serves, so every link
-        /// to it stays pending: a foreground request marked a first contact, with no path
-        /// request of its own, is tried a second time, while the same request in the
-        /// background, or a foreground one not so marked, is tried once.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn only_a_foreground_first_contact_has_its_link_tried_a_second_time() {
-            use crate::mesh::test_support::FakeNode;
-
-            let relay = FakeNode::listen().await;
-            let started = started_runtime_on("first-contact-retry", relay.listener.port).await;
-            let runtime = started.runtime.clone();
-            let slot = Arc::new(MeshSlot::default());
-            slot.install(runtime.clone()).unwrap();
-            let mut unserved = SingleInputDestination::new(
-                TransportIdentity::new_from_rand(OsRng),
-                session_destination_name(&fresh_instance_id()),
-            );
+        /// Announces a session `identity` holds through `relay`, which does not serve it,
+        /// until `runtime` files it: the node then holds a sound path that no link to it
+        /// comes up over. Returns the session's hash.
+        async fn file_an_unserved_session(
+            runtime: &MeshRuntime,
+            relay: &crate::mesh::test_support::FakeNode,
+            identity: TransportIdentity,
+            name: DestinationName,
+        ) -> String {
+            let mut unserved = SingleInputDestination::new(identity, name);
             let to = unserved.desc.address_hash.to_hex_string();
             let app_data = AnnounceAppData {
                 version: 1,
@@ -15897,19 +15892,164 @@ mod tests {
                 }
                 sleep(POLL).await;
             }
+            to
+        }
+
+        /// Bytes `transport` has taken in on every interface that were neither an
+        /// announce nor a path request.
+        async fn other_inbound_bytes(transport: &Transport) -> u64 {
+            transport
+                .interface_traffic_snapshots()
+                .await
+                .iter()
+                .map(|traffic| {
+                    traffic
+                        .rx_bytes
+                        .saturating_sub(traffic.announce_rx_bytes)
+                        .saturating_sub(traffic.path_request_rx_bytes)
+                })
+                .sum()
+        }
+
+        /// A session announced over a sound path that no transport serves, so every link
+        /// to it stays pending: a request marked a first contact, with no path request of
+        /// its own, is tried a second time as it is, in the foreground or the background.
+        /// A foreground one not so marked has its path dropped and asked for instead, and
+        /// as nothing answers, its retry finds no path and the first error stands.
+        /// That one goes last, as the others need the path it drops.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_first_contact_has_its_link_tried_a_second_time() {
+            use crate::mesh::test_support::FakeNode;
+
+            let relay = FakeNode::listen().await;
+            let started = started_runtime_on("first-contact-retry", relay.listener.port).await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let to = file_an_unserved_session(
+                &runtime,
+                &relay,
+                TransportIdentity::new_from_rand(OsRng),
+                session_destination_name(&fresh_instance_id()),
+            )
+            .await;
             let desc = runtime.resolve_destination(&to).await.unwrap();
 
             assert!(
-                !retried(&runtime, &desc, true, false).await,
-                "a foreground request that is no first contact"
-            );
-            assert!(
-                !retried(&runtime, &desc, false, true).await,
+                retried(&runtime, &desc, false, true).await,
                 "a background first contact"
             );
             assert!(
                 retried(&runtime, &desc, true, true).await,
                 "a foreground first contact"
+            );
+            assert!(
+                !retried(&runtime, &desc, true, false).await,
+                "a foreground request that is no first contact"
+            );
+
+            assert!(slot.stop().await.unwrap());
+            relay.stop().await;
+        }
+
+        /// A session whose sound path leads nowhere since it came back on another socket,
+        /// one that answers only a path request: the first link never comes up, so the
+        /// node says so, drops its own path and asks for it, and the retry over the path
+        /// that answer brings reaches the session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_link_that_fails_over_a_sound_path_drops_it_asks_and_reaches_the_session() {
+            use crate::mesh::test_support::FakeNode;
+
+            let relay = FakeNode::listen().await;
+            let started = started_runtime_on("sound-path-moved", relay.listener.port).await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let identity = TransportIdentity::new_from_rand(OsRng);
+            let name = session_destination_name(&fresh_instance_id());
+            let to = file_an_unserved_session(&runtime, &relay, identity.clone(), name).await;
+            // The path must read as learned before the request starts: one learned during
+            // it reads as asked for by the request's own link.
+            sleep(Duration::from_millis(100)).await;
+            let desc = runtime.resolve_destination(&to).await.unwrap();
+            let transport = runtime.transport_handle().await.unwrap();
+            let mut answers = started.announces().await;
+
+            let options = RequestOptions {
+                link_timeout: Duration::from_secs(2),
+                foreground: true,
+                ..RequestOptions::default()
+            };
+            let said = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let recovering = Arc::new(tokio::sync::Notify::new());
+            let (sink, on_said) = (said.clone(), recovering.clone());
+            let request = crate::mesh::with_progress(
+                Arc::new(move |text: &str| {
+                    sink.lock().push(text.to_string());
+                    on_said.notify_one();
+                }),
+                runtime.request(&desc, "/echo", rmpv::Value::Nil, options),
+            );
+            relay.script.reply_with([rmpv::Value::from("pong")]);
+            // Never announced, so the path the retry uses can only come from the relay
+            // answering a path request. Served once the relay has taken in bytes that are
+            // neither an announce nor a path request, which only the first link request
+            // sends, plus a moment for the relay to drop it: well inside the 2 s link
+            // timeout, so it is in place before the path request comes.
+            let inbound_bytes = other_inbound_bytes(&relay.listener.transport).await;
+            let come_back = async {
+                let deadline = Instant::now() + INTEROP_TIMEOUT;
+                while other_inbound_bytes(&relay.listener.transport).await <= inbound_bytes {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the first link request never reached the relay"
+                    );
+                    sleep(Duration::from_millis(1)).await;
+                }
+                sleep(Duration::from_millis(250)).await;
+                relay
+                    .listener
+                    .serve_quietly(identity, name, &["/echo"])
+                    .await;
+            };
+            // The progress line comes just before the drop, and the path is back one round
+            // trip to the relay after it, so the gap is watched at a millisecond's grain.
+            let path_gone = timeout(Duration::from_secs(5), async {
+                recovering.notified().await;
+                while transport.has_path(&desc.address_hash).await {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            });
+            let (outcome, (), path_gone) = tokio::join!(request, come_back, path_gone);
+
+            assert_eq!(outcome, Ok(rmpv::Value::from("pong")));
+            assert_eq!(
+                *said.lock(),
+                [crate::mesh::routes::stale_route_sentence(
+                    &runtime.who_at(&to).to_string()
+                )]
+            );
+            assert!(
+                path_gone.is_ok(),
+                "the node dropped its own path before asking for it"
+            );
+            assert_eq!(
+                relay.script.seen().len(),
+                1,
+                "the retry's request reached the session"
+            );
+            let answered = timeout(Duration::from_secs(1), async {
+                loop {
+                    let event = answers.recv().await.unwrap();
+                    if event.destination.lock().await.desc.address_hash == desc.address_hash {
+                        return;
+                    }
+                }
+            })
+            .await;
+            assert!(
+                answered.is_ok(),
+                "the node asked for the path and was answered"
             );
 
             assert!(slot.stop().await.unwrap());

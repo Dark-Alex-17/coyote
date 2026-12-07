@@ -1,11 +1,13 @@
 //! Routes that may be stale. A path is *suspect* when the interface it was learned over is
-//! down, has come back since the path was learned, or cannot be told. A link that fails
-//! over a suspect path drops that path, in the local rnsd's table as well as this node's
-//! own, asks the network for it once and tries the link once more before the failure is
-//! reported. Reticulum keeps one path per destination and replaces it only for an
-//! announce with no more hops, so a dead one-hop route over an interface that went
-//! offline is never displaced by a live longer one on its own: a host that moved between
-//! networks would otherwise wait out every link to a peer it knew.
+//! down, has come back since the path was learned, or cannot be told. Over a path not just
+//! asked for, a link that fails while the path is suspect, or never comes up while it is
+//! sound, drops that path in the local rnsd's table as well as this node's own, asks for
+//! it once and tries the link once more before the failure is reported; a sound path can
+//! still lead to an instance that has since moved. Reticulum keeps one path per
+//! destination and replaces it only for an announce with no more hops, so a dead one-hop
+//! route over an interface that went offline is never displaced by a live longer one on
+//! its own: a host that moved between networks would otherwise wait out every link to a
+//! peer it knew.
 //!
 //! The facts come from rnsd over its RPC listener when the node attaches to one, and from
 //! this node's own transport otherwise. rnsd's stats carry no per-interface uptime, so
@@ -47,6 +49,10 @@ const PREFERENCE_GAP: Duration = Duration::from_secs(60);
 /// The least time between two read-time requests for one destination's path, the same
 /// gap rns-transport keeps between path requests for a destination.
 pub(crate) const PATH_REFRESH_GAP: Duration = Duration::from_secs(20);
+/// How far before a call's start a path may read as learned and still count as learned
+/// during it. rnsd runs on this host, so its timestamps share the clock; this only covers
+/// the rounding of rnsd's float timestamp.
+const LEARNED_SLACK: Duration = Duration::from_millis(10);
 
 tokio::task_local! {
     /// Where a typed command's progress lines go while it runs; unset for background
@@ -152,9 +158,12 @@ pub(crate) enum Recovery {
 }
 
 /// What a link that failed with `err` does next, given the path's `suspicion` and whether
-/// this was a first contact, a path learned or asked for just before the link. Only a link
-/// that never came up, or came up and could not carry the request, is retried: an answer
-/// of any kind says the route works.
+/// this was a first contact, a try over a path asked for during this call. An answer of
+/// any kind says the route works and is reported. A link that came up and could not carry
+/// the request is retried only over a suspect path; over a sound one it is reported. A
+/// link that never came up drops the path and asks, over a sound path too, as it may lead
+/// to an instance that moved; but a first contact over a sound path is tried once more as
+/// it is after an activation timeout, and reported otherwise.
 pub(crate) fn decide(err: &RequestError, suspicion: Suspicion, first_contact: bool) -> Recovery {
     let link_level = matches!(
         err,
@@ -171,6 +180,15 @@ pub(crate) fn decide(err: &RequestError, suspicion: Suspicion, first_contact: bo
             if first_contact && matches!(err, RequestError::LinkActivationTimeout { .. }) =>
         {
             Recovery::RetryOnce
+        }
+        Suspicion::Sound
+            if !first_contact
+                && matches!(
+                    err,
+                    RequestError::LinkActivationTimeout { .. } | RequestError::LinkNotOpened(_)
+                ) =>
+        {
+            Recovery::DropAndAsk
         }
         Suspicion::Sound | Suspicion::NoPath => Recovery::Report,
     }
@@ -942,11 +960,14 @@ pub(crate) fn fetch_link_error(err: &mut FetchError) -> Option<&mut RequestError
 
 impl Routes<'_> {
     /// Runs `attempt`, and once more when it fails in a way a stale or far route explains:
-    /// over a suspect path the path is dropped and asked for first, and the progress line
-    /// says so once; a first contact over a sound path is tried again as it is. A path a
-    /// network change marked suspect is replaced before the first try. The retry's link
-    /// timeout is sized from the route; a retry that still sees no link come up says a far
-    /// peer can take longer, naming `who`, and never that the peer left.
+    /// the path is dropped and asked for first, and the progress line says so once; a
+    /// first contact over a sound path is tried again as it is. A path a network change
+    /// marked suspect is replaced before the first try, and a call asks for a path at
+    /// most once: a failure after any ask, the caller's own, the mark's or the link's own
+    /// wait for a path it lacked, is tried again as it is. The link's ask is read off a
+    /// path learned after the first try started. The retry's link timeout is sized from
+    /// the route; a retry that still sees no link come up says a far peer can take longer,
+    /// naming `who`, and never that the peer left.
     pub(crate) async fn recovering<T, E, Fut>(
         &self,
         destination: &AddressHash,
@@ -962,7 +983,6 @@ impl Routes<'_> {
         let dest8 = short(&destination_hex).to_string();
         let mut first = first;
         let mut said = false;
-        let mut asked_for_mark = false;
         // Taken whether or not this node holds a path itself: rnsd may still hold the
         // stale row, and would answer a path request from it. A path learned again since
         // the mark, as from the session's own greeting, is sound and is left alone.
@@ -980,8 +1000,8 @@ impl Routes<'_> {
             self.drop_and_ask(destination, PATH_REQUEST_TIMEOUT).await;
             first.path_requested = true;
             first.asked = true;
-            asked_for_mark = true;
         }
+        let started = SystemTime::now();
         let mut outcome = attempt(first).await;
         let Err(err) = &mut outcome else {
             return outcome;
@@ -990,21 +1010,30 @@ impl Routes<'_> {
             return outcome;
         };
         let facts = self.facts(destination).await;
-        // A first contact is a try made right after a path request that was actually
-        // sent; a path's age is no evidence of one, as every announce refreshes it.
-        let first_contact = first.asked;
-        let first_never_linked = matches!(failed, RequestError::LinkActivationTimeout { .. });
+        // A first contact is a try made after a path request in this call. Opening a link
+        // asks for a path it lacks without telling this call, so a path learned after the
+        // try started counts as asked for; an older path's age is no evidence of one, as
+        // every announce refreshes it.
+        let learned_in_call = matches!(
+            &facts,
+            RouteFacts::Known { learned_at, .. } if *learned_at + LEARNED_SLACK >= started
+        );
+        let first_contact = first.asked || learned_in_call;
+        let first_never_linked = matches!(
+            failed,
+            RequestError::LinkActivationTimeout { .. } | RequestError::LinkNotOpened(_)
+        );
         let suspicion = facts.suspicion();
         let mut recovery = decide(failed, suspicion, first_contact);
-        // One path request per call: a marked path already had its drop and ask.
-        if recovery == Recovery::DropAndAsk && asked_for_mark {
+        // One path request per call: a path already asked for in it is not asked for again.
+        if recovery == Recovery::DropAndAsk && first_contact {
             recovery = Recovery::RetryOnce;
         }
         match recovery {
             Recovery::Report => return outcome,
             Recovery::DropAndAsk => {
                 debug!(
-                    "Mesh link to {dest8} failed over a suspect path ({suspicion:?}): {}; dropping it and asking the network once",
+                    "Mesh link to {dest8} failed over its path ({suspicion:?}): {}; dropping it and asking the network once",
                     redact_hashes(&failed.to_string())
                 );
                 if !said {
@@ -1015,7 +1044,7 @@ impl Routes<'_> {
                 }
             }
             Recovery::RetryOnce => debug!(
-                "Mesh link to {dest8} did not come up right after a path request; trying it once more"
+                "Mesh link to {dest8} failed over a path already asked for in this call; trying it once more as it is"
             ),
         }
         let link_timeout = self.retry_timeout(destination, first.link_timeout).await;
@@ -1226,7 +1255,16 @@ mod rnsd_tests {
     /// with Team Relay `online` and the Public Hub up; a drop answers true and the next
     /// hop then reads "None", as after rnsd's cull.
     async fn rnsd_with_row(destination: AddressHash, age: Duration, online: bool) -> FakeRnsd {
-        let learned = (SystemTime::now() - age)
+        rnsd_with_row_learned(destination, SystemTime::now() - age, online).await
+    }
+
+    /// `rnsd_with_row` for a row learned at `learned`.
+    async fn rnsd_with_row_learned(
+        destination: AddressHash,
+        learned: SystemTime,
+        online: bool,
+    ) -> FakeRnsd {
+        let learned = learned
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
@@ -1535,8 +1573,22 @@ mod rnsd_tests {
         first: Option<RequestError>,
         second: Option<RequestError>,
     ) -> Run {
+        let learned = SystemTime::now() - age;
+        recover_learned(tag, learned, online, marked, asked, first, second).await
+    }
+
+    /// `recover` over rnsd's row learned at `learned`.
+    async fn recover_learned(
+        tag: &str,
+        learned: SystemTime,
+        online: bool,
+        marked: Mark,
+        asked: bool,
+        first: Option<RequestError>,
+        second: Option<RequestError>,
+    ) -> Run {
         let tmp = TempDir::new(tag);
-        let rnsd = rnsd_with_row(destination(), age, online).await;
+        let rnsd = rnsd_with_row_learned(destination(), learned, online).await;
         let reader = rnsd.reader(&tmp);
         let transport = transport();
         let transitions = InterfaceTransitions::default();
@@ -2050,9 +2102,11 @@ mod rnsd_tests {
         );
     }
 
-    /// A link that never came up over a sound path learned long ago is reported at once.
+    /// A link that never came up over a sound path learned long ago may lead to an
+    /// instance that moved: the path is dropped and asked for once and the link tried
+    /// again, which comes up.
     #[tokio::test]
-    async fn a_failed_link_over_a_sound_old_path_is_reported_as_it_is() {
+    async fn a_failed_link_over_a_sound_old_path_is_dropped_and_asked_for() {
         let run = recover(
             "routes-recover-sound",
             Duration::from_secs(3600),
@@ -2063,10 +2117,121 @@ mod rnsd_tests {
             None,
         )
         .await;
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
+        assert_eq!(run.drops, 1, "rnsd's row is dropped once");
+        assert!(run.tries[1].path_requested);
+        assert_eq!(run.said, [STALE]);
+    }
+
+    /// A link that came up over a sound path and failed is reported as it is, with no drop
+    /// and no second ask.
+    #[tokio::test]
+    async fn a_link_that_came_up_and_failed_over_a_sound_path_is_reported_as_it_is() {
+        let run = recover(
+            "routes-recover-sound-first-contact",
+            Duration::from_secs(3600),
+            true,
+            Mark::No,
+            true,
+            Some(RequestError::LinkFailed("request not sent".to_string())),
+            None,
+        )
+        .await;
+        assert_eq!(
+            run.outcome,
+            Err(RequestError::LinkFailed("request not sent".to_string()))
+        );
         assert_eq!(run.tries.len(), 1);
         assert_eq!(run.drops, 0);
-        assert_eq!(run.outcome, Err(never_linked()));
         assert!(run.said.is_empty());
+    }
+
+    /// A caller that already asked for the path before its try is not asked for again
+    /// when the link then fails over a suspect path: it is tried once more as it is.
+    #[tokio::test]
+    async fn a_failed_link_over_a_suspect_path_already_asked_for_is_not_asked_for_again() {
+        let run = recover(
+            "routes-recover-suspect-asked",
+            Duration::from_secs(3600),
+            false,
+            Mark::No,
+            true,
+            Some(never_linked()),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
+        assert_eq!(run.drops, 0, "no drop and no second path request");
+        assert!(run.said.is_empty());
+    }
+
+    /// A path learned after the first try started was asked for by opening the link: a
+    /// link that then never came up is tried once more as it is after an activation
+    /// timeout, and reported when no link was opened, never dropped or asked for again.
+    #[tokio::test]
+    async fn a_path_learned_during_the_call_is_not_asked_for_again() {
+        let learned = || SystemTime::now() + Duration::from_millis(500);
+        let run = recover_learned(
+            "routes-recover-learned-in-call",
+            learned(),
+            true,
+            Mark::No,
+            false,
+            Some(never_linked()),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
+        assert_eq!(run.drops, 0, "no drop and no second path request");
+        assert!(run.said.is_empty(), "{:?}", run.said);
+
+        let not_opened = RequestError::LinkNotOpened("no link".to_string());
+        let run = recover_learned(
+            "routes-recover-learned-in-call-not-opened",
+            learned(),
+            true,
+            Mark::No,
+            false,
+            Some(not_opened.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome, Err(not_opened));
+        assert_eq!(run.tries.len(), 1);
+        assert_eq!(run.drops, 0);
+        assert!(run.said.is_empty(), "{:?}", run.said);
+    }
+
+    /// A first link that was never opened over a sound old path is dropped, asked for and
+    /// retried; a message the retry's link carried and that went unanswered may have
+    /// arrived, so it is never stored a second time.
+    #[tokio::test]
+    async fn a_message_sent_after_no_link_was_opened_and_unanswered_may_have_arrived() {
+        let run = recover(
+            "routes-recover-not-opened-late-link",
+            Duration::from_secs(3600),
+            true,
+            Mark::No,
+            false,
+            Some(RequestError::LinkNotOpened("no link".to_string())),
+            Some(RequestError::Timeout {
+                path: MESSAGE_PATH.to_string(),
+                after: Duration::from_secs(30),
+            }),
+        )
+        .await;
+        assert_eq!(run.tries.len(), 2);
+        assert_eq!(run.drops, 1);
+        assert_eq!(
+            run.outcome,
+            Err(RequestError::LateLinkUnanswered {
+                path: MESSAGE_PATH.to_string(),
+                after: Duration::from_secs(30),
+            })
+        );
     }
 
     /// A path a network change marked suspect is asked for before the first try, which
@@ -2111,9 +2276,9 @@ mod rnsd_tests {
     }
 
     /// An up path refreshed seconds ago is no first contact: a link over it that never
-    /// came up gives the plain error, with no drop and no retry.
+    /// came up drops it and asks once, like any sound path.
     #[tokio::test]
-    async fn a_failed_link_over_a_sound_fresh_path_is_reported_as_it_is() {
+    async fn a_failed_link_over_a_sound_fresh_path_is_dropped_and_asked_for() {
         let run = recover(
             "routes-recover-fresh",
             Duration::from_secs(2),
@@ -2124,9 +2289,10 @@ mod rnsd_tests {
             None,
         )
         .await;
-        assert_eq!(run.tries.len(), 1);
-        assert_eq!(run.drops, 0);
-        assert_eq!(run.outcome, Err(never_linked()));
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
+        assert_eq!(run.drops, 1);
+        assert_eq!(run.said, [STALE]);
     }
 
     /// A marked path whose first try, after its drop and ask, still fails over an
@@ -2267,9 +2433,10 @@ mod tests {
         assert_eq!(RouteFacts::NoPath.suspicion(), Suspicion::NoPath);
     }
 
-    /// A link failure over a suspect path drops, asks and retries; over a sound path it is
-    /// reported, but for a first contact's link that never came up, which is tried once
-    /// more; an answer of any kind, or no path at all, is reported.
+    /// A link failure over a suspect path drops, asks and retries, as does a link that
+    /// never came up over a sound one; a link that came up over a sound path is reported.
+    /// A first contact over a sound path is reported, but for an activation timeout, which
+    /// is tried once more; an answer of any kind, or no path at all, is reported.
     #[test]
     fn the_failed_link_decision() {
         let suspect = Suspicion::Suspect(SuspectWhy::InterfaceDown);
@@ -2285,19 +2452,40 @@ mod tests {
                 Recovery::DropAndAsk
             );
             assert_eq!(
-                decide(err, Suspicion::Sound, false),
-                Recovery::Report,
-                "{err:?}"
-            );
-            assert_eq!(
                 decide(err, Suspicion::NoPath, true),
                 Recovery::Report,
                 "{err:?}"
             );
         }
+        for never_up in [
+            activation_timeout(),
+            RequestError::LinkNotOpened("no link".to_string()),
+        ] {
+            assert_eq!(
+                decide(&never_up, Suspicion::Sound, false),
+                Recovery::DropAndAsk,
+                "{never_up:?}"
+            );
+        }
+        assert_eq!(
+            decide(
+                &RequestError::LinkFailed("request not sent".to_string()),
+                Suspicion::Sound,
+                false
+            ),
+            Recovery::Report
+        );
         assert_eq!(
             decide(&activation_timeout(), Suspicion::Sound, true),
             Recovery::RetryOnce
+        );
+        assert_eq!(
+            decide(
+                &RequestError::LinkNotOpened("no link".to_string()),
+                Suspicion::Sound,
+                true
+            ),
+            Recovery::Report
         );
         assert_eq!(
             decide(

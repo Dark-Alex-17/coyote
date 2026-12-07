@@ -742,9 +742,11 @@ impl MeshRuntime {
     /// allows: the peer table holds it, it has not said it left (unless it was just heard
     /// again, which a path response does without lifting the mark), this node trusts it,
     /// and `CardCadence::admit` agrees. The fetch waits for one of `STATUS_MAX_CONCURRENCY`
-    /// permits, never asks the network for a path and never sends a `/knock` of its own
-    /// (a peer that no longer trusts this session files the refused request as a knock,
-    /// which is why a refusal stops the cadence); it says nothing above the debug log.
+    /// permits and asks the network for no path before linking, though a link that fails
+    /// may drop its path and ask once, holding the permit meanwhile. It never sends a
+    /// `/knock` of its own (a peer that no longer trusts this session files the refused
+    /// request as a knock, which is why a refusal stops the cadence); it says nothing above
+    /// the debug log.
     /// Returns the fetch's task, which a caller may drop.
     pub(crate) fn consider_card_fetch(
         self: &Arc<Self>,
