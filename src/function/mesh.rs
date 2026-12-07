@@ -8740,8 +8740,6 @@ mod tests {
         #[serial]
         async fn collecting_a_message_another_session_sent_says_its_reply_lands_in_that_sessions_inbox()
          {
-            use crate::mesh::pending::PendingStore;
-
             let _guard = TestConfigDirGuard::new("mesh-tool-collect-sibling-message");
             let started = started_runtime("mesh-tool-collect-sibling-message").await;
             let ctx = plain_ctx();

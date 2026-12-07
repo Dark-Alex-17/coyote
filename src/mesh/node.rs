@@ -5880,14 +5880,14 @@ impl OwnEntryMarks {
 /// What `MeshSlot::open_correlation` files: the question sent to one peer and when its
 /// reply is due. `question` is the raw text; the opener shortens it for display.
 pub(crate) struct CorrelationOpen<'a> {
-    pub(crate) kind: CorrelationKind,
-    pub(crate) destination: &'a str,
-    pub(crate) identity: &'a str,
-    pub(crate) id: &'a str,
-    pub(crate) thread: &'a str,
-    pub(crate) question: &'a str,
-    pub(crate) now: SystemTime,
-    pub(crate) timeout: Duration,
+    pub kind: CorrelationKind,
+    pub destination: &'a str,
+    pub identity: &'a str,
+    pub id: &'a str,
+    pub thread: &'a str,
+    pub question: &'a str,
+    pub now: SystemTime,
+    pub timeout: Duration,
 }
 
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
@@ -6729,6 +6729,7 @@ impl MeshSlot {
     }
 
     /// Files an open correlation so the peer's reply lands as the answer to `open.id`.
+    /// Returns the store's error; each caller decides whether a failed open stops its send.
     pub(crate) fn open_correlation(&self, open: CorrelationOpen<'_>) -> Result<()> {
         self.correlations().open(PendingRecord {
             version: PENDING_RECORD_VERSION,
