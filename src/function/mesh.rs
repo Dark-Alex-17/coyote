@@ -9501,6 +9501,198 @@ mod tests {
             stub.stop().await;
         }
 
+        /// Whether this session ever kept a recipient: the recipients file beside the
+        /// sent-threads list is written with the first one and not before.
+        fn keeps_any_recipient(ctx: &RequestContext) -> bool {
+            let threads = ctx.app.mesh.sent_threads().unwrap();
+            let path = threads.path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            path.with_file_name(name.replacen("sent-threads", "sent-recipients", 1))
+                .exists()
+        }
+
+        /// A message that starts or continues a thread keeps where it went, with the
+        /// user's identity; a reply or an interim note in a thread keeps none.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_mesh_send_keeps_the_recipient_only_for_a_message_that_answers_nothing() {
+            let mut live = trusted_stub("mesh-tool-send-recipient").await;
+            let send = format!("{MESH_FUNCTION_PREFIX}send");
+            for thread in ["t-more", "t-note", "t-reply"] {
+                live.ctx.app.mesh.remember_sent_thread(thread);
+            }
+
+            let root = handle_mesh_tool(
+                &mut live.ctx,
+                &send,
+                &json!({"to": live.to, "message": "hello"}),
+            )
+            .await
+            .unwrap();
+            let more = handle_mesh_tool(
+                &mut live.ctx,
+                &send,
+                &json!({"to": live.to, "message": "and more", "thread": "t-more"}),
+            )
+            .await
+            .unwrap();
+            let note = handle_mesh_tool(
+                &mut live.ctx,
+                &send,
+                &json!({"to": live.to, "message": "still looking", "in_reply_to": "q-9", "kind": "note", "thread": "t-note"}),
+            )
+            .await
+            .unwrap();
+            let reply = handle_mesh_tool(
+                &mut live.ctx,
+                &send,
+                &json!({"to": live.to, "message": "yes", "in_reply_to": "q-8", "thread": "t-reply"}),
+            )
+            .await
+            .unwrap();
+
+            for sent in [&root, &more, &note, &reply] {
+                assert_eq!(sent["status"], "sent", "{sent}");
+            }
+            assert_eq!(note["thread"], "t-note", "{note}");
+            assert_eq!(reply["thread"], "t-reply", "{reply}");
+            let threads = live.ctx.app.mesh.sent_threads().unwrap();
+            let id = root["id"].as_str().unwrap();
+            assert!(threads.was_sent(id), "the root message is remembered");
+            for thread in [id, "t-more"] {
+                let kept = threads
+                    .recipient(thread)
+                    .unwrap_or_else(|| panic!("{thread} keeps its recipient"));
+                assert_eq!(kept.destination, live.to);
+                assert_eq!(kept.identity, live.stub.identity_hex());
+            }
+            assert!(keeps_any_recipient(&live.ctx));
+            assert_eq!(threads.recipient("t-note"), None, "{note}");
+            assert_eq!(threads.recipient("t-reply"), None, "{reply}");
+
+            assert!(live.ctx.app.mesh.stop().await.unwrap());
+            live.stub.stop().await;
+        }
+
+        /// A send the receiver refuses keeps neither its thread nor its recipient.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_failed_mesh_send_keeps_no_thread_and_no_recipient() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-send-unkept");
+            let stub =
+                PeerStub::listen("mesh-tool-send-unkept-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let started = started_runtime_on("mesh-tool-send-unkept", stub.port()).await;
+            let runtime = started.runtime.clone();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(runtime.clone()).unwrap();
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    ctx.app.mesh.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+
+            let sent = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}send"),
+                &json!({"to": to, "message": "can you review the branch?"}),
+            )
+            .await
+            .unwrap();
+
+            assert_ne!(
+                sent["status"], "sent",
+                "the stub has not trusted us: {sent}"
+            );
+            let threads = ctx.app.mesh.sent_threads().unwrap();
+            assert!(threads.sent().is_empty(), "{:?}", threads.sent());
+            assert!(!keeps_any_recipient(&ctx), "{sent}");
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            stub.stop().await;
+        }
+
+        /// A question that goes out keeps its thread but no recipient: only a message
+        /// is followed up by where it went.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_mesh_ask_keeps_its_thread_and_no_recipient() {
+            let mut live = trusted_stub("mesh-tool-ask-recipient").await;
+
+            let asked = handle_mesh_tool(
+                &mut live.ctx,
+                &format!("{MESH_FUNCTION_PREFIX}ask"),
+                &json!({"to": live.to, "message": "may I?"}),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(asked["status"], "asked", "{asked}");
+            let thread = asked["thread"].as_str().unwrap();
+            let threads = live.ctx.app.mesh.sent_threads().unwrap();
+            assert!(threads.was_sent(thread), "{asked}");
+            assert_eq!(threads.recipient(thread), None, "{asked}");
+            assert!(!keeps_any_recipient(&live.ctx), "{asked}");
+
+            assert!(live.ctx.app.mesh.stop().await.unwrap());
+            live.stub.stop().await;
+        }
+
+        /// A question the receiver refuses abandons the correlation opened for it and
+        /// keeps neither a thread nor a recipient.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_failed_mesh_ask_abandons_its_correlation_and_keeps_no_thread() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-ask-abandon");
+            let stub =
+                PeerStub::listen("mesh-tool-ask-abandon-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let started = started_runtime_on("mesh-tool-ask-abandon", stub.port()).await;
+            let runtime = started.runtime.clone();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(runtime.clone()).unwrap();
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    ctx.app.mesh.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+
+            let asked = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}ask"),
+                &json!({"to": to, "message": "may I?"}),
+            )
+            .await
+            .unwrap();
+
+            assert_ne!(
+                asked["status"], "asked",
+                "the stub has not trusted us: {asked}"
+            );
+            assert!(
+                ctx.app.mesh.correlations().list().is_empty(),
+                "the failed ask abandons its correlation: {asked}"
+            );
+            let threads = ctx.app.mesh.sent_threads().unwrap();
+            assert!(threads.sent().is_empty(), "{:?}", threads.sent());
+            assert!(!keeps_any_recipient(&ctx), "{asked}");
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            stub.stop().await;
+        }
+
         /// The result claims a thread only where the receiver will file the message under
         /// it: a root message is its own thread, a reply to a question this node filed
         /// carries that question's thread, and a reply to an id this node never saw

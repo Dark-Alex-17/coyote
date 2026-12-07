@@ -11714,6 +11714,24 @@ mod mesh_docs {
         );
     }
 
+    /// A `mesh__send` that fails logs the failure before it abandons the message's
+    /// correlation. No log line marks the abandon, so the order is read from the source;
+    /// `abandon` names the call wherever the failure path makes it.
+    #[test]
+    fn a_failed_mesh_send_logs_before_it_abandons_its_correlation() {
+        let send = fn_body("src/function/mesh.rs", "handle_send");
+        let abandon = "slot.correlations().abandon(&out.id);";
+        assert_in_squeezed_source_order(
+            "handle_send",
+            &send,
+            &[
+                "Err(err) => {",
+                "debug!(\"Mesh tool send to {} failed: {}\",",
+                abandon,
+            ],
+        );
+    }
+
     /// A farewell fetched from a propagation node is counted as `presence`, never as a
     /// delivered message: `render_sync` adds the count after `delivered`, the help legend
     /// says what it means, and the Commands page says the same.
