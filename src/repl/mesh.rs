@@ -52,14 +52,15 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
-    AddressName, AlreadyClosed, DialAdvice, DialFailure, FetchReport, ForegroundLending,
-    HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession, InterfaceState,
-    InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON,
-    MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER,
-    PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, SyncError,
-    TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize, decode_hex,
-    destination_address, display_text, hex_lower, human_size, known_host_total, loopback_endpoint,
-    parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail, short, span_text,
+    AddressName, AlreadyClosed, AskPolicy, AskRefusal, DialAdvice, DialFailure, FetchReport,
+    ForegroundLending, HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession,
+    InterfaceState, InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH,
+    MESH_ALREADY_ON, MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT,
+    PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord,
+    ReadEffort, SyncError, TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize,
+    decode_hex, destination_address, display_text, hex_lower, human_size, known_host_total,
+    loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail,
+    short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -4027,10 +4028,11 @@ fn attaching_notice(attachment: &Attachment, destination: &str) -> String {
 /// The trust list's denial of a destination the peer table does not hold, when there is
 /// one; such a destination is not asked of the mesh.
 fn unheard_denial(runtime: &MeshRuntime, destination: &str, tail: &str) -> Option<String> {
-    let verdict = runtime.trust().authorize("", destination);
-    if verdict.rule != Rule::DestinationDenied {
+    let Some(AskRefusal::Denied(verdict)) =
+        AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), destination)
+    else {
         return None;
-    }
+    };
     let who = runtime.who_at(destination).to_string();
     trust_refusal(&who, verdict, IdentityStanding::Unknown, tail)
 }
@@ -32103,6 +32105,48 @@ mod tests {
                                 || line.contains("This sends your text to")
                                 || line.starts_with("Sent ")),
                         "no notice or link toward a refused destination: {out:?}"
+                    );
+
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    started.relay_handle.abort();
+                });
+            }
+
+            /// A destination the peer table lacks and the trust list denies is refused
+            /// unasked, in the trust list's words, with nothing waited for.
+            #[test]
+            #[serial]
+            fn an_unheard_denied_destination_is_refused_unasked_in_the_trust_lists_words() {
+                use crate::mesh::trust::LiveMesh;
+
+                let _guard = TestConfigDirGuard::new("repl-mesh-unheard-denied-text");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-unheard-denied-text").await;
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                    let denied = hex_lower(&[0x52; 16]);
+                    let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
+                    started
+                        .runtime
+                        .trust()
+                        .deny_destination(slot, &denied, None, SystemTime::now(), false)
+                        .unwrap();
+
+                    let err = run(&mut ctx, &format!(".mesh messaging send {denied} hello"))
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                    assert_eq!(
+                        err,
+                        "unnamed / 52525252 is blocked (session) in your trust list; `.mesh people list` shows the standing. Nothing is sent to a session you do not trust."
+                    );
+                    assert!(
+                        !stdout_lines()
+                            .iter()
+                            .any(|line| line.contains(ANNOUNCE_WAIT_LEAD)),
+                        "nothing was asked: {:?}",
+                        stdout_lines()
                     );
 
                     assert!(ctx.app.mesh.stop().await.unwrap());

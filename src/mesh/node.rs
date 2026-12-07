@@ -45,11 +45,11 @@ use crate::mesh::lan_count::{
 use crate::mesh::limits::{FoldNotice, PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
 use crate::mesh::lock::InstanceLock;
 use crate::mesh::message::{
-    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, INBOX_FULL_TEXT_POINTER, ModelNotes,
-    OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part, PartLimits,
-    PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting, PeerSurface,
-    PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError, SendOutcome,
-    collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
+    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, FirstContactMiss, INBOX_FULL_TEXT_POINTER,
+    ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part,
+    PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting,
+    PeerSurface, PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError,
+    SendOutcome, collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
 };
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
@@ -85,7 +85,8 @@ use crate::mesh::sent_threads::SentThreads;
 use crate::mesh::shares::ShareLocations;
 use crate::mesh::snapshot::MeshSnapshot;
 use crate::mesh::trust::{
-    Decision, InstancePresence, Mark, Tier, TrustStore, decode_name_hash, parse_hash, row_derives,
+    Decision, InstancePresence, Mark, Rule, Tier, TrustStore, Verdict, decode_name_hash,
+    parse_hash, row_derives,
 };
 use crate::mesh::upstream::{
     GREETING_DEBOUNCE, InterfaceTransitions, LanPresence, MoveGreeting, SETTLE_CAP,
@@ -792,6 +793,58 @@ pub(crate) fn peer_session_name<'a>(
     })
 }
 
+/// Who typed the destination a contact is for, which decides whether one the peer table
+/// lacks is asked of the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskPolicy {
+    /// A model's tool call: the network is asked only when
+    /// `TrustStore::may_be_asked_for` allows it, meaning a grant could cover the
+    /// destination, so a model cannot send path requests at will.
+    ModelCalled,
+    /// A command the user typed: the network is asked unless the trust list denies the
+    /// destination outright, whatever identity answers for it.
+    HumanTyped,
+}
+
+/// Why an `AskPolicy` will not ask the network for a destination the peer table lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskRefusal {
+    /// No grant could cover the destination.
+    NoGrant,
+    /// The trust list denies the destination; the verdict says so.
+    Denied(Verdict),
+}
+
+impl AskPolicy {
+    /// `None` when this policy asks the network for `destination`, unheard.
+    pub(crate) fn ask_refusal(self, trust: &TrustStore, destination: &str) -> Option<AskRefusal> {
+        match self {
+            Self::ModelCalled => {
+                (!trust.may_be_asked_for(destination)).then_some(AskRefusal::NoGrant)
+            }
+            Self::HumanTyped => {
+                let verdict = trust.authorize("", destination);
+                (verdict.rule == Rule::DestinationDenied).then_some(AskRefusal::Denied(verdict))
+            }
+        }
+    }
+}
+
+/// Why `MeshRuntime::contact` refused a destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContactRefusal {
+    /// Not a full session hash, not to be asked for, or not allowed for the identity
+    /// heard at it: one refusal for all, so a caller learns nothing about which.
+    NotTrusted,
+    /// The network was asked for the destination and no row was filed.
+    Unheard {
+        destination: String,
+        miss: FirstContactMiss,
+    },
+    /// The destination is this session's own, `own`.
+    OwnSession { own: String },
+}
+
 /// One in-process Reticulum node: a transport over the configured interfaces, one destination
 /// derived from the session's mesh instance id, and the tasks that announce it and track peers.
 pub(crate) struct MeshRuntime {
@@ -1322,10 +1375,50 @@ impl MeshRuntime {
 
     /// `listed_peers`' row for `destination`: none for this session's own.
     pub(crate) fn listed_peer(&self, destination: &str) -> Option<PeerRecord> {
-        if destination.eq_ignore_ascii_case(&self.current_destination_hash()) {
+        if self.is_own_destination(destination) {
             return None;
         }
         self.peers.get(destination)
+    }
+
+    /// Whether `destination` is this session's own destination hash, in any case.
+    pub(crate) fn is_own_destination(&self, destination: &str) -> bool {
+        destination.eq_ignore_ascii_case(&self.current_destination_hash())
+    }
+
+    /// The one trust gate for contacting `destination`: it must be a full session hash
+    /// other than this session's own, and its peer-table row, or the row `policy` lets
+    /// the network be asked for when the table has none, must belong to an identity the
+    /// trust list allows there. Every miss but this session's own and an unanswered ask
+    /// is the same `NotTrusted`. Returns the canonical hash with the row.
+    pub(crate) async fn contact(
+        &self,
+        destination: &str,
+        policy: AskPolicy,
+    ) -> Result<(String, PeerRecord), ContactRefusal> {
+        let destination = canonical_hash(destination).ok_or(ContactRefusal::NotTrusted)?;
+        if self.is_own_destination(&destination) {
+            return Err(ContactRefusal::OwnSession { own: destination });
+        }
+        let record = match self.listed_peer(&destination) {
+            Some(record) => record,
+            None if policy.ask_refusal(&self.trust(), &destination).is_none() => {
+                match self.peer_asking_if_unheard(&destination).await {
+                    Ok(record) => record,
+                    Err(miss) => return Err(ContactRefusal::Unheard { destination, miss }),
+                }
+            }
+            None => return Err(ContactRefusal::NotTrusted),
+        };
+        if self
+            .trust()
+            .authorize(&record.identity_hash, &destination)
+            .decision
+            != Decision::Allow
+        {
+            return Err(ContactRefusal::NotTrusted);
+        }
+        Ok((destination, record))
     }
 
     /// The sessions of yours running on this cache dir, this one included, by the
@@ -1705,6 +1798,14 @@ impl MeshRuntime {
             protocol_version: 1,
             hops: 1,
         }
+    }
+
+    /// Takes `destination` as this session's own hash, so a test can make a row the
+    /// transport holds a path to read as the own row: the transport files no path to a
+    /// destination it serves, whoever announces it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn take_as_own_destination(&self, destination: &str) {
+        self.ids.write().destination_hash = destination.to_string();
     }
 
     pub(crate) fn self_trust_seeded_on_upgrade(&self) -> bool {
@@ -16933,6 +17034,82 @@ mod tests {
             runtime.peers().get(&stranger_dest)
         );
         assert!(runtime.listed_peer(&stranger_dest).is_some());
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// Files this session's own row as a sibling session sharing the home would, and
+    /// checks the own identity's grant lets it past the trust check.
+    #[cfg(unix)]
+    fn sibling_filed_own_row(runtime: &MeshRuntime) {
+        let own = runtime.current_destination_hash();
+        let sighting = runtime.own_session_sighting(&runtime.current_instance_id(), "me");
+        runtime.peers().observe(sighting, SystemTime::now());
+        let record = runtime
+            .peers()
+            .get(&own)
+            .expect("the sibling filed the own row");
+        assert_eq!(
+            runtime
+                .trust()
+                .authorize(&record.identity_hash, &own)
+                .decision,
+            Decision::Allow,
+            "the own row passes the trust check"
+        );
+    }
+
+    /// The own row is no bulletin recipient, even with a path to it. A trusted stub this
+    /// node holds a path to stands in for that row, since the transport files no path to
+    /// the destination it serves.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broadcast_sends_no_bulletin_to_the_own_row_it_holds_a_path_to() {
+        use crate::mesh::trust::TrustOptions;
+
+        let stub =
+            PeerStub::listen("node-own-row-bulletin-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on("node-own-row-bulletin", stub.port()).await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        stub.announce(Some("Stub")).await;
+        let own = stub.destination_hex();
+        stub.wait_to_be_filed(&runtime.peers(), &own).await;
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &own,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        runtime.take_as_own_destination(&own);
+        let bulletin =
+            OutboundPeer::new(PeerKind::Bulletin, "to everyone", None, None, None).unwrap();
+
+        let outcome = runtime.broadcast(&bulletin).await.unwrap();
+
+        assert!(
+            outcome.recipients.is_empty(),
+            "{own}: {:?}",
+            outcome.recipients
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// Leaving the mesh tells a sibling-filed own row nothing: it is not among the
+    /// farewell's audience, so no leg is built for it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_sends_no_farewell_to_a_sibling_filed_own_row() {
+        let started = crate::mesh::test_support::started_runtime("node-own-row-farewell").await;
+        let runtime = started.runtime.clone();
+        sibling_filed_own_row(&runtime);
+
+        let outcome = runtime.send_farewell().await;
+
+        assert_eq!(outcome, crate::mesh::message::FarewellOutcome::default());
         runtime.shutdown().await.unwrap();
     }
 

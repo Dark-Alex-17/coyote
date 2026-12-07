@@ -13692,6 +13692,31 @@ mod mesh_docs {
         }
     }
 
+    /// `SendError::OwnSession` and `AccessError::OwnSession` are the `own_session` kind,
+    /// `mesh__send` checks the own hash itself, and Mesh.md says an own hash is refused
+    /// with that kind and lists it among the failed-send kinds.
+    #[test]
+    fn the_mesh_page_names_the_own_session_refusal() {
+        assert_eq!(
+            SendError::OwnSession { own: String::new() }.class(),
+            "own_session"
+        );
+        assert!(
+            fn_body("src/function/mesh.rs", "access_error_kind")
+                .contains(r#"AccessError::OwnSession { .. } => "own_session""#)
+        );
+        assert!(fn_body("src/function/mesh.rs", "handle_send").contains("is_own_destination"));
+
+        let Some(wiki) = wiki_dir() else { return };
+        let page = flat(&read(wiki.join("Mesh.md")));
+        for needle in [
+            "A full hash that is this session's own is refused with `kind: own_session`, even when another of your sessions has heard it: a session cannot message or ask itself, and nothing is sent, listed, fetched or requested",
+            "`not_trusted`, `own_session`, `unknown_destination`",
+        ] {
+            assert!(page.contains(needle), "Mesh.md does not say {needle:?}");
+        }
+    }
+
     /// The text under the `heading` line of `page` (`## When ...`, `### ...`), up to the next
     /// heading of any level, with every run of whitespace folded to one space so a needle may
     /// cross a line break.
