@@ -516,6 +516,11 @@ pub struct Session {
     scope: SessionScope,
     #[serde(skip)]
     dirty: bool,
+    /// Changes worth keeping in a file the session already has, but not
+    /// worth a save prompt or a new file: notice reads and dismissals and
+    /// the mesh instance id.
+    #[serde(skip)]
+    incidental_dirty: bool,
     #[serde(skip)]
     save_session_this_time: bool,
     #[serde(skip)]
@@ -714,9 +719,9 @@ impl Session {
         &self.notifications
     }
 
-    /// Leaves the session's dirty flag alone; the caller dirties it for a
-    /// read or dismiss, the user's own doing, and not for a notice that
-    /// only arrived.
+    /// Leaves the session's dirty flags alone; the caller marks it
+    /// incidentally dirty for a read or dismiss, and not at all for a
+    /// notice that only arrived.
     pub fn sync_notices(&mut self, notices: &NoticeStore) {
         self.notifications = notices.clone();
     }
@@ -769,7 +774,7 @@ impl Session {
     /// never join the mesh and were never forked carry none; `fork` is the other minting path.
     pub fn ensure_mesh_instance_id(&mut self) -> &str {
         if self.mesh_instance_id.is_none() {
-            self.dirty = true;
+            self.incidental_dirty = true;
         }
         self.mesh_instance_id
             .get_or_insert_with(mint_mesh_instance_id)
@@ -780,7 +785,7 @@ impl Session {
     /// trial clone and copies only the id back, relying on `MeshRuntime::start` touching
     /// nothing but `mesh_instance_id` on that clone.
     pub fn remint_mesh_instance_id(&mut self) -> &str {
-        self.dirty = true;
+        self.incidental_dirty = true;
         self.mesh_instance_id.insert(mint_mesh_instance_id())
     }
 
@@ -792,7 +797,7 @@ impl Session {
         if self.mesh_instance_id.as_deref() == Some(id.as_str()) {
             return;
         }
-        self.dirty = true;
+        self.incidental_dirty = true;
         self.mesh_instance_id = Some(id);
     }
 
@@ -841,6 +846,15 @@ impl Session {
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn incidental_dirty(&self) -> bool {
+        self.incidental_dirty
+    }
+
+    pub fn mark_incidental_dirty(&mut self) {
+        self.incidental_dirty = true;
     }
 
     pub fn save_session(&self) -> Option<bool> {
@@ -1637,7 +1651,9 @@ impl Session {
     /// returns the name `coyote -s` resumes it by, when it ends up on disk.
     /// `None` when the save was declined, never written, or skipped.
     /// `save_default` is the config's `save_session`, followed when the
-    /// session has no setting of its own.
+    /// session has no setting of its own. Incidental changes alone never
+    /// prompt and never create a file: they only reach a file the session
+    /// already has.
     pub fn exit(
         &mut self,
         session_dir: &Path,
@@ -1684,6 +1700,16 @@ impl Session {
             }
             let session_path = save_dir.join(format!("{session_name}.yaml"));
             self.save(&session_name, &session_path, is_repl)?;
+        } else if self.incidental_dirty
+            && save_session != Some(false)
+            && let Some(path) = self.path.clone()
+        {
+            let name = self.name.clone();
+            self.save(
+                &name,
+                Path::new(&path),
+                is_repl && save_session == Some(true),
+            )?;
         } else if is_repl
             && save_session == Some(true)
             && let Some(path) = &self.path
@@ -1803,12 +1829,13 @@ impl Session {
         }
 
         self.dirty = false;
+        self.incidental_dirty = false;
 
         Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        if !self.dirty {
+        if !self.dirty && !self.incidental_dirty {
             return Ok(());
         }
 
@@ -2791,47 +2818,53 @@ mod tests {
         assert_eq!(minted.len(), 32);
         assert!(minted.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(session.mesh_instance_id(), Some(minted.as_str()));
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
 
-        session.dirty = false;
+        session.incidental_dirty = false;
         assert_eq!(
             session.ensure_mesh_instance_id(),
             minted,
             "a second call must return the same id"
         );
-        assert!(!session.dirty(), "returning an existing id must not dirty");
+        assert!(
+            !session.incidental_dirty(),
+            "returning an existing id must not dirty"
+        );
     }
 
     #[test]
-    fn remint_mesh_instance_id_changes_the_id_and_dirties() {
+    fn remint_mesh_instance_id_changes_the_id_and_dirties_incidentally() {
         let mut session = Session::default();
         let first = session.ensure_mesh_instance_id().to_string();
-        session.dirty = false;
+        session.incidental_dirty = false;
 
         let second = session.remint_mesh_instance_id().to_string();
 
         assert_ne!(first, second);
         assert!(Session::is_valid_mesh_instance_id(&second));
         assert_eq!(session.mesh_instance_id(), Some(second.as_str()));
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
     }
 
     #[test]
     fn set_mesh_instance_id_adopts_a_new_id_and_dirties_only_on_change() {
         let mut session = Session::default();
         let first = session.ensure_mesh_instance_id().to_string();
-        session.dirty = false;
+        session.incidental_dirty = false;
 
         session.set_mesh_instance_id(first.clone());
         assert_eq!(session.mesh_instance_id(), Some(first.as_str()));
-        assert!(!session.dirty());
+        assert!(!session.incidental_dirty());
 
         let mut trial = session.clone();
         let second = trial.remint_mesh_instance_id().to_string();
         session.set_mesh_instance_id(second.clone());
         assert_eq!(session.mesh_instance_id(), Some(second.as_str()));
         assert_ne!(first, second);
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
     }
 
     #[test]
@@ -4845,6 +4878,190 @@ last_run:
         assert_eq!(questions, vec!["Save session?"]);
         assert_eq!(read_to_string(&destination).unwrap(), before);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_with_only_a_new_mesh_id_never_prompts() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-only");
+        for adopt in [false, true] {
+            let mut session = Session::default();
+            session.set_name(TEMP_SESSION_NAME.to_string());
+            if adopt {
+                let id = session.clone().remint_mesh_instance_id().to_string();
+                session.set_mesh_instance_id(id);
+            } else {
+                session.ensure_mesh_instance_id();
+            }
+            let prompter = ScriptedPrompter::refusing();
+
+            let name = session
+                .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+                .unwrap();
+
+            assert_eq!(name, None);
+            assert!(prompter.requests().is_empty());
+            assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn an_autosaving_temp_session_with_only_a_minted_mesh_id_writes_no_file() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-temp");
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        session.ensure_mesh_instance_id();
+
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(true),
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert!(!sessions_dir.join(AUTONAME_PLACEHOLDER).exists());
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_saved_sessions_mesh_id_reaches_its_file_on_flush_and_exit() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-saved");
+        let destination = sessions_dir.join("notes.yaml");
+        let mut session = Session::default();
+        session.save("notes", &destination, false).unwrap();
+
+        let minted = session.ensure_mesh_instance_id().to_string();
+        session.flush().unwrap();
+        assert!(read_to_string(&destination).unwrap().contains(&minted));
+
+        let replaced = session.clone().remint_mesh_instance_id().to_string();
+        session.set_mesh_instance_id(replaced.clone());
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+
+        assert_eq!(name.as_deref(), Some("notes"));
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&destination).unwrap();
+        assert!(saved.contains(&replaced), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_real_change_beside_a_new_mesh_id_still_asks() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-and-change");
+        let mut session = dirty_unsaved_session();
+        session.ensure_mesh_instance_id();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert_eq!(prompter.requests().len(), 1);
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_with_only_incidental_changes_under_save_session_false_leaves_the_file_alone() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-incidental-off");
+        for own_setting in [true, false] {
+            let destination = sessions_dir.join("notes.yaml");
+            let mut session = Session::default();
+            if own_setting {
+                session.set_save_session(Some(false));
+            }
+            session.save("notes", &destination, false).unwrap();
+            let before = std::fs::read(&destination).unwrap();
+            session.ensure_mesh_instance_id();
+            assert!(session.incidental_dirty());
+            assert!(!session.dirty());
+            let save_default = (!own_setting).then_some(false);
+            let prompter = ScriptedPrompter::refusing();
+
+            session
+                .exit(
+                    &sessions_dir,
+                    save_default,
+                    true,
+                    &prompter,
+                    Origin::detached(),
+                )
+                .unwrap();
+
+            assert!(prompter.requests().is_empty(), "own setting {own_setting}");
+            assert_eq!(
+                std::fs::read(&destination).unwrap(),
+                before,
+                "own setting {own_setting}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn saving_clears_both_dirty_flags_so_a_second_flush_writes_nothing() {
+        let (dir, sessions_dir) = unique_sessions_dir("save-clears-flags");
+        let destination = sessions_dir.join("notes.yaml");
+        for via_flush in [false, true] {
+            let mut session = Session::default();
+            session.save("notes", &destination, false).unwrap();
+            session.mark_dirty();
+            let minted = session.ensure_mesh_instance_id().to_string();
+            assert!(session.dirty());
+            assert!(session.incidental_dirty());
+
+            if via_flush {
+                session.flush().unwrap();
+            } else {
+                session.save("notes", &destination, false).unwrap();
+            }
+
+            assert!(!session.dirty(), "via flush {via_flush}");
+            assert!(!session.incidental_dirty(), "via flush {via_flush}");
+            assert!(read_to_string(&destination).unwrap().contains(&minted));
+            let saves_before = Session::save_temp_seq();
+            session.flush().unwrap();
+            assert_eq!(
+                Session::save_temp_seq(),
+                saves_before,
+                "a clean flush must not write (via flush {via_flush})"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn flush_with_only_incidental_changes_and_no_file_writes_nothing() {
+        let mut session = Session::default();
+        session.ensure_mesh_instance_id();
+        assert!(session.path().is_none());
+        let saves_before = Session::save_temp_seq();
+
+        session.flush().unwrap();
+
+        assert_eq!(Session::save_temp_seq(), saves_before);
+        assert!(session.path().is_none());
+        assert!(
+            session.incidental_dirty(),
+            "the change waits for a file to be given"
+        );
     }
 
     #[test]

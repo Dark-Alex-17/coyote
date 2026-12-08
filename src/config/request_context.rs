@@ -2172,10 +2172,11 @@ impl RequestContext {
         }
     }
 
-    /// Reading and dismissing are the user's own doing, so a read or dismiss
-    /// that changed the store dirties the session and is kept by the exit
-    /// save or auto-save; a notice that only arrived rides along with
-    /// whatever saves the session next.
+    /// A read or dismiss that changed the store marks the session
+    /// incidentally dirty: it reaches a file the session already has on the
+    /// next flush or exit, but never asks to save or creates a file on its
+    /// own. A notice that only arrived rides along with whatever saves the
+    /// session next.
     pub(crate) fn apply_notice_changes(&mut self, changes: impl IntoIterator<Item = NoticeChange>) {
         let mut changed = false;
         let mut user_changed = false;
@@ -2192,7 +2193,7 @@ impl RequestContext {
         if let Some(session) = self.session.as_mut() {
             session.sync_notices(&self.notices);
             if user_changed {
-                session.mark_dirty();
+                session.mark_incidental_dirty();
             }
         }
     }
@@ -26523,7 +26524,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_or_dismiss_dirties_the_session_and_its_yaml_keeps_it() {
+    fn a_read_or_dismiss_marks_the_session_incidentally_and_its_yaml_keeps_it() {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
         ctx.apply_notice_changes([knock_filed(), knock_filed()]);
@@ -26531,14 +26532,16 @@ mod tests {
 
         ctx.apply_notice_changes([NoticeChange::read(ids[0].clone())]);
         let session = ctx.session.as_ref().unwrap();
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
         let yaml = serde_yaml::to_string(session).unwrap();
         assert!(yaml.contains("read: true"), "{yaml}");
 
         ctx.session = Some(Session::default());
         ctx.apply_notice_changes([NoticeChange::dismissed(ids[1].clone())]);
         let session = ctx.session.as_ref().unwrap();
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
         let yaml = serde_yaml::to_string(session).unwrap();
         assert!(!yaml.contains(&ids[1]), "{yaml}");
         assert!(yaml.contains(&ids[0]), "{yaml}");
@@ -26560,7 +26563,53 @@ mod tests {
             NoticeChange::Dismissed(vec!["no-such-id".to_string()]),
         ]);
 
-        assert!(!ctx.session.as_ref().unwrap().dirty());
+        let session = ctx.session.as_ref().unwrap();
+        assert!(!session.dirty());
+        assert!(!session.incidental_dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn an_unset_session_whose_only_change_is_a_notice_read_exits_without_asking() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        ctx.session = Some(session);
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        assert_eq!(ctx.exited_session, None);
+        assert!(!ctx.sessions_dir().exists());
+    }
+
+    #[test]
+    #[serial]
+    fn a_saved_sessions_notice_read_reaches_its_file_on_exit() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        let session_path = ctx.session_file("read-kept");
+        let mut session = Session::default();
+        session.save("read-kept", &session_path, false).unwrap();
+        ctx.session = Some(session);
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = std::fs::read_to_string(&session_path).unwrap();
+        assert!(saved.contains("read: true"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
     }
 
     #[test]
@@ -26641,6 +26690,27 @@ mod tests {
 
         assert_eq!(read_to_string(&path).unwrap(), before);
         assert!(ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_writes_an_autosaving_sessions_incidental_change_to_its_file() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-incidental");
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let session = ctx.session.as_ref().unwrap();
+        assert!(!session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(ctx.persists_session);
+
+        ctx.checkpoint_session_to_disk(false).unwrap();
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("read: true"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert!(!ctx.session.as_ref().unwrap().incidental_dirty());
     }
 
     fn temp_session_after_one_exchange(ctx: &RequestContext) -> Session {

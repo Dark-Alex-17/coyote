@@ -22265,6 +22265,7 @@ mod tests {
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.mesh_instance_id(), Some(id.as_str()));
             assert!(!session.dirty());
+            assert!(!session.incidental_dirty());
             assert!(ctx.app.mesh.get().is_none());
         }
 
@@ -30579,6 +30580,10 @@ mod tests {
                     let session = ctx.session.as_ref().unwrap();
                     assert_eq!(session.mesh_instance_id(), Some(id.as_str()));
                     assert!(!session.dirty(), "a refused start leaves the session clean");
+                    assert!(
+                        !session.incidental_dirty(),
+                        "a refused start leaves the session clean"
+                    );
                     assert!(ctx.app.mesh.get().is_none());
                     assert!(!ctx.app.config.mesh.enabled);
                     assert!(mesh_tool_names(&ctx).is_empty());

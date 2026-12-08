@@ -874,16 +874,18 @@ fn a_notice_filed_during_the_run_is_in_the_saved_session() {
 
     let session = ctx.session.as_ref().unwrap();
     assert!(!session.dirty());
+    assert!(!session.incidental_dirty());
     let yaml = serde_yaml::to_string(session).unwrap();
     assert!(yaml.contains("notifications:"), "{yaml}");
     assert!(yaml.contains("Asks to read src/"), "{yaml}");
     assert_eq!(shown, ctx.notices);
 }
 
-/// Opening the list reads what it shows, the user's own doing, so the
-/// session is dirtied for the exit save to keep it.
+/// Opening the list reads what it shows. That marks the session
+/// incidentally dirty, so a file it already has keeps the reads without the
+/// exit asking to save.
 #[test]
-fn reading_notices_in_the_list_dirties_the_session_with_them_read() {
+fn reading_notices_in_the_list_marks_the_session_incidentally_with_them_read() {
     let mut ctx = chat_ctx();
     let mut session = Session::default();
     session.set_name("notices".to_string());
@@ -893,12 +895,14 @@ fn reading_notices_in_the_list_dirties_the_session_with_them_read() {
     file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
     harness.app.notices.sync_with(&mut ctx);
     assert!(!ctx.session.as_ref().unwrap().dirty());
+    assert!(!ctx.session.as_ref().unwrap().incidental_dirty());
 
     open_the_list(&mut harness);
     harness.app.notices.sync_with(&mut ctx);
 
     let session = ctx.session.as_ref().unwrap();
-    assert!(session.dirty());
+    assert!(session.incidental_dirty());
+    assert!(!session.dirty());
     let yaml = serde_yaml::to_string(session).unwrap();
     assert!(yaml.contains("read: true"), "{yaml}");
 }
