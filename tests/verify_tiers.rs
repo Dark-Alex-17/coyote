@@ -211,14 +211,39 @@ fn git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
 fn committed(root: &Path) -> PathBuf {
     let dir = root.join("proj");
     fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(dir.join(".coyote-project.json"), CACHE).unwrap();
     fs::write(dir.join("where.txt"), dir.to_string_lossy().as_bytes()).unwrap();
     fs::write(dir.join("src/widget.txt"), "widget\n").unwrap();
     fs::write(dir.join(".gitignore"), "state-*.json\n").unwrap();
     git(&dir, &["init", "-q"]);
+    seed_project_cache(&dir, CACHE);
     git(&dir, &["add", "-A"]);
     git(&dir, &["commit", "-q", "-m", "fixture"]);
     dir
+}
+
+/// The detection cache file detect_project reads for `dir`, as
+/// `.shared/cache_root.py project-cache` names it under test_cache_root
+/// (its directory created).
+/// Keep in step with the seeding helpers in tests/{agent_gate_scripts,coder_gate_pins}.rs.
+fn project_cache_file(dir: &Path) -> PathBuf {
+    let output = scrubbed(Path::new("python3"))
+        .arg(asset(".shared/cache_root.py"))
+        .arg("project-cache")
+        .arg(dir)
+        .output()
+        .expect("spawn python3");
+    assert!(
+        output.status.success(),
+        "cache_root.py project-cache {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// Seeds the detection cache of `dir` with `json`.
+fn seed_project_cache(dir: &Path, json: &str) {
+    fs::write(project_cache_file(dir), json).unwrap();
 }
 
 fn commit_file(dir: &Path, file: &str) -> String {
@@ -3251,14 +3276,18 @@ fn finalize_gate_judges_the_full_suite_against_the_base() {
 
 const RUN_CHECKS: &str = "adversary/scripts/run_checks.py";
 
-/// Seeds the detection cache of `dir` with `fmt` and `lint` commands.
+/// Seeds the detection cache of `dir` with `fmt` and `lint` commands, then
+/// commits whatever is pending: one commit per call, empty or not.
 fn detect_commands(dir: &Path, fmt: &str, lint: &str) {
     let cache = json!({
         "type": "unknown", "build": "", "test": "", "check": "", "lint": lint, "fmt": fmt,
     });
-    fs::write(dir.join(".coyote-project.json"), cache.to_string()).unwrap();
+    seed_project_cache(dir, &cache.to_string());
     git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "detected commands"]);
+    git(
+        dir,
+        &["commit", "-q", "--allow-empty", "-m", "detected commands"],
+    );
 }
 
 fn item<'a>(out: &'a Value, role: &str) -> &'a Value {
@@ -3511,6 +3540,302 @@ fn finalize_gate_runs_a_detected_lint_once_and_never_passes_a_red_or_missing_one
     assert_eq!(lint_item["exit"], 127, "{missing}");
     let lookup = finalize_lookup(&dir);
     assert_eq!(str_field(&lookup, "status"), "red", "{lookup}");
+}
+
+/// Writes an executable shell script `name` holding `body` into `bin`.
+#[cfg(unix)]
+fn fake_program(bin: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(bin).unwrap();
+    let path = bin.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn path_with(bin: &Path) -> String {
+    format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default())
+}
+
+/// The default formatter commands detection gives a Go or a Python project
+/// hand the formatter this tree's tracked and unignored files only. A fake
+/// formatter rewrites every file it is given and walks any directory it is
+/// given, as a whole-tree formatter does; an unformatted file in a nested
+/// `.worktrees/x` work tree is still byte-unchanged after the gate, as is a
+/// .gitignore'd source file, while an uncommitted unignored one is
+/// formatted. A tree with no such file never runs the formatter without
+/// files (on stdin), with the xargs on PATH and, where it is installed, GNU
+/// xargs as `gxargs` too. A tracked file deleted from the work tree and not staged
+/// is never handed to the formatter, which fails on a missing file as a
+/// real one does.
+#[cfg(unix)]
+#[test]
+fn finalize_gate_default_formatters_leave_nested_work_trees_alone() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-fmt-scope");
+    let bin = root.0.join("bin");
+    let no_files = root.0.join("formatter-ran-without-files");
+    let formatter = format!(
+        r#"case "$1" in --version) echo fake 1.0; exit 0 ;; check) exit 0 ;; format) shift ;; esac
+seen=0
+for arg in "$@"; do
+  case "$arg" in -*) continue ;; esac
+  [ -e "$arg" ] || {{ echo "no such file: $arg"; exit 2; }}
+  seen=1
+  find "$arg" -type f \( -name '*.go' -o -name '*.py' \) | while IFS= read -r f; do
+    printf 'formatted\n' > "$f"
+  done
+done
+[ "$seen" = 1 ] || {{ touch '{}'; exit 2; }}
+"#,
+        no_files.display()
+    );
+    fake_program(&bin, "gofmt", &formatter);
+    fake_program(&bin, "ruff", &formatter);
+    let path = path_with(&bin);
+    let envs = [
+        ("PATH", path.as_str()),
+        ("BUILD_CMD", "true"),
+        ("TEST_CMD", "true"),
+    ];
+
+    let legs = [
+        ("go", "go.mod", "module x\n", "go"),
+        (
+            "python",
+            "pyproject.toml",
+            "[project]\nname = \"x\"\n",
+            "py",
+        ),
+    ];
+    for (label, marker, manifest, ext) in legs {
+        let dir = root.0.join(label);
+        let source = format!("main.{ext}");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(marker), manifest).unwrap();
+        fs::write(dir.join(&source), "unformatted\n").unwrap();
+        let ignored = dir.join(format!("ignored.{ext}"));
+        fs::write(dir.join(".gitignore"), format!("ignored.{ext}\n")).unwrap();
+        fs::write(&ignored, "unformatted\n").unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "fixture"]);
+        let untracked = format!("new.{ext}");
+        fs::write(dir.join(&untracked), "unformatted\n").unwrap();
+        let nested = dir.join(".worktrees/x");
+        fs::create_dir_all(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        let other = nested.join(format!("other.{ext}"));
+        fs::write(&other, "unformatted\n").unwrap();
+
+        let out = finalize(&dir, &envs);
+        let fmt = item(&out, "fmt");
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "unformatted\n",
+            "{label}: {out}"
+        );
+        assert!(
+            str_field(fmt, "cmd").starts_with("git ls-files"),
+            "{label}: {out}"
+        );
+        assert!(
+            str_field(fmt, "note").contains(&source),
+            "{label}: the formatter never got {source}: {out}"
+        );
+        assert!(
+            str_field(fmt, "note").contains(&untracked),
+            "{label}: the formatter never got {untracked}: {out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&ignored).unwrap(),
+            "unformatted\n",
+            "{label}: {out}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(&source)).unwrap(),
+            "unformatted\n"
+        );
+    }
+
+    let gnu_bin = root.0.join("gnu-xargs");
+    let mut xargs_paths = vec![("xargs on PATH", path.clone())];
+    if let Ok(gxargs) = which::which("gxargs") {
+        fake_program(
+            &gnu_bin,
+            "xargs",
+            &format!("exec '{}' \"$@\"\n", gxargs.display()),
+        );
+        xargs_paths.push(("gxargs", format!("{}:{path}", gnu_bin.display())));
+    }
+    for (label, marker, manifest, _) in legs {
+        let dir = root.0.join(format!("{label}-empty"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(marker), manifest).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "fixture"]);
+        for (xargs, path) in &xargs_paths {
+            let envs = [
+                ("PATH", path.as_str()),
+                ("BUILD_CMD", "true"),
+                ("TEST_CMD", "true"),
+            ];
+            let out = finalize(&dir, &envs);
+            assert_eq!(
+                str_field(item(&out, "fmt"), "verdict"),
+                "green",
+                "{label} with {xargs}: {out}"
+            );
+            assert!(
+                !no_files.exists(),
+                "{label} with {xargs}: the formatter ran without files"
+            );
+        }
+    }
+
+    for (label, marker, manifest, ext) in legs {
+        let dir = root.0.join(format!("{label}-deleted"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(marker), manifest).unwrap();
+        fs::write(dir.join(format!("main.{ext}")), "formatted\n").unwrap();
+        fs::write(dir.join(format!("gone.{ext}")), "unformatted\n").unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "fixture"]);
+        fs::remove_file(dir.join(format!("gone.{ext}"))).unwrap();
+        let out = finalize(&dir, &envs);
+        assert_eq!(
+            str_field(item(&out, "fmt"), "verdict"),
+            "green",
+            "{label}: {out}"
+        );
+    }
+}
+
+/// The lint item names the program the lint command runs (its first word
+/// after any VAR=value assignment), by its absolute path, and the first line
+/// of its `--version`. A program whose `--version` fails, or hangs, gets no
+/// version, the hung one is killed within seconds, and the lint verdict is
+/// unaffected. A program inside the project is never run with `--version`,
+/// a red lint run still names its program, and a command that is not found
+/// (exit 127) names none.
+#[cfg(unix)]
+#[test]
+fn finalize_gate_records_the_lint_program_and_its_version() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("finalize-lint-version");
+    let dir = committed(&root.0);
+    let bin = root.0.join("bin");
+    let legs = [
+        (
+            "fake-lint",
+            "[ \"$1\" = --version ] && printf 'fake-lint 1.2.3\\nsecond line\\n'\nexit 0\n",
+            "fake-lint 1.2.3",
+        ),
+        (
+            "failing-lint",
+            "[ \"$1\" = --version ] && { echo 'no such flag'; exit 2; }\nexit 0\n",
+            "",
+        ),
+        (
+            "hung-lint",
+            "[ \"$1\" = --version ] && exec sleep 60\nexit 0\n",
+            "",
+        ),
+    ];
+    let path = path_with(&bin);
+    let envs = [("PATH", path.as_str()), ("TEST_CMD", "true")];
+    for (name, body, version) in legs {
+        let program = fake_program(&bin, name, body);
+        let lint = format!("LINT_LEVEL=strict {name} --all");
+        detect_commands(&dir, "", &lint);
+        let started = Instant::now();
+        let out = finalize(&dir, &envs);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{name}: the gate waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(str_field(&out, "status"), "green", "{name}: {out}");
+        let lint_item = item(&out, "lint");
+        assert_eq!(str_field(lint_item, "verdict"), "green", "{name}: {out}");
+        assert_eq!(
+            str_field(lint_item, "tool_path"),
+            path_str(&program.canonicalize().unwrap()),
+            "{name}: {out}"
+        );
+        assert_eq!(
+            str_field(lint_item, "tool_version"),
+            version,
+            "{name}: {out}"
+        );
+        let recorded = finalize_lookup(&dir);
+        let lint_result = recorded["record"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["role"] == "lint")
+            .cloned()
+            .unwrap_or_else(|| panic!("no lint result: {recorded}"));
+        assert_eq!(
+            str_field(&lint_result, "tool_version"),
+            version,
+            "{name}: {recorded}"
+        );
+        assert_eq!(
+            str_field(&lint_result, "tool_path"),
+            path_str(&program.canonicalize().unwrap()),
+            "{name}: {recorded}"
+        );
+    }
+
+    let marker = root.0.join("local-lint-ran-with-version");
+    let local = fake_program(
+        &dir.join("scripts"),
+        "lint.sh",
+        &format!(
+            "[ \"$1\" = --version ] && {{ touch '{}'; echo 'local-lint 9'; }}\nexit 0\n",
+            marker.display()
+        ),
+    );
+    let red = fake_program(
+        &bin,
+        "red-lint",
+        "[ \"$1\" = --version ] && { echo 'red-lint 4.5'; exit 0; }\nexit 1\n",
+    );
+    let local = local.canonicalize().unwrap();
+    let red = red.canonicalize().unwrap();
+    let legs = [
+        ("./scripts/lint.sh --all", "green", path_str(&local), ""),
+        ("red-lint --all", "red", path_str(&red), "red-lint 4.5"),
+        ("no-such-lint-program --all", "unavailable", "", ""),
+    ];
+    for (lint, verdict, tool_path, version) in legs {
+        detect_commands(&dir, "", lint);
+        let out = finalize(&dir, &envs);
+        let lint_item = item(&out, "lint");
+        assert_eq!(str_field(lint_item, "verdict"), verdict, "{lint}: {out}");
+        assert_eq!(
+            str_field(lint_item, "tool_path"),
+            tool_path,
+            "{lint}: {out}"
+        );
+        assert_eq!(
+            str_field(lint_item, "tool_version"),
+            version,
+            "{lint}: {out}"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "the project's own lint script was run with --version"
+    );
 }
 
 /// A gate whose step timed out, or whose suite could not be judged, writes
@@ -4667,11 +4992,10 @@ fn final_tier_gauntlet_reports_a_tree_the_finalize_gate_rewrote() {
     }
     let root = temp_dir("gauntlet-rewrite");
     let dir = committed(&root.0);
-    fs::write(
-        dir.join(".coyote-project.json"),
+    seed_project_cache(
+        &dir,
         r#"{"type":"unknown","build":"","test":"","check":"","lint":"","fmt":"printf 'formatted\\n' > src/widget.txt"}"#,
-    )
-    .unwrap();
+    );
     fs::write(dir.join("src/widget.txt"), "unformatted\n").unwrap();
     let before = worktree_tree(&dir);
     let state = json!({

@@ -115,15 +115,46 @@ fn temp_dir(label: &str) -> TempDirGuard {
 }
 
 /// A directory with a pre-seeded detection cache (so detect_project never
-/// reaches the LLM detector) and a `where.txt` naming it.
+/// reaches the LLM detector) and a `where.txt` naming it. The cache entry
+/// of a directory changes when it becomes a git work tree, so a directory
+/// meant to be one is initialised first.
 fn project(dir: &Path, name: &str) {
     fs::create_dir_all(dir).unwrap();
-    fs::write(
-        dir.join(".coyote-project.json"),
+    seed_project_cache(
+        dir,
         r#"{"type":"unknown","build":"","test":"","check":"","lint":"","fmt":""}"#,
-    )
-    .unwrap();
+    );
     fs::write(dir.join("where.txt"), name).unwrap();
+}
+
+/// Seeds the detection cache of `dir` with `json`, at the file
+/// `.shared/cache_root.py project-cache` names under test_cache_root.
+/// Without python3 the scripts cache nothing, so there is nothing to seed.
+/// Keep in step with the seeding helpers in tests/{agent_gate_scripts,verify_tiers}.rs.
+fn seed_project_cache(dir: &Path, json: &str) {
+    if which::which("python3").is_err() {
+        return;
+    }
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(asset(".shared/cache_root.py"))
+        .arg("project-cache")
+        .arg(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("XDG_CACHE_HOME")
+        .env("COYOTE_CACHE_DIR", test_cache_root())
+        .output()
+        .expect("spawn python3");
+    assert!(
+        output.status.success(),
+        "cache_root.py project-cache {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(String::from_utf8_lossy(&output.stdout).trim(), json).unwrap();
 }
 
 /// Runs git in `dir` without the host's system or global config, so a
@@ -180,19 +211,26 @@ fn commit_all(dir: &Path) {
 /// A `project` that is also a git work tree with everything committed, which
 /// is the only kind of tree baseline_tests runs the suite in.
 fn committed_project(dir: &Path, name: &str) {
-    project(dir, name);
+    fs::create_dir_all(dir).unwrap();
     git_init(dir);
+    project(dir, name);
     commit_all(dir);
 }
 
 fn run_script(rel: &str, dir: &Path, state: &Value, envs: &[(&str, &str)]) -> Value {
     let state_file = dir.join(format!("state-{}.json", rel.replace('/', "-")));
     fs::write(&state_file, state.to_string()).unwrap();
-    let mut cmd = Command::new(bash_program().expect("bash resolved by tools_missing"));
+    let program = if rel.ends_with(".py") {
+        PathBuf::from("python3")
+    } else {
+        bash_program().expect("bash resolved by tools_missing")
+    };
+    let mut cmd = Command::new(program);
     cmd.arg(asset(rel))
         .current_dir(dir)
         .env("GRAPH_STATE_FILE", &state_file)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -336,12 +374,14 @@ fn verify_gates_run_in_the_planned_work_tree_when_project_dir_defaulted() {
     let orch = root.0.join("orchestrator");
     let tree = root.0.join("worktree");
     let sub = tree.join("crates/inner");
+    for dir in [&orch, &tree] {
+        fs::create_dir_all(dir).unwrap();
+        git_init(dir);
+    }
     project(&orch, "in-orchestrator");
     project(&tree, "in-worktree");
     project(&sub, "in-subdir");
-    git_init(&orch);
     commit_all(&orch);
-    git_init(&tree);
     commit_all(&tree);
     let planned = tree.join("src/not/created/yet.rs");
     let planned = planned.to_string_lossy();
@@ -379,6 +419,112 @@ fn verify_gates_run_in_the_planned_work_tree_when_project_dir_defaulted() {
     }
 }
 
+/// With project_dir defaulted, planned files that do not lie in exactly one
+/// git work tree (none at all, only relative paths, none inside git, or
+/// two trees) leave no directory to run in but the engine's own. Every
+/// script that runs in the gate directory then ends the run as a fault,
+/// with a gate_error saying why, and runs nothing there.
+#[test]
+fn gates_end_the_run_when_a_defaulted_project_dir_names_no_single_tree() {
+    if tools_missing() {
+        return;
+    }
+    let root = temp_dir("workdir-unresolved");
+    let orch = root.0.join("orchestrator");
+    let one = root.0.join("one");
+    let two = root.0.join("two");
+    let plain = root.0.join("plain");
+    for dir in [&orch, &one, &two] {
+        fs::create_dir_all(dir).unwrap();
+        git_init(dir);
+    }
+    project(&orch, "in-orchestrator");
+    project(&one, "in-one");
+    project(&two, "in-two");
+    project(&plain, "in-plain");
+    for dir in [&orch, &one, &two] {
+        commit_all(dir);
+    }
+    // The script names the trees by their `pwd -P` paths, which on Windows
+    // are Git Bash paths no canonicalized Rust path equals, so the two-trees
+    // leg checks only each tree's final directory name.
+    let legs: [(&str, Value, &str, &[&str]); 4] = [
+        (
+            "no files",
+            serde_json::json!([]),
+            "the plan names no files",
+            &[],
+        ),
+        (
+            "relative paths",
+            serde_json::json!(["src/new.rs", "./README.md"]),
+            "the plan names only relative paths",
+            &[],
+        ),
+        (
+            "outside git",
+            serde_json::json!([plain.join("src/new.rs")]),
+            "no planned file lies in a git work tree",
+            &[],
+        ),
+        (
+            "two trees",
+            serde_json::json!([one.join("src/a.rs"), two.join("src/b.rs")]),
+            "the planned files lie in 2 git work trees (",
+            &["/one ", "/two)"],
+        ),
+    ];
+    let scripts = [
+        ("coder/scripts/verify_build.sh", "verify_build"),
+        ("coder/scripts/verify_tests.sh", "verify_tests"),
+        ("coder/scripts/baseline_tests.sh", "baseline_tests"),
+        ("coder/scripts/select_fault.sh", "select_fault"),
+        ("coder/scripts/impact_facts.py", "impact_facts"),
+    ];
+    let envs = [
+        ("BUILD_CMD", "cat where.txt"),
+        ("TEST_CMD", "cat where.txt"),
+    ];
+    for (label, files, why, trees) in legs {
+        let state = serde_json::json!({
+            "project_dir": orch.to_string_lossy(),
+            "project_dir_defaulted": true,
+            "files_to_modify": files,
+            "files_to_create": [],
+        });
+        for (rel, node) in scripts {
+            let out = run_script(rel, &root.0, &state, &envs);
+            assert_eq!(
+                str_field(&out, "_next"),
+                "end_failure",
+                "{rel} ({label}): {out}"
+            );
+            let error = str_field(&out, "gate_error");
+            let head =
+                format!("{node} did not run: project_dir was left unset (or \".\") and {why}");
+            let tail = ", so the gates cannot tell which tree to run in; set project_dir";
+            if trees.is_empty() {
+                assert_eq!(error, format!("{head}{tail}"), "{rel} ({label})");
+            } else {
+                assert!(
+                    error.starts_with(&head) && error.ends_with(tail),
+                    "{rel} ({label}): {error}"
+                );
+                for tree in trees {
+                    assert!(
+                        error.contains(tree),
+                        "{rel} ({label}) lacks {tree}: {error}"
+                    );
+                }
+            }
+            assert!(
+                !out.to_string().contains("in-orchestrator"),
+                "{rel} ({label}) ran in the engine's directory: {out}"
+            );
+        }
+    }
+}
+
 /// Planned paths and project_dir are compared only after resolution, never
 /// as strings. A Windows drive path (`X:\...`, which is what the engine hands
 /// a Git Bash script) must still find its tree: on unix a `cygpath` shim
@@ -393,10 +539,11 @@ fn verify_gates_resolve_planned_paths_and_project_dir_before_comparing() {
     let root = temp_dir("workdir-forms");
     let orch = root.0.join("orchestrator");
     let tree = root.0.join("worktree");
+    fs::create_dir_all(&tree).unwrap();
+    git_init(&tree);
     project(&orch, "in-orchestrator");
     project(&tree, "in-worktree");
     project(&tree.join("crates/inner"), "in-subdir");
-    git_init(&tree);
     commit_all(&tree);
 
     let bin = root.0.join("bin");
@@ -2855,8 +3002,9 @@ fn baseline_tests_runs_nothing_on_a_tree_it_cannot_show_is_untouched() {
     committed_project(&dirty, "here");
     fs::write(dirty.join("edit.txt"), "edit").unwrap();
     let unborn = root.0.join("unborn");
-    project(&unborn, "here");
+    fs::create_dir_all(&unborn).unwrap();
     git_init(&unborn);
+    project(&unborn, "here");
     let plain = root.0.join("plain");
     project(&plain, "here");
     let head = git(&dirty, &["rev-parse", "--short=7", "HEAD"]);

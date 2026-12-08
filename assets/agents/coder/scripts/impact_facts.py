@@ -49,13 +49,20 @@ def env_limit(name, default):
     return int(value) if value.isdigit() else default
 
 
+class NoGateDir(Exception):
+    """gate_workdir could not tell which directory the gates run in."""
+
+
 def gate_facts(state):
     """(directory the gates run in, the full test command as they run it), from gate_lib.
 
     The state goes through the environment because Git Bash on Windows
-    re-parses its command line and mangles the quotes and backslashes of JSON."""
+    re-parses its command line and mangles the quotes and backslashes of JSON.
+    Raises NoGateDir with gate_workdir's note when it refuses to pick one."""
     script = (
-        'source "$1"; source "$2"; dir=$(gate_workdir "$IMPACT_FACTS_STATE"); '
+        'source "$1"; source "$2"; '
+        'if ! dir=$(gate_workdir "$IMPACT_FACTS_STATE"); then '
+        'jq -nc --arg why "$dir" \'{no_dir: $why}\'; exit 0; fi; '
         'cmd=$(gate_test_command_for_run "$(gate_test_command "$dir")"); '
         'jq -nc --arg dir "$dir" --arg cmd "$cmd" \'{dir: $dir, cmd: $cmd}\''
     )
@@ -68,6 +75,8 @@ def gate_facts(state):
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip()[:300] or f"gate_lib exited {r.returncode}")
     facts = json.loads(r.stdout)
+    if "no_dir" in facts:
+        raise NoGateDir(facts["no_dir"])
     return facts["dir"], facts["cmd"]
 
 
@@ -163,6 +172,9 @@ def main():
     parts = []
     try:
         root, cmd = gate_facts(state)
+    except NoGateDir as e:
+        print(json.dumps({"gate_error": f"impact_facts did not run: {e}", "_next": "end_failure"}))
+        return 0
     except (OSError, RuntimeError, ValueError, KeyError) as e:
         root, cmd = state.get("project_dir") or ".", ""
         parts.append(failed("Gate directory and full test command:", e))
