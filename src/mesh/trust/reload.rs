@@ -267,6 +267,13 @@ impl TrustStore {
         self.reads.load(Ordering::Relaxed)
     }
 
+    /// Counts every `TrustStore::authorize` on this store, so a count is exact only over a
+    /// window with no other traffic.
+    #[cfg(all(test, unix))]
+    pub(crate) fn authorize_count(&self) -> usize {
+        self.authorizes.load(Ordering::Relaxed)
+    }
+
     /// Called with the state lock released, as `forget_envoy_memory` is.
     pub(super) fn tell_sibling_trust(&self, changes: &TrustChanges) {
         let Some(sink) = self.attachments.sibling_trust.lock().clone() else {

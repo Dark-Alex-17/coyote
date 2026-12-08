@@ -715,6 +715,8 @@ pub(crate) struct TrustStore {
     stats: AtomicUsize,
     #[cfg(test)]
     reads: AtomicUsize,
+    #[cfg(all(test, unix))]
+    authorizes: AtomicUsize,
 }
 
 /// What a running node attaches to the store after it opens, each slot behind its own lock.
@@ -787,6 +789,8 @@ impl TrustStore {
             stats: AtomicUsize::new(0),
             #[cfg(test)]
             reads: AtomicUsize::new(0),
+            #[cfg(all(test, unix))]
+            authorizes: AtomicUsize::new(0),
         })
     }
 
@@ -907,6 +911,8 @@ impl TrustStore {
     /// caller-supplied identity, and it runs in constant time (`same_hash`). Callers
     /// consume the verdict; none of them compares identities again.
     pub(crate) fn authorize(&self, identity_hash: &str, destination_hash: &str) -> Verdict {
+        #[cfg(all(test, unix))]
+        self.authorizes.fetch_add(1, Ordering::Relaxed);
         self.loaded().authorize(
             &identity_hash.to_ascii_lowercase(),
             &destination_hash.to_ascii_lowercase(),
