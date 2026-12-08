@@ -3462,12 +3462,12 @@ fn the_mesh_page_names_the_broadcast_outcomes_the_tool_returns() {
 
 #[test]
 fn the_mesh_page_describes_the_count_on_a_folded_notification() {
-    let mut note = mesh_notification("peer_message", "m1", "bob", true, "x".to_string());
+    let note = mesh_notification("peer_message", "m1", "bob", true, "x".to_string());
     assert!(
         note.to_value().get("count").is_none(),
         "a lone event has no count key"
     );
-    note.count = 2;
+    let note = note.with_count(2);
     assert_eq!(note.to_value()["count"], 2);
     let needles = ["Identical entries (same event, id, reporting tool and `next_action`) arriving before the next drain are folded into one carrying `count`; `peer_reply` entries stay one per question.".to_string()];
     assert_phrase_fixture(&needles);

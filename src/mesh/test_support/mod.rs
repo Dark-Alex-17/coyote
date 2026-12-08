@@ -149,14 +149,17 @@ pub(crate) struct TempDir {
 impl TempDir {
     pub(crate) fn new(tag: &str) -> Self {
         // Wall-clock nanos alone are not unique across parallel tests; a
-        // process-wide counter makes every name distinct.
+        // process-wide counter makes every name distinct within a process,
+        // and the pid across processes, since nextest runs each test in its
+        // own and macOS clocks only resolve to the microsecond.
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("coyote-mesh-{tag}-{nanos}-{seq}"));
+        let pid = std::process::id();
+        let path = env::temp_dir().join(format!("coyote-mesh-{tag}-{nanos}-{pid}-{seq}"));
         fs::create_dir_all(&path).unwrap();
         // The temp root is handed out resolved, since what the code under test hands
         // back is resolved too: macOS reaches /var through a link and Windows may name
@@ -551,6 +554,67 @@ const PEER_FILING_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the asker re-requests the answerer's path while waiting to file it.
 #[cfg(unix)]
 const PATH_REQUEST_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a wait on a node reaching a peer gets in all: the filing, then a
+/// background card fetch that can run a full request timeout, a sized link retry and
+/// a wait for a fetch permit.
+#[cfg(unix)]
+const REACHABLE_TIMEOUT: Duration = PEER_FILING_TIMEOUT
+    .saturating_add(crate::mesh::request::DEFAULT_REQUEST_TIMEOUT)
+    .saturating_add(crate::mesh::request::DEFAULT_LINK_TIMEOUT.saturating_mul(2));
+
+/// The polls of a wait on a node reaching `peer`, which ends once the peer is
+/// linkable with no background card fetch to it on two polls in a row, so a fetch
+/// spawned just after the announce that filed the row is seen first. Not linkable
+/// within `PEER_FILING_TIMEOUT`, or not settled within `REACHABLE_TIMEOUT`, fails
+/// the test naming the part that did not settle.
+#[cfg(unix)]
+struct ReachableWait<'a> {
+    peer: &'a str,
+    started: tokio::time::Instant,
+    ever_linkable: bool,
+    clear_polls: u8,
+}
+
+#[cfg(unix)]
+impl<'a> ReachableWait<'a> {
+    fn new(peer: &'a str) -> Self {
+        Self {
+            peer,
+            started: tokio::time::Instant::now(),
+            ever_linkable: false,
+            clear_polls: 0,
+        }
+    }
+
+    /// Notes one poll; whether the wait is over.
+    fn settled(&mut self, linkable: bool, fetching: bool) -> bool {
+        self.ever_linkable |= linkable;
+        self.clear_polls = if linkable && !fetching {
+            self.clear_polls + 1
+        } else {
+            0
+        };
+        if self.clear_polls >= 2 {
+            return true;
+        }
+        let waited = self.started.elapsed();
+        let peer = self.peer;
+        assert!(
+            self.ever_linkable || waited < PEER_FILING_TIMEOUT,
+            "timed out waiting for {peer} to be filed with a path and its last link not failed"
+        );
+        assert!(
+            waited < REACHABLE_TIMEOUT,
+            "{peer} was filed, but {} within {REACHABLE_TIMEOUT:?}",
+            if linkable {
+                "a background card fetch to it did not drain"
+            } else {
+                "its link failed again and did not recover"
+            }
+        );
+        false
+    }
+}
 
 /// A `/status` round trip from the node in `asker` to the node in `answerer` over
 /// whatever relay joins them, each trusting the other's destination the way
@@ -582,6 +646,9 @@ pub(crate) async fn status_round_trip(
             SystemTime::now(),
         )
         .expect("the answerer trusts the asker");
+    // Either grant may have started a background card fetch, whose pending link the
+    // request below would otherwise be handed.
+    wait_for_peer(&asking, &answering.current_destination_hash()).await;
     let desc = asking
         .resolve_destination(&answering.current_destination_hash())
         .await
@@ -592,9 +659,12 @@ pub(crate) async fn status_round_trip(
         .unwrap_or_else(|err| panic!("the status request failed: {err:?}"))
 }
 
-/// Waits for `runtime` to file `destination`. An announce the relay heard before this
-/// node joined is not replayed on its own; the relay answers a path request with the
-/// announce it cached, so one goes out every `PATH_REQUEST_INTERVAL`.
+/// Waits for `runtime` to file `destination` with a path to it and its last link not
+/// failed, while `fetch_running` sees no spawned card fetch to it and no queued grant
+/// on the node. An announce the relay heard before this node joined is not replayed
+/// on its own; the relay answers a path request with the announce it cached, so one
+/// goes out every `PATH_REQUEST_INTERVAL`. A request made while a fetch runs is
+/// handed the fetch's pending link, so it would share that link's fate.
 #[cfg(unix)]
 pub(crate) async fn wait_for_peer(runtime: &MeshRuntime, destination: &str) {
     let peers = runtime.peers();
@@ -603,14 +673,16 @@ pub(crate) async fn wait_for_peer(runtime: &MeshRuntime, destination: &str) {
         .transport_handle()
         .await
         .expect("the node is running");
-    let deadline = tokio::time::Instant::now() + PEER_FILING_TIMEOUT;
+    let mut wait = ReachableWait::new(destination);
     let mut next_request = tokio::time::Instant::now();
-    while peers.get(destination).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {destination} to be filed"
-        );
-        if tokio::time::Instant::now() >= next_request {
+    loop {
+        let linkable = peers.get(destination).is_some()
+            && transport.has_path(&hash).await
+            && !runtime.link_failed(destination);
+        if wait.settled(linkable, runtime.card_cadence().fetch_running(destination)) {
+            return;
+        }
+        if !linkable && tokio::time::Instant::now() >= next_request {
             transport.request_path(&hash, None, None).await;
             next_request = tokio::time::Instant::now() + PATH_REQUEST_INTERVAL;
         }
@@ -669,6 +741,14 @@ pub(crate) async fn pair_where_b_has_not_heard_a(
         );
         relay.transport.request_path(&hash_b, None, None).await;
     }
+    // B's first contact is answered from the relay's path to A, which B cannot see.
+    // The relay learnt that path when B first filed A; asking for it here could teach
+    // the restarted B about A and void the checks below.
+    let hash_a = AddressHash::new_from_hex_string(&to_a).unwrap();
+    assert!(
+        relay.transport.has_path(&hash_a).await,
+        "the relay holds no path to A ({to_a})"
+    );
 
     assert!(b.runtime.peers().get(&to_a).is_none(), "B has no row for A");
     assert!(
@@ -678,10 +758,65 @@ pub(crate) async fn pair_where_b_has_not_heard_a(
     (relay, a, b)
 }
 
+/// Awaits `call`, a command on `runtime` that asks the mesh for the unheard
+/// `destination` and then links to it, while polling the peer table every `POLL`.
+/// Asserts the answer was filed within the bound of a command that only asks, the
+/// whole call ended within the ask plus a first contact's link and its one retry
+/// over `link_timeout`, and the row is still filed after it.
+#[cfg(unix)]
+pub(crate) async fn asks_then_links<T>(
+    runtime: &MeshRuntime,
+    destination: &str,
+    link_timeout: Duration,
+    what: &str,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    let started = tokio::time::Instant::now();
+    tokio::pin!(call);
+    let mut filed = None;
+    let out = loop {
+        tokio::select! {
+            out = &mut call => break out,
+            () = sleep(POLL), if filed.is_none() => {
+                if runtime.peers().get(destination).is_some() {
+                    filed = Some(started.elapsed());
+                }
+            }
+        }
+    };
+    let took = started.elapsed();
+    let filed_at_the_end = runtime.peers().get(destination).is_some();
+    // A row filed after the last poll counts as filed when the call ended.
+    let filed = filed.or(filed_at_the_end.then_some(took));
+    let ask_bound = super::PATH_REQUEST_TIMEOUT + Duration::from_secs(3);
+    assert!(
+        filed.is_some_and(|filed| filed < ask_bound),
+        "{what}: B filed A within {ask_bound:?} of asking: {filed:?}"
+    );
+    let whole = ask_then_link_bound(link_timeout);
+    assert!(took < whole, "{what}: {took:?}, bound {whole:?}");
+    assert!(filed_at_the_end, "{what}: B filed A from the path response");
+    out
+}
+
+/// The longest a command that asks for an unheard session and then links to it
+/// should take: the path request, the second an answer gets to be filed
+/// (`PATH_RESPONSE_FILING_GRACE` in message.rs, private there), the link, one
+/// first-contact retry at its cap, and a request round trip on a slow runner.
+#[cfg(unix)]
+fn ask_then_link_bound(link_timeout: Duration) -> Duration {
+    let filing_grace = Duration::from_secs(1);
+    // A first hop as slow as twice the link timeout sizes the retry at its cap.
+    let retry = super::routes::retry_link_timeout(Some(link_timeout * 2), 1, link_timeout);
+    let round_trip = Duration::from_secs(3);
+    super::PATH_REQUEST_TIMEOUT + filing_grace + link_timeout + retry + round_trip
+}
+
 /// A runtime that has filed and trusts a `PeerStub` whose trust list names nobody, so
 /// a link to the stub comes up and every request on it draws the silence a Coyote
 /// gives an identity it does not know. The slot holds the runtime, as a trust grant
-/// needs a live node.
+/// needs a live node. Returns once the node can link to the stub, so whatever the
+/// grant started has settled before a test's first request.
 #[cfg(unix)]
 pub(crate) async fn beside_a_stub_that_does_not_know_it(
     tag: &str,
@@ -703,6 +838,7 @@ pub(crate) async fn beside_a_stub_that_does_not_know_it(
             SystemTime::now(),
         )
         .expect("the node trusts the stub");
+    stub.wait_until_reachable(&started.runtime).await;
     (stub, started, slot)
 }
 
@@ -1239,6 +1375,9 @@ pub(crate) struct PeerStub {
 
 #[cfg(unix)]
 impl PeerStub {
+    /// How often a wait on the node announces this stub again.
+    const REANNOUNCE: Duration = Duration::from_secs(1);
+
     pub(crate) async fn listen(tag: &str, client_mtu: usize) -> Self {
         let identity = TransportIdentity::new_from_rand(OsRng);
         let recorder = Arc::new(MessageRecorder::default());
@@ -1336,9 +1475,8 @@ impl PeerStub {
     /// never hears a second; the cadence stays far below the announce burst rate that
     /// trips ingress control.
     pub(crate) async fn wait_to_be_filed(&self, peers: &PeerTable, to: &str) {
-        const REANNOUNCE: Duration = Duration::from_secs(1);
         let deadline = tokio::time::Instant::now() + INTEROP_TIMEOUT;
-        let mut next_announce = tokio::time::Instant::now() + REANNOUNCE;
+        let mut next_announce = tokio::time::Instant::now() + Self::REANNOUNCE;
         while peers.get(to).is_none() {
             let now = tokio::time::Instant::now();
             assert!(
@@ -1348,7 +1486,35 @@ impl PeerStub {
             if now >= next_announce {
                 let app_data = self.last_announce.lock().clone();
                 self.listener.announce(app_data.as_deref()).await;
-                next_announce = now + REANNOUNCE;
+                next_announce = now + Self::REANNOUNCE;
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    /// Waits until `runtime` holds this stub filed, with a path and its last link not
+    /// failed, while `fetch_running` sees no spawned card fetch to it and no queued
+    /// grant on the node. Call it after the node trusts the stub, since a trust grant
+    /// can start that fetch, and a request made while it runs is handed the fetch's
+    /// pending link and shares its fate. A stub not yet filed, without a path or whose
+    /// link failed is announced again every `REANNOUNCE`, which files it, lifts the
+    /// mark and lets the node ask for its card once more.
+    pub(crate) async fn wait_until_reachable(&self, runtime: &MeshRuntime) {
+        let to = self.destination_hex();
+        let mut wait = ReachableWait::new(&to);
+        let mut next_announce = tokio::time::Instant::now() + Self::REANNOUNCE;
+        loop {
+            let linkable = runtime.peers().get(&to).is_some()
+                && runtime.path_known(&to).await
+                && !runtime.link_failed(&to);
+            if wait.settled(linkable, runtime.card_cadence().fetch_running(&to)) {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if !linkable && now >= next_announce {
+                let app_data = self.last_announce.lock().clone();
+                self.listener.announce(app_data.as_deref()).await;
+                next_announce = now + Self::REANNOUNCE;
             }
             sleep(POLL).await;
         }

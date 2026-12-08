@@ -41,7 +41,7 @@ use log::debug;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
 pub const MESH_FUNCTION_PREFIX: &str = "mesh__";
@@ -132,8 +132,10 @@ pub fn mesh_function_declarations() -> Vec<FunctionDeclaration> {
                  `user`, `session`, display name, trust standing (`trusted`, `known`, `untrusted`, `blocked (session)`, \
                  `blocked (user)`), protocol compatibility \
                  (`compatible`, or `incompatible` with a `compatibility_note`), when each was last seen and \
-                 whether it is `reachable` right now (`false` when no path to it is known, its last link \
-                 failed, it said it was leaving the mesh, or it is a session of yours that has ended). A row \
+                 whether it is `reachable` right now, meaning a route to it is known, not that it is live \
+                 (`false` when no path to it is known, its last link \
+                 failed, it said it was leaving the mesh, or it is a session of yours that has ended; a path \
+                 the local rnsd already holds is asked for first, up to 2 s in all). A row \
                  with `left_secs_ago` is a session that said it was leaving the mesh that many seconds \
                  ago and has not announced since. A row whose `user` is `you` is one of your own sessions \
                  on this computer, its `session` the name it runs under; with `session_gone: true` that \
@@ -568,6 +570,18 @@ fn with_prose_hints(mut value: Value, prefix: CommandPrefix) -> Value {
     value
 }
 
+/// `handle_mesh_tool` for `mesh__peers` from a top-level REPL context on `app`, so the
+/// mesh module's interop tests can call the tool as the model does without naming the
+/// request context.
+#[cfg(all(test, unix))]
+pub(crate) async fn peers_tool_for_app(
+    app: &std::sync::Arc<crate::config::AppState>,
+    args: &Value,
+) -> Result<Value> {
+    let mut ctx = RequestContext::new(std::sync::Arc::clone(app), crate::config::WorkingMode::Repl);
+    handle_mesh_tool(&mut ctx, "mesh__peers", args).await
+}
+
 #[cfg(test)]
 mod peer_text_prefix_tests {
     use super::*;
@@ -707,8 +721,13 @@ fn collect_timeout(args: &Value) -> Result<Duration> {
 /// destination. Every miss it rules out unasked is the same immediate `not_trusted`
 /// envelope, so a caller learns nothing about which; only its naming fields differ, in
 /// your own words, as `mesh__peers` already shows them. This session's own hash is an
-/// immediate `own_session` envelope, with or without a row for it.
-async fn trusted_peer(runtime: &MeshRuntime, peer: &str) -> Result<(String, PeerRecord), Value> {
+/// immediate `own_session` envelope, with or without a row for it. The flag returned
+/// with the row says this call sent the path request that filed it, so the link that
+/// follows is a first contact.
+async fn trusted_peer(
+    runtime: &MeshRuntime,
+    peer: &str,
+) -> Result<(String, PeerRecord, bool), Value> {
     let refusal = |err: SendError| {
         let identity =
             canonical_hash(peer).and_then(|destination| runtime.identity_at(&destination));
@@ -732,13 +751,20 @@ async fn trusted_destination(
     runtime: &MeshRuntime,
     peer: &str,
 ) -> Result<(PeerRecord, Route), Value> {
-    let (destination, record) = trusted_peer(runtime, peer).await?;
-    Ok((record, resolved_destination(runtime, &destination).await?))
+    let (destination, record, first_contact) = trusted_peer(runtime, peer).await?;
+    Ok((
+        record,
+        resolved_destination(runtime, &destination, first_contact).await?,
+    ))
 }
 
-async fn resolved_destination(runtime: &MeshRuntime, destination: &str) -> Result<Route, Value> {
+async fn resolved_destination(
+    runtime: &MeshRuntime,
+    destination: &str,
+    first_contact: bool,
+) -> Result<Route, Value> {
     match runtime.resolve_route(destination).await {
-        Some(route) => Ok(route),
+        Some(route) => Ok(route.first_contact(first_contact)),
         None => Err(unreachable_live(runtime, destination)),
     }
 }
@@ -946,7 +972,11 @@ fn named_send_error(err: &SendError, naming: &Naming, identity: Option<&str>) ->
 /// in each. The two advertised names never get a bare key of their own and read
 /// `advertised session:` and `advertised user:` inside the block: `session` and `user`
 /// on a row are always your own words.
-fn card_value(card: &StatusCard, destination: &str) -> Value {
+///
+/// The card carries two instants as Unix seconds, when its state began and when it was
+/// served; they reach the model as ages against `now_unix`, as `state.since_secs_ago` and
+/// `served_secs_ago`, and a peer whose clock runs ahead reads 0 rather than wrapping.
+fn card_value(card: &StatusCard, destination: &str, now_unix: u64) -> Value {
     let state_name = state_label(card.state.code).unwrap_or("unknown");
     let mut lines = Vec::new();
     if let Some(session) = &card.session {
@@ -975,12 +1005,13 @@ fn card_value(card: &StatusCard, destination: &str) -> Value {
     } else {
         Value::String(wrap_short(short(destination), &lines.join("\n")))
     };
+    let ago = |at: u64| now_unix.saturating_sub(at);
     json!({
         "display_name": card.display_name,
         "state": {
             "code": card.state.code,
             "name": state_name,
-            "since_secs": card.state.since_secs,
+            "since_secs_ago": card.state.since_secs.map(ago),
         },
         "todo": card.todo.as_ref().map(|todo| json!({
             "done": todo.done,
@@ -988,7 +1019,7 @@ fn card_value(card: &StatusCard, destination: &str) -> Value {
         })),
         "caps": card.caps,
         "age_secs": card.snapshot_age_secs,
-        "served_at_secs": card.served_at_secs,
+        "served_secs_ago": ago(card.served_at_secs),
         "text": text,
     })
 }
@@ -998,7 +1029,6 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
         .get("with_status")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let now = SystemTime::now();
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
 
@@ -1007,6 +1037,8 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
     let trust = runtime.trust();
     let sessions = runtime.registered_sessions();
     let naming = Naming::of_runtime(runtime);
+    runtime.refresh_listed_paths(&records, &sessions).await;
+    let now = SystemTime::now();
     for (index, peer) in records.iter().enumerate() {
         let grant = trust.authorize(&peer.identity_hash, &peer.destination_hash);
         let standing = trust.identity_standing(&peer.identity_hash);
@@ -1076,6 +1108,7 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
             link_timeout: STATUS_REQUEST_TIMEOUT,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         let permits = runtime.card_cadence().status_permits();
         let cards: Vec<_> = stream::iter(status_lookups)
@@ -1093,7 +1126,11 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
         for (index, outcome) in cards {
             match outcome {
                 Ok(card) => {
-                    peers[index]["status"] = card_value(&card, &records[index].destination_hash);
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs());
+                    peers[index]["status"] =
+                        card_value(&card, &records[index].destination_hash, now_unix);
                     // The link that served the card lifted any failed-link mark.
                     peers[index]["reachable"] = json!(true);
                 }
@@ -1145,24 +1182,29 @@ async fn handle_send(slot: &MeshSlot, runtime: &MeshRuntime, args: &Value) -> Re
     // A first contact is asked for before the send, as the send would ask, so the
     // session's user is known and the correlation is open before anything goes out: a
     // reply over a fast link that beats the acknowledgement then still lands as a reply.
+    let mut first_contact = false;
     if runtime.identity_at(&destination).is_none()
         && AskPolicy::ModelCalled
             .ask_refusal(&runtime.trust(), &destination)
             .is_none()
-        && let Err(miss) = runtime.peer_asking_if_unheard(&destination).await
     {
-        return Ok(named_send_error(
-            &SendError::Unheard { destination, miss },
-            &naming,
-            None,
-        ));
+        match runtime.peer_asking_if_unheard(&destination).await {
+            Ok((_, asked)) => first_contact = asked,
+            Err(miss) => {
+                return Ok(named_send_error(
+                    &SendError::Unheard { destination, miss },
+                    &naming,
+                    None,
+                ));
+            }
+        }
     }
     let known = runtime.identity_at(&destination);
     let thread = sent_thread(&out);
     let (sent, identity) = slot
         .send_tracked(
             runtime,
-            Background,
+            Background { first_contact },
             TrackedSend {
                 open: known.as_deref().map(|identity| TrackedOpen::Message {
                     destination: &destination,
@@ -1270,7 +1312,7 @@ async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -
         Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
     };
-    let (destination, peer) = match trusted_peer(runtime, to).await {
+    let (destination, peer, first_contact) = match trusted_peer(runtime, to).await {
         Ok(trusted) => trusted,
         Err(refusal) => return Ok(refusal),
     };
@@ -1282,7 +1324,7 @@ async fn handle_ask(ctx: &RequestContext, runtime: &MeshRuntime, args: &Value) -
     let (sent, ()) = slot
         .send_tracked(
             runtime,
-            Background,
+            Background { first_contact },
             TrackedSend {
                 open: Some(TrackedOpen::Required(CorrelationOpen {
                     kind: CorrelationKind::Ask,
@@ -1795,7 +1837,7 @@ async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
     if canonical_hash(peer).is_none() {
         return Ok(not_a_session_hash("peer", peer, "Nothing was fetched."));
     }
-    let (destination, record) = match trusted_peer(runtime, peer).await {
+    let (destination, record, first_contact) = match trusted_peer(runtime, peer).await {
         Ok(trusted) => trusted,
         Err(refusal) => return Ok(refusal),
     };
@@ -1813,7 +1855,7 @@ async fn handle_fetch(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
         naming.name(&mut result, identity.as_deref(), &destination);
         return Ok(result);
     }
-    let route = match resolved_destination(runtime, &destination).await {
+    let route = match resolved_destination(runtime, &destination, first_contact).await {
         Ok(route) => route,
         Err(refusal) => return Ok(refusal),
     };
@@ -2808,8 +2850,13 @@ mod naming_tests {
 mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, WorkingMode, mesh_tools_available};
-    use crate::function::{ToolCall, ToolResult, drain_live_notifications, merge_system_channel};
-    use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_IDLE, STATE_WORKING};
+    use crate::function::{
+        ToolCall, ToolResult, drain_live_notification_values, drain_live_notifications,
+        merge_system_channel,
+    };
+    use crate::mesh::card::{
+        CardRepo, CardState, CardTodo, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING,
+    };
     use crate::mesh::decline::PeerDecline;
     use crate::mesh::hex_lower;
     use crate::mesh::message::{
@@ -3006,7 +3053,7 @@ mod tests {
                     .record_envoy_escalated(peer_message(PeerKind::Ask, "q1", None), "q1");
 
                 merge_slot_notes(&ctx);
-                let notes = drain_live_notifications(&ctx);
+                let notes = drain_live_notification_values(&ctx);
 
                 assert_eq!(notes.len(), 1, "{notes:?}");
                 assert_eq!(
@@ -3050,12 +3097,12 @@ mod tests {
 
     fn last_result_after_a_tool_batch(ctx: &RequestContext) -> ToolResult {
         merge_slot_notes(ctx);
-        let notes = drain_live_notifications(ctx);
+        let notes = drain_live_notification_values(ctx);
         let mut last = ToolResult::new(
             ToolCall::new("fs_ls".into(), json!({}), Some("call-1".into())),
             json!({"status": "ok"}),
         );
-        merge_system_channel(&mut last, vec![], notes);
+        merge_system_channel(&mut last, vec![], notes, true);
         last
     }
 
@@ -3749,13 +3796,13 @@ mod tests {
             snapshot_age_secs: None,
             served_at_secs: 1,
         };
-        let bare = card_value(&card, &destination);
+        let bare = card_value(&card, &destination, 1);
         assert_eq!(bare["text"], Value::Null, "{bare}");
         assert_eq!(bare["caps"], json!([]));
 
         card.about = Some("reviews Rust".into());
         card.caps = vec!["review".into(), "rust".into()];
-        let full = card_value(&card, &destination);
+        let full = card_value(&card, &destination, 1);
         assert_eq!(full["text"], wrap_short("abababab", "about: reviews Rust"));
         assert_eq!(full["caps"], json!(["review", "rust"]));
     }
@@ -3793,7 +3840,7 @@ mod tests {
             snapshot_age_secs: Some(2),
             served_at_secs: 1,
         };
-        let value = card_value(&card, &destination);
+        let value = card_value(&card, &destination, 10);
         let text = value["text"]
             .as_str()
             .expect("the free text is one fenced block");
@@ -3837,7 +3884,7 @@ mod tests {
             about: None,
             ..card
         };
-        let value = card_value(&sparse, &destination);
+        let value = card_value(&sparse, &destination, 10);
         assert_eq!(value["text"], wrap_short(d8, "repo: widgets"), "{value}");
         assert_eq!(value["todo"], json!({"done": 0, "total": 0}), "{value}");
 
@@ -3845,7 +3892,7 @@ mod tests {
             repo: None,
             ..sparse
         };
-        assert_eq!(card_value(&empty, &destination)["text"], Value::Null);
+        assert_eq!(card_value(&empty, &destination, 10)["text"], Value::Null);
     }
 
     #[test]
@@ -3874,9 +3921,8 @@ mod tests {
             snapshot_age_secs: None,
             served_at_secs: 1,
         };
-        let value = card_value(&card, &hex_lower(&[0xab; 16]));
+        let value = card_value(&card, &hex_lower(&[0xab; 16]), 10);
         assert_eq!(value["state"]["code"].as_u64(), Some(1 << 40));
-        assert_eq!(value["state"]["since_secs"].as_u64(), Some(3));
         assert_eq!(value["state"]["name"], "unknown");
         assert_eq!(value["todo"]["done"].as_u64(), Some(u64::from(u32::MAX)));
         assert_eq!(value["todo"]["total"].as_u64(), Some(u64::from(u32::MAX)));
@@ -3892,9 +3938,57 @@ mod tests {
             ..card
         };
         assert_eq!(
-            card_value(&max, &hex_lower(&[0xab; 16]))["state"]["code"].as_u64(),
+            card_value(&max, &hex_lower(&[0xab; 16]), 10)["state"]["code"].as_u64(),
             Some(u64::MAX)
         );
+    }
+
+    /// The card's two instants are Unix seconds on the wire; the model reads them as ages
+    /// beside `last_seen_secs_ago`, never as the raw timestamp, and a peer whose clock
+    /// runs ahead of this one reads 0 rather than wrapping.
+    #[test]
+    fn card_value_reads_the_cards_instants_as_ages() {
+        let now = 1_796_624_211;
+        let card = StatusCard {
+            display_name: None,
+            session: None,
+            person_name: None,
+            objective: None,
+            state: CardState {
+                code: STATE_IDLE,
+                since_secs: Some(now - 420),
+            },
+            repo: None,
+            todo: None,
+            about: None,
+            caps: Vec::new(),
+            snapshot_age_secs: Some(12),
+            served_at_secs: now - 3,
+        };
+        let value = card_value(&card, &hex_lower(&[0xab; 16]), now);
+        assert_eq!(value["state"]["since_secs_ago"], 420, "{value}");
+        assert_eq!(value["served_secs_ago"], 3, "{value}");
+        assert_eq!(value["age_secs"], 12, "{value}");
+        for raw in ["since_secs", "served_at_secs"] {
+            assert!(
+                value.get(raw).is_none() && value["state"].get(raw).is_none(),
+                "{raw} is not passed through raw: {value}"
+            );
+        }
+
+        let ahead = card_value(&card, &hex_lower(&[0xab; 16]), now - 1_000);
+        assert_eq!(ahead["state"]["since_secs_ago"], 0, "{ahead}");
+        assert_eq!(ahead["served_secs_ago"], 0, "{ahead}");
+
+        let unstarted = StatusCard {
+            state: CardState {
+                code: STATE_UNKNOWN,
+                since_secs: None,
+            },
+            ..card
+        };
+        let value = card_value(&unstarted, &hex_lower(&[0xab; 16]), now);
+        assert_eq!(value["state"]["since_secs_ago"], Value::Null, "{value}");
     }
 
     #[test]
@@ -3916,7 +4010,7 @@ mod tests {
                 snapshot_age_secs: None,
                 served_at_secs: 1,
             };
-            let value = card_value(&card, &hex_lower(&[0xab; 16]));
+            let value = card_value(&card, &hex_lower(&[0xab; 16]), 1);
             assert_eq!(value["state"]["name"], name, "code {code}: {value}");
         }
     }
@@ -6501,7 +6595,7 @@ mod tests {
             .deliver_peer(peer_message(PeerKind::Bulletin, "b1", None));
 
         merge_slot_notes(&ctx);
-        let notes = drain_live_notifications(&ctx);
+        let notes = drain_live_notification_values(&ctx);
 
         let events: Vec<&str> = notes
             .iter()
@@ -6533,7 +6627,7 @@ mod tests {
         );
         let left = ctx.app.mesh.take_model_notes();
         assert_eq!(left.len(), 1, "the note waits in the slot");
-        assert_eq!(left[0].event, "peer_message");
+        assert_eq!(left[0].event(), "peer_message");
 
         ctx.declared_function_names
             .insert(format!("{MESH_FUNCTION_PREFIX}check_inbox"));
@@ -6760,7 +6854,7 @@ mod tests {
                     "first_seen": "2024-01-01T00:00:00Z",
                     "hops": 1,
                     "reachable": true,
-                    "status": card_value(card, destination),
+                    "status": card_value(card, destination, 1_700_000_500),
                 })
             })
             .collect();
@@ -7763,6 +7857,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             TrustedStub {
                 _guard: guard,
                 started,
@@ -7985,6 +8080,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             let asked_at = std::time::Instant::now();
             let result = tokio::time::timeout(
@@ -8075,6 +8171,7 @@ mod tests {
                 link_timeout: Duration::from_secs(5),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             };
             assert_eq!(
                 runtime.requests_made(),
@@ -8270,7 +8367,12 @@ mod tests {
                     objective: Some(self.forged_end.clone()),
                     state: CardState {
                         code: STATE_WORKING,
-                        since_secs: Some(7),
+                        since_secs: Some(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map_or(0, |elapsed| elapsed.as_secs())
+                                .saturating_sub(7),
+                        ),
                     },
                     repo: Some(CardRepo {
                         name: "widgets".into(),
@@ -8369,7 +8471,13 @@ mod tests {
             assert_eq!(status["display_name"], forged_begin, "{row}");
             assert_eq!(status["caps"], json!(["review", cut_end, "rust"]), "{row}");
             assert_eq!(status["state"]["name"], "working", "{row}");
-            assert_eq!(status["state"]["since_secs"], 7, "{row}");
+            let since_ago = status["state"]["since_secs_ago"]
+                .as_u64()
+                .unwrap_or_default();
+            assert!(
+                (7..60).contains(&since_ago),
+                "the state's start reads as an age: {row}"
+            );
             assert_eq!(status["todo"]["done"], 1, "{row}");
             assert_eq!(status["todo"]["total"], 3, "{row}");
 
@@ -8478,6 +8586,198 @@ mod tests {
                 "{warned}"
             );
             assert_eq!(warned["trust"], "untrusted", "{warned}");
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// `mesh__peers` asks rnsd for the path it holds to a filed peer this node has lost
+        /// before it builds the rows, so the row reads reachable, and the peer's last
+        /// sighting stays where it was.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_restores_a_path_rnsd_holds_before_building_rows() {
+            use crate::mesh::message::held_path_fake::FakeSource;
+            use crate::mesh::test_support::derived_sighting;
+            use rns_transport::hash::AddressHash;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-held-path");
+            let started = started_runtime("mesh-tool-peers-held-path").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let sighting = derived_sighting("mesh-tool-peers-held-path-peer", None);
+            let destination = sighting.destination_hash.clone();
+            let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+            started.runtime.peers().observe(sighting, SystemTime::now());
+            let last_seen = started.runtime.peers().get(&destination).unwrap().last_seen;
+            let source = std::sync::Arc::new(FakeSource {
+                held: std::collections::HashSet::from([hash]),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(source.clone());
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+
+            let rows = result["peers"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row["destination"] == destination.as_str())
+                .unwrap_or_else(|| panic!("{destination} missing from {result}"));
+            assert_eq!(row["reachable"], true, "{row}");
+            assert_eq!(*source.requested.lock(), [hash]);
+            assert_eq!(
+                started.runtime.peers().get(&destination).unwrap().last_seen,
+                last_seen
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// `mesh__peers` asks rnsd only for a listed peer that has not left and whose last
+        /// link did not fail; a failed peer whose path is held here again stays
+        /// `reachable: false` and keeps its failed link, and a left peer stays unreachable,
+        /// though rnsd holds both their paths.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_never_asks_for_a_failed_or_left_peer() {
+            use crate::mesh::message::held_path_fake::FakeSource;
+            use crate::mesh::test_support::{FarewellTime, derived_sighting};
+            use rns_transport::hash::AddressHash;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-held-skip");
+            let started = started_runtime("mesh-tool-peers-held-skip").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            let file = |aspect: &str| {
+                let sighting = derived_sighting(&format!("mesh-tool-held-skip-{aspect}"), None);
+                let destination = sighting.destination_hash.clone();
+                started.runtime.peers().observe(sighting, now);
+                let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+                (destination, hash)
+            };
+            let (live, live_hash) = file("live");
+            let (failed, failed_hash) = file("failed");
+            let (left, left_hash) = file("left");
+            started.runtime.peers().mark_link_failed(&failed);
+            started
+                .runtime
+                .peers()
+                .mark_left(&left, FarewellTime::Stamped(now + Duration::from_millis(1)));
+            let source = std::sync::Arc::new(FakeSource {
+                held: std::collections::HashSet::from([live_hash, failed_hash, left_hash]),
+                // The failed peer's path came back by other means: still no route.
+                local: parking_lot::Mutex::new(std::collections::HashSet::from([failed_hash])),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(source.clone());
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+
+            let row = |destination: &str| {
+                result["peers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["destination"] == destination)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{destination} missing from {result}"))
+            };
+            assert_eq!(row(&live)["reachable"], true, "{result}");
+            assert_eq!(row(&failed)["reachable"], false, "{result}");
+            assert_eq!(row(&left)["reachable"], false, "{result}");
+            assert!(row(&failed)["reachable"].is_boolean());
+            assert_eq!(*source.requested.lock(), [live_hash]);
+            assert!(
+                started.runtime.link_failed(&failed),
+                "a restored path must not clear link_failed"
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// A listing whose every peer already has a path here reads nothing from rnsd; a
+        /// peer rnsd holds no path to is asked of rnsd once, and a second listing inside the
+        /// refresh gap reads rnsd's table no more and still reports it `reachable: false`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_reads_rnsd_only_for_missing_paths_and_once_per_gap() {
+            use crate::mesh::message::held_path_fake::FakeSource;
+            use crate::mesh::test_support::derived_sighting;
+            use rns_transport::hash::AddressHash;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-held-gap");
+            let started = started_runtime("mesh-tool-peers-held-gap").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let file = |aspect: &str| {
+                let sighting = derived_sighting(&format!("mesh-tool-held-gap-{aspect}"), None);
+                let destination = sighting.destination_hash.clone();
+                started.runtime.peers().observe(sighting, SystemTime::now());
+                let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+                (destination, hash)
+            };
+            let (routed, routed_hash) = file("routed");
+            let peers_tool = format!("{MESH_FUNCTION_PREFIX}peers");
+
+            let all_held = std::sync::Arc::new(FakeSource {
+                local: parking_lot::Mutex::new(std::collections::HashSet::from([routed_hash])),
+                held: std::collections::HashSet::from([routed_hash]),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(all_held.clone());
+            let result = handle_mesh_tool(&mut ctx, &peers_tool, &json!({}))
+                .await
+                .unwrap();
+            assert_eq!(*all_held.reads.lock(), 0, "{result}");
+            assert!(all_held.requested.lock().is_empty());
+            let routed_row = result["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["destination"] == routed.as_str())
+                .cloned()
+                .unwrap();
+            assert_eq!(routed_row["reachable"], true);
+
+            let (lost, _) = file("lost");
+            let unheld = std::sync::Arc::new(FakeSource {
+                local: parking_lot::Mutex::new(std::collections::HashSet::from([routed_hash])),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            started.runtime.set_held_path_source(unheld.clone());
+            for listing in 0..2 {
+                let result = handle_mesh_tool(&mut ctx, &peers_tool, &json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(*unheld.reads.lock(), 1, "listing {listing}: {result}");
+                assert!(unheld.requested.lock().is_empty(), "rnsd holds no path");
+                let lost_row = result["peers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["destination"] == lost.as_str())
+                    .cloned()
+                    .unwrap();
+                assert_eq!(lost_row["reachable"], false, "listing {listing}");
+            }
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             started.relay_handle.abort();
@@ -9147,6 +9447,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             ctx.app.mesh.remember_sent_thread("t-1");
             let asked = handle_mesh_tool(
@@ -9312,6 +9613,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             let sent = handle_mesh_tool(
                 &mut ctx,
@@ -9500,6 +9802,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
 
             let sent = handle_mesh_tool(
                 &mut ctx,
@@ -9742,6 +10045,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             ctx.app
                 .mesh
                 .inbound_store()
@@ -10042,6 +10346,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             ctx.app
                 .mesh
                 .inbound_store()
@@ -10280,7 +10585,7 @@ mod tests {
                 let mut c_ctx = plain_ctx();
                 c_ctx.app.mesh.install(c.clone()).unwrap();
                 live.stub.trust_identity(&identity);
-                live.stub.wait_to_be_filed(&c.peers(), &live.to).await;
+                live.stub.wait_until_reachable(&c).await;
                 let ask = format!("{MESH_FUNCTION_PREFIX}ask");
 
                 let asked = handle_mesh_tool(
@@ -10386,7 +10691,7 @@ mod tests {
                 let mut c_ctx = plain_ctx();
                 c_ctx.app.mesh.install(c.clone()).unwrap();
                 live.stub.trust_identity(c.fingerprint());
-                live.stub.wait_to_be_filed(&c.peers(), &live.to).await;
+                live.stub.wait_until_reachable(&c).await;
 
                 let sent = handle_mesh_tool(
                     &mut c_ctx,
@@ -10459,7 +10764,7 @@ mod tests {
                 assert_eq!(resumed.current_instance_id(), instance_id);
                 let mut resumed_ctx = plain_ctx();
                 resumed_ctx.app.mesh.install(resumed.clone()).unwrap();
-                live.stub.wait_to_be_filed(&resumed.peers(), &live.to).await;
+                live.stub.wait_until_reachable(&resumed).await;
 
                 let follow_up = handle_mesh_tool(
                     &mut resumed_ctx,
@@ -11218,6 +11523,7 @@ mod tests {
                         SystemTime::now(),
                     )
                     .unwrap();
+                stub.wait_until_reachable(&runtime).await;
             }
             let cee_d8 = short(&cee.destination_hex()).to_string();
             let cee_i8 = short(&cee.identity_hex()).to_string();
@@ -11439,8 +11745,13 @@ mod tests {
                     .and_then(|(_, description)| description.clone())
                     .unwrap_or_else(|| panic!("no row for {value}: {rows:?}"))
             };
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             // Whole seconds, so the wire's f64 round-trips exactly.
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -11690,10 +12001,14 @@ mod tests {
             let who = format!("{} / {d8}", short(&live.stub.identity_hex()));
             let fetch = format!("{MESH_FUNCTION_PREFIX}fetch");
             let fetch_values = |ctx: &RequestContext| -> Vec<String> {
-                ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "")
-                    .into_iter()
-                    .map(|(value, _)| value)
-                    .collect()
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
             };
             let served = Arc::new(ClosableFetch {
                 closed: std::sync::atomic::AtomicBool::new(false),
@@ -11880,8 +12195,13 @@ mod tests {
             let who = format!("{} / {d8}", short(&live.stub.identity_hex()));
             let fetch = format!("{MESH_FUNCTION_PREFIX}fetch");
             let access = format!("{MESH_FUNCTION_PREFIX}request_access");
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             let values = |rows: Vec<(String, Option<String>)>| -> Vec<String> {
                 rows.into_iter().map(|(value, _)| value).collect()
             };
@@ -12000,8 +12320,13 @@ mod tests {
             let fetch = format!("{MESH_FUNCTION_PREFIX}fetch");
             let access = format!("{MESH_FUNCTION_PREFIX}request_access");
             let collect = format!("{MESH_FUNCTION_PREFIX}collect");
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                 rows.iter().map(|(value, _)| value.clone()).collect()
             };
@@ -12194,8 +12519,13 @@ mod tests {
             let access = format!("{MESH_FUNCTION_PREFIX}request_access");
             let collect = format!("{MESH_FUNCTION_PREFIX}collect");
             let check_inbox = format!("{MESH_FUNCTION_PREFIX}check_inbox");
-            let fetch_rows =
-                |ctx: &RequestContext| ctx.repl_complete(".mesh", &["files", "fetch", &to, ""], "");
+            let fetch_rows = |ctx: &RequestContext| {
+                crate::testing::completion_pairs(ctx.repl_complete(
+                    ".mesh",
+                    &["files", "fetch", &to, ""],
+                    "",
+                ))
+            };
             let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                 rows.iter().map(|(value, _)| value.clone()).collect()
             };
@@ -12812,8 +13142,10 @@ mod tests {
         mod first_contact_tests {
             use super::*;
             use crate::mesh::identity::current_identity;
-            use crate::mesh::message::unanswered_path_request;
-            use crate::mesh::test_support::{mesh_paths, pair_where_b_has_not_heard_a, wait_until};
+            use crate::mesh::message::{PEER_LINK_TIMEOUT, unanswered_path_request};
+            use crate::mesh::test_support::{
+                asks_then_links, mesh_paths, pair_where_b_has_not_heard_a, wait_until,
+            };
             use crate::mesh::trust::TRUST_FILE_VERSION;
             use crate::mesh::{AskRefusal, PATH_REQUEST_TIMEOUT};
             use crate::supervisor::mailbox::EnvelopePayload;
@@ -13511,25 +13843,39 @@ mod tests {
                     )
                     .unwrap();
 
-                let (sent, waited) = call(
-                    &mut ctx,
+                let (sent, _) = asks_then_links(
+                    &b.runtime,
+                    &to_a,
+                    PEER_LINK_TIMEOUT,
                     "send",
-                    &json!({"to": to_a, "message": "first contact"}),
+                    call(
+                        &mut ctx,
+                        "send",
+                        &json!({"to": to_a, "message": "first contact"}),
+                    ),
                 )
                 .await;
                 assert_eq!(sent["status"], "sent", "{sent}");
                 assert_eq!(sent["via"], "direct", "{sent}");
                 assert_eq!(sent["to"], to_a, "{sent}");
-                assert!(
-                    waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(5),
-                    "one path request, then the send: {waited:?}"
-                );
                 let row = b
                     .runtime
                     .peers()
                     .get(&to_a)
                     .expect("B filed A's row from the answer");
                 assert_eq!(row.identity_hash, identity_of_a);
+                let linked: Vec<_> = b
+                    .runtime
+                    .requests_made()
+                    .into_iter()
+                    .filter(|(path, _)| path == crate::mesh::request::MESSAGE_PATH)
+                    .map(|(_, options)| options)
+                    .collect();
+                assert_eq!(linked.len(), 1, "{linked:?}");
+                assert!(
+                    linked[0].first_contact,
+                    "the send's link is a first contact: {linked:?}"
+                );
                 let opened = ctx
                     .app
                     .mesh
@@ -13560,6 +13906,70 @@ mod tests {
                 assert!(ctx.app.mesh.stop().await.unwrap());
                 slot_a.stop().await.unwrap();
                 relay.stop().await;
+            }
+
+            /// `mesh__ask` and `mesh__fetch` to an unheard instance of a trusted identity
+            /// ask for it, and the request that follows carries the first contact.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial]
+            async fn ask_and_fetch_of_an_unheard_instance_link_as_a_first_contact() {
+                for (tool, path) in [
+                    ("ask", crate::mesh::request::MESSAGE_PATH),
+                    ("fetch", crate::mesh::request::FETCH_PATH),
+                ] {
+                    let tag = format!("mesh-tool-first-contact-{tool}");
+                    let _guard = TestConfigDirGuard::new(&tag);
+                    let (relay, a, b) = pair_where_b_has_not_heard_a(&tag).await;
+                    let to_a = a.runtime.current_destination_hash();
+                    let slot_a = Arc::new(MeshSlot::default());
+                    slot_a.install(a.runtime.clone()).unwrap();
+                    let mut ctx = plain_ctx();
+                    ctx.app.mesh.install(b.runtime.clone()).unwrap();
+                    let identity_of_a = current_identity(&mesh_paths(&a.tmp).identity_path)
+                        .unwrap()
+                        .address_hash()
+                        .to_hex_string();
+                    b.runtime
+                        .trust()
+                        .trust_identity(
+                            ctx.app.mesh.as_ref(),
+                            &identity_of_a,
+                            TrustOptions::default(),
+                            SystemTime::now(),
+                        )
+                        .unwrap();
+                    a.runtime
+                        .trust()
+                        .trust_destination(
+                            slot_a.as_ref(),
+                            &b.runtime.current_destination_hash(),
+                            TrustOptions::default(),
+                            SystemTime::now(),
+                        )
+                        .unwrap();
+
+                    let args = match tool {
+                        "ask" => json!({"to": to_a, "message": "first contact?"}),
+                        _ => json!({"peer": to_a, "path": "docs/a.md"}),
+                    };
+                    let (result, _) = call(&mut ctx, tool, &args).await;
+                    let linked: Vec<_> = b
+                        .runtime
+                        .requests_made()
+                        .into_iter()
+                        .filter(|(made, _)| made == path)
+                        .map(|(_, options)| options)
+                        .collect();
+                    assert_eq!(linked.len(), 1, "{tool}: {linked:?} {result}");
+                    assert!(
+                        linked[0].first_contact,
+                        "{tool}: the link is a first contact: {linked:?}"
+                    );
+
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    slot_a.stop().await.unwrap();
+                    relay.stop().await;
+                }
             }
 
             /// A grant for some other identity lets the unheard destination be asked for,
@@ -13675,18 +14085,20 @@ mod tests {
                 assert!(trust.may_be_asked_for(&to_a), "A's destination is trusted");
                 assert!(b.runtime.peers().get(&to_a).is_none(), "B has not heard A");
 
-                let (sent, waited) = call(
-                    &mut ctx,
+                let (sent, _) = asks_then_links(
+                    &b.runtime,
+                    &to_a,
+                    PEER_LINK_TIMEOUT,
                     "send",
-                    &json!({"to": to_a, "message": "first contact"}),
+                    call(
+                        &mut ctx,
+                        "send",
+                        &json!({"to": to_a, "message": "first contact"}),
+                    ),
                 )
                 .await;
                 assert_eq!(sent["status"], "sent", "{sent}");
                 assert_eq!(sent["to"], to_a, "{sent}");
-                assert!(
-                    waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(5),
-                    "{waited:?}"
-                );
                 assert!(b.runtime.peers().get(&to_a).is_some(), "B filed A's row");
                 wait_until("A's inbox to hold B's message", || {
                     slot_a.peer_inbox().len() > 0

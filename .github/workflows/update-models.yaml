@@ -36,6 +36,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Cache DuckDB Extensions
         id: duckdb-extensions
         uses: actions/cache@v4
@@ -69,7 +74,11 @@ jobs:
 
       - name: Test
         if: steps.diff.outputs.changed == 'true'
-        run: cargo test --all
+        run: cargo nextest run --all --profile ci -E 'not group(pty)'
+
+      - name: Test (pty suites)
+        if: steps.diff.outputs.changed == 'true'
+        run: cargo nextest run --all --profile ci-pty -E 'group(pty)' --no-tests=pass
 
       - name: Smoke test the refreshed catalog
         if: steps.diff.outputs.changed == 'true'

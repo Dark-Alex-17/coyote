@@ -1583,6 +1583,9 @@ pub(crate) mod network {
         /// Announces node B so node A has a path to it, waiting until A files B as a peer.
         /// B counts as heard in A's run already, so the announce starts no background
         /// card fetch that would take one of B's scripted replies.
+        /// After the announce the row alone is enough to link: A files it from a direct
+        /// loopback announce its transport has already taken B's path from. A trust grant
+        /// made later can still start a fetch; `test_support::wait_for_peer` waits one out.
         pub(crate) async fn introduce_b_to_a(&self) {
             let b_app_data = AnnounceAppData {
                 version: 1,
@@ -10483,9 +10486,9 @@ pub(crate) mod network {
 
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
-        assert_eq!(notes[0].id, format!("peer:{}", &b_instance[..8]));
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].event(), "peer_message");
+        assert_eq!(notes[0].id().unwrap(), format!("peer:{}", &b_instance[..8]));
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
 
         {
             let lines = idle.0.lock();
@@ -10559,10 +10562,10 @@ pub(crate) mod network {
         assert_eq!(only_peer(&envelopes).message_id, reply.id);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_reply");
-        assert_eq!(notes[0].id, ask.id);
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].id().unwrap(), ask.id);
         assert_eq!(
-            notes[0].next_action,
+            notes[0].next_action(),
             format!("mesh__collect --id {}", ask.id)
         );
         assert_eq!(
@@ -11362,6 +11365,7 @@ pub(crate) mod network {
             link_timeout: Duration::from_secs(MAX_TIMEOUT_SECS),
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         assert_eq!(
             pair.node_a.requests_made(),
@@ -13424,6 +13428,7 @@ pub(crate) mod network {
                 link_timeout: PEER_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
         )
         .await
@@ -13471,6 +13476,7 @@ pub(crate) mod network {
                     link_timeout: PEER_LINK_TIMEOUT,
                     path_requested: false,
                     foreground: false,
+                    first_contact: false,
                 },
             )
         };

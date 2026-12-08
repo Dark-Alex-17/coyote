@@ -1,0 +1,28 @@
+{
+  "note": "The scout's last reply waits 60 s so the scout is still running through the whole tape; if it finished first, the lead would ask again and get the fallback reply.",
+  "replies": [
+    {
+      "match": "release ready",
+      "tool_calls": [
+        {
+          "name": "agent__spawn",
+          "arguments": {"agent": "scout", "prompt": "Count the lines in src and name the largest file"}
+        },
+        {"name": "job__start", "arguments": {"tool": "slow_build", "arguments": {}}}
+      ]
+    },
+    {
+      "match": "Count the lines",
+      "tool_calls": [{"name": "count_lines", "arguments": {}}]
+    },
+    {
+      "match_tool": "total",
+      "delay_ms": 60000,
+      "text": "The largest file is `src/parse.rs`, at 19 lines."
+    },
+    {
+      "match_tool": "job_id",
+      "tool_calls": [{"name": "agent__wait", "arguments": {}}]
+    }
+  ]
+}

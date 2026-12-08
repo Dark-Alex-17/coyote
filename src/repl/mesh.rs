@@ -340,6 +340,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str, &str)] = &[
 ];
 
 pub(crate) const MESH_OFF: &str = "Mesh is off. Run `.mesh on` first.";
+pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
 const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; the key is replaced only while no session on this config dir is on the mesh, then `.mesh on` announces the new one.";
 const BROADCAST_NOTICE: &str = "This sends a bulletin to every session you trust that has a known path right now. Sessions you have not trusted receive nothing.";
 const MESSAGE_REFUSAL_TAIL: &str = "Nothing is sent to a session you do not trust.";
@@ -582,9 +583,7 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         .as_ref()
         .map(|session| session.name().to_string())
     else {
-        bail!(
-            "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first."
-        );
+        bail!(MESH_NEEDS_SESSION);
     };
     let cwd = env::current_dir()?;
     if preview {
@@ -727,11 +726,12 @@ async fn stop_node(ctx: &mut RequestContext) -> Result<()> {
 
 async fn peers(ctx: &RequestContext) -> Result<()> {
     let runtime = live(ctx)?;
-    let now = SystemTime::now();
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
     let sessions = runtime.registered_sessions();
     let namer = runtime.namer();
+    runtime.refresh_listed_paths(&records, &sessions).await;
+    let now = SystemTime::now();
     let mut facts = Vec::with_capacity(records.len());
     for peer in &records {
         let is_you = same_hash(&peer.identity_hash, runtime.fingerprint());
@@ -1188,13 +1188,13 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
         (Some(peer), _) => peer.identity_hash.clone(),
         (None, KnockLookup::Knocked(knock)) => knock.identity_hash.clone(),
         (None, _) => {
-            let Some(asked) =
+            let Some(contact) =
                 heard_or_asked(&runtime, &destination, INFO_REFUSAL_TAIL, abort_signal).await?
             else {
                 return Ok(());
             };
-            let identity = asked.identity_hash.clone();
-            peer = Some(asked);
+            let identity = contact.peer.identity_hash.clone();
+            peer = Some(contact.peer);
             identity
         }
     };
@@ -1294,13 +1294,13 @@ async fn peer_status(
                 .frame(" ended (its process on this computer is gone), so it cannot answer; .mesh people list shows your running sessions."),
         ));
     }
-    let Some(peer) =
+    let Some(Contact { peer, asked }) =
         peer_for_contact(&runtime, &destination, STATUS_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
     };
     let who = runtime.who_at(&destination).to_string();
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -1953,6 +1953,9 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
             }
         },
     };
+    // A reply to a swept session is asked for by the send but not retried as a first
+    // contact; only a verb that asked for the session first does that.
+    let first_contact = false;
     match answering {
         Answering::Peer(destination) => {
             out_path_text(&sending_notice(&who, &destination).render(live_prefix()));
@@ -1985,7 +1988,7 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 &runtime.part_limits(),
             )?;
             let outcome = runtime
-                .send_peer_lending_reference(destination, &out)
+                .send_peer_lending_reference(destination, &out, first_contact)
                 .await
                 .map_err(|err| quoted_send_failure(err, &who))?;
             out_path_text(
@@ -2015,7 +2018,7 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 .mesh
                 .send_tracked(
                     &runtime,
-                    ForegroundLending,
+                    ForegroundLending { first_contact },
                     TrackedSend {
                         open: Some(TrackedOpen::Message {
                             destination,
@@ -2689,7 +2692,7 @@ async fn message(
         return Ok(());
     };
     let runtime = live(ctx)?;
-    let Some(peer) =
+    let Some(Contact { peer, asked }) =
         peer_for_contact(&runtime, &destination, MESSAGE_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
@@ -2712,7 +2715,13 @@ async fn message(
     if let Some(attachment) = &attachment {
         out_path_text(&attaching_notice(attachment, &destination));
     }
-    if !confirm_or_flag("Send it?", "--yes", yes_first || outgoing.yes)? {
+    if !confirm_or_flag_for_text(
+        "Send it?",
+        "--yes",
+        yes_first || outgoing.yes,
+        "messaging",
+        "send",
+    )? {
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
@@ -2730,7 +2739,9 @@ async fn message(
         .mesh
         .send_tracked(
             &runtime,
-            ForegroundLending,
+            ForegroundLending {
+                first_contact: asked,
+            },
             TrackedSend {
                 open: Some(TrackedOpen::Message {
                     destination: &destination,
@@ -3523,18 +3534,25 @@ async fn peer_for_contact(
     destination: &str,
     only: &str,
     abort_signal: &AbortSignal,
-) -> Result<Option<PeerRecord>> {
-    let Some(peer) = heard_or_asked(runtime, destination, only, abort_signal).await? else {
+) -> Result<Option<Contact>> {
+    let Some(contact) = heard_or_asked(runtime, destination, only, abort_signal).await? else {
         return Ok(None);
     };
     let trust = runtime.trust();
-    let verdict = trust.authorize(&peer.identity_hash, destination);
-    let standing = trust.identity_standing(&peer.identity_hash);
+    let verdict = trust.authorize(&contact.peer.identity_hash, destination);
+    let standing = trust.identity_standing(&contact.peer.identity_hash);
     let who = runtime.who_at(destination).to_string();
     if let Some(refusal) = trust_refusal(&who, verdict, standing, only) {
         bail!(refusal);
     }
-    Ok(Some(peer))
+    Ok(Some(contact))
+}
+
+/// A peer's row, and whether this command sent the path request that filed it: the
+/// link that follows such an ask is a first contact.
+struct Contact {
+    peer: PeerRecord,
+    asked: bool,
 }
 
 /// The peer table's row for `destination`. One the table lacks is asked of the mesh with
@@ -3545,9 +3563,9 @@ async fn heard_or_asked(
     destination: &str,
     tail: &str,
     abort_signal: &AbortSignal,
-) -> Result<Option<PeerRecord>> {
+) -> Result<Option<Contact>> {
     if let Some(peer) = runtime.listed_peer(destination) {
-        return Ok(Some(peer));
+        return Ok(Some(Contact { peer, asked: false }));
     }
     if let Some(refusal) = unheard_denial(runtime, destination, tail) {
         bail!(refusal);
@@ -3559,7 +3577,7 @@ async fn heard_or_asked(
     result_follows();
     tokio::select! {
         peer = runtime.peer_asking_if_unheard(destination) => match peer {
-            Ok(peer) => Ok(Some(peer)),
+            Ok((peer, asked)) => Ok(Some(Contact { peer, asked })),
             Err(miss) => bail!(miss.refusal(destination)),
         },
         _ = wait_user_interrupt(Some(abort_signal)) => {
@@ -3588,9 +3606,12 @@ enum Unrouted {
 /// held description whose path expired is returned at once too, but the request's link
 /// asks for the path, so the same line is printed before that wait. Every route is a
 /// foreground one, since each verb that links over it is a command the user typed.
+/// `asked` says the command just asked the mesh for the unheard session, so the route
+/// is a first contact; it changes nothing about the path asking above.
 async fn route_to(
     runtime: &MeshRuntime,
     destination: &str,
+    asked: bool,
     abort_signal: &AbortSignal,
 ) -> Result<Route, Unrouted> {
     // A peer whose last link failed, or that said it left, is not waited on while anything
@@ -3601,7 +3622,7 @@ async fn route_to(
             out_text(&route_request_line(destination));
             result_follows();
         }
-        return Ok(Route::unasked(desc).foreground());
+        return Ok(Route::unasked(desc).foreground().first_contact(asked));
     }
     let key_held = runtime
         .peers()
@@ -3614,7 +3635,9 @@ async fn route_to(
     }
     tokio::select! {
         resolved = runtime.resolve_route(destination) => {
-            resolved.map(Route::foreground).ok_or(Unrouted::NoAnswer)
+            resolved
+                .map(|route| route.foreground().first_contact(asked))
+                .ok_or(Unrouted::NoAnswer)
         }
         _ = wait_user_interrupt(Some(abort_signal)) => Err(Unrouted::Interrupted),
     }
@@ -4044,7 +4067,13 @@ async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     };
     let runtime = live(ctx)?;
     out_text(BROADCAST_NOTICE);
-    if !confirm_or_flag("Send the bulletin?", "--yes", outgoing.yes)? {
+    if !confirm_or_flag_for_text(
+        "Send the bulletin?",
+        "--yes",
+        outgoing.yes,
+        "messaging",
+        "broadcast",
+    )? {
         out_text("Nothing was sent.");
         return Ok(());
     }
@@ -4152,7 +4181,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     };
     let destination = destination_hash(ctx, target)?;
     let runtime = live(ctx)?;
-    let Some(peer) = heard_or_asked(
+    let Some(Contact { peer, asked }) = heard_or_asked(
         &runtime,
         &destination,
         UNHEARD_KNOCK_REFUSAL_TAIL,
@@ -4187,7 +4216,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -4326,17 +4355,16 @@ async fn request(
         .filter(|identity| {
             runtime.trust().authorize(identity, &destination).rule == Rule::IdentityBlocked
         });
-    if peer_for_contact(
+    let Some(Contact { asked, .. }) = peer_for_contact(
         &runtime,
         &destination,
         &request_refusal_tail(&destination, blocked_identity.as_deref()),
         abort_signal,
     )
     .await?
-    .is_none()
-    {
+    else {
         return Ok(());
-    }
+    };
     let reason = args.reason.as_deref().unwrap_or("");
     // The id is only for the check; the send mints its own.
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -4355,23 +4383,34 @@ async fn request(
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
-    send_request(ctx, abort_signal, &runtime, &destination, &valid, reason).await
+    send_request(
+        ctx,
+        abort_signal,
+        &runtime,
+        &destination,
+        asked,
+        &valid,
+        reason,
+    )
+    .await
 }
 
 pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
 
-/// Links to the peer and sends the access request; prints the outcome.
+/// Links to the peer and sends the access request; prints the outcome. `asked` says the
+/// command just asked the mesh for the unheard peer, which makes the link a first contact.
 async fn send_request(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
     runtime: &MeshRuntime,
     destination: &str,
+    asked: bool,
     valid: &ValidAccess,
     reason: &str,
 ) -> Result<()> {
     // The route is handed to `request_access`, so the destination is resolved (and its
     // path asked for) once.
-    let route = match route_to(runtime, destination, abort_signal).await {
+    let route = match route_to(runtime, destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -4567,8 +4606,10 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     };
     let destination = destination_hash(ctx, &args.destination)?;
     let runtime = live(ctx)?;
-    let Some(record) =
-        peer_for_contact(&runtime, &destination, FETCH_REFUSAL_TAIL, abort_signal).await?
+    let Some(Contact {
+        peer: record,
+        asked,
+    }) = peer_for_contact(&runtime, &destination, FETCH_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
     };
@@ -4593,7 +4634,7 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
             ),
         ));
     }
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -7133,15 +7174,17 @@ async fn list_remote(
 ) -> Result<()> {
     let destination = destination_hash(ctx, token)?;
     let runtime = live(ctx)?;
-    let Some(record) =
-        peer_for_contact(&runtime, &destination, LIST_REFUSAL_TAIL, abort_signal).await?
+    let Some(Contact {
+        peer: record,
+        asked,
+    }) = peer_for_contact(&runtime, &destination, LIST_REFUSAL_TAIL, abort_signal).await?
     else {
         return Ok(());
     };
     let peer = short(&destination);
     let who = runtime.who_at(&destination).to_string();
     let named = format!("{who}{}", hash_after(&who, &destination));
-    let route = match route_to(&runtime, &destination, abort_signal).await {
+    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
         Ok(route) => route,
         Err(Unrouted::NoAnswer) => {
             let text = format!(
@@ -10867,8 +10910,8 @@ fn message_text(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-/// `flag` counts only as the first word of `text`; anywhere else, a trailing one
-/// included, it is text to send.
+/// `flag` counts only as the first word of `text`; anywhere else it is text to send,
+/// unless `take_trailing_flag` finds it after a quoted text.
 fn take_flag<'a>(text: &'a str, flag: &str) -> (bool, &'a str) {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix(flag)
@@ -10879,15 +10922,33 @@ fn take_flag<'a>(text: &'a str, flag: &str) -> (bool, &'a str) {
     (false, text)
 }
 
+/// `flag` as the last word of `text`, standing after the closing quote of a wholly
+/// quoted text, the way `--attach` is found outside the quotes. Unquoted text has no
+/// quote to stand after, so there a trailing `flag` stays text to send.
+fn take_trailing_flag<'a>(text: &'a str, flag: &str) -> (bool, &'a str) {
+    let text = text.trim();
+    if let Some(index) = unquoted_word(text, flag)
+        && text[index + flag.len()..].trim().is_empty()
+        && quoted(text[..index].trim_end()).is_some()
+    {
+        return (true, text[..index].trim_end());
+    }
+    (false, text)
+}
+
 struct Outgoing<'a> {
     yes: bool,
     text: &'a str,
 }
 
 fn parse_outgoing(rest: &str) -> Option<Outgoing<'_>> {
-    let (yes, rest) = take_flag(rest, "--yes");
+    let (leading, rest) = take_flag(rest, "--yes");
+    let (trailing, rest) = take_trailing_flag(rest, "--yes");
     let text = message_text(rest)?;
-    Some(Outgoing { yes, text })
+    Some(Outgoing {
+        yes: leading || trailing,
+        text,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10977,11 +11038,50 @@ pub(crate) const DROPPED_WARNING_TAIL: &str =
 /// terminal on stdin is an error naming the flag rather than a hang, and any prompt
 /// failure (Ctrl-C, EOF, a broken terminal) counts as no.
 pub(crate) fn confirm_or_flag(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
+    confirm_or_flag_refusing(question, flag, flag_given, || {
+        format!("{question} The full-screen UI cannot ask this yet; pass {flag} to confirm.")
+    })
+}
+
+/// `confirm_or_flag` for a verb that takes free text, whose refusal under the
+/// full-screen UI shows where `flag` goes with the verb's usage line.
+fn confirm_or_flag_for_text(
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+    group: &str,
+    verb: &str,
+) -> Result<bool> {
+    confirm_or_flag_refusing(question, flag, flag_given, || {
+        flag_around_text_refusal(question, flag, group, verb)
+    })
+}
+
+fn flag_around_text_refusal(question: &str, flag: &str, group: &str, verb: &str) -> String {
+    let usage = NoticeText::from(verb_usage(group, verb)).render(live_prefix());
+    format!(
+        "{question} The full-screen UI cannot ask this yet; pass {flag} before the text, or after it when the text is quoted, to confirm: {usage}"
+    )
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an inquire prompt on the REPL's terminal; under the TUI the prompt is refused before it is drawn"
+)]
+fn confirm_or_flag_refusing(
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+    tui_refusal: impl FnOnce() -> String,
+) -> Result<bool> {
     #[cfg(test)]
     if let Some(forced_tty) = prompt_script::forced_tty() {
         return confirm_or_flag_with(question, flag, flag_given, forced_tty, |question| {
             Some(prompt_script::next_answer(question))
         });
+    }
+    if !flag_given && crate::tui::active() {
+        bail!(tui_refusal());
     }
     confirm_or_flag_with(
         question,
@@ -11035,10 +11135,20 @@ pub(crate) const NOTHING_SENT_TAIL: &str = "{id} \"<text>\".";
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
 /// (Esc, Ctrl-C, EOF) is `None`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an inquire prompt on the REPL's terminal; under the TUI the prompt is refused before it is drawn"
+)]
 fn prompt_answer_text(route: AnswerRoute, id: &str) -> Result<Option<String>> {
     #[cfg(test)]
     if let Some(forced_tty) = prompt_script::forced_tty() {
         return prompt_answer_text_with(route, id, forced_tty, prompt_script::next_text);
+    }
+    if crate::tui::active() {
+        let (group, verb) = route.command();
+        bail!(
+            "`.mesh {group} {verb} {id}` needs the text to send, and the full-screen UI cannot ask for it yet; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
+        );
     }
     prompt_answer_text_with(route, id, std::io::stdin().is_terminal(), |question| {
         drain_stale_tty_input();
@@ -11346,6 +11456,38 @@ pub(crate) mod capture {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((stream, text.to_string()));
+    }
+
+    /// Runs `.mesh <line>` in a REPL context on `app` and returns what it printed, one
+    /// line per print, for callers outside the REPL that have no context of their own.
+    #[cfg(unix)]
+    pub async fn run_line(app: &std::sync::Arc<crate::config::AppState>, line: &str) -> String {
+        assert!(
+            ACTIVE.load(Ordering::SeqCst),
+            "run_line reads what capture recorded; install it first"
+        );
+        let mut ctx = crate::config::RequestContext::new(
+            std::sync::Arc::clone(app),
+            crate::config::WorkingMode::Repl,
+        );
+        let before = LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        Box::pin(super::run(
+            &mut ctx,
+            crate::utils::create_abort_signal(),
+            Some(line),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!(".mesh {line} failed: {err}"));
+        LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[before..]
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -12587,6 +12729,14 @@ fn render_verb_help(group: &str, verb: &str) -> String {
         },
         None => render_help(),
     }
+}
+
+fn verb_usage(group: &str, verb: &str) -> &'static str {
+    COMMANDS
+        .iter()
+        .find(|(g, v, _, _)| *g == group && *v == verb)
+        .map(|(_, _, usage, _)| *usage)
+        .unwrap_or_default()
 }
 
 /// What a command's `--help` says after its one-line summary: one or two plain
@@ -17778,7 +17928,7 @@ mod tests {
             ("interfaces[0]", "local rnsd at 127.0.0.1:37428  connected"),
             ("joined", "<age>"),
             ("last announce", "<age> (next in <span>)"),
-            ("envoy memory", "off"),
+            ("envoy memory", "0 conversations, 0 users"),
             ("propagation_nodes", "none heard yet"),
         ]
         .map(|(key, value)| (key.to_string(), value.to_string()));
@@ -17840,7 +17990,7 @@ mod tests {
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ last announce     ┆ <age> (next in <span>)                   │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ envoy memory      ┆ off                                      │
+│ envoy memory      ┆ 0 conversations, 0 users                 │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ propagation_nodes ┆ none heard yet                           │
 └───────────────────┴──────────────────────────────────────────┘"#;
@@ -21027,6 +21177,75 @@ mod tests {
         assert_eq!(out.text, "please say --yes");
         assert!(parse_outgoing("--yes").is_none());
         assert!(parse_outgoing("\"\"").is_none());
+    }
+
+    #[test]
+    fn yes_after_a_quoted_text_is_the_flag_and_after_unquoted_text_is_words() {
+        let out = parse_outgoing("\"ship it\" --yes").unwrap();
+        assert!(out.yes, "a --yes after the closing quote confirms");
+        assert_eq!(out.text, "ship it");
+        let out = parse_outgoing("ship it --yes").unwrap();
+        assert!(
+            !out.yes,
+            "unquoted text has no closing quote to stand after"
+        );
+        assert_eq!(out.text, "ship it --yes");
+        let out = parse_outgoing("\"ship it --yes\"").unwrap();
+        assert!(!out.yes, "a --yes inside the quotes is text");
+        assert_eq!(out.text, "ship it --yes");
+        let out = parse_outgoing("\"say --yes\" --yes").unwrap();
+        assert!(out.yes);
+        assert_eq!(out.text, "say --yes");
+        let out = parse_outgoing("\"ship it\" --yes now").unwrap();
+        assert!(!out.yes, "the flag stands last, after the quoted text");
+        assert_eq!(out.text, "\"ship it\" --yes now");
+        assert!(parse_outgoing("\"\" --yes").is_none());
+    }
+
+    /// `messaging send` lifts `--attach` before it reads the text, so a trailing `--yes`
+    /// counts on either side of the attachment.
+    #[test]
+    fn send_takes_a_trailing_yes_on_either_side_of_an_attachment() {
+        for line in [
+            "\"see this\" --attach docs/a.md --yes",
+            "\"see this\" --yes --attach docs/a.md",
+        ] {
+            let (attach, rest) = take_attach(line, "messaging", "send").unwrap();
+            assert_eq!(attach.unwrap().path, "docs/a.md", "{line}");
+            let out = parse_outgoing(&rest).unwrap();
+            assert!(out.yes, "{line}");
+            assert_eq!(out.text, "see this", "{line}");
+        }
+        let (_, rest) =
+            take_attach("see this --attach docs/a.md --yes", "messaging", "send").unwrap();
+        let out = parse_outgoing(&rest).unwrap();
+        assert!(!out.yes, "unquoted text keeps a trailing --yes as words");
+        assert_eq!(out.text, "see this --yes");
+    }
+
+    /// The full-screen UI's refusal for a text verb shows where `--yes` goes with the
+    /// verb's usage line, spelled in the live prefix.
+    #[test]
+    #[serial_test::serial]
+    fn text_verb_refusal_shows_where_the_flag_goes_in_the_live_prefix() {
+        use crate::config::{LivePrefix, live_prefix_override};
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        for (question, verb) in [("Send it?", "send"), ("Send the bulletin?", "broadcast")] {
+            let usage = verb_usage("messaging", verb);
+            let slashed = format!("/{}", usage.strip_prefix('.').unwrap());
+            assert_eq!(
+                flag_around_text_refusal(question, "--yes", "messaging", verb),
+                format!(
+                    "{question} The full-screen UI cannot ask this yet; pass --yes before the text, or after it when the text is quoted, to confirm: {slashed}"
+                )
+            );
+        }
+        assert_eq!(
+            flag_around_text_refusal("Send it?", "--yes", "messaging", "send"),
+            "Send it? The full-screen UI cannot ask this yet; pass --yes before the text, or after it when the text is quoted, to confirm: /mesh messaging send <session> [--yes] \"text\" [--attach <path> [--force]]"
+        );
     }
 
     fn recipient(name: Option<&str>, outcome: RecipientOutcome) -> RecipientReport {
@@ -24747,6 +24966,46 @@ mod tests {
             mod peers_listing_tests {
                 use super::*;
 
+                /// `.mesh people list` asks rnsd for the path it holds to a filed peer this
+                /// node has lost before it builds the rows, so the row has a route.
+                #[test]
+                #[serial]
+                fn the_people_list_restores_a_path_rnsd_holds_before_building_rows() {
+                    use crate::mesh::message::held_path_fake::FakeSource;
+                    use crate::mesh::test_support::derived_sighting;
+                    use rns_transport::hash::AddressHash;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-held-path");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-peers-held-path").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let sighting = derived_sighting("repl-mesh-peers-held-path-peer", None);
+                        let destination = sighting.destination_hash.clone();
+                        let hash = AddressHash::new_from_hex_string(&destination).unwrap();
+                        started.runtime.peers().observe(sighting, SystemTime::now());
+                        let source = Arc::new(FakeSource {
+                            held: std::collections::HashSet::from([hash]),
+                            answer_after: Some(0),
+                            ..FakeSource::default()
+                        });
+                        started.runtime.set_held_path_source(source.clone());
+
+                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
+
+                        let row = out
+                            .lines()
+                            .find(|line| line.contains(short(&destination)))
+                            .unwrap_or_else(|| panic!("no row for {destination} in {out}"));
+                        assert!(!row.contains("no route"), "{row}");
+                        assert_eq!(*source.requested.lock(), [hash]);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
                 /// A node that heard nobody, holds no peer on disk and sits on no relay
                 /// Two configured propagation nodes are filed beside a nearer stranger's and
                 /// none of them answers: a typed sync asks each configured node once, prints
@@ -25120,11 +25379,12 @@ mod tests {
                             assert!(destinations.contains(sibling), "{tool}");
                             assert!(!destinations.contains(own), "{tool}");
 
-                            let offered: Vec<String> = ctx
-                                .repl_complete(".mesh", &["people", "status", ""], "")
-                                .into_iter()
-                                .map(|(value, _)| value.to_ascii_lowercase())
-                                .collect();
+                            let offered: Vec<String> = crate::testing::completion_pairs(
+                                ctx.repl_complete(".mesh", &["people", "status", ""], ""),
+                            )
+                            .into_iter()
+                            .map(|(value, _)| value.to_ascii_lowercase())
+                            .collect();
                             assert!(
                                 offered.iter().any(|value| value == sibling_name),
                                 "{offered:?}"
@@ -27117,7 +27377,10 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-envoy-memory-off-line");
                 let _capture = capture::install();
                 run_async(async {
-                    let started = started_runtime("repl-mesh-envoy-memory-off-line").await;
+                    let started = started_runtime_with("repl-mesh-envoy-memory-off-line", |c| {
+                        c.envoy_memory.enabled = false;
+                    })
+                    .await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     assert!(started.runtime.envoy_memory().is_none());
@@ -27132,9 +27395,9 @@ mod tests {
                 });
             }
 
-            /// With the memory on, `.mesh status` and `.mesh config show` count the conversations
-            /// and identities of the store the node serves, the count moving as the store
-            /// fills.
+            /// With the memory on, as it is by default, `.mesh status` and `.mesh config show`
+            /// count the conversations and identities of the store the node serves, the count
+            /// moving as the store fills.
             #[test]
             #[serial]
             fn status_and_info_count_the_remembered_envoy_conversations() {
@@ -27143,10 +27406,7 @@ mod tests {
                 let _guard = TestConfigDirGuard::new("repl-mesh-envoy-memory-line");
                 let _capture = capture::install();
                 run_async(async {
-                    let started = started_runtime_with("repl-mesh-envoy-memory-line", |c| {
-                        c.envoy_memory.enabled = true;
-                    })
-                    .await;
+                    let started = started_runtime("repl-mesh-envoy-memory-line").await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let store = started
@@ -29640,8 +29900,9 @@ mod tests {
                 });
             }
 
-            /// `--yes` is consent only as the leading token, so without a terminal the send
-            /// is refused naming the flag, no prompt is asked, and nothing leaves the node;
+            /// `--yes` is consent only as the leading token or after a quoted text, so
+            /// without a terminal these sends are refused naming the flag, no prompt is
+            /// asked, and nothing leaves the node;
             /// a leading `--yes` on the same node proceeds to the send path (which then
             /// fails at the link, since the trusted peer has not announced, still naming the
             /// destination rather than the flag).
@@ -29689,6 +29950,46 @@ mod tests {
                     assert!(
                         err.contains(short(&hash)),
                         "a leading --yes consents and the send reaches trust: {err}"
+                    );
+                    assert_eq!(prompt_script::prompts_asked(), 0);
+
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    started.relay_handle.abort();
+                });
+            }
+
+            /// A `--yes` after a quoted bulletin consents, so with no terminal and no
+            /// trusted session the broadcast runs to its empty report; after unquoted
+            /// words it is text, and the broadcast is refused naming the flag.
+            #[test]
+            #[serial]
+            fn broadcast_takes_a_trailing_yes_only_after_a_quoted_text() {
+                let _guard = TestConfigDirGuard::new("repl-mesh-broadcast-trailing-yes");
+                let _script = prompt_script::install_non_interactive();
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-broadcast-trailing-yes").await;
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+                    run(&mut ctx, ".mesh messaging broadcast \"hi\" --yes")
+                        .await
+                        .unwrap();
+                    let out = stdout_lines();
+                    index_of(&out, "No trusted session has a known path right now");
+                    let before = out.len();
+
+                    let err = run(&mut ctx, ".mesh messaging broadcast hi --yes")
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                    assert!(err.starts_with("Send the bulletin?"), "{err}");
+                    assert!(err.ends_with("pass --yes to confirm."), "{err}");
+                    let out = stdout_lines()[before..].to_vec();
+                    assert!(
+                        !out.iter().any(|line| line.contains("No trusted session")
+                            || line.starts_with("Bulletin ")),
+                        "nothing was sent: {out:?}"
                     );
                     assert_eq!(prompt_script::prompts_asked(), 0);
 
@@ -34341,10 +34642,14 @@ mod tests {
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", SystemTime::now());
                     let token = format!("forget-{}", short(&id));
                     let rows = |ctx: &RequestContext| -> Vec<String> {
-                        ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
-                            .into_iter()
-                            .map(|(value, _)| value)
-                            .collect()
+                        crate::testing::completion_pairs(ctx.repl_complete(
+                            ".mesh",
+                            &["files", "fetch", &dest, ""],
+                            "",
+                        ))
+                        .into_iter()
+                        .map(|(value, _)| value)
+                        .collect()
                     };
 
                     memory.remember_reference(&dest, &id, "0123456789abcdef", "docs/a.md");
@@ -34666,10 +34971,14 @@ mod tests {
                     let (dest, id) = heard_unnamed_peer(&started.runtime, "Tia", SystemTime::now());
                     let token = format!("forget-{}", short(&id));
                     let rows = |ctx: &RequestContext| -> Vec<String> {
-                        ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
-                            .into_iter()
-                            .map(|(value, _)| value)
-                            .collect()
+                        crate::testing::completion_pairs(ctx.repl_complete(
+                            ".mesh",
+                            &["files", "fetch", &dest, ""],
+                            "",
+                        ))
+                        .into_iter()
+                        .map(|(value, _)| value)
+                        .collect()
                     };
                     let now = SystemTime::now();
                     let slot = Arc::clone(&ctx.app.mesh);
@@ -35984,7 +36293,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 run_async(async {
                     let started = started_runtime_with("repl-mesh-envoy-memory-sweep-off", |c| {
-                        assert!(!c.envoy_memory.enabled, "the memory is off by default");
+                        c.envoy_memory.enabled = false;
                     })
                     .await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
@@ -37470,7 +37779,11 @@ mod tests {
                         .unwrap();
                     let offers =
                         |ctx: &RequestContext, verb: &str| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["access", verb, "session", ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["access", verb, "session", ""],
+                                "",
+                            ))
                         };
                     let offered_as = |rows: &[(String, Option<String>)], value: &str| {
                         rows.iter()
@@ -37672,7 +37985,7 @@ mod tests {
                         .await
                         .unwrap();
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -37774,7 +38087,11 @@ mod tests {
                         offers(&ctx, &["access", "revoke", "user", ""]).contains(&id),
                         "`access revoke user` is the verb the refusal points at"
                     );
-                    let rows = ctx.repl_complete(".mesh", &["access", "block", "session", ""], "");
+                    let rows = crate::testing::completion_pairs(ctx.repl_complete(
+                        ".mesh",
+                        &["access", "block", "session", ""],
+                        "",
+                    ));
                     let description = rows
                         .iter()
                         .find(|(candidate, _)| *candidate == dest)
@@ -37929,7 +38246,7 @@ mod tests {
                     assert_eq!(trust_file(&trust), before);
                     assert_eq!(prompt_script::prompts_asked(), 0, "a refusal asks nothing");
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -38183,7 +38500,7 @@ mod tests {
                     );
                     let before = trust_file(&trust);
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -38423,7 +38740,7 @@ mod tests {
                     let sink = RecordingHookSink::attach(&hooks);
                     trust.set_observer(Arc::new(TrustHookObserver(hooks)));
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -39387,8 +39704,7 @@ mod tests {
                         .set_person_alias(&stub.identity_hex(), Some("Tia"), &[])
                         .unwrap();
                     let peer = stub.destination_hex();
-                    let peers = started.runtime.peers();
-                    stub.wait_to_be_filed(&peers, &peer).await;
+                    stub.wait_until_reachable(&started.runtime).await;
 
                     run(
                         &mut ctx,
@@ -39458,8 +39774,7 @@ mod tests {
                         .set_person_alias(&stub.identity_hex(), Some("Tia"), &[])
                         .unwrap();
                     let peer = stub.destination_hex();
-                    stub.wait_to_be_filed(&runtime.peers(), &peer).await;
-                    assert!(runtime.path_known(&peer).await);
+                    stub.wait_until_reachable(&runtime).await;
                     runtime.peers().mark_link_failed(&peer);
                     let listed = |out: &str| -> Vec<String> {
                         table_rows(out)
@@ -39553,6 +39868,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                    stub.wait_until_reachable(&runtime).await;
                     let now = SystemTime::now();
                     ctx.app
                         .mesh
@@ -39727,7 +40043,7 @@ mod tests {
                     .set_person_alias(&stub.identity_hex(), Some("Tia"), &[])
                     .unwrap();
                 let peer = stub.destination_hex();
-                stub.wait_to_be_filed(&runtime.peers(), &peer).await;
+                stub.wait_until_reachable(&runtime).await;
                 // Trusted through the store rather than `.mesh access trust`, whose card
                 // fetch would leave a live link to the peer that these tests then mark gone.
                 runtime
@@ -40157,8 +40473,7 @@ mod tests {
                     stub.know_identity(started.runtime.fingerprint());
                     stub.announce(Some("Tia")).await;
                     let peer = stub.destination_hex();
-                    let peers = started.runtime.peers();
-                    stub.wait_to_be_filed(&peers, &peer).await;
+                    stub.wait_until_reachable(&started.runtime).await;
                     assert!(crate::mesh::test_support::expire_path(&started.runtime, &peer).await);
                     assert!(!started.runtime.path_known(&peer).await);
 
@@ -40237,6 +40552,7 @@ mod tests {
                         "Trusted Tia / {d8} - added. Tia is now known - their other sessions may ask to be trusted - but only this session is trusted."
                     );
                     assert!(out.lines().any(|line| line == expected), "{out}");
+                    stub.wait_until_reachable(&started.runtime).await;
 
                     let listed = out_of(&mut ctx, ".mesh people list").await.unwrap();
                     let row = listed
@@ -40315,6 +40631,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        stub.wait_until_reachable(&started.runtime).await;
                         let own = started.runtime.current_destination_hash();
                         let who = started
                             .runtime
@@ -40399,6 +40716,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                    stub.wait_until_reachable(&started.runtime).await;
 
                     let before = stdout_lines().len();
                     let err = run(&mut ctx, &format!(".mesh people status {peer}"))
@@ -40463,6 +40781,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                    stub.wait_until_reachable(&started.runtime).await;
                     // The names its status card advertised, as a card fetched while
                     // it still trusted this session would have recorded them.
                     started
@@ -40550,6 +40869,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        stub.wait_until_reachable(&started.runtime).await;
                     }
                     let bea_d8 = short(&bea.destination_hex()).to_string();
                     let cee_d8 = short(&cee.destination_hex()).to_string();
@@ -41072,7 +41392,7 @@ mod tests {
                 use super::*;
                 use crate::mesh::identity::current_identity;
                 use crate::mesh::test_support::{
-                    mesh_paths, pair_where_b_has_not_heard_a, wait_until,
+                    asks_then_links, mesh_paths, pair_where_b_has_not_heard_a, wait_until,
                 };
                 use crate::supervisor::mailbox::EnvelopePayload;
 
@@ -41130,6 +41450,23 @@ mod tests {
                         out
                     }
 
+                    /// Runs `line` on B, which must ask for A once and file it as
+                    /// `asks_for_a` does, then link to A over `link_timeout`.
+                    async fn asks_for_a_then_links(
+                        &mut self,
+                        line: &str,
+                        link_timeout: Duration,
+                    ) -> Result<String> {
+                        asks_then_links(
+                            &self.b.runtime,
+                            &self.to_a,
+                            link_timeout,
+                            line,
+                            out_of(&mut self.ctx, line),
+                        )
+                        .await
+                    }
+
                     fn a_trusts_b(&self) {
                         self.a
                             .runtime
@@ -41141,6 +41478,42 @@ mod tests {
                                 SystemTime::now(),
                             )
                             .unwrap();
+                    }
+
+                    /// The options of each request the user typed on B at `path`. A
+                    /// background card fetch B starts on filing A is not one.
+                    fn typed_requests(&self, path: &str) -> Vec<crate::mesh::RequestOptions> {
+                        self.b
+                            .runtime
+                            .requests_made()
+                            .into_iter()
+                            .filter(|(made, options)| made == path && options.foreground)
+                            .map(|(_, options)| options)
+                            .collect()
+                    }
+
+                    /// Asserts B sent one request the user typed at `path`, as a first
+                    /// contact.
+                    fn b_linked_as_a_first_contact(&self, path: &str) {
+                        let sent = self.typed_requests(path);
+                        assert_eq!(sent.len(), 1, "{path}: {sent:?}");
+                        assert!(
+                            sent[0].first_contact,
+                            "{path}: the link is a first contact: {sent:?}"
+                        );
+                    }
+
+                    /// Asserts the last request the user typed on B at `path` is no first
+                    /// contact, as for a verb typed once B has filed A.
+                    fn b_linked_without_a_first_contact(&self, path: &str) {
+                        let sent = self.typed_requests(path);
+                        let last = sent
+                            .last()
+                            .unwrap_or_else(|| panic!("{path}: B typed no request"));
+                        assert!(
+                            !last.first_contact,
+                            "{path}: a filed A is no first contact: {sent:?}"
+                        );
                     }
 
                     async fn stop(self) {
@@ -41238,7 +41611,10 @@ mod tests {
                             .address_hash()
                             .to_hex_string();
                         let out = fx
-                            .asks_for_a(&format!(".mesh access ask {to_a} --yes"))
+                            .asks_for_a_then_links(
+                                &format!(".mesh access ask {to_a} --yes"),
+                                crate::mesh::knock::KNOCK_LINK_TIMEOUT,
+                            )
                             .await
                             .unwrap();
                         assert!(out.contains(&fx.waiting_line()), "{out}");
@@ -41250,6 +41626,7 @@ mod tests {
                             )),
                             "A took the knock over the link and answered it: {out}"
                         );
+                        fx.b_linked_as_a_first_contact(crate::mesh::request::KNOCK_PATH);
                         fx.stop().await;
                     });
                 }
@@ -41282,7 +41659,10 @@ mod tests {
                             .unwrap();
 
                         let out = fx
-                            .asks_for_a(&format!(".mesh messaging send {to_a} --yes hello"))
+                            .asks_for_a_then_links(
+                                &format!(".mesh messaging send {to_a} --yes hello"),
+                                crate::mesh::message::PEER_LINK_TIMEOUT,
+                            )
                             .await
                             .unwrap();
                         assert!(out.contains(&fx.waiting_line()), "{out}");
@@ -41300,6 +41680,16 @@ mod tests {
                             .collect();
                         assert_eq!(contents, ["hello"], "{delivered:?}");
                         assert_eq!(prompt_script::prompts_asked(), 0);
+                        fx.b_linked_as_a_first_contact(crate::mesh::request::MESSAGE_PATH);
+
+                        let again = out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh messaging send {to_a} --yes again"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(!again.contains(&fx.waiting_line()), "{again}");
+                        fx.b_linked_without_a_first_contact(crate::mesh::request::MESSAGE_PATH);
                         fx.stop().await;
                     });
                 }
@@ -41472,6 +41862,57 @@ mod tests {
                             assert!(err.ends_with(&tail), "{line}: {err}");
                             assert!(!err.contains(" did not answer within "), "{err}");
                             assert!(!err.contains("not in the peer table"), "{err}");
+                            fx.stop().await;
+                        }
+                    });
+                }
+
+                /// Each verb that links to one session, typed as the first thing that
+                /// touches an unheard A whose identity B trusts, asks for A and then links
+                /// as a first contact.
+                #[test]
+                #[serial]
+                fn each_linking_verb_on_an_unheard_trusted_instance_links_as_a_first_contact() {
+                    use crate::mesh::request::{
+                        ACCESS_PATH, DEFAULT_LINK_TIMEOUT, FETCH_PATH, LIST_PATH, STATUS_PATH,
+                    };
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-first-contact-verbs");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        for (verb, path) in [
+                            (".mesh people status {}", STATUS_PATH),
+                            (".mesh files fetch {} docs/a.md", FETCH_PATH),
+                            (".mesh files request {} docs/a.md --yes", ACCESS_PATH),
+                            (".mesh files list {}", LIST_PATH),
+                        ] {
+                            let mut fx = LateJoiner::start("repl-first-contact-verbs").await;
+                            fx.a_trusts_b();
+                            let identity_of_a =
+                                current_identity(&mesh_paths(&fx.a.tmp).identity_path)
+                                    .unwrap()
+                                    .address_hash()
+                                    .to_hex_string();
+                            fx.b.runtime
+                                .trust()
+                                .trust_identity(
+                                    fx.ctx.app.mesh.as_ref(),
+                                    &identity_of_a,
+                                    TrustOptions::default(),
+                                    SystemTime::now(),
+                                )
+                                .unwrap();
+                            let line = verb.replace("{}", &fx.to_a);
+                            let before = stdout_lines().len();
+                            let outcome =
+                                fx.asks_for_a_then_links(&line, DEFAULT_LINK_TIMEOUT).await;
+                            let printed = stdout_lines()[before..].join("\n");
+                            assert!(
+                                printed.contains(&fx.waiting_line()),
+                                "{line}: {printed} {outcome:?}"
+                            );
+                            fx.b_linked_as_a_first_contact(path);
                             fx.stop().await;
                         }
                     });
@@ -42350,7 +42791,7 @@ mod tests {
                     );
 
                     let offers = |ctx: &RequestContext, words: &[&str]| -> Vec<String> {
-                        ctx.repl_complete(".mesh", words, "")
+                        crate::testing::completion_pairs(ctx.repl_complete(".mesh", words, ""))
                             .into_iter()
                             .map(|(candidate, _)| candidate)
                             .collect()
@@ -42641,6 +43082,7 @@ mod tests {
                         .trust()
                         .set_person_alias(&stub.identity_hex(), Some("Stub"), &[])
                         .unwrap();
+                    stub.wait_until_reachable(&runtime).await;
                     let root = TempDir::new(&format!("{tag}-root"));
                     publish_root(&ctx, &root.path);
                     Self {
@@ -47499,7 +47941,11 @@ mod tests {
                             "a refused file is not an empty rule set: {all}"
                         );
                         assert!(
-                            all.contains(&locations.global.display().to_string()),
+                            // The temp config dir's name carries a 32-hex suffix, which
+                            // the error text shortens like any hash.
+                            all.contains(&crate::mesh::redact_hashes(
+                                &locations.global.display().to_string()
+                            )),
                             "the reason names the refused file: {all}"
                         );
                         assert!(all.contains("version 99"), "{all}");
@@ -48564,12 +49010,13 @@ mod tests {
                             ("sub/dlink/", "dlink", None),
                             ("glink/", "glink", None),
                         ] {
-                            let offered: Vec<String> = fx
-                                .ctx
-                                .repl_complete(".mesh", &["files", "allow", prefix], "")
-                                .into_iter()
-                                .map(|(candidate, _)| candidate)
-                                .collect();
+                            let offered: Vec<String> = crate::testing::completion_pairs(
+                                fx.ctx
+                                    .repl_complete(".mesh", &["files", "allow", prefix], ""),
+                            )
+                            .into_iter()
+                            .map(|(candidate, _)| candidate)
+                            .collect();
                             if offered.iter().any(|value| value.contains(forbidden)) {
                                 violations.push(format!(
                                     "prefix {prefix:?} offers a path through a link: {offered:?}"
@@ -49013,12 +49460,15 @@ mod tests {
                             .unwrap();
 
                         let offered = |fx: &ShareFixture, prefix: &str| -> Vec<String> {
-                            fx.ctx
-                                .repl_complete(".mesh", &["files", "allow", prefix], "")
-                                .into_iter()
-                                .map(|(candidate, _)| candidate)
-                                .filter(|candidate| !candidate.starts_with("--"))
-                                .collect()
+                            crate::testing::completion_pairs(fx.ctx.repl_complete(
+                                ".mesh",
+                                &["files", "allow", prefix],
+                                "",
+                            ))
+                            .into_iter()
+                            .map(|(candidate, _)| candidate)
+                            .filter(|candidate| !candidate.starts_with("--"))
+                            .collect()
                         };
 
                         let mut violations = Vec::new();
@@ -49249,7 +49699,11 @@ mod tests {
                             }
                         }
                         // The completer offers the lookalikes and hides the real ones.
-                        let offered = fx.ctx.repl_complete(".mesh", &["files", "allow", ""], "");
+                        let offered = crate::testing::completion_pairs(fx.ctx.repl_complete(
+                            ".mesh",
+                            &["files", "allow", ""],
+                            "",
+                        ));
                         let labels: Vec<&str> = offered.iter().map(|(v, _)| v.as_str()).collect();
                         for want in [
                             ".gitignore",
@@ -49828,7 +50282,11 @@ mod tests {
                         assert!(shared(&out, "docs/a.md"), "{out}");
                         assert!(!out.contains(".git/"), "{out}");
 
-                        let offered = fx.ctx.repl_complete(".mesh", &["files", "unshare", ""], "");
+                        let offered = crate::testing::completion_pairs(fx.ctx.repl_complete(
+                            ".mesh",
+                            &["files", "unshare", ""],
+                            "",
+                        ));
                         let labels: Vec<&str> = offered.iter().map(|(v, _)| v.as_str()).collect();
                         for want in ["vendor/*/.git/HEAD", "**/.git/**", "*/.git/hooks/*"] {
                             assert!(
@@ -58355,6 +58813,7 @@ mod tests {
                                 SystemTime::now(),
                             )
                             .unwrap();
+                        stub.wait_until_reachable(&runtime).await;
                         Self {
                             stub,
                             script,
@@ -59044,7 +59503,11 @@ mod tests {
                         let memory = fx.started.runtime.memory();
                         let until = SystemTime::now() + Duration::from_secs(3600);
                         let rows = |ctx: &RequestContext| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
                         };
                         let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                             rows.iter().map(|(value, _)| value.clone()).collect()
@@ -59153,7 +59616,11 @@ mod tests {
                         let memory = fx.started.runtime.memory();
                         let until = SystemTime::now() + Duration::from_secs(3600);
                         let rows = |ctx: &RequestContext| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
                         };
                         let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                             rows.iter().map(|(value, _)| value.clone()).collect()
@@ -59284,7 +59751,11 @@ mod tests {
                         assert_ne!(old.to_ascii_lowercase(), rotated);
                         let memory = fx.started.runtime.memory();
                         let rows = |ctx: &RequestContext| -> Vec<(String, Option<String>)> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
                         };
                         let values = |rows: &[(String, Option<String>)]| -> Vec<String> {
                             rows.iter().map(|(value, _)| value.clone()).collect()
@@ -59485,10 +59956,14 @@ mod tests {
                         let memory = fx.started.runtime.memory();
                         let peers = fx.started.runtime.peers();
                         let rows = |ctx: &RequestContext| -> Vec<String> {
-                            ctx.repl_complete(".mesh", &["files", "fetch", &dest, ""], "")
-                                .into_iter()
-                                .map(|(value, _)| value)
-                                .collect()
+                            crate::testing::completion_pairs(ctx.repl_complete(
+                                ".mesh",
+                                &["files", "fetch", &dest, ""],
+                                "",
+                            ))
+                            .into_iter()
+                            .map(|(value, _)| value)
+                            .collect()
                         };
                         let both_claims = "  2 remembered attachments, grants and access requests from their sessions";
 
@@ -59543,7 +60018,7 @@ mod tests {
 
                         // The same identity heard again reads its own claims back.
                         fx.stub.announce(Some("Stub")).await;
-                        fx.stub.wait_to_be_filed(&peers, &dest).await;
+                        fx.stub.wait_until_reachable(&fx.started.runtime).await;
                         assert_eq!(
                             peers
                                 .get(&dest)
@@ -60366,6 +60841,16 @@ mod tests {
                 }
             }
 
+            fn mesh_with_the_memory_off() -> MeshConfig {
+                MeshConfig {
+                    envoy_memory: EnvoyMemoryConfig {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                    ..MeshConfig::default()
+                }
+            }
+
             /// Two instance stores under `cache_dir`: the first holds A's `a-first`
             /// and `a-second`, the second A's `a-first` again and B's `b-first`, so
             /// three threads are remembered across four records.
@@ -60668,7 +61153,7 @@ mod tests {
                     .with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let mut ctx = test_ctx(CtxMode::Tools, mesh_with_the_memory_off());
                 assert!(ctx.app.mesh.get().is_none());
                 assert!(!ctx.app.config.mesh.envoy_memory.enabled);
 
@@ -60904,7 +61389,7 @@ mod tests {
                 let env = MeshTestEnv::new(TAG).with_capture();
                 let cache_dir = MeshPaths::from_env().cache_dir;
                 seed(&cache_dir);
-                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let mut ctx = test_ctx(CtxMode::Tools, mesh_with_the_memory_off());
                 assert!(ctx.app.mesh.get().is_none());
 
                 let out = env.run(out_of(&mut ctx, ".mesh config show")).unwrap();

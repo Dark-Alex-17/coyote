@@ -1098,6 +1098,7 @@ mod loopback {
                 request_timeout: SHORT_REQUEST_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
         )
         .await
@@ -1137,6 +1138,7 @@ mod loopback {
                 request_timeout: SHORT_REQUEST_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
         )
         .await

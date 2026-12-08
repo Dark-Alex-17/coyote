@@ -1,0 +1,9 @@
+{
+  "replies": [
+    {
+      "match": "something interesting",
+      "pace_ms": 20,
+      "text": "Here is something interesting:\n\n**Octopuses have three hearts.**\n\nTwo of them pump blood through the gills, and the third sends it to the rest of the body. The third heart *stops* while the octopus swims, which is why they would rather crawl along the seafloor.\n\nWant to hear another fact?"
+    }
+  ]
+}

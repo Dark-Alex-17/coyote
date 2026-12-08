@@ -1,0 +1,28 @@
+---
+source: src/tui/tests/rich_blocks.rs
+expression: frame
+---
+"> draw it                                                                       "
+"                                                                                "
+"Euler: e^(iπ)+1=0, area π r², half 1/2, root √(x²+1) and ∑ᵢ₌₁ⁿ αᵢ.              "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo                         "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

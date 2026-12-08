@@ -1455,6 +1455,8 @@ mod tests {
     /// nor the developer's home is ever read.
     #[test]
     fn a_test_that_names_no_rnsd_finds_none() {
+        // Only a debug build reads the redirect, so only there can it leak in.
+        #[cfg(debug_assertions)]
         assert_eq!(
             std::env::var_os(TEST_RNSD_CONFIG_DIR_ENV),
             None,

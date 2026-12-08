@@ -1,0 +1,28 @@
+---
+source: src/tui/tests/mod.rs
+expression: frame
+---
+"                                                                                "
+" ┌Notifications───────────────────────────────────────────────────── 1 unread ┐ "
+" │▸  ✉ Message          Sam / build-bot: Sent the release checklist       now │ "
+" │    ┌Message────────────────────────────────────────────────── 4-10/32 ┐    │ "
+" │    │ ✉ Sam / build-bot                                            now │    │ "
+" │    │──────────────────────────────────────────────────────────────────│    │ "
+" │    │ • step 2 of the release                                          │    │ "
+" │    │ • step 3 of the release                                          │    │ "
+" │    │ • step 4 of the release                                          │    │ "
+" │    │ • step 5 of the release                                          │    │ "
+" │    │ • step 6 of the release                                          │    │ "
+" │    │ • step 7 of the release                                          │    │ "
+" │    │ • step 8 of the release                                          │    │ "
+" │    └j/k scroll  d dismiss  Esc back───────────────────────────────────┘    │ "
+" └j/k move  Enter open  Esc close─────────────────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

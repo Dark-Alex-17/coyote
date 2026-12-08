@@ -742,12 +742,14 @@ fn all_matrix_runs_on(ci: &Value, runner: &str) -> bool {
 }
 
 fn all_test_step(steps: &[Value]) -> usize {
-    only_position(steps, "running `cargo test --all`", |step| {
-        run(step).trim() == "cargo test --all"
-    })
+    only_position(
+        steps,
+        "running the main `cargo nextest run --all`",
+        |step| run(step).trim() == "cargo nextest run --all --profile ci -E 'not group(pty)'",
+    )
 }
 
-/// The relay scenario table in `cargo test --all` carries the relay scenarios the Scripts
+/// The relay scenario table in the main test step carries the relay scenarios the Scripts
 /// job no longer runs inline, so on the macOS leg it runs under /bin/bash 3.2, the bash
 /// the README one-liner lands in on a Mac. An empty value elsewhere means the PATH bash.
 #[test]
@@ -815,7 +817,7 @@ fn the_linux_all_leg_fetches_the_history_the_hygiene_diff_needs() {
     let test = all_test_step(steps);
     assert!(
         checkout < probe && probe < test,
-        "the origin/main probe runs after the checkout and before `cargo test --all`, or a \
+        "the origin/main probe runs after the checkout and before the main test step, or a \
          missing ref lets the hygiene checks skip silently"
     );
 }

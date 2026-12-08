@@ -1701,6 +1701,13 @@ mod tests {
         }
     }
 
+    fn disabled() -> EnvoyMemoryConfig {
+        EnvoyMemoryConfig {
+            enabled: false,
+            ..Default::default()
+        }
+    }
+
     fn store(tmp: &TempDir, config: &EnvoyMemoryConfig) -> EnvoySessions {
         EnvoySessions::open(&tmp.path, "inst", config).expect("an enabled store opens")
     }
@@ -1804,7 +1811,7 @@ mod tests {
     fn a_disabled_store_opens_to_none_and_creates_nothing() {
         let tmp = TempDir::new("envoy-sessions-disabled");
 
-        assert!(EnvoySessions::open(&tmp.path, "inst", &EnvoyMemoryConfig::default()).is_none());
+        assert!(EnvoySessions::open(&tmp.path, "inst", &disabled()).is_none());
 
         assert!(!tmp.path.join("mesh").exists());
     }
@@ -2650,8 +2657,7 @@ mod tests {
         )
         .unwrap();
 
-        let off = EnvoyMemoryConfig::default();
-        assert!(!off.enabled);
+        let off = disabled();
         assert_eq!(
             EnvoySessions::delete_identity_everywhere(&tmp.path, &off, IDENTITY_A).unwrap(),
             Forgotten {
@@ -3080,8 +3086,7 @@ mod tests {
         )
         .unwrap();
 
-        let off = EnvoyMemoryConfig::default();
-        assert!(!off.enabled);
+        let off = disabled();
         assert_eq!(
             EnvoySessions::remembered_everywhere(&tmp.path, &off)
                 .unwrap()

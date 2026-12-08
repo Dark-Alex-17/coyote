@@ -23,6 +23,7 @@ pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
 pub(crate) mod mesh_hooks;
 pub(crate) mod mesh_snapshot;
+pub(crate) mod notices;
 pub(crate) mod paths;
 pub(crate) mod prompts;
 mod rag_cache;
@@ -37,6 +38,8 @@ mod skill_policy;
 mod skill_registry;
 pub(crate) mod todo;
 mod tool_scope;
+pub(crate) mod ui_kind;
+mod ui_mode;
 mod update;
 
 #[cfg(test)]
@@ -61,6 +64,7 @@ pub use self::command_prefix::{CommandPrefix, LivePrefix, install_live_prefix, l
 use self::conflict::{InstallMode, StickyMode};
 pub use self::envoy::register_envoy_source;
 pub use self::input::{Input, vision_unsupported_message};
+pub(crate) use self::install_remote::{CLI_CONFLICT_REMEDY, InstallIo, REPL_CONFLICT_REMEDY};
 pub use self::install_remote::{
     DEFAULT_GIT_HOST, install_or_update, install_or_update_from_repl_args, uninstall_bundle,
     update_bundle,
@@ -96,22 +100,29 @@ pub use self::role::{
 };
 pub use self::round_chains::RoundChains;
 pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot};
+pub(crate) use self::session::ExitedSession;
 pub use self::session::{
-    ForkRekey, Session, SessionScope, TURN_INTERRUPTED_TEXT, labeled_session_names,
-    session_scope_dirs,
+    ForkRekey, SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, TURN_INTERRUPTED_TEXT,
+    labeled_session_names, session_scope_dirs,
 };
 #[allow(unused_imports)]
 pub use self::skill::Skill;
 #[allow(unused_imports)]
 pub use self::skill_policy::SkillPolicy;
 #[allow(unused_imports)]
-pub use self::skill_registry::{AgentToolGate, SkillRegistry};
+pub use self::skill_registry::SkillRegistry;
+#[cfg(test)]
+pub(crate) use self::skill_registry::mcp_not_enabled_warning;
 #[cfg(test)]
 pub(crate) use self::tool_scope::test_fixtures;
 pub use self::tool_scope::{
     McpPromptCompletion, McpRuntime, flatten_prompt_messages, resolve_prompt_args,
     sanitize_display_text,
 };
+pub(crate) use self::tool_scope::{escape_display_text, is_format_char};
+pub(crate) use self::ui_kind::UiKind;
+pub use self::ui_mode::UiMode;
+pub(crate) use self::ui_mode::run_ui;
 pub use self::update::run_self_update;
 use crate::client::{
     self, ClientConfig, MODELS_YAML, MessageContentToolCalls, Model, ModelType,
@@ -120,6 +131,7 @@ use crate::client::{
 };
 use crate::function::{FunctionDeclaration, Functions};
 use crate::hooks::HooksMap;
+use crate::prompt::Prompter;
 use crate::rag::Rag;
 use crate::sandbox::SANDBOX_ENV_FLAG;
 use crate::utils::*;
@@ -135,7 +147,7 @@ use fancy_regex::Regex;
 use gman::providers::SupportedProvider;
 use indexmap::IndexMap;
 use indoc::formatdoc;
-use inquire::{Confirm, Select, Text};
+use inquire::{Confirm, InquireError, Select, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -282,6 +294,7 @@ pub struct Config {
     pub save: bool,
     pub keybindings: String,
     pub command_prefix: CommandPrefix,
+    pub ui: Option<UiMode>,
     pub editor: Option<String>,
     pub wrap: Option<String>,
     pub wrap_code: bool,
@@ -366,6 +379,9 @@ pub struct Config {
     pub highlight: bool,
     pub raw_markdown: bool,
     pub theme: Option<String>,
+    pub tui_chart_height: u16,
+    pub tui_chart_hint: bool,
+    pub tui_composer_markdown: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -390,6 +406,7 @@ impl Default for Config {
             save: false,
             keybindings: "emacs".into(),
             command_prefix: CommandPrefix::default(),
+            ui: None,
             editor: None,
             wrap: None,
             wrap_code: false,
@@ -463,6 +480,9 @@ impl Default for Config {
             highlight: true,
             raw_markdown: false,
             theme: None,
+            tui_chart_height: 12,
+            tui_chart_hint: false,
+            tui_composer_markdown: true,
             left_prompt: None,
             right_prompt: None,
 
@@ -485,14 +505,16 @@ pub fn default_messages_file() -> PathBuf {
     }
 }
 
-pub fn install_builtins() -> Result<()> {
+/// Skip mode never reaches the prompter; it is threaded through because
+/// the installers share their conflict path with the prompting modes.
+pub fn install_builtins(prompter: &dyn Prompter) -> Result<()> {
     hooks::sweep_stale_payload_files();
     Functions::install_builtin_global_tools(false)?;
-    Agent::install_builtin_agents(InstallMode::Skip)?;
+    Agent::install_builtin_agents(InstallMode::Skip, prompter)?;
     Macro::install_macros(false)?;
     Skill::install_builtin_skills(false)?;
-    hooks::install_builtin_hooks(InstallMode::Skip, &mut StickyMode::None)?;
-    Role::install_builtin_role_hooks(InstallMode::Skip, &mut StickyMode::None)?;
+    hooks::install_builtin_hooks(InstallMode::Skip, &mut StickyMode::None, prompter)?;
+    Role::install_builtin_role_hooks(InstallMode::Skip, &mut StickyMode::None, prompter)?;
     Ok(())
 }
 
@@ -580,7 +602,16 @@ impl InstallFilter {
     }
 }
 
-pub fn install_assets(category: AssetCategory) -> Result<()> {
+/// Reinstalls one bundled category over the user's copies. The overwrite
+/// is confirmed first unless `assume_yes`; a run with nowhere to ask is
+/// refused before anything is written, and `remedy` names what the caller
+/// offers instead of the question (the CLI has `--yes`, the REPL nothing).
+pub fn install_assets(
+    category: AssetCategory,
+    prompter: &dyn Prompter,
+    assume_yes: bool,
+    remedy: &str,
+) -> Result<()> {
     let (label, target) = match category {
         AssetCategory::Agents => ("agents", paths::agents_data_dir()),
         AssetCategory::Macros => ("macros", paths::macros_dir()),
@@ -590,21 +621,25 @@ pub fn install_assets(category: AssetCategory) -> Result<()> {
         AssetCategory::McpConfig => ("MCP config", paths::mcp_config_file()),
     };
 
-    if !confirm_asset_overwrite(category, label, &target)? {
+    if !assume_yes && !confirm_asset_overwrite(category, label, &target, prompter, remedy)? {
         println!("Aborted. No files were changed.");
         return Ok(());
     }
 
     match category {
-        AssetCategory::Agents => Agent::install_builtin_agents(InstallMode::Force)?,
+        AssetCategory::Agents => Agent::install_builtin_agents(InstallMode::Force, prompter)?,
         AssetCategory::Macros => Macro::install_macros(true)?,
         AssetCategory::Functions => Functions::install_builtin_global_tools(true)?,
         AssetCategory::Skills => Skill::install_builtin_skills(true)?,
         AssetCategory::Hooks => {
-            let mut sticky = StickyMode::None;
-            hooks::install_builtin_hooks(InstallMode::Prompt, &mut sticky)?;
-            Role::install_builtin_role_hooks(InstallMode::Prompt, &mut sticky)?;
-            Agent::install_builtin_agent_hooks(InstallMode::Prompt, &mut sticky)?;
+            let mut sticky = if assume_yes {
+                StickyMode::KeepAll
+            } else {
+                StickyMode::None
+            };
+            hooks::install_builtin_hooks(InstallMode::Prompt, &mut sticky, prompter)?;
+            Role::install_builtin_role_hooks(InstallMode::Prompt, &mut sticky, prompter)?;
+            Agent::install_builtin_agent_hooks(InstallMode::Prompt, &mut sticky, prompter)?;
         }
         AssetCategory::McpConfig => Functions::install_mcp_config()?,
     }
@@ -614,10 +649,14 @@ pub fn install_assets(category: AssetCategory) -> Result<()> {
     Ok(())
 }
 
-fn confirm_asset_overwrite(category: AssetCategory, label: &str, target: &Path) -> Result<bool> {
-    if !*IS_STDOUT_TERMINAL {
-        return Ok(true);
-    }
+fn confirm_asset_overwrite(
+    category: AssetCategory,
+    label: &str,
+    target: &Path,
+    prompter: &dyn Prompter,
+    remedy: &str,
+) -> Result<bool> {
+    crate::prompt::require_human(prompter, format_args!("reinstall bundled {label}"), remedy)?;
     let body = match category {
         AssetCategory::McpConfig => format!(
             "This merges the bundled MCP server template into your configuration \
@@ -631,7 +670,8 @@ fn confirm_asset_overwrite(category: AssetCategory, label: &str, target: &Path) 
              scripts in {}, the roles hooks directory, and each bundled \
              agent's hooks directory. Where a local copy differs from the \
              bundled version you are asked per file whether to keep or \
-             replace it; non-interactive runs keep local files.",
+             replace it. Without a terminal the refresh is refused unless \
+             --yes is given, and with --yes every edited hook is kept.",
             target.display()
         ),
         _ => format!(
@@ -642,10 +682,8 @@ fn confirm_asset_overwrite(category: AssetCategory, label: &str, target: &Path) 
             target.display()
         ),
     };
-    let prompt = format!("{} {body}\nContinue? [y/N] ", warning_text("WARNING:"));
-    let answer = read_single_key(&['y', 'Y', 'n', 'N'], 'n', &prompt)?;
-
-    Ok(matches!(answer, 'y' | 'Y'))
+    println!("{} {body}", warning_text("WARNING:"));
+    crate::prompt::confirm_with_help(prompter, "Continue?", false, &body)
 }
 
 pub fn default_sessions_dir() -> PathBuf {
@@ -848,9 +886,9 @@ impl Config {
                     if inspection {
                         return Ok(Self::default());
                     }
-                    if *IS_STDOUT_TERMINAL {
-                        create_config_file(&config_path).await?;
-                    }
+                    // Without a terminal the wizard refuses in the shared
+                    // shape before writing anything.
+                    create_config_file(&config_path).await?;
                     Self::load_from_file(&config_path)?
                 }
             }
@@ -1038,12 +1076,21 @@ bitflags::bitflags! {
     }
 }
 
+impl StateFlags {
+    /// What the user has entered: a role, session, RAG or agent. The
+    /// other flags are capabilities that are on or off regardless.
+    pub const CONTEXT: Self = Self::ROLE
+        .union(Self::SESSION_EMPTY)
+        .union(Self::SESSION)
+        .union(Self::RAG)
+        .union(Self::AGENT);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssertState {
     True(StateFlags),
     False(StateFlags),
     TrueFalse(StateFlags, StateFlags),
-    Equal(StateFlags),
 }
 
 impl AssertState {
@@ -1051,8 +1098,10 @@ impl AssertState {
         AssertState::False(StateFlags::empty())
     }
 
+    /// No role, session, RAG or agent is active. Capability flags such as
+    /// `FUNCTION_CALLING` describe the config, not the context, and are ignored.
     pub fn bare() -> Self {
-        AssertState::Equal(StateFlags::empty())
+        AssertState::False(StateFlags::CONTEXT)
     }
 
     pub fn assert(self, flags: StateFlags) -> bool {
@@ -1063,12 +1112,25 @@ impl AssertState {
                 (true_flags & flags != StateFlags::empty())
                     && (false_flags & flags == StateFlags::empty())
             }
-            AssertState::Equal(check_flags) => check_flags == flags,
         }
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "first-run config wizard; runs before any UI starts"
+)]
 pub async fn create_config_file(config_path: &Path) -> Result<()> {
+    let prompter = crate::prompt::InquirePrompter::new(Arc::default());
+    crate::prompt::require_human(
+        &prompter,
+        format_args!("create the config file at '{}'", config_path.display()),
+        ".",
+    )?;
+    debug_assert!(
+        !crate::tui::active(),
+        "the first-run wizard draws inquire widgets straight on the terminal and never runs under the UI"
+    );
     let ans = Confirm::new("No config file, create a new one?")
         .with_default(true)
         .prompt()?;
@@ -1080,19 +1142,19 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
         return create_config_file_sandbox(config_path).await;
     }
 
-    let provider_choice = prompt_provider_choice()?;
+    let provider_choice = prompt_provider_choice(&prompter)?;
     let mut vault = match &provider_choice {
         None => Vault::default_local(),
         Some(provider) => Vault::from_provider(provider.clone()),
     };
-    create_vault_password_file(&mut vault)?;
+    create_vault_password_file(&mut vault, &prompter, &mut |note| println!("{note}"))?;
     if provider_choice.is_some() {
         vault.validate_round_trip()?;
     }
 
     let client = Select::new("API Provider (required):", list_client_types()).prompt()?;
 
-    let (model, clients_config) = create_client_config(client, &vault).await?;
+    let (model, clients_config) = create_client_config(client, &vault, &prompter).await?;
     let secrets = match &provider_choice {
         None => json!({
             "vault_password_file": vault.local_password_file()?.display().to_string()
@@ -1104,10 +1166,17 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
         }
     };
 
-    let config_data = render_config_template(&model, Some(&secrets), &clients_config)?;
+    let command_prefix = prompt_command_prefix()?;
+
+    let config_data =
+        render_config_template(&model, Some(&secrets), &clients_config, command_prefix)?;
     write_config_file(config_path, &config_data)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "first-run config wizard; runs before any UI starts"
+)]
 async fn create_config_file_sandbox(config_path: &Path) -> Result<()> {
     let client = Select::new("API Provider (required):", list_client_types()).prompt()?;
 
@@ -1148,16 +1217,61 @@ async fn create_config_file_sandbox(config_path: &Path) -> Result<()> {
 
     let model = set_client_models_config(&mut client_config, client).await?;
 
-    let config_data = render_config_template(&model, None, &json!([client_config]))?;
+    let command_prefix = prompt_command_prefix()?;
+
+    let config_data =
+        render_config_template(&model, None, &json!([client_config]), command_prefix)?;
     write_config_file(config_path, &config_data)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixChoice(CommandPrefix);
+
+impl PrefixChoice {
+    const ALL: [Self; 3] = [
+        Self(CommandPrefix::Dot),
+        Self(CommandPrefix::Slash),
+        Self(CommandPrefix::Both),
+    ];
+}
+
+impl std::fmt::Display for PrefixChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            CommandPrefix::Dot => ". (the default: .info)",
+            CommandPrefix::Slash => "/ (/info)",
+            CommandPrefix::Both => "both (. or /)",
+        })
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "first-run config wizard; runs before any UI starts"
+)]
+fn prompt_command_prefix() -> Result<CommandPrefix> {
+    command_prefix_from_answer(Select::new("Command prefix:", PrefixChoice::ALL.to_vec()).prompt())
+}
+
+/// Esc on this last question keeps the default instead of throwing away the
+/// setup already done; Ctrl+C still aborts the wizard.
+fn command_prefix_from_answer(
+    answer: std::result::Result<PrefixChoice, InquireError>,
+) -> Result<CommandPrefix> {
+    match answer {
+        Ok(choice) => Ok(choice.0),
+        Err(InquireError::OperationCanceled) => Ok(CommandPrefix::Dot),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn render_config_template(
     model: &str,
     secrets: Option<&serde_json::Value>,
     clients: &serde_json::Value,
+    command_prefix: CommandPrefix,
 ) -> Result<String> {
-    render_config_template_from(CONFIG_TEMPLATE, model, secrets, clients)
+    render_config_template_from(CONFIG_TEMPLATE, model, secrets, clients, command_prefix)
 }
 
 fn render_config_template_from(
@@ -1165,6 +1279,7 @@ fn render_config_template_from(
     model: &str,
     secrets: Option<&serde_json::Value>,
     clients: &serde_json::Value,
+    command_prefix: CommandPrefix,
 ) -> Result<String> {
     let to_yaml = |value: &serde_json::Value| {
         serde_yaml::to_string(value).with_context(|| "Failed to create config")
@@ -1179,11 +1294,37 @@ fn render_config_template_from(
     };
     let clients_block = to_yaml(&json!({ CLIENTS_FIELD: clients }))?;
 
-    Ok(template
+    let config = template
         .replace("\r\n", "\n")
         .replacen("__MODEL_BLOCK__\n", &model_block, 1)
         .replacen("__SECRETS_BLOCK__\n", &secrets_block, 1)
-        .replacen("__CLIENTS_BLOCK__\n", &clients_block, 1))
+        .replacen("__CLIENTS_BLOCK__\n", &clients_block, 1);
+    set_command_prefix_line(config, command_prefix)
+}
+
+/// Rewrites the value on the template's `command_prefix:` line and pads it
+/// so the trailing comment keeps its column, or sits one space after a
+/// value that reaches it.
+///
+/// The template must hold exactly one line starting with `command_prefix: `
+/// and that line must end in a `#` comment. `Dot` leaves the template
+/// byte-identical. A missing line or comment is an error.
+fn set_command_prefix_line(mut config: String, command_prefix: CommandPrefix) -> Result<String> {
+    let start = config
+        .find("\ncommand_prefix: ")
+        .ok_or_else(|| anyhow!("the config template has no `command_prefix:` line"))?
+        + 1;
+    let end = config[start..]
+        .find('\n')
+        .map_or(config.len(), |offset| start + offset);
+    let comment_column = config[start..end].find('#').ok_or_else(|| {
+        anyhow!("the config template's `command_prefix:` line has no trailing comment")
+    })?;
+    let head = format!("command_prefix: {command_prefix}");
+    let width = comment_column.max(head.len() + 1);
+    let line = format!("{head:<width$}{}", &config[start + comment_column..end]);
+    config.replace_range(start..end, &line);
+    Ok(config)
 }
 
 fn write_config_file(config_path: &Path, config_data: &str) -> Result<()> {
@@ -1475,7 +1616,13 @@ clients:
         let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered = render_config_template("openai:gpt-4o", Some(&secrets), &clients).unwrap();
+        let rendered = render_config_template(
+            "openai:gpt-4o",
+            Some(&secrets),
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__MODEL_BLOCK__"));
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
@@ -1505,8 +1652,13 @@ clients:
     fn config_template_renders_parseable_sandbox_config() {
         let clients = json!([{ "type": "claude" }]);
 
-        let rendered =
-            render_config_template("claude:claude-sonnet-4-20250514", None, &clients).unwrap();
+        let rendered = render_config_template(
+            "claude:claude-sonnet-4-20250514",
+            None,
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
 
@@ -1528,9 +1680,14 @@ clients:
         let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered =
-            render_config_template_from(&crlf_template, "openai:gpt-4o", Some(&secrets), &clients)
-                .unwrap();
+        let rendered = render_config_template_from(
+            &crlf_template,
+            "openai:gpt-4o",
+            Some(&secrets),
+            &clients,
+            CommandPrefix::Dot,
+        )
+        .unwrap();
 
         assert!(!rendered.contains("__MODEL_BLOCK__"));
         assert!(!rendered.contains("__SECRETS_BLOCK__"));
@@ -1540,6 +1697,165 @@ clients:
         let cfg = Config::load_from_str(&rendered).unwrap();
         assert_eq!(cfg.model_id, "openai:gpt-4o");
         assert_eq!(cfg.clients.len(), 1);
+    }
+
+    #[test]
+    fn config_template_renders_the_chosen_command_prefix() {
+        let template_line = CONFIG_TEMPLATE
+            .lines()
+            .find(|line| line.starts_with("command_prefix: "))
+            .unwrap();
+        let comment_column = template_line.find('#').unwrap();
+        let comment = &template_line[comment_column..];
+        let secrets = json!({ "vault_password_file": "/home/user/.coyote_password" });
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+
+        for prefix in [
+            CommandPrefix::Dot,
+            CommandPrefix::Slash,
+            CommandPrefix::Both,
+        ] {
+            for secrets in [Some(&secrets), None] {
+                let rendered =
+                    render_config_template("openai:gpt-4o", secrets, &clients, prefix).unwrap();
+
+                let lines: Vec<&str> = rendered
+                    .lines()
+                    .filter(|line| line.starts_with("command_prefix:"))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{prefix}: {lines:?}");
+                let line = lines[0];
+                assert!(line.starts_with(&format!("command_prefix: {prefix} ")));
+                assert_eq!(line.find('#'), Some(comment_column), "{line}");
+                assert_eq!(&line[comment_column..], comment);
+
+                let cfg = Config::load_from_str(&rendered).unwrap();
+                assert_eq!(cfg.command_prefix, prefix);
+            }
+        }
+    }
+
+    #[test]
+    fn config_template_render_with_dot_leaves_the_command_prefix_line_untouched() {
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
+        let template_line = CONFIG_TEMPLATE
+            .lines()
+            .find(|line| line.starts_with("command_prefix: "))
+            .unwrap();
+
+        assert!(rendered.lines().any(|line| line == template_line));
+    }
+
+    #[test]
+    fn config_template_render_fails_without_a_command_prefix_line() {
+        let template = CONFIG_TEMPLATE.replace("command_prefix: ", "prefix: ");
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+
+        assert!(
+            render_config_template_from(
+                &template,
+                "openai:gpt-4o",
+                None,
+                &clients,
+                CommandPrefix::Dot
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn set_command_prefix_line_fails_without_the_line() {
+        let err = set_command_prefix_line(
+            "model: x\nkeybindings: emacs\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "the config template has no `command_prefix:` line"
+        );
+    }
+
+    #[test]
+    fn set_command_prefix_line_fails_without_a_trailing_comment() {
+        let err = set_command_prefix_line(
+            "model: x\ncommand_prefix: dot\nkeybindings: emacs\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "the config template's `command_prefix:` line has no trailing comment"
+        );
+    }
+
+    #[test]
+    fn set_command_prefix_line_keeps_a_space_before_a_near_comment() {
+        let config = set_command_prefix_line(
+            "model: x\ncommand_prefix: dot # prefix\n".into(),
+            CommandPrefix::Slash,
+        )
+        .unwrap();
+
+        assert_eq!(config, "model: x\ncommand_prefix: slash # prefix\n");
+    }
+
+    #[test]
+    fn prefix_choices_cover_every_command_prefix_once() {
+        let names: Vec<String> = PrefixChoice::ALL
+            .iter()
+            .map(|choice| choice.0.to_string())
+            .collect();
+
+        assert_eq!(names, CommandPrefix::NAMES);
+        for name in CommandPrefix::NAMES {
+            let prefix: CommandPrefix = serde_yaml::from_str(name).unwrap();
+            assert_eq!(
+                PrefixChoice::ALL
+                    .iter()
+                    .filter(|choice| choice.0 == prefix)
+                    .count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_choice_labels_match_the_wizard_options() {
+        assert_eq!(
+            PrefixChoice::ALL.map(|choice| choice.to_string()),
+            [". (the default: .info)", "/ (/info)", "both (. or /)"]
+        );
+    }
+
+    #[test]
+    fn each_command_prefix_answer_maps_to_its_prefix() {
+        for choice in PrefixChoice::ALL {
+            assert_eq!(command_prefix_from_answer(Ok(choice)).unwrap(), choice.0);
+        }
+    }
+
+    #[test]
+    fn esc_on_the_command_prefix_question_keeps_the_dot_default() {
+        assert_eq!(
+            command_prefix_from_answer(Err(InquireError::OperationCanceled)).unwrap(),
+            CommandPrefix::Dot
+        );
+    }
+
+    #[test]
+    fn ctrl_c_on_the_command_prefix_question_aborts_the_wizard() {
+        let err = command_prefix_from_answer(Err(InquireError::OperationInterrupted)).unwrap_err();
+
+        assert!(matches!(
+            err.downcast_ref::<InquireError>(),
+            Some(InquireError::OperationInterrupted)
+        ));
     }
 
     #[test]
@@ -1570,6 +1886,53 @@ clients:
         assert!(example.contains("Spawned children and graph nodes always use 5m"));
         let cfg = Config::load_from_str(example).unwrap();
         assert_eq!(cfg.prompt_cache_ttl, None);
+    }
+
+    #[test]
+    fn config_template_documents_tui_chart_height() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_chart_height: 12 "));
+            assert!(text.contains("from 6 to 30. A chart's own `height`"));
+        }
+        assert_eq!(Config::default().tui_chart_height, 12);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert_eq!(cfg.tui_chart_height, 12);
+        let cfg = Config::load_from_str("tui_chart_height: 20\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert_eq!(app.tui_chart_height, 20);
+    }
+
+    #[test]
+    fn config_template_documents_tui_chart_hint() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_chart_hint: false "));
+            assert!(text.contains("The REPL and one-shot runs never send it"));
+        }
+        assert!(!Config::default().tui_chart_hint);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(!cfg.tui_chart_hint);
+        let cfg = Config::load_from_str("tui_chart_hint: true\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(app.tui_chart_hint);
+    }
+
+    #[test]
+    fn config_template_documents_tui_composer_markdown() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            let text = text.replace("\r\n", "\n");
+            assert!(text.contains(
+                "\ntui_composer_markdown: true      # Colors the markdown in your draft as you type it in the TUI composer: `code`, **bold**,\n                                 # *italic*, headings, lists, links and ``` code blocks. The marks stay visible, just dimmed. Off when NO_COLOR is set\n"
+            ));
+        }
+        assert!(Config::default().tui_composer_markdown);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(cfg.tui_composer_markdown);
+        let cfg = Config::load_from_str("tui_composer_markdown: false\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(!app.tui_composer_markdown);
     }
 
     #[test]
@@ -1633,6 +1996,40 @@ clients:
     }
 
     #[test]
+    fn config_template_documents_ui() {
+        assert!(CONFIG_TEMPLATE.contains(
+            "\nui: null                         # Which shell starts for an interactive run. null = the TUI when stdin and stdout are terminals,\n                                 # the REPL otherwise. `tui` or --tui picks the TUI, `repl` or --repl the REPL\n"
+        ));
+        assert!(CONFIG_TEMPLATE.contains(
+            "\neditor: null                     # Specifies the editor used to edit the input buffer or session. (e.g. vim, emacs, nano, hx). Defaults to $VISUAL, then $EDITOR\n"
+        ));
+        assert!(CONFIG_TEMPLATE.contains(
+            "\ntheme: null                      # null = ask the terminal for its background and use the matching built-in theme (dark when\n                                 # the terminal does not answer); `light` or `dark` picks one. COYOTE_THEME is used while theme is null.\n"
+        ));
+        assert!(!CONFIG_TEMPLATE.to_ascii_lowercase().contains("light_theme"));
+        let example = include_str!("../../config.example.yaml");
+        for (label, text) in [
+            ("config-template.yaml", CONFIG_TEMPLATE),
+            ("config.example.yaml", example),
+        ] {
+            assert!(
+                !text.contains("COYOTE_UI"),
+                "{label} names COYOTE_UI, which coyote does not read"
+            );
+            assert!(
+                !text.contains("tui_dump_on_exit"),
+                "{label} documents tui_dump_on_exit, which coyote no longer reads"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_still_holding_tui_dump_on_exit_loads() {
+        let cfg = Config::load_from_str("ui: tui\ntui_dump_on_exit: true\n").unwrap();
+        assert_eq!(cfg.ui, Some(UiMode::Tui));
+    }
+
+    #[test]
     fn config_template_documents_child_sessions() {
         assert!(CONFIG_TEMPLATE.contains("\nchild_sessions: null"));
         assert!(CONFIG_TEMPLATE.contains("# ---- Child Sessions ----"));
@@ -1661,12 +2058,25 @@ clients:
 
     #[test]
     fn config_example_parses_with_dot_command_prefix() {
-        let example = include_str!("../../config.example.yaml");
+        let example = include_str!("../../config.example.yaml").replace("\r\n", "\n");
+        let example = example.as_str();
         assert!(example.contains("command_prefix: dot"));
         assert!(example.contains("\nmemory_round_chains: supersede"));
+        assert!(example.contains(
+            "\nui: null                         # Which shell starts for an interactive run. null = the TUI when stdin and stdout are terminals,\n                                 # the REPL otherwise. `tui` or --tui picks the TUI, `repl` or --repl the REPL\n"
+        ));
+        assert!(example.contains(
+            "\neditor: null                     # Specifies the editor used to edit the input buffer or session. (e.g. vim, emacs, nano, hx). Defaults to $VISUAL, then $EDITOR\n"
+        ));
+        assert!(example.contains(
+            "\ntheme: null                      # null = ask the terminal for its background and use the matching built-in theme (dark when\n                                 # the terminal does not answer); `light` or `dark` picks one. COYOTE_THEME is used while theme is null.\n"
+        ));
+        assert!(!example.to_ascii_lowercase().contains("light_theme"));
         let cfg = Config::load_from_str(example).unwrap();
         assert_eq!(cfg.command_prefix, CommandPrefix::Dot);
         assert_eq!(cfg.memory_round_chains, RoundChains::Supersede);
+        assert_eq!(cfg.ui, None);
+        assert_eq!(cfg.theme, None);
     }
 
     #[test]
@@ -1807,7 +2217,8 @@ clients:
     #[test]
     fn config_template_and_example_document_every_mesh_key() {
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
-        let rendered = render_config_template("openai:gpt-4o", None, &clients).unwrap();
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
 
         let serialized = serde_yaml::to_value(MeshConfig::default()).unwrap();
         let struct_keys = mesh_keys_in(&serialized);
@@ -1897,7 +2308,8 @@ clients:
     fn config_template_renders_with_empty_hooks() {
         let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
 
-        let rendered = render_config_template("openai:gpt-4o", None, &clients).unwrap();
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
 
         assert!(rendered.contains("\nhooks:"));
         assert!(!rendered.contains("global_hooks"));
@@ -1984,12 +2396,47 @@ hooks:
     }
 
     #[test]
-    fn assert_state_bare_only_empty() {
+    fn assert_state_bare_rejects_any_context() {
         let bare = AssertState::bare();
 
         assert!(bare.assert(StateFlags::empty()));
-        assert!(!bare.assert(StateFlags::ROLE));
-        assert!(!bare.assert(StateFlags::SESSION));
+        for flag in [
+            StateFlags::ROLE,
+            StateFlags::SESSION_EMPTY,
+            StateFlags::SESSION,
+            StateFlags::AGENT,
+            StateFlags::RAG,
+        ] {
+            assert!(!bare.assert(flag), "{flag:?}");
+        }
+    }
+
+    #[test]
+    fn assert_state_bare_ignores_capability_flags() {
+        let bare = AssertState::bare();
+        let capabilities =
+            StateFlags::FUNCTION_CALLING | StateFlags::AUTO_CONTINUE | StateFlags::SKILLS_ENABLED;
+
+        assert!(bare.assert(capabilities));
+        for flag in [
+            StateFlags::ROLE,
+            StateFlags::SESSION,
+            StateFlags::AGENT,
+            StateFlags::RAG,
+        ] {
+            assert!(!bare.assert(capabilities | flag), "{flag:?}");
+        }
+    }
+
+    /// A new flag must be classed as context or capability, or `bare()`
+    /// silently ignores it.
+    #[test]
+    fn assert_state_flags_split_into_context_and_capabilities() {
+        let capabilities =
+            StateFlags::FUNCTION_CALLING | StateFlags::AUTO_CONTINUE | StateFlags::SKILLS_ENABLED;
+
+        assert_eq!(StateFlags::CONTEXT | capabilities, StateFlags::all());
+        assert!(StateFlags::CONTEXT.intersection(capabilities).is_empty());
     }
 
     #[test]
@@ -2043,16 +2490,6 @@ hooks:
         assert!(!state.assert(StateFlags::empty()));
         assert!(!state.assert(StateFlags::SESSION));
         assert!(!state.assert(StateFlags::ROLE | StateFlags::SESSION));
-    }
-
-    #[test]
-    fn assert_state_equal_exact_match() {
-        let state = AssertState::Equal(StateFlags::ROLE | StateFlags::SESSION);
-
-        assert!(state.assert(StateFlags::ROLE | StateFlags::SESSION));
-        assert!(!state.assert(StateFlags::ROLE));
-        assert!(!state.assert(StateFlags::SESSION));
-        assert!(!state.assert(StateFlags::empty()));
     }
 
     #[tokio::test]
@@ -2247,12 +2684,14 @@ hooks:
         // Drives the exact three installers `install_assets(Hooks)` runs,
         // threading one sticky scope through all of them.
         let refresh = |sticky: &mut StickyMode| {
-            hooks::install_builtin_hooks(InstallMode::Prompt, sticky).unwrap();
+            hooks::install_builtin_hooks(InstallMode::Prompt, sticky, &prompt_script::Scripted)
+                .unwrap();
             role::install_and_reconcile_role_hooks(
                 &role_dir,
                 &shipped,
                 InstallMode::Prompt,
                 sticky,
+                &prompt_script::Scripted,
             )
             .unwrap();
             agent::install_and_reconcile_agent_hooks(
@@ -2260,6 +2699,7 @@ hooks:
                 &shipped,
                 InstallMode::Prompt,
                 sticky,
+                &prompt_script::Scripted,
             )
             .unwrap();
         };
@@ -2326,21 +2766,165 @@ hooks:
         use crate::config::conflict::prompt_script;
 
         let _guard = TestConfigDirGuard::new("install-builtins-startup");
-        install_builtins().unwrap();
+        install_builtins(&prompt_script::Scripted).unwrap();
         let notify = paths::hooks_dir().join("notify.sh");
         fs::write(&notify, "# local edit").unwrap();
 
         // A forced terminal with no scripted answers: any prompt would panic
         // and the counter would move.
         let script = prompt_script::install(&[]);
-        install_builtins().unwrap();
+        install_builtins(&prompt_script::Scripted).unwrap();
         assert_eq!(prompt_script::prompts_asked(), 0);
         assert_eq!(read_to_string(&notify).unwrap(), "# local edit");
         drop(script);
 
         let _script = prompt_script::install_non_interactive();
-        install_builtins().unwrap();
+        install_builtins(&prompt_script::Scripted).unwrap();
         assert_eq!(prompt_script::prompts_asked(), 0);
         assert_eq!(read_to_string(&notify).unwrap(), "# local edit");
+    }
+
+    /// `--install-builtins hooks --yes` on a terminal starts the hook
+    /// installers in keep-all mode: no conflict menu, local edits kept.
+    #[test]
+    #[serial_test::serial]
+    fn with_yes_a_hooks_reinstall_asks_nothing_and_keeps_a_local_edit() {
+        use crate::config::conflict::prompt_script;
+        use crate::prompt::ScriptedPrompter;
+
+        let _guard = TestConfigDirGuard::new("install-builtins-hooks-yes");
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        install_builtins(&prompt_script::Scripted).unwrap();
+        let notify = paths::hooks_dir().join("notify.sh");
+        fs::write(&notify, "# local edit").unwrap();
+
+        let _script = prompt_script::install(&[]);
+        let prompter = ScriptedPrompter::refusing();
+
+        install_assets(AssetCategory::Hooks, &prompter, true, ".").unwrap();
+
+        assert!(prompter.requests().is_empty());
+        assert_eq!(read_to_string(&notify).unwrap(), "# local edit");
+    }
+
+    /// Under the full-screen UI the overwrite warning is followed by a
+    /// Confirm through the prompter, defaulting to no, instead of a raw
+    /// keypress read.
+    #[test]
+    #[serial_test::serial]
+    fn confirm_asset_overwrite_under_the_tui_asks_through_the_prompter() {
+        use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
+
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]);
+
+        let proceed = confirm_asset_overwrite(
+            AssetCategory::Macros,
+            "macros",
+            Path::new("/tmp/coyote-macros"),
+            &prompter,
+            ".",
+        )
+        .unwrap();
+
+        assert!(proceed);
+        let requests = prompter.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].action, PromptAction::Confirm);
+        assert_eq!(requests[0].question, "Continue?");
+        assert_eq!(requests[0].default, Some(json!(false)));
+        assert_eq!(
+            requests[0].help.as_deref(),
+            Some(
+                "Reinstalling bundled macros overwrites every bundled macros in \
+                 /tmp/coyote-macros with this build's packaged versions. Local changes to bundled \
+                 macros will be lost; macros you created yourself are left \
+                 untouched."
+            )
+        );
+
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+        let proceed = confirm_asset_overwrite(
+            AssetCategory::Hooks,
+            "hooks",
+            Path::new("/tmp/coyote-hooks"),
+            &prompter,
+            ".",
+        )
+        .unwrap();
+        assert!(!proceed);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn without_a_terminal_a_builtin_reinstall_is_refused_and_writes_nothing() {
+        use crate::config::conflict::prompt_script;
+        use crate::prompt::ScriptedPrompter;
+
+        let _guard = TestConfigDirGuard::new("install-builtins-no-tty");
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install_non_interactive();
+        let prompter = ScriptedPrompter::refusing();
+
+        let err =
+            install_assets(AssetCategory::Macros, &prompter, false, " or pass --yes.").unwrap_err();
+
+        assert!(
+            err.to_string().starts_with(
+                "Refusing to reinstall bundled macros non-interactively. \
+                 Re-run in a terminal or pass --yes."
+            ),
+            "{err}"
+        );
+        assert!(prompter.requests().is_empty());
+        assert!(!paths::macros_dir().exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn with_yes_a_macros_reinstall_asks_nothing_and_overwrites_a_local_edit() {
+        use crate::config::conflict::prompt_script;
+        use crate::prompt::ScriptedPrompter;
+
+        let _guard = TestConfigDirGuard::new("install-builtins-yes");
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install_non_interactive();
+        let prompter = ScriptedPrompter::refusing();
+        let edited = paths::macros_dir().join("record-miss.yaml");
+        fs::create_dir_all(paths::macros_dir()).unwrap();
+        fs::write(&edited, "name: local-edit\n").unwrap();
+
+        install_assets(AssetCategory::Macros, &prompter, true, " or pass --yes.").unwrap();
+
+        assert!(prompter.requests().is_empty());
+        assert_eq!(
+            fs::read_to_string(&edited).unwrap(),
+            include_str!("../../assets/macros/record-miss.yaml"),
+            "the local edit survived a --yes macros reinstall"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn without_a_terminal_create_config_file_refuses_before_writing() {
+        use crate::config::conflict::prompt_script;
+
+        let _guard = TestConfigDirGuard::new("create-config-no-tty");
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install_non_interactive();
+        let config_path = _guard.path.join("config.yaml");
+
+        let err = create_config_file(&config_path).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Refusing to create the config file at '{}' non-interactively. \
+                 Re-run in a terminal.",
+                config_path.display()
+            )
+        );
+        assert!(!config_path.exists());
+        assert_eq!(fs::read_dir(&_guard.path).unwrap().count(), 0);
     }
 }

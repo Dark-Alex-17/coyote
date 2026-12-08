@@ -18,6 +18,8 @@ use log::debug;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(all(test, unix))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -115,6 +117,14 @@ pub(crate) struct CardCadence {
     /// Added to the clock, so a test can let hours pass at once.
     #[cfg(test)]
     skew: Mutex<Duration>,
+    /// How many background fetches of each destination are spawned and not yet done, so
+    /// a test can wait for the node to stop linking to a peer on its own.
+    #[cfg(all(test, unix))]
+    running: Arc<Mutex<HashMap<String, usize>>>,
+    /// Grants queued for `drive_card_cadence` and not yet handled, any of which may
+    /// start a background fetch.
+    #[cfg(all(test, unix))]
+    pending_grants: PendingGrants,
 }
 
 #[derive(Default)]
@@ -151,6 +161,53 @@ struct Admission {
     deferred: bool,
 }
 
+/// One background fetch counted in `CardCadence::running` for as long as it is held.
+#[cfg(all(test, unix))]
+struct RunningFetch {
+    running: Arc<Mutex<HashMap<String, usize>>>,
+    destination: String,
+}
+
+#[cfg(all(test, unix))]
+impl Drop for RunningFetch {
+    fn drop(&mut self) {
+        if let Some(count) = self.running.lock().get_mut(&self.destination) {
+            *count -= 1;
+        }
+    }
+}
+
+/// How many grants are queued for `drive_card_cadence` and not yet handled. The trust
+/// store's observer holds one end, the node's cadence the other.
+#[cfg(all(test, unix))]
+#[derive(Clone, Default)]
+pub(crate) struct PendingGrants(Arc<AtomicUsize>);
+
+#[cfg(all(test, unix))]
+impl PendingGrants {
+    fn queue(&self) -> PendingGrant {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        PendingGrant(self.0.clone())
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// One grant counted in `PendingGrants` for as long as it is held. It travels with the
+/// grant through the queue, so a grant the driver handled, or one dropped with the
+/// queue when the node stops, is no longer counted.
+#[cfg(all(test, unix))]
+struct PendingGrant(Arc<AtomicUsize>);
+
+#[cfg(all(test, unix))]
+impl Drop for PendingGrant {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Default for CardCadence {
     fn default() -> Self {
         Self {
@@ -159,6 +216,10 @@ impl Default for CardCadence {
             deferred_changed: Arc::new(Notify::new()),
             #[cfg(test)]
             skew: Mutex::default(),
+            #[cfg(all(test, unix))]
+            running: Arc::default(),
+            #[cfg(all(test, unix))]
+            pending_grants: PendingGrants::default(),
         }
     }
 }
@@ -203,6 +264,44 @@ impl CardCadence {
     #[cfg(test)]
     pub(crate) fn advance(&self, by: Duration) {
         *self.skew.lock() += by;
+    }
+
+    /// Counts a background fetch of `destination` as running until the guard drops.
+    #[cfg(all(test, unix))]
+    fn start_running(&self, destination: &str) -> RunningFetch {
+        *self
+            .running
+            .lock()
+            .entry(destination.to_string())
+            .or_default() += 1;
+        RunningFetch {
+            running: self.running.clone(),
+            destination: destination.to_string(),
+        }
+    }
+
+    /// This cadence, counting the grants `pending` counts as ones that may start a
+    /// fetch.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_pending_grants(self, pending: PendingGrants) -> Self {
+        Self {
+            pending_grants: pending,
+            ..self
+        }
+    }
+
+    /// Whether a background fetch of `destination` is spawned and not yet done, or any
+    /// grant is still queued for `drive_card_cadence`. Grants count node-wide, whatever
+    /// they cover, since the queue does not say which destinations a grant reaches. It
+    /// sees the fetches `consider_card_fetch` spawns and the queued grants, nothing else.
+    #[cfg(all(test, unix))]
+    pub(crate) fn fetch_running(&self, destination: &str) -> bool {
+        self.pending_grants.any()
+            || self
+                .running
+                .lock()
+                .get(destination)
+                .is_some_and(|count| *count > 0)
     }
 
     /// Whether a background fetch of `destination`, prompted by `trigger`, may go out
@@ -574,13 +673,27 @@ fn write_refusals(path: &Path, refused: Vec<String>) {
 /// store calls observers with its lock held, where nothing may wait.
 pub(crate) struct CadenceTrustObserver {
     pub(crate) inner: Arc<dyn TrustObserver>,
-    pub(crate) grants: mpsc::UnboundedSender<TrustGranted>,
+    pub(crate) grants: mpsc::UnboundedSender<QueuedGrant>,
+    #[cfg(all(test, unix))]
+    pub(crate) pending: PendingGrants,
+}
+
+/// A grant on its way to `drive_card_cadence`.
+pub(crate) struct QueuedGrant {
+    grant: TrustGranted,
+    #[cfg(all(test, unix))]
+    _pending: PendingGrant,
 }
 
 impl TrustObserver for CadenceTrustObserver {
     fn granted(&self, event: TrustGranted) {
+        let queued = QueuedGrant {
+            grant: event.clone(),
+            #[cfg(all(test, unix))]
+            _pending: self.pending.queue(),
+        };
         // A closed queue means the node has stopped; nothing is fetched any more.
-        let _ = self.grants.send(event.clone());
+        let _ = self.grants.send(queued);
         self.inner.granted(event);
     }
 
@@ -641,7 +754,7 @@ impl CadenceHost for MeshRuntime {
 /// peer table holds: the one destination of a destination grant, every session of the
 /// identity for an identity grant. Fires each fetch the interval deferred once it is due.
 pub(crate) async fn drive_card_cadence<H: CadenceHost>(
-    mut grants: mpsc::UnboundedReceiver<TrustGranted>,
+    mut grants: mpsc::UnboundedReceiver<QueuedGrant>,
     runtime: Weak<H>,
     cancel: CancellationToken,
 ) {
@@ -680,7 +793,7 @@ pub(crate) async fn drive_card_cadence<H: CadenceHost>(
         let Some(runtime) = runtime.upgrade() else {
             break;
         };
-        for destination in runtime.covered_by(&grant) {
+        for destination in runtime.covered_by(&grant.grant) {
             runtime.fetch(&destination, CardTrigger::Granted);
         }
     }
@@ -800,7 +913,12 @@ impl MeshRuntime {
         let destination = destination.to_string();
         let permits = cadence.permits.clone();
         let cancel = self.cancellation_token();
+        #[cfg(all(test, unix))]
+        let running = cadence.start_running(&destination);
         Some(tokio::spawn(async move {
+            // Moved into the task, so the fetch counts as running until the task ends.
+            #[cfg(all(test, unix))]
+            let _running = running;
             tokio::select! {
                 () = cancel.cancelled() => {}
                 () = async {
@@ -1025,6 +1143,56 @@ mod tests {
         assert_eq!(host.fetched.lock().len(), 1, "one fetch per deferral");
         cancel.cancel();
         driver.await.unwrap();
+    }
+
+    /// A grant counts as a fetch that may be running from the moment the trust store
+    /// queues it until the driver has handled it, even one that covers no session, and
+    /// a grant queued after the driver stopped is not counted at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queued_grant_counts_as_a_running_fetch_until_the_driver_handles_it() {
+        struct Unobserved;
+        impl TrustObserver for Unobserved {
+            fn granted(&self, _: TrustGranted) {}
+            fn revoked(&self, _: TrustRevoked) {}
+        }
+        let pending = PendingGrants::default();
+        let host = Arc::new(RecordingHost {
+            cadence: CardCadence::default().with_pending_grants(pending.clone()),
+            fetched: parking_lot::Mutex::default(),
+        });
+        let (grants, grants_rx) = mpsc::unbounded_channel();
+        let observer = CadenceTrustObserver {
+            inner: Arc::new(Unobserved),
+            grants,
+            pending,
+        };
+        let grant = TrustGranted {
+            tier: crate::mesh::trust::Tier::Destination,
+            identity_hash: "ab".repeat(16),
+            destination_hash: Some(D.to_string()),
+        };
+
+        observer.granted(grant.clone());
+        assert!(host.cadence.fetch_running(D), "queued, not yet handled");
+        let cancel = CancellationToken::new();
+        let driver = tokio::spawn(drive_card_cadence(
+            grants_rx,
+            Arc::downgrade(&host),
+            cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.cadence.fetch_running(D) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the driver handled the grant, which covers no session here");
+
+        cancel.cancel();
+        driver.await.unwrap();
+        observer.granted(grant);
+        assert!(!host.cadence.fetch_running(D), "the queue is closed");
     }
 
     #[test]
@@ -2041,6 +2209,7 @@ mod network {
             .consider_card_fetch(&b_dest, CardTrigger::Granted)
             .expect("a session that served A and is trusted is fetched after a grant");
         fetch.await.unwrap();
+        assert!(!a_rt.card_cadence().fetch_running(&b_dest));
         assert_eq!(
             a_rt.trust()
                 .people(&[])

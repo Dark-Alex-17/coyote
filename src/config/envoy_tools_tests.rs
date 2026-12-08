@@ -52,6 +52,7 @@ fn init_named(name: &str) -> Result<Agent> {
         false,
         name,
         create_abort_signal(),
+        Arc::new(crate::prompt::ScriptedPrompter::refusing()),
     ))
 }
 
@@ -885,7 +886,7 @@ fn the_production_path_pins_the_root_to_the_process_cwd() {
                 script: true,
             }),
             None,
-            false,
+            crate::function::ToolIo::new(Arc::new(crate::turn::SilentSink), None, 0),
             None,
         )
         .unwrap()

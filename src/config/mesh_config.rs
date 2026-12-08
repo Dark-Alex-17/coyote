@@ -181,8 +181,8 @@ impl Default for MeshFetch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EnvoyMemoryConfig {
-    /// Off by default: the envoy keeps no context across runs and no store directory is
-    /// created; messages are still filed in the inbox.
+    /// On by default. `false` keeps no context across runs and creates no store
+    /// directory; messages are still filed in the inbox either way.
     pub enabled: bool,
     /// Most threads remembered across all peers; past it the least recently used go.
     pub max_sessions: u64,
@@ -207,7 +207,7 @@ pub struct EnvoyMemoryConfig {
 impl Default for EnvoyMemoryConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             max_sessions: DEFAULT_ENVOY_MEMORY_MAX_SESSIONS,
             max_per_identity: DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
             max_turns: DEFAULT_ENVOY_MEMORY_MAX_TURNS,
@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(mesh.fetch.inline_max_bytes, 65_536);
         assert_eq!(mesh.fetch.max_bytes, 4_194_304);
         assert_eq!(mesh.fetch.inbox_dir, None);
-        assert!(!mesh.envoy_memory.enabled);
+        assert!(mesh.envoy_memory.enabled);
         assert_eq!(mesh.envoy_memory.max_sessions, 256);
         assert_eq!(mesh.envoy_memory.max_per_identity, 16);
         assert_eq!(mesh.envoy_memory.max_turns, 40);
@@ -855,6 +855,9 @@ mod tests {
         let cfg: Config =
             serde_yaml::from_str("mesh:\n  envoy_memory:\n    max_turns: 12\n").unwrap();
         assert_eq!(cfg.mesh.envoy_memory.max_turns, 12);
+        assert!(cfg.mesh.envoy_memory.enabled);
+        let cfg: Config =
+            serde_yaml::from_str("mesh:\n  envoy_memory:\n    enabled: false\n").unwrap();
         assert!(!cfg.mesh.envoy_memory.enabled);
     }
 
@@ -2265,7 +2268,7 @@ mod tests {
             info.ends_with(concat!(
                 "  fetch.max_bytes                       4194304\n",
                 "  fetch.inbox_dir                       null\n",
-                "  envoy_memory.enabled                  false\n",
+                "  envoy_memory.enabled                  true\n",
                 "  envoy_memory.max_sessions             256\n",
                 "  envoy_memory.max_per_identity         16\n",
                 "  envoy_memory.max_turns                40\n",

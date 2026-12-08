@@ -256,6 +256,9 @@ impl Probe {
 
     fn command(&self) -> Command {
         let mut cmd = coyote_command(&self.dirs());
+        // These suites drive the line-editor REPL, not the full-screen UI a
+        // terminal gets by default.
+        cmd.arg("--repl");
         cmd.env("XDG_CACHE_HOME", &self.temp_root)
             .env("TERM", "xterm-256color")
             .env_remove("IS_SANDBOX")
@@ -2832,7 +2835,11 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         "the probe's config has announce: false: {info}"
     );
     assert_eq!(table.value("propagation_nodes"), "none heard yet", "{info}");
-    assert_eq!(table.value("envoy memory"), "off", "{info}");
+    assert_eq!(
+        table.value("envoy memory"),
+        "0 conversations, 0 users",
+        "the memory is on by default and the fresh store is empty: {info}"
+    );
     assert!(
         keys[keys.len() - 1].starts_with("propagation_nodes"),
         "{info}"

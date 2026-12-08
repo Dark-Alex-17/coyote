@@ -12,6 +12,7 @@ use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::MeshEvent;
 use crate::mesh::inbox::InboxStaging;
+use crate::mesh::instances::Sessions;
 use crate::mesh::limits::PeerRefusal;
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::node::MeshRuntime;
@@ -32,6 +33,7 @@ use crate::mesh::request::{
     RefusalCode, Reply, RequestError, RequestOptions, redact_hashes, refusal_remedy,
     request_remedy, short,
 };
+use crate::mesh::routes::{RouteBook, Routes};
 use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::WirePath;
@@ -51,10 +53,10 @@ use rns_transport::destination::DestinationDesc;
 use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2048,6 +2050,7 @@ impl Default for PeerSendOptions {
                 link_timeout: PEER_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
             store_and_forward: true,
@@ -2692,11 +2695,14 @@ pub(crate) fn unix_now() -> f64 {
 /// sent a path request for it during this request. A link opened on a route that asked
 /// fails at once for want of a path instead of asking a second time. `foreground` marks
 /// a route the user typed a command over, whose requests are foreground ones.
+/// `first_contact` marks a route whose command asked the mesh for the unheard peer just
+/// before; its requests carry that on as `RequestOptions::first_contact`.
 #[derive(Clone, Copy)]
 pub(crate) struct Route {
     pub(crate) desc: DestinationDesc,
     pub(crate) path_requested: bool,
     pub(crate) foreground: bool,
+    pub(crate) first_contact: bool,
 }
 
 impl Route {
@@ -2707,6 +2713,7 @@ impl Route {
             desc,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         }
     }
 
@@ -2718,11 +2725,21 @@ impl Route {
         }
     }
 
+    /// This route, marked as a first contact when `first_contact` holds. How its link
+    /// asks for a path is unchanged.
+    pub(crate) fn first_contact(self, first_contact: bool) -> Self {
+        Self {
+            first_contact: self.first_contact || first_contact,
+            ..self
+        }
+    }
+
     /// `options` for a request over this route.
     pub(crate) fn options(self, options: RequestOptions) -> RequestOptions {
         RequestOptions {
             path_requested: options.path_requested || self.path_requested,
             foreground: options.foreground || self.foreground,
+            first_contact: options.first_contact || self.first_contact,
             ..options
         }
     }
@@ -2735,6 +2752,7 @@ impl fmt::Debug for Route {
             .field("destination", &self.desc.address_hash.to_hex_string())
             .field("path_requested", &self.path_requested)
             .field("foreground", &self.foreground)
+            .field("first_contact", &self.first_contact)
             .finish()
     }
 }
@@ -2752,14 +2770,32 @@ impl MeshRuntime {
             .await
     }
 
+    /// `send_peer` for a caller that may have just asked the mesh for an unheard peer:
+    /// `first_contact` says it did, and the request carries it. Such a send is a
+    /// background one, so its link is not tried a second time for it.
+    pub(crate) async fn send_peer_first_contact(
+        &self,
+        destination_hex: &str,
+        message: &OutboundPeer,
+        first_contact: bool,
+    ) -> Result<SendOutcome, SendError> {
+        let mut options = self.peer_send_options();
+        options.request.first_contact = first_contact;
+        self.send_peer_with(destination_hex, message, options).await
+    }
+
     /// `send_peer` for a send the user typed, whose request is a foreground one.
+    /// `first_contact` says the command just asked the mesh for the unheard peer, so a
+    /// link that does not come up is tried once more.
     pub(crate) async fn send_peer_foreground(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
+        first_contact: bool,
     ) -> Result<SendOutcome, SendError> {
         let mut options = self.peer_send_options();
         options.request.foreground = true;
+        options.request.first_contact = first_contact;
         self.send_peer_with(destination_hex, message, options).await
     }
 
@@ -2771,7 +2807,10 @@ impl MeshRuntime {
 
     /// `send_peer` with its timeouts chosen. Trust is checked before anything touches
     /// the wire. A destination the peer table has never heard is first asked for on the
-    /// mesh when the trust list would let it through, and refused unasked otherwise.
+    /// mesh when the trust list would let it through, and refused unasked otherwise. A
+    /// peer asked for here is deliberately not marked a first contact: only a command
+    /// that asked for the peer itself sets `RequestOptions::first_contact`, so a send
+    /// with no such command behind it gets no second link try.
     /// Only the peer-unreachable errors and a silent peer fall back to store-and-forward:
     /// a refusal of any code means the peer heard and said no, and storing a message it
     /// has refused would deliver it behind its back. A wait that ran out on this node's
@@ -2832,13 +2871,15 @@ impl MeshRuntime {
         };
         let peer = match self.peers().get(&destination) {
             Some(peer) => peer,
-            None if self.trust().may_be_asked_for(&destination) => self
-                .peer_asking_if_unheard(&destination)
-                .await
-                .map_err(|miss| SendError::Unheard {
-                    destination: destination.clone(),
-                    miss,
-                })?,
+            None if self.trust().may_be_asked_for(&destination) => {
+                self.peer_asking_if_unheard(&destination)
+                    .await
+                    .map_err(|miss| SendError::Unheard {
+                        destination: destination.clone(),
+                        miss,
+                    })?
+                    .0
+            }
             None => return Err(not_trusted()),
         };
         if self
@@ -3136,6 +3177,7 @@ impl MeshRuntime {
                 link_timeout: FAREWELL_BUDGET / 2,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions {
                 link_timeout: FAREWELL_BUDGET / 2,
@@ -3331,6 +3373,7 @@ impl MeshRuntime {
                     desc,
                     path_requested: !known,
                     foreground: false,
+                    first_contact: false,
                 })
             }
             None => {
@@ -3358,15 +3401,17 @@ impl MeshRuntime {
     /// with one path request on the network, even when the transport still holds a path
     /// to it (a row swept after `PEER_TTL`), since only a fresh announce files a row. The
     /// answer is waited for up to `PATH_REQUEST_TIMEOUT`, and an announce that arrives is
-    /// given `PATH_RESPONSE_FILING_GRACE` to be filed by the announce receiver.
+    /// given `PATH_RESPONSE_FILING_GRACE` to be filed by the announce receiver. The row
+    /// comes with whether this call sent that path request, which makes the link that
+    /// follows a first contact; a row the table already held is returned unasked.
     pub(crate) async fn peer_asking_if_unheard(
         &self,
         destination_hex: &str,
-    ) -> Result<PeerRecord, FirstContactMiss> {
+    ) -> Result<(PeerRecord, bool), FirstContactMiss> {
         let destination = canonical_hash(destination_hex).ok_or(FirstContactMiss::NoAnswer)?;
         let peers = self.peers();
         if let Some(peer) = peers.get(&destination) {
-            return Ok(peer);
+            return Ok((peer, false));
         }
         let address_hash = AddressHash::new_from_hex_string(&destination)
             .map_err(|_| FirstContactMiss::NoAnswer)?;
@@ -3384,7 +3429,7 @@ impl MeshRuntime {
         let mut listening = true;
         loop {
             if let Some(peer) = peers.get(&destination) {
-                return Ok(peer);
+                return Ok((peer, true));
             }
             let now = tokio::time::Instant::now();
             let gave_up = match answered_at {
@@ -3443,10 +3488,74 @@ impl MeshRuntime {
         else {
             return false;
         };
+        #[cfg(test)]
+        if let Some(source) = self.held_path_source() {
+            return source.has_path(&hash).await;
+        }
         match self.transport_handle().await {
             Some(transport) => transport.has_path(&hash).await,
             None => false,
         }
+    }
+
+    /// The rows of `records` a listing asks rnsd's held paths for: not one of your
+    /// sessions that has gone, not a peer that said it was leaving, and not one whose last
+    /// link failed. Trust is deliberately not a criterion: every row's reachable or
+    /// `no route` cell is rendered, untrusted rows included.
+    pub(crate) fn held_path_candidates(
+        &self,
+        records: &[PeerRecord],
+        sessions: &Sessions,
+    ) -> Vec<String> {
+        records
+            .iter()
+            .filter(|peer| {
+                let own_gone = same_hash(&peer.identity_hash, self.fingerprint())
+                    && !sessions.running.contains_key(&peer.destination_hash)
+                    && sessions.gone.contains_key(&peer.destination_hash);
+                !own_gone && peer.left_at.is_none() && !self.link_failed(&peer.destination_hash)
+            })
+            .map(|peer| peer.destination_hash.clone())
+            .collect()
+    }
+
+    /// Asks the local rnsd again for the paths of the `held_path_candidates` among
+    /// `records` that it holds and this node does not, so a listing built next reads them
+    /// as routes.
+    pub(crate) async fn refresh_listed_paths(
+        &self,
+        records: &[PeerRecord],
+        sessions: &Sessions,
+    ) -> PathTableRead {
+        let candidates = self.held_path_candidates(records, sessions);
+        #[cfg(test)]
+        if let Some(source) = self.held_path_source() {
+            return restore_held(source.as_ref(), self.route_book(), &candidates).await;
+        }
+        let Some(transport) = self.transport_handle().await else {
+            return PathTableRead::Unanswered;
+        };
+        let routes = self.routes(&transport);
+        restore_held(&routes, routes.book, &candidates).await
+    }
+
+    /// The listing refresh for every listed peer, most recently seen first and
+    /// `PATH_REFRESH_MAX` at a time, so bulletins and card fetches, which skip a peer with
+    /// no path, reach the peers filed before this run; whether every pass that needed
+    /// rnsd's path table got its answer.
+    pub(crate) async fn warm_held_paths(&self) -> bool {
+        let mut records = self.listed_peers();
+        records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
+        let candidates = self.held_path_candidates(&records, &self.registered_sessions());
+        #[cfg(test)]
+        if let Some(source) = self.held_path_source() {
+            return warm_held(source.as_ref(), self.route_book(), &candidates).await;
+        }
+        let Some(transport) = self.transport_handle().await else {
+            return false;
+        };
+        let routes = self.routes(&transport);
+        warm_held(&routes, routes.book, &candidates).await
     }
 
     /// Whether the last link attempt to `destination_hex` failed and the peer has neither
@@ -3462,6 +3571,789 @@ impl MeshRuntime {
         let hex = canonical_hash(destination_hex)?;
         let peers = self.peers();
         Departure::of(&peers.get(&hex)?, peers.link_failed(&hex))
+    }
+}
+
+/// The longest one listing or warm-up pass spends, in all, looking for the paths it lacks,
+/// reading rnsd's path table, asking for paths and waiting for them. The path table read
+/// gets what is left of it, not its own `PATH_READ_BUDGET`.
+pub(crate) const PATH_REFRESH_WAIT: Duration = Duration::from_secs(2);
+/// The most destinations one listing or warm-up pass asks rnsd for.
+const PATH_REFRESH_MAX: usize = 32;
+/// How often the paths asked for are looked for while waiting on them.
+const PATH_REFRESH_POLL: Duration = Duration::from_millis(50);
+
+/// What a held path refresh got from rnsd's path table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathTableRead {
+    /// The path table was read.
+    Answered,
+    /// Every candidate's path is held here already, so there was nothing to ask.
+    NotNeeded,
+    /// Nothing was read: rnsd is unknown or not this node's only way in, every missing
+    /// path was asked for within the refresh gap, or the scan or the read ran out of time
+    /// or the read failed.
+    Unanswered,
+}
+
+/// Whether a held path warm-up is running and whether one has warmed the paths, so
+/// warm-ups never stack and the join warm-up runs until a pass needed no answer it did
+/// not get.
+#[derive(Default)]
+pub(crate) struct HeldPathWarmUp {
+    warmed: AtomicBool,
+    running: AtomicBool,
+}
+
+impl HeldPathWarmUp {
+    /// Claims the next pass: `None` while one runs, and for the join warm-up (`once`) also
+    /// once a pass has warmed the paths.
+    pub(crate) fn claim(self: &Arc<Self>, once: bool) -> Option<WarmUpPass> {
+        if once && self.warmed.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.running.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(WarmUpPass(Arc::clone(self)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warmed(&self) -> bool {
+        self.warmed.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+}
+
+/// A claimed warm-up pass. Dropping it, finished or cancelled, lets the next one start.
+pub(crate) struct WarmUpPass(Arc<HeldPathWarmUp>);
+
+impl WarmUpPass {
+    /// Ends the pass; `warmed` when no read it needed went unanswered, so the join warm-up
+    /// is not run again.
+    pub(crate) fn finish(self, warmed: bool) {
+        if warmed {
+            self.0.warmed.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for WarmUpPass {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
+/// Where `restore_held` reads and asks for paths: this node's transport and the local
+/// rnsd's path table.
+#[async_trait]
+pub(crate) trait HeldPathSource: Send + Sync {
+    fn rnsd_known(&self) -> bool;
+    /// Whether every interface of this node reaches the network through the local rnsd.
+    fn own_via_rnsd(&self) -> bool;
+    async fn has_path(&self, destination: &AddressHash) -> bool;
+    async fn request_path(&self, destination: &AddressHash);
+    async fn rnsd_holds(&self, wanted: &[AddressHash]) -> Option<HashSet<AddressHash>>;
+}
+
+#[async_trait]
+impl HeldPathSource for Routes<'_> {
+    fn rnsd_known(&self) -> bool {
+        self.rnsd.is_some()
+    }
+
+    fn own_via_rnsd(&self) -> bool {
+        self.own_via_rnsd
+    }
+
+    async fn has_path(&self, destination: &AddressHash) -> bool {
+        self.transport.has_path(destination).await
+    }
+
+    async fn request_path(&self, destination: &AddressHash) {
+        self.transport.request_path(destination, None, None).await;
+    }
+
+    async fn rnsd_holds(&self, wanted: &[AddressHash]) -> Option<HashSet<AddressHash>> {
+        Routes::rnsd_holds(self, wanted).await
+    }
+}
+
+/// Asks `source` for the paths among `candidates` it lacks and rnsd holds, at most
+/// `PATH_REFRESH_MAX` of them in the order given and none asked within the book's refresh
+/// gap, spending up to `PATH_REFRESH_WAIT` in all. The scan for missing paths stops at
+/// the cap. Nothing is read from rnsd for paths held already or asked within the gap,
+/// and nothing at all unless rnsd is known and is this node's only way into the network:
+/// a path request elsewhere would go out over a LAN or a public relay. A missing path
+/// another pass is still asking for is waited on within the same deadline, not asked
+/// again. A claim whose request is never sent, or whose read is not answered, is given
+/// back, also when the pass is dropped; a claim for a path rnsd does not hold, or one
+/// asked for, is kept for the gap.
+async fn restore_held(
+    source: &dyn HeldPathSource,
+    book: &RouteBook,
+    candidates: &[String],
+) -> PathTableRead {
+    if !source.rnsd_known() || !source.own_via_rnsd() {
+        return PathTableRead::Unanswered;
+    }
+    let started = tokio::time::Instant::now();
+    let deadline = started + PATH_REFRESH_WAIT;
+    let now = std::time::Instant::now();
+    let mut any_missing = false;
+    let mut claims = RefreshClaims {
+        book,
+        unsent: Vec::new(),
+        sent: Vec::new(),
+    };
+    let mut watched = Vec::new();
+    for candidate in candidates {
+        if claims.unsent.len() == PATH_REFRESH_MAX {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return PathTableRead::Unanswered;
+        }
+        let Some(hash) =
+            canonical_hash(candidate).and_then(|hex| AddressHash::new_from_hex_string(&hex).ok())
+        else {
+            continue;
+        };
+        if source.has_path(&hash).await {
+            continue;
+        }
+        any_missing = true;
+        let destination = hash.to_hex_string();
+        if book.claim_refresh(&destination, now) {
+            claims.unsent.push(hash);
+        } else if book.refresh_in_flight(&destination) {
+            watched.push(hash);
+        }
+    }
+    if claims.unsent.is_empty() {
+        if !any_missing {
+            return PathTableRead::NotNeeded;
+        }
+        await_paths(source, watched, deadline).await;
+        return PathTableRead::Unanswered;
+    }
+    let Ok(Some(held)) = tokio::time::timeout_at(deadline, source.rnsd_holds(&claims.unsent)).await
+    else {
+        debug!(
+            "Mesh got no answer from rnsd's path table for {} listed path(s)",
+            claims.unsent.len()
+        );
+        return PathTableRead::Unanswered;
+    };
+    claims.unsent.retain(|hash| {
+        let wanted = held.contains(hash);
+        if !wanted {
+            book.settle_refresh(&hash.to_hex_string());
+        }
+        wanted
+    });
+    // One at a time: each request holds the transport's interface lock while it sends.
+    while let Some(&hash) = claims.unsent.first() {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        source.request_path(&hash).await;
+        claims.unsent.remove(0);
+        claims.sent.push(hash);
+    }
+    let asked = claims.sent.len();
+    if asked == 0 && watched.is_empty() {
+        return PathTableRead::Answered;
+    }
+    let waited_on = watched.len();
+    watched.extend_from_slice(&claims.sent);
+    let restored = await_paths(source, watched, deadline).await;
+    debug!(
+        "Mesh asked rnsd for {asked} path(s) it holds and waited on {waited_on} asked \
+         already: {restored} came back in {} ms",
+        started.elapsed().as_millis()
+    );
+    PathTableRead::Answered
+}
+
+/// Polls for each path in `pending` until it arrives or `deadline` passes; how many
+/// arrived.
+async fn await_paths(
+    source: &dyn HeldPathSource,
+    mut pending: Vec<AddressHash>,
+    deadline: tokio::time::Instant,
+) -> usize {
+    let mut restored = 0;
+    while !pending.is_empty() {
+        let mut unanswered = Vec::new();
+        for hash in pending {
+            if tokio::time::Instant::now() < deadline && source.has_path(&hash).await {
+                restored += 1;
+            } else {
+                unanswered.push(hash);
+            }
+        }
+        pending = unanswered;
+        let at = tokio::time::Instant::now();
+        if pending.is_empty() || at >= deadline {
+            break;
+        }
+        tokio::time::sleep_until((at + PATH_REFRESH_POLL).min(deadline)).await;
+    }
+    restored
+}
+
+/// The refresh claims one `restore_held` pass holds. Dropping it, finished or
+/// cancelled, gives back each claim whose request was not sent and ends the wait on the
+/// rest.
+struct RefreshClaims<'a> {
+    book: &'a RouteBook,
+    unsent: Vec<AddressHash>,
+    sent: Vec<AddressHash>,
+}
+
+impl Drop for RefreshClaims<'_> {
+    fn drop(&mut self) {
+        for hash in &self.unsent {
+            self.book.release_refresh(&hash.to_hex_string());
+        }
+        for hash in &self.sent {
+            self.book.settle_refresh(&hash.to_hex_string());
+        }
+    }
+}
+
+/// `restore_held` over every one of `candidates`, `PATH_REFRESH_MAX` at a time; whether
+/// no pass went unanswered. A warm-up that found every path held here already, or had
+/// no candidates, has warmed them too.
+async fn warm_held(source: &dyn HeldPathSource, book: &RouteBook, candidates: &[String]) -> bool {
+    let mut warmed = true;
+    for chunk in candidates.chunks(PATH_REFRESH_MAX) {
+        if restore_held(source, book, chunk).await == PathTableRead::Unanswered {
+            warmed = false;
+        }
+    }
+    warmed
+}
+
+#[cfg(test)]
+pub(crate) mod held_path_fake {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A transport and rnsd stand-in: `held` is what rnsd's table holds, read after
+    /// `read_delay` or not at all when `unreadable`, and a path asked for arrives after
+    /// `answer_after` polls of it. Each path lookup takes `has_path_delay` and each request
+    /// `send_delay`. By default rnsd is known and the only way in.
+    #[derive(Default)]
+    pub(crate) struct FakeSource {
+        pub(crate) rnsd_unknown: bool,
+        pub(crate) bypassed: bool,
+        pub(crate) local: Mutex<HashSet<AddressHash>>,
+        pub(crate) held: HashSet<AddressHash>,
+        pub(crate) read_delay: Duration,
+        pub(crate) has_path_delay: Duration,
+        pub(crate) send_delay: Duration,
+        pub(crate) unreadable: bool,
+        pub(crate) answer_after: Option<usize>,
+        pub(crate) polls: Mutex<HashMap<AddressHash, usize>>,
+        pub(crate) reads: Mutex<usize>,
+        pub(crate) requested: Mutex<Vec<AddressHash>>,
+    }
+
+    #[async_trait]
+    impl HeldPathSource for FakeSource {
+        fn rnsd_known(&self) -> bool {
+            !self.rnsd_unknown
+        }
+
+        fn own_via_rnsd(&self) -> bool {
+            !self.bypassed
+        }
+
+        async fn has_path(&self, destination: &AddressHash) -> bool {
+            tokio::time::sleep(self.has_path_delay).await;
+            if self.local.lock().contains(destination) {
+                return true;
+            }
+            let Some(after) = self.answer_after else {
+                return false;
+            };
+            let mut polls = self.polls.lock();
+            let Some(seen) = polls.get_mut(destination) else {
+                return false;
+            };
+            *seen += 1;
+            if *seen > after {
+                self.local.lock().insert(*destination);
+                return true;
+            }
+            false
+        }
+
+        async fn request_path(&self, destination: &AddressHash) {
+            tokio::time::sleep(self.send_delay).await;
+            self.requested.lock().push(*destination);
+            self.polls.lock().insert(*destination, 0);
+        }
+
+        async fn rnsd_holds(&self, wanted: &[AddressHash]) -> Option<HashSet<AddressHash>> {
+            *self.reads.lock() += 1;
+            tokio::time::sleep(self.read_delay).await;
+            if self.unreadable {
+                return None;
+            }
+            Some(
+                wanted
+                    .iter()
+                    .filter(|hash| self.held.contains(*hash))
+                    .copied()
+                    .collect(),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_path_tests {
+    use super::held_path_fake::FakeSource;
+    use super::*;
+    #[cfg(unix)]
+    use std::collections::HashMap;
+
+    fn hex(n: usize) -> String {
+        format!("{n:032x}")
+    }
+
+    fn hash(n: usize) -> AddressHash {
+        AddressHash::new_from_hex_string(&hex(n)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_path_held_here_already_reads_nothing_from_rnsd() {
+        let source = FakeSource {
+            local: Mutex::new(HashSet::from([hash(1)])),
+            held: HashSet::from([hash(1)]),
+            ..FakeSource::default()
+        };
+        let read = restore_held(&source, &RouteBook::default(), &[hex(1)]).await;
+        assert_eq!(read, PathTableRead::NotNeeded);
+        assert_eq!(*source.reads.lock(), 0, "no path table read");
+        assert!(source.requested.lock().is_empty());
+    }
+
+    /// Unless rnsd is known and is this node's only way in, nothing is read from rnsd and
+    /// no path is asked for, though rnsd holds the path.
+    #[tokio::test]
+    async fn nothing_is_asked_unless_rnsd_is_known_and_the_only_way_in() {
+        for (rnsd_unknown, bypassed) in [(true, false), (false, true)] {
+            let source = FakeSource {
+                rnsd_unknown,
+                bypassed,
+                held: HashSet::from([hash(1)]),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            };
+            let read = restore_held(&source, &RouteBook::default(), &[hex(1)]).await;
+            let case = format!("rnsd unknown {rnsd_unknown}, bypassed {bypassed}");
+            assert_eq!(read, PathTableRead::Unanswered, "{case}");
+            assert_eq!(*source.reads.lock(), 0, "{case}: no path table read");
+            assert!(source.requested.lock().is_empty(), "{case}: no request");
+            assert!(source.local.lock().is_empty(), "{case}: no path came back");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_path_rnsd_holds_is_asked_for_and_comes_back() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            answer_after: Some(1),
+            ..FakeSource::default()
+        };
+        let read = restore_held(&source, &RouteBook::default(), &[hex(1), hex(2)]).await;
+        assert_eq!(read, PathTableRead::Answered);
+        assert_eq!(*source.local.lock(), HashSet::from([hash(1)]));
+        assert_eq!(*source.requested.lock(), [hash(1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_listing_within_the_gap_does_not_ask_again() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        assert_eq!(
+            restore_held(&source, &book, &[hex(1)]).await,
+            PathTableRead::Answered
+        );
+        assert_eq!(
+            restore_held(&source, &book, &[hex(1)]).await,
+            PathTableRead::Unanswered
+        );
+        assert_eq!(*source.requested.lock(), [hash(1)]);
+        assert_eq!(*source.reads.lock(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_unanswered_paths_share_one_wait_and_the_first_in_the_order_given_are_asked() {
+        let candidates: Vec<String> = (1..=PATH_REFRESH_MAX + 8).map(hex).collect();
+        let source = FakeSource {
+            held: (1..=PATH_REFRESH_MAX + 8).map(hash).collect(),
+            ..FakeSource::default()
+        };
+        let started = tokio::time::Instant::now();
+        restore_held(&source, &RouteBook::default(), &candidates).await;
+        assert!(source.local.lock().is_empty());
+        assert!(
+            started.elapsed() <= PATH_REFRESH_WAIT,
+            "waited {:?}",
+            started.elapsed()
+        );
+        let asked: Vec<AddressHash> = (1..=PATH_REFRESH_MAX).map(hash).collect();
+        assert_eq!(*source.requested.lock(), asked);
+    }
+
+    /// A slow path table read comes out of the one wait: the polling that follows stops at
+    /// the same deadline, and a read slower than the whole wait is given up.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_path_table_read_counts_against_the_one_wait() {
+        for read_delay in [PATH_REFRESH_WAIT * 3 / 4, PATH_REFRESH_WAIT * 2] {
+            let source = FakeSource {
+                held: HashSet::from([hash(1)]),
+                read_delay,
+                ..FakeSource::default()
+            };
+            let started = tokio::time::Instant::now();
+            let read = restore_held(&source, &RouteBook::default(), &[hex(1)]).await;
+            let took = started.elapsed();
+            assert!(
+                took <= PATH_REFRESH_WAIT,
+                "read taking {read_delay:?}: waited {took:?}"
+            );
+            if read_delay < PATH_REFRESH_WAIT {
+                assert_eq!(read, PathTableRead::Answered);
+                assert_eq!(*source.requested.lock(), [hash(1)]);
+            } else {
+                assert_eq!(read, PathTableRead::Unanswered);
+                assert!(source.requested.lock().is_empty());
+            }
+        }
+    }
+
+    /// A warm-up asks for every listed path, `PATH_REFRESH_MAX` at a time with one path
+    /// table read each, and is warmed unless a read it needed went unanswered: one that
+    /// found every path held here already, or had nothing to warm, is warmed without
+    /// reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_up_asks_every_candidate_a_batch_at_a_time() {
+        let count = PATH_REFRESH_MAX + 8;
+        let candidates: Vec<String> = (1..=count).map(hex).collect();
+        let source = FakeSource {
+            held: (1..=count).map(hash).collect(),
+            answer_after: Some(0),
+            ..FakeSource::default()
+        };
+        assert!(warm_held(&source, &RouteBook::default(), &candidates).await);
+        assert_eq!(*source.reads.lock(), 2);
+        let asked: Vec<AddressHash> = (1..=count).map(hash).collect();
+        assert_eq!(*source.requested.lock(), asked);
+        assert_eq!(source.local.lock().len(), count);
+
+        let unread = FakeSource {
+            held: HashSet::from([hash(1)]),
+            unreadable: true,
+            ..FakeSource::default()
+        };
+        assert!(!warm_held(&unread, &RouteBook::default(), &[hex(1)]).await);
+        assert!(warm_held(&unread, &RouteBook::default(), &[]).await);
+        assert_eq!(*unread.reads.lock(), 1);
+        let all_here = FakeSource {
+            local: Mutex::new(HashSet::from([hash(1)])),
+            ..FakeSource::default()
+        };
+        assert!(warm_held(&all_here, &RouteBook::default(), &[hex(1)]).await);
+        assert_eq!(*all_here.reads.lock(), 0);
+    }
+
+    /// A listing whose missing path another pass is asking for sends no request of its
+    /// own but waits, within its own deadline, for the path that pass brings back.
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_waits_on_a_path_another_pass_is_asking_for() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            answer_after: Some(10),
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        let candidates = [hex(1)];
+        let first = restore_held(&source, &book, &candidates);
+        let concurrent = async {
+            while !source.polls.lock().contains_key(&hash(1)) {
+                tokio::time::sleep(PATH_REFRESH_POLL / 5).await;
+            }
+            let started = tokio::time::Instant::now();
+            let read = restore_held(&source, &book, &candidates).await;
+            let took = started.elapsed();
+            assert!(
+                source.local.lock().contains(&hash(1)),
+                "returned before the path came back, after {took:?}"
+            );
+            assert!(took < PATH_REFRESH_WAIT, "waited {took:?}");
+            read
+        };
+        let (first, concurrent) = tokio::join!(first, concurrent);
+        assert_eq!(first, PathTableRead::Answered);
+        assert_eq!(concurrent, PathTableRead::Unanswered);
+        assert_eq!(*source.requested.lock(), [hash(1)], "asked once");
+        assert_eq!(*source.reads.lock(), 1);
+        assert!(!book.refresh_in_flight(&hex(1)));
+    }
+
+    /// A pass dropped while it reads rnsd's table gives its claims back, so the next
+    /// listing asks again inside the gap.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_pass_gives_back_the_claims_it_never_sent() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            read_delay: PATH_REFRESH_WAIT / 2,
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        let cut = tokio::time::timeout(
+            PATH_REFRESH_WAIT / 4,
+            restore_held(&source, &book, &[hex(1)]),
+        )
+        .await;
+        assert!(cut.is_err(), "the pass was still reading");
+        assert!(book.claim_refresh(&hex(1), std::time::Instant::now()));
+    }
+
+    /// Slow path lookups and slow requests come out of the same wait as the read: the
+    /// scan and the requests stop at the deadline, and a path not asked for by then is
+    /// left for the next listing to ask.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_scan_or_slow_requests_stay_within_the_one_wait() {
+        let count = PATH_REFRESH_MAX;
+        let candidates: Vec<String> = (1..=count).map(hex).collect();
+        let step = PATH_REFRESH_WAIT / 10;
+        for (case, has_path_delay, send_delay) in [
+            ("slow scan", step, Duration::ZERO),
+            ("slow requests", Duration::ZERO, step),
+        ] {
+            let source = FakeSource {
+                held: (1..=count).map(hash).collect(),
+                has_path_delay,
+                send_delay,
+                ..FakeSource::default()
+            };
+            let book = RouteBook::default();
+            let started = tokio::time::Instant::now();
+            restore_held(&source, &book, &candidates).await;
+            let took = started.elapsed();
+            assert!(
+                took <= PATH_REFRESH_WAIT + PATH_REFRESH_POLL,
+                "{case}: waited {took:?}"
+            );
+            let asked = source.requested.lock().len();
+            assert!(asked < count, "{case}: asked {asked}");
+            let unasked = hex(count);
+            assert!(
+                book.claim_refresh(&unasked, std::time::Instant::now()),
+                "{case}: a path never asked for is not throttled"
+            );
+        }
+    }
+
+    /// A read that is not answered gives its claims back, so the next listing inside the
+    /// gap asks rnsd again.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_read_does_not_throttle_the_retry() {
+        let unread = FakeSource {
+            held: HashSet::from([hash(1)]),
+            unreadable: true,
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        assert_eq!(
+            restore_held(&unread, &book, &[hex(1)]).await,
+            PathTableRead::Unanswered
+        );
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            ..FakeSource::default()
+        };
+        assert_eq!(
+            restore_held(&source, &book, &[hex(1)]).await,
+            PathTableRead::Answered
+        );
+        assert_eq!(*source.requested.lock(), [hash(1)]);
+    }
+
+    /// The join warm-up runs until a pass is answered and then not again, a reconnect
+    /// warms again regardless, and no pass starts while another runs; a pass dropped
+    /// unfinished, as on cancellation, lets the next one start.
+    #[test]
+    fn warm_ups_never_stack_and_the_join_warm_up_retries_until_answered() {
+        let warm_up = Arc::new(HeldPathWarmUp::default());
+        let pass = warm_up.claim(true).expect("the first join warm-up runs");
+        assert!(warm_up.claim(true).is_none(), "a join warm-up is running");
+        assert!(
+            warm_up.claim(false).is_none(),
+            "no reconnect warm-up on top"
+        );
+        pass.finish(false);
+        assert!(!warm_up.warmed());
+
+        let pass = warm_up.claim(true).expect("an unanswered pass is retried");
+        drop(pass);
+        assert!(!warm_up.warmed());
+
+        warm_up.claim(true).unwrap().finish(true);
+        assert!(warm_up.warmed());
+        assert!(warm_up.claim(true).is_none(), "the join warm-up ran");
+        assert!(warm_up.claim(false).is_some(), "a reconnect still warms");
+    }
+
+    /// A peer that said it was leaving, one whose last link failed and a session of yours
+    /// that has ended are not listing candidates; and a node that reaches the network
+    /// without rnsd asks for none of them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_asks_for_no_peer_that_left_failed_its_link_or_ended() {
+        use crate::mesh::instances::InstanceRow;
+        use crate::mesh::test_support::{FarewellTime, derived_sighting, started_runtime};
+
+        let started = started_runtime("held-path-candidates").await;
+        let runtime = &started.runtime;
+        let now = SystemTime::now();
+        let destinations: Vec<String> = ["live", "left", "failed", "ended"]
+            .into_iter()
+            .map(|aspect| {
+                let sighting = derived_sighting(&format!("held-path-{aspect}"), None);
+                let destination = sighting.destination_hash.clone();
+                runtime.peers().observe(sighting, now);
+                destination
+            })
+            .collect();
+        let [live, left, failed, ended] = destinations.as_slice() else {
+            unreachable!("four sightings were filed");
+        };
+        runtime
+            .peers()
+            .mark_left(left, FarewellTime::Stamped(now + Duration::from_millis(1)));
+        runtime.peers().mark_link_failed(failed);
+        let mut records: Vec<PeerRecord> = destinations
+            .iter()
+            .map(|destination| runtime.peers().get(destination).unwrap())
+            .collect();
+        records[3].identity_hash = runtime.fingerprint().to_string();
+        let sessions = Sessions {
+            running: HashMap::new(),
+            gone: HashMap::from([(
+                ended.clone(),
+                InstanceRow::started_now(ended.clone(), "temp".to_string(), None),
+            )]),
+        };
+
+        assert_eq!(
+            runtime.held_path_candidates(&records, &sessions),
+            std::slice::from_ref(live)
+        );
+        assert_eq!(
+            runtime.refresh_listed_paths(&records, &sessions).await,
+            PathTableRead::Unanswered
+        );
+    }
+
+    /// The cap leaves the paths past `PATH_REFRESH_MAX` unclaimed, so the next listing,
+    /// even inside the gap, asks for exactly those, and a third asks rnsd nothing at all.
+    #[tokio::test(start_paused = true)]
+    async fn paths_past_the_cap_are_asked_by_the_next_listing_not_throttled() {
+        let count = PATH_REFRESH_MAX + 8;
+        let candidates: Vec<String> = (1..=count).map(hex).collect();
+        let source = FakeSource {
+            held: (1..=count).map(hash).collect(),
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        restore_held(&source, &book, &candidates).await;
+        assert_eq!(
+            restore_held(&source, &book, &candidates).await,
+            PathTableRead::Answered
+        );
+        let asked: Vec<AddressHash> = (1..=count).map(hash).collect();
+        assert_eq!(
+            *source.requested.lock(),
+            asked,
+            "each path asked exactly once"
+        );
+        assert_eq!(*source.reads.lock(), 2);
+        assert_eq!(
+            restore_held(&source, &book, &candidates).await,
+            PathTableRead::Unanswered
+        );
+        assert_eq!(
+            *source.reads.lock(),
+            2,
+            "a fully throttled listing reads nothing"
+        );
+    }
+
+    /// The gap is per destination, so a listing inside the gap still asks for a newly
+    /// missing path while skipping the one asked already.
+    #[tokio::test(start_paused = true)]
+    async fn the_gap_skips_only_the_destination_asked_already() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1), hash(2)]),
+            ..FakeSource::default()
+        };
+        let book = RouteBook::default();
+        restore_held(&source, &book, &[hex(1)]).await;
+        assert_eq!(
+            restore_held(&source, &book, &[hex(1), hex(2)]).await,
+            PathTableRead::Answered
+        );
+        assert_eq!(*source.requested.lock(), [hash(1), hash(2)]);
+    }
+
+    /// A path that arrives part-way through the wait is picked up by the 50 ms polling
+    /// and the listing returns then, not at the deadline; a listing whose missing paths
+    /// rnsd does not hold returns without waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_path_is_polled_in_and_an_unheld_path_costs_no_wait() {
+        let source = FakeSource {
+            held: HashSet::from([hash(1)]),
+            answer_after: Some(10),
+            ..FakeSource::default()
+        };
+        let started = tokio::time::Instant::now();
+        let read = restore_held(&source, &RouteBook::default(), &[hex(1)]).await;
+        let took = started.elapsed();
+        assert_eq!(read, PathTableRead::Answered);
+        assert!(
+            source.local.lock().contains(&hash(1)),
+            "the late path came back"
+        );
+        assert!(
+            took >= PATH_REFRESH_POLL * 9,
+            "polled every 50 ms: {took:?}"
+        );
+        assert!(
+            took < PATH_REFRESH_WAIT,
+            "returned before the deadline: {took:?}"
+        );
+
+        let unheld = FakeSource::default();
+        let started = tokio::time::Instant::now();
+        let read = restore_held(&unheld, &RouteBook::default(), &[hex(1)]).await;
+        assert_eq!(read, PathTableRead::Answered);
+        assert_eq!(started.elapsed(), Duration::ZERO, "nothing to wait for");
+        assert!(unheld.requested.lock().is_empty());
     }
 }
 
@@ -4203,7 +5095,7 @@ impl ModelNotes {
         if state.notes.len() >= MESH_NOTIFICATION_QUEUE_CAPACITY
             && let Some(oldest) = state.notes.pop_front()
         {
-            state.dropped += oldest.count;
+            state.dropped += oldest.count();
         }
         state.notes.push_back(note);
     }
@@ -4268,6 +5160,7 @@ mod no_answer_tests {
                 link_timeout: Duration::from_secs(2),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
             store_and_forward: true,
@@ -5965,12 +6858,12 @@ mod tests {
 
         let taken = notes.take();
         assert_eq!(taken.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 1);
-        assert_eq!(taken[0].id, "m2");
+        assert_eq!(taken[0].id().unwrap(), "m2");
         let summary = taken.last().unwrap();
-        assert_eq!(summary.event, MESH_EVENTS_DROPPED_EVENT);
-        assert_eq!(summary.tool_or_agent, "mesh-slot");
+        assert_eq!(summary.event(), MESH_EVENTS_DROPPED_EVENT);
+        assert_eq!(summary.tool_or_agent(), "mesh-slot");
         assert_eq!(
-            summary.next_action,
+            summary.next_action(),
             "2 older mesh events were dropped before this tool batch"
         );
         assert!(notes.take().is_empty(), "the count resets on take");
@@ -6000,13 +6893,13 @@ mod tests {
         let taken = notes.take();
         let summary: Vec<(&str, usize)> = taken
             .iter()
-            .map(|note| (note.tool_or_agent.as_str(), note.count))
+            .map(|note| (note.tool_or_agent(), note.count()))
             .collect();
         assert_eq!(summary, [("mesh", flood), ("mesh-slot", 1)], "{taken:?}");
         assert!(
             taken
                 .iter()
-                .all(|note| note.event != MESH_EVENTS_DROPPED_EVENT),
+                .all(|note| note.event() != MESH_EVENTS_DROPPED_EVENT),
             "nothing was dropped: {taken:?}"
         );
         assert!(notes.take().is_empty());
@@ -6036,11 +6929,11 @@ mod tests {
 
         let taken = notes.take();
         assert_eq!(taken.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 1);
-        assert_eq!(taken[0].id, "m1", "the folded m0 is gone");
+        assert_eq!(taken[0].id().unwrap(), "m1", "the folded m0 is gone");
         let summary = taken.last().unwrap();
-        assert_eq!(summary.event, MESH_EVENTS_DROPPED_EVENT);
+        assert_eq!(summary.event(), MESH_EVENTS_DROPPED_EVENT);
         assert_eq!(
-            summary.next_action,
+            summary.next_action(),
             "3 older mesh events were dropped before this tool batch"
         );
     }
@@ -10607,6 +11500,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
         }
         let bulletin =
             OutboundPeer::new(PeerKind::Bulletin, "to everyone", None, None, None).unwrap();

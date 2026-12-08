@@ -136,6 +136,9 @@ impl Probe {
 
     fn command(&self) -> Command {
         let mut cmd = coyote_command(&self.dirs());
+        // These suites drive the line-editor REPL, not the full-screen UI a
+        // terminal gets by default.
+        cmd.arg("--repl");
         cmd.env("XDG_CACHE_HOME", &self.temp_root)
             .env("TERM", "xterm-256color")
             .env_remove("IS_SANDBOX")

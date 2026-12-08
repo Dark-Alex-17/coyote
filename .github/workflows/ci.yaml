@@ -75,6 +75,11 @@ jobs:
 
     - uses: Swatinem/rust-cache@v2
 
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-nextest
+
     - name: Cache DuckDB Extensions
       id: duckdb-extensions
       uses: actions/cache@v4
@@ -92,9 +97,17 @@ jobs:
     # macOS runs the relay scenario table under /bin/bash 3.2, the bash the README
     # one-liner lands in on a Mac; elsewhere it is the bash on PATH.
     - name: Test
-      run: cargo test --all
+      run: cargo nextest run --all --profile ci -E 'not group(pty)'
       env:
         COYOTE_TEST_BASH: ${{ matrix.os == 'macos-latest' && '/bin/bash' || '' }}
+
+    - name: Test (pty suites)
+      if: success() || failure()
+      run: cargo nextest run --all --profile ci-pty -E 'group(pty)' --no-tests=pass
+
+    - name: Test (debug-only hooks off without debug assertions)
+      if: (success() || failure()) && runner.os == 'Linux'
+      run: cargo test --profile nodebug --bin coyote debug_timing
 
     - name: Clippy
       run: cargo clippy --all --all-targets -- -D warnings

@@ -1,0 +1,16 @@
+---
+source: src/tui/pager.rs
+expression: "&frame"
+---
+"Thread: planner (ro) planner-b2  2-11/11"
+"show up at the child's next checkpoint. "
+"                                        "
+"> plan the release                      "
+"                                        "
+"▾ node pla...  completed in 2s, route bu"
+"  ▸ fs_read()  0s  ok                   "
+"  ▸ fs_grep()  0s  ok                   "
+"                                        "
+"▾ node build tool  failed: exit 3       "
+"  error: exit 3                         "
+"q close  Tab threads  / find  n/N  j/k  "

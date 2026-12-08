@@ -44,6 +44,9 @@ const MAINTENANCE_SLACK: Duration = Duration::from_secs(1);
 const MAX_HOPS_COUNTED: u8 = 16;
 /// The least time between two weighings of one destination's path against an announce.
 const PREFERENCE_GAP: Duration = Duration::from_secs(60);
+/// The least time between two read-time requests for one destination's path, the same
+/// gap rns-transport keeps between path requests for a destination.
+pub(crate) const PATH_REFRESH_GAP: Duration = Duration::from_secs(20);
 
 tokio::task_local! {
     /// Where a typed command's progress lines go while it runs; unset for background
@@ -273,6 +276,13 @@ fn claim_unasked(
         .collect()
 }
 
+/// One destination's last listing or warm-up ask of rnsd.
+struct PathRefresh {
+    at: std::time::Instant,
+    /// The pass that asked is still waiting for the path to arrive.
+    in_flight: bool,
+}
+
 /// This node's memory of its own interfaces' state and of the paths a transition made
 /// suspect.
 #[derive(Default)]
@@ -291,6 +301,10 @@ pub(crate) struct RouteBook {
     /// arrived over another interface, so a stream of announces weighs it at most once
     /// per `PREFERENCE_GAP`.
     weighed: Mutex<HashMap<String, std::time::Instant>>,
+    /// When each destination's path was last asked of rnsd for a listing or warm-up, so
+    /// repeated listings ask at most once per `PATH_REFRESH_GAP`, and whether that pass
+    /// still waits on it, so a listing meanwhile waits on the same path too.
+    refreshed: Mutex<HashMap<String, PathRefresh>>,
     /// Set when interface events were missed: an in-process interface with no event since
     /// cannot be told down or up, so a path over it reads `Unknown`.
     lagged: Mutex<Option<HashSet<AddressHash>>>,
@@ -403,6 +417,50 @@ impl RouteBook {
         weighed.insert(destination.to_string(), now);
         true
     }
+
+    /// Claims the next read-time path request for `destination` at `now`: `false` while
+    /// one ran within `PATH_REFRESH_GAP`. The claim is in flight until settled or
+    /// released.
+    pub(crate) fn claim_refresh(&self, destination: &str, now: std::time::Instant) -> bool {
+        let mut refreshed = self.refreshed.lock();
+        if refreshed
+            .get(destination)
+            .is_some_and(|refresh| now.saturating_duration_since(refresh.at) < PATH_REFRESH_GAP)
+        {
+            return false;
+        }
+        refreshed.retain(|_, refresh| now.saturating_duration_since(refresh.at) < PATH_REFRESH_GAP);
+        refreshed.insert(
+            destination.to_string(),
+            PathRefresh {
+                at: now,
+                in_flight: true,
+            },
+        );
+        true
+    }
+
+    /// Whether a pass holding the claim for `destination` may still ask for its path or
+    /// wait for it to arrive.
+    pub(crate) fn refresh_in_flight(&self, destination: &str) -> bool {
+        self.refreshed
+            .lock()
+            .get(destination)
+            .is_some_and(|refresh| refresh.in_flight)
+    }
+
+    /// Ends the wait on `destination`'s path but keeps the claim for the rest of the gap.
+    pub(crate) fn settle_refresh(&self, destination: &str) {
+        if let Some(refresh) = self.refreshed.lock().get_mut(destination) {
+            refresh.in_flight = false;
+        }
+    }
+
+    /// Gives back a claim whose request was never sent or whose read went unanswered, so
+    /// the next listing asks again inside the gap.
+    pub(crate) fn release_refresh(&self, destination: &str) {
+        self.refreshed.lock().remove(destination);
+    }
 }
 
 /// What this node's routes are read from and dropped in: its transport, the local rnsd
@@ -448,6 +506,22 @@ impl Routes<'_> {
                 None
             }
         }
+    }
+
+    /// Which of `wanted` rnsd holds a live path to, from one read of its path table;
+    /// `None` when rnsd is unknown or could not be read. Unlike `facts()`, a row over an
+    /// interface rnsd reads offline or that changed since is not held suspect: a listing
+    /// reports a known route, and the link path recovers a suspect one.
+    pub(crate) async fn rnsd_holds(&self, wanted: &[AddressHash]) -> Option<HashSet<AddressHash>> {
+        let rows = self.rnsd_rows().await?;
+        let wanted: HashSet<&AddressHash> = wanted.iter().collect();
+        // A row whose timestamp is zero was dropped and not culled yet.
+        Some(
+            rows.into_iter()
+                .filter(|row| row.timestamp > 0.0 && wanted.contains(&row.hash))
+                .map(|row| row.hash)
+                .collect(),
+        )
     }
 
     async fn rnsd_row(&self, destination: &AddressHash) -> RnsdRow {
@@ -1178,6 +1252,81 @@ mod rnsd_tests {
 
     fn destination() -> AddressHash {
         AddressHash::new_from_hex_string(&"ab".repeat(16)).unwrap()
+    }
+
+    /// One path table read answers which of the wanted destinations rnsd holds a live row
+    /// for: an unwanted row and a dropped one (timestamp zero) are left out, and a table
+    /// that cannot be read, or no rnsd at all, answers nothing.
+    #[tokio::test]
+    async fn rnsd_holds_answers_the_wanted_live_rows_from_one_read() {
+        let tmp = TempDir::new("routes-rnsd-holds");
+        let hash = |byte: &str| AddressHash::new_from_hex_string(&byte.repeat(16)).unwrap();
+        let (live, dropped, unwanted, absent) = (hash("a1"), hash("a2"), hash("a3"), hash("a4"));
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let row = |destination: AddressHash, timestamp: f64| {
+            map(vec![
+                ("hash", Value::Binary(destination.as_slice().to_vec())),
+                ("timestamp", Value::F64(timestamp)),
+                ("via", Value::Binary(vec![0x11; 16])),
+                ("hops", Value::from(1)),
+                ("expires", Value::F64(now + 604_800.0)),
+                ("interface", Value::from(TEAM_RELAY)),
+            ])
+        };
+        let table = Value::Array(vec![row(live, now), row(dropped, 0.0), row(unwanted, now)]);
+        let rnsd = FakeRnsd::start(move |(verb, what)| match (verb.as_str(), what.as_str()) {
+            ("get", "path_table") => table.clone(),
+            other => panic!("unexpected request {other:?}"),
+        })
+        .await;
+        let reader = rnsd.reader(&tmp);
+        let transport = transport();
+        let transitions = InterfaceTransitions::default();
+        let book = RouteBook::default();
+        let mut routes = Routes {
+            transport: &transport,
+            rnsd: Some(&reader),
+            transitions: &transitions,
+            book: &book,
+            own_via_rnsd: true,
+        };
+
+        assert_eq!(
+            routes.rnsd_holds(&[live, dropped, absent]).await,
+            Some(HashSet::from([live]))
+        );
+        assert_eq!(
+            rnsd.asked(),
+            [("get".to_string(), "path_table".to_string())]
+        );
+
+        let garbled_tmp = TempDir::new("routes-rnsd-holds-garbled");
+        let garbled = FakeRnsd::start(|_| Value::from("not a table")).await;
+        let garbled_reader = garbled.reader(&garbled_tmp);
+        routes.rnsd = Some(&garbled_reader);
+        assert_eq!(routes.rnsd_holds(&[live]).await, None);
+
+        routes.rnsd = None;
+        assert_eq!(routes.rnsd_holds(&[live]).await, None);
+    }
+
+    #[test]
+    fn a_path_refresh_is_claimed_once_per_gap() {
+        let book = RouteBook::default();
+        let start = std::time::Instant::now();
+        assert!(book.claim_refresh("ab", start));
+        assert!(book.refresh_in_flight("ab"));
+        book.settle_refresh("ab");
+        assert!(!book.refresh_in_flight("ab"));
+        assert!(!book.claim_refresh("ab", start + PATH_REFRESH_GAP / 2));
+        assert!(book.claim_refresh("cd", start + PATH_REFRESH_GAP / 2));
+        assert!(book.claim_refresh("ab", start + PATH_REFRESH_GAP));
+        book.release_refresh("cd");
+        assert!(!book.refresh_in_flight("cd"));
+        assert!(book.claim_refresh("cd", start + PATH_REFRESH_GAP));
     }
 
     /// rnsd's row over an interface it reads offline is suspect, joined to the stats by

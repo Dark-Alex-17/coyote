@@ -558,7 +558,6 @@ mod tests {
     use super::*;
 
     use crate::config::WorkingMode;
-    use crate::function::drain_live_notifications;
     use crate::mesh::idle::{
         IDLE_COALESCE_MAX_PEERS, IDLE_NOTIFY_BURST, IDLE_NOTIFY_REFILL_INTERVAL,
     };
@@ -697,10 +696,10 @@ mod tests {
                 .handle()
                 .push(note("asked", Some(typed)))
                 .expect("queued");
-            let flushed = wait_for_note(&ctx, |note| note.id == "q1").await;
+            let flushed = wait_for_note(&ctx, |note| note.id().unwrap() == "q1").await;
 
             assert_eq!(
-                flushed.next_action,
+                flushed.next_action(),
                 "wait for `/mesh envoy answer q1` instead of replying"
             );
             driver.stop().await;
@@ -716,8 +715,8 @@ mod tests {
             .handle()
             .push(note("first", Some(model_note("first"))))
             .expect("queued");
-        let first = wait_for_note(&ctx, |note| note.id == "first").await;
-        assert_eq!(first.channel, Channel::Mesh);
+        let first = wait_for_note(&ctx, |note| note.id().unwrap() == "first").await;
+        assert_eq!(first.channel().unwrap(), Channel::Mesh);
 
         // What `use_agent` and `exit_agent` do to the context mid-session.
         let old_queue = {
@@ -731,8 +730,8 @@ mod tests {
             .handle()
             .push(note("second", Some(model_note("second"))))
             .expect("queued");
-        let second = wait_for_note(&ctx, |note| note.id == "second").await;
-        assert_eq!(second.id, "second");
+        let second = wait_for_note(&ctx, |note| note.id().unwrap() == "second").await;
+        assert_eq!(second.id().unwrap(), "second");
         assert!(
             old_queue.drain().is_empty(),
             "the note must not land in the queue that was replaced"
@@ -789,7 +788,7 @@ mod tests {
             !landed.is_empty()
         })
         .await;
-        assert_eq!(landed[0].id, "turn");
+        assert_eq!(landed[0].id().unwrap(), "turn");
         driver.stop().await;
     }
 
@@ -830,16 +829,20 @@ mod tests {
         assert_eq!(landed.len(), IDLE_PENDING_NOTES_MAX + 1);
         let survivors: Vec<&str> = landed[..IDLE_PENDING_NOTES_MAX]
             .iter()
-            .map(|note| note.id.as_str())
+            .map(|note| note.id().unwrap())
             .collect();
         let expected: Vec<String> = (EXCESS..pushed).map(|i| format!("n{i}")).collect();
         assert_eq!(survivors, expected, "the oldest notes give way");
         let summary = landed.last().unwrap();
-        assert_eq!(summary.event, "mesh_events_dropped");
-        assert_eq!(summary.tool_or_agent, "idle-driver");
-        assert_eq!(summary.status, "success", "a drop summary is not a failure");
+        assert_eq!(summary.event(), "mesh_events_dropped");
+        assert_eq!(summary.tool_or_agent(), "idle-driver");
         assert_eq!(
-            summary.next_action,
+            summary.status(),
+            "success",
+            "a drop summary is not a failure"
+        );
+        assert_eq!(
+            summary.next_action(),
             format!("{EXCESS} older mesh events were dropped while a turn held the context")
         );
         driver.stop().await;
@@ -890,7 +893,7 @@ mod tests {
                 return false;
             };
             let drained = guard.notification_queue.drain();
-            if drained.len() == 1 && drained[0].id == "seed" {
+            if drained.len() == 1 && drained[0].id().unwrap() == "seed" {
                 guard.notification_queue.push_mesh(seed());
                 return false;
             }
@@ -899,16 +902,16 @@ mod tests {
         })
         .await;
         assert_eq!(landed.len(), 1 + IDLE_PENDING_NOTES_MAX + 1);
-        assert_eq!(landed[0].id, "seed", "the seed was not evicted");
+        assert_eq!(landed[0].id().unwrap(), "seed", "the seed was not evicted");
         let held = landed
             .iter()
-            .filter(|note| note.event == "mesh_message")
+            .filter(|note| note.event() == "mesh_message")
             .count();
         assert_eq!(held, IDLE_PENDING_NOTES_MAX);
         let summaries: Vec<&str> = landed
             .iter()
-            .filter(|note| note.event == MESH_EVENTS_DROPPED_EVENT)
-            .map(|note| note.tool_or_agent.as_str())
+            .filter(|note| note.event() == MESH_EVENTS_DROPPED_EVENT)
+            .map(|note| note.tool_or_agent())
             .collect();
         assert_eq!(
             summaries,
@@ -932,7 +935,7 @@ mod tests {
         wait_until("drain_live_notifications to return the note", || {
             if let Some(guard) = ctx.try_read() {
                 assert!(guard.supervisor.is_none());
-                live = drain_live_notifications(&guard);
+                live = crate::function::drain_live_notification_values(&guard);
             }
             !live.is_empty()
         })
@@ -1016,7 +1019,10 @@ mod tests {
             (0..pushed).map(|i| format!("[mesh] local {i}")).collect();
         assert_eq!(sink.lines(), expected_lines);
         let expected_ids: Vec<String> = (0..pushed).map(|i| format!("l{i}")).collect();
-        let landed_ids: Vec<String> = landed.into_iter().map(|note| note.id).collect();
+        let landed_ids: Vec<String> = landed
+            .into_iter()
+            .map(|note| note.id().unwrap().to_string())
+            .collect();
         assert_eq!(landed_ids, expected_ids);
         driver.stop().await;
     }
@@ -1125,7 +1131,11 @@ mod tests {
             "[mesh] (2 more of the same line from deadbeef)"
         );
         assert_eq!(lines.len(), 5, "{lines:?}");
-        let landed: Vec<String> = queue.drain().into_iter().map(|note| note.id).collect();
+        let landed: Vec<String> = queue
+            .drain()
+            .into_iter()
+            .map(|note| note.id().unwrap().to_string())
+            .collect();
         assert_eq!(landed, ["q0", "q1", "q2"], "one model note per question");
         driver.stop().await;
     }
@@ -1180,7 +1190,12 @@ mod tests {
         );
         let mut landed: Vec<String> = Vec::new();
         wait_until("the three model notes", || {
-            landed.extend(queue.drain().into_iter().map(|note| note.id));
+            landed.extend(
+                queue
+                    .drain()
+                    .into_iter()
+                    .map(|note| note.id().unwrap().to_string()),
+            );
             landed.len() >= 3
         })
         .await;
@@ -1202,7 +1217,12 @@ mod tests {
         assert_eq!(sink.lines()[5], "[mesh:message] says: alpha");
         let mut again: Vec<String> = Vec::new();
         wait_until("its model note", || {
-            again.extend(queue.drain().into_iter().map(|note| note.id));
+            again.extend(
+                queue
+                    .drain()
+                    .into_iter()
+                    .map(|note| note.id().unwrap().to_string()),
+            );
             !again.is_empty()
         })
         .await;
@@ -1303,7 +1323,11 @@ mod tests {
             ],
             "{lines:?}"
         );
-        let landed: Vec<String> = queue.drain().into_iter().map(|note| note.id).collect();
+        let landed: Vec<String> = queue
+            .drain()
+            .into_iter()
+            .map(|note| note.id().unwrap().to_string())
+            .collect();
         assert_eq!(landed, ["same0"], "only the shown line's model note lands");
         driver.stop().await;
     }
@@ -1355,7 +1379,11 @@ mod tests {
                 .any(|line| line.contains("more of the same line")),
             "{lines:?}"
         );
-        let landed: Vec<String> = queue.drain().into_iter().map(|note| note.id).collect();
+        let landed: Vec<String> = queue
+            .drain()
+            .into_iter()
+            .map(|note| note.id().unwrap().to_string())
+            .collect();
         assert_eq!(landed, ["first", "second"], "both lines' model notes land");
         driver.stop().await;
     }
@@ -1461,7 +1489,7 @@ mod tests {
         let landed_notes: Vec<String> = queue
             .drain()
             .into_iter()
-            .map(|note| note.id.trim_start_matches('m').to_string())
+            .map(|note| note.id().unwrap().trim_start_matches('m').to_string())
             .collect();
         assert!(
             !admitted_lines.is_empty() && admitted_lines.len() <= IDLE_NOTIFY_BURST as usize + 1,
@@ -1604,8 +1632,8 @@ mod tests {
         })
         .await;
         assert_eq!(sink.lines().len(), before + 1, "{:?}", sink.lines());
-        let note = wait_for_note(&ctx, |note| note.id == "after").await;
-        assert_eq!(note.channel, Channel::Mesh);
+        let note = wait_for_note(&ctx, |note| note.id().unwrap() == "after").await;
+        assert_eq!(note.channel().unwrap(), Channel::Mesh);
         driver.stop().await;
     }
 
@@ -1713,14 +1741,15 @@ mod tests {
         );
 
         let model_notes = queue.drain();
-        let note_ids: Vec<&str> = model_notes.iter().map(|n| n.id.as_str()).collect();
+        let note_ids: Vec<&str> = model_notes.iter().map(|n| n.id().unwrap()).collect();
         assert_eq!(
             note_ids,
             ["00000000"],
             "the admitted burst is one peer's, folded into one entry: {note_ids:?}"
         );
         assert_eq!(
-            model_notes[0].count, IDLE_NOTIFY_BURST as usize,
+            model_notes[0].count(),
+            IDLE_NOTIFY_BURST as usize,
             "only admitted peer notes keep their model note"
         );
         driver.stop().await;

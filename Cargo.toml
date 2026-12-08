@@ -36,7 +36,20 @@ tokio = { version = "1.34.0", features = [
   "rt-multi-thread",
   "full",
 ] }
-crossterm = "0.29.0"
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+# `crossterm_0_29` pins ratatui's backend to the crossterm above; the
+# textarea's `crossterm` feature resolves to the same backend through it.
+ratatui = { version = "0.30", default-features = false, features = [
+  "crossterm_0_29",
+  "layout-cache",
+  "underline-color",
+] }
+ansi-to-tui = "8"
+ratatui-textarea = { version = "0.9", default-features = false, features = [
+  "crossterm",
+] }
+mermaid-text = "=0.58.0"
+term-maths = "=1.0.0"
 chrono = "0.4.23"
 bincode = { version = "2.0.0", features = [
   "serde",
@@ -72,6 +85,7 @@ unicode-normalization = "0.1.25"
 # `globset::escape` to turn a granted path into a literal allow pattern.
 # `default-features = false` leaves its `log` feature off.
 globset = { version = "0.4.18", default-features = false }
+unicode-segmentation = "1.13.3"
 http = "1.1.0"
 indexmap = { version = "2.2.6", features = ["serde"] }
 hmac = "0.12.1"
@@ -273,9 +287,13 @@ arboard = { version = "3.6", default-features = false, features = ["image-data"]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# Raw Win32 bindings for locking down the on-disk identity key. Each feature below is
-# carried for one piece of that job; the call sites are in `src/utils/windows_acl.rs`
-# and the list is named here so it can be checked without guessing:
+# Raw Win32 bindings. Two jobs share this list: locking down the on-disk identity key
+# (the call sites are in `src/utils/windows_acl.rs`), and the prompt reply pipe
+# (src/function/prompt_channel/server.rs), the console writer and escape processing
+# (src/tui/terminal.rs) and the std-handle redirect (src/tui/redirect.rs).
+#
+# For the identity key, each feature below is carried for one piece of that job and the
+# list is named here so it can be checked without guessing:
 # `Win32_Security_Authorization` for
 # `ConvertStringSecurityDescriptorToSecurityDescriptorW`, `GetSecurityInfo`,
 # `GetNamedSecurityInfoW` and `ConvertSidToStringSidW` (and, under `cfg(test)`,
@@ -289,7 +307,8 @@ libc = "0.2"
 # `Win32_System_SystemServices` for the `FILE_PERSISTENT_ACLS` volume flag and the
 # `ACCESS_ALLOWED_ACE_TYPE` ACE type, plain constants that live in no other module. No
 # allocator feature is needed, `LocalFree` not being one of the `Local*` calls in
-# `Win32_System_Memory`.
+# `Win32_System_Memory`. `Win32_System_Pipes`, `Win32_System_Console` and
+# `Win32_System_IO` are carried for the prompt pipe and the TUI console.
 #
 # The higher-level `windows` crate is not used: the surface here is a handful of FFI
 # calls that need `unsafe` either way, so its wrapper types and COM machinery would cost
@@ -308,6 +327,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
 ] }
@@ -315,6 +337,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 arbitrary = { version = "1.4", features = ["derive"] }
 ctor = "1.0.13"
+insta = { version = "1", features = ["filters"] }
 pretty_assertions = "1.4.0"
 rmcp = { version = "3.1.2", features = ["server"] }
 serial_test = "3"
@@ -331,3 +354,45 @@ path = "src/main.rs"
 lto = true
 strip = true
 opt-level = "z"
+# The debug-only test hooks in src/tui/debug_timing.rs compile out only
+# without debug assertions; tests/binary_harness_pins.rs pins this.
+debug-assertions = false
+
+# The pty tests launch the debug binary hundreds of times, and each launch
+# decodes the bundled syntaxes and themes and parses YAML config. These
+# crates run that work, so they are optimized even in dev builds; the
+# coyote crate itself keeps the plain dev profile and its debug assertions.
+[profile.dev.package.syntect]
+opt-level = 3
+
+[profile.dev.package.onig]
+opt-level = 3
+
+[profile.dev.package.onig_sys]
+opt-level = 3
+
+[profile.dev.package.bincode]
+opt-level = 3
+
+[profile.dev.package.serde_yaml]
+opt-level = 3
+
+[profile.dev.package.unsafe-libyaml]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+# A dev build without debug assertions, for the unit test proving the
+# debug-only test hooks are compiled out; far cheaper than `--release`,
+# and without debug info since nothing ever runs it under a debugger.
+[profile.nodebug]
+inherits = "dev"
+debug = false
+debug-assertions = false

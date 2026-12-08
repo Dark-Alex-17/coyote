@@ -1164,12 +1164,14 @@ mod loopback {
     }
 
     async fn drive_lending(live: &Live, acknowledged: bool) {
+        // The vector lends to a peer A has heard.
+        let first_contact = false;
         if acknowledged {
             live.pair.recorder_b.queue(ResponderScript::Acknowledge);
             let sent = live
                 .pair
                 .node_a
-                .send_peer_lending_reference(&live.b_hex, &lending("m-1"))
+                .send_peer_lending_reference(&live.b_hex, &lending("m-1"), first_contact)
                 .await
                 .unwrap();
 
@@ -1202,7 +1204,7 @@ mod loopback {
             let err = live
                 .pair
                 .node_a
-                .send_peer_lending_reference(&live.b_hex, &lending("m-2"))
+                .send_peer_lending_reference(&live.b_hex, &lending("m-2"), first_contact)
                 .await
                 .unwrap_err()
                 .to_string();

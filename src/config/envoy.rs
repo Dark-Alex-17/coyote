@@ -648,6 +648,7 @@ mod tests {
             false,
             name,
             create_abort_signal(),
+            Arc::new(crate::prompt::ScriptedPrompter::refusing()),
         ))
     }
 

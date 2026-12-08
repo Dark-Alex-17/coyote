@@ -3,7 +3,7 @@ use crate::hooks::HooksMap;
 use crate::render::{MarkdownRender, RenderOptions};
 use crate::utils::{IS_STDOUT_TERMINAL, NO_COLOR, decode_bin, drain_stale_tty_input, get_env_name};
 
-use super::{CommandPrefix, MeshConfig, RoundChains, paths};
+use super::{CommandPrefix, MeshConfig, RoundChains, UiMode, paths};
 use anyhow::{Context, Result, anyhow, bail};
 use gman::providers::SupportedProvider;
 use indexmap::IndexMap;
@@ -11,7 +11,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
-use syntect::highlighting::ThemeSet;
+use std::sync::LazyLock;
+use syntect::highlighting::{Theme, ThemeSet};
 use terminal_colorsaurus::{ColorScheme, QueryOptions, color_scheme};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,6 +30,7 @@ pub struct AppConfig {
     pub save: bool,
     pub keybindings: String,
     pub command_prefix: CommandPrefix,
+    pub ui: Option<UiMode>,
     pub editor: Option<String>,
     pub wrap: Option<String>,
     pub wrap_code: bool,
@@ -111,6 +113,9 @@ pub struct AppConfig {
     pub highlight: bool,
     pub raw_markdown: bool,
     pub theme: Option<String>,
+    pub tui_chart_height: u16,
+    pub tui_chart_hint: bool,
+    pub tui_composer_markdown: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -123,6 +128,17 @@ pub struct AppConfig {
     pub sync_models_ttl_hours: u64,
 
     pub clients: Vec<ClientConfig>,
+}
+
+/// The builtin themes, decoded once per process; `render_options` runs
+/// at startup and again for each UI that builds a renderer.
+static DARK_THEME: LazyLock<Result<Theme, String>> =
+    LazyLock::new(|| decode_bin(super::DARK_THEME).map_err(|err| format!("{err:#}")));
+static LIGHT_THEME: LazyLock<Result<Theme, String>> =
+    LazyLock::new(|| decode_bin(super::LIGHT_THEME).map_err(|err| format!("{err:#}")));
+
+fn builtin_theme(theme: &'static LazyLock<Result<Theme, String>>) -> Result<Theme> {
+    LazyLock::force(theme).clone().map_err(|err| anyhow!(err))
 }
 
 impl Default for AppConfig {
@@ -138,6 +154,7 @@ impl Default for AppConfig {
             save: false,
             keybindings: "emacs".into(),
             command_prefix: CommandPrefix::default(),
+            ui: None,
             editor: None,
             wrap: None,
             wrap_code: false,
@@ -211,6 +228,9 @@ impl Default for AppConfig {
             highlight: true,
             raw_markdown: false,
             theme: None,
+            tui_chart_height: 12,
+            tui_chart_hint: false,
+            tui_composer_markdown: true,
             left_prompt: None,
             right_prompt: None,
 
@@ -252,6 +272,7 @@ impl AppConfig {
             save: config.save,
             keybindings: config.keybindings,
             command_prefix: config.command_prefix,
+            ui: config.ui,
             editor: config.editor,
             wrap: config.wrap,
             wrap_code: config.wrap_code,
@@ -325,6 +346,9 @@ impl AppConfig {
             highlight: config.highlight,
             raw_markdown: config.raw_markdown,
             theme: config.theme,
+            tui_chart_height: config.tui_chart_height,
+            tui_chart_hint: config.tui_chart_hint,
+            tui_composer_markdown: config.tui_composer_markdown,
             left_prompt: config.left_prompt,
             right_prompt: config.right_prompt,
 
@@ -475,9 +499,9 @@ impl AppConfig {
                 Some(theme)
             } else {
                 let theme = if self.light_theme() {
-                    decode_bin(super::LIGHT_THEME).context("Invalid builtin light theme")?
+                    builtin_theme(&LIGHT_THEME).context("Invalid builtin light theme")?
                 } else {
-                    decode_bin(super::DARK_THEME).context("Invalid builtin dark theme")?
+                    builtin_theme(&DARK_THEME).context("Invalid builtin dark theme")?
                 };
                 Some(theme)
             }
@@ -736,6 +760,18 @@ impl AppConfig {
                 drain_stale_tty_input();
             }
         }
+        if let Some(Some(v)) = super::read_env_value::<u16>(&get_env_name("tui_chart_height")) {
+            self.tui_chart_height = v;
+        }
+        if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_chart_hint")) {
+            self.tui_chart_hint = v;
+        }
+        if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_composer_markdown")) {
+            self.tui_composer_markdown = v;
+        }
+        if *NO_COLOR {
+            self.tui_composer_markdown = false;
+        }
         if let Some(v) = super::read_env_value::<String>(&get_env_name("left_prompt")) {
             self.left_prompt = v;
         }
@@ -811,7 +847,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, UiKind};
 
     fn cached_editor() -> Option<String> {
         super::super::EDITOR.get().cloned().flatten()
@@ -1272,6 +1308,40 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn from_config_copies_ui() {
+        let cfg = Config {
+            model_id: "test-model".to_string(),
+            ui: Some(UiMode::Tui),
+            clients: vec![ClientConfig::default()],
+            ..Config::default()
+        };
+
+        let app = AppConfig::from_config(cfg).unwrap();
+
+        assert_eq!(app.ui, Some(UiMode::Tui));
+    }
+
+    /// `COYOTE_UI` is what coyote exports to its tools, not a setting:
+    /// whatever it holds, loading the environment leaves the file's `ui`
+    /// alone and does not fail.
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_ignores_coyote_ui() {
+        for value in ["foo", "tui"] {
+            let _env = crate::testing::EnvVarGuard::set(UiKind::ENV, value);
+            let mut app = AppConfig {
+                ui: Some(UiMode::Repl),
+                ..AppConfig::default()
+            };
+
+            app.load_envs();
+
+            assert_eq!(app.ui, Some(UiMode::Repl), "COYOTE_UI={value}");
+        }
+    }
+
+    #[test]
     fn editor_returns_configured_value() {
         let configured =
             cached_editor().unwrap_or_else(|| env::current_exe().unwrap().display().to_string());
@@ -1374,6 +1444,62 @@ mod tests {
                 None => env::remove_var(&env_name),
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_overrides_tui_chart_hint() {
+        let env_name = get_env_name("tui_chart_hint");
+        assert_eq!(env_name, "COYOTE_TUI_CHART_HINT");
+        let mut app = AppConfig::default();
+
+        let on = crate::testing::EnvVarGuard::set(&env_name, "true");
+        app.load_envs();
+        assert!(app.tui_chart_hint);
+        drop(on);
+
+        let off = crate::testing::EnvVarGuard::set(&env_name, "false");
+        app.load_envs();
+        assert!(!app.tui_chart_hint);
+        drop(off);
+
+        let _unset = crate::testing::EnvVarGuard::unset(&env_name);
+        app.tui_chart_hint = true;
+        app.load_envs();
+        assert!(app.tui_chart_hint);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_overrides_tui_composer_markdown() {
+        let env_name = get_env_name("tui_composer_markdown");
+        assert_eq!(env_name, "COYOTE_TUI_COMPOSER_MARKDOWN");
+        let mut app = AppConfig::default();
+        assert!(app.tui_composer_markdown);
+
+        let off = crate::testing::EnvVarGuard::set(&env_name, "false");
+        app.load_envs();
+        assert!(!app.tui_composer_markdown);
+        drop(off);
+
+        let on = crate::testing::EnvVarGuard::set(&env_name, "true");
+        app.load_envs();
+        assert_eq!(app.tui_composer_markdown, !*NO_COLOR);
+        drop(on);
+
+        let _unset = crate::testing::EnvVarGuard::unset(&env_name);
+        app.tui_composer_markdown = false;
+        app.load_envs();
+        assert!(!app.tui_composer_markdown);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_reports_tui_composer_markdown_off_under_no_color() {
+        let _unset = crate::testing::EnvVarGuard::unset(get_env_name("tui_composer_markdown"));
+        let mut app = AppConfig::default();
+        app.load_envs();
+        assert_eq!(app.tui_composer_markdown, !*NO_COLOR);
     }
 
     #[test]

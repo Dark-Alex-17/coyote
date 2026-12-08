@@ -1,0 +1,24 @@
+---
+source: src/tui/tests/mod.rs
+expression: frame
+---
+"> explain how the transcript marks the  "
+"> lines I typed apart from replies      "
+"                                        "
+"a reply                                 "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"────────────────────────────────────────"
+"? = keys  Alt+T = tasks  Alt+S = threads"
+"───────────────────────────── your turn "
+" Type a prompt or a .command; Enter send"
+"                                        "
+"                                        "
+"────────────────────────────────────────"
+"openai:test-model . no session . agents "

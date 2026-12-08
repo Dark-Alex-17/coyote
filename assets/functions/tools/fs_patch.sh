@@ -63,9 +63,22 @@ main() {
 			new_contents="${new_contents%$'\n'}"
 		fi
 
-    printf "%s" "$new_contents" | git diff --no-index "$argc_path" - || true
+    # git names the side read from stdin `-`; name it after the file it
+    # replaces, as the `--- a/` line does. Quoted paths (core.quotePath) are
+    # left as git wrote them. Only the header, before the first hunk, is
+    # rewritten, so a changed line that reads like one is shown as it is.
+    # The flags pin plain output and the `a/` and `b/` prefixes whatever the
+    # user's git config says, because the awk offsets count from them: 13 is
+    # `diff --git a/`, 4 is ` b/-` and 6 is `--- a/`.
+    printf "%s" "$new_contents" | git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv --no-index --src-prefix=a/ --dst-prefix=b/ -- "$argc_path" - | awk '
+        /^@@/ { hunks = 1 }
+        !hunks && NR == 1 && /^diff --git a\// && / b\/-$/ { $0 = substr($0, 1, length($0) - 1) substr($0, 14, length($0) - 17) }
+        !hunks && /^--- a\// && old == "" { old = substr($0, 7) }
+        !hunks && /^\+\+\+ b\/-$/ && !named && old != "" { $0 = "+++ b/" old; named = 1 }
+        { print }
+    ' || true
 
-    guard_operation "Apply changes?"
+    guard_operation "Apply changes?" "$(_to_real_path "$argc_path")"
 
     printf "%s" "$new_contents" > "$argc_path"
 

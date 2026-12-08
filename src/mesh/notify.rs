@@ -250,6 +250,15 @@ fn clean_line(spans: &[NoticeSpan], max_chars: usize) -> Option<Vec<NoticeSpan>>
 pub(crate) struct Notification {
     pub(crate) source: Source,
     pub(crate) text: NoticeText,
+    /// The envoy put a peer's question to the human, who is asked to answer it.
+    pub(crate) escalation: bool,
+    /// Repeats what another notification already put to the user: a terminal prints it,
+    /// but a sink that files notices logs it without filing it twice. An escalation is
+    /// never only logged, so `escalation` overrides this.
+    pub(crate) log_only: bool,
+    /// The command that acts on the notification, for a sink that offers it
+    /// apart from the text.
+    pub(crate) next_step: Option<NoticeText>,
 }
 
 impl Notification {
@@ -257,7 +266,28 @@ impl Notification {
         Self {
             source,
             text: text.into(),
+            escalation: false,
+            log_only: false,
+            next_step: None,
         }
+    }
+
+    pub(crate) fn escalated(mut self) -> Self {
+        self.escalation = true;
+        self
+    }
+
+    pub(crate) fn log_only(mut self) -> Self {
+        self.log_only = true;
+        self
+    }
+
+    /// The command must be built from characters that are safe on a command
+    /// line: it is rendered again with the active command prefix when the
+    /// user takes it, so a peer's text goes in only once it is checked.
+    pub(crate) fn with_next_step(mut self, command: NoticeText) -> Self {
+        self.next_step = Some(command);
+        self
     }
 
     /// The lines as the terminal may show them: one per input line, each prefixed with the
@@ -304,6 +334,11 @@ impl Notification {
         RenderedNotification {
             source: self.source,
             lines: self.render_spans(),
+            escalation: self.escalation,
+            log_only: self.log_only,
+            next_step: self
+                .next_step
+                .and_then(|command| clean_line(&command.0, NOTIFICATION_LINE_MAX_CHARS)),
         }
     }
 }
@@ -320,11 +355,40 @@ fn joined(line: &[NoticeSpan]) -> String {
 pub(crate) struct RenderedNotification {
     source: Source,
     lines: Vec<Vec<NoticeSpan>>,
+    escalation: bool,
+    log_only: bool,
+    next_step: Option<Vec<NoticeSpan>>,
 }
 
 impl RenderedNotification {
     pub(crate) fn source(&self) -> Source {
         self.source
+    }
+
+    pub(crate) fn is_escalation(&self) -> bool {
+        self.escalation
+    }
+
+    /// False for an escalation even when marked log-only: the question must reach the user.
+    pub(crate) fn is_log_only(&self) -> bool {
+        self.log_only && !self.escalation
+    }
+
+    /// The command, cleaned as a line is, with its frame runs spelled in
+    /// `prefix`.
+    pub(crate) fn next_step(&self, prefix: CommandPrefix) -> Option<String> {
+        self.next_step
+            .as_ref()
+            .map(|spans| spans.iter().map(|span| span.render_span(prefix)).collect())
+    }
+
+    /// The peer run the first line opens with, right after the source prefix: who
+    /// the notification is from, on the lines that name them first.
+    pub(crate) fn leading_peer(&self) -> Option<&str> {
+        match self.lines.first()?.get(1)? {
+            NoticeSpan::Peer(text) => Some(text),
+            NoticeSpan::Frame(_) => None,
+        }
     }
 
     #[cfg(test)]
@@ -573,5 +637,43 @@ mod tests {
             assert_eq!(body.chars().count(), NOTIFICATION_LINE_MAX_CHARS);
             assert!(body.ends_with(" ."), "{body}");
         }
+
+        #[test]
+        fn the_leading_peer_is_the_run_right_after_the_prefix() {
+            let named = rendered(NoticeText::default().peer("Sam").frame(" asks: hi"));
+            assert_eq!(named.leading_peer(), Some("Sam"));
+            let framed = rendered(NoticeText::default().frame("from ").peer("Sam"));
+            assert_eq!(framed.leading_peer(), None);
+            let empty = rendered(NoticeText::default());
+            assert_eq!(empty.leading_peer(), None);
+        }
+    }
+
+    #[test]
+    fn only_an_escalated_notification_renders_with_the_mark() {
+        let plain = Notification::new(Source::Message, "hi").render();
+        assert!(!plain.is_escalation());
+        let escalated = Notification::new(Source::Message, "hi")
+            .escalated()
+            .render();
+        assert!(escalated.is_escalation());
+        assert_eq!(escalated.source(), Source::Message);
+        assert!(!escalated.is_log_only());
+        assert!(
+            Notification::new(Source::Message, "hi")
+                .log_only()
+                .render()
+                .is_log_only()
+        );
+    }
+
+    #[test]
+    fn an_escalation_marked_log_only_is_not_log_only() {
+        let both = Notification::new(Source::Message, "hi")
+            .log_only()
+            .escalated()
+            .render();
+        assert!(both.is_escalation());
+        assert!(!both.is_log_only());
     }
 }

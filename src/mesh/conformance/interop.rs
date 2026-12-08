@@ -4,15 +4,15 @@
 //! the reference is the TCP server and transport node, this crate's runtime dials it as a
 //! `TcpClient`, the production relay topology.
 
-use crate::config::Session;
 use crate::config::mesh_config::{DEFAULT_LOCAL_RNSD_INSTANCE, MeshConfig, MeshInterface};
+use crate::config::{AppState, Session};
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
 use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
 use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
-use crate::mesh::message::{OutboundPeer, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
+use crate::mesh::message::{OutboundPeer, PATH_REFRESH_WAIT, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
     FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions, RecordingEnvoy,
     session_destination_name,
@@ -25,12 +25,14 @@ use crate::mesh::test_support::{
     private_config, snapshot_fixture, wait_until,
 };
 use crate::mesh::trust::TrustOptions;
+use crate::mesh::upstream::UPSTREAM_POLL;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short};
 use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
 
 use rns_transport::rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
+use serial_test::serial;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -74,6 +76,14 @@ const UNANSWERED_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// A command that has to wait for a request to us to time out before it can fall back.
 const STORE_AND_FORWARD_TIMEOUT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(50);
+/// How long a sighting must hold still to count as settled; longer than rnsd waits before
+/// it retransmits an announce it relayed.
+const ANNOUNCE_SETTLE: Duration = Duration::from_secs(3);
+/// What a listing may take past `PATH_REFRESH_WAIT` on a loaded box: the tool's own row
+/// building and the last poll of a path. The unit tests pin the bound itself tightly.
+const REFRESH_SLACK: Duration = PATH_REFRESH_WAIT;
+/// How long a node waits on a relay that never answers before it joins without it.
+const UNANSWERED_RELAY_CONNECT: Duration = Duration::from_secs(1);
 
 const NO_ACCESS: u64 = 0xf1;
 const INVALID_DATA: u64 = 0xf4;
@@ -768,6 +778,62 @@ impl Node {
         .await
     }
 
+    /// A `local` client of `rnsd` on `slot` and `tmp` that reads rnsd's config, so it can
+    /// ask rnsd for its path table; started again on the same `tmp`, it is the same user
+    /// with the peer table it kept.
+    async fn start_reading_rnsd(slot: Arc<MeshSlot>, rnsd: &Rnsd, tmp: Arc<TempDir>) -> Self {
+        Self::start_reading_rnsd_with(
+            slot,
+            rnsd,
+            tmp,
+            Vec::new(),
+            NodeOptions::default().connect_timeout,
+        )
+        .await
+    }
+
+    /// `start_reading_rnsd` with `others` configured after the rnsd entry, each dial
+    /// waiting up to `connect_timeout`.
+    async fn start_reading_rnsd_with(
+        slot: Arc<MeshSlot>,
+        rnsd: &Rnsd,
+        tmp: Arc<TempDir>,
+        others: Vec<MeshInterface>,
+        connect_timeout: Duration,
+    ) -> Self {
+        let mut session = Session::default();
+        let mut interfaces = vec![rnsd.entry()];
+        interfaces.extend(others);
+        let runtime = MeshRuntime::start(
+            &MeshConfig {
+                interfaces,
+                ..MeshConfig::default()
+            },
+            true,
+            &mut session,
+            mesh_paths(&tmp),
+            NodeOptions {
+                connect_timeout,
+                rnsd: RnsdLocator {
+                    dir_override: Some(rnsd.config_dir.path.clone()),
+                },
+                ..NodeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        disable_ingress_control(&runtime).await;
+        slot.install(runtime.clone()).unwrap();
+        Self {
+            instance_id: runtime.current_instance_id(),
+            runtime,
+            slot,
+            port: 0,
+            session,
+            tmp,
+        }
+    }
+
     async fn join(slot: Arc<MeshSlot>, port: u16, session: Session, tmp: Arc<TempDir>) -> Self {
         Self::join_with(slot, &private_config(port), port, session, tmp).await
     }
@@ -1244,6 +1310,50 @@ async fn trust_peer(node: &Node, destination: &str) {
             SystemTime::now(),
         )
         .unwrap();
+}
+
+/// Waits until `node`'s sighting of `destination` holds still for `ANNOUNCE_SETTLE`: rnsd
+/// retransmits an announce a moment after relaying it, and that second sighting must land
+/// before a test reads `last_seen` or stops the node to see what a restart forgets.
+async fn await_settled_sighting(node: &Node, destination: &str) {
+    let peers = node.runtime.peers();
+    let last_seen = || {
+        peers
+            .get(destination)
+            .unwrap_or_else(|| panic!("{destination} is not in the peer table"))
+            .last_seen
+    };
+    let deadline = Instant::now() + LINK_TIMEOUT;
+    loop {
+        let heard = last_seen();
+        sleep(ANNOUNCE_SETTLE).await;
+        if last_seen() == heard {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the sighting of {destination} never held still for {ANNOUNCE_SETTLE:?} within {LINK_TIMEOUT:?}"
+        );
+    }
+}
+
+/// What `mesh__peers` answers with `args` on the node in `app`'s slot, called as the
+/// model calls it.
+async fn peers_tool(app: &Arc<AppState>, args: &Value) -> Value {
+    crate::function::mesh::peers_tool_for_app(app, args)
+        .await
+        .unwrap()
+}
+
+/// The row of a `mesh__peers` answer for `destination`.
+fn peer_row(listed: &Value, destination: &str) -> Value {
+    listed["peers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no peers in {listed}"))
+        .iter()
+        .find(|row| row["destination"] == json!(destination))
+        .cloned()
+        .unwrap_or_else(|| panic!("no row for {destination}: {listed}"))
 }
 
 async fn wait_for_propagation_node(node: &Node, pn_hash: &str) {
@@ -2302,6 +2412,258 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
             .any(|knock| knock.intro.as_deref() == Some("hi again from A"))
     })
     .await;
+
+    a.stop().await;
+    b.stop().await;
+    let status = rnsd.terminate();
+    assert!(status.success(), "rnsd exited {status} on SIGTERM");
+}
+
+/// A `local` client of rnsd that lost its path to a peer rnsd still holds one to lists the
+/// peer reachable again, with its last sighting where it was: `mesh__peers`, then once the
+/// refresh gap has passed `mesh__peers` with a status card, then `.mesh people list`
+/// without `no route`, each after the path was lost again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial] // the REPL capture `.mesh people list` prints into is process-wide
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
+async fn a_listing_restores_a_lost_path_that_rnsd_still_holds() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Listing {
+        PeersTool,
+        PeersToolWithStatus,
+        PeopleList,
+    }
+
+    let Some(mut rnsd) = Rnsd::spawn("interop-rnsd-held-paths").await else {
+        return;
+    };
+    let _capture = crate::repl::mesh::capture::install();
+    let app = Arc::new(AppState::test_default());
+    let a = Node::start_reading_rnsd(
+        Arc::clone(&app.mesh),
+        &rnsd,
+        Arc::new(TempDir::new("interop-rnsd-held-paths-a")),
+    )
+    .await;
+    // B announces after A attached, so A files B; B trusts A's identity outright, as A's
+    // start announce went out before B was there to hear it.
+    let b = Node::start_local(
+        "interop-rnsd-held-paths-b",
+        rnsd.entry(),
+        Session::default(),
+        &TrustList::default().identity(a.runtime.fingerprint(), true),
+    )
+    .await;
+    let b_hash = b.runtime.current_destination_hash();
+    trust_peer(&a, &b_hash).await;
+    assert!(a.runtime.path_known(&b_hash).await);
+    let peers = a.runtime.peers();
+    await_settled_sighting(&a, &b_hash).await;
+
+    for (index, listing) in [
+        Listing::PeersTool,
+        Listing::PeersToolWithStatus,
+        Listing::PeopleList,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            sleep(crate::mesh::routes::PATH_REFRESH_GAP).await;
+        }
+        let heard = peers.get(&b_hash).unwrap().last_seen;
+        assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
+        assert!(!a.runtime.path_known(&b_hash).await);
+
+        match listing {
+            Listing::PeopleList => {
+                let out = crate::repl::mesh::capture::run_line(&app, "people list").await;
+                let row = out
+                    .lines()
+                    .find(|line| line.contains(&format!(" / {}", short(&b_hash))))
+                    .unwrap_or_else(|| panic!("no row for B: {out}"));
+                assert!(!row.contains("no route"), "{out}");
+            }
+            Listing::PeersTool | Listing::PeersToolWithStatus => {
+                let with_status = listing == Listing::PeersToolWithStatus;
+                let listed = peers_tool(&app, &json!({ "with_status": with_status })).await;
+                let row = peer_row(&listed, &b_hash);
+                assert_eq!(row["reachable"], true, "{listing:?}: {row}");
+                if with_status {
+                    assert!(row.get("status").is_some(), "{listing:?}: {row}");
+                }
+            }
+        }
+        assert!(
+            a.runtime.path_known(&b_hash).await,
+            "{listing:?}: the held path was not restored"
+        );
+        assert_eq!(
+            peers.get(&b_hash).unwrap().last_seen,
+            heard,
+            "{listing:?}: an answered path request is not a sighting"
+        );
+    }
+
+    a.stop().await;
+    b.stop().await;
+    let status = rnsd.terminate();
+    assert!(status.success(), "rnsd exited {status} on SIGTERM");
+}
+
+/// A user's node started again keeps its peer table but holds no paths, and B, which
+/// announced before the restart, does not announce again until its heartbeat; the warm-up
+/// at join asks rnsd for the path it holds, so A has it back without any listing and
+/// without a new sighting of B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
+async fn a_rejoined_node_gets_back_the_paths_rnsd_holds_without_a_listing() {
+    let Some(mut rnsd) = Rnsd::spawn("interop-rnsd-warm-up").await else {
+        return;
+    };
+    let tmp = Arc::new(TempDir::new("interop-rnsd-warm-up-a"));
+    let a = Node::start_reading_rnsd(Arc::new(MeshSlot::default()), &rnsd, tmp.clone()).await;
+    let b = Node::start_local(
+        "interop-rnsd-warm-up-b",
+        rnsd.entry(),
+        Session::default(),
+        &TrustList::default(),
+    )
+    .await;
+    let b_hash = b.runtime.current_destination_hash();
+    let peers = a.runtime.peers();
+    wait_until("A to file B's announce relayed by rnsd", || {
+        peers.get(&b_hash).is_some()
+    })
+    .await;
+    await_settled_sighting(&a, &b_hash).await;
+    let heard = peers.get(&b_hash).unwrap().last_seen;
+    a.stop().await;
+
+    let a = Node::start_reading_rnsd(Arc::new(MeshSlot::default()), &rnsd, tmp).await;
+    let peers = a.runtime.peers();
+    assert!(
+        peers.get(&b_hash).is_some(),
+        "the peer table outlived the restart"
+    );
+    let budget = UPSTREAM_POLL * 2 + LINK_TIMEOUT;
+    let deadline = Instant::now() + budget;
+    while !a.runtime.path_known(&b_hash).await {
+        assert!(
+            Instant::now() < deadline,
+            "A did not get its path to B back within {budget:?}"
+        );
+        sleep(POLL).await;
+    }
+    assert_eq!(
+        peers.get(&b_hash).unwrap().last_seen,
+        heard,
+        "the path came back from a new announce, not from rnsd's path table"
+    );
+
+    a.stop().await;
+    b.stop().await;
+    let status = rnsd.terminate();
+    assert!(status.success(), "rnsd exited {status} on SIGTERM");
+}
+
+/// The refresh gap is per destination: a listing that restored a path rnsd holds does it
+/// within the shared wait, and a second listing inside the gap after the path was lost
+/// again does not ask rnsd and reads the peer unreachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
+async fn a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again() {
+    let Some(mut rnsd) = Rnsd::spawn("interop-held-paths-gap").await else {
+        return;
+    };
+    let app = Arc::new(AppState::test_default());
+    let a = Node::start_reading_rnsd(
+        Arc::clone(&app.mesh),
+        &rnsd,
+        Arc::new(TempDir::new("interop-held-paths-gap-a")),
+    )
+    .await;
+    let b = Node::start_local(
+        "interop-held-paths-gap-b",
+        rnsd.entry(),
+        Session::default(),
+        &TrustList::default(),
+    )
+    .await;
+    let b_hash = b.runtime.current_destination_hash();
+    let peers = a.runtime.peers();
+    wait_until("A to file B", || peers.get(&b_hash).is_some()).await;
+    await_settled_sighting(&a, &b_hash).await;
+    assert!(a.runtime.path_known(&b_hash).await);
+
+    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
+    let started = Instant::now();
+    let listed = peers_tool(&app, &json!({})).await;
+    let took = started.elapsed();
+    assert_eq!(
+        peer_row(&listed, &b_hash)["reachable"],
+        json!(true),
+        "first listing: {listed}"
+    );
+    assert!(
+        took < PATH_REFRESH_WAIT + REFRESH_SLACK,
+        "the refresh waits up to {PATH_REFRESH_WAIT:?} in all, took {took:?}"
+    );
+
+    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
+    let listed = peers_tool(&app, &json!({})).await;
+    assert_eq!(
+        peer_row(&listed, &b_hash)["reachable"],
+        json!(false),
+        "inside PATH_REFRESH_GAP the same path is not asked again: {listed}"
+    );
+
+    a.stop().await;
+    b.stop().await;
+    let status = rnsd.terminate();
+    assert!(status.success(), "rnsd exited {status} on SIGTERM");
+}
+
+/// Nothing is asked unless every interface reaches the network through this host's rnsd:
+/// a node with a second interface dialing a relay on another host (TEST-NET-1, never
+/// answers) does not get a lost path back from a listing, though rnsd holds it. A
+/// `private` entry on loopback counts as this host's rnsd.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
+async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
+    let Some(mut rnsd) = Rnsd::spawn("interop-held-paths-bypass").await else {
+        return;
+    };
+    let app = Arc::new(AppState::test_default());
+    let a = Node::start_reading_rnsd_with(
+        Arc::clone(&app.mesh),
+        &rnsd,
+        Arc::new(TempDir::new("interop-held-paths-bypass-a")),
+        vec![MeshInterface::Private {
+            host: "192.0.2.1".to_string(),
+            port: 4242,
+        }],
+        UNANSWERED_RELAY_CONNECT,
+    )
+    .await;
+    let b = Node::start_local(
+        "interop-held-paths-bypass-b",
+        rnsd.entry(),
+        Session::default(),
+        &TrustList::default(),
+    )
+    .await;
+    let b_hash = b.runtime.current_destination_hash();
+    let peers = a.runtime.peers();
+    wait_until("A to file B", || peers.get(&b_hash).is_some()).await;
+    await_settled_sighting(&a, &b_hash).await;
+    assert!(a.runtime.path_known(&b_hash).await);
+    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
+
+    let listed = peers_tool(&app, &json!({})).await;
+    let row = peer_row(&listed, &b_hash);
+    assert_eq!(row["reachable"], json!(false), "{row}");
+    assert!(!a.runtime.path_known(&b_hash).await);
 
     a.stop().await;
     b.stop().await;

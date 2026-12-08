@@ -261,6 +261,7 @@ nodes:
   # --- llm node -----------------------------------------------------------
   # A one-shot LLM call (with an optional bounded tool-call loop). Runs in a
   # fresh isolated context. Tools are strictly opt-in (see `tools`).
+  # An unknown llm node key is ignored with a warning (plus a did-you-mean when one is close).
   triage:
     id: triage
     type: llm
@@ -285,6 +286,9 @@ nodes:
     inject_skill_instructions: true   # Override skill-hint injection for just this node. Falls back to
                                       # agent/graph/global default when omitted.
     skill_instructions: null          # Per-node skill-hint text override; uses the built-in default when omitted.
+    can_spawn_agents: false    # Hide the helper-agent spawn tools (agent__spawn, collect, task queue, ...);
+                               # escalation replies and teammate messaging stay available. Omitted (or
+                               # true) inherits the agent's tools; true cannot grant them.
     output_schema:             # Optional JSON Schema. The output is parsed to JSON
       type: object             # and only the keys declared under `properties` auto-merge
       properties:              # into state (so `topic` / `needs_deep_dive` become {{topic}}

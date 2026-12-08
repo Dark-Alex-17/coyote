@@ -66,7 +66,7 @@ pub(crate) const ENVOY_QUEUE_MAX: usize = 8;
 pub(crate) const ENVOY_RUN_TIMEOUT_SECS: u64 = 120;
 pub(crate) const ENVOY_ESCALATION_POLL: Duration = Duration::from_millis(100);
 /// How long `stop` waits for the worker before aborting it.
-const ENVOY_STOP_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const ENVOY_STOP_GRACE: Duration = Duration::from_secs(5);
 /// The envoy's final text leads with this when it will not handle the request; the
 /// words after it are what the peer hears.
 pub(crate) const REFUSAL_MARKER: &str = "REFUSED:";
@@ -1020,12 +1020,15 @@ impl EnvoyRunner {
             }
         };
         app.mesh.announce_expired(displaced);
-        app.mesh.push_idle(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(short(&message.source_identity).to_string()),
-            text: escalation_line(&app.mesh.sender(message), question, &message.message_id),
-            model_note: None,
-        });
+        app.mesh.push_idle_escalation(
+            IdleNotify {
+                source: Source::Message,
+                origin: Origin::Peer(short(&message.source_identity).to_string()),
+                text: escalation_line(&app.mesh.sender(message), question, &message.message_id),
+                model_note: None,
+            },
+            answer_command(&message.message_id),
+        );
         if let Some(hold) = hold {
             *hold_until = Some(Box::pin(tokio::time::sleep(hold)));
         }
@@ -1243,7 +1246,7 @@ impl EnvoyRunner {
             } else {
                 NoticeText::default()
             };
-            app.mesh.push_idle(IdleNotify {
+            let line = IdleNotify {
                 source: Source::Message,
                 origin: Origin::Peer(short(&message.source_identity).to_string()),
                 text: NoticeText::default()
@@ -1252,7 +1255,12 @@ impl EnvoyRunner {
                     .frame(format!(" could not be sent: {why}"))
                     .then(retry),
                 model_note: None,
-            });
+            };
+            if settles_question {
+                app.mesh.push_idle_escalation(line, answer_command(&id));
+            } else {
+                app.mesh.push_idle(line);
+            }
         } else if settles_question {
             self.forget_question(&id);
         }
@@ -1488,11 +1496,39 @@ pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> No
         .frame(" \"<text>\"`")
 }
 
+/// The command that answers the escalated question `message_id`, with the
+/// answer left empty for the person to fill in. None when the id is not a
+/// plain token: the command is put in the composer for the person to send,
+/// and a peer-chosen id must not be able to change what it says.
+pub(crate) fn answer_command(message_id: &str) -> Option<NoticeText> {
+    let plain = !message_id.is_empty()
+        && message_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    plain.then(|| {
+        NoticeText::default()
+            .frame(".mesh envoy answer ")
+            .peer(message_id)
+            .frame(" \"\"")
+    })
+}
+
 #[cfg(test)]
 mod peer_text_prefix_tests {
     use super::*;
     use crate::config::CommandPrefix;
     use crate::mesh::notify::{Notification, Source};
+
+    #[test]
+    fn only_a_plain_token_id_gets_an_answer_command() {
+        assert_eq!(
+            answer_command("Ab_9-z").map(|command| command.plain()),
+            Some(".mesh envoy answer Ab_9-z \"\"".to_string())
+        );
+        for id in ["", "a b", "a\"; .quit", "q.1", "q\u{1b}[2J", "\u{e9}"] {
+            assert_eq!(answer_command(id), None, "{id:?}");
+        }
+    }
 
     #[test]
     fn the_peer_question_keeps_its_bytes_while_the_hint_follows_the_prefix() {
@@ -1728,6 +1764,7 @@ mod tests {
         PeerMessageHandler, PeerRouting, PeerSurface, RawPeerMessage, is_received_reply,
         peer_lxmf_message, to_request_body,
     };
+    use crate::mesh::notify::{NotificationSink, RenderedNotification};
     use crate::mesh::pending::InboundStore;
     use crate::mesh::test_support::{
         AdmittedRequest, Delivery, Handler, InboundMessage, InboundSink, MESSAGE_PATH,
@@ -2310,7 +2347,7 @@ mod tests {
         assert_eq!(reply.content, "the answer");
         let notes = app.mesh.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         assert_eq!(
             idle.count("envoy replied: the answer"),
             1,
@@ -2586,7 +2623,7 @@ mod tests {
             let mut ctx = ctx;
             let value = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
@@ -2646,6 +2683,72 @@ mod tests {
         source.remove_dir();
     }
 
+    #[derive(Default)]
+    struct RecordingNotifier(Mutex<Vec<RenderedNotification>>);
+
+    impl NotificationSink for RecordingNotifier {
+        fn notify(&self, rendered: RenderedNotification) {
+            self.0.lock().push(rendered);
+        }
+    }
+
+    /// The full-screen UI installs a notifier and no idle driver: an escalated
+    /// question reaches it as exactly one line marked as needing the human, led
+    /// by the asking peer; the escalation record's line repeats it and is marked
+    /// to be logged only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_escalated_question_reaches_a_driverless_notifier_marked_once() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-escalate-once");
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-esc-once");
+        let app = test_app();
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+        let notifier = Arc::new(RecordingNotifier::default());
+        app.mesh
+            .set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| format!("got {value}")),
+        );
+        runner.attach();
+        let message = job(PeerKind::Ask, "msg-once-1", "merge the branch").message;
+        let asker = app.mesh.sender(&message);
+        app.mesh.deliver_peer(message);
+        wait_until("the escalation to be recorded", || {
+            notifier.0.lock().iter().any(|rendered| {
+                rendered
+                    .lines()
+                    .iter()
+                    .any(|line| line.contains("envoy escalated to the human"))
+            })
+        })
+        .await;
+        runner.stop().await;
+
+        let received = notifier.0.lock();
+        let lines: Vec<Vec<String>> = received.iter().map(|rendered| rendered.lines()).collect();
+        let marked: Vec<_> = received
+            .iter()
+            .filter(|rendered| rendered.is_escalation())
+            .collect();
+        assert_eq!(marked.len(), 1, "{lines:?}");
+        assert!(!marked[0].is_log_only(), "{lines:?}");
+        assert_eq!(marked[0].leading_peer(), Some(asker.as_str()));
+        assert!(
+            marked[0].lines()[0].contains("asks: Should we merge?"),
+            "{lines:?}"
+        );
+        let record = received
+            .iter()
+            .find(|rendered| rendered.lines()[0].contains("envoy escalated to the human"))
+            .expect("the escalation is recorded");
+        assert!(record.is_log_only(), "{lines:?}");
+        drop(received);
+        source.remove_dir();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn a_held_escalation_answered_in_time_relays_the_human_s_words_to_the_peer() {
@@ -2694,6 +2797,62 @@ mod tests {
             "{:?}",
             idle.texts()
         );
+        source.remove_dir();
+    }
+
+    /// With no idle driver, the line saying the human's answer could not be sent
+    /// asks the human to answer again, so it reaches the notifier marked as needing
+    /// them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn an_unsent_human_answer_reaches_a_driverless_notifier_as_needing_the_human() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-unsent");
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-held-unsent");
+        let app = app_holding_for(30);
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+        let notifier = Arc::new(RecordingNotifier::default());
+        app.mesh
+            .set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| value["answer"].as_str().unwrap_or("?").to_string()),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-unsent-held", "merge the branch").message);
+        let says = |needle: &str| {
+            notifier
+                .0
+                .lock()
+                .iter()
+                .any(|rendered| rendered.lines().iter().any(|line| line.contains(needle)))
+        };
+        wait_until("the question to reach the human", || {
+            says("asks: Should we merge?")
+        })
+        .await;
+        assert!(runner.answer("msg-unsent-held", "yes, merge"));
+        wait_until("the unsent reply to be reported", || {
+            says("could not be sent")
+        })
+        .await;
+        runner.stop().await;
+
+        let received = notifier.0.lock();
+        let unsent: Vec<_> = received
+            .iter()
+            .filter(|rendered| rendered.lines()[0].contains("could not be sent"))
+            .collect();
+        assert_eq!(unsent.len(), 1);
+        assert!(unsent[0].is_escalation());
+        assert!(!unsent[0].is_log_only());
+        assert!(
+            unsent[0].lines()[0]
+                .contains("the question stays open for `.mesh envoy answer msg-unsent-held`")
+        );
+        drop(received);
         source.remove_dir();
     }
 
@@ -3181,7 +3340,7 @@ mod tests {
                 let mut ctx = ctx;
                 handle_user_tool(
                     &mut ctx,
-                    "user__ask",
+                    "user__input",
                     &json!({"question": "Should we merge?"}),
                 )
                 .await?;
@@ -3223,7 +3382,7 @@ mod tests {
             let mut ctx = ctx;
             handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
@@ -3246,9 +3405,11 @@ mod tests {
         let notes = app.mesh.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer msg-held"),
+            notes[0]
+                .next_action()
+                .contains(".mesh envoy answer msg-held"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
         assert!(store.get("msg-held").unwrap().is_some());
     }
@@ -3375,6 +3536,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         let store = app.mesh.inbound_store().expect("install opens the store");
 
@@ -3524,6 +3686,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         let runner = EnvoyRunner::start_with(
             Arc::clone(&app),
@@ -3581,12 +3744,22 @@ mod tests {
     #[cfg(unix)]
     impl LiveLink {
         async fn open(tag: &str, app: &Arc<AppState>) -> Self {
+            Self::open_with(tag, app, |_| {}).await
+        }
+
+        /// `open` with the node's config adjusted first.
+        async fn open_with(
+            tag: &str,
+            app: &Arc<AppState>,
+            adjust: impl FnOnce(&mut crate::config::mesh_config::MeshConfig),
+        ) -> Self {
             use crate::mesh::trust::TrustOptions;
             use rns_transport::iface::tcp_server::TcpServer;
 
             let stub =
                 PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
-            let started = started_runtime_on(&format!("{tag}-node"), stub.port()).await;
+            let started =
+                started_runtime_on_with(&format!("{tag}-node"), stub.port(), adjust).await;
             let runtime = started.runtime.clone();
             app.mesh.install(runtime.clone()).unwrap();
             stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
@@ -3603,6 +3776,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&runtime).await;
             Self { stub, started, to }
         }
 
@@ -5123,6 +5297,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         app.mesh.limits().configure(PeerLimitConfig {
             concurrency: 2,
@@ -5275,6 +5450,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         app.mesh.limits().configure(PeerLimitConfig {
             concurrency: 3,
@@ -5578,6 +5754,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let gate = Arc::new(Semaphore::new(0));
         let runs = Arc::new(AtomicUsize::new(0));
         let runner = EnvoyRunner::start_with(Arc::clone(&app), counting_parked_drive(&gate, &runs));
@@ -6176,6 +6353,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let idle = RecordingIdleSink::attach(&app);
         app.mesh.limits().configure(PeerLimitConfig {
             messages_per_hour: 1,
@@ -7081,13 +7259,13 @@ mod tests {
             let mut ctx = ctx;
             let first = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
             let second = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Into which branch?"}),
             )
             .await?;
@@ -7109,7 +7287,10 @@ mod tests {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-probe-thread");
         let (source, _source) = stub_envoy_source();
         let app = app_holding_for(1);
-        let link = LiveLink::open("envoy-probe-thread", &app).await;
+        let link = LiveLink::open_with("envoy-probe-thread", &app, |config| {
+            config.envoy_memory.enabled = false;
+        })
+        .await;
         let idle = RecordingIdleSink::attach(&app);
         let store = app.mesh.inbound_store().expect("install opens the store");
         let runner = EnvoyRunner::start_with(
@@ -7864,7 +8045,7 @@ mod tests {
             let mut ctx = ctx;
             let value = handle_user_tool(
                 &mut ctx,
-                "user__ask",
+                "user__input",
                 &json!({"question": "Should we merge?"}),
             )
             .await?;
@@ -8362,6 +8543,9 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            // Each grant can start a card fetch toward the other node; wait it out on both sides.
+            wait_for_peer(&a.runtime, &to_b).await;
+            wait_for_peer(&b.runtime, &to_a).await;
             let mut ctx = RequestContext::new(app_a, WorkingMode::Cmd);
             ctx.declared_function_names.extend(
                 mesh_function_declarations()
@@ -9194,7 +9378,7 @@ mod tests {
         assert_eq!(note.content, "still looking");
         let notes_b = app_b.mesh.take_model_notes();
         assert_eq!(notes_b.len(), 1, "{notes_b:?}");
-        assert_eq!(notes_b[0].event, "peer_message");
+        assert_eq!(notes_b[0].event(), "peer_message");
 
         let replied = peer
             .tool(
@@ -9371,6 +9555,7 @@ mod tests {
             merge_slot_notes, mesh_function_declarations,
         };
         use crate::mesh::test_support::RecordingEnvoy;
+        use crate::supervisor::notification::SystemNotification;
         use crate::utils::untrusted_content::wrap_short;
 
         let _cfg = TestConfigDirGuard::new("mesh-envoy-two-nodes-asker-hears-a-note");
@@ -9392,6 +9577,7 @@ mod tests {
             merge_slot_notes(ctx);
             drain_live_notifications(ctx)
                 .iter()
+                .map(SystemNotification::to_value)
                 .map(|note| {
                     (
                         note["event"].as_str().unwrap_or_default().to_string(),
@@ -10542,6 +10728,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let store = runtime
             .envoy_memory()
@@ -10930,7 +11117,7 @@ mod tests {
                 let mut ctx = ctx;
                 handle_user_tool(
                     &mut ctx,
-                    "user__ask",
+                    "user__input",
                     &json!({"question": "Should we merge?"}),
                 )
                 .await?;
@@ -11014,7 +11201,7 @@ mod tests {
                     let mut ctx = ctx;
                     handle_user_tool(
                         &mut ctx,
-                        "user__ask",
+                        "user__input",
                         &json!({"question": "Should we merge?"}),
                     )
                     .await?;
@@ -11237,7 +11424,7 @@ mod tests {
                     let mut ctx = ctx;
                     handle_user_tool(
                         &mut ctx,
-                        "user__ask",
+                        "user__input",
                         &json!({"question": "Should we merge?"}),
                     )
                     .await?;
@@ -11664,13 +11851,31 @@ mod tests {
         source.remove_dir();
     }
 
+    #[test]
+    fn the_memory_is_on_by_default_and_an_explicit_false_opens_no_store() {
+        let tmp = TempDir::new("mesh-envoy-memory-default-on");
+        let default: crate::config::Config =
+            serde_yaml::from_str("model: provider:test\n").unwrap();
+        assert!(default.mesh.envoy_memory.enabled);
+        let store = EnvoySessions::open(&tmp.path, "inst-a", &default.mesh.envoy_memory)
+            .expect("the default config opens a store");
+        assert_eq!(store.stats().unwrap(), (0, 0));
+
+        let off_tmp = TempDir::new("mesh-envoy-memory-explicit-off");
+        let off: crate::config::Config =
+            serde_yaml::from_str("mesh:\n  envoy_memory:\n    enabled: false\n").unwrap();
+        assert!(!off.mesh.envoy_memory.enabled);
+        assert!(EnvoySessions::open(&off_tmp.path, "inst-a", &off.mesh.envoy_memory).is_none());
+        assert!(!off_tmp.path.join("mesh").join("envoy-sessions").exists());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn with_the_memory_off_nothing_is_loaded_or_saved() {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-off");
         let (source, _source) = stub_envoy_source();
         let tmp = TempDir::new("mesh-envoy-memory-off");
-        let app = test_app();
+        let app = app_configured(|config| config.mesh.envoy_memory.enabled = false);
         assert!(!app.config.mesh.envoy_memory.enabled);
         assert!(EnvoySessions::open(&tmp.path, "inst-a", &app.config.mesh.envoy_memory).is_none());
         assert!(app.mesh.envoy_memory().is_none());
@@ -12148,7 +12353,7 @@ mod tests {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-fresh-identical");
         let (source, _source) = stub_envoy_source();
         let tmp = TempDir::new("mesh-envoy-memory-fresh-identical");
-        let app = test_app();
+        let app = app_configured(|config| config.mesh.envoy_memory.enabled = false);
         assert!(app.mesh.envoy_memory().is_none(), "the memory starts off");
         let idle = RecordingIdleSink::attach(&app);
 

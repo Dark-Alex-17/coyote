@@ -61,7 +61,10 @@ fn fresh_dir(label: &str) -> TempDirGuard {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = env::temp_dir().join(format!("coyote-gate-fallback-{label}-{unique}"));
+    let dir = env::temp_dir().join(format!(
+        "coyote-gate-fallback-{label}-{}-{unique}",
+        std::process::id()
+    ));
     fs::create_dir_all(dir.join("cache")).unwrap();
     fs::create_dir_all(dir.join("home")).unwrap();
     TempDirGuard(dir)

@@ -11,3 +11,7 @@
 .coyote/memory/
 __pycache__/
 .mesh-interop/
+
+# insta snapshot review leftovers
+*.snap.new
+*.pending-snap

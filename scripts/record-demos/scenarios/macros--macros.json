@@ -1,0 +1,9 @@
+{
+  "replies": [
+    {
+      "match": "commit message",
+      "pace_ms": 30,
+      "text": "render: draw list items with a plain dash\n\nList items were drawn with an asterisk, which reads as emphasis in\nsome terminals. Use a plain dash instead."
+    }
+  ]
+}

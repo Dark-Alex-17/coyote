@@ -404,6 +404,7 @@ impl Default for AccessOptions {
                 link_timeout: DEFAULT_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         }
@@ -654,7 +655,9 @@ impl MeshSlot {
     /// refusal on the wire is the whole answer, and a failed send asked nothing. The
     /// paths stay with the caller; the pending record keeps only the first words of
     /// what was asked. `route` is the one the caller already resolved for the peer, if
-    /// any, so the destination is not resolved (and asked for) a second time.
+    /// any, so the destination is not resolved (and asked for) a second time. Its
+    /// first-contact flag is kept as the caller set it: only a command that asked for
+    /// the peer marks a first contact, so an ask made here does not.
     pub(crate) async fn request_access(
         &self,
         peer_destination: &str,
@@ -667,7 +670,7 @@ impl MeshSlot {
         let Some(runtime) = self.get() else {
             return Err(AccessError::NotRunning);
         };
-        let (destination, peer) = runtime
+        let (destination, peer, _) = runtime
             .contact(peer_destination, AskPolicy::ModelCalled)
             .await
             .map_err(|refused| match refused {
@@ -1915,6 +1918,7 @@ mod no_answer_tests {
                 link_timeout: Duration::from_secs(2),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         }
@@ -2036,8 +2040,8 @@ mod tests {
     use crate::mesh::request::MESSAGE_PATH;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        AccessScript, INTEROP_TIMEOUT, POLL, PeerStub, ScriptedAccess, TestNode, derived_sighting,
-        loopback_relay, wait_until,
+        AccessScript, PeerStub, ScriptedAccess, TestNode, derived_sighting, loopback_relay,
+        wait_until,
     };
     #[cfg(unix)]
     use crate::mesh::trust::TrustOptions;
@@ -4003,6 +4007,7 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+            stub.wait_until_reachable(&installed.runtime).await;
             installed.hooks.drain();
             installed
         }
@@ -4073,23 +4078,12 @@ mod tests {
 
         /// Hears `stub` announce, which is what gives the node a path to it. The peer
         /// table is persisted, so after a restart the stub is filed before the announce
-        /// even arrives; the wait is on what a send actually needs: the transport's
-        /// announce-learned identity behind `resolve_destination` and a route.
+        /// even arrives; the wait is on what a send actually needs: a path the announce
+        /// brought, which carries the identity behind `resolve_destination`, and no card
+        /// fetch the hearing started still holding a link.
         async fn learn(&self, stub: &PeerStub) {
             stub.announce(Some("Stub")).await;
-            let peers = self.runtime.peers();
-            let to = stub.destination_hex();
-            stub.wait_to_be_filed(&peers, &to).await;
-            let deadline = tokio::time::Instant::now() + INTEROP_TIMEOUT;
-            while self.runtime.resolve_destination(&to).await.is_none()
-                || !self.runtime.path_known(&to).await
-            {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for the node to learn a path to the stub"
-                );
-                tokio::time::sleep(POLL).await;
-            }
+            stub.wait_until_reachable(&self.runtime).await;
         }
 
         /// Files a pending access request from `stub` for `paths`.

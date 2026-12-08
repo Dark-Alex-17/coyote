@@ -7,8 +7,10 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process;
 #[cfg(unix)]
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,14 +48,20 @@ const CURSOR_POSITION_REPLY: &str = "\x1b[2;1R";
 #[cfg(unix)]
 pub type Target = Session<OsProcess, OsStream>;
 
-/// A fresh dir `<prefix>-<label>-<nanos>` under the process temp dir.
+/// Tests sharing a label can start within one clock tick, so the counter
+/// keeps their dirs apart.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A fresh dir `<prefix>-<label>-<pid>-<nanos>-<seq>` under the process temp
+/// dir, created exclusively.
 pub fn fresh_dir(prefix: &str, label: &str) -> PathBuf {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = env::temp_dir().join(format!("{prefix}-{label}-{unique}"));
-    fs::create_dir_all(&dir).unwrap();
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("{prefix}-{label}-{}-{unique}-{seq}", process::id()));
+    fs::create_dir(&dir).unwrap();
     dir
 }
 

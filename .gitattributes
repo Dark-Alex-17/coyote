@@ -22,8 +22,12 @@ tests/**/*.ps1 text eol=lf
 deployment/propagation-node/** text eol=lf
 .github/workflows/*.yaml text eol=lf
 src/mesh/fuzz/corpus/**/*.bin binary
+scripts/record-demos/** text eol=lf
 assets/sbx-kit/** text eol=lf
 assets/functions/kits/** text eol=lf
+tests/fixtures/turn_driver/* text eol=lf
+src/tui/snapshots/*.snap text eol=lf
+src/tui/tests/snapshots/*.snap text eol=lf
 
 # comment-hygiene: files whose comment lines src/hygiene_pins.rs holds to plain
 # ASCII and keeps free of planning vocabulary. Every pattern has a leading or
@@ -80,3 +84,33 @@ src/repl/mesh_host.rs comment-hygiene
 src/repl/mesh_completion.rs comment-hygiene
 src/repl/mesh/** comment-hygiene
 src/function/mesh/** comment-hygiene
+src/config/notices.rs comment-hygiene
+src/tui/mesh_host.rs comment-hygiene
+src/tui/mesh_log.rs comment-hygiene
+src/tui/notice_center.rs comment-hygiene
+src/tui/notices.rs comment-hygiene
+src/tui/tests/mesh_host.rs comment-hygiene
+src/tui/tests/notices.rs comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__fading_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__fading_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__muted_footer_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__muted_footer_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__narrow_footer_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__narrow_footer_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__needs_you_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__needs_you_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notice_command_to_composer_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notice_job_failed_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notice_open_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notice_open_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notice_scrolled_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notice_side_110x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notices_empty_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notices_empty_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notices_list_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__notices_list_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__toast_more_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__toast_more_80x24.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__under_60_40x20.snap comment-hygiene
+src/tui/tests/snapshots/coyote__tui__tests__under_60_59x24.snap comment-hygiene
+tests/mesh_autostart_tui.rs comment-hygiene

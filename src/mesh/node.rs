@@ -12,6 +12,8 @@ use crate::mesh::announce::{
 };
 use crate::mesh::brief::{Brief, Digest, assemble_brief, digest_objective_for};
 use crate::mesh::card::{CardSource, DISPLAY_NAME_MAX_CHARS, StatusHandler, build_card};
+#[cfg(all(test, unix))]
+use crate::mesh::card_cadence::PendingGrants;
 use crate::mesh::card_cadence::{
     CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger, drive_card_cadence,
 };
@@ -44,12 +46,15 @@ use crate::mesh::lan_count::{
 };
 use crate::mesh::limits::{FoldNotice, PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
 use crate::mesh::lock::InstanceLock;
+#[cfg(test)]
+use crate::mesh::message::HeldPathSource;
 use crate::mesh::message::{
-    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, FirstContactMiss, INBOX_FULL_TEXT_POINTER,
-    ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part,
-    PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting,
-    PeerSurface, PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError,
-    SendOutcome, collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
+    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, FirstContactMiss, HeldPathWarmUp,
+    INBOX_FULL_TEXT_POINTER, ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS,
+    PRESENCE_LEAVING, Part, PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage,
+    PeerMessageHandler, PeerRouting, PeerSurface, PeerVia, RawPart, RawPeerMessage,
+    RepliesForOtherSessions, Route, SendError, SendOutcome, collect_next_action, from_request_body,
+    is_farewell, is_wire_id, unix_now,
 };
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
@@ -144,7 +149,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// What the TCP client joins and the request handler drain keep after the transport's stop
 /// returns, however much of `SHUTDOWN_GRACE` the stop used.
-const POST_STOP_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(2);
 /// Budget for each step `rekey` and `announce_now` take under the `destination` lock:
 /// registering and releasing a destination, attaching announce data, announcing.
 pub(crate) const REKEY_GRACE: Duration = Duration::from_secs(5);
@@ -263,6 +268,7 @@ impl Default for KnockOptions {
                 link_timeout: KNOCK_LINK_TIMEOUT,
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         }
@@ -298,8 +304,7 @@ impl RequestTimeouts {
             link_timeout: self.link.map_or(defaults.link_timeout, |configured| {
                 configured.max(defaults.link_timeout)
             }),
-            path_requested: defaults.path_requested,
-            foreground: defaults.foreground,
+            ..defaults
         }
     }
 }
@@ -912,6 +917,9 @@ pub(crate) struct MeshRuntime {
     return_home_asked: parking_lot::Mutex<HashSet<String>>,
     /// When the return-home transition began, so sightings a read apart share it.
     return_home_began: parking_lot::Mutex<Option<std::time::Instant>>,
+    held_path_warm_up: Arc<HeldPathWarmUp>,
+    #[cfg(test)]
+    held_path_source: parking_lot::Mutex<Option<Arc<dyn HeldPathSource>>>,
     destination: Mutex<DestinationState>,
     /// Held shared for the node's lifetime so no process rotates the key it announces
     /// under; `None` once `shutdown` has released it. Outside `DestinationState` because a
@@ -986,9 +994,13 @@ impl MeshRuntime {
         let app_data = announce_app_data(config, options.agent.as_deref())?;
         let trust = Arc::new(TrustStore::open(&paths.config_dir)?);
         let (grants, granted) = mpsc::unbounded_channel();
+        #[cfg(all(test, unix))]
+        let pending_grants = PendingGrants::default();
         trust.set_observer(Arc::new(CadenceTrustObserver {
             inner: Arc::new(TrustHookObserver(options.hooks.clone())),
             grants,
+            #[cfg(all(test, unix))]
+            pending: pending_grants.clone(),
         }));
         trust.set_collision_protection(config.collision_protection);
 
@@ -1014,6 +1026,8 @@ impl MeshRuntime {
         let sent_threads = SentThreads::open(&paths.cache_dir, &instance_id)?;
         let card_cadence =
             CardCadence::persisted(card_refusals_path(&paths.cache_dir, &instance_id))?;
+        #[cfg(all(test, unix))]
+        let card_cadence = card_cadence.with_pending_grants(pending_grants);
         card_cadence.prune_refusals(|destination| peers.get(destination).is_some());
         let envoy_memory =
             EnvoySessions::open(&paths.cache_dir, &instance_id, &config.envoy_memory).map(Arc::new);
@@ -1240,6 +1254,9 @@ impl MeshRuntime {
             route_book: RouteBook::default(),
             return_home_asked: parking_lot::Mutex::new(HashSet::new()),
             return_home_began: parking_lot::Mutex::new(None),
+            held_path_warm_up: Arc::default(),
+            #[cfg(test)]
+            held_path_source: parking_lot::Mutex::new(None),
             destination: Mutex::new(DestinationState {
                 dest,
                 hash,
@@ -1390,21 +1407,23 @@ impl MeshRuntime {
     /// other than this session's own, and its peer-table row, or the row `policy` lets
     /// the network be asked for when the table has none, must belong to an identity the
     /// trust list allows there. Every miss but this session's own and an unanswered ask
-    /// is the same `NotTrusted`. Returns the canonical hash with the row.
+    /// is the same `NotTrusted`. Returns the canonical hash with the row, and whether
+    /// this call sent the path request that filed it, so the link that follows is a
+    /// first contact.
     pub(crate) async fn contact(
         &self,
         destination: &str,
         policy: AskPolicy,
-    ) -> Result<(String, PeerRecord), ContactRefusal> {
+    ) -> Result<(String, PeerRecord, bool), ContactRefusal> {
         let destination = canonical_hash(destination).ok_or(ContactRefusal::NotTrusted)?;
         if self.is_own_destination(&destination) {
             return Err(ContactRefusal::OwnSession { own: destination });
         }
-        let record = match self.listed_peer(&destination) {
-            Some(record) => record,
+        let (record, first_contact) = match self.listed_peer(&destination) {
+            Some(record) => (record, false),
             None if policy.ask_refusal(&self.trust(), &destination).is_none() => {
                 match self.peer_asking_if_unheard(&destination).await {
-                    Ok(record) => record,
+                    Ok(found) => found,
                     Err(miss) => return Err(ContactRefusal::Unheard { destination, miss }),
                 }
             }
@@ -1418,7 +1437,7 @@ impl MeshRuntime {
         {
             return Err(ContactRefusal::NotTrusted);
         }
-        Ok((destination, record))
+        Ok((destination, record, first_contact))
     }
 
     /// The sessions of yours running on this cache dir, this one included, by the
@@ -1885,11 +1904,13 @@ impl MeshRuntime {
     /// attached: a file carried by reference is first lent to the peer as a one-off grant
     /// under the message's id, so the peer may fetch it once within the default TTL. A
     /// send that then fails takes the grant back: the peer never heard of the file. A
-    /// message with no reference part is sent as it is.
+    /// message with no reference part is sent as it is. `first_contact` is passed on to
+    /// `send_peer_foreground`.
     pub(crate) async fn send_peer_lending_reference(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
+        first_contact: bool,
     ) -> Result<SendOutcome> {
         let references: Vec<String> = message
             .parts
@@ -1912,7 +1933,10 @@ impl MeshRuntime {
                 SystemTime::now(),
             )?;
         }
-        match self.send_peer_foreground(destination_hex, message).await {
+        match self
+            .send_peer_foreground(destination_hex, message, first_contact)
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 if !references.is_empty()
@@ -2065,6 +2089,49 @@ impl MeshRuntime {
                     .await;
             }
         });
+        if !change.reconnected.is_empty() {
+            self.warm_held_paths_in_background(false);
+        }
+    }
+
+    /// Whether held path refreshes ask rnsd at all: it is known, and every interface of
+    /// this node reaches the network through it.
+    fn asks_rnsd_for_held_paths(&self) -> bool {
+        #[cfg(test)]
+        if let Some(source) = self.held_path_source() {
+            return source.rnsd_known() && source.own_via_rnsd();
+        }
+        self.own_paths_via_rnsd && self.rnsd_known().is_some()
+    }
+
+    /// Starts a warm-up pass (`warm_held_paths`) on its own task unless one is running,
+    /// and for the join warm-up (`once`) unless one already warmed the paths, so the join
+    /// warm-up is tried again at each upstream poll only after a read went unanswered.
+    /// Nothing starts before rnsd is known or on a node that reaches the network other
+    /// than through it. Whether a pass started.
+    fn warm_held_paths_in_background(self: &Arc<Self>, once: bool) -> bool {
+        if !self.asks_rnsd_for_held_paths() {
+            return false;
+        }
+        let Some(pass) = self.held_path_warm_up.claim(once) else {
+            return false;
+        };
+        self.spawn_route_work(
+            |runtime| async move { pass.finish(runtime.warm_held_paths().await) },
+        );
+        true
+    }
+
+    /// Replaces where held path refreshes read and ask for paths, and what `path_known`
+    /// reads, so a test can play rnsd without one.
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_held_path_source(&self, source: Arc<dyn HeldPathSource>) {
+        *self.held_path_source.lock() = Some(source);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_path_source(&self) -> Option<Arc<dyn HeldPathSource>> {
+        self.held_path_source.lock().clone()
     }
 
     /// After rnsd's interfaces `down` went down: what each offered is remembered, so return
@@ -2717,11 +2784,12 @@ impl MeshRuntime {
                 .get(&dest_hex)
                 .is_some_and(|row| row.left_at.is_some());
         // Whether a path request went out just before this request's link: the resolve
-        // sent one, or the request below does. Only then is a link that does not come up
-        // a first contact, tried once more for a request the user typed; a background
-        // request has its own retry (the card cadence asks again on the next hearing) and
-        // is not held up by a second link wait.
-        let mut asked = options.path_requested;
+        // sent one, the caller asked for the unheard peer (`first_contact`), or the
+        // request below does. Only then is a link that does not come up a first contact,
+        // tried once more for a request the user typed; a background request has its own
+        // retry (the card cadence asks again on the next hearing) and is not held up by a
+        // second link wait.
+        let mut asked = options.path_requested || options.first_contact;
         if gone && !transport.has_path(&destination.address_hash).await {
             asked = true;
             transport
@@ -4961,6 +5029,7 @@ async fn watch_interfaces(
                         runtime.interface_transitions(),
                     ) => change,
                 };
+                runtime.warm_held_paths_in_background(true);
                 // The paths over what changed are marked, and return home asks, at each
                 // sighting, whether or not the greeting waits for the transition to settle.
                 if !change.network_changed.is_empty() {
@@ -6004,8 +6073,11 @@ pub(crate) trait SendMode {
     ) -> Result<SendOutcome, Self::Error>;
 }
 
-/// `MeshRuntime::send_peer`: a send the model asked for.
-pub(crate) struct Background;
+/// `MeshRuntime::send_peer_first_contact`: a send the model asked for. `first_contact`
+/// says the call just asked the mesh for the unheard peer.
+pub(crate) struct Background {
+    pub(crate) first_contact: bool,
+}
 
 impl SendMode for Background {
     type Error = SendError;
@@ -6016,13 +6088,18 @@ impl SendMode for Background {
         to: &str,
         out: &OutboundPeer,
     ) -> Result<SendOutcome, SendError> {
-        runtime.send_peer(to, out).await
+        runtime
+            .send_peer_first_contact(to, out, self.first_contact)
+            .await
     }
 }
 
 /// `MeshRuntime::send_peer_lending_reference`: a send the user typed, which may lend the
-/// file it carries.
-pub(crate) struct ForegroundLending;
+/// file it carries. `first_contact` says the command just asked the mesh for the unheard
+/// peer.
+pub(crate) struct ForegroundLending {
+    pub(crate) first_contact: bool,
+}
 
 impl SendMode for ForegroundLending {
     type Error = anyhow::Error;
@@ -6033,7 +6110,9 @@ impl SendMode for ForegroundLending {
         to: &str,
         out: &OutboundPeer,
     ) -> Result<SendOutcome> {
-        runtime.send_peer_lending_reference(to, out).await
+        runtime
+            .send_peer_lending_reference(to, out, self.first_contact)
+            .await
     }
 }
 
@@ -6308,7 +6387,9 @@ impl MeshSlot {
                 };
                 tokio::select! {
                     () = cancel.cancelled() => {}
-                    () = runtime.read_rnsd_once() => {}
+                    () = runtime.read_rnsd_once() => {
+                        runtime.warm_held_paths_in_background(true);
+                    }
                 }
             }));
         }
@@ -6676,21 +6757,25 @@ impl MeshSlot {
         self.hooks.fire(MeshEvent::BriefUpdated { source, chars });
     }
 
-    /// Installs where human-facing lines go. The interactive REPL installs its prompt
-    /// printer at start-up; headless runs (`-e`, macros, the ACP server) install nothing.
+    /// Installs where human-facing lines go. The interactive host installs its sink at
+    /// start-up: the REPL its prompt printer, the full-screen UI a sink that writes to
+    /// the log. Headless runs (`-e`, macros, the ACP server) install nothing.
     pub(crate) fn set_notifier(&self, sink: Arc<dyn NotificationSink>) {
         self.notifier.store(Some(Arc::new(sink)));
     }
 
-    /// The REPL calls this once its loop has exited, so a line notified during teardown
-    /// falls back to stderr instead of a printer nobody drains any more.
+    /// The interactive host (the REPL or the full-screen UI) calls this once its loop
+    /// has exited, so a line notified during teardown falls back to stderr. For the
+    /// REPL that is because nobody drains its prompt printer any more; for the
+    /// full-screen UI it is so the wind-down lines reach the exit work's captured
+    /// stderr, printed on the restored terminal, instead of only the log.
     pub(crate) fn clear_notifier(&self) {
         self.notifier.store(None);
     }
 
-    /// Installs who regenerates the digest at progress points. The interactive REPL
-    /// installs its digest driver at start-up; headless runs and the ACP server never
-    /// digest and install nothing.
+    /// Installs who regenerates the digest at progress points. The interactive host
+    /// (the REPL or the full-screen UI) installs its digest driver at start-up;
+    /// headless runs and the ACP server never digest and install nothing.
     pub(crate) fn set_digest_hook(&self, hook: Arc<dyn MeshDigestHook>) {
         self.digest_hook.store(Some(Arc::new(hook)));
     }
@@ -6699,7 +6784,8 @@ impl MeshSlot {
         self.digest_hook.load_full().map(|hook| Arc::clone(&*hook))
     }
 
-    /// The REPL calls this as it exits, so the slot does not keep its driver alive.
+    /// The interactive host (the REPL or the full-screen UI) calls this as it exits,
+    /// so the slot does not keep its driver alive.
     pub(crate) fn clear_digest_hook(&self) {
         self.digest_hook.store(None);
     }
@@ -6781,6 +6867,11 @@ impl MeshSlot {
         self.envoy.load().is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn notifier_installed(&self) -> bool {
+        self.notifier.load().is_some()
+    }
+
     /// Hands an event to the idle-time driver. With no driver installed the human line
     /// goes out through `notify` and the model's copy is dropped, since there is no
     /// transcript to deliver it to. With a driver whose queue is full the whole event is
@@ -6789,10 +6880,43 @@ impl MeshSlot {
     /// flood heavy enough to fill the queue skip the driver's rate limiter. `false` only
     /// for that drop.
     pub(crate) fn push_idle(&self, note: IdleNotify) -> bool {
+        self.push_idle_marked(note, |notification| notification)
+    }
+
+    /// `push_idle` for the line saying the envoy put a peer's question to the human,
+    /// with `answer` the command that answers it, if any. With no driver the line keeps
+    /// that mark and the command on its way to the sink, which shows it as needing an
+    /// answer; a driver coalesces it as the plain message line it is.
+    pub(crate) fn push_idle_escalation(
+        &self,
+        note: IdleNotify,
+        answer: Option<NoticeText>,
+    ) -> bool {
+        self.push_idle_marked(note, |notification| {
+            let notification = notification.escalated();
+            match answer {
+                Some(answer) => notification.with_next_step(answer),
+                None => notification,
+            }
+        })
+    }
+
+    /// `push_idle` for a line repeating what another line already put to the human.
+    /// With no driver it reaches the sink marked log-only; a driver coalesces it as
+    /// any other line.
+    fn push_idle_log_only(&self, note: IdleNotify) -> bool {
+        self.push_idle_marked(note, Notification::log_only)
+    }
+
+    fn push_idle_marked(
+        &self,
+        note: IdleNotify,
+        mark: impl FnOnce(Notification) -> Notification,
+    ) -> bool {
         match self.idle.load_full() {
             Some(sink) => sink.push(note).is_ok(),
             None => {
-                self.notify(Notification::new(note.source, note.text));
+                self.notify(mark(Notification::new(note.source, note.text)));
                 true
             }
         }
@@ -7636,7 +7760,8 @@ impl MeshSlot {
             true,
             format!("the human was asked; wait for `.mesh envoy answer {id}` instead of replying"),
         ));
-        self.push_idle(IdleNotify {
+        // The envoy's own escalation line already asked the human.
+        self.push_idle_log_only(IdleNotify {
             source: Source::Message,
             origin: Origin::Peer(id8),
             text: NoticeText::default()
@@ -7804,8 +7929,10 @@ impl MeshSlot {
             .with_thread(Some(record.thread.clone()))?
             .with_disposition(reply_kind.disposition(), None);
         take_question(store, record)?;
+        // The question came from this peer, so it was heard and is not asked for.
+        let first_contact = false;
         let outcome = match runtime
-            .send_peer_lending_reference(&record.peer_destination, &reply)
+            .send_peer_lending_reference(&record.peer_destination, &reply, first_contact)
             .await
         {
             Ok(outcome) => outcome,
@@ -9027,6 +9154,7 @@ mod no_answer_tests {
                 link_timeout: Duration::from_secs(2),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             },
             propagation: PropagationOptions::default(),
         };
@@ -9046,6 +9174,7 @@ mod no_answer_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CommandPrefix;
     use crate::config::mesh_config::{EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief};
     use crate::hooks::HookEvent;
     use crate::mesh::access::{AccessOptions, access_message, validate_access};
@@ -9123,6 +9252,7 @@ mod tests {
             link_timeout: PEER_LINK_TIMEOUT,
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         let access = AccessOptions::default().request;
         let status = RequestOptions::default();
@@ -9189,6 +9319,7 @@ mod tests {
                     link_timeout: Duration::from_secs(45),
                     path_requested: false,
                     foreground: false,
+                    first_contact: false,
                 }
             );
         }
@@ -9746,10 +9877,10 @@ mod tests {
             .iter()
             .map(|note| {
                 (
-                    note.event,
-                    note.id.as_str(),
-                    note.next_action.as_str(),
-                    note.count,
+                    note.event(),
+                    note.id().unwrap(),
+                    note.next_action(),
+                    note.count(),
                 )
             })
             .collect();
@@ -9767,7 +9898,7 @@ mod tests {
         assert!(
             notes
                 .iter()
-                .all(|note| note.tool_or_agent == "mesh" && note.status == "success")
+                .all(|note| note.tool_or_agent() == "mesh" && note.status() == "success")
         );
         assert!(slot.take_model_notes().is_empty());
 
@@ -9857,7 +9988,7 @@ mod tests {
         );
         assert_eq!(peer_of(&envelopes[2]).kind, PeerKind::Message);
         let notes = slot.take_model_notes();
-        let events: Vec<&str> = notes.iter().map(|note| note.event).collect();
+        let events: Vec<&str> = notes.iter().map(|note| note.event()).collect();
         assert_eq!(events, ["peer_bulletin", "peer_reply", "peer_message"]);
         let pushed = idle.notes();
         assert_eq!(pushed.len(), 3);
@@ -10053,7 +10184,7 @@ mod tests {
         assert!(slot.correlations().take_answer("q-1").is_none());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(peer_ids(&envelopes), ["n-1"]);
-        assert_eq!(slot.take_model_notes()[0].event, "peer_message");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_message");
 
         slot.deliver_peer(peer_message(PeerKind::Reply, "r-1", Some("q-1")));
 
@@ -10078,7 +10209,7 @@ mod tests {
         assert!(envoy.job_ids().is_empty());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(peer_ids(&envelopes), ["a-1"]);
-        assert_eq!(slot.take_model_notes()[0].event, "peer_ask");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_ask");
     }
 
     #[test]
@@ -10407,8 +10538,8 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["a-1"]);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_ask");
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].event(), "peer_ask");
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
         let pushed = idle.notes();
         assert_eq!(pushed.len(), 2, "the summary line and one busy line");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -11581,12 +11712,12 @@ mod tests {
 
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         assert_eq!(
-            notes[0].id,
+            notes[0].id().unwrap(),
             format!("peer:{}", &hex_lower(&PEER_INSTANCE)[..8])
         );
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
 
         let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
@@ -11882,8 +12013,8 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["m-1"]);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
-        assert_eq!(notes[0].next_action, "mesh__check_inbox");
+        assert_eq!(notes[0].event(), "peer_message");
+        assert_eq!(notes[0].next_action(), "mesh__check_inbox");
         let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -11935,13 +12066,13 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["a-1"]);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_ask");
+        assert_eq!(notes[0].event(), "peer_ask");
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer a-1"),
+            notes[0].next_action().contains(".mesh envoy answer a-1"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
-        assert!(!notes[0].next_action.contains("check_inbox"));
+        assert!(!notes[0].next_action().contains("check_inbox"));
         let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -11980,6 +12111,54 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The TUI installs no idle driver, so the escalation line goes straight to the
+    /// notifier and must arrive there still marked as one. The envoy's own question
+    /// line carries the mark, so the later escalated record only repeats it and is
+    /// marked log-only.
+    #[test]
+    fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
+        let slot = MeshSlot::default();
+        let sink = Arc::new(RecordingSink::default());
+        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+
+        slot.push_idle_escalation(
+            IdleNotify {
+                source: Source::Message,
+                origin: Origin::Peer("abababab".to_string()),
+                text: NoticeText::from("Priya asks: share it?"),
+                model_note: None,
+            },
+            Some(
+                NoticeText::default()
+                    .frame(".mesh envoy answer ")
+                    .peer("a-1")
+                    .frame(" \"\""),
+            ),
+        );
+        slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
+        slot.push_idle(IdleNotify {
+            source: Source::Message,
+            origin: Origin::Peer("cdcdcdcd".to_string()),
+            text: NoticeText::from("an ordinary message"),
+            model_note: None,
+        });
+
+        let received = sink.received();
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0].source(), Source::Message);
+        assert!(received[0].is_escalation());
+        assert!(!received[0].is_log_only());
+        assert_eq!(
+            received[0].next_step(CommandPrefix::Slash).as_deref(),
+            Some("/mesh envoy answer a-1 \"\"")
+        );
+        assert!(!received[1].is_escalation());
+        assert!(received[1].is_log_only());
+        assert_eq!(received[1].next_step(CommandPrefix::Slash), None);
+        assert!(!received[2].is_escalation());
+        assert!(!received[2].is_log_only());
     }
 
     fn inbound_record(id: &str) -> InboundRecord {
@@ -12260,6 +12439,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         store
             .upsert(
@@ -12294,9 +12474,9 @@ mod tests {
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer"),
+            notes[0].next_action().contains(".mesh envoy answer"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
         assert!(slot.stop().await.unwrap());
         assert!(
@@ -12330,6 +12510,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let idle = RecordingIdleSink::new(true);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
@@ -12375,7 +12556,7 @@ mod tests {
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(
-            notes[0].next_action,
+            notes[0].next_action(),
             "the human declined via `.mesh envoy dismiss`; nothing to do"
         );
         let idle_lines: Vec<String> = idle.texts();
@@ -12547,6 +12728,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let from_stub = |id: &str| InboundRecord {
             peer_destination: to.clone(),
@@ -12752,6 +12934,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let memory = runtime
             .envoy_memory()
@@ -12877,6 +13060,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let memory = runtime
             .envoy_memory()
@@ -12978,6 +13162,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let memory = runtime
             .envoy_memory()
@@ -13069,6 +13254,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         store
             .upsert(
@@ -13155,6 +13341,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let record = InboundRecord {
             peer_destination: to.clone(),
@@ -13234,6 +13421,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let store = slot.inbound_store().unwrap();
         let record = InboundRecord {
             peer_destination: to.clone(),
@@ -13338,6 +13526,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let identity = stub.identity_hex();
         let admit = |id: &str, thread: Option<&str>| {
             PeerSurface::admit_peer_message(
@@ -13396,13 +13585,13 @@ mod tests {
         assert_eq!(reply.destination, hex_lower(&PEER_INSTANCE));
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
-        assert_eq!(notes[0].id, format!("peer:{dest8}"));
+        assert_eq!(notes[0].id().unwrap(), format!("peer:{dest8}"));
         assert!(
-            notes[0].next_action.contains(".mesh envoy answer"),
+            notes[0].next_action().contains(".mesh envoy answer"),
             "{}",
-            notes[0].next_action
+            notes[0].next_action()
         );
         let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
@@ -13455,7 +13644,7 @@ mod tests {
         assert_eq!(delivered.message_id, "r-1");
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_logged(
             &debug_snapshot(),
@@ -13509,7 +13698,7 @@ mod tests {
         assert!(slot.correlations().take_answer("q-1").is_none());
         let notes = slot.take_model_notes();
         assert!(
-            notes.iter().all(|note| note.event == "peer_message"),
+            notes.iter().all(|note| note.event() == "peer_message"),
             "{notes:#?}"
         );
     }
@@ -13525,7 +13714,7 @@ mod tests {
         let delivered = peer_payload(&envelopes[0]);
         assert_eq!(delivered.kind, PeerKind::Reply);
         assert_eq!(delivered.in_reply_to.as_deref(), Some("q-1"));
-        assert_eq!(slot.take_model_notes()[0].event, "peer_reply");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_reply");
     }
 
     #[test]
@@ -13553,8 +13742,8 @@ mod tests {
         );
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        assert_eq!(notes[0].event, "peer_reply");
-        assert_eq!(notes[0].next_action, CHECK_INBOX_NEXT_ACTION);
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
     }
 
     #[test]
@@ -13579,9 +13768,9 @@ mod tests {
         assert_eq!(open.record.state, PendingState::Escalated);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        assert_eq!(notes[0].event, "peer_escalated");
-        assert_eq!(notes[0].id, "m-1");
-        assert_eq!(notes[0].next_action, CHECK_INBOX_NEXT_ACTION);
+        assert_eq!(notes[0].event(), "peer_escalated");
+        assert_eq!(notes[0].id().unwrap(), "m-1");
+        assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
     }
 
     #[test]
@@ -13845,7 +14034,7 @@ mod tests {
         no_in_reply_to(&sink);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        assert_eq!(notes[0].event, "peer_bulletin");
+        assert_eq!(notes[0].event(), "peer_bulletin");
 
         let (_, invalid) = naming(Value::from("q link"));
         assert!(matches!(
@@ -13951,7 +14140,7 @@ mod tests {
         assert_eq!(filed[0].thread, None);
         assert!(still_open("q-stored"), "a stored bulletin answers nothing");
         no_in_reply_to(&sink);
-        assert_eq!(slot.take_model_notes()[0].event, "peer_bulletin");
+        assert_eq!(slot.take_model_notes()[0].event(), "peer_bulletin");
 
         let (_, malformed) = stored_naming(Value::from("q stored"));
         routing.deliver(malformed);
@@ -14006,9 +14195,9 @@ mod tests {
 
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_escalated");
-        assert_eq!(notes[0].id, "q-1");
-        assert_eq!(notes[0].next_action, CHECK_INBOX_NEXT_ACTION);
+        assert_eq!(notes[0].event(), "peer_escalated");
+        assert_eq!(notes[0].id().unwrap(), "q-1");
+        assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
         let pushed = idle.notes();
         assert_eq!(pushed[0].source, Source::Reply);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
@@ -14053,7 +14242,7 @@ mod tests {
         assert_eq!(second.disposition, None);
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert_eq!(notes[0].event, "peer_message");
+        assert_eq!(notes[0].event(), "peer_message");
         assert!(
             !store_file.exists(),
             "the second escalation is not recorded"
@@ -14165,9 +14354,9 @@ mod tests {
         assert_eq!(peer_ids(&envelopes), ["r-1"]);
         let notes = slot_b.take_model_notes();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].event, "peer_reply");
-        assert_eq!(notes[0].id, "q-1");
-        assert_eq!(notes[0].next_action, "mesh__collect --id q-1");
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].id().unwrap(), "q-1");
+        assert_eq!(notes[0].next_action(), "mesh__collect --id q-1");
         assert_eq!(
             notifier.received().len(),
             1,
@@ -15912,7 +16101,7 @@ mod tests {
             let pair = LateJoiner::start("first-contact-trust").await;
 
             let asked = Instant::now();
-            let row = pair
+            let (row, sent_a_path_request) = pair
                 .b
                 .runtime
                 .peer_asking_if_unheard(&pair.to_a)
@@ -15926,6 +16115,14 @@ mod tests {
             assert_eq!(row.destination_hash, pair.to_a);
             assert_eq!(row.identity_hash, pair.identity_of_a());
             assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+            assert!(sent_a_path_request);
+            let (_, asked_again) = pair
+                .b
+                .runtime
+                .peer_asking_if_unheard(&pair.to_a)
+                .await
+                .unwrap();
+            assert!(!asked_again, "a filed row is returned without asking");
 
             pair.b
                 .runtime
@@ -15947,6 +16144,21 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_send_to_an_unheard_instance_of_a_trusted_identity_asks_and_is_delivered() {
             let pair = LateJoiner::start("first-contact-send").await;
+            trust_both_ways(&pair);
+
+            let message =
+                OutboundPeer::new(PeerKind::Message, "first contact", None, None, None).unwrap();
+            let outcome = pair.b.runtime.send_peer(&pair.to_a, &message).await;
+            assert!(outcome.is_ok(), "the send reached A: {outcome:?}");
+            assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+            pair.stop().await;
+        }
+
+        /// B trusts A's identity for all destinations and A trusts B, so a send from B
+        /// is taken as soon as it links. B files A from an answered path request and A
+        /// has served B nothing, which admits no background card fetch, so no fetch's
+        /// pending link can be handed to the send under test.
+        fn trust_both_ways(pair: &LateJoiner) {
             pair.b
                 .runtime
                 .trust()
@@ -15967,13 +16179,167 @@ mod tests {
                     SystemTime::now(),
                 )
                 .unwrap();
+        }
+
+        /// The options of each `/message` request B made.
+        fn messages_sent_by_b(pair: &LateJoiner) -> Vec<RequestOptions> {
+            pair.b
+                .runtime
+                .requests_made()
+                .into_iter()
+                .filter(|(path, _)| path == MESSAGE_PATH)
+                .map(|(_, options)| options)
+                .collect()
+        }
+
+        /// A send the user typed right after asking for an unheard instance goes out as a
+        /// first contact, so a link that does not come up is tried once more. The path
+        /// that ask brought back is known by then, so the route asked for nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_typed_send_to_an_unheard_instance_links_as_a_first_contact() {
+            let pair = LateJoiner::start("first-contact-typed-send").await;
+            trust_both_ways(&pair);
+            let (_, first_contact) = pair
+                .b
+                .runtime
+                .peer_asking_if_unheard(&pair.to_a)
+                .await
+                .unwrap();
+            assert!(first_contact, "B asked for A");
 
             let message =
                 OutboundPeer::new(PeerKind::Message, "first contact", None, None, None).unwrap();
-            let outcome = pair.b.runtime.send_peer(&pair.to_a, &message).await;
+            let outcome = pair
+                .b
+                .runtime
+                .send_peer_foreground(&pair.to_a, &message, first_contact)
+                .await;
             assert!(outcome.is_ok(), "the send reached A: {outcome:?}");
-            assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+            let sent = messages_sent_by_b(&pair);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(
+                sent[0].foreground && sent[0].first_contact,
+                "the send's link is a first contact: {sent:?}"
+            );
+            assert!(!sent[0].path_requested, "{sent:?}");
             pair.stop().await;
+        }
+
+        /// A first contact whose path has expired by the time it sends still has its
+        /// link ask for that path, so the send reaches A directly instead of failing for
+        /// want of one.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_first_contact_whose_path_expired_still_has_its_link_ask_for_it() {
+            let pair = LateJoiner::start("first-contact-expired-path").await;
+            trust_both_ways(&pair);
+            let (_, first_contact) = pair
+                .b
+                .runtime
+                .peer_asking_if_unheard(&pair.to_a)
+                .await
+                .unwrap();
+            assert!(first_contact, "B asked for A");
+            assert!(crate::mesh::test_support::expire_path(&pair.b.runtime, &pair.to_a).await);
+
+            let message =
+                OutboundPeer::new(PeerKind::Message, "first contact", None, None, None).unwrap();
+            let outcome = pair
+                .b
+                .runtime
+                .send_peer_foreground(&pair.to_a, &message, first_contact)
+                .await
+                .expect("the link asked for the expired path and reached A");
+            assert_eq!(outcome.via, PeerVia::Direct);
+            let sent = messages_sent_by_b(&pair);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].first_contact && !sent[0].path_requested, "{sent:?}");
+            pair.stop().await;
+        }
+
+        /// Whether a request to `desc` whose link never comes up was tried a second time:
+        /// only then does the error name the session it retried to.
+        async fn retried(
+            runtime: &MeshRuntime,
+            desc: &DestinationDesc,
+            foreground: bool,
+            first_contact: bool,
+        ) -> bool {
+            let options = RequestOptions {
+                link_timeout: Duration::from_secs(1),
+                path_requested: false,
+                foreground,
+                first_contact,
+                ..RequestOptions::default()
+            };
+            match runtime
+                .request(desc, "/echo", rmpv::Value::Nil, options)
+                .await
+            {
+                Err(RequestError::LinkActivationTimeout { retried_to, .. }) => retried_to.is_some(),
+                other => panic!("the link never comes up: {other:?}"),
+            }
+        }
+
+        /// A session announced over a sound path that no transport serves, so every link
+        /// to it stays pending: a foreground request marked a first contact, with no path
+        /// request of its own, is tried a second time, while the same request in the
+        /// background, or a foreground one not so marked, is tried once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn only_a_foreground_first_contact_has_its_link_tried_a_second_time() {
+            use crate::mesh::test_support::FakeNode;
+
+            let relay = FakeNode::listen().await;
+            let started = started_runtime_on("first-contact-retry", relay.listener.port).await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let mut unserved = SingleInputDestination::new(
+                TransportIdentity::new_from_rand(OsRng),
+                session_destination_name(&fresh_instance_id()),
+            );
+            let to = unserved.desc.address_hash.to_hex_string();
+            let app_data = AnnounceAppData {
+                version: 1,
+                display_name: Some("Far".to_string()),
+            }
+            .encode()
+            .unwrap();
+            // The relay's transport does not hold the session, so its announce goes out
+            // as a prepared packet, broadcast as it is; `send_packet` did not reach the
+            // node with it. One can leave before the node's client is registered, so it
+            // goes again each second until the node files the session.
+            let deadline = Instant::now() + INTEROP_TIMEOUT;
+            let mut next_announce = Instant::now();
+            while runtime.peers().get(&to).is_none() {
+                assert!(Instant::now() < deadline, "the node never filed {to}");
+                if Instant::now() >= next_announce {
+                    let packet = unserved.announce(OsRng, Some(&app_data)).unwrap();
+                    relay
+                        .listener
+                        .transport
+                        .send_prepared_packet_broadcast_with_trace(packet)
+                        .await;
+                    next_announce = Instant::now() + Duration::from_secs(1);
+                }
+                sleep(POLL).await;
+            }
+            let desc = runtime.resolve_destination(&to).await.unwrap();
+
+            assert!(
+                !retried(&runtime, &desc, true, false).await,
+                "a foreground request that is no first contact"
+            );
+            assert!(
+                !retried(&runtime, &desc, false, true).await,
+                "a background first contact"
+            );
+            assert!(
+                retried(&runtime, &desc, true, true).await,
+                "a foreground first contact"
+            );
+
+            assert!(slot.stop().await.unwrap());
+            relay.stop().await;
         }
 
         /// With no grant that could cover the destination, or with the destination
@@ -16089,7 +16455,7 @@ mod tests {
             );
 
             let asked = Instant::now();
-            let row = b
+            let (row, sent_a_path_request) = b
                 .runtime
                 .peer_asking_if_unheard(&to_a)
                 .await
@@ -16101,6 +16467,7 @@ mod tests {
             );
             assert_eq!(row.destination_hash, to_a);
             assert!(peers.get(&to_a).is_some());
+            assert!(sent_a_path_request, "a swept row is asked for again");
 
             for started in [b, a] {
                 let slot = Arc::new(MeshSlot::default());
@@ -16273,6 +16640,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let desc = runtime.resolve_destination(&to).await.unwrap();
         let transport = runtime.transport_handle().await.unwrap();
         assert!(
@@ -16623,9 +16991,12 @@ mod tests {
             disposition: None,
             retry_after: None,
         };
+        // The send fails on trust before any link, so whether it is a first contact
+        // does not matter.
+        let first_contact = false;
 
         let err = runtime
-            .send_peer_lending_reference(&destination, &message)
+            .send_peer_lending_reference(&destination, &message, first_contact)
             .await
             .unwrap_err()
             .to_string();
@@ -16681,6 +17052,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         sink.drain();
         let message = OutboundPeer {
             kind: PeerKind::Message,
@@ -19186,6 +19558,7 @@ mod tests {
                     link_timeout: Duration::from_millis(500),
                     path_requested: false,
                     foreground: false,
+                    first_contact: false,
                 },
                 propagation: crate::mesh::propagation::PropagationOptions::default(),
                 store_and_forward: false,
@@ -20925,6 +21298,10 @@ mod tests {
     /// network: once per transition, under the hourly cap, never moving the floor.
     mod upstream_greeting_tests {
         use super::*;
+        #[cfg(unix)]
+        use crate::mesh::message::held_path_fake::FakeSource;
+        #[cfg(unix)]
+        use crate::mesh::test_support::derived_sighting;
 
         const RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
 
@@ -20982,6 +21359,133 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// A filed peer whose path the runtime lacks and a stand-in rnsd that holds it,
+        /// answers the path request at once and is read `unreadable` or not.
+        #[cfg(unix)]
+        fn rnsd_holding_a_filed_peer(
+            runtime: &MeshRuntime,
+            aspect: &str,
+            unreadable: bool,
+        ) -> (AddressHash, Arc<FakeSource>) {
+            let sighting = derived_sighting(aspect, None);
+            let hash = AddressHash::new_from_hex_string(&sighting.destination_hash).unwrap();
+            runtime.peers().observe(sighting, SystemTime::now());
+            let source = Arc::new(FakeSource {
+                held: HashSet::from([hash]),
+                answer_after: Some(0),
+                unreadable,
+                ..FakeSource::default()
+            });
+            runtime.set_held_path_source(source.clone());
+            (hash, source)
+        }
+
+        /// An upstream change that reconnected an interface starts a held path warm-up on
+        /// its own task, which asks rnsd for the filed peer's path, and one that only moved
+        /// the network starts none: the claim is taken before the task is spawned, so no
+        /// pass running and no read made right after the call means none started.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_upstream_reconnect_starts_a_held_path_warm_up() {
+            let started = started_runtime("node-upstream-warm-up").await;
+            let runtime = &started.runtime;
+            let (hash, source) =
+                rnsd_holding_a_filed_peer(runtime, "node-upstream-warm-up-peer", false);
+
+            let network_only = UpstreamChange {
+                reconnected: Vec::new(),
+                network_changed: vec!["en0".to_string()],
+            };
+            runtime.after_upstream_change(&network_only, false);
+            assert!(!runtime.held_path_warm_up.running(), "no warm-up started");
+            assert_eq!(*source.reads.lock(), 0, "no warm-up read rnsd");
+
+            runtime.after_upstream_change(&reconnected(), false);
+            wait_until("the reconnect warm-up to be answered", || {
+                runtime.held_path_warm_up.warmed()
+            })
+            .await;
+            assert_eq!(*source.requested.lock(), [hash]);
+            assert!(runtime.path_known(&hash.to_hex_string()).await);
+            runtime.shutdown().await.unwrap();
+        }
+
+        /// The join warm-up, which the first rnsd read and each upstream poll start, runs
+        /// once rnsd is known, on its own task so the caller goes on at once. A pass that
+        /// read nothing leaves it to run again at the next call, and once a pass got rnsd's
+        /// answer the next call starts nothing.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_join_warm_up_runs_until_rnsd_answers_and_then_not_again() {
+            let started = started_runtime("node-join-warm-up").await;
+            let runtime = &started.runtime;
+            assert!(
+                !runtime.warm_held_paths_in_background(true),
+                "nothing starts while rnsd is unknown"
+            );
+
+            let (hash, unread) = rnsd_holding_a_filed_peer(runtime, "node-join-warm-up-peer", true);
+            assert!(runtime.warm_held_paths_in_background(true));
+            wait_until("the unanswered pass to end", || {
+                !runtime.held_path_warm_up.running()
+            })
+            .await;
+            assert_eq!(*unread.reads.lock(), 1);
+            assert!(!runtime.held_path_warm_up.warmed());
+
+            let answering = Arc::new(FakeSource {
+                held: HashSet::from([hash]),
+                answer_after: Some(0),
+                ..FakeSource::default()
+            });
+            runtime.set_held_path_source(answering.clone());
+            assert!(
+                runtime.warm_held_paths_in_background(true),
+                "an unanswered pass is retried"
+            );
+            wait_until("the retried pass to be answered", || {
+                runtime.held_path_warm_up.warmed()
+            })
+            .await;
+            assert_eq!(*answering.requested.lock(), [hash]);
+
+            assert!(
+                !runtime.warm_held_paths_in_background(true),
+                "the join warm-up ran"
+            );
+            assert_eq!(*answering.reads.lock(), 1);
+            runtime.shutdown().await.unwrap();
+        }
+
+        /// A join warm-up pass that finds every filed peer's path held here already has
+        /// nothing to ask rnsd, and the next call starts nothing.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_join_warm_up_stops_once_every_path_is_held_here() {
+            let started = started_runtime("node-join-warm-up-held").await;
+            let runtime = &started.runtime;
+            let (hash, _) =
+                rnsd_holding_a_filed_peer(runtime, "node-join-warm-up-held-peer", false);
+            let all_here = Arc::new(FakeSource {
+                held: HashSet::from([hash]),
+                local: parking_lot::Mutex::new(HashSet::from([hash])),
+                ..FakeSource::default()
+            });
+            runtime.set_held_path_source(all_here.clone());
+            assert!(runtime.warm_held_paths_in_background(true));
+            wait_until("the pass with nothing to ask to warm the paths", || {
+                runtime.held_path_warm_up.warmed()
+            })
+            .await;
+            assert!(
+                !runtime.warm_held_paths_in_background(true),
+                "the join warm-up ran"
+            );
+            assert_eq!(*all_here.reads.lock(), 0);
+            assert!(all_here.requested.lock().is_empty());
+            runtime.shutdown().await.unwrap();
         }
 
         /// Five transitions in an hour: the first four are greeted with an announce each
@@ -24660,7 +25164,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_with_envoy_memory_off_creates_no_store_directory() {
-        let started = started_runtime("node-envoy-memory-off").await;
+        let started = started_runtime_with("node-envoy-memory-off", |c| {
+            c.envoy_memory.enabled = false;
+        })
+        .await;
 
         assert!(started.runtime.envoy_memory().is_none());
         assert!(
@@ -27071,7 +27578,7 @@ mod tests {
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
         assert_eq!(
-            notes[0].id,
+            notes[0].id().unwrap(),
             format!("peer:{}", &hex_lower(&PEER_INSTANCE)[..8])
         );
     }
@@ -27234,6 +27741,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let desc = runtime.resolve_destination(&to).await.unwrap();
         let newer = MESH_PROTOCOL_VERSION + 1;
         let mut envelope = runtime.envelope(rmpv::Value::Nil).await;
@@ -27651,6 +28159,7 @@ mod tests {
                 SystemTime::now(),
             )
             .unwrap();
+        stub.wait_until_reachable(&runtime).await;
         let desc = runtime.resolve_destination(&to).await.unwrap();
         peers.mark_incompatible(&to, 7);
         let mark = debug_snapshot().len();
@@ -27796,6 +28305,7 @@ mod tests {
         link_timeout: Duration::from_secs(45),
         path_requested: false,
         foreground: false,
+        first_contact: false,
     };
 
     /// With both timers unset every path hands the client its own constants: 15 s / 10 s
@@ -27821,6 +28331,7 @@ mod tests {
             link_timeout: Duration::from_secs(10),
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
         assert_eq!(
             runtime.requests_made(),
@@ -27836,6 +28347,7 @@ mod tests {
                         link_timeout: Duration::from_secs(10),
                         path_requested: false,
                         foreground: false,
+                        first_contact: false,
                     }
                 ),
                 (
@@ -27845,6 +28357,7 @@ mod tests {
                         link_timeout: Duration::from_secs(10),
                         path_requested: false,
                         foreground: false,
+                        first_contact: false,
                     }
                 ),
             ]
@@ -27864,6 +28377,7 @@ mod tests {
             desc,
             path_requested: true,
             foreground: false,
+            first_contact: false,
         };
         let paths = [KNOCK_PATH, LIST_PATH, ACCESS_PATH, STATUS_PATH, FETCH_PATH];
         for path in paths {
@@ -27949,6 +28463,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
         assert_eq!(
@@ -27958,6 +28473,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
         assert_eq!(
@@ -27967,6 +28483,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
     }
@@ -27983,6 +28500,7 @@ mod tests {
                 link_timeout: Duration::from_secs(10),
                 path_requested: false,
                 foreground: false,
+                first_contact: false,
             }
         );
     }
@@ -28003,6 +28521,7 @@ mod tests {
             link_timeout: Duration::from_secs(5),
             path_requested: false,
             foreground: false,
+            first_contact: false,
         };
 
         runtime.request_status_with(&desc, sweep).await.unwrap_err();

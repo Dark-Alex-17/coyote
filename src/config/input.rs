@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use indexmap::IndexSet;
 use std::{
     collections::{HashMap, HashSet},
+    io::Read,
     sync::Arc,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -24,6 +25,14 @@ const EXTENDED_PROMPT_CACHE_TTL: &str = "1h";
 
 pub const TOOL_LOOP_CHECKPOINT_TEXT: &str = "[Context checkpoint: the tool activity above was committed to session history mid-turn so it can be compressed. The task is not finished; it continues in the next turn.]";
 pub const TOOL_LOOP_CONTINUE_TEXT: &str = "Continue exactly where you left off. This is an automatic context checkpoint, not a new instruction: the original request and your progress so far are in the history above. Do not restart or re-summarize; proceed with the next step.";
+
+/// The system-prompt line `tui_chart_hint` adds under the TUI. Its field
+/// names follow the chart spec in src/tui/rich/chart.rs.
+pub(crate) const TUI_CHART_HINT: &str = "Charts: reply with a ```chart block of YAML: type line|scatter|bar|sparkline, title, series[{name,data:[[x,y]...]}], bars[{label,value}] or data[n...] (sparkline).";
+
+/// Every turn pays for the hint, so it stays one short line.
+#[cfg(test)]
+const TUI_CHART_HINT_BUDGET: usize = 220;
 
 #[derive(Debug, Clone)]
 pub struct Input {
@@ -52,6 +61,7 @@ pub struct Input {
     /// turns.
     history: Vec<Message>,
     long_lived: bool,
+    chart_hint: bool,
 }
 
 impl Input {
@@ -59,6 +69,7 @@ impl Input {
     /// stripped, so a typed or loaded one cannot place an image.
     pub fn from_str(ctx: &RequestContext, text: &str, role: Option<Role>) -> Result<Self> {
         let text = strip_image_slots(text);
+        let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
         let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
@@ -84,6 +95,7 @@ impl Input {
             with_agent,
             history: Vec::new(),
             long_lived,
+            chart_hint,
         })
     }
 
@@ -134,6 +146,7 @@ impl Input {
             with_agent: ctx.agent.is_some(),
             history: Vec::new(),
             long_lived: is_long_lived(ctx, with_session),
+            chart_hint: chart_hint(ctx),
         })
     }
 
@@ -174,6 +187,7 @@ impl Input {
             with_agent: false,
             history: Vec::new(),
             long_lived: false,
+            chart_hint: false,
         }
     }
 
@@ -247,6 +261,7 @@ impl Input {
                 ));
             }
         }
+        let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
         let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
@@ -272,6 +287,7 @@ impl Input {
             with_agent,
             history: Vec::new(),
             long_lived,
+            chart_hint,
         })
     }
 
@@ -564,6 +580,8 @@ impl Input {
     pub fn without_structured_output(&self) -> Input {
         let mut input = self.clone();
         input.role.set_structured_output(None);
+        // The schema moves into the prompt, which still asks for JSON only.
+        input.chart_hint = false;
         input
     }
 
@@ -589,6 +607,9 @@ impl Input {
                 MessageRole::Assistant,
                 MessageContent::ToolCalls(tool_calls.clone()),
             ))
+        }
+        if self.chart_hint && self.role().structured_output().is_none() {
+            append_chart_hint(&mut messages);
         }
         Ok(messages)
     }
@@ -777,6 +798,37 @@ fn is_long_lived(ctx: &RequestContext, with_session: bool) -> bool {
     ctx.self_agent_id.is_none() && with_session
 }
 
+/// Only the root conversation, whose replies the transcript draws, gets the
+/// hint. Spawned agents run under a `self_agent_id`, and internal one-shots
+/// (summaries, titles, graph nodes) pass their own role to `from_str`, so
+/// both are left out. `attached_with_role` builds a turn of the conversation
+/// itself (the graph session turn), so it keeps the hint.
+fn chart_hint(ctx: &RequestContext) -> bool {
+    ctx.app.config.tui_chart_hint && ctx.self_agent_id.is_none() && ctx.ui_kind() == UiKind::Tui
+}
+
+/// The hint goes on the request only, never into the session, so a session
+/// resumed outside the TUI does not carry it. Every turn appends the same
+/// bytes, so a cached system prompt still hits.
+fn append_chart_hint(messages: &mut Vec<Message>) {
+    match messages.first_mut() {
+        Some(Message {
+            role: MessageRole::System,
+            content: MessageContent::Text(text),
+        }) => {
+            text.push_str("\n\n");
+            text.push_str(TUI_CHART_HINT);
+        }
+        _ => messages.insert(
+            0,
+            Message::new(
+                MessageRole::System,
+                MessageContent::Text(TUI_CHART_HINT.to_string()),
+            ),
+        ),
+    }
+}
+
 struct CapturedInputConfig {
     stream_enabled: bool,
     session: Option<Session>,
@@ -846,6 +898,146 @@ fn resolve_paths(
     ))
 }
 
+/// Runs a backtick document command and returns what it wrote, stderr
+/// folded in and an error message standing in for output it could not
+/// produce. Under the full-screen UI the only stdin is the raw tty the
+/// event stream owns, so the command gets none, and the wait is a poll
+/// the turn's abort can interrupt: dropping the future kills the child.
+async fn run_document_command(cmd: &str) -> String {
+    if !crate::tui::active() {
+        return duct::cmd(&SHELL.cmd, [SHELL.arg.as_str(), cmd])
+            .stderr_to_stdout()
+            .unchecked()
+            .read()
+            .unwrap_or_else(|err| err.to_string());
+    }
+    match run_document_command_under_tui(cmd).await {
+        Ok(text) => text,
+        Err(err) => err.to_string(),
+    }
+}
+
+/// The output pipe is ours rather than duct's: duct reaps the shell the
+/// moment it exits, and a reaped pid may be reused, so from then on no
+/// group could safely be signalled. Here the shell is reaped only once
+/// it has exited AND the pipe has hit EOF; until both hold it stays a
+/// zombie, and its pid, which is also its group id, is the drop's to
+/// signal.
+async fn run_document_command_under_tui(cmd: &str) -> std::io::Result<String> {
+    let (mut reader, writer) = std::io::pipe()?;
+    let child = {
+        let mut command = std::process::Command::new(&SHELL.cmd);
+        command
+            .args([SHELL.arg.as_str(), cmd])
+            .stdin(std::process::Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        // The command keeps its copies of the write end until it drops
+        // here; after that only the processes hold the pipe open.
+        command.spawn()?
+    };
+    let mut child = KillOnDrop(Some(child));
+    let output = tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    while !(child.exited()? && output.is_finished()) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    child.reap()?;
+    let bytes = output.await.map_err(std::io::Error::other)??;
+    Ok(String::from_utf8_lossy(&bytes)
+        .trim_end_matches(['\n', '\r'])
+        .to_string())
+}
+
+/// A document command that does not outlive the future waiting on it.
+/// On unix the shell leads its own process group and the drop signals
+/// the whole group, so the kill also reaches whatever the shell spawned;
+/// killing the shell alone would leave those orphans holding the output
+/// pipe. The shell inside is never reaped while the guard is armed, so
+/// an exited shell is a zombie whose pid cannot be reused, and the drop
+/// signals the group named by that pid unconditionally. The one escape
+/// is a grandchild that left the group with setsid: it is neither
+/// signalled nor waited on. The drop blocks its thread, a tokio worker
+/// when a turn is aborted, until the just-killed shell is reaped; the
+/// wait has no bound, but a SIGKILLed shell is reapable at once.
+struct KillOnDrop(Option<std::process::Child>);
+
+impl KillOnDrop {
+    fn child(&mut self) -> &mut std::process::Child {
+        self.0
+            .as_mut()
+            .expect("the child is only taken by reap or drop")
+    }
+
+    /// Whether the shell has exited. On unix this peeks without reaping,
+    /// so the shell stays a zombie and its pid stays ours.
+    fn exited(&mut self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            Ok(exited_unreaped(self.child().id() as libc::pid_t))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(self.child().try_wait()?.is_some())
+        }
+    }
+
+    /// Reaps a shell that has exited and whose pipe has closed, and
+    /// disarms the guard: its pid may now belong to another process, so
+    /// nothing is signalled later.
+    fn reap(mut self) -> std::io::Result<()> {
+        let mut child = self.0.take().expect("reap runs once");
+        child.wait().map(drop)
+    }
+}
+
+/// Whether our child `pid` has exited and is still waiting to be reaped.
+/// A pid that is no child of ours any more counts as exited.
+#[cfg(unix)]
+fn exited_unreaped(pid: libc::pid_t) -> bool {
+    // SAFETY: all-zero bytes are a valid `siginfo_t`, and `waitid` only
+    // writes into it; with WNOHANG a pid that has not exited leaves
+    // `si_pid` at zero.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: `info` is a live, writable `siginfo_t`.
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) } == 0 {
+            // SAFETY: `si_pid` is valid for a child-state report.
+            return unsafe { info.si_pid() } != 0;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return true;
+        }
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            // SAFETY: killpg has no memory-safety preconditions. Nothing
+            // has reaped the shell yet, so it is running or a zombie and
+            // its pid, which is also its group id, cannot have been
+            // reused: the group signalled is the one it leads, however
+            // long ago it exited.
+            let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        // Only the shell is waited on. A grandchild that left the group
+        // with setsid survives the signal, closes the pipe in its own
+        // time, and nothing waits on it.
+        let _ = child.wait();
+    }
+}
+
 async fn load_documents(
     loaders: &HashMap<String, String>,
     local_paths: Vec<String>,
@@ -862,11 +1054,7 @@ async fn load_documents(
     let mut data_urls = HashMap::new();
 
     for cmd in external_cmds {
-        let output = duct::cmd(&SHELL.cmd, &[&SHELL.arg, &cmd])
-            .stderr_to_stdout()
-            .unchecked()
-            .read()
-            .unwrap_or_else(|err| err.to_string());
+        let output = run_document_command(&cmd).await;
         files.push(("CMD", cmd, output));
     }
 
@@ -901,6 +1089,7 @@ async fn load_documents(
 
     for protocol_path in protocol_paths {
         let documents = load_protocol_path(loaders, &protocol_path)
+            .await
             .with_context(|| format!("Failed to load from '{protocol_path}'"))?;
         files.extend(
             documents
@@ -1071,17 +1260,22 @@ fn limit_outgoing_images(messages: &mut [Message], model: &Model, current_user: 
             }
             MessageContent::ToolCalls(tool_calls) => {
                 for result in tool_calls.tool_results.iter_mut() {
-                    let total = result.attachments.len();
-                    result.attachments.retain(|_| budget.admit());
-                    let dropped = total - result.attachments.len();
-                    if dropped > 0 {
-                        result.output = json!({
-                            "result": result.output.take(),
-                            "images_omitted": format!(
-                                "{dropped} image(s) from this tool were omitted: {reason}"
-                            ),
-                        });
+                    let (tool_dropped, user_dropped) = result.retain_attachments(|| budget.admit());
+                    if tool_dropped + user_dropped == 0 {
+                        continue;
                     }
+                    let mut output = json!({ "result": result.output.take() });
+                    if tool_dropped > 0 {
+                        output["images_omitted"] = json!(format!(
+                            "{tool_dropped} image(s) from this tool were omitted: {reason}"
+                        ));
+                    }
+                    if user_dropped > 0 {
+                        output["user_images_omitted"] = json!(format!(
+                            "{user_dropped} image(s) from the user's message were omitted: {reason}"
+                        ));
+                    }
+                    result.output = output;
                 }
             }
             _ => {}
@@ -1834,6 +2028,191 @@ mod tests {
         ))
         .unwrap();
         assert!(input.text().contains("hello from cmd"));
+    }
+
+    #[cfg(unix)]
+    mod tui_document_commands {
+        use super::*;
+        use serial_test::serial;
+
+        /// Under the full-screen UI a document command that reads stdin gets
+        /// none, so `cat -` returns at once with nothing instead of waiting on
+        /// a tty the event stream owns.
+        #[test]
+        #[serial]
+        fn a_document_command_under_the_tui_reads_no_stdin() {
+            let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+            let started = std::time::Instant::now();
+
+            let output = run_async(run_document_command("cat -; echo done-k2m"));
+
+            assert_eq!(output, "done-k2m");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+
+        /// Runs `script` as a document command under the TUI and drops the
+        /// future as soon as `ready` reads a pid out of `pid_file`.
+        /// Returns that pid and how long the drop took. The script is
+        /// written beside the pid file and `exec`ed into `sh`, so its `$$`
+        /// and `$!` do not depend on whatever `$SHELL` the command line
+        /// uses and `$$` is the group leader's pid.
+        fn drop_document_command_once_pid_written(
+            script: &str,
+            pid_file: &std::path::Path,
+            ready: impl Fn(&str) -> Option<i32>,
+        ) -> (i32, std::time::Duration) {
+            let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+            let script_file = pid_file.with_extension("sh");
+            fs::write(&script_file, script).unwrap();
+            let command = format!("exec sh '{}'", script_file.display());
+            let mut dropped_at = None;
+            let pid = run_async(async {
+                let command = run_document_command(&command);
+                tokio::pin!(command);
+                loop {
+                    tokio::select! {
+                        output = &mut command => panic!("the command finished early: {output}"),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                            if let Some(pid) = fs::read_to_string(pid_file)
+                                .ok()
+                                .and_then(|text| ready(&text))
+                            {
+                                dropped_at = Some(std::time::Instant::now());
+                                break pid;
+                            }
+                        }
+                    }
+                }
+            });
+            (pid, dropped_at.unwrap().elapsed())
+        }
+
+        fn whole_pid(text: &str) -> Option<i32> {
+            text.trim().parse().ok()
+        }
+
+        /// A reaped pid answers ESRCH to a null signal; a zombie or a
+        /// still-running process answers 0.
+        fn process_alive(pid: i32) -> bool {
+            // SAFETY: a null signal only checks the pid.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+
+        /// Fails unless `pid` is gone within `deadline`; a pid still alive
+        /// at the deadline is killed on the way out so the failed test
+        /// leaves nothing behind. A reaped pid answers ESRCH to a null
+        /// signal; a zombie or a still-running process answers 0.
+        fn assert_process_gone(pid: i32, deadline: std::time::Duration, what: &str) {
+            let deadline = std::time::Instant::now() + deadline;
+            while process_alive(pid) {
+                if std::time::Instant::now() >= deadline {
+                    // SAFETY: kill takes a pid and a signal number and touches no memory.
+                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                    panic!("{what} (pid {pid}) outlived its future");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
+        /// Dropping the future that waits on a document command under the
+        /// TUI, which is what an aborted turn does, kills the command instead
+        /// of leaving it to finish on its own.
+        #[test]
+        #[serial]
+        fn dropping_a_document_command_under_the_tui_kills_it() {
+            let dir = env::temp_dir().join(format!(
+                "coyote-input-test-kill-{}",
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("pid");
+            let script = format!("echo $$ > '{}'; sleep 30", pid_file.display());
+            let (pid, _) = drop_document_command_once_pid_written(&script, &pid_file, whole_pid);
+            assert_process_gone(
+                pid,
+                std::time::Duration::from_secs(5),
+                "the document command",
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        /// A piped or backgrounded document command leaves the real work in a
+        /// grandchild of the shell. The drop kills the whole process group
+        /// and comes back promptly rather than waiting on the orphan.
+        #[test]
+        #[serial]
+        fn dropping_a_document_command_kills_its_grandchildren_too() {
+            let dir = env::temp_dir().join(format!(
+                "coyote-input-test-killpg-{}",
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("pid");
+            let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+            let (grandchild, drop_took) =
+                drop_document_command_once_pid_written(&script, &pid_file, whole_pid);
+            assert!(
+                drop_took < std::time::Duration::from_secs(2),
+                "dropping the command took {drop_took:?}"
+            );
+            assert_process_gone(
+                grandchild,
+                std::time::Duration::from_secs(2),
+                "the grandchild of the document command",
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        /// A shell that backgrounds its work and exits without waiting on
+        /// it leaves the grandchild alone in the group. The exited shell
+        /// stays a zombie, so its pid still names the group when the drop
+        /// signals it: the grandchild dies with it, and the drop comes
+        /// back promptly rather than waiting on the pipe it held.
+        #[test]
+        #[serial]
+        fn dropping_a_document_command_whose_shell_already_exited_kills_the_orphan_still_in_the_group()
+         {
+            let dir = env::temp_dir().join(format!(
+                "coyote-input-test-orphan-{}",
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("pid");
+            let script = format!("sleep 30 & echo $$ $! > '{}'", pid_file.display());
+            // The drop waits for the shell to have exited while its pid is
+            // still held: a running shell would take the grandchild with
+            // it for the ordinary reason.
+            let (grandchild, drop_took) =
+                drop_document_command_once_pid_written(&script, &pid_file, |text| {
+                    let (shell, grandchild) = text.trim().split_once(' ')?;
+                    let shell: i32 = shell.parse().ok()?;
+                    (process_alive(shell) && exited_unreaped(shell))
+                        .then(|| grandchild.parse().ok())?
+                });
+            assert!(
+                drop_took < std::time::Duration::from_secs(2),
+                "dropping the command took {drop_took:?}"
+            );
+            assert_process_gone(
+                grandchild,
+                std::time::Duration::from_secs(2),
+                "the orphaned grandchild of the document command",
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -2798,6 +3177,88 @@ mod tests {
         assert_eq!(messages.iter().map(image_count).sum::<usize>(), 15);
     }
 
+    /// A tool result holding two tool images and then the three images of
+    /// a line the user sent mid-turn.
+    fn tool_and_user_images() -> MessageContentToolCalls {
+        let user_paths: Vec<String> = (1..=3).map(|n| format!("/tmp/user-{n}.png")).collect();
+        let mut result = ToolResult::new(
+            ToolCall::new("fs_read".into(), json!({}), Some("t".into())),
+            json!("read"),
+        )
+        .with_attachments(
+            ["/tmp/tool-1.png", "/tmp/tool-2.png"]
+                .into_iter()
+                .chain(user_paths.iter().map(String::as_str))
+                .map(|source| attachment(source, 8))
+                .collect(),
+        );
+        result.user_messages = vec!["see [Image #1], [Image #2] and [Image #3]".into()];
+        result.user_message_images = vec![user_paths.clone()];
+        result.user_images = user_paths;
+        MessageContentToolCalls::new(vec![result], String::new())
+    }
+
+    fn labels(result: &ToolResult) -> Vec<String> {
+        result
+            .labeled_attachments("t")
+            .map(|(label, _)| label)
+            .collect()
+    }
+
+    #[test]
+    fn limit_outgoing_images_keeps_the_users_image_numbers_as_the_cut_reaches_them() {
+        let mut messages = vec![
+            user_images(8, 8),
+            tool_message(tool_and_user_images()),
+            user_images(11, 8),
+            text_message("and now?"),
+        ];
+
+        limit_outgoing_images(&mut messages, &model_with_vision(true), Some(3));
+
+        let result = &tool_results(&messages[1])[0];
+        assert_eq!(
+            labels(result),
+            [
+                "Image #1 from the user's message sent mid-turn",
+                "Image #2 from the user's message sent mid-turn",
+                "Image #3 from the user's message sent mid-turn",
+            ]
+        );
+        assert_eq!(result.user_images.len(), 3);
+        assert_eq!(
+            result.output,
+            json!({
+                "result": "read",
+                "images_omitted": format!("2 image(s) from this tool were omitted: {OVER_BUDGET_NOTE}"),
+            })
+        );
+
+        let mut messages = vec![
+            user_images(6, 8),
+            tool_message(tool_and_user_images()),
+            user_images(12, 8),
+            text_message("and now?"),
+        ];
+
+        limit_outgoing_images(&mut messages, &model_with_vision(true), Some(3));
+
+        let result = &tool_results(&messages[1])[0];
+        assert_eq!(
+            labels(result),
+            ["Image #3 from the user's message sent mid-turn"]
+        );
+        assert_eq!(result.user_images, ["/tmp/user-3.png"]);
+        assert_eq!(
+            result.output,
+            json!({
+                "result": "read",
+                "images_omitted": format!("2 image(s) from this tool were omitted: {OVER_BUDGET_NOTE}"),
+                "user_images_omitted": format!("2 image(s) from the user's message were omitted: {OVER_BUDGET_NOTE}"),
+            })
+        );
+    }
+
     /// `n` user turns carrying one image each, then a text-only current turn.
     fn image_turns(n: usize, base64_len: usize) -> Vec<Message> {
         let mut messages: Vec<_> = (0..n)
@@ -2999,5 +3460,191 @@ mod tests {
         assert_eq!(result.output["result"], json!("read"));
         assert!(result.output["images_omitted"].is_string());
         assert_eq!(serde_json::to_value(&input.tool_calls).unwrap(), stored);
+    }
+
+    mod chart_hint {
+        use super::*;
+        use crate::config::UiMode;
+        use crate::testing::AtomicFlagGuard;
+        use crate::utils::{ACP_SERVER, HEADLESS};
+        use serial_test::serial;
+
+        fn chart_ctx(mode: WorkingMode, ui: UiMode, hint: bool) -> RequestContext {
+            let app = AppState {
+                config: Arc::new(AppConfig {
+                    ui: Some(ui),
+                    tui_chart_hint: hint,
+                    ..AppConfig::default()
+                }),
+                ..AppState::test_default()
+            };
+            RequestContext::new(Arc::new(app), mode)
+        }
+
+        fn hints(messages: &[Message]) -> usize {
+            messages
+                .iter()
+                .map(|m| m.content.to_text().matches(TUI_CHART_HINT).count())
+                .sum()
+        }
+
+        #[test]
+        fn the_hint_is_one_short_pinned_line() {
+            assert_eq!(
+                TUI_CHART_HINT,
+                "Charts: reply with a ```chart block of YAML: type line|scatter|bar|sparkline, title, series[{name,data:[[x,y]...]}], bars[{label,value}] or data[n...] (sparkline)."
+            );
+            assert!(TUI_CHART_HINT.len() <= TUI_CHART_HINT_BUDGET);
+            assert!(TUI_CHART_HINT.is_ascii());
+            assert!(!TUI_CHART_HINT.contains('\n'));
+        }
+
+        /// Every request of a TUI session carries the hint once, with the
+        /// same system bytes each turn, while the session stores none.
+        #[test]
+        #[serial]
+        fn a_tui_session_sends_the_hint_once_per_request_and_never_stores_it() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let mut ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut session = Session::default();
+            session.set_role(Role::new("", "be brief"));
+            ctx.session = Some(session);
+
+            let first = Input::from_str(&ctx, "one", None).unwrap();
+            let first_messages = first.build_messages().unwrap();
+            assert_eq!(hints(&first_messages), 1);
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&first, "reply one")
+                .unwrap();
+
+            let second = Input::from_str(&ctx, "two", None).unwrap();
+            let second_messages = second.build_messages().unwrap();
+            assert_eq!(hints(&second_messages), 1);
+            assert_eq!(second_messages[0].role, MessageRole::System);
+            assert_eq!(
+                second_messages[0].content.to_text(),
+                first_messages[0].content.to_text()
+            );
+
+            let session = ctx.session.as_ref().unwrap();
+            assert_eq!(hints(session.messages()), 0);
+            assert!(!serde_yaml::to_string(session).unwrap().contains("```chart"));
+        }
+
+        #[test]
+        #[serial]
+        fn a_request_without_a_system_prompt_gets_one_holding_the_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::default();
+            role.set_model(ctx.current_model().clone());
+
+            let messages = Input::attached_with_role(&ctx, "hi", role, None)
+                .unwrap()
+                .build_messages()
+                .unwrap();
+
+            assert_eq!(messages[0].role, MessageRole::System);
+            assert_eq!(messages[0].content.to_text(), TUI_CHART_HINT);
+            assert_eq!(messages[1].content.to_text(), "hi");
+        }
+
+        #[test]
+        #[serial]
+        fn the_hint_follows_the_role_prompt() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::new("", "be brief");
+            role.set_model(ctx.current_model().clone());
+
+            let messages = Input::attached_with_role(&ctx, "hi", role, None)
+                .unwrap()
+                .build_messages()
+                .unwrap();
+
+            let system = messages[0].content.to_text();
+            assert!(system.starts_with("be brief"), "{system}");
+            assert!(system.ends_with(TUI_CHART_HINT), "{system}");
+        }
+
+        #[test]
+        #[serial]
+        fn a_spawned_agent_under_the_tui_gets_no_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+            let parent = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let child = RequestContext::new_for_child(
+                Arc::clone(&parent.app),
+                &parent,
+                1,
+                Arc::new(crate::supervisor::mailbox::Inbox::new()),
+                "agent_test_1".to_string(),
+            );
+
+            let root = Input::from_str(&parent, "hi", None).unwrap();
+            assert_eq!(hints(&root.build_messages().unwrap()), 1);
+            let spawned = Input::from_str(&child, "hi", None).unwrap();
+            assert_eq!(hints(&spawned.build_messages().unwrap()), 0);
+        }
+
+        /// The JSON extractor and graph nodes with an output schema must
+        /// reply with JSON only, so a chart hint would contradict them.
+        #[test]
+        #[serial]
+        fn a_structured_output_role_gets_no_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::new("", "answer in JSON");
+            role.set_model(ctx.current_model().clone());
+            role.set_structured_output(Some(structured_spec()));
+
+            let input = Input::attached_with_role(&ctx, "hi", role, None).unwrap();
+            assert_eq!(hints(&input.build_messages().unwrap()), 0);
+            let prompt_carried = input.without_structured_output();
+            assert_eq!(hints(&prompt_carried.build_messages().unwrap()), 0);
+        }
+
+        /// The summarizer, the session autonamer and graph nodes pass their
+        /// own role, unlike a turn of the conversation itself.
+        #[test]
+        #[serial]
+        fn an_explicit_role_helper_request_gets_no_hint() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            let ctx = chart_ctx(WorkingMode::Repl, UiMode::Tui, true);
+            let mut role = Role::new("summarizer", "summarize");
+            role.set_model(ctx.current_model().clone());
+
+            let turn = Input::from_str(&ctx, "hi", None).unwrap();
+            assert_eq!(hints(&turn.build_messages().unwrap()), 1);
+            let helper = Input::from_str(&ctx, "hi", Some(role)).unwrap();
+            assert_eq!(hints(&helper.build_messages().unwrap()), 0);
+        }
+
+        /// The REPL and one-shot runs draw no charts, and the key is off by
+        /// default.
+        #[test]
+        #[serial]
+        fn the_hint_is_absent_outside_the_tui_and_when_the_key_is_off() {
+            let _acp_off = AtomicFlagGuard::set(&ACP_SERVER, false);
+            let _headless_off = AtomicFlagGuard::set(&HEADLESS, false);
+            for (mode, ui, hint) in [
+                (WorkingMode::Cmd, UiMode::Tui, true),
+                (WorkingMode::Repl, UiMode::Repl, true),
+                (WorkingMode::Repl, UiMode::Tui, false),
+            ] {
+                let mut ctx = chart_ctx(mode, ui, hint);
+                ctx.session = Some(Session::default());
+                let input = Input::from_str(&ctx, "one", None).unwrap();
+                assert_eq!(hints(&input.build_messages().unwrap()), 0, "{ui:?} {hint}");
+            }
+        }
     }
 }

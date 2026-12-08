@@ -19,7 +19,17 @@ configurations can be installed directly from any Git repository.
 See [Bundles](https://github.com/Dark-Alex-17/coyote/wiki/Bundles) to learn how to create, install, and share Coyote bundles.
 
 
+![Coyote's TUI](https://raw.githubusercontent.com/wiki/Dark-Alex-17/coyote/images/tui/hero.gif)
+
+Everything in the TUI also works in the REPL (`coyote --repl`, or `ui: repl` in the config), for anyone who prefers the
+original AIChat look or a line-based prompt, so it comes down to personal preference.
+
+<details>
+<summary>Prefer the REPL? Here it is running an agent.</summary>
+
 ![Agent example](https://raw.githubusercontent.com/wiki/Dark-Alex-17/coyote/images/agents/sql.gif)
+
+</details>
 
 Coming from [AIChat](https://github.com/sigoden/aichat)? Follow the [migration guide](https://github.com/Dark-Alex-17/coyote/wiki/AIChat-Migration) to get started.
 
@@ -330,7 +340,8 @@ You can use the following settings to modify the behavior of Coyote:
 | `save`        | `true`        | Controls whether to save each query/response to every model to `messages.md` for posterity; Useful for debugging                    |
 | `keybindings` | `emacs`       | Specifies which keybinding schema to use; can either be `emacs` or `vi`                                                             |
 | `command_prefix` | `dot`      | Which sigil starts a REPL command: `dot` (`.info`), `slash` (`/info`), or `both` (either). Set at runtime with `.set command_prefix`. Hints printed outside the REPL (for example by `coyote --auth-mcp`) always use the `.` form. Macro steps are always accepted in the `.` form regardless of this setting. |
-| `editor`      | `null`        | What text editor Coyote should use to edit the input buffer or session (e.g. `vim`, `emacs`, `nano`, `hx`); <br>Defaults to `$EDITOR` |
+| `ui`          | `null`        | Which shell starts for an interactive run: `tui` (the full-screen [TUI](https://github.com/Dark-Alex-17/coyote/wiki/TUI)) or `repl` (the line-editor [REPL](https://github.com/Dark-Alex-17/coyote/wiki/REPL)); <br>`null` starts the TUI when stdin and stdout are terminals and the REPL otherwise. Also `--tui` / `--repl` for one run |
+| `editor`      | `null`        | What text editor Coyote should use to edit the input buffer or session (e.g. `vim`, `emacs`, `nano`, `hx`); <br>Defaults to `$VISUAL`, then `$EDITOR` |
 | `wrap`        | `no`          | Controls whether text is wrapped (can be `no`, `auto`, or some `<max_width>`                                                        |
 | `wrap_code`   | `false`       | Enables or disables the wrapping of code blocks                                                                                     |
 
@@ -350,7 +361,7 @@ The appearance of Coyote can be modified using the following settings:
 | Setting       | Default Value | Description                                          |
 |---------------|---------------|------------------------------------------------------|
 | `highlight`   | `true`        | This setting enables or disables syntax highlighting |
-| `light_theme` | `false`       | This setting toggles light mode in Coyote              |
+| `theme`       | `null`        | `null` asks the terminal for its background and uses the matching built-in theme (dark when the terminal does not answer); `light` or `dark` picks one. `COYOTE_THEME` is used while `theme` is null. See [Themes](https://github.com/Dark-Alex-17/coyote/wiki/Themes) |
 
 ### Miscellaneous Settings
 | Setting              | Default Value | Description                                                                                                      |
@@ -379,10 +390,10 @@ guide covers a ready-to-run LXMF propagation node: store-and-forward across devi
 (held messages are fetched automatically every `mesh.propagation_sync_interval_secs` seconds and on demand with
 `.mesh messaging sync`). It is not how sessions on one host reach each other; those dial the local `rnsd` named under
 [Prerequisites](#prerequisites).
-The envoy that answers trusted peers for you starts every run with no memory of the peer: a follow-up in the same
-thread is answered as if it were the first message. `mesh.envoy_memory.enabled: true` changes that, keeping the
-peer's turns and what the node sent back per (sender identity, sending destination, thread) so a follow-up is
-answered in context; the record never holds your own transcript, is bounded by the five `mesh.envoy_memory.*` limits,
+By default the envoy that answers trusted peers for you keeps the peer's turns and what the node sent back per (sender
+identity, sending destination, thread), so a follow-up in the same thread is answered in context;
+`mesh.envoy_memory.enabled: false` makes every run start with no memory of the peer, answering a follow-up as if it
+were the first message. The record never holds your own transcript, is bounded by the five `mesh.envoy_memory.*` limits,
 goes with the identity's trust when you `.mesh access revoke --identity` or `.mesh access block` it (revoking one of its
 destinations leaves it), and `.mesh envoy memory forget <identity|all> [thread]` wipes it at will. See
 [Conversation memory](https://github.com/Dark-Alex-17/coyote/wiki/Mesh#conversation-memory).
@@ -414,7 +425,7 @@ destinations leaves it), and `.mesh envoy memory forget <identity|all> [thread]`
 | `mesh.fetch.inline_max_bytes`     | `65536`         | Largest file a peer may attach inline to one message; larger ones are dropped from the message and counted; `1` to `98304`, the per-message inline total                      |
 | `mesh.fetch.max_bytes`            | `4194304`       | Largest file this node serves to a peer that fetches it; a larger one is refused with `too_large` and the limit applied; `1` to `4194304` (4 MiB) |
 | `mesh.fetch.inbox_dir`            | `null`          | Absolute directory where files peers send inline, and files this node fetches, are staged, under `<inbox_dir>/<instance id>`; `null` stages them under `<cache dir>/mesh/inbox/<instance id>`; keep it outside any workspace you share, or peers could fetch each other's staged files |
-| `mesh.envoy_memory.enabled`       | `false`         | Remember a trusted peer's thread between messages, so the envoy answers a follow-up in context: the peer's turns and what the node said, keyed by the proved identity, sending destination and thread, kept owner-only under `<cache dir>/mesh/envoy-sessions/<instance id>`; off by default, so nothing a peer says is carried into its next run (the inbox still files every message) |
+| `mesh.envoy_memory.enabled`       | `true`          | Remember a trusted peer's thread between messages, so the envoy answers a follow-up in context: the peer's turns and what the node said, keyed by the proved identity, sending destination and thread, kept owner-only under `<cache dir>/mesh/envoy-sessions/<instance id>`; `false` carries nothing a peer says into its next run (the inbox still files every message) |
 | `mesh.envoy_memory.max_sessions`  | `256`           | Most threads remembered across all peers; the least recently used go first; must be `1` or more                                                                              |
 | `mesh.envoy_memory.max_per_identity` | `16`         | Most threads remembered for one peer identity; the least recently used go first; must be `1` or more                                                                         |
 | `mesh.envoy_memory.max_turns`     | `40`            | Most turns kept per thread; the oldest exchange goes first; must be `1` or more                                                                                              |

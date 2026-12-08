@@ -7,10 +7,16 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
-/// Who vouches for an event when the queue is drained. `Supervisor` events name a handle
-/// the model may still collect, so they are dropped once that handle is gone. `Mesh`
-/// events are delivered unconditionally: the idle-time driver may push into a queue
-/// whose supervisor has since been replaced or nulled, so filtering them by handle
+pub(crate) const USER_MESSAGE_EVENT: &str = "user_message";
+/// What a tool result's notifications tell the model when background tasks
+/// have finished.
+pub(crate) const TASK_NOTIFICATION_INSTRUCTION: &str =
+    "Background tasks have finished; collect each result with its next_action command.";
+
+/// Who vouches for a task event when the queue is drained. `Supervisor` events name a
+/// handle the model may still collect, so they are dropped once that handle is gone.
+/// `Mesh` events are delivered unconditionally: the idle-time driver may push into a
+/// queue whose supervisor has since been replaced or nulled, so filtering them by handle
 /// would lose events that still matter. The trade-off is that a `next_action` on a mesh
 /// event is best-effort and may name a handle that is already gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,58 +34,297 @@ impl Channel {
     }
 }
 
-/// One background-task completion event, delivered to the context that
-/// started the task by merging a `system_notifications` entry onto the last
-/// tool result of a batch. `count` is how many identical events this entry
-/// stands for; `fold_into` folds repeats of a mesh event into one.
+macro_rules! replying_keeps_the_turn {
+    () => {
+        "Replying does not end your turn: write the reply, then keep working in the same response."
+    };
+}
+
+macro_rules! thinking_is_hidden {
+    () => {
+        "Write the reply as response text; your thinking is not shown to the user. "
+    };
+}
+
+macro_rules! mid_turn_reply_rule {
+    () => {
+        concat!(
+            "Reply to it in text now, before any other tool call. ",
+            thinking_is_hidden!(),
+            replying_keeps_the_turn!()
+        )
+    };
+}
+
+/// How the model must answer a message the user typed mid-turn.
+pub(crate) const MID_TURN_REPLY_RULE: &str = mid_turn_reply_rule!();
+/// `MID_TURN_REPLY_RULE` for several messages at once.
+const MID_TURN_REPLY_RULE_PLURAL: &str = concat!(
+    "Reply to them in text now, before any other tool call. ",
+    thinking_is_hidden!(),
+    replying_keeps_the_turn!()
+);
+
+/// Heads the user turn that carries a single mid-turn message.
+pub(crate) const USER_TURN_HEADER: &str = concat!(
+    "[The user sent you this message while you were working. ",
+    mid_turn_reply_rule!(),
+    "]"
+);
+/// `USER_TURN_HEADER` for `count` messages, numbered below it.
+pub(crate) fn user_turn_header_plural(count: usize) -> String {
+    format!(
+        "[The user sent you these {count} messages while you were working, oldest first. \
+         {MID_TURN_REPLY_RULE_PLURAL}]"
+    )
+}
+/// `USER_TURN_HEADER` without the reply instruction, for a message an
+/// earlier round already asked the model to answer.
+pub(crate) const USER_TURN_RECORD_HEADER: &str =
+    "[Earlier in this turn the user sent this message while you were working.]";
+/// `USER_TURN_RECORD_HEADER` for `count` messages, numbered below it.
+pub(crate) fn user_turn_record_header_plural(count: usize) -> String {
+    format!(
+        "[Earlier in this turn the user sent these {count} messages while you were working, \
+         oldest first.]"
+    )
+}
+
+/// What a tool result's notifications tell the model when the user typed a
+/// message mid-turn.
+pub(crate) const USER_MESSAGE_INSTRUCTION: &str = concat!(
+    "The user sent you a message while you were working (its text is in \
+     system_notifications). ",
+    mid_turn_reply_rule!()
+);
+/// `USER_MESSAGE_INSTRUCTION` for a message whose images ride on the result.
+pub(crate) const USER_MESSAGE_WITH_IMAGES_INSTRUCTION: &str = concat!(
+    "The user sent you a message while you were working (its text is in \
+     system_notifications; its images are attached to this result). ",
+    mid_turn_reply_rule!()
+);
+/// `USER_MESSAGE_INSTRUCTION` for a message with images, sent to a model
+/// that takes no user content after tool results (see
+/// `Model::accepts_user_after_tool`). The chat-completions and Gemini
+/// serializers then drop the images while Claude, Bedrock and Responses keep
+/// them in the tool result, so the wording holds either way.
+pub(crate) const USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION: &str = concat!(
+    "The user sent you a message while you were working (its text is in \
+     system_notifications; its images may not have been sent to this model). ",
+    mid_turn_reply_rule!()
+);
+
+/// One entry of the `system_notifications` channel, delivered to the context
+/// that owns the queue by merging onto the last tool result of a batch.
 #[derive(Clone, Debug)]
-pub struct SystemNotification {
-    pub event: &'static str,
-    pub id: String,
-    pub tool_or_agent: String,
-    pub status: &'static str,
-    pub next_action: String,
-    pub channel: Channel,
-    pub count: usize,
+pub enum SystemNotification {
+    /// A background task reached a terminal state, or the mesh reported an
+    /// event. `count` is how many identical events this entry stands for;
+    /// `fold_into` folds repeats of a mesh event into one.
+    Task {
+        event: &'static str,
+        id: String,
+        tool_or_agent: String,
+        status: &'static str,
+        next_action: String,
+        channel: Channel,
+        count: usize,
+    },
+    /// Text the user typed while a turn was running, handed to the model at
+    /// the next tool-round boundary, with the paths of the images pasted
+    /// into it; its `[Image #N]` names the Nth.
+    UserMessage { text: String, images: Vec<String> },
 }
 
 impl SystemNotification {
+    #[cfg(test)]
+    pub fn user_message(text: impl Into<String>) -> Self {
+        Self::UserMessage {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
     /// This event with the command hints in its next step written in `prefix`; the
-    /// other fields name things, not commands, and stay as they are.
+    /// other fields name things, not commands, and stay as they are. A user message is
+    /// the user's own text and is never rewritten.
     pub fn with_hints_in(mut self, prefix: CommandPrefix) -> Self {
-        if let Cow::Owned(rendered) = prefix.render_hints(&self.next_action) {
-            self.next_action = rendered;
+        if let Self::Task { next_action, .. } = &mut self
+            && let Cow::Owned(rendered) = prefix.render_hints(next_action)
+        {
+            *next_action = rendered;
         }
         self
     }
 
-    /// The serialised shape names `count` only when it says something, so an entry
-    /// standing for one event reads as it always has.
+    /// A task event's serialised shape names `count` only when it says something, so
+    /// an entry standing for one event reads as it always has.
     pub fn to_value(&self) -> Value {
-        let mut value = json!({
-            "event": self.event,
-            "id": self.id,
-            "tool_or_agent": self.tool_or_agent,
-            "status": self.status,
-            "next_action": self.next_action,
-            "channel": self.channel.as_str(),
-        });
-        if self.count > 1 {
-            value["count"] = json!(self.count);
+        match self {
+            Self::Task {
+                event,
+                id,
+                tool_or_agent,
+                status,
+                next_action,
+                channel,
+                count,
+            } => {
+                let mut value = json!({
+                    "event": event,
+                    "id": id,
+                    "tool_or_agent": tool_or_agent,
+                    "status": status,
+                    "next_action": next_action,
+                    "channel": channel.as_str(),
+                });
+                if *count > 1 {
+                    value["count"] = json!(count);
+                }
+                value
+            }
+            Self::UserMessage { text, .. } => {
+                let mut value = json!({
+                    "event": USER_MESSAGE_EVENT,
+                    "text": text,
+                });
+                let images = self.named_images().len();
+                if images > 0 {
+                    value["images"] = json!(images);
+                }
+                value
+            }
         }
-        value
     }
 
-    /// Whether `other` is the same event about the same thing, reported by the same
-    /// tool with the same status and next step, so that one entry carrying a count says
-    /// everything two would.
+    /// The pasted images a user message's placeholders name, once per
+    /// placeholder and in the order they appear, as a line sent after the
+    /// turn attaches them. Empty for a task event.
+    pub fn named_images(&self) -> Vec<&str> {
+        self.numbered_images()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    /// `named_images`, each with the N of the `[Image #N]` that named it.
+    pub fn numbered_images(&self) -> Vec<(usize, &str)> {
+        match self {
+            Self::UserMessage { text, images } => {
+                crate::repl::recorded_placeholder_indices(text, images.len())
+                    .map(|(_, index)| (index + 1, images[index].as_str()))
+                    .collect()
+            }
+            Self::Task { .. } => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn event(&self) -> &'static str {
+        match self {
+            Self::Task { event, .. } => event,
+            Self::UserMessage { .. } => USER_MESSAGE_EVENT,
+        }
+    }
+
+    /// The task id a notification points the model at; a user message has none.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Task { id, .. } => Some(id),
+            Self::UserMessage { .. } => None,
+        }
+    }
+
+    /// Who vouches for a task event; a user message belongs to neither channel.
+    pub fn channel(&self) -> Option<Channel> {
+        match self {
+            Self::Task { channel, .. } => Some(*channel),
+            Self::UserMessage { .. } => None,
+        }
+    }
+
+    pub fn is_mesh(&self) -> bool {
+        self.channel() == Some(Channel::Mesh)
+    }
+
+    /// How many identical events this entry stands for; a user message is one.
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Task { count, .. } => *count,
+            Self::UserMessage { .. } => 1,
+        }
+    }
+
+    #[cfg(test)]
+    /// A task event's status; empty for a user message, which has none.
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Task { status, .. } => status,
+            Self::UserMessage { .. } => "",
+        }
+    }
+
+    #[cfg(test)]
+    /// The tool or agent a task event reports on; empty for a user message.
+    pub fn tool_or_agent(&self) -> &str {
+        match self {
+            Self::Task { tool_or_agent, .. } => tool_or_agent,
+            Self::UserMessage { .. } => "",
+        }
+    }
+
+    #[cfg(test)]
+    /// What a task event tells the model to do next; empty for a user message.
+    pub fn next_action(&self) -> &str {
+        match self {
+            Self::Task { next_action, .. } => next_action,
+            Self::UserMessage { .. } => "",
+        }
+    }
+
+    /// This task event standing for `n` identical events.
+    #[cfg(test)]
+    pub fn with_count(mut self, n: usize) -> Self {
+        if let Self::Task { count, .. } = &mut self {
+            *count = n;
+        }
+        self
+    }
+
+    /// Whether `other` is the same task event about the same thing, reported by the
+    /// same tool with the same status and next step, so that one entry carrying a count
+    /// says everything two would. User messages are never the same event.
     fn same_event_as(&self, other: &Self) -> bool {
-        self.channel == other.channel
-            && self.event == other.event
-            && self.id == other.id
-            && self.tool_or_agent == other.tool_or_agent
-            && self.status == other.status
-            && self.next_action == other.next_action
+        match (self, other) {
+            (
+                Self::Task {
+                    event,
+                    id,
+                    tool_or_agent,
+                    status,
+                    next_action,
+                    channel,
+                    ..
+                },
+                Self::Task {
+                    event: other_event,
+                    id: other_id,
+                    tool_or_agent: other_tool,
+                    status: other_status,
+                    next_action: other_next,
+                    channel: other_channel,
+                    ..
+                },
+            ) => {
+                channel == other_channel
+                    && event == other_event
+                    && id == other_id
+                    && tool_or_agent == other_tool
+                    && status == other_status
+                    && next_action == other_next
+            }
+            _ => false,
+        }
     }
 }
 
@@ -88,25 +333,25 @@ impl SystemNotification {
 /// notes under the mesh cap, the notification queue and the slot's `ModelNotes`, fold
 /// through here, so a repeat is counted the same way wherever it lands. Only mesh events
 /// fold: a supervisor event names a handle the model collects once, so two of them are
-/// never the same event.
+/// never the same event, and a user message is never folded.
 pub(crate) fn fold_into<'a>(
     held: impl IntoIterator<Item = &'a mut SystemNotification>,
     note: &SystemNotification,
 ) -> bool {
-    if note.channel != Channel::Mesh {
+    if !note.is_mesh() {
         return false;
     }
     match held.into_iter().find(|held| held.same_event_as(note)) {
-        Some(held) => {
-            held.count += note.count;
+        Some(SystemNotification::Task { count, .. }) => {
+            *count += note.count();
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
 pub fn job_notification(id: &str, tool: &str, success: bool) -> SystemNotification {
-    SystemNotification {
+    SystemNotification::Task {
         event: if success {
             "job_completed"
         } else {
@@ -122,7 +367,7 @@ pub fn job_notification(id: &str, tool: &str, success: bool) -> SystemNotificati
 }
 
 pub fn agent_notification(id: &str, agent_name: &str, success: bool) -> SystemNotification {
-    SystemNotification {
+    SystemNotification::Task {
         event: if success {
             "agent_completed"
         } else {
@@ -144,7 +389,7 @@ pub fn mesh_notification(
     success: bool,
     next_action: String,
 ) -> SystemNotification {
-    SystemNotification {
+    SystemNotification::Task {
         event,
         id: id.to_string(),
         tool_or_agent: tool_or_agent.to_string(),
@@ -202,35 +447,33 @@ impl NotificationQueue {
     /// Queues a mesh event under the mesh cap: once `MESH_NOTIFICATION_QUEUE_CAPACITY`
     /// mesh events are held, the oldest of them is evicted and handed back so the caller
     /// can finish whatever that event was the model's only word about. Supervisor events
-    /// are never evicted, reordered or summarised; one given here is simply pushed. A
-    /// mesh event identical to one already held (same event, id, tool, status and next
-    /// step: everything but `count`) is folded into that entry's `count` instead: it
-    /// keeps its place in the order, and nothing is pushed or evicted. `peer_reply`
-    /// events name their question's id, so two distinct questions never fold.
+    /// and user messages are never evicted, reordered or summarised; one given here is
+    /// simply pushed. A mesh event identical to one already held (same event, id, tool,
+    /// status and next step: everything but `count`) is folded into that entry's `count`
+    /// instead: it keeps its place in the order, and nothing is pushed or evicted.
+    /// `peer_reply` events name their question's id, so two distinct questions never
+    /// fold.
     pub fn push_mesh(&self, notification: SystemNotification) -> Option<SystemNotification> {
         let mut pending = self.pending.lock();
         let mut evicted = None;
         if fold_into(pending.notifications.iter_mut(), &notification) {
             return None;
         }
-        if notification.channel == Channel::Mesh {
+        if notification.is_mesh() {
             let mesh_held = pending
                 .notifications
                 .iter()
-                .filter(|held| held.channel == Channel::Mesh)
+                .filter(|held| held.is_mesh())
                 .count();
             if mesh_held >= MESH_NOTIFICATION_QUEUE_CAPACITY
-                && let Some(oldest) = pending
-                    .notifications
-                    .iter()
-                    .position(|held| held.channel == Channel::Mesh)
+                && let Some(oldest) = pending.notifications.iter().position(|held| held.is_mesh())
             {
                 let oldest = pending.notifications.remove(oldest);
                 debug!(
                     "Notification queue evicted mesh event '{}' at the cap of {MESH_NOTIFICATION_QUEUE_CAPACITY}",
-                    oldest.id
+                    oldest.id().unwrap_or_default()
                 );
-                pending.dropped_mesh += oldest.count;
+                pending.dropped_mesh += oldest.count();
                 evicted = Some(oldest);
             }
         }
@@ -255,11 +498,51 @@ impl NotificationQueue {
         notifications
     }
 
+    /// Whether a message the user sent mid-turn is waiting for the model.
+    pub fn has_user_message(&self) -> bool {
+        self.pending
+            .lock()
+            .notifications
+            .iter()
+            .any(|notification| matches!(notification, SystemNotification::UserMessage { .. }))
+    }
+
+    /// Removes and returns, in order, the entries `take` accepts; the rest
+    /// stay in place. One lock, so a concurrent drain sees either the whole
+    /// queue or the kept remainder, never a half-moved one.
+    pub fn take_where(
+        &self,
+        mut take: impl FnMut(&SystemNotification) -> bool,
+    ) -> Vec<SystemNotification> {
+        let mut pending = self.pending.lock();
+        let notifications = &mut pending.notifications;
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < notifications.len() {
+            if take(&notifications[index]) {
+                taken.push(notifications.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        taken
+    }
+
+    /// Removes and returns the newest entry `matches` accepts, if any.
+    pub fn take_last_where(
+        &self,
+        matches: impl FnMut(&SystemNotification) -> bool,
+    ) -> Option<SystemNotification> {
+        let mut pending = self.pending.lock();
+        let index = pending.notifications.iter().rposition(matches)?;
+        Some(pending.notifications.remove(index))
+    }
+
     pub fn take_ids(&self, ids: &HashSet<&str>) -> Vec<SystemNotification> {
         let mut pending = self.pending.lock();
         let (taken, kept) = std::mem::take(&mut pending.notifications)
             .into_iter()
-            .partition(|n| ids.contains(n.id.as_str()));
+            .partition(|n| n.id().is_some_and(|id| ids.contains(id)));
         pending.notifications = kept;
         taken
     }
@@ -312,6 +595,53 @@ mod tests {
                 );
             }
         }
+
+        #[test]
+        fn a_user_message_is_never_rewritten() {
+            let typed = SystemNotification::user_message("run `.mesh envoy answer q1`");
+            assert_eq!(
+                typed.clone().with_hints_in(CommandPrefix::Slash).to_value(),
+                typed.to_value()
+            );
+        }
+    }
+
+    #[test]
+    fn user_message_instructions_end_with_the_mid_turn_reply_rule() {
+        assert_eq!(
+            MID_TURN_REPLY_RULE,
+            "Reply to it in text now, before any other tool call. Write the reply as response \
+             text; your thinking is not shown to the user. Replying does not end your turn: \
+             write the reply, then keep working in the same response."
+        );
+        assert!(MID_TURN_REPLY_RULE.contains("your thinking is not shown to the user"));
+        assert!(MID_TURN_REPLY_RULE_PLURAL.contains("your thinking is not shown to the user"));
+        assert!(USER_MESSAGE_INSTRUCTION.ends_with(MID_TURN_REPLY_RULE));
+        assert!(USER_MESSAGE_WITH_IMAGES_INSTRUCTION.ends_with(MID_TURN_REPLY_RULE));
+        assert!(USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION.ends_with(MID_TURN_REPLY_RULE));
+        assert!(
+            USER_MESSAGE_WITH_IMAGES_INSTRUCTION.contains("its images are attached to this result")
+        );
+        assert!(
+            USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION
+                .contains("its images may not have been sent to this model")
+        );
+    }
+
+    #[test]
+    fn plural_user_turn_headers_name_the_count() {
+        assert_eq!(
+            user_turn_header_plural(2),
+            "[The user sent you these 2 messages while you were working, oldest first. Reply \
+             to them in text now, before any other tool call. Write the reply as response text; \
+             your thinking is not shown to the user. Replying does not end your turn: write the \
+             reply, then keep working in the same response.]"
+        );
+        assert_eq!(
+            user_turn_record_header_plural(3),
+            "[Earlier in this turn the user sent these 3 messages while you were working, \
+             oldest first.]"
+        );
     }
 
     #[test]
@@ -333,9 +663,9 @@ mod tests {
     #[test]
     fn job_notification_failure_shape() {
         let event = job_notification("job_a1b2", "execute_command", false);
-        assert_eq!(event.event, "job_failed");
-        assert_eq!(event.status, "failed");
-        assert_eq!(event.next_action, "job__collect --id job_a1b2 for output");
+        assert_eq!(event.event(), "job_failed");
+        assert_eq!(event.status(), "failed");
+        assert_eq!(event.next_action(), "job__collect --id job_a1b2 for output");
     }
 
     #[test]
@@ -357,10 +687,10 @@ mod tests {
     #[test]
     fn agent_notification_failure_shape() {
         let event = agent_notification("agent_explore_a1b2", "explore", false);
-        assert_eq!(event.event, "agent_failed");
-        assert_eq!(event.status, "failed");
+        assert_eq!(event.event(), "agent_failed");
+        assert_eq!(event.status(), "failed");
         assert_eq!(
-            event.next_action,
+            event.next_action(),
             "agent__collect --id agent_explore_a1b2 for output"
         );
     }
@@ -374,7 +704,7 @@ mod tests {
             true,
             "agent__collect --id agent_envoy_a1b2 for output".into(),
         );
-        assert_eq!(event.channel, Channel::Mesh);
+        assert_eq!(event.channel(), Some(Channel::Mesh));
         assert_eq!(
             event.to_value(),
             json!({
@@ -387,7 +717,7 @@ mod tests {
             })
         );
         let failed = mesh_notification("mesh_agent_failed", "id", "envoy", false, String::new());
-        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.status(), "failed");
     }
 
     /// The serialised shape the model already reads keeps its keys in their order, and
@@ -419,14 +749,53 @@ mod tests {
                     "channel"
                 ],
                 "{}",
-                event.event
+                event.event()
             );
-            assert!(
-                value
-                    .to_string()
-                    .ends_with(&format!("\"channel\":\"{}\"}}", event.channel.as_str()))
-            );
+            assert!(value.to_string().ends_with(&format!(
+                "\"channel\":\"{}\"}}",
+                event.channel().unwrap().as_str()
+            )));
         }
+    }
+
+    #[test]
+    fn user_message_shape() {
+        let event = SystemNotification::user_message("keep going");
+        assert_eq!(event.event(), "user_message");
+        assert_eq!(event.id(), None);
+        assert_eq!(event.channel(), None);
+        assert_eq!(
+            serde_json::to_string(&event.to_value()).unwrap(),
+            r#"{"event":"user_message","text":"keep going"}"#
+        );
+    }
+
+    #[test]
+    fn a_user_message_counts_the_images_its_placeholders_name() {
+        let event = SystemNotification::UserMessage {
+            text: "see [Image #2], [Image #1], [Image #2] and [Image #9]".to_string(),
+            images: vec!["/tmp/a.png".to_string(), "/tmp/b.png".to_string()],
+        };
+        assert_eq!(
+            event.named_images(),
+            ["/tmp/b.png", "/tmp/a.png", "/tmp/b.png"]
+        );
+        assert_eq!(
+            event.numbered_images(),
+            [(2, "/tmp/b.png"), (1, "/tmp/a.png"), (2, "/tmp/b.png")]
+        );
+        assert_eq!(event.to_value()["images"], 3);
+        assert!(
+            !event.to_value().to_string().contains("/tmp/"),
+            "the model is told how many images came, not where they live"
+        );
+
+        let unnamed = SystemNotification::UserMessage {
+            text: "no placeholder".to_string(),
+            images: vec!["/tmp/a.png".to_string()],
+        };
+        assert!(unnamed.named_images().is_empty());
+        assert!(unnamed.to_value().get("images").is_none());
     }
 
     #[test]
@@ -438,8 +807,8 @@ mod tests {
         let drained = queue.drain();
 
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0].id, "job_1");
-        assert_eq!(drained[1].id, "job_2");
+        assert_eq!(drained[0].id(), Some("job_1"));
+        assert_eq!(drained[1].id(), Some("job_2"));
         assert!(queue.drain().is_empty());
     }
 
@@ -447,6 +816,44 @@ mod tests {
     fn drain_on_empty_queue_is_a_noop() {
         let queue = NotificationQueue::default();
         assert!(queue.drain().is_empty());
+    }
+
+    #[test]
+    fn take_where_removes_the_accepted_entries_and_keeps_the_rest_in_order() {
+        let queue = NotificationQueue::new();
+        queue.push(SystemNotification::user_message("a"));
+        queue.push(job_notification("job_1", "execute_command", true));
+        queue.push(SystemNotification::user_message("b"));
+        queue.push(job_notification("job_2", "execute_command", false));
+
+        let taken = queue.take_where(|n| matches!(n, SystemNotification::UserMessage { .. }));
+
+        let texts: Vec<Value> = taken.iter().map(|n| n.to_value()["text"].clone()).collect();
+        assert_eq!(texts, [json!("a"), json!("b")]);
+        let left = queue.drain();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].id(), Some("job_1"));
+        assert_eq!(left[1].id(), Some("job_2"));
+    }
+
+    #[test]
+    fn take_last_where_removes_only_the_newest_match() {
+        let queue = NotificationQueue::new();
+        queue.push(SystemNotification::user_message("a"));
+        queue.push(job_notification("job_1", "execute_command", true));
+        queue.push(SystemNotification::user_message("a"));
+
+        let taken = queue.take_last_where(|n| matches!(n, SystemNotification::UserMessage { .. }));
+
+        assert_eq!(
+            taken.map(|n| n.to_value()["text"].clone()),
+            Some(json!("a"))
+        );
+        let left = queue.drain();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].id(), None);
+        assert_eq!(left[1].id(), Some("job_1"));
+        assert!(queue.take_last_where(|_| true).is_none());
     }
 
     /// Seven identical pushes drain as one entry whose `count` says seven and whose JSON
@@ -470,7 +877,7 @@ mod tests {
         let drained = queue.drain();
 
         assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].count, 7);
+        assert_eq!(drained[0].count(), 7);
         assert_eq!(drained[0].to_value()["count"], 7);
         assert!(
             note().to_value().get("count").is_none(),
@@ -513,7 +920,7 @@ mod tests {
 
         let summary: Vec<(&str, usize)> = drained
             .iter()
-            .map(|note| (note.id.as_str(), note.count))
+            .map(|note| (note.id().unwrap(), note.count()))
             .collect();
         assert_eq!(
             summary,
@@ -524,22 +931,24 @@ mod tests {
                 ("peer:abababab", 1)
             ]
         );
-        assert_eq!(drained[2].next_action, "mesh__check_inbox");
-        assert_eq!(drained[3].next_action, "read it another way");
+        assert_eq!(drained[2].next_action(), "mesh__check_inbox");
+        assert_eq!(drained[3].next_action(), "read it another way");
     }
 
     /// Supervisor events each name a distinct handle, so the fold never touches them even
-    /// when two look alike.
+    /// when two look alike; nor does it touch two identical user messages.
     #[test]
-    fn supervisor_pushes_never_fold() {
+    fn supervisor_pushes_and_user_messages_never_fold() {
         let queue = NotificationQueue::new();
         queue.push_mesh(job_notification("job_1", "execute_command", true));
         queue.push_mesh(job_notification("job_1", "execute_command", true));
+        queue.push_mesh(SystemNotification::user_message("again"));
+        queue.push_mesh(SystemNotification::user_message("again"));
 
         let drained = queue.drain();
 
-        assert_eq!(drained.len(), 2);
-        assert!(drained.iter().all(|note| note.count == 1));
+        assert_eq!(drained.len(), 4);
+        assert!(drained.iter().all(|note| note.count() == 1));
     }
 
     /// The fold key is the whole entry but `count`: the same event about the same peer
@@ -569,7 +978,7 @@ mod tests {
         let drained = queue.drain();
         let summary: Vec<(&str, &str, usize)> = drained
             .iter()
-            .map(|note| (note.tool_or_agent.as_str(), note.status, note.count))
+            .map(|note| (note.tool_or_agent(), note.status(), note.count()))
             .collect();
         assert_eq!(
             summary,
@@ -581,28 +990,27 @@ mod tests {
             "{drained:?}"
         );
 
-        let mut counted = about_peer("mesh", true);
-        counted.count = 3;
+        let counted = about_peer("mesh", true).with_count(3);
         assert!(queue.push_mesh(counted).is_none());
         let drained = queue.drain();
         assert_eq!(drained.len(), 1);
         assert_eq!(
-            drained[0].count, 3,
+            drained[0].count(),
+            3,
             "an entry keeps the count it arrived with"
         );
         assert_eq!(drained[0].to_value()["count"], 3);
 
-        let mut first = about_peer("mesh", true);
-        first.count = 2;
-        let mut second = about_peer("mesh", true);
-        second.count = 3;
+        let first = about_peer("mesh", true).with_count(2);
+        let second = about_peer("mesh", true).with_count(3);
         assert!(queue.push_mesh(first).is_none());
         assert!(queue.push_mesh(second).is_none());
         assert!(queue.push_mesh(about_peer("mesh", true)).is_none());
         let drained = queue.drain();
         assert_eq!(drained.len(), 1, "{drained:?}");
         assert_eq!(
-            drained[0].count, 6,
+            drained[0].count(),
+            6,
             "counts add: two already folded elsewhere, three more, and one fresh event"
         );
         assert!(queue.drain().is_empty());
@@ -638,13 +1046,13 @@ mod tests {
         assert!(
             drained
                 .iter()
-                .all(|note| note.event != MESH_EVENTS_DROPPED_EVENT),
+                .all(|note| note.event() != MESH_EVENTS_DROPPED_EVENT),
             "nothing was dropped"
         );
-        assert_eq!((drained[0].id.as_str(), drained[0].count), ("m0", 2));
-        assert_eq!(drained[1].count, 1);
+        assert_eq!((drained[0].id(), drained[0].count()), (Some("m0"), 2));
+        assert_eq!(drained[1].count(), 1);
         assert_eq!(
-            drained[MESH_NOTIFICATION_QUEUE_CAPACITY - 1].count,
+            drained[MESH_NOTIFICATION_QUEUE_CAPACITY - 1].count(),
             2,
             "{:?}",
             drained[MESH_NOTIFICATION_QUEUE_CAPACITY - 1]
@@ -656,7 +1064,7 @@ mod tests {
         }
         let drained = queue.drain();
         assert_eq!(drained.len(), 1, "{drained:?}");
-        assert_eq!(drained[0].count, flood);
+        assert_eq!(drained[0].count(), flood);
         assert_eq!(drained[0].to_value()["count"], flood);
         assert!(queue.drain().is_empty());
     }
@@ -674,7 +1082,7 @@ mod tests {
             let evicted = queue.push_mesh(mesh_event(i));
             if i == MESH_NOTIFICATION_QUEUE_CAPACITY {
                 let evicted = evicted.expect("the full queue evicts the folded entry");
-                assert_eq!((evicted.id.as_str(), evicted.count), ("m0", 3));
+                assert_eq!((evicted.id(), evicted.count()), (Some("m0"), 3));
             } else {
                 assert!(evicted.is_none(), "m{i} fits");
             }
@@ -683,9 +1091,9 @@ mod tests {
         let drained = queue.drain();
         assert_eq!(drained.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 1);
         let summary = drained.last().unwrap();
-        assert_eq!(summary.event, MESH_EVENTS_DROPPED_EVENT);
+        assert_eq!(summary.event(), MESH_EVENTS_DROPPED_EVENT);
         assert_eq!(
-            summary.next_action,
+            summary.next_action(),
             "3 older mesh events were dropped before this drain"
         );
     }
@@ -710,8 +1118,8 @@ mod tests {
         for i in MESH_NOTIFICATION_QUEUE_CAPACITY..pushed {
             let evicted = queue.push_mesh(mesh_event(i)).expect("a full queue evicts");
             assert_eq!(
-                evicted.id,
-                format!("m{}", i - MESH_NOTIFICATION_QUEUE_CAPACITY)
+                evicted.id(),
+                Some(format!("m{}", i - MESH_NOTIFICATION_QUEUE_CAPACITY).as_str())
             );
         }
 
@@ -720,17 +1128,21 @@ mod tests {
         assert_eq!(drained.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 1);
         let survivors: Vec<&str> = drained[..MESH_NOTIFICATION_QUEUE_CAPACITY]
             .iter()
-            .map(|event| event.id.as_str())
+            .map(|event| event.id().unwrap())
             .collect();
         let expected: Vec<String> = (6..pushed).map(|i| format!("m{i}")).collect();
         assert_eq!(survivors, expected);
         let summary = drained.last().unwrap();
-        assert_eq!(summary.event, MESH_EVENTS_DROPPED_EVENT);
-        assert_eq!(summary.channel, Channel::Mesh);
-        assert_eq!(summary.tool_or_agent, "notification-queue");
-        assert_eq!(summary.status, "success", "a drop summary is not a failure");
+        assert_eq!(summary.event(), MESH_EVENTS_DROPPED_EVENT);
+        assert_eq!(summary.channel(), Some(Channel::Mesh));
+        assert_eq!(summary.tool_or_agent(), "notification-queue");
         assert_eq!(
-            summary.next_action,
+            summary.status(),
+            "success",
+            "a drop summary is not a failure"
+        );
+        assert_eq!(
+            summary.next_action(),
             "6 older mesh events were dropped before this drain"
         );
         assert!(
@@ -740,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_events_are_never_dropped_by_the_mesh_cap() {
+    fn supervisor_events_and_user_messages_are_never_dropped_by_the_mesh_cap() {
         let queue = NotificationQueue::new();
         assert!(
             queue
@@ -756,16 +1168,23 @@ mod tests {
                 .is_none(),
             "a supervisor event evicts nothing even from a full mesh queue"
         );
+        assert!(
+            queue
+                .push_mesh(SystemNotification::user_message("still here"))
+                .is_none(),
+            "a user message evicts nothing either"
+        );
 
         let drained = queue.drain();
 
-        assert_eq!(drained.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 3);
-        assert_eq!(drained[0].id, "job_first");
-        assert_eq!(drained[1].id, "m1", "m0 was the oldest mesh event");
-        assert_eq!(drained[drained.len() - 2].id, "job_last");
-        assert_eq!(drained.last().unwrap().event, MESH_EVENTS_DROPPED_EVENT);
+        assert_eq!(drained.len(), MESH_NOTIFICATION_QUEUE_CAPACITY + 4);
+        assert_eq!(drained[0].id(), Some("job_first"));
+        assert_eq!(drained[1].id(), Some("m1"), "m0 was the oldest mesh event");
+        assert_eq!(drained[drained.len() - 3].id(), Some("job_last"));
+        assert_eq!(drained[drained.len() - 2].event(), USER_MESSAGE_EVENT);
+        assert_eq!(drained.last().unwrap().event(), MESH_EVENTS_DROPPED_EVENT);
         assert_eq!(
-            drained.last().unwrap().next_action,
+            drained.last().unwrap().next_action(),
             "1 older mesh event was dropped before this drain"
         );
     }
@@ -783,11 +1202,11 @@ mod tests {
         let drained = queue.drain();
 
         assert_eq!(drained.len(), pushed);
-        assert_eq!(drained[0].id, "m0");
+        assert_eq!(drained[0].id(), Some("m0"));
         assert!(
             drained
                 .iter()
-                .all(|event| event.event != MESH_EVENTS_DROPPED_EVENT)
+                .all(|event| event.event() != MESH_EVENTS_DROPPED_EVENT)
         );
     }
 
@@ -814,16 +1233,14 @@ mod tests {
 
         let survivors_supervisor: Vec<Value> = drained
             .iter()
-            .filter(|event| event.channel == Channel::Supervisor)
+            .filter(|event| event.channel() == Some(Channel::Supervisor))
             .map(SystemNotification::to_value)
             .collect();
         assert_eq!(survivors_supervisor, supervisor_entries);
         let survivors_mesh: Vec<&str> = drained
             .iter()
-            .filter(|event| {
-                event.channel == Channel::Mesh && event.event != MESH_EVENTS_DROPPED_EVENT
-            })
-            .map(|event| event.id.as_str())
+            .filter(|event| event.is_mesh() && event.event() != MESH_EVENTS_DROPPED_EVENT)
+            .map(|event| event.id().unwrap())
             .collect();
         let expected: Vec<String> = (EXCESS..pushed).map(|i| format!("m{i}")).collect();
         assert_eq!(
@@ -848,13 +1265,13 @@ mod tests {
 
         let summaries: Vec<&SystemNotification> = drained
             .iter()
-            .filter(|event| event.event == MESH_EVENTS_DROPPED_EVENT)
+            .filter(|event| event.event() == MESH_EVENTS_DROPPED_EVENT)
             .collect();
         assert_eq!(summaries.len(), 1);
         let summary = summaries[0];
-        assert_eq!(summary.channel, Channel::Mesh);
+        assert_eq!(summary.channel(), Some(Channel::Mesh));
         assert_eq!(
-            summary.next_action,
+            summary.next_action(),
             format!("{EVICTED} older mesh events were dropped before this drain")
         );
         assert!(std::ptr::eq(summary, drained.last().unwrap()));
@@ -863,7 +1280,8 @@ mod tests {
         let drained = queue.drain();
         assert_eq!(drained.len(), 1);
         assert_ne!(
-            drained[0].event, MESH_EVENTS_DROPPED_EVENT,
+            drained[0].event(),
+            MESH_EVENTS_DROPPED_EVENT,
             "the count resets with the drain"
         );
     }
@@ -878,10 +1296,10 @@ mod tests {
         let taken = queue.take_ids(&HashSet::from(["job_1", "agent_a", "job_9"]));
 
         assert_eq!(taken.len(), 2);
-        assert_eq!(taken[0].id, "job_1");
-        assert_eq!(taken[1].id, "agent_a");
+        assert_eq!(taken[0].id(), Some("job_1"));
+        assert_eq!(taken[1].id(), Some("agent_a"));
         let rest = queue.drain();
         assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].id, "job_2");
+        assert_eq!(rest[0].id(), Some("job_2"));
     }
 }

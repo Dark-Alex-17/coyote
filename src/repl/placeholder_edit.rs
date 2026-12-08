@@ -71,7 +71,7 @@ impl PlaceholderDelete {
 
 /// The `[Image #N]` placeholders whose number names one of the `pasted`
 /// images, each with the index of its image.
-pub(super) fn recorded_placeholder_indices(
+pub(crate) fn recorded_placeholder_indices(
     line: &str,
     pasted: usize,
 ) -> impl Iterator<Item = (Range<usize>, usize)> + '_ {
@@ -94,7 +94,25 @@ pub(super) fn recorded_placeholders(
     recorded_placeholder_indices(line, pasted).map(|(span, _)| span)
 }
 
-pub(super) fn placeholder_ending_at(
+/// `line` without the placeholders naming its `pasted` images, each taking
+/// one space before it along (or after it, when nothing is kept before it),
+/// for a composer that cannot hold the images.
+pub(crate) fn strip_recorded_placeholders(line: &str, pasted: usize) -> String {
+    let mut stripped = String::with_capacity(line.len());
+    let mut copied = 0;
+    for span in recorded_placeholders(line, pasted) {
+        let kept = &line[copied..span.start];
+        stripped.push_str(kept.strip_suffix(' ').unwrap_or(kept));
+        copied = span.end;
+        if stripped.is_empty() && line[copied..].starts_with(' ') {
+            copied += 1;
+        }
+    }
+    stripped.push_str(&line[copied..]);
+    stripped
+}
+
+pub(crate) fn placeholder_ending_at(
     line: &str,
     cursor: usize,
     pasted: usize,
@@ -102,7 +120,7 @@ pub(super) fn placeholder_ending_at(
     recorded_placeholders(line, pasted).find(|span| span.end == cursor)
 }
 
-pub(super) fn placeholder_starting_at(
+pub(crate) fn placeholder_starting_at(
     line: &str,
     cursor: usize,
     pasted: usize,
@@ -475,5 +493,20 @@ mod tests {
         mode.parse_event(key(KeyCode::Delete));
 
         assert_eq!(mode.edit_mode(), PromptEditMode::Vi(PromptViMode::Normal));
+    }
+
+    #[test]
+    fn stripping_placeholders_keeps_text_and_placeholders_naming_no_image() {
+        assert_eq!(
+            strip_recorded_placeholders("compare [Image #1] with [Image #2]", 2),
+            "compare with"
+        );
+        assert_eq!(strip_recorded_placeholders(LINE, 1), "see and [Image #7]");
+        assert_eq!(strip_recorded_placeholders("[Image #1] here", 1), "here");
+        assert_eq!(
+            strip_recorded_placeholders("[Image #1] [Image #2] here", 2),
+            "here"
+        );
+        assert_eq!(strip_recorded_placeholders(LINE, 0), LINE);
     }
 }
