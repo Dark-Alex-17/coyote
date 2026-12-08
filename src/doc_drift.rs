@@ -10049,7 +10049,7 @@ mod mesh_docs {
             (
                 "send_request",
                 "the_messages_the_pages_quote_keep_their_wording",
-                "\"{}{} {REQUEST_UNREACHABLE_TAIL}\", unreachable_head(destination), left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now())",
+                "\"{}{} {REQUEST_UNREACHABLE_TAIL}\", unreachable_head(destination), left_mesh_hint(runtime.peer_row(destination).as_ref(), SystemTime::now())",
             ),
             (
                 "list_remote",

@@ -26,7 +26,7 @@ use crate::mesh::message::{
     PEER_WIRE_VERSION, PartLimits, PeerKind, PeerVia, RawPart, Route, SendError, SendOutcome,
     is_wire_id, left_mesh_hint_when, own_session_refusal, propagation_remedy, unreachable_cause,
 };
-use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot};
+use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot, TrustedContact};
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::pending::{
@@ -654,39 +654,51 @@ impl MeshSlot {
     /// settles, and closed again unless the peer left the request pending: a grant or
     /// refusal on the wire is the whole answer, and a failed send asked nothing. The
     /// paths stay with the caller; the pending record keeps only the first words of
-    /// what was asked. `route` is the one the caller already resolved for the peer, if
-    /// any, so the destination is not resolved (and asked for) a second time. Its
-    /// first-contact flag is kept as the caller set it: only a command that asked for
-    /// the peer marks a first contact, so an ask made here does not.
+    /// what was asked. `judged` is a caller's own pass through the contact gate with the
+    /// route it resolved for the peer, so the trust list is not consulted and the
+    /// destination not resolved (and asked for) a second time. The route's first-contact
+    /// flag is kept as the caller set it: only a command that asked for the peer marks a
+    /// first contact, so an ask made here does not. A judgement for another destination,
+    /// or for this session's own, covers nothing: its route is dropped and the request
+    /// goes through the gate as without one.
     pub(crate) async fn request_access(
         &self,
         peer_destination: &str,
         paths: &[String],
         reason: &str,
-        route: Option<Route>,
+        judged: Option<(TrustedContact, Route)>,
     ) -> Result<AccessRequestOutcome, AccessError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let request = validate_access(&id, paths.to_vec(), reason).map_err(AccessError::Invalid)?;
         let Some(runtime) = self.get() else {
             return Err(AccessError::NotRunning);
         };
-        let (destination, peer, _) = runtime
-            .contact(peer_destination, AskPolicy::ModelCalled)
-            .await
-            .map_err(|refused| match refused {
-                ContactRefusal::NotTrusted => AccessError::Untrusted,
-                ContactRefusal::Unheard { destination, miss } => {
-                    AccessError::Unheard { destination, miss }
-                }
-                ContactRefusal::OwnSession { own } => AccessError::OwnSession { own },
-            })?;
-        let route = match route {
-            Some(route) => route,
-            None => runtime.resolve_route(&destination).await.ok_or_else(|| {
-                AccessError::UnknownDestination {
-                    recently_seen: !peer.is_stale(SystemTime::now()),
-                }
-            })?,
+        let (destination, peer, route) = match judged {
+            Some((trusted, route))
+                if same_hash(trusted.destination(), peer_destination)
+                    && !runtime.is_own_destination(peer_destination) =>
+            {
+                let (destination, peer) = trusted.into_parts();
+                (destination, peer, route)
+            }
+            _ => {
+                let (destination, peer, _) = runtime
+                    .contact(peer_destination, AskPolicy::ModelCalled)
+                    .await
+                    .map_err(|refused| match refused {
+                        ContactRefusal::NotTrusted => AccessError::Untrusted,
+                        ContactRefusal::Unheard { destination, miss } => {
+                            AccessError::Unheard { destination, miss }
+                        }
+                        ContactRefusal::OwnSession { own } => AccessError::OwnSession { own },
+                    })?;
+                let route = runtime.resolve_route(&destination).await.ok_or_else(|| {
+                    AccessError::UnknownDestination {
+                        recently_seen: !peer.is_stale(SystemTime::now()),
+                    }
+                })?;
+                (destination, peer, route)
+            }
         };
         let now = SystemTime::now();
         self.correlations()
@@ -7077,6 +7089,79 @@ mod tests {
 
         assert!(responder.asked().is_empty());
         assert!(slot.correlations().list().is_empty());
+        installed.stop().await;
+        stub.stop().await;
+    }
+
+    /// A caller's judgement covers only the destination it was made for: handed with a
+    /// request to another destination, the trust gate runs as without one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_judged_contact_covers_only_the_destination_it_was_judged_for() {
+        let stub = PeerStub::listen("access-judged-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let responder = ScriptedAccess::answering(AccessOutcome::Pending);
+        stub.serve(ACCESS_PATH, Arc::clone(&responder) as Arc<dyn Handler>);
+        let installed = Installed::beside("access-judged", &stub).await;
+        let runtime = &installed.runtime;
+        let to = stub.destination_hex();
+        let trusted = runtime
+            .trusted_contact(&to, &runtime.listed_peer(&to).unwrap())
+            .unwrap();
+        let route = runtime.resolve_route(&to).await.unwrap();
+        let stranger = hex_lower(&[0x5a; 16]);
+
+        let refused = installed
+            .slot
+            .request_access(
+                &stranger,
+                &strings(&["src/x.rs"]),
+                "",
+                Some((trusted, route)),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused, AccessError::Untrusted);
+        assert!(responder.asked().is_empty());
+        assert!(installed.slot.correlations().list().is_empty());
+        installed.stop().await;
+        stub.stop().await;
+    }
+
+    /// A judgement handed with a request to this session's own hash covers nothing,
+    /// even one the trust list allowed there: the request is refused as your own session.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_judged_contact_does_not_carry_a_request_to_this_sessions_own_hash() {
+        let stub = PeerStub::listen("access-judged-own-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let responder = ScriptedAccess::answering(AccessOutcome::Pending);
+        stub.serve(ACCESS_PATH, Arc::clone(&responder) as Arc<dyn Handler>);
+        let installed = Installed::beside("access-judged-own", &stub).await;
+        let runtime = &installed.runtime;
+        let to = stub.destination_hex();
+        let row = runtime.listed_peer(&to).unwrap();
+        runtime
+            .trust()
+            .trust_identity(
+                installed.slot.as_ref(),
+                &row.identity_hash,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        let own = runtime.current_destination_hash();
+        let trusted = runtime.trusted_contact(&own, &row).unwrap();
+        let route = runtime.resolve_route(&to).await.unwrap();
+
+        let refused = installed
+            .slot
+            .request_access(&own, &strings(&["src/x.rs"]), "", Some((trusted, route)))
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused, AccessError::OwnSession { own });
+        assert!(responder.asked().is_empty());
+        assert!(installed.slot.correlations().list().is_empty());
         installed.stop().await;
         stub.stop().await;
     }

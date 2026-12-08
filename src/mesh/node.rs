@@ -35,11 +35,11 @@ use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::instances::{self, InstanceRow, InstanceSession};
 use crate::mesh::knock::{
-    ChannelKnockSink, KNOCK_LINK_TIMEOUT, KNOCK_QUEUE_CAPACITY, KNOCK_REQUEST_TIMEOUT, KnockError,
-    KnockFallback, KnockGate, KnockIntro, KnockOutcome, KnockRouting, KnockSurface, KnockVia,
-    drain_knocks, knock_message,
+    ChannelKnockSink, DroppedKnocks, KNOCK_LINK_TIMEOUT, KNOCK_QUEUE_CAPACITY,
+    KNOCK_REQUEST_TIMEOUT, KnockError, KnockFallback, KnockGate, KnockIntro, KnockOutcome,
+    KnockRouting, KnockSurface, KnockVia, drain_knocks, knock_message,
 };
-use crate::mesh::knocks::KnockCache;
+use crate::mesh::knocks::{KnockCache, KnockRecord};
 use crate::mesh::lan_count::{
     LanReading, LanReadings, QuickRead, ReadEffort, RnsdLanReader, RnsdLocator, RnsdReading,
     lan_readings,
@@ -799,7 +799,10 @@ pub(crate) fn peer_session_name<'a>(
 }
 
 /// Who typed the destination a contact is for, which decides whether one the peer table
-/// lacks is asked of the network.
+/// lacks is asked of the network. The two differ on purpose: a destination whose trust
+/// record is bound to a blocked identity is asked for when the user types it, so the
+/// refusal can name the identity that answers, and never for a model, since no grant
+/// could cover it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AskPolicy {
     /// A model's tool call: the network is asked only when
@@ -848,6 +851,33 @@ pub(crate) enum ContactRefusal {
     },
     /// The destination is this session's own, `own`.
     OwnSession { own: String },
+}
+
+/// Why `MeshRuntime::contact_row` hands no row on.
+#[derive(Debug, Clone)]
+pub(crate) enum RowRefusal {
+    /// The destination is this session's own, `own`.
+    OwnSession { own: String },
+    /// The peer table lacks the destination and the policy does not ask for it.
+    Unasked(AskRefusal),
+}
+
+/// A destination `MeshRuntime::trusted_contact` allowed, with the row it was allowed on.
+/// Only that gate makes one, so a request carrying it has been judged.
+#[derive(Debug)]
+pub(crate) struct TrustedContact {
+    destination: String,
+    peer: PeerRecord,
+}
+
+impl TrustedContact {
+    pub(crate) fn destination(&self) -> &str {
+        &self.destination
+    }
+
+    pub(super) fn into_parts(self) -> (String, PeerRecord) {
+        (self.destination, self.peer)
+    }
 }
 
 /// One in-process Reticulum node: a transport over the configured interfaces, one destination
@@ -1409,35 +1439,71 @@ impl MeshRuntime {
     /// trust list allows there. Every miss but this session's own and an unanswered ask
     /// is the same `NotTrusted`. Returns the canonical hash with the row, and whether
     /// this call sent the path request that filed it, so the link that follows is a
-    /// first contact.
+    /// first contact. `contact_row`, `peer_asking_if_unheard` and `trusted_contact` are
+    /// its parts, for a caller that has to speak between them.
     pub(crate) async fn contact(
         &self,
         destination: &str,
         policy: AskPolicy,
     ) -> Result<(String, PeerRecord, bool), ContactRefusal> {
         let destination = canonical_hash(destination).ok_or(ContactRefusal::NotTrusted)?;
-        if self.is_own_destination(&destination) {
-            return Err(ContactRefusal::OwnSession { own: destination });
-        }
-        let (record, first_contact) = match self.listed_peer(&destination) {
-            Some(record) => (record, false),
-            None if policy.ask_refusal(&self.trust(), &destination).is_none() => {
-                match self.peer_asking_if_unheard(&destination).await {
-                    Ok(found) => found,
-                    Err(miss) => return Err(ContactRefusal::Unheard { destination, miss }),
-                }
-            }
-            None => return Err(ContactRefusal::NotTrusted),
+        let (record, first_contact) = match self.contact_row(&destination, policy) {
+            Ok(Some(record)) => (record, false),
+            Ok(None) => match self.peer_asking_if_unheard(&destination).await {
+                Ok(found) => found,
+                Err(miss) => return Err(ContactRefusal::Unheard { destination, miss }),
+            },
+            Err(RowRefusal::OwnSession { own }) => return Err(ContactRefusal::OwnSession { own }),
+            Err(RowRefusal::Unasked(_)) => return Err(ContactRefusal::NotTrusted),
         };
-        if self
-            .trust()
-            .authorize(&record.identity_hash, &destination)
-            .decision
-            != Decision::Allow
-        {
-            return Err(ContactRefusal::NotTrusted);
-        }
+        let (destination, record) = self
+            .trusted_contact(&destination, &record)
+            .map_err(|_| ContactRefusal::NotTrusted)?
+            .into_parts();
         Ok((destination, record, first_contact))
+    }
+
+    /// The row a contact with `destination` starts from: this session's own hash is
+    /// refused, a listed row is taken, and a destination the table lacks is `Ok(None)`
+    /// when `policy` asks the network for it. `destination` is canonical. The detailed
+    /// refusal is for a person who typed the destination; a model-facing caller goes
+    /// through `contact`, which collapses it into one refusal.
+    pub(crate) fn contact_row(
+        &self,
+        destination: &str,
+        policy: AskPolicy,
+    ) -> Result<Option<PeerRecord>, RowRefusal> {
+        if self.is_own_destination(destination) {
+            return Err(RowRefusal::OwnSession {
+                own: destination.to_string(),
+            });
+        }
+        if let Some(record) = self.listed_peer(destination) {
+            return Ok(Some(record));
+        }
+        match policy.ask_refusal(&self.trust(), destination) {
+            Some(refusal) => Err(RowRefusal::Unasked(refusal)),
+            None => Ok(None),
+        }
+    }
+
+    /// `contact`'s trust gate: the trust list's one verdict on `peer`'s identity at
+    /// `destination`, which must allow it. The verdict is for a person who typed the
+    /// destination; a model-facing caller goes through `contact`, which collapses it into
+    /// one refusal.
+    pub(crate) fn trusted_contact(
+        &self,
+        destination: &str,
+        peer: &PeerRecord,
+    ) -> Result<TrustedContact, Verdict> {
+        let verdict = self.trust().authorize(&peer.identity_hash, destination);
+        if verdict.decision != Decision::Allow {
+            return Err(verdict);
+        }
+        Ok(TrustedContact {
+            destination: destination.to_string(),
+            peer: peer.clone(),
+        })
     }
 
     /// The sessions of yours running on this cache dir, this one included, by the
@@ -2482,8 +2548,24 @@ impl MeshRuntime {
         &self.hooks
     }
 
+    /// The shared peer table itself. Outside the mesh a row is read through
+    /// `listed_peer`, `peer_row` or `contact_row`, each saying which view it takes.
+    #[cfg(not(test))]
+    pub(super) fn peers(&self) -> Arc<PeerTable> {
+        self.peers.clone()
+    }
+
+    /// `peers` for the tests outside the mesh, which seed and read the table directly.
+    #[cfg(test)]
     pub(crate) fn peers(&self) -> Arc<PeerTable> {
         self.peers.clone()
+    }
+
+    /// The shared table's row for `destination` as heard, this session's own included
+    /// when a sibling session filed it, for describing what was heard; a contact starts
+    /// from `contact_row` instead.
+    pub(crate) fn peer_row(&self, destination: &str) -> Option<PeerRecord> {
+        self.peers.get(destination)
     }
 
     /// The LXMF propagation nodes heard so far, as `fetch_propagated` chooses among them.
@@ -2556,6 +2638,9 @@ impl MeshRuntime {
         });
     }
 
+    /// Open to the rest of the crate because more than the mesh reads the list: the
+    /// `.mesh access` verbs edit it, the views and completion render it, and the envoy
+    /// asks it whether it knows an identity. A contact is judged by `trusted_contact`.
     pub(crate) fn trust(&self) -> Arc<TrustStore> {
         self.trust.clone()
     }
@@ -2568,8 +2653,42 @@ impl MeshRuntime {
     }
 
     /// Where every knock lands, from a link or from a propagation node.
+    #[cfg(not(test))]
+    pub(super) fn knock_gate(&self) -> Arc<KnockGate> {
+        self.knock_gate.clone()
+    }
+
+    /// `knock_gate` for the tests outside the mesh, which plant knocks and read the gate.
+    #[cfg(test)]
     pub(crate) fn knock_gate(&self) -> Arc<KnockGate> {
         self.knock_gate.clone()
+    }
+
+    /// The cached knocks not yet expired at `now`, newest first.
+    pub(crate) fn pending_knocks(&self, now: SystemTime) -> anyhow::Result<Vec<KnockRecord>> {
+        self.knock_gate.cache().list(now)
+    }
+
+    /// Drops what the knock gate holds of `identity`; see `KnockGate::forget_identity`.
+    pub(crate) fn forget_knocks_from(&self, identity: &str) -> anyhow::Result<usize> {
+        self.knock_gate.forget_identity(identity)
+    }
+
+    /// The identities whose knocks the rate limit dropped; see `KnockGate::dropped_knocks`.
+    pub(crate) fn dropped_knocks(&self, now: Instant) -> Vec<DroppedKnocks> {
+        self.knock_gate.dropped_knocks(now)
+    }
+
+    /// Lets each instance of `identity` surface its knock again; see
+    /// `KnockGate::reset_surfaced`.
+    pub(crate) fn reset_knocks_surfaced(&self, identity: &str) {
+        self.knock_gate.reset_surfaced(identity);
+    }
+
+    /// Sheds the cached knocks past their retention or caps as of `now`, returning how
+    /// many went.
+    pub(crate) fn prune_knocks(&self, now: SystemTime) -> anyhow::Result<usize> {
+        self.knock_gate.cache().prune(now)
     }
 
     /// Where peer messages fetched from a propagation node land. Held weakly: the slot
@@ -28280,7 +28399,10 @@ mod tests {
                 runtime.list_shares(route, None, None).await.unwrap_err();
             }
             ACCESS_PATH => {
-                slot.request_access(to, &["docs/a.md".to_string()], "", Some(route))
+                let trusted = runtime
+                    .trusted_contact(to, &runtime.listed_peer(to).unwrap())
+                    .unwrap();
+                slot.request_access(to, &["docs/a.md".to_string()], "", Some((trusted, route)))
                     .await
                     .unwrap_err();
             }

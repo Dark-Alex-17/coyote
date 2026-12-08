@@ -57,10 +57,10 @@ use crate::mesh::{
     InterfaceState, InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH,
     MESH_ALREADY_ON, MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT,
     PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord,
-    ReadEffort, SyncError, TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize,
-    decode_hex, destination_address, display_text, hex_lower, human_size, known_host_total,
-    loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail,
-    short, span_text,
+    ReadEffort, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
+    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
+    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
+    rfc3339_utc, session_tail, short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -849,8 +849,8 @@ fn key_change_mark(
 fn knocks(ctx: &RequestContext) -> Result<()> {
     let runtime = live(ctx)?;
     let now = SystemTime::now();
-    let records = runtime.knock_gate().cache().list(now)?;
-    let dropped = runtime.knock_gate().dropped_knocks(Instant::now());
+    let records = runtime.pending_knocks(now)?;
+    let dropped = runtime.dropped_knocks(Instant::now());
     out_path_text(&render_knocks(&runtime.namer(), &records, now, &dropped).render(live_prefix()));
     Ok(())
 }
@@ -1118,7 +1118,6 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
     ];
     let store = runtime.trust();
     let standing = store.identity_standing(identity);
-    let peers = runtime.peers();
     let sessions: Vec<String> = runtime
         .known_sessions()
         .into_iter()
@@ -1132,8 +1131,8 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
     }
     for destination in &sessions {
         let trust = trust_label(store.authorize(identity, destination), standing);
-        let heard = peers
-            .get(destination)
+        let heard = runtime
+            .peer_row(destination)
             .map(|peer| format!("last seen {}", age_text(now, peer.last_seen)))
             .unwrap_or_else(|| "not heard this run".to_string());
         lines.push(
@@ -1167,7 +1166,7 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     let destination = destination_hash(ctx, token)?;
     let now = SystemTime::now();
     let mut peer = runtime.listed_peer(&destination);
-    let knock = match runtime.knock_gate().cache().list(now) {
+    let knock = match runtime.pending_knocks(now) {
         Ok(knocks) => match knocks
             .into_iter()
             .find(|knock| knock.destination_hash == destination)
@@ -1777,8 +1776,7 @@ fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
     let namer = runtime.namer();
     let name_at =
         |destination: &str, identity: &str| namer.who(Some(identity), destination).to_string();
-    let peers = runtime.peers();
-    let left_at = |destination: &str| peers.get(destination).and_then(|peer| peer.left_at);
+    let left_at = |destination: &str| runtime.peer_row(destination).and_then(|peer| peer.left_at);
     let mut asked: Vec<QuestionRow> = ctx
         .app
         .mesh
@@ -3538,14 +3536,28 @@ async fn peer_for_contact(
     let Some(contact) = heard_or_asked(runtime, destination, only, abort_signal).await? else {
         return Ok(None);
     };
-    let trust = runtime.trust();
-    let verdict = trust.authorize(&contact.peer.identity_hash, destination);
-    let standing = trust.identity_standing(&contact.peer.identity_hash);
-    let who = runtime.who_at(destination).to_string();
-    if let Some(refusal) = trust_refusal(&who, verdict, standing, only) {
-        bail!(refusal);
-    }
+    trusted_or_refused(runtime, destination, &contact, |_| only.to_string())?;
     Ok(Some(contact))
+}
+
+/// `contact` judged by the contact gate, or the verb's refusal naming the standing, with
+/// `tail` giving the verb's own rule for the verdict.
+fn trusted_or_refused(
+    runtime: &MeshRuntime,
+    destination: &str,
+    contact: &Contact,
+    tail: impl FnOnce(&Verdict) -> String,
+) -> Result<TrustedContact> {
+    match runtime.trusted_contact(destination, &contact.peer) {
+        Ok(trusted) => Ok(trusted),
+        Err(verdict) => {
+            let who = runtime.who_at(destination).to_string();
+            let standing = runtime
+                .trust()
+                .identity_standing(&contact.peer.identity_hash);
+            bail!(untrusted_line(&who, verdict, standing, &tail(&verdict)))
+        }
+    }
 }
 
 /// A peer's row, and whether this command sent the path request that filed it: the
@@ -3557,18 +3569,36 @@ struct Contact {
 
 /// The peer table's row for `destination`. One the table lacks is asked of the mesh with
 /// one path request, unless the trust list denies the destination, which is refused
-/// unasked with `tail`. `None` when Ctrl-C ended the wait, which has been said.
+/// unasked with `tail`. The ask follows `AskPolicy::HumanTyped`, since a person typed
+/// the destination. `None` when Ctrl-C ended the wait, which has been said.
 async fn heard_or_asked(
     runtime: &MeshRuntime,
     destination: &str,
     tail: &str,
     abort_signal: &AbortSignal,
 ) -> Result<Option<Contact>> {
-    if let Some(peer) = runtime.listed_peer(destination) {
-        return Ok(Some(Contact { peer, asked: false }));
-    }
-    if let Some(refusal) = unheard_denial(runtime, destination, tail) {
-        bail!(refusal);
+    match runtime.contact_row(destination, AskPolicy::HumanTyped) {
+        Ok(Some(peer)) => return Ok(Some(Contact { peer, asked: false })),
+        Ok(None) => {}
+        Err(RowRefusal::OwnSession { .. }) => {
+            if let Some(refusal) = unheard_denial(runtime, destination, tail) {
+                bail!(refusal);
+            }
+        }
+        Err(RowRefusal::Unasked(refusal)) => {
+            let verdict = match refusal {
+                AskRefusal::Denied(verdict) => verdict,
+                // `HumanTyped` never refuses so; the verdict on no identity stands in.
+                AskRefusal::NoGrant => runtime.trust().authorize("", destination),
+            };
+            let who = runtime.who_at(destination).to_string();
+            bail!(untrusted_line(
+                &who,
+                verdict,
+                IdentityStanding::Unknown,
+                tail
+            ));
+        }
     }
     out_text(&format!(
         "{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}",
@@ -3625,8 +3655,7 @@ async fn route_to(
         return Ok(Route::unasked(desc).foreground().first_contact(asked));
     }
     let key_held = runtime
-        .peers()
-        .get(destination)
+        .peer_row(destination)
         .and_then(|peer| peer.verified_destination())
         .is_some();
     if !(gone && key_held) {
@@ -4348,23 +4377,25 @@ async fn request(
     };
     let destination = destination_hash(ctx, &args.destination)?;
     let runtime = live(ctx)?;
-    let blocked_identity = runtime
-        .peers()
-        .get(&destination)
-        .map(|peer| peer.identity_hash)
-        .filter(|identity| {
-            runtime.trust().authorize(identity, &destination).rule == Rule::IdentityBlocked
-        });
-    let Some(Contact { asked, .. }) = peer_for_contact(
+    let Some(contact) = heard_or_asked(
         &runtime,
         &destination,
-        &request_refusal_tail(&destination, blocked_identity.as_deref()),
+        &request_refusal_tail(&destination, None),
         abort_signal,
     )
     .await?
     else {
         return Ok(());
     };
+    // The unblock is named only for a row this command did not have to ask for: one it
+    // asked for may not be the identity the user had in mind.
+    let trusted = trusted_or_refused(&runtime, &destination, &contact, |verdict| {
+        let blocked = !contact.asked && verdict.rule == Rule::IdentityBlocked;
+        request_refusal_tail(
+            &destination,
+            blocked.then_some(contact.peer.identity_hash.as_str()),
+        )
+    })?;
     let reason = args.reason.as_deref().unwrap_or("");
     // The id is only for the check; the send mints its own.
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -4387,8 +4418,8 @@ async fn request(
         ctx,
         abort_signal,
         &runtime,
-        &destination,
-        asked,
+        trusted,
+        contact.asked,
         &valid,
         reason,
     )
@@ -4397,17 +4428,21 @@ async fn request(
 
 pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
 
-/// Links to the peer and sends the access request; prints the outcome. `asked` says the
-/// command just asked the mesh for the unheard peer, which makes the link a first contact.
+/// Links to the peer `trusted` names and sends the access request on that verdict of the
+/// contact gate; prints the outcome. `asked` says the command just asked the mesh for the
+/// unheard peer, which makes the link a first contact.
 async fn send_request(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
     runtime: &MeshRuntime,
-    destination: &str,
+    trusted: TrustedContact,
     asked: bool,
     valid: &ValidAccess,
     reason: &str,
 ) -> Result<()> {
+    // Owned, since `trusted` goes to the task that sends the request.
+    let destination = trusted.destination().to_string();
+    let destination = destination.as_str();
     // The route is handed to `request_access`, so the destination is resolved (and its
     // path asked for) once.
     let route = match route_to(runtime, destination, asked, abort_signal).await {
@@ -4416,7 +4451,7 @@ async fn send_request(
             let text = format!(
                 "{}{} {REQUEST_UNREACHABLE_TAIL}",
                 unreachable_head(destination),
-                left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now())
+                left_mesh_hint(runtime.peer_row(destination).as_ref(), SystemTime::now())
             );
             let who = runtime.who_at(destination).to_string();
             return Err(session_led_or_plain(text, &who, destination));
@@ -4452,7 +4487,10 @@ async fn send_request(
     // sink, so it is given one.
     let mut handle = tokio::spawn(crate::mesh::with_progress(
         Arc::new(out_path_text),
-        async move { mesh.request_access(&to, &paths, &why, Some(route)).await },
+        async move {
+            mesh.request_access(&to, &paths, &why, Some((trusted, route)))
+                .await
+        },
     ));
     let joined = tokio::select! {
         joined = &mut handle => joined,
@@ -5513,7 +5551,7 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         TrustArg::Destination { target, yes } => {
             let destination = destination_hash(ctx, &target)?;
             if let Some(runtime) = mesh.get()
-                && runtime.peers().get(&destination).is_none()
+                && runtime.peer_row(&destination).is_none()
                 && mesh.knock(&destination, now).is_none()
                 && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
                     .await?
@@ -5607,7 +5645,7 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
 /// again. A mesh that is off holds no gate and so nothing to reset.
 fn reset_knock_surfacing(ctx: &RequestContext, identity: &str) {
     if let Some(runtime) = ctx.app.mesh.get() {
-        runtime.knock_gate().reset_surfaced(identity);
+        runtime.reset_knocks_surfaced(identity);
     }
 }
 
@@ -5713,7 +5751,7 @@ fn prune(
             .map(|hash| format!("  {}  {hash}", label_of(hash))),
     );
     out_text(&lines.join("\n"));
-    match live(ctx)?.knock_gate().cache().prune(now) {
+    match live(ctx)?.prune_knocks(now) {
         Ok(0) => {}
         Ok(dropped) => out_text(&format!(
             "Dropped {} that had expired.",
@@ -6040,9 +6078,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let user = namer.user(Some(&identity));
     let preview = store.forget_identity(mesh, &identity, true)?;
     let knocks = runtime
-        .knock_gate()
-        .cache()
-        .list(now)
+        .pending_knocks(now)
         .context("The list of requests to be trusted could not be read")?
         .into_iter()
         .filter(|knock| knock.identity_hash == identity)
@@ -6154,7 +6190,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         }
         Some(_) => {
             let forgotten = store.forget_identity(mesh, &identity, false)?;
-            let knocks = runtime.knock_gate().forget_identity(&identity);
+            let knocks = runtime.forget_knocks_from(&identity);
             let claims = runtime.memory().forget_identity(&identity);
             runtime.forget_card_cadence(&identity);
             let mut lines = vec![format!("{FORGOT_LEAD}{user}{FORGOT_TAIL}")];
@@ -8831,7 +8867,7 @@ fn known_hashes(ctx: &RequestContext, kind: HashKind) -> Vec<String> {
     for peer in runtime.listed_peers() {
         push(Some(&peer.destination_hash), Some(&peer.identity_hash));
     }
-    if let Ok(knocks) = runtime.knock_gate().cache().list(now) {
+    if let Ok(knocks) = runtime.pending_knocks(now) {
         for knock in knocks {
             push(Some(&knock.destination_hash), Some(&knock.identity_hash));
         }
@@ -12951,13 +12987,15 @@ fn trust_refusal(
     standing: IdentityStanding,
     only: &str,
 ) -> Option<String> {
-    if verdict.decision == Decision::Allow {
-        return None;
-    }
-    Some(format!(
+    (verdict.decision != Decision::Allow).then(|| untrusted_line(who, verdict, standing, only))
+}
+
+/// `trust_refusal`'s line, whatever the verdict.
+fn untrusted_line(who: &str, verdict: Verdict, standing: IdentityStanding, only: &str) -> String {
+    format!(
         "{who} is {} in your trust list; `.mesh people list` shows the standing. {only}",
         trust_label(verdict, standing)
-    ))
+    )
 }
 
 fn audience(interface: &MeshInterface) -> &'static str {
@@ -51111,7 +51149,7 @@ mod tests {
 
                             assert_eq!(
                                 trust.authorize_count() - before,
-                                3,
+                                1,
                                 "TrustStore::authorize calls during the request"
                             );
                             fx.stop().await;

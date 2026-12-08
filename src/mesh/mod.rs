@@ -69,8 +69,8 @@ pub(crate) use node::{
     AddressName, AlreadyClosed, AskPolicy, AskRefusal, Background, ContactRefusal, CorrelationOpen,
     DialAdvice, DialFailure, ForegroundLending, HUMAN_DECLINED, InterfaceState, InterfaceStatus,
     LocalEndpoint, MESH_ALREADY_ON, MeshPaths, MeshRuntime, MeshSlot, NameTarget, NodeOptions,
-    POST_STOP_GRACE, SHUTDOWN_GRACE, TrackedOpen, TrackedSend, already_closed, loopback_endpoint,
-    peer_session_name, refusal_reply,
+    POST_STOP_GRACE, RowRefusal, SHUTDOWN_GRACE, TrackedOpen, TrackedSend, TrustedContact,
+    already_closed, loopback_endpoint, peer_session_name, refusal_reply,
 };
 #[cfg(test)]
 pub(crate) use node::{
