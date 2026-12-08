@@ -28,7 +28,7 @@ use crate::mesh::message::{
     BroadcastOutcome, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
     HELD_REPLY_FOR_DEPARTED, OutboundPeer, PEER_CONTENT_MAX_CHARS, PEER_ID_MAX_CHARS, Part,
     PartLimits, PeerKind, PeerMessage, PeerVia, RawPart, RecipientOutcome, Route, SendError,
-    SendOutcome, held_sentence, is_wire_id, left_mesh_hint, unreachable_head,
+    SendOutcome, held_sentence, is_wire_id, left_mesh_hint, own_session_refusal, unreachable_head,
 };
 use crate::mesh::notify::NoticeText;
 use crate::mesh::pending::{
@@ -1164,6 +1164,7 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
         return Ok(());
     }
     let destination = destination_hash(ctx, token)?;
+    refuse_own_session(&runtime, &destination)?;
     let now = SystemTime::now();
     let mut peer = runtime.listed_peer(&destination);
     let knock = match runtime.pending_knocks(now) {
@@ -3570,7 +3571,8 @@ struct Contact {
 /// The peer table's row for `destination`. One the table lacks is asked of the mesh with
 /// one path request, unless the trust list denies the destination, which is refused
 /// unasked with `tail`. The ask follows `AskPolicy::HumanTyped`, since a person typed
-/// the destination. `None` when Ctrl-C ended the wait, which has been said.
+/// the destination. This session's own hash is refused before anything is asked. `None`
+/// when Ctrl-C ended the wait, which has been said.
 async fn heard_or_asked(
     runtime: &MeshRuntime,
     destination: &str,
@@ -3580,11 +3582,7 @@ async fn heard_or_asked(
     match runtime.contact_row(destination, AskPolicy::HumanTyped) {
         Ok(Some(peer)) => return Ok(Some(Contact { peer, asked: false })),
         Ok(None) => {}
-        Err(RowRefusal::OwnSession { .. }) => {
-            if let Some(refusal) = unheard_denial(runtime, destination, tail) {
-                bail!(refusal);
-            }
-        }
+        Err(RowRefusal::OwnSession { own }) => bail!(own_session_refusal(&own)),
         Err(RowRefusal::Unasked(refusal)) => {
             let verdict = match refusal {
                 AskRefusal::Denied(verdict) => verdict,
@@ -4077,16 +4075,13 @@ fn attaching_notice(attachment: &Attachment, destination: &str) -> String {
     }
 }
 
-/// The trust list's denial of a destination the peer table does not hold, when there is
-/// one; such a destination is not asked of the mesh.
-fn unheard_denial(runtime: &MeshRuntime, destination: &str, tail: &str) -> Option<String> {
-    let Some(AskRefusal::Denied(verdict)) =
-        AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), destination)
-    else {
-        return None;
-    };
-    let who = runtime.who_at(destination).to_string();
-    trust_refusal(&who, verdict, IdentityStanding::Unknown, tail)
+/// Refuses `destination` when it is this session's own hash, which a verb that answers
+/// from a cached row or knock would otherwise take on.
+fn refuse_own_session(runtime: &MeshRuntime, destination: &str) -> Result<()> {
+    if runtime.is_own_destination(destination) {
+        bail!(own_session_refusal(destination));
+    }
+    Ok(())
 }
 
 async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
@@ -5550,14 +5545,16 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     match arg {
         TrustArg::Destination { target, yes } => {
             let destination = destination_hash(ctx, &target)?;
-            if let Some(runtime) = mesh.get()
-                && runtime.peer_row(&destination).is_none()
-                && mesh.knock(&destination, now).is_none()
-                && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
-                    .await?
-                    .is_none()
-            {
-                return Ok(());
+            if let Some(runtime) = mesh.get() {
+                refuse_own_session(&runtime, &destination)?;
+                if runtime.peer_row(&destination).is_none()
+                    && mesh.knock(&destination, now).is_none()
+                    && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
+                        .await?
+                        .is_none()
+                {
+                    return Ok(());
+                }
             }
             let refused = store.records().iter().any(|record| {
                 record.tier == Tier::Destination && record.hash == destination && record.denied
@@ -41941,11 +41938,12 @@ mod tests {
                 }
 
                 /// Each verb that names one session, typed with this session's own hash
-                /// (in either case, or by the session's name), asks the mesh for its
-                /// announce as for any unheard destination, and Ctrl-C ends the wait.
+                /// (in either case, or by the session's name), is refused at once: nothing
+                /// is asked of the mesh, printed, prompted or written, so the Ctrl-C
+                /// pressed later finds no wait to end.
                 #[test]
                 #[serial]
-                fn a_verb_typed_with_this_sessions_own_hash_waits_for_its_announce() {
+                fn a_verb_typed_with_this_sessions_own_hash_is_refused_at_once() {
                     let _guard = TestConfigDirGuard::new("repl-mesh-own-hash");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
@@ -41978,23 +41976,14 @@ mod tests {
                             let asked = Instant::now();
                             let outcome = Box::pin(run_repl_command(&mut ctx, signal, &line)).await;
                             let waited = asked.elapsed();
-                            assert!(outcome.is_ok(), "{line}: {outcome:?}");
-                            assert!(waited >= press_after, "{line}: {waited:?}");
+                            assert_eq!(
+                                outcome.unwrap_err().to_string(),
+                                own_session_refusal(&own),
+                                "{line}"
+                            );
+                            assert!(waited < press_after, "{line}: {waited:?}");
                             let out = stdout_lines()[before..].join("\n");
-                            assert!(
-                                out.contains(&format!(
-                                    "Asking the mesh for {}'s announce; Ctrl-C cancels...",
-                                    short(&own)
-                                )),
-                                "{line}: {out}"
-                            );
-                            assert!(
-                                out.contains(&format!(
-                                    "Stopped waiting for {}'s announce; nothing changed. Run the command again to ask once more.",
-                                    short(&own)
-                                )),
-                                "{line}: {out}"
-                            );
+                            assert!(out.is_empty(), "{line}: {out}");
                         }
                         assert!(records_of_others(&started.runtime).is_empty());
                         assert_eq!(prompt_script::prompts_asked(), 0);
@@ -42005,13 +41994,12 @@ mod tests {
                 }
 
                 /// A sibling session sharing the home files this session's own row, and a
-                /// knock under the own hash can sit in the cache: `.mesh people info`
-                /// answers from that knock and `.mesh access trust session` from the row,
-                /// neither asking the mesh, while `.mesh messaging send` asks and then
-                /// reaches its prompt.
+                /// knock under the own hash can sit in the cache; neither takes a verb
+                /// typed with the own hash on: `.mesh people info`, `.mesh access trust
+                /// session` and `.mesh messaging send` are refused before any prompt.
                 #[test]
                 #[serial]
-                fn a_filed_own_row_or_knock_takes_a_verb_typed_with_the_own_hash_on() {
+                fn a_filed_own_row_or_knock_does_not_take_a_verb_typed_with_the_own_hash_on() {
                     use crate::mesh::knocks::KNOCK_RECORD_VERSION;
                     use crate::mesh::rfc3339_utc;
 
@@ -42024,10 +42012,6 @@ mod tests {
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let runtime = started.runtime.clone();
                         let own = runtime.current_destination_hash();
-                        let waiting = format!(
-                            "Asking the mesh for {}'s announce; Ctrl-C cancels...",
-                            short(&own)
-                        );
                         let sighting =
                             runtime.own_session_sighting(&runtime.current_instance_id(), "me");
                         let now = SystemTime::now();
@@ -42049,25 +42033,22 @@ mod tests {
                             )
                             .unwrap();
 
-                        let out = out_of(&mut ctx, &format!(".mesh people info {own}"))
+                        let err = out_of(&mut ctx, &format!(".mesh people info {own}"))
                             .await
-                            .unwrap();
-                        assert!(out.contains("asked to be trusted:"), "{out}");
-                        assert!(!out.contains(&waiting), "{out}");
+                            .unwrap_err();
+                        assert_eq!(err.to_string(), own_session_refusal(&own));
 
                         runtime.peers().observe(sighting, now);
-                        let out = out_of(&mut ctx, &format!(".mesh access trust session {own}"))
+                        let err = out_of(&mut ctx, &format!(".mesh access trust session {own}"))
                             .await
-                            .unwrap();
-                        assert!(out.contains("This trusts "), "{out}");
-                        assert!(!out.contains(&waiting), "{out}");
-                        assert_eq!(prompt_script::prompts_asked(), 1);
+                            .unwrap_err();
+                        assert_eq!(err.to_string(), own_session_refusal(&own));
 
-                        let out = out_of(&mut ctx, &format!(".mesh messaging send {own} hi"))
+                        let err = out_of(&mut ctx, &format!(".mesh messaging send {own} hi"))
                             .await
-                            .unwrap();
-                        assert!(out.contains(&waiting), "{out}");
-                        assert_eq!(prompt_script::prompts_asked(), 2);
+                            .unwrap_err();
+                        assert_eq!(err.to_string(), own_session_refusal(&own));
+                        assert_eq!(prompt_script::prompts_asked(), 0);
                         assert!(records_of_others(&runtime).is_empty());
 
                         assert!(ctx.app.mesh.stop().await.unwrap());

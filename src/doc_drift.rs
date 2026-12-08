@@ -59,8 +59,8 @@ use crate::mesh::message::{
     Departure, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END, HELD_REPLY_FOR_DEPARTED,
     INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PATH_REFRESH_WAIT,
     PEER_LINE_MAX_CHARS, PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError,
-    answered_not_as_coyote, held_sentence, left_mesh_hint_when, unanswered_path_request,
-    unreachable_cause, unreachable_head,
+    answered_not_as_coyote, held_sentence, left_mesh_hint_when, own_session_refusal,
+    unanswered_path_request, unreachable_cause, unreachable_head,
 };
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
@@ -13732,6 +13732,64 @@ mod mesh_docs {
             "written for that session's user",
         ] {
             assert!(page.contains(needle), "Mesh.md does not say {needle:?}");
+        }
+    }
+
+    /// A REPL verb typed with this session's own hash is refused at once with the
+    /// own-session sentence: the contact verbs through `heard_or_asked`, and `.mesh people
+    /// info` and `.mesh access trust session` before their cached row or knock answers.
+    /// The pages quote that sentence with `<own8>` for the short hash.
+    #[test]
+    fn the_pages_say_a_typed_own_hash_is_refused_at_once() {
+        assert!(fn_body("src/repl/mesh.rs", "refuse_own_session").contains("own_session_refusal("));
+        assert!(
+            fn_body("src/repl/mesh.rs", "heard_or_asked").contains(
+                "Err(RowRefusal::OwnSession { own }) => bail!(own_session_refusal(&own))"
+            )
+        );
+        for verb in ["info", "trust"] {
+            assert!(
+                fn_body("src/repl/mesh.rs", verb)
+                    .contains("refuse_own_session(&runtime, &destination)?"),
+                "{verb} does not refuse the own hash"
+            );
+        }
+        let own = "ab".repeat(16);
+        let sentence = "<own8> is this session's own hash; a session cannot message or ask itself.";
+        assert_eq!(
+            own_session_refusal(&own).replacen(short(&own), "<own8>", 1),
+            sentence
+        );
+
+        let Some(wiki) = wiki_dir() else { return };
+        for (file, needles) in [
+            (
+                "Mesh.md",
+                vec![
+                    format!("This session's own hash is not asked for: the command is refused at once with `{sentence}`"),
+                    format!("A command typed with this session's own hash asks nothing: it is refused at once with `{sentence}`"),
+                ],
+            ),
+            (
+                "Mesh-Commands.md",
+                vec![
+                    format!("This session's own hash is not asked for: the request is refused at once with `{sentence}`"),
+                    format!("This session's own hash is not asked for: the message is refused at once with `{sentence}`"),
+                    format!("This session's own hash is not asked for: the verb is refused at once with `{sentence}`"),
+                    format!("A running node refuses this session's own hash at once instead, with `{sentence}`"),
+                ],
+            ),
+            (
+                "Mesh-Deployment.md",
+                vec![
+                    "A verb typed with the node's own session hash asks nothing and is refused at once: a session cannot message or ask itself.".to_string(),
+                ],
+            ),
+        ] {
+            let page = flat(&read(wiki.join(file)));
+            for needle in needles {
+                assert!(page.contains(&needle), "{file} does not say {needle:?}");
+            }
         }
     }
 
