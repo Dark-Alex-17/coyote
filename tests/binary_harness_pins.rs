@@ -107,9 +107,10 @@ const GRAPH_SESSION_HARNESSES: [&str; 2] = [
 // The files besides tests/support/bin.rs that name the built binary: the
 // shared pty harness and the self-contained suites that spawn it themselves.
 // Each pins both dirs at every spawn, but none clears the inherited COYOTE_*
-// variables the way coyote_command does.
+// variables the way coyote_command does. The harness path is split like the
+// needles so this file does not count as naming the harness.
 const OWN_HARNESS_SPAWNERS: [&str; 5] = [
-    "tests/common/tui_harness.rs",
+    concat!("tests/common/tui_", "harness.rs"),
     "tests/headless_prompts_and_hooks_binary.rs",
     "tests/prompt_protocol.rs",
     "tests/tui_cli_cold_start.rs",
