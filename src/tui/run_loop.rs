@@ -617,8 +617,8 @@ fn exit_leaving_the_task_behind(screen: &mut Screen, unfinished: Unfinished, mes
         unfinished.waited().as_secs()
     ));
     mesh.leave_behind();
-    // `main` never gets the context back to clean up after, so the envoy's
-    // per-process dir goes here.
+    // `main` never gets the context back to clean up after, so the exit
+    // cleanups, the envoy's per-process dir among them, run here.
     crate::config::envoy::exit_process(0)
 }
 

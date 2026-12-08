@@ -10,8 +10,8 @@
 //!
 //! The files in `OWN_HARNESS_SPAWNERS` (the shared pty harness under
 //! `tests/common/` and the self-contained suites that name the binary
-//! themselves) are the only other ones that may name it, and they are held to
-//! two rules instead, read from the harness sources themselves:
+//! themselves) are the only other ones that may name it. Two rules over the
+//! other spawns are read from the harness sources themselves:
 //!
 //! 1. The suites listed in `HARNESS_USERS` (the ones importing the shared
 //!    pty harness, `common::tui_harness`) spawn the binary and open ptys
@@ -106,8 +106,9 @@ const GRAPH_SESSION_HARNESSES: [&str; 2] = [
 ];
 // The files besides tests/support/bin.rs that name the built binary: the
 // shared pty harness and the self-contained suites that spawn it themselves.
-// Each pins both dirs at every spawn, but none clears the inherited COYOTE_*
-// variables the way coyote_command does. The harness path is split like the
+// Each pins both dirs at every spawn and clears the inherited COYOTE_*
+// variables itself rather than through coyote_command. Sorted, since the
+// census compares it to the sorted scan. The harness path is split like the
 // needles so this file does not count as naming the harness.
 const OWN_HARNESS_SPAWNERS: [&str; 5] = [
     concat!("tests/common/tui_", "harness.rs"),
