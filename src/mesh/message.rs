@@ -2491,6 +2491,7 @@ impl MeshRuntime {
                 recently_seen: !peer.is_stale(SystemTime::now()),
             }
         })?;
+        let request = route.options(options.request);
         let desc = route.desc;
         let dest8 = short(&destination);
         let (kind, id) = (message.kind, message.id.as_str());
@@ -2508,7 +2509,7 @@ impl MeshRuntime {
                     &desc,
                     MESSAGE_PATH,
                     to_request_body(message, unix_now()),
-                    route.options(options.request),
+                    request,
                 )
                 .await,
             )
@@ -2611,7 +2612,11 @@ impl MeshRuntime {
                 _ => SendError::NoPropagationNode,
             },
         })?;
-        self.post_held(&desc, &node, message, &options.propagation, &why_not_direct)
+        let propagation = PropagationOptions {
+            foreground: request.foreground,
+            ..options.propagation
+        };
+        self.post_held(&desc, &node, message, &propagation, &why_not_direct)
             .await?;
         Ok(SendOutcome {
             id: message.id.clone(),
@@ -2776,6 +2781,7 @@ impl MeshRuntime {
                 transfer_timeout: FAREWELL_BUDGET / 2,
                 reject_window: FAREWELL_BUDGET / 4,
                 path_requested: false,
+                foreground: false,
             },
             store_and_forward: true,
         };

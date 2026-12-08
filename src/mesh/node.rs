@@ -2571,6 +2571,7 @@ impl MeshRuntime {
                     link_timeout: options.link_timeout,
                     path_requested: options.path_requested,
                     asked: options.path_requested,
+                    foreground: options.foreground,
                 },
                 |link| {
                     let options = PropagationOptions {
@@ -2718,6 +2719,7 @@ impl MeshRuntime {
                 link_timeout: options.link_timeout,
                 path_requested: options.path_requested,
                 asked,
+                foreground: options.foreground,
             },
             |link| {
                 link_request(
@@ -2854,7 +2856,10 @@ impl MeshRuntime {
             &destination.identity,
             &node,
             |origin| knock_message(intro, origin),
-            &options.propagation,
+            &PropagationOptions {
+                foreground: options.request.foreground,
+                ..options.propagation
+            },
         )
         .await
         .map_err(|err| match err {
@@ -2889,15 +2894,16 @@ impl MeshRuntime {
         &self,
         sink: &dyn InboundSink,
     ) -> Result<FetchReport, FetchError> {
-        self.fetch_propagated_from(sink, None).await
+        self.fetch_propagated_from(sink, None, false).await
     }
 
-    /// `fetch_propagated` from `node` when given, which moves no rotation: a typed sync
-    /// asks each pinned node once this way.
+    /// `fetch_propagated` from `node` when given, which moves no rotation, `foreground`
+    /// for a typed sync, which asks each pinned node once this way.
     pub(crate) async fn fetch_propagated_from(
         &self,
         sink: &dyn InboundSink,
         node: Option<PropagationNode>,
+        foreground: bool,
     ) -> Result<FetchReport, FetchError> {
         let Ok(_fetching) = self.fetching.try_lock() else {
             return Err(FetchError::AlreadyRunning);
@@ -2916,7 +2922,7 @@ impl MeshRuntime {
             None => self.propagation_node_for(NodePurpose::Fetching).await?,
         };
         let outcome = self
-            .fetch_from_node(sink, &transport, &node, store_path)
+            .fetch_from_node(sink, &transport, &node, store_path, foreground)
             .await;
         if moves_fetch_turn(rotating, &outcome) {
             self.propagation_nodes.advance_fetch_turn();
@@ -2930,6 +2936,7 @@ impl MeshRuntime {
         transport: &Arc<Transport>,
         node: &PropagationNode,
         store_path: PathBuf,
+        foreground: bool,
     ) -> Result<FetchReport, FetchError> {
         let store = propagation_fetch::FetchStore::load(store_path, SystemTime::now())?;
         let cancel = self.cancellation_token();
@@ -2969,6 +2976,7 @@ impl MeshRuntime {
                     link_timeout: defaults.link_timeout,
                     path_requested: defaults.path_requested,
                     asked: defaults.path_requested,
+                    foreground,
                 },
                 |link| {
                     let options = FetchOptions {
