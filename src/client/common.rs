@@ -447,7 +447,14 @@ pub struct TokenUsage {
     pub output_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
+    /// The part of `cache_creation_input_tokens` written at the 1h TTL; the
+    /// rest was written at the default 5m TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<u64>,
 }
+
+/// Anthropic bills a 1h cache write at twice the base input price.
+const CACHE_WRITE_1H_INPUT_PRICE_MULTIPLIER: f64 = 2.0;
 
 impl TokenUsage {
     pub fn is_empty(&self) -> bool {
@@ -455,6 +462,7 @@ impl TokenUsage {
             && self.output_tokens.is_none()
             && self.cache_creation_input_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
+            && self.cache_creation_1h_input_tokens.is_none()
     }
 
     /// Prompt-side tokens the API reported for one request: fresh input plus
@@ -483,6 +491,17 @@ impl TokenUsage {
             &mut self.cache_read_input_tokens,
             other.cache_read_input_tokens,
         );
+        add(
+            &mut self.cache_creation_1h_input_tokens,
+            other.cache_creation_1h_input_tokens,
+        );
+    }
+
+    /// Cache writes at the default 5m TTL: the total less the 1h part, saturating.
+    pub fn cache_creation_5m_input_tokens(&self) -> u64 {
+        self.cache_creation_input_tokens
+            .unwrap_or(0)
+            .saturating_sub(self.cache_creation_1h_input_tokens.unwrap_or(0))
     }
 
     /// [`Self::billed_cost_usd`] for display: a zero total is `None`,
@@ -492,12 +511,14 @@ impl TokenUsage {
     }
 
     /// USD cost of this usage at the given model's prices (USD per 1M
-    /// tokens), used for run accounting. The four buckets are disjoint on
-    /// both Anthropic direct and Bedrock Converse (`input_tokens` excludes
-    /// cache tokens), so the terms sum without adjustment. Strict on missing
+    /// tokens), used for run accounting. The four reported buckets are
+    /// disjoint on both Anthropic direct and Bedrock Converse (`input_tokens`
+    /// excludes cache tokens), so the terms sum without adjustment; the 1h
+    /// part is a subset of the cache writes, not a fifth bucket. Strict on missing
     /// prices: any nonzero component without a price yields `None` rather
     /// than a silent undercount. Unlike [`Self::cost_usd`], a zero total is a
-    /// known cost.
+    /// known cost. Cache writes are priced per TTL: 5m at the catalog's
+    /// cache-write price, 1h at a multiple of the input price.
     pub fn billed_cost_usd(&self, model: &Model) -> Option<f64> {
         fn term(tokens: Option<u64>, price: Option<f64>) -> Option<f64> {
             match tokens.unwrap_or(0) {
@@ -505,11 +526,18 @@ impl TokenUsage {
                 tokens => Some(tokens as f64 * price? / 1_000_000.0),
             }
         }
+        let write_1h_price = model
+            .input_price()
+            .map(|price| price * CACHE_WRITE_1H_INPUT_PRICE_MULTIPLIER);
         Some(
             term(self.input_tokens, model.input_price())?
                 + term(self.output_tokens, model.output_price())?
                 + term(self.cache_read_input_tokens, model.cache_read_price())?
-                + term(self.cache_creation_input_tokens, model.cache_write_price())?,
+                + term(
+                    Some(self.cache_creation_5m_input_tokens()),
+                    model.cache_write_price(),
+                )?
+                + term(self.cache_creation_1h_input_tokens, write_1h_price)?,
         )
     }
 }
@@ -1669,12 +1697,14 @@ mod tests {
             output_tokens: None,
             cache_creation_input_tokens: Some(50),
             cache_read_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         });
         total.accumulate(&TokenUsage {
             input_tokens: Some(20),
             output_tokens: Some(7),
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(90),
+            cache_creation_1h_input_tokens: None,
         });
         assert_eq!(total.input_tokens, Some(120));
         assert_eq!(total.output_tokens, Some(7));
@@ -1707,6 +1737,7 @@ mod tests {
                 output_tokens: Some(10),
                 cache_creation_input_tokens: Some(20),
                 cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             },
             Some(0.5),
         );
@@ -1716,6 +1747,7 @@ mod tests {
                 output_tokens: Some(2),
                 cache_creation_input_tokens: None,
                 cache_read_input_tokens: Some(30),
+                cache_creation_1h_input_tokens: None,
             },
             None,
         );
@@ -1786,6 +1818,7 @@ mod tests {
             output_tokens: Some(500_000),
             cache_creation_input_tokens: Some(200_000),
             cache_read_input_tokens: Some(2_000_000),
+            cache_creation_1h_input_tokens: None,
         };
         let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
         // 3.0 + 7.5 + 0.6 + 0.75
@@ -1800,6 +1833,7 @@ mod tests {
             output_tokens: Some(10),
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(50),
+            cache_creation_1h_input_tokens: None,
         };
         let model = priced_model(Some(3.0), Some(15.0), None, Some(3.75));
         assert_eq!(usage.cost_usd(&model), None);
@@ -1812,6 +1846,7 @@ mod tests {
             output_tokens: Some(1_000_000),
             cache_creation_input_tokens: Some(0),
             cache_read_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         };
         let model = priced_model(Some(3.0), Some(15.0), None, None);
         let cost = usage.cost_usd(&model).unwrap();
@@ -1827,6 +1862,7 @@ mod tests {
             output_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
             cache_read_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: None,
         };
         assert_eq!(zero.cost_usd(&model), None);
     }
@@ -2558,6 +2594,7 @@ mod tests {
             output_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
             cache_read_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: Some(0),
         };
         assert_eq!(zero.billed_cost_usd(&unpriced), Some(0.0));
         assert_eq!(TokenUsage::default().billed_cost_usd(&unpriced), Some(0.0));
@@ -2592,9 +2629,84 @@ mod tests {
             output_tokens: Some(500_000),
             cache_creation_input_tokens: Some(200_000),
             cache_read_input_tokens: Some(2_000_000),
+            cache_creation_1h_input_tokens: Some(100_000),
         };
         let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
         assert_eq!(usage.billed_cost_usd(&model), usage.cost_usd(&model));
+    }
+
+    fn cache_writes(total: u64, one_hour: Option<u64>) -> TokenUsage {
+        TokenUsage {
+            cache_creation_input_tokens: Some(total),
+            cache_creation_1h_input_tokens: one_hour,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_1h_cache_writes_at_twice_the_input_price() {
+        let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
+        let cost = cache_writes(1_000_000, Some(1_000_000))
+            .billed_cost_usd(&model)
+            .unwrap();
+        assert!((cost - 6.0).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_splits_mixed_cache_writes_by_ttl() {
+        let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
+        // 750k at 3.75 plus 250k at 6.0
+        let cost = cache_writes(1_000_000, Some(250_000))
+            .billed_cost_usd(&model)
+            .unwrap();
+        assert!((cost - 4.3125).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_all_cache_writes_at_5m_without_a_1h_part() {
+        let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
+        for one_hour in [None, Some(0)] {
+            let cost = cache_writes(1_000_000, one_hour)
+                .billed_cost_usd(&model)
+                .unwrap();
+            assert!((cost - 3.75).abs() < 1e-9, "{one_hour:?}: {cost}");
+        }
+    }
+
+    #[test]
+    fn billed_cost_usd_is_unknown_for_1h_cache_writes_without_an_input_price() {
+        let model = priced_model(None, Some(15.0), Some(0.3), Some(3.75));
+        assert_eq!(
+            cache_writes(1_000_000, Some(1)).billed_cost_usd(&model),
+            None
+        );
+        assert!(
+            cache_writes(1_000_000, None)
+                .billed_cost_usd(&model)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn token_usage_1h_cache_writes_accumulate_and_count_as_usage() {
+        assert!(!cache_writes(0, Some(0)).is_empty());
+        let mut total = cache_writes(100, Some(40));
+        total.accumulate(&cache_writes(10, None));
+        total.accumulate(&cache_writes(5, Some(5)));
+        assert_eq!(total.cache_creation_input_tokens, Some(115));
+        assert_eq!(total.cache_creation_1h_input_tokens, Some(45));
+        assert_eq!(total.cache_creation_5m_input_tokens(), 70);
+        assert_eq!(total.total_prompt_tokens(), 115);
+    }
+
+    #[test]
+    fn token_usage_omits_an_absent_1h_part_when_serialized_and_reads_old_yaml() {
+        let old: TokenUsage = serde_yaml::from_str("input_tokens: 3\n").unwrap();
+        assert_eq!(old.cache_creation_1h_input_tokens, None);
+        let yaml = serde_yaml::to_string(&cache_writes(10, None)).unwrap();
+        assert!(!yaml.contains("cache_creation_1h_input_tokens"), "{yaml}");
+        let yaml = serde_yaml::to_string(&cache_writes(10, Some(4))).unwrap();
+        assert!(yaml.contains("cache_creation_1h_input_tokens: 4"), "{yaml}");
     }
 
     #[tokio::test]

@@ -825,6 +825,7 @@ fn openai_parse_chat_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["completion_tokens"].as_u64(),
         cache_creation_input_tokens: cache_write_tokens.filter(|&n| n > 0),
         cache_read_input_tokens: cached_tokens.filter(|&n| n > 0),
+        cache_creation_1h_input_tokens: None,
     };
     (!usage.is_empty()).then_some(usage)
 }
@@ -1092,6 +1093,7 @@ fn openai_parse_responses_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["output_tokens"].as_u64(),
         cache_creation_input_tokens: None,
         cache_read_input_tokens: cached_tokens.filter(|&n| n > 0),
+        cache_creation_1h_input_tokens: None,
     };
     (!usage.is_empty()).then_some(usage)
 }

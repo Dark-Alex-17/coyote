@@ -1051,6 +1051,38 @@ fn chat_agent_engage_failure(delegate_name: &str, graph_agent: &str) -> String {
     format!("Failed to engage chat agent '{delegate_name}' for graph agent '{graph_agent}'")
 }
 
+/// The smallest prompt Anthropic caches on most models; a shorter prompt
+/// writes nothing, so it is never flagged as a cache miss.
+const CACHE_MISS_MIN_PROMPT_TOKENS: u64 = 1024;
+
+/// One greppable line per request. The trailing `cache_miss` marks a prompt
+/// that wrote more to the cache than it read back.
+fn token_usage_log_line(
+    agent: &str,
+    model_id: &str,
+    usage: &TokenUsage,
+    cost: Option<f64>,
+) -> String {
+    let prompt = usage.total_prompt_tokens();
+    let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+    let write_5m = usage.cache_creation_5m_input_tokens();
+    let write_1h = usage.cache_creation_1h_input_tokens.unwrap_or(0);
+    let cache_hit = match prompt {
+        0 => 0.0,
+        prompt => cache_read as f64 * 100.0 / prompt as f64,
+    };
+    let cost = cost.map_or_else(|| "unpriced".to_string(), |cost| format!("${cost:.4}"));
+    let mut line = format!(
+        "token-usage: agent={agent} model={model_id} prompt={prompt} input={} cache_read={cache_read} cache_write_5m={write_5m} cache_write_1h={write_1h} output={} cache_hit={cache_hit:.1}% cost={cost}",
+        usage.input_tokens.unwrap_or(0),
+        usage.output_tokens.unwrap_or(0),
+    );
+    if write_5m.saturating_add(write_1h) > cache_read && prompt >= CACHE_MISS_MIN_PROMPT_TOKENS {
+        line.push_str(" cache_miss");
+    }
+    line
+}
+
 /// Seeds a delegate's shared variables from the session block's
 /// `chat.variables`, prompting for whatever the block and the declared
 /// defaults leave unset. A no-op when the delegate declares no variables or
@@ -4943,8 +4975,17 @@ impl RequestContext {
 
     pub fn record_token_usage(&mut self, usage: Option<TokenUsage>, model: &Model) {
         let cost = usage.as_ref().and_then(|u| u.cost_usd(model));
+        let billed = usage.as_ref().and_then(|u| u.billed_cost_usd(model));
         if let Some(usage) = &usage {
-            debug!("token-usage: {usage:?}");
+            debug!(
+                "{}",
+                token_usage_log_line(
+                    self.self_agent_id.as_deref().unwrap_or("root"),
+                    &model.id(),
+                    usage,
+                    billed,
+                )
+            );
             if let Some(session) = self.session.as_mut() {
                 session.accumulate_token_usage(usage);
                 if let Some(cost) = cost {
@@ -11375,6 +11416,46 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_log_line_reports_every_bucket_and_the_cache_hit_rate() {
+        let usage = TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            cache_creation_input_tokens: Some(300),
+            cache_read_input_tokens: Some(1_600),
+            cache_creation_1h_input_tokens: Some(200),
+        };
+        assert_eq!(
+            token_usage_log_line("root", "claude:sonnet", &usage, Some(0.012_34)),
+            "token-usage: agent=root model=claude:sonnet prompt=2000 input=100 cache_read=1600 cache_write_5m=100 cache_write_1h=200 output=50 cache_hit=80.0% cost=$0.0123"
+        );
+    }
+
+    #[test]
+    fn token_usage_log_line_flags_a_cache_miss_on_a_cacheable_prompt() {
+        let usage = TokenUsage {
+            input_tokens: Some(4),
+            output_tokens: Some(1),
+            cache_creation_input_tokens: Some(1_020),
+            cache_creation_1h_input_tokens: Some(1_020),
+            ..Default::default()
+        };
+        assert_eq!(
+            token_usage_log_line("agent_1", "m", &usage, None),
+            "token-usage: agent=agent_1 model=m prompt=1024 input=4 cache_read=0 cache_write_5m=0 cache_write_1h=1020 output=1 cache_hit=0.0% cost=unpriced cache_miss"
+        );
+
+        let short = TokenUsage {
+            cache_creation_input_tokens: Some(1_023),
+            ..Default::default()
+        };
+        assert!(!token_usage_log_line("root", "m", &short, None).ends_with("cache_miss"));
+        assert_eq!(
+            token_usage_log_line("root", "m", &TokenUsage::default(), Some(0.0)),
+            "token-usage: agent=root model=m prompt=0 input=0 cache_read=0 cache_write_5m=0 cache_write_1h=0 output=0 cache_hit=0.0% cost=$0.0000"
+        );
+    }
+
+    #[test]
     fn generate_prompt_context_emits_token_usage_vars() {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
@@ -11384,6 +11465,7 @@ mod tests {
                 output_tokens: Some(8),
                 cache_creation_input_tokens: None,
                 cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11393,6 +11475,7 @@ mod tests {
                 output_tokens: Some(2),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11463,6 +11546,7 @@ mod tests {
                 output_tokens: Some(5),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: Some(60),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11487,6 +11571,7 @@ mod tests {
                 output_tokens: Some(8),
                 cache_creation_input_tokens: None,
                 cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11496,6 +11581,7 @@ mod tests {
                 output_tokens: Some(2),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11509,6 +11595,7 @@ mod tests {
                 output_tokens: Some(10),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
             }
         );
         assert_eq!(snapshot.total_tokens(), 300);

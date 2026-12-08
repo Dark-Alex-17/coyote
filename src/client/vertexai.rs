@@ -397,6 +397,7 @@ pub fn gemini_parse_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens,
         cache_creation_input_tokens: None,
         cache_read_input_tokens: cached_tokens,
+        cache_creation_1h_input_tokens: None,
     })
 }
 

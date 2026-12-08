@@ -757,6 +757,8 @@ fn claude_parse_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["output_tokens"].as_u64(),
         cache_creation_input_tokens: usage["cache_creation_input_tokens"].as_u64(),
         cache_read_input_tokens: usage["cache_read_input_tokens"].as_u64(),
+        cache_creation_1h_input_tokens: usage["cache_creation"]["ephemeral_1h_input_tokens"]
+            .as_u64(),
     })
 }
 
@@ -1623,6 +1625,28 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(5));
         assert_eq!(usage.cache_creation_input_tokens, Some(100));
         assert_eq!(usage.cache_read_input_tokens, Some(200));
+        assert_eq!(usage.cache_creation_1h_input_tokens, None);
+    }
+
+    #[test]
+    fn extract_reads_the_1h_part_of_cache_writes() {
+        let data = json!({
+            "content": [{ "type": "text", "text": "hi" }],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 100,
+                "cache_read_input_tokens": 200,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 30,
+                    "ephemeral_1h_input_tokens": 70,
+                },
+            }
+        });
+
+        let usage = claude_extract_chat_completions(&data).unwrap().usage.unwrap();
+        assert_eq!(usage.cache_creation_input_tokens, Some(100));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(70));
     }
 
     fn assert_non_streamed_interleaved_thinking_is_kept_as(
