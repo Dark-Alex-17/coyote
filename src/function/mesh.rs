@@ -770,7 +770,7 @@ async fn resolved_destination(
 }
 
 fn unreachable_live(runtime: &MeshRuntime, destination: &str) -> Value {
-    let hint = left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now());
+    let hint = left_mesh_hint(runtime.peer_row(destination).as_ref(), SystemTime::now());
     let naming = Naming::of_runtime(runtime);
     let identity = runtime.identity_at(destination);
     let who = naming.local(identity.as_deref(), destination);

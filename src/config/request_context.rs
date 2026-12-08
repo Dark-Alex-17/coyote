@@ -396,17 +396,13 @@ fn heard_peers(runtime: &MeshRuntime) -> Vec<PeerRecord> {
 /// The knock cache as `.mesh access requests` would list it; an unreadable cache completes to
 /// nothing rather than failing the key press.
 fn cached_knocks(runtime: &MeshRuntime, now: SystemTime) -> Vec<KnockRecord> {
-    runtime
-        .knock_gate()
-        .cache()
-        .list(now)
-        .unwrap_or_else(|err| {
-            debug!(
-                "knock cache unreadable while completing `.mesh`: {}",
-                redact_hashes(&format!("{err:#}"))
-            );
-            Vec::new()
-        })
+    runtime.pending_knocks(now).unwrap_or_else(|err| {
+        debug!(
+            "knock cache unreadable while completing `.mesh`: {}",
+            redact_hashes(&format!("{err:#}"))
+        );
+        Vec::new()
+    })
 }
 
 fn blocked_identities(runtime: &MeshRuntime) -> HashSet<String> {
@@ -7892,12 +7888,11 @@ impl RequestContext {
             return Vec::new();
         };
         let namer = runtime.namer();
-        let peers = runtime.peers();
         let mut own: Vec<(String, String)> = runtime
             .own_sessions()
             .into_iter()
             .filter(|(destination, session)| {
-                peers.get(destination).is_none() && !session.trim().is_empty()
+                runtime.peer_row(destination).is_none() && !session.trim().is_empty()
             })
             .collect();
         own.sort_unstable();
@@ -8374,8 +8369,7 @@ impl RequestContext {
                 let now = SystemTime::now();
                 let peer = typed_destination(&names, peer);
                 let claims = runtime
-                    .peers()
-                    .get(&peer)
+                    .peer_row(&peer)
                     .and_then(|record| runtime.memory().claims_of(&peer, &record.identity_hash))
                     .unwrap_or_default();
                 let listing = runtime.last_listing(&peer);

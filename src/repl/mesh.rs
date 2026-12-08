@@ -28,7 +28,7 @@ use crate::mesh::message::{
     BroadcastOutcome, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
     HELD_REPLY_FOR_DEPARTED, OutboundPeer, PEER_CONTENT_MAX_CHARS, PEER_ID_MAX_CHARS, Part,
     PartLimits, PeerKind, PeerMessage, PeerVia, RawPart, RecipientOutcome, Route, SendError,
-    SendOutcome, held_sentence, is_wire_id, left_mesh_hint, unreachable_head,
+    SendOutcome, held_sentence, is_wire_id, left_mesh_hint, own_session_refusal, unreachable_head,
 };
 use crate::mesh::notify::NoticeText;
 use crate::mesh::pending::{
@@ -57,10 +57,10 @@ use crate::mesh::{
     InterfaceState, InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH,
     MESH_ALREADY_ON, MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT,
     PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord,
-    ReadEffort, SyncError, TrackedOpen, TrackedSend, age_text, canonical_hash, canonicalize,
-    decode_hex, destination_address, display_text, hex_lower, human_size, known_host_total,
-    loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail,
-    short, span_text,
+    ReadEffort, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
+    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
+    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
+    rfc3339_utc, session_tail, short, span_text,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
@@ -849,8 +849,8 @@ fn key_change_mark(
 fn knocks(ctx: &RequestContext) -> Result<()> {
     let runtime = live(ctx)?;
     let now = SystemTime::now();
-    let records = runtime.knock_gate().cache().list(now)?;
-    let dropped = runtime.knock_gate().dropped_knocks(Instant::now());
+    let records = runtime.pending_knocks(now)?;
+    let dropped = runtime.dropped_knocks(Instant::now());
     out_path_text(&render_knocks(&runtime.namer(), &records, now, &dropped).render(live_prefix()));
     Ok(())
 }
@@ -1118,7 +1118,6 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
     ];
     let store = runtime.trust();
     let standing = store.identity_standing(identity);
-    let peers = runtime.peers();
     let sessions: Vec<String> = runtime
         .known_sessions()
         .into_iter()
@@ -1132,8 +1131,8 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
     }
     for destination in &sessions {
         let trust = trust_label(store.authorize(identity, destination), standing);
-        let heard = peers
-            .get(destination)
+        let heard = runtime
+            .peer_row(destination)
             .map(|peer| format!("last seen {}", age_text(now, peer.last_seen)))
             .unwrap_or_else(|| "not heard this run".to_string());
         lines.push(
@@ -1165,9 +1164,10 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
         return Ok(());
     }
     let destination = destination_hash(ctx, token)?;
+    refuse_own_session(&runtime, &destination)?;
     let now = SystemTime::now();
     let mut peer = runtime.listed_peer(&destination);
-    let knock = match runtime.knock_gate().cache().list(now) {
+    let knock = match runtime.pending_knocks(now) {
         Ok(knocks) => match knocks
             .into_iter()
             .find(|knock| knock.destination_hash == destination)
@@ -1777,8 +1777,7 @@ fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
     let namer = runtime.namer();
     let name_at =
         |destination: &str, identity: &str| namer.who(Some(identity), destination).to_string();
-    let peers = runtime.peers();
-    let left_at = |destination: &str| peers.get(destination).and_then(|peer| peer.left_at);
+    let left_at = |destination: &str| runtime.peer_row(destination).and_then(|peer| peer.left_at);
     let mut asked: Vec<QuestionRow> = ctx
         .app
         .mesh
@@ -3538,14 +3537,28 @@ async fn peer_for_contact(
     let Some(contact) = heard_or_asked(runtime, destination, only, abort_signal).await? else {
         return Ok(None);
     };
-    let trust = runtime.trust();
-    let verdict = trust.authorize(&contact.peer.identity_hash, destination);
-    let standing = trust.identity_standing(&contact.peer.identity_hash);
-    let who = runtime.who_at(destination).to_string();
-    if let Some(refusal) = trust_refusal(&who, verdict, standing, only) {
-        bail!(refusal);
-    }
+    trusted_or_refused(runtime, destination, &contact, |_| only.to_string())?;
     Ok(Some(contact))
+}
+
+/// `contact` judged by the contact gate, or the verb's refusal naming the standing, with
+/// `tail` giving the verb's own rule for the verdict.
+fn trusted_or_refused(
+    runtime: &MeshRuntime,
+    destination: &str,
+    contact: &Contact,
+    tail: impl FnOnce(&Verdict) -> String,
+) -> Result<TrustedContact> {
+    match runtime.trusted_contact(destination, &contact.peer) {
+        Ok(trusted) => Ok(trusted),
+        Err(verdict) => {
+            let who = runtime.who_at(destination).to_string();
+            let standing = runtime
+                .trust()
+                .identity_standing(&contact.peer.identity_hash);
+            bail!(untrusted_line(&who, verdict, standing, &tail(&verdict)))
+        }
+    }
 }
 
 /// A peer's row, and whether this command sent the path request that filed it: the
@@ -3557,18 +3570,33 @@ struct Contact {
 
 /// The peer table's row for `destination`. One the table lacks is asked of the mesh with
 /// one path request, unless the trust list denies the destination, which is refused
-/// unasked with `tail`. `None` when Ctrl-C ended the wait, which has been said.
+/// unasked with `tail`. The ask follows `AskPolicy::HumanTyped`, since a person typed
+/// the destination. This session's own hash is refused before anything is asked. `None`
+/// when Ctrl-C ended the wait, which has been said.
 async fn heard_or_asked(
     runtime: &MeshRuntime,
     destination: &str,
     tail: &str,
     abort_signal: &AbortSignal,
 ) -> Result<Option<Contact>> {
-    if let Some(peer) = runtime.listed_peer(destination) {
-        return Ok(Some(Contact { peer, asked: false }));
-    }
-    if let Some(refusal) = unheard_denial(runtime, destination, tail) {
-        bail!(refusal);
+    match runtime.contact_row(destination, AskPolicy::HumanTyped) {
+        Ok(Some(peer)) => return Ok(Some(Contact { peer, asked: false })),
+        Ok(None) => {}
+        Err(RowRefusal::OwnSession { own }) => bail!(own_session_refusal(&own)),
+        Err(RowRefusal::Unasked(refusal)) => {
+            let verdict = match refusal {
+                AskRefusal::Denied(verdict) => verdict,
+                // `HumanTyped` never refuses so; the verdict on no identity stands in.
+                AskRefusal::NoGrant => runtime.trust().authorize("", destination),
+            };
+            let who = runtime.who_at(destination).to_string();
+            bail!(untrusted_line(
+                &who,
+                verdict,
+                IdentityStanding::Unknown,
+                tail
+            ));
+        }
     }
     out_text(&format!(
         "{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}",
@@ -3625,8 +3653,7 @@ async fn route_to(
         return Ok(Route::unasked(desc).foreground().first_contact(asked));
     }
     let key_held = runtime
-        .peers()
-        .get(destination)
+        .peer_row(destination)
         .and_then(|peer| peer.verified_destination())
         .is_some();
     if !(gone && key_held) {
@@ -4048,16 +4075,13 @@ fn attaching_notice(attachment: &Attachment, destination: &str) -> String {
     }
 }
 
-/// The trust list's denial of a destination the peer table does not hold, when there is
-/// one; such a destination is not asked of the mesh.
-fn unheard_denial(runtime: &MeshRuntime, destination: &str, tail: &str) -> Option<String> {
-    let Some(AskRefusal::Denied(verdict)) =
-        AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), destination)
-    else {
-        return None;
-    };
-    let who = runtime.who_at(destination).to_string();
-    trust_refusal(&who, verdict, IdentityStanding::Unknown, tail)
+/// Refuses `destination` when it is this session's own hash, which a verb that answers
+/// from a cached row or knock would otherwise take on.
+fn refuse_own_session(runtime: &MeshRuntime, destination: &str) -> Result<()> {
+    if runtime.is_own_destination(destination) {
+        bail!(own_session_refusal(destination));
+    }
+    Ok(())
 }
 
 async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
@@ -4348,23 +4372,25 @@ async fn request(
     };
     let destination = destination_hash(ctx, &args.destination)?;
     let runtime = live(ctx)?;
-    let blocked_identity = runtime
-        .peers()
-        .get(&destination)
-        .map(|peer| peer.identity_hash)
-        .filter(|identity| {
-            runtime.trust().authorize(identity, &destination).rule == Rule::IdentityBlocked
-        });
-    let Some(Contact { asked, .. }) = peer_for_contact(
+    let Some(contact) = heard_or_asked(
         &runtime,
         &destination,
-        &request_refusal_tail(&destination, blocked_identity.as_deref()),
+        &request_refusal_tail(&destination, None),
         abort_signal,
     )
     .await?
     else {
         return Ok(());
     };
+    // The unblock is named only for a row this command did not have to ask for: one it
+    // asked for may not be the identity the user had in mind.
+    let trusted = trusted_or_refused(&runtime, &destination, &contact, |verdict| {
+        let blocked = !contact.asked && verdict.rule == Rule::IdentityBlocked;
+        request_refusal_tail(
+            &destination,
+            blocked.then_some(contact.peer.identity_hash.as_str()),
+        )
+    })?;
     let reason = args.reason.as_deref().unwrap_or("");
     // The id is only for the check; the send mints its own.
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -4387,8 +4413,8 @@ async fn request(
         ctx,
         abort_signal,
         &runtime,
-        &destination,
-        asked,
+        trusted,
+        contact.asked,
         &valid,
         reason,
     )
@@ -4397,17 +4423,21 @@ async fn request(
 
 pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
 
-/// Links to the peer and sends the access request; prints the outcome. `asked` says the
-/// command just asked the mesh for the unheard peer, which makes the link a first contact.
+/// Links to the peer `trusted` names and sends the access request on that verdict of the
+/// contact gate; prints the outcome. `asked` says the command just asked the mesh for the
+/// unheard peer, which makes the link a first contact.
 async fn send_request(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
     runtime: &MeshRuntime,
-    destination: &str,
+    trusted: TrustedContact,
     asked: bool,
     valid: &ValidAccess,
     reason: &str,
 ) -> Result<()> {
+    // Owned, since `trusted` goes to the task that sends the request.
+    let destination = trusted.destination().to_string();
+    let destination = destination.as_str();
     // The route is handed to `request_access`, so the destination is resolved (and its
     // path asked for) once.
     let route = match route_to(runtime, destination, asked, abort_signal).await {
@@ -4416,7 +4446,7 @@ async fn send_request(
             let text = format!(
                 "{}{} {REQUEST_UNREACHABLE_TAIL}",
                 unreachable_head(destination),
-                left_mesh_hint(runtime.peers().get(destination).as_ref(), SystemTime::now())
+                left_mesh_hint(runtime.peer_row(destination).as_ref(), SystemTime::now())
             );
             let who = runtime.who_at(destination).to_string();
             return Err(session_led_or_plain(text, &who, destination));
@@ -4452,7 +4482,10 @@ async fn send_request(
     // sink, so it is given one.
     let mut handle = tokio::spawn(crate::mesh::with_progress(
         Arc::new(out_path_text),
-        async move { mesh.request_access(&to, &paths, &why, Some(route)).await },
+        async move {
+            mesh.request_access(&to, &paths, &why, Some((trusted, route)))
+                .await
+        },
     ));
     let joined = tokio::select! {
         joined = &mut handle => joined,
@@ -5512,14 +5545,16 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
     match arg {
         TrustArg::Destination { target, yes } => {
             let destination = destination_hash(ctx, &target)?;
-            if let Some(runtime) = mesh.get()
-                && runtime.peers().get(&destination).is_none()
-                && mesh.knock(&destination, now).is_none()
-                && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
-                    .await?
-                    .is_none()
-            {
-                return Ok(());
+            if let Some(runtime) = mesh.get() {
+                refuse_own_session(&runtime, &destination)?;
+                if runtime.peer_row(&destination).is_none()
+                    && mesh.knock(&destination, now).is_none()
+                    && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
+                        .await?
+                        .is_none()
+                {
+                    return Ok(());
+                }
             }
             let refused = store.records().iter().any(|record| {
                 record.tier == Tier::Destination && record.hash == destination && record.denied
@@ -5607,7 +5642,7 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
 /// again. A mesh that is off holds no gate and so nothing to reset.
 fn reset_knock_surfacing(ctx: &RequestContext, identity: &str) {
     if let Some(runtime) = ctx.app.mesh.get() {
-        runtime.knock_gate().reset_surfaced(identity);
+        runtime.reset_knocks_surfaced(identity);
     }
 }
 
@@ -5713,7 +5748,7 @@ fn prune(
             .map(|hash| format!("  {}  {hash}", label_of(hash))),
     );
     out_text(&lines.join("\n"));
-    match live(ctx)?.knock_gate().cache().prune(now) {
+    match live(ctx)?.prune_knocks(now) {
         Ok(0) => {}
         Ok(dropped) => out_text(&format!(
             "Dropped {} that had expired.",
@@ -6040,9 +6075,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let user = namer.user(Some(&identity));
     let preview = store.forget_identity(mesh, &identity, true)?;
     let knocks = runtime
-        .knock_gate()
-        .cache()
-        .list(now)
+        .pending_knocks(now)
         .context("The list of requests to be trusted could not be read")?
         .into_iter()
         .filter(|knock| knock.identity_hash == identity)
@@ -6154,7 +6187,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         }
         Some(_) => {
             let forgotten = store.forget_identity(mesh, &identity, false)?;
-            let knocks = runtime.knock_gate().forget_identity(&identity);
+            let knocks = runtime.forget_knocks_from(&identity);
             let claims = runtime.memory().forget_identity(&identity);
             runtime.forget_card_cadence(&identity);
             let mut lines = vec![format!("{FORGOT_LEAD}{user}{FORGOT_TAIL}")];
@@ -8831,7 +8864,7 @@ fn known_hashes(ctx: &RequestContext, kind: HashKind) -> Vec<String> {
     for peer in runtime.listed_peers() {
         push(Some(&peer.destination_hash), Some(&peer.identity_hash));
     }
-    if let Ok(knocks) = runtime.knock_gate().cache().list(now) {
+    if let Ok(knocks) = runtime.pending_knocks(now) {
         for knock in knocks {
             push(Some(&knock.destination_hash), Some(&knock.identity_hash));
         }
@@ -12951,13 +12984,15 @@ fn trust_refusal(
     standing: IdentityStanding,
     only: &str,
 ) -> Option<String> {
-    if verdict.decision == Decision::Allow {
-        return None;
-    }
-    Some(format!(
+    (verdict.decision != Decision::Allow).then(|| untrusted_line(who, verdict, standing, only))
+}
+
+/// `trust_refusal`'s line, whatever the verdict.
+fn untrusted_line(who: &str, verdict: Verdict, standing: IdentityStanding, only: &str) -> String {
+    format!(
         "{who} is {} in your trust list; `.mesh people list` shows the standing. {only}",
         trust_label(verdict, standing)
-    ))
+    )
 }
 
 fn audience(interface: &MeshInterface) -> &'static str {
@@ -31861,6 +31896,75 @@ mod tests {
                 });
             }
 
+            /// A knock older than the retention window is still on file until the next
+            /// write evicts it, and `.mesh access requests` leaves it out.
+            #[test]
+            #[serial]
+            fn requests_leave_out_a_knock_past_its_retention_still_on_file() {
+                use crate::config::mesh_config::DEFAULT_KNOCK_RETENTION_HOURS;
+                use crate::mesh::hex_lower;
+                use crate::mesh::knocks::KNOCK_RECORD_VERSION;
+                use crate::mesh::rfc3339_utc;
+
+                let _guard = TestConfigDirGuard::new("repl-mesh-requests-expired-knock");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-requests-expired-knock").await;
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                    let now = SystemTime::now();
+                    let long_ago =
+                        now - Duration::from_secs((DEFAULT_KNOCK_RETENTION_HOURS + 1) * 3_600);
+                    let fresh = hex_lower(&[0x71; 16]);
+                    let expired = hex_lower(&[0x72; 16]);
+                    // The expired knock goes in last, written as of its own time, so no
+                    // write after it evicts it from the file.
+                    for (destination, identity, at) in [
+                        (&fresh, hex_lower(&[0x73; 16]), now),
+                        (&expired, hex_lower(&[0x74; 16]), long_ago),
+                    ] {
+                        started
+                            .runtime
+                            .knock_gate()
+                            .cache()
+                            .append(
+                                KnockRecord {
+                                    version: KNOCK_RECORD_VERSION,
+                                    received_at: rfc3339_utc(at),
+                                    identity_hash: identity,
+                                    destination_hash: destination.clone(),
+                                    name_hash: String::new(),
+                                    display_name: Some("Kip".to_string()),
+                                    intro: None,
+                                    hops: 1,
+                                },
+                                at,
+                            )
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        started
+                            .runtime
+                            .knock_gate()
+                            .cache()
+                            .list(long_ago)
+                            .unwrap()
+                            .len(),
+                        2,
+                        "both knocks are on file"
+                    );
+
+                    let out = out_of(&mut ctx, ".mesh access requests").await.unwrap();
+
+                    assert!(out.contains(short(&fresh)), "{out}");
+                    assert!(!out.contains(short(&expired)), "{out}");
+                    assert!(out.contains("1 request."), "{out}");
+
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    started.relay_handle.abort();
+                });
+            }
+
             /// A leading `--yes` does not bypass the refusal: it is not a consent question.
             /// A destination the trust list denies but the node has not heard is still a
             /// denied destination and is refused before the prompt too.
@@ -41833,6 +41937,202 @@ mod tests {
                     });
                 }
 
+                /// Each verb that names one session, typed with this session's own hash
+                /// (in either case, or by the session's name), is refused at once: nothing
+                /// is asked of the mesh, printed, prompted or written, so the Ctrl-C
+                /// pressed later finds no wait to end.
+                #[test]
+                #[serial]
+                fn a_verb_typed_with_this_sessions_own_hash_is_refused_at_once() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-own-hash");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-own-hash").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        ctx.app.mesh.rename_session("here");
+                        let own = started.runtime.current_destination_hash();
+                        assert_eq!(destination_hash(&ctx, "here").unwrap(), own);
+                        let upper = own.to_ascii_uppercase();
+                        for line in [
+                            format!(".mesh people info {own}"),
+                            format!(".mesh people status {upper}"),
+                            format!(".mesh access trust session {own} --yes"),
+                            format!(".mesh access ask {own} --yes"),
+                            format!(".mesh messaging send {own} --yes hi"),
+                            format!(".mesh files list {own}"),
+                            format!(".mesh files request {own} docs/a.md --yes"),
+                            ".mesh files fetch here docs/a.md".to_string(),
+                        ] {
+                            let press_after = Duration::from_millis(300);
+                            let signal = create_abort_signal();
+                            let pressed = signal.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(press_after).await;
+                                pressed.set_ctrlc();
+                            });
+                            let before = stdout_lines().len();
+                            let asked = Instant::now();
+                            let outcome = Box::pin(run_repl_command(&mut ctx, signal, &line)).await;
+                            let waited = asked.elapsed();
+                            assert_eq!(
+                                outcome.unwrap_err().to_string(),
+                                own_session_refusal(&own),
+                                "{line}"
+                            );
+                            assert!(waited < press_after, "{line}: {waited:?}");
+                            let out = stdout_lines()[before..].join("\n");
+                            assert!(out.is_empty(), "{line}: {out}");
+                        }
+                        assert!(records_of_others(&started.runtime).is_empty());
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A sibling session sharing the home files this session's own row, and a
+                /// knock under the own hash can sit in the cache; neither takes a verb
+                /// typed with the own hash on: `.mesh people info`, `.mesh access trust
+                /// session` and `.mesh messaging send` are refused before any prompt.
+                #[test]
+                #[serial]
+                fn a_filed_own_row_or_knock_does_not_take_a_verb_typed_with_the_own_hash_on() {
+                    use crate::mesh::knocks::KNOCK_RECORD_VERSION;
+                    use crate::mesh::rfc3339_utc;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-own-row");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_answering(|_| false);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-own-row").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let own = runtime.current_destination_hash();
+                        let sighting =
+                            runtime.own_session_sighting(&runtime.current_instance_id(), "me");
+                        let now = SystemTime::now();
+                        runtime
+                            .knock_gate()
+                            .cache()
+                            .append(
+                                KnockRecord {
+                                    version: KNOCK_RECORD_VERSION,
+                                    received_at: rfc3339_utc(now),
+                                    identity_hash: sighting.identity_hash.clone(),
+                                    destination_hash: own.clone(),
+                                    name_hash: sighting.name_hash.clone(),
+                                    display_name: Some("me".to_string()),
+                                    intro: None,
+                                    hops: 1,
+                                },
+                                now,
+                            )
+                            .unwrap();
+
+                        let err = out_of(&mut ctx, &format!(".mesh people info {own}"))
+                            .await
+                            .unwrap_err();
+                        assert_eq!(err.to_string(), own_session_refusal(&own));
+
+                        runtime.peers().observe(sighting, now);
+                        let err = out_of(&mut ctx, &format!(".mesh access trust session {own}"))
+                            .await
+                            .unwrap_err();
+                        assert_eq!(err.to_string(), own_session_refusal(&own));
+
+                        let err = out_of(&mut ctx, &format!(".mesh messaging send {own} hi"))
+                            .await
+                            .unwrap_err();
+                        assert_eq!(err.to_string(), own_session_refusal(&own));
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        assert!(records_of_others(&runtime).is_empty());
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A typed verb asks for an unheard destination unless the trust list
+                /// denies it outright, even one whose trust record is bound to a blocked
+                /// user, where a model's tool would not ask since no grant could cover it.
+                /// The answering identity's verdict then refuses the verb, with the tail
+                /// of a session that was not heard before the ask.
+                #[test]
+                #[serial]
+                fn a_typed_verb_asks_for_an_unheard_destination_bound_to_a_blocked_identity() {
+                    use crate::mesh::hex_lower;
+                    use crate::mesh::session_destination_name;
+                    use crate::mesh::test_support::MeshOn;
+                    use crate::mesh::trust::KnockProof;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-first-contact-blocked-binding");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        for verb in [".mesh people status {}", ".mesh files request {} docs/a.md"] {
+                            let mut fx =
+                                LateJoiner::start("repl-first-contact-blocked-binding").await;
+                            let to_a = fx.to_a.clone();
+                            let identity_of_a =
+                                current_identity(&mesh_paths(&fx.a.tmp).identity_path)
+                                    .unwrap()
+                                    .address_hash()
+                                    .to_hex_string();
+                            let now = SystemTime::now();
+                            let proof = KnockProof {
+                                identity_hash: identity_of_a.clone(),
+                                name_hash: hex_lower(
+                                    session_destination_name(&fx.a.runtime.current_instance_id())
+                                        .as_name_hash_slice(),
+                                ),
+                                last_seen: now,
+                            };
+                            let trust = fx.b.runtime.trust();
+                            trust
+                                .trust_destination(
+                                    &MeshOn(
+                                        fx.b.runtime.peers(),
+                                        parking_lot::Mutex::new(vec![(to_a.clone(), proof)]),
+                                    ),
+                                    &to_a,
+                                    TrustOptions::default(),
+                                    now,
+                                )
+                                .unwrap();
+                            trust
+                                .block_identity(fx.ctx.app.mesh.as_ref(), &identity_of_a, None, now)
+                                .unwrap();
+                            assert!(fx.b.runtime.peers().get(&to_a).is_none());
+                            assert_eq!(
+                                AskPolicy::ModelCalled.ask_refusal(&trust, &to_a),
+                                Some(AskRefusal::NoGrant)
+                            );
+                            assert_eq!(AskPolicy::HumanTyped.ask_refusal(&trust, &to_a), None);
+
+                            let line = verb.replace("{}", &to_a);
+                            let tail = if verb.contains("status") {
+                                STATUS_REFUSAL_TAIL.to_string()
+                            } else {
+                                request_refusal_tail(&to_a, None)
+                            };
+                            let before = stdout_lines().len();
+                            let err = fx.asks_for_a(&line).await.unwrap_err().to_string();
+                            let printed = stdout_lines()[before..].join("\n");
+                            assert!(printed.contains(&fx.waiting_line()), "{line}: {printed}");
+                            assert!(err.ends_with(&tail), "{line}: {err}");
+                            assert_eq!(
+                                trust.authorize(&identity_of_a, &to_a).rule,
+                                Rule::IdentityBlocked
+                            );
+                            fx.stop().await;
+                        }
+                    });
+                }
+
                 /// `.mesh status`, `.mesh files fetch` and `.mesh files request` to an unheard destination
                 /// ask for it, file the answer, then refuse the way they refuse any heard peer
                 /// this node does not trust, never with the unanswered path request sentence.
@@ -50718,6 +51018,41 @@ mod tests {
                         });
                     }
 
+                    /// Without --yes the trust refusal still comes before the
+                    /// confirmation prompt, so a prompt that would say yes is never shown.
+                    #[test]
+                    #[serial]
+                    fn an_untrusted_request_is_refused_before_the_prompt_is_shown() {
+                        let _guard =
+                            TestConfigDirGuard::new("repl-mesh-request-untrusted-unprompted");
+                        let _capture = capture::install();
+                        let _script = prompt_script::install(&[true]);
+                        run_async(async {
+                            let (mut fx, access) =
+                                fixture("repl-mesh-request-untrusted-unprompted").await;
+                            let runtime = fx.started.runtime.clone();
+                            let (untrusted, identity) =
+                                heard_peer(&runtime, "Uma", SystemTime::now());
+                            let verdict = runtime.trust().authorize(&identity, &untrusted);
+                            let standing = runtime.trust().identity_standing(&identity);
+                            let untrusted_refusal = trust_refusal(
+                                &format!("Uma / {}", short(&untrusted)),
+                                verdict,
+                                standing,
+                                &request_refusal_tail(&untrusted, None),
+                            )
+                            .unwrap();
+                            let line = format!(".mesh files request {untrusted} a.md");
+
+                            let before = stdout_lines().len();
+                            assert_eq!(refusal(&mut fx.ctx, &line).await, untrusted_refusal);
+                            assert_eq!(stdout_lines().len(), before);
+                            assert_eq!(prompt_script::prompts_asked(), 0);
+                            assert_nothing_asked(&fx, &access);
+                            fx.stop().await;
+                        });
+                    }
+
                     /// A destination whose identity is blocked is not lifted by trusting
                     /// the destination alone, so the refusal names the unblock first.
                     #[test]
@@ -50766,6 +51101,38 @@ mod tests {
                             assert_eq!(stdout_lines().len(), before);
                             assert_eq!(prompt_script::prompts_asked(), 0);
                             assert_nothing_asked(&fx, &access);
+                            fx.stop().await;
+                        });
+                    }
+
+                    /// A request to a heard, trusted session consults the trust list
+                    /// once: the verdict given before the prompt is the one the send
+                    /// goes out on.
+                    #[test]
+                    #[serial]
+                    fn a_heard_trusted_request_is_judged_by_the_trust_list_once() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-request-judged-once");
+                        let _capture = capture::install();
+                        let _script = prompt_script::install(&[]);
+                        run_async(async {
+                            let (mut fx, access) = fixture("repl-mesh-request-judged-once").await;
+                            access.answer(AccessOutcome::Pending);
+                            let to = fx.stub.destination_hex();
+                            let trust = fx.started.runtime.trust();
+                            let before = trust.authorize_count();
+
+                            sent(
+                                &mut fx,
+                                &access,
+                                &format!(".mesh files request {to} docs/a.md --yes"),
+                            )
+                            .await;
+
+                            assert_eq!(
+                                trust.authorize_count() - before,
+                                1,
+                                "TrustStore::authorize calls during the request"
+                            );
                             fx.stop().await;
                         });
                     }
