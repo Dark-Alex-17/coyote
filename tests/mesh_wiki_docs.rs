@@ -774,7 +774,7 @@ fn the_mesh_page_lists_every_registered_tool_and_counts_them_in_words() {
     let Some(wiki) = wiki_dir() else { return };
     let names = mesh_tool_names();
     let word = match names.len() {
-        9 => "Nine",
+        10 => "Ten",
         count => panic!(
             "src/function/mesh.rs registers {count} mesh__ tools; update Mesh.md and the number word here"
         ),

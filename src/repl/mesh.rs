@@ -13964,7 +13964,7 @@ fn interface_row(i: usize, status: &InterfaceStatus) -> (String, String) {
 
 /// `off` while `mesh.envoy_memory` is off, else how many conversations of how many
 /// identities the store the node serves holds.
-fn envoy_memory_text(runtime: &MeshRuntime) -> String {
+pub(crate) fn envoy_memory_text(runtime: &MeshRuntime) -> String {
     let Some(store) = runtime.envoy_memory() else {
         return "off".to_string();
     };
@@ -26083,6 +26083,7 @@ mod tests {
                             "mesh__list",
                             "mesh__fetch",
                             "mesh__request_access",
+                            "mesh__whoami",
                         ]
                     );
                     let slot = Arc::clone(&ctx.app.mesh);

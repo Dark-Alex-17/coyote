@@ -1746,8 +1746,8 @@ impl MeshRuntime {
     }
 
     /// The name the session this node serves goes by, while `mesh.share_session_name` is
-    /// on; it goes on the status card and, through it, on the envoy's brief, and nowhere
-    /// else.
+    /// on; it goes on the status card and, through it, on the envoy's brief, and in
+    /// `mesh__whoami`'s answer to this session's own model.
     pub(crate) fn shared_session_name(&self) -> Option<String> {
         self.share_session_name
             .then(|| self.instance_row.lock().session.clone())
@@ -1755,7 +1755,7 @@ impl MeshRuntime {
 
     /// The label you gave the session this node serves, from any of your sessions on this
     /// config dir, while `mesh.share_session_name` is on; it goes on the status card in
-    /// place of the session name.
+    /// place of the session name, and in `mesh__whoami`'s answer the same way.
     pub(crate) fn shared_session_label(&self) -> Option<String> {
         if !self.share_session_name {
             return None;

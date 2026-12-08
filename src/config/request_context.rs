@@ -26864,7 +26864,7 @@ mod tests {
             .collect()
     }
 
-    const ALL_MESH_TOOLS: [&str; 9] = [
+    const ALL_MESH_TOOLS: [&str; 10] = [
         "mesh__peers",
         "mesh__send",
         "mesh__ask",
@@ -26874,6 +26874,7 @@ mod tests {
         "mesh__list",
         "mesh__fetch",
         "mesh__request_access",
+        "mesh__whoami",
     ];
 
     /// Puts the mesh declarations in the pool the way an installed node would, with no

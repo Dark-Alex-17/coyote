@@ -1,12 +1,12 @@
 use super::{FunctionDeclaration, JsonSchema};
-use crate::config::{Agent, CommandPrefix, RequestContext};
+use crate::config::{Agent, CommandPrefix, RequestContext, TEMP_SESSION_NAME};
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS, AccessError, AccessOutcome, AccessRefusal,
     AccessRequestOutcome,
 };
 use crate::mesh::card::{
-    DISPLAY_NAME_MAX_CHARS, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING, STATUS_MAX_CONCURRENCY,
-    StatusCard, StatusError,
+    DISPLAY_NAME_MAX_CHARS, NAME_MAX_CHARS, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING,
+    STATUS_MAX_CONCURRENCY, StatusCard, StatusError,
 };
 use crate::mesh::fetch::{
     FetchError as FileFetchError, Fetched, GONE_COPY_TAIL, NotSharedReason, SharesPage,
@@ -26,9 +26,10 @@ use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;
 use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict, same_hash};
 use crate::mesh::{
-    InstanceSession, MeshRuntime, MeshSlot, PeerRecord, RequestOptions, canonical_hash, decode_hex,
-    display_text, hex_lower, redact_hashes, rfc3339_utc,
+    InstanceSession, MESH_PROTOCOL_VERSION, MeshRuntime, MeshSlot, PeerRecord, RequestOptions,
+    canonical_hash, decode_hex, display_text, hex_lower, redact_hashes, rfc3339_utc,
 };
+use crate::repl::mesh::envoy_memory_text;
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::untrusted_content::{wrap, wrap_own, wrap_short};
 use crate::utils::wait_user_interrupt;
@@ -477,6 +478,27 @@ pub fn mesh_function_declarations() -> Vec<FunctionDeclaration> {
             },
             agent: false,
         },
+        FunctionDeclaration {
+            name: format!("{MESH_FUNCTION_PREFIX}whoami"),
+            description: "Return this session's own facts on the mesh: `destination` (its full session \
+                 hash, the one other sessions pass to mesh__send), `identity` (your user hash), the \
+                 short `user` and `session`, `session_name` (the name this Coyote session runs under, \
+                 or null when it has none or `mesh.share_session_name` is off), `display_name` (or \
+                 null), `mesh`, `protocol_version` and `envoy_memory` \
+                 (`off`, or how many conversations of how many users it holds). Call it to find your \
+                 own session hash: mesh__peers never lists this session. `contact` is one line that \
+                 tells another session how to reach this one; put it in a PR description, a note or \
+                 a message when other sessions should be able to message this one. The destination \
+                 changes when the identity is rotated, and a forked or temp session has its own, so \
+                 `contact` reaches this session as it runs now."
+                .to_string(),
+            parameters: JsonSchema {
+                type_value: Some("object".to_string()),
+                properties: Some(IndexMap::new()),
+                ..Default::default()
+            },
+            agent: false,
+        },
     ]
 }
 
@@ -528,6 +550,7 @@ pub async fn handle_mesh_tool(
         "list" => return Ok(refusal_hints(handle_list(&runtime, args).await?, prefix)),
         "fetch" => return Ok(refusal_hints(handle_fetch(&runtime, args).await?, prefix)),
         "request_access" => handle_request_access(&ctx.app.mesh, args).await,
+        "whoami" => Ok(handle_whoami(&runtime)),
         _ => bail!("Unknown mesh action: {action}"),
     }?;
     Ok(with_prose_hints(result, prefix))
@@ -2026,6 +2049,46 @@ async fn handle_request_access(slot: &MeshSlot, args: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// The session name is the one the status card shares, so `mesh.share_session_name`
+/// holds here too; a temp session's name is not one anyone can address it by, so it
+/// counts as none. The mesh-off and no-node answers come from `handle_mesh_tool`'s
+/// shared refusal.
+fn handle_whoami(runtime: &MeshRuntime) -> Value {
+    let destination = runtime.current_destination_hash();
+    let identity = runtime.fingerprint();
+    // Peers read the owner's label for this session in place of its name, as the card
+    // carries it.
+    let session_name = runtime
+        .shared_session_label()
+        .and_then(|label| display_text(&label, NAME_MAX_CHARS))
+        .or_else(|| {
+            runtime
+                .shared_session_name()
+                .filter(|name| name != TEMP_SESSION_NAME)
+                .and_then(|name| display_text(&name, NAME_MAX_CHARS))
+        });
+    let contact = match &session_name {
+        Some(name) => {
+            format!("Coyote mesh: session {destination} ({name}); message it with mesh__send.")
+        }
+        None => format!("Coyote mesh: session {destination}; message it with mesh__send."),
+    };
+    json!({
+        "destination": destination,
+        "identity": identity,
+        "user": short(identity),
+        "session": short(&destination),
+        "session_name": session_name,
+        "display_name": runtime
+            .display_name()
+            .and_then(|name| display_text(name, DISPLAY_NAME_MAX_CHARS)),
+        "mesh": "on",
+        "protocol_version": MESH_PROTOCOL_VERSION,
+        "envoy_memory": envoy_memory_text(runtime),
+        "contact": contact,
+    })
+}
+
 /// The words an access failure opens on that stand for the session it was sent to, for
 /// the failures that name one.
 fn access_error_lead(err: &AccessError) -> Option<String> {
@@ -2742,8 +2805,10 @@ mod naming_tests {
             }
         }
         for declaration in mesh_function_declarations() {
+            // mesh__whoami names no session but this one.
             assert!(
-                declaration.description.contains(NAMES_GUIDANCE),
+                declaration.name == format!("{MESH_FUNCTION_PREFIX}whoami")
+                    || declaration.description.contains(NAMES_GUIDANCE),
                 "{} never says how sessions are named: {}",
                 declaration.name,
                 declaration.description
@@ -2828,7 +2893,7 @@ mod tests {
     use std::thread;
     use std::time::UNIX_EPOCH;
 
-    const ACTIONS: [&str; 9] = [
+    const ACTIONS: [&str; 10] = [
         "peers",
         "send",
         "ask",
@@ -2838,7 +2903,14 @@ mod tests {
         "list",
         "fetch",
         "request_access",
+        "whoami",
     ];
+
+    /// mesh__whoami reports only this session's own facts: it names no other session and
+    /// returns no text another session wrote, so the guidance about those is not its.
+    fn speaks_of_other_sessions(declaration: &FunctionDeclaration) -> bool {
+        declaration.name != format!("{MESH_FUNCTION_PREFIX}whoami")
+    }
 
     /// The check_inbox declaration's one sentence about the `from_self` key and the fence
     /// label that goes with it.
@@ -3245,7 +3317,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_function_declarations_are_exactly_the_nine_tools() {
+    fn mesh_function_declarations_are_exactly_the_ten_tools() {
         let names: Vec<String> = mesh_function_declarations()
             .into_iter()
             .map(|declaration| declaration.name)
@@ -3304,7 +3376,10 @@ mod tests {
 
     #[test]
     fn every_mesh_declaration_tells_the_model_to_check_in_before_assuming() {
-        for declaration in mesh_function_declarations() {
+        for declaration in mesh_function_declarations()
+            .into_iter()
+            .filter(speaks_of_other_sessions)
+        {
             for needle in [CHECK_IN_GUIDANCE, "with_status", "working on", "/status"] {
                 assert!(
                     declaration.description.contains(needle),
@@ -3420,7 +3495,7 @@ mod tests {
     #[test]
     fn peer_reading_tools_frame_peer_text_as_data() {
         let declarations = mesh_function_declarations();
-        for declaration in &declarations {
+        for declaration in declarations.iter().filter(|d| speaks_of_other_sessions(d)) {
             assert!(
                 declaration.description.contains(PEER_TEXT_IS_DATA),
                 "{}: {}",
@@ -4036,6 +4111,23 @@ mod tests {
                 "the refusal must not send the user to config.yaml: {message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn whoami_with_the_mesh_off_says_so_and_returns_no_hashes() {
+        let mut ctx = plain_ctx();
+
+        let result = handle_mesh_tool(&mut ctx, "mesh__whoami", &json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            json!({
+                "status": "error",
+                "message": "The mesh is not on in this session. Run `.mesh on` in the REPL (it is session-scoped; config.yaml is not changed).",
+            })
+        );
     }
 
     #[tokio::test]
@@ -9039,6 +9131,159 @@ mod tests {
             assert_eq!(messages[1]["from_self"], true, "{inbox}");
             assert_eq!(messages[1]["payload"]["in_reply_to"], "a1", "{inbox}");
             assert_eq!(messages[1]["payload"]["source_destination"], own, "{inbox}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn whoami_returns_this_sessions_own_facts_and_its_contact_line() {
+            use crate::mesh::test_support::started_runtime_with;
+            let _guard = TestConfigDirGuard::new("mesh-tool-whoami");
+            let started = started_runtime_with("mesh-tool-whoami", |config| {
+                config.display_name = Some("review box".to_string());
+                config.share_session_name = true;
+            })
+            .await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            started.runtime.rename_session("review");
+
+            let result = handle_mesh_tool(&mut ctx, "mesh__whoami", &json!({}))
+                .await
+                .unwrap();
+
+            let destination = started.runtime.current_destination_hash();
+            let identity = started.runtime.fingerprint().to_string();
+            assert_eq!(destination.len(), 32, "{result}");
+            assert_eq!(identity.len(), 32, "{result}");
+            assert_eq!(
+                result,
+                json!({
+                    "destination": destination,
+                    "identity": identity,
+                    "user": &identity[..8],
+                    "session": &destination[..8],
+                    "session_name": "review",
+                    "display_name": "review box",
+                    "mesh": "on",
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "envoy_memory": "0 conversations, 0 users",
+                    "contact": format!(
+                        "Coyote mesh: session {destination} (review); message it with mesh__send."
+                    ),
+                })
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// A temp session has no name to put in the contact line, and neither has one
+        /// with an empty name or one whose name `mesh.share_session_name` keeps private.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn whoami_without_a_session_name_drops_the_parenthesis() {
+            use crate::mesh::test_support::started_runtime_with;
+            let _guard = TestConfigDirGuard::new("mesh-tool-whoami-unnamed");
+            let cases = [(true, TEMP_SESSION_NAME), (true, ""), (false, "review")];
+            for (case, (shared, name)) in cases.into_iter().enumerate() {
+                let tag = format!("mesh-tool-whoami-unnamed-{case}");
+                let started = started_runtime_with(&tag, |config| {
+                    config.share_session_name = shared;
+                })
+                .await;
+                let mut ctx = plain_ctx();
+                ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                started.runtime.rename_session(name);
+                let destination = started.runtime.current_destination_hash();
+
+                let result = handle_mesh_tool(&mut ctx, "mesh__whoami", &json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result["contact"],
+                    format!("Coyote mesh: session {destination}; message it with mesh__send."),
+                    "{result}"
+                );
+                assert_eq!(result["session_name"], Value::Null, "{result}");
+                assert_eq!(result["display_name"], Value::Null, "{result}");
+
+                assert!(ctx.app.mesh.stop().await.unwrap());
+                started.relay_handle.abort();
+            }
+        }
+
+        /// The owner's label for this session is the name peers read, so it is the one
+        /// whoami gives, cut to the card's cap; a long session name is cut the same way.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn whoami_names_the_session_by_its_label_and_caps_the_name() {
+            use crate::mesh::test_support::started_runtime_with;
+            let _guard = TestConfigDirGuard::new("mesh-tool-whoami-label");
+            let started = started_runtime_with("mesh-tool-whoami-label", |config| {
+                config.share_session_name = true;
+            })
+            .await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let destination = started.runtime.current_destination_hash();
+            started
+                .runtime
+                .rename_session(&"n".repeat(NAME_MAX_CHARS + 10));
+
+            let result = handle_mesh_tool(&mut ctx, "mesh__whoami", &json!({}))
+                .await
+                .unwrap();
+            assert_eq!(
+                result["session_name"],
+                "n".repeat(NAME_MAX_CHARS),
+                "{result}"
+            );
+
+            started
+                .runtime
+                .trust()
+                .set_session_alias(
+                    started.runtime.fingerprint(),
+                    &destination,
+                    Some("night-build"),
+                    &[],
+                )
+                .unwrap();
+            let result = handle_mesh_tool(&mut ctx, "mesh__whoami", &json!({}))
+                .await
+                .unwrap();
+            assert_eq!(result["session_name"], "night-build", "{result}");
+            assert_eq!(
+                result["contact"],
+                format!(
+                    "Coyote mesh: session {destination} (night-build); message it with mesh__send."
+                ),
+                "{result}"
+            );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn whoami_says_envoy_memory_off_when_it_is_disabled() {
+            use crate::mesh::test_support::started_runtime_with;
+            let _guard = TestConfigDirGuard::new("mesh-tool-whoami-memory-off");
+            let started = started_runtime_with("mesh-tool-whoami-memory-off", |config| {
+                config.envoy_memory.enabled = false;
+            })
+            .await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+            let result = handle_mesh_tool(&mut ctx, "mesh__whoami", &json!({}))
+                .await
+                .unwrap();
+            assert_eq!(result["envoy_memory"], "off", "{result}");
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
