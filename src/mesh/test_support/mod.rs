@@ -1185,13 +1185,7 @@ impl Listener {
             status.to_json()["listener_state"].as_str() == Some("listening")
         })
         .await;
-        let mut destination = SingleInputDestination::new(identity, name);
-        arm_destination_caps(&mut destination);
-        for path in paths {
-            destination
-                .register_request_handler(path, adapter.clone(), RequestAllow::All, true)
-                .unwrap();
-        }
+        let destination = served_destination(&adapter, identity, name, paths);
         let dest = transport.register_destination(destination).await;
         let desc = dest.lock().await.desc;
         Self {
@@ -1209,6 +1203,18 @@ impl Listener {
         self.transport.send_packet(packet).await;
     }
 
+    /// Serves `identity`'s `name` destination on `paths` too, behind the same handler,
+    /// without announcing it: a node finds it only by asking for its path.
+    pub(crate) async fn serve_quietly(
+        &self,
+        identity: TransportIdentity,
+        name: DestinationName,
+        paths: &[&str],
+    ) {
+        let destination = served_destination(&self.adapter, identity, name, paths);
+        self.transport.register_destination(destination).await;
+    }
+
     pub(crate) async fn stop(self) {
         self.transport
             .iface_manager()
@@ -1216,6 +1222,25 @@ impl Listener {
             .await
             .stop_interface(self.iface);
     }
+}
+
+/// A destination armed by the node's own `arm_destination_caps`, with `adapter`
+/// behind every path in `paths`.
+#[cfg(unix)]
+fn served_destination(
+    adapter: &Arc<LibraryHandler>,
+    identity: TransportIdentity,
+    name: DestinationName,
+    paths: &[&str],
+) -> SingleInputDestination {
+    let mut destination = SingleInputDestination::new(identity, name);
+    arm_destination_caps(&mut destination);
+    for path in paths {
+        destination
+            .register_request_handler(path, adapter.clone(), RequestAllow::All, true)
+            .unwrap();
+    }
+    destination
 }
 
 /// One `/get` round as the fake propagation node saw it.

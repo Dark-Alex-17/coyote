@@ -880,7 +880,10 @@ impl MeshRuntime {
             &destination.identity,
             &node,
             |origin| access_message(request, origin),
-            &options.propagation,
+            &PropagationOptions {
+                foreground: options.request.foreground,
+                ..options.propagation
+            },
         )
         .await
         .map_err(|err| match err {

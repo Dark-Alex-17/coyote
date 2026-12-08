@@ -14101,7 +14101,8 @@ mod mesh_docs {
             "has come back since the route was last heard (rnsd's row or this session's own copy, whichever is later, when rnsd is the session's only way in)",
             "A route over an interface that is up always wins over one over an interface that is down, whatever their hops.",
             "`rnpath -d` is no longer needed after a move.",
-            "A route over an interface that is up, and not just asked for, gets no extra try: its failure is reported as it is.",
+            "A link that does not come up over a route on an interface that is up, and not just asked for, gets the same drop, one ask and one more try; background requests do that at most once a minute per session (a retry inside the minute only tries the link once more), while a command you type always does.",
+            "A link that came up but could not carry the request is reported as it is.",
         ] {
             assert!(
                 moving.contains(needle),
@@ -14112,11 +14113,20 @@ mod mesh_docs {
         for needle in [
             stale,
             "It says the session may have left only when its row says it left",
-            "Over a route that is up and was not just asked for, a link that does not come up is reported as it is.",
+            "Over a route that is up and was not just asked for, a link that does not come up gets the same drop, one ask and one more try before it is reported; in the background (the model's tools, the envoy, status cards) that happens at most once a minute per session, and a retry inside that minute tries the link once more without dropping or asking. A command you type always drops and asks.",
         ] {
             assert!(
                 commands.contains(needle),
                 "Mesh-Commands.md does not quote {needle:?}"
+            );
+        }
+        for gone in [
+            "gets no extra try: its failure is reported as it is",
+            "a link that does not come up is reported as it is",
+        ] {
+            assert!(
+                !moving.contains(gone) && !commands.contains(gone),
+                "a mesh page still says {gone:?}, which predates the drop-and-ask on a sound path"
             );
         }
     }

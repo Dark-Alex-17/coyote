@@ -339,13 +339,15 @@ pub(crate) struct MinedStamp {
 }
 
 /// `path_requested` says the caller already sent a path request for the node during this
-/// post, so a link that finds no path fails without asking again.
+/// post, so a link that finds no path fails without asking again. `foreground` marks a
+/// post for a command the user typed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PropagationOptions {
     pub link_timeout: Duration,
     pub transfer_timeout: Duration,
     pub reject_window: Duration,
     pub path_requested: bool,
+    pub foreground: bool,
 }
 
 impl Default for PropagationOptions {
@@ -355,6 +357,7 @@ impl Default for PropagationOptions {
             transfer_timeout: PROPAGATION_TRANSFER_TIMEOUT,
             reject_window: PROPAGATION_REJECT_WINDOW,
             path_requested: false,
+            foreground: false,
         }
     }
 }

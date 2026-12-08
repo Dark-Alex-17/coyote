@@ -349,6 +349,10 @@ pub(crate) struct PeerTable {
     /// The rows whose `served_instances` held this node's id when it started, cleared
     /// from the rows so a mark on disk speaks for one run only.
     served_previous_run: Mutex<BTreeSet<String>>,
+    /// When this node swept or evicted each destination, so `persist` does not write
+    /// back the row as the file still held it. Held in memory only; an entry older than
+    /// `PEER_TTL` is dropped, since a disk row it would hold back is expired by then.
+    removed: Mutex<BTreeMap<String, SystemTime>>,
     /// Runs as each write of a changed table begins.
     #[cfg(test)]
     persist_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -400,6 +404,7 @@ impl PeerTable {
             route_alive: Mutex::new(BTreeMap::new()),
             own_instance: Mutex::new(None),
             served_previous_run: Mutex::new(BTreeSet::new()),
+            removed: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             persist_hook: Mutex::new(None),
         })
@@ -454,6 +459,7 @@ impl PeerTable {
     pub(crate) fn observe(&self, sighting: PeerSighting, now: SystemTime) -> PeerChange {
         self.link_failed.lock().remove(&sighting.destination_hash);
         let mut peers = self.inner.lock();
+        self.removed.lock().remove(&sighting.destination_hash);
         let change = match peers.get_mut(&sighting.destination_hash) {
             Some(record) => {
                 record.follow(sighting);
@@ -493,6 +499,7 @@ impl PeerTable {
             self.presence.lock().remove(&oldest);
             self.announce_clocks.lock().remove(&oldest);
             self.route_alive.lock().remove(&oldest);
+            self.removed.lock().insert(oldest, now);
         }
         self.dirty.store(true, Ordering::Release);
         change
@@ -753,13 +760,16 @@ impl PeerTable {
         let mut link_failed = self.link_failed.lock();
         let mut presence = self.presence.lock();
         let mut announce_clocks = self.announce_clocks.lock();
+        let mut removed = self.removed.lock();
         for hash in &expired {
             peers.remove(hash);
             link_failed.remove(hash);
             presence.remove(hash);
             announce_clocks.remove(hash);
             route_alive.remove(hash);
+            removed.insert(hash.clone(), now);
         }
+        removed.retain(|_, at| now.duration_since(*at).unwrap_or_default() < PEER_TTL);
         if !expired.is_empty() {
             self.dirty.store(true, Ordering::Release);
         }
@@ -790,13 +800,21 @@ impl PeerTable {
             .inspect_err(|_| self.dirty.store(true, Ordering::Release))
     }
 
-    /// Writes this table's rows under the table's lock, merging the served marks of the
-    /// file as it is now: each row keeps the marks other nodes on the cache dir wrote for
-    /// it and this node's own mark as held in memory, never this node's mark read back
-    /// from the disk, since `claim_served` cleared it on purpose. Rows only on the disk
-    /// are not adopted. A file this build cannot read holds nothing to merge and is
-    /// replaced, but for one of another readable version, which is refused and left as
-    /// it is.
+    /// Writes the table under the table's lock, merged with the file as it is now, which
+    /// every session on the cache dir shares. A row this node holds is written as held,
+    /// unless the file's row for that destination has a strictly later `last_seen`; then
+    /// the file's row is written. `last_seen` alone orders the two, so a change that
+    /// does not move it, such as `left_at` or a compatibility verdict, is decided by
+    /// whichever session writes. A row only on the disk is not adopted into memory; it
+    /// is written back unless it is expired or this node swept or evicted that
+    /// destination at or after the row's `last_seen`. Either way each row keeps the
+    /// served marks other nodes on the cache dir wrote for it and this node's own mark as
+    /// held in memory, never this node's mark read back from the disk, since
+    /// `claim_served` cleared it on purpose. Past `PEER_TABLE_MAX_ENTRIES` rows, rows only
+    /// on the disk are left out first, the least recently seen first, so a session never
+    /// writes out a row it holds. A file this build cannot read holds nothing to merge
+    /// and is replaced, but for one of another readable version, which is refused and
+    /// left as it is.
     fn persist(&self) -> Result<()> {
         let _held = acquire_mesh_lock(
             &self.path.with_added_extension("lock"),
@@ -810,14 +828,33 @@ impl PeerTable {
             }
             Ok(Err(PeerFileParse::Corrupt(_))) | Err(_) => Vec::new(),
         };
-        let mut marks_on_disk: BTreeMap<String, BTreeSet<String>> = on_disk
-            .into_iter()
-            .map(|record| (record.destination_hash, record.served_instances))
-            .collect();
+        let now = SystemTime::now();
+        // Rows before removals, so a sweep or eviction in between cannot let the disk's copy back.
+        let held = self.inner.lock().clone();
+        let removed = {
+            let mut removed = self.removed.lock();
+            removed.retain(|_, at| now.duration_since(*at).unwrap_or_default() < PEER_TTL);
+            removed.clone()
+        };
+        let mut rows = held.clone();
+        let mut marks_on_disk: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for mut record in on_disk {
+            let hash = record.destination_hash.clone();
+            let written = match held.get(&hash) {
+                Some(mine) => record.last_seen > mine.last_seen,
+                None => {
+                    !is_expired(&record, now)
+                        && removed.get(&hash).is_none_or(|at| record.last_seen > *at)
+                }
+            };
+            marks_on_disk.insert(hash.clone(), std::mem::take(&mut record.served_instances));
+            if written {
+                rows.insert(hash, record);
+            }
+        }
         let own = self.own_instance.lock().clone();
-        let peers = self
-            .snapshot()
-            .into_iter()
+        let mut peers: Vec<PeerRecord> = rows
+            .into_values()
             .map(|mut record| {
                 let mut served = marks_on_disk
                     .remove(&record.destination_hash)
@@ -826,7 +863,10 @@ impl PeerTable {
                 // the whole truth.
                 if let Some(own) = &own {
                     served.remove(own);
-                    if record.served_instances.contains(own) {
+                    if held
+                        .get(&record.destination_hash)
+                        .is_some_and(|mine| mine.served_instances.contains(own))
+                    {
                         served.insert(own.clone());
                     }
                 }
@@ -834,6 +874,16 @@ impl PeerTable {
                 record
             })
             .collect();
+        if peers.len() > PEER_TABLE_MAX_ENTRIES {
+            peers.sort_by_key(|record| {
+                (
+                    !held.contains_key(&record.destination_hash),
+                    std::cmp::Reverse(record.last_seen),
+                )
+            });
+            peers.truncate(PEER_TABLE_MAX_ENTRIES);
+            peers.sort_by(|a, b| a.destination_hash.cmp(&b.destination_hash));
+        }
         let file = PeerTableFile {
             version: PEER_TABLE_VERSION,
             peers,
@@ -2403,6 +2453,163 @@ mod tests {
                 .is_empty(),
             "the stale mark of node-1 is not resurrected"
         );
+    }
+
+    /// Two sessions on one cache dir each file a different peer: whichever writes last
+    /// keeps the other's row in the file.
+    #[test]
+    fn two_sessions_on_one_cache_dir_keep_each_others_rows() {
+        for first_to_write in [0, 1] {
+            let tmp = TempDir::new("peers-rows-merge");
+            let path = tmp.path.join("mesh").join("peers.json");
+            let t0 = SystemTime::now();
+            let tables = [
+                PeerTable::load(path.clone(), t0).unwrap(),
+                PeerTable::load(path.clone(), t0).unwrap(),
+            ];
+            tables[0].observe(sighting("aa", None), t0);
+            tables[1].observe(sighting("bb", None), t0);
+            tables[first_to_write].persist_if_dirty().unwrap();
+            tables[1 - first_to_write].persist_if_dirty().unwrap();
+
+            let reloaded = PeerTable::load(path, t0).unwrap();
+            assert_eq!(
+                hashes(&reloaded),
+                ["aa", "bb"],
+                "table {first_to_write} wrote first"
+            );
+        }
+    }
+
+    fn write_rows(path: &Path, rows: Vec<PeerRecord>) {
+        fs::write(path, serde_json::to_vec(&file_of(rows)).unwrap()).unwrap();
+    }
+
+    /// A destination this table swept is not written back from the disk while the disk
+    /// row was heard no later than the sweep, write after write; a disk row heard after
+    /// it is another session's fresh sighting and is kept.
+    #[test]
+    fn a_swept_row_stays_out_of_the_file_until_it_is_heard_after_the_sweep() {
+        let tmp = TempDir::new("peers-swept-merge");
+        let path = tmp.path.join("mesh").join("peers.json");
+        let real = SystemTime::now();
+        let t0 = real - PEER_TTL - Duration::from_secs(600);
+        let swept_at = t0 + PEER_TTL;
+        let table = PeerTable::load(path.clone(), t0).unwrap();
+        table.observe(sighting("gone", None), t0);
+        table.observe(sighting("kept", None), real);
+        table.persist().unwrap();
+        assert_eq!(table.sweep(swept_at), ["gone"]);
+
+        write_rows(
+            &path,
+            vec![record("gone", 1, swept_at - Duration::from_secs(600))],
+        );
+        table.persist().unwrap();
+        assert_eq!(
+            hashes(&PeerTable::load(path.clone(), real).unwrap()),
+            ["kept"]
+        );
+        table.persist().unwrap();
+        assert_eq!(
+            hashes(&PeerTable::load(path.clone(), real).unwrap()),
+            ["kept"],
+            "stays gone"
+        );
+
+        let heard_later = swept_at + Duration::from_secs(300);
+        write_rows(&path, vec![record("gone", 1, heard_later)]);
+        table.persist().unwrap();
+        let reloaded = PeerTable::load(path, real).unwrap();
+        assert_eq!(hashes(&reloaded), ["gone", "kept"]);
+        assert_eq!(reloaded.get("gone").unwrap().last_seen, heard_later);
+    }
+
+    /// A row only on the disk that is already expired is not written back, though this
+    /// table never held or removed it.
+    #[test]
+    fn an_expired_row_only_on_the_disk_is_not_written_back() {
+        let (table, _tmp) = table("peers-expired-merge");
+        fs::create_dir_all(table.path.parent().unwrap()).unwrap();
+        let long_ago = SystemTime::now() - PEER_TTL - Duration::from_secs(600);
+        write_rows(&table.path, vec![record("old", 1, long_ago)]);
+        table.persist().unwrap();
+        let Ok(written) = parse_peer_file(&fs::read(&table.path).unwrap()) else {
+            panic!("the written file reads back");
+        };
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    /// A destination this table evicted for room is held back from the disk the same way
+    /// a swept one is, and the merged write keeps the cap by leaving out rows only on the
+    /// disk, however recently seen, before any row this table holds.
+    #[test]
+    fn an_evicted_row_stays_out_of_the_file_and_the_merge_keeps_the_cap() {
+        let (table, _tmp) = table("peers-evicted-merge");
+        let base = SystemTime::now() - Duration::from_secs(7_200);
+        let at = |secs| base + Duration::from_secs(secs);
+        for i in 0..PEER_TABLE_MAX_ENTRIES {
+            table.observe(sighting(&format!("{i:04}"), None), at(i as u64));
+        }
+        let evicted_at = at(5_000);
+        table.observe(sighting("newcomer", None), evicted_at);
+        assert!(table.get("0000").is_none());
+        fs::create_dir_all(table.path.parent().unwrap()).unwrap();
+
+        write_rows(&table.path, vec![record("0000", 1, at(100))]);
+        table.persist().unwrap();
+        let written = PeerTable::load(table.path.clone(), at(5_000)).unwrap();
+        assert!(written.get("0000").is_none());
+        assert_eq!(written.snapshot().len(), PEER_TABLE_MAX_ENTRIES);
+
+        write_rows(&table.path, vec![record("0000", 1, at(5_001))]);
+        table.persist().unwrap();
+        let written = PeerTable::load(table.path.clone(), at(5_001)).unwrap();
+        let hashes = hashes(&written);
+        assert_eq!(hashes.len(), PEER_TABLE_MAX_ENTRIES);
+        assert!(
+            !hashes.contains(&"0000".to_string()),
+            "a row only on the disk makes room first"
+        );
+        assert!(
+            hashes.contains(&"0001".to_string()),
+            "a held row is kept, however old"
+        );
+    }
+
+    /// Two sessions hold the same row: whichever writes last, the file holds the row with
+    /// the later `last_seen`, with the served mark of the session whose row lost.
+    #[test]
+    fn a_row_both_sessions_hold_is_written_from_the_later_sighting() {
+        for first_to_write in [0, 1] {
+            let tmp = TempDir::new("peers-shared-merge");
+            let path = tmp.path.join("mesh").join("peers.json");
+            let t0 = SystemTime::now() - Duration::from_secs(600);
+            let tables = [
+                PeerTable::load(path.clone(), t0).unwrap(),
+                PeerTable::load(path.clone(), t0).unwrap(),
+            ];
+            tables[0].claim_served("node-1");
+            tables[1].claim_served("node-2");
+            tables[0].observe(sighting("aa", Some("Older")), t0);
+            tables[0].mark_served("aa");
+            let later = t0 + Duration::from_secs(60);
+            tables[1].observe(sighting("aa", Some("Newer")), later);
+            tables[first_to_write].persist_if_dirty().unwrap();
+            tables[1 - first_to_write].persist_if_dirty().unwrap();
+
+            let row = PeerTable::load(path, t0).unwrap().get("aa").unwrap();
+            assert_eq!(
+                (row.display_name.as_deref(), row.last_seen),
+                (Some("Newer"), later),
+                "table {first_to_write} wrote first"
+            );
+            assert_eq!(
+                row.served_instances,
+                BTreeSet::from(["node-1".to_string()]),
+                "table {first_to_write} wrote first"
+            );
+        }
     }
 
     #[test]

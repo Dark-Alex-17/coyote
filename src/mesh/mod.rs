@@ -93,6 +93,7 @@ pub(crate) use propagation_fetch::{
 pub(crate) use propagation_nodes::{
     CONFIGURED_NODE_ASK_GAP, NodePurpose, PROPAGATION_NODE_TTL, PropagationNodeRecord,
 };
+pub(crate) use protocol::MESH_PROTOCOL_VERSION;
 pub(crate) use request::{RequestOptions, redact_hashes, short};
 pub(crate) use routes::with_progress;
 
