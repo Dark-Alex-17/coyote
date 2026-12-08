@@ -57,10 +57,10 @@ use crate::mesh::knock::{
 };
 use crate::mesh::message::{
     Departure, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END, HELD_REPLY_FOR_DEPARTED,
-    INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS,
-    PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError, answered_not_as_coyote,
-    held_sentence, left_mesh_hint_when, unanswered_path_request, unreachable_cause,
-    unreachable_head,
+    INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PATH_REFRESH_WAIT,
+    PEER_LINE_MAX_CHARS, PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError,
+    answered_not_as_coyote, held_sentence, left_mesh_hint_when, unanswered_path_request,
+    unreachable_cause, unreachable_head,
 };
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
@@ -892,11 +892,12 @@ fn heading_anchors(page: &str) -> BTreeSet<String> {
     anchors
 }
 
-/// A markdown table: the heading it sits under, its header cells and its body rows as
-/// (line, cells).
+/// A markdown table: the heading it sits under, its header cells, the cell count of its
+/// `---` separator and its body rows as (line, cells).
 struct Table<'a> {
     heading: Option<&'a str>,
     header: Vec<String>,
+    separator_cells: usize,
     rows: Vec<(usize, Vec<String>)>,
 }
 
@@ -965,6 +966,7 @@ fn tables(page: &str) -> Vec<Table<'_>> {
             out.push(Table {
                 heading,
                 header: table_cells(line),
+                separator_cells: table_cells(lines[at + 1].1).len(),
                 rows,
             });
             at = next;
@@ -978,6 +980,56 @@ fn tables(page: &str) -> Vec<Table<'_>> {
 /// A cell holding one code span, without its backticks.
 fn unbacktick(cell: &str) -> Option<&str> {
     cell.strip_prefix('`')?.strip_suffix('`')
+}
+
+/// The tables of `text` outside fenced blocks, each as one `Vec` of cells per row with the
+/// header first, and a cell that is exactly one code span read as the text inside it, as
+/// the page shows it. The separator and every body row have the header's cell count.
+fn markdown_tables(label: &str, text: &str) -> Vec<Vec<Vec<String>>> {
+    let shown = |cells: Vec<String>| -> Vec<String> {
+        cells
+            .into_iter()
+            .map(|cell| {
+                unbacktick(&cell)
+                    .filter(|code| !code.contains('`'))
+                    .map(str::to_string)
+                    .unwrap_or(cell)
+            })
+            .collect()
+    };
+    tables(text)
+        .into_iter()
+        .map(|table| {
+            let width = table.header.len();
+            assert_eq!(
+                table.separator_cells, width,
+                "{label}: a table's separator has not the header's cell count: {:?}",
+                table.header
+            );
+            let mut rows = vec![shown(table.header)];
+            for (_, cells) in table.rows {
+                assert_eq!(
+                    cells.len(),
+                    width,
+                    "{label}: a row has not the header's cell count: {cells:?}"
+                );
+                rows.push(shown(cells));
+            }
+            rows
+        })
+        .collect()
+}
+
+/// The header and body rows of the first table in `text`, as `markdown_tables` reads them.
+fn markdown_table(label: &str, text: &str) -> Vec<Vec<String>> {
+    markdown_tables(label, text)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            panic!(
+                "{label} has no markdown table (a header row, a `---` separator and body rows):\n{text}"
+            )
+        })
 }
 
 /// The rows of `page`'s tables whose first cell is the code span `prefix<key>`, `key` a
@@ -2299,21 +2351,15 @@ fn trust_label_list_hits(label: &str, section: &str) -> Vec<String> {
     }
 }
 
-/// `label: ...` unless a row of the first text sample in `section` names its user as the
-/// people list names your own sessions.
+/// `label: ...` unless a row of the first table in `section` names its user as the people
+/// list names your own sessions.
 fn own_session_row_hits(label: &str, section: &str) -> Vec<String> {
-    let Some(sample) = section
-        .split("```text\n")
-        .nth(1)
-        .and_then(|block| block.split("\n```").next())
-    else {
-        return vec![format!("{label}: the section has no text sample")];
+    let Some(table) = markdown_tables(label, section).into_iter().next() else {
+        return vec![format!("{label}: the section has no table")];
     };
-    let named = sample
-        .lines()
-        .filter_map(|line| line.strip_prefix('│'))
-        .map(|row| row.split('┆').next().unwrap_or(row))
-        .any(|user| user.trim() == YOU);
+    let named = table[1..]
+        .iter()
+        .any(|cells| cells.first().is_some_and(|user| user == YOU));
     if named {
         Vec::new()
     } else {
@@ -2369,51 +2415,6 @@ fn text_samples(section: &str) -> Vec<&str> {
         .skip(1)
         .map(|block| block.split_once("\n```").map_or(block, |(body, _)| body))
         .collect()
-}
-
-/// The rows of the box-drawn table in `sample`, header first, each as its trimmed cells:
-/// the `.mesh` tables draw the outer border with a solid bar and the seams between cells
-/// with a dashed one. Every line of the table is one width and every row has the header's
-/// cell count, as the renderer draws it.
-fn boxed_table(label: &str, sample: &str) -> Vec<Vec<String>> {
-    let lines: Vec<&str> = sample
-        .lines()
-        .skip_while(|line| !line.starts_with('┌'))
-        .take_while(|line| !line.starts_with('└'))
-        .collect();
-    assert!(
-        !lines.is_empty(),
-        "{label}: no box-drawn table in the sample:\n{sample}"
-    );
-    let width = lines[0].chars().count();
-    assert!(
-        lines.iter().all(|line| line.chars().count() == width),
-        "{label}: the table's lines are not all one width:\n{sample}"
-    );
-    let rows: Vec<Vec<String>> = lines
-        .iter()
-        .filter(|line| line.starts_with('│'))
-        .map(|line| {
-            // Dropping the text after the last bar costs a row that lacks its closing
-            // bar a cell, so the count check below catches one padded to the width.
-            let mut cells: Vec<String> = line
-                .split(['│', '┆'])
-                .map(|cell| cell.trim().to_string())
-                .collect();
-            cells.remove(0);
-            cells.pop();
-            cells
-        })
-        .collect();
-    assert!(
-        !rows.is_empty(),
-        "{label}: the table has no rows:\n{sample}"
-    );
-    assert!(
-        rows.iter().all(|row| row.len() == rows[0].len()),
-        "{label}: a row has not the header's cell count:\n{sample}"
-    );
-    rows
 }
 
 /// `label: ...` unless the `last announce` sentence of `section` names the start
@@ -3721,7 +3722,8 @@ fn the_people_list_section_names_every_trust_label_the_code_prints() {
 
 #[test]
 fn the_people_list_sample_names_your_own_sessions_as_the_code_does() {
-    let sample = format!("```text\n│ {YOU} ┆ review ┆\n│ Bob ┆ 7c8d9e0f ┆\n```\n");
+    let sample =
+        format!("| user | session |\n| --- | --- |\n| {YOU} | review |\n| Bob | 7c8d9e0f |\n");
     assert_eq!(
         own_session_row_hits("fixture", &sample),
         Vec::<String>::new()
@@ -3729,7 +3731,7 @@ fn the_people_list_sample_names_your_own_sessions_as_the_code_does() {
     assert_eq!(
         own_session_row_hits(
             "fixture",
-            &sample.replacen(&format!("│ {YOU} "), "│ me ", 1)
+            &sample.replacen(&format!("| {YOU} |"), "| me |", 1)
         ),
         [format!("fixture: no sample row names its user {YOU:?}")]
     );
@@ -4004,7 +4006,7 @@ fn the_people_list_section_quotes_the_legend_as_the_code_renders_it() {
         "the legend says `hourly`; reword the pages and this pin with the heartbeat"
     );
     let fixture = format!(
-        "```text\n┌──┐\n└──┘\n1 user and 2 sessions.\n{PEOPLE_HELP_POINTER}\n```\n\n{}\n",
+        "| user |\n| --- |\n| Bob |\n\n```text\n1 user and 2 sessions.\n{PEOPLE_HELP_POINTER}\n```\n\n{}\n",
         stale_legend()
     );
     assert_eq!(
@@ -4033,9 +4035,9 @@ fn the_people_list_section_quotes_the_legend_as_the_code_renders_it() {
 /// The `.mesh people list` section quotes the stale marker whole, the fixed parts of the
 /// superseded and left markers (a lead without the space that ends it, since the page is
 /// flattened), and, as its second text sample, the key-changed line with
-/// placeholders; its first sample is headed as `render_peers` heads the table, and every
-/// line between the table and the count line is a key-changed line led by the short
-/// session hash of a row, never a table cell.
+/// placeholders; its table is headed as `render_peers` heads it, and every line of its
+/// first text sample, the lines under the table, before the count line is a key-changed
+/// line led by the short session hash of a row, never a table cell.
 #[test]
 fn the_people_list_sample_heads_its_table_and_quotes_the_markers_as_the_code_renders_them() {
     let key_changed = format!("<dest8> {KEY_CHANGED_LEAD}<new8> <age>;");
@@ -4055,9 +4057,9 @@ fn the_people_list_sample_heads_its_table_and_quotes_the_markers_as_the_code_ren
         .expect("Mesh-Commands.md has a `.mesh people list` section");
     let mut hits = phrase_hits(label, &people, &needles);
     let samples = text_samples(&people);
-    let sample = *samples
-        .first()
-        .expect("the `.mesh people list` section opens with a text sample");
+    let lines_under = *samples.first().expect(
+        "the `.mesh people list` section quotes the lines under its table in a text sample",
+    );
     if !samples
         .get(1)
         .is_some_and(|quoted| quoted.starts_with(&key_changed))
@@ -4066,7 +4068,7 @@ fn the_people_list_sample_heads_its_table_and_quotes_the_markers_as_the_code_ren
             "{label}: the second text sample does not open with {key_changed:?}"
         ));
     }
-    let table = boxed_table("the `.mesh people list` sample", sample);
+    let table = markdown_table(&format!("{label}'s `.mesh people list` section"), &people);
     if table[0] != PEERS_TABLE_HEADER {
         hits.push(format!(
             "{label}: the sample is headed {:?}, not {PEERS_TABLE_HEADER:?}",
@@ -4079,10 +4081,8 @@ fn the_people_list_sample_heads_its_table_and_quotes_the_markers_as_the_code_ren
         .map(|(_, session)| session)
         .collect();
     let count = format!(" {SESSIONS_WORD}.");
-    let key_changes: Vec<&str> = sample
+    let key_changes: Vec<&str> = lines_under
         .lines()
-        .skip_while(|line| !line.starts_with('└'))
-        .skip(1)
         .take_while(|line| !line.ends_with(&count))
         .collect();
     if key_changes.is_empty() {
@@ -4364,12 +4364,8 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
     let label = "Mesh-Commands.md";
     let show = section(&wiki_page(&wiki, label), "### `.mesh config show`")
         .expect("Mesh-Commands.md has a `.mesh config show` section");
-    let sample = text_samples(&show)
-        .into_iter()
-        .find(|sample| sample.starts_with('┌'))
-        .expect("the `.mesh config show` section has a text block that is a table");
-    let rows = boxed_table("the `.mesh config show` sample", sample);
-    assert_eq!(rows[0], INFO_TABLE_HEADER, "the sample's header:\n{sample}");
+    let rows = markdown_table(&format!("{label}'s `.mesh config show` section"), &show);
+    assert_eq!(rows[0], INFO_TABLE_HEADER, "the sample's header: {rows:?}");
     let keys: Vec<&str> = rows[1..].iter().map(|row| row[0].as_str()).collect();
     assert_eq!(
         keys,
@@ -4383,7 +4379,7 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
             ENVOY_MEMORY_KEY,
             PROPAGATION_NODES_KEY,
         ],
-        "the sample is the node facts of a fresh node, in the order the code draws them:\n{sample}"
+        "the sample is the node facts of a fresh node, in the order the code draws them: {rows:?}"
     );
     let shown = rows
         .iter()
@@ -4392,7 +4388,7 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
     assert_eq!(
         shown,
         Some(interface.as_str()),
-        "the {interface_key} row is not the default interface's label and state:\n{sample}"
+        "the {interface_key} row is not the default interface's label and state: {rows:?}"
     );
     let deployment = "Mesh-Deployment.md";
     let host = section(
@@ -4417,55 +4413,49 @@ fn the_knocks_and_shares_samples_use_the_code_table_headers() {
         SHARE_VERDICT_PROTECTED,
         SHARE_VERDICT_NOT_ALLOWED,
     ];
-    let fixture = "┌───┬───┐\n│ a ┆ b │\n├───┼───┤\n│ c ┆ d │\n└───┴───┘\nafter";
+    let fixture = "| `a` | b |\n| --- | --- |\n| c | `d` and `e` |\nafter";
     assert_eq!(
-        boxed_table("fixture", fixture),
-        [["a", "b"], ["c", "d"]].map(|row| row.map(str::to_string).to_vec())
+        markdown_table("fixture", fixture),
+        [["a", "b"], ["c", "`d` and `e`"]].map(|row| row.map(str::to_string).to_vec())
     );
 
     let Some(wiki) = wiki_dir() else { return };
     let commands = wiki_page(&wiki, "Mesh-Commands.md");
     let requests = section(&commands, "### `.mesh access requests`")
         .expect("Mesh-Commands.md has a `.mesh access requests` section");
-    let samples: Vec<&str> = text_samples(&requests)
-        .into_iter()
-        .filter(|sample| sample.contains('┌'))
-        .collect();
+    let samples = markdown_tables(
+        "Mesh-Commands.md's `.mesh access requests` section",
+        &requests,
+    );
     assert_eq!(
         samples.len(),
         1,
         "the `.mesh access requests` section carries one table sample:\n{requests}"
     );
     assert_eq!(
-        boxed_table("the `.mesh access requests` sample", samples[0])[0],
-        KNOCKS_TABLE_HEADER,
-        "the `.mesh access requests` sample's header:\n{}",
+        samples[0][0], KNOCKS_TABLE_HEADER,
+        "the `.mesh access requests` sample's header: {:?}",
         samples[0]
     );
 
     let sharing = wiki_page(&wiki, "Mesh-File-Sharing.md");
     let list = section(&sharing, "### `.mesh files list`")
         .expect("Mesh-File-Sharing.md has a `.mesh files list` section");
-    let samples: Vec<&str> = text_samples(&list)
-        .into_iter()
-        .filter(|sample| sample.contains('┌'))
-        .collect();
+    let samples = markdown_tables("Mesh-File-Sharing.md's `.mesh files list` section", &list);
     assert_eq!(
         samples.len(),
         2,
         "the `.mesh files list` section carries the rules sample and the --effective sample:\n{list}"
     );
     assert_eq!(
-        boxed_table("the `.mesh files list` sample", samples[0])[0],
-        SHARE_RULES_TABLE_HEADER,
-        "the `.mesh files list` sample's header:\n{}",
+        samples[0][0], SHARE_RULES_TABLE_HEADER,
+        "the `.mesh files list` sample's header: {:?}",
         samples[0]
     );
-    let effective = boxed_table("the `.mesh files list --effective` sample", samples[1]);
+    let effective = &samples[1];
     assert_eq!(
         effective[0], EFFECTIVE_SHARES_TABLE_HEADER,
-        "the `.mesh files list --effective` sample's header:\n{}",
-        samples[1]
+        "the `.mesh files list --effective` sample's header: {effective:?}"
     );
     let hits: Vec<String> = effective[1..]
         .iter()
@@ -4477,18 +4467,20 @@ fn the_knocks_and_shares_samples_use_the_code_table_headers() {
         effective[1..]
             .iter()
             .any(|cells| cells[1] == SHARE_VERDICT_SHARED),
-        "the `--effective` sample shows no file a fetch would get as `{SHARE_VERDICT_SHARED}`:\n{}",
-        samples[1]
+        "the `--effective` sample shows no file a fetch would get as `{SHARE_VERDICT_SHARED}`: {effective:?}"
     );
 }
 
 #[test]
 #[should_panic(expected = "fixture: a row has not the header's cell count")]
-fn boxed_table_refuses_a_row_that_does_not_close_with_the_bar() {
-    boxed_table(
-        "fixture",
-        "┌───┬───┐\n│ a ┆ b │\n├───┼───┤\n│ c ┆ d  \n└───┴───┘",
-    );
+fn markdown_table_refuses_a_row_without_the_header_s_cell_count() {
+    markdown_table("fixture", "| a | b |\n| --- | --- |\n| c |");
+}
+
+#[test]
+#[should_panic(expected = "fixture: a table's separator has not the header's cell count")]
+fn markdown_table_refuses_a_separator_without_the_header_s_cell_count() {
+    markdown_table("fixture", "| a | b |\n| --- |\n| c | d |");
 }
 
 /// The Commands page's conventions bullet says a waiting command prints a progress line,
@@ -4972,10 +4964,17 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 /// `PATH_REQUEST_TIMEOUT` holds, followed by the tail its surface appends. The Deployment
 /// and Platform pages tell the restart story as a path request, the Configuration page's
 /// Timers section names the wait and the sweep that skips it, and the three REPL verbs'
-/// pages quote the route line.
+/// pages quote the route line. The listing refresh is told with the numbers the code
+/// holds (`PATH_REFRESH_WAIT`, `PATH_REFRESH_MAX`, `PATH_REFRESH_GAP`) by the `mesh__peers`
+/// declaration (checked on every run), the people list entry, the Timers section and
+/// Mesh.md's `mesh__peers` row, that row and the Relay gotchas tell the background
+/// warm-up, and no mesh page still says a listing only reads the paths held.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
     let timeout = PATH_REQUEST_TIMEOUT.as_secs();
+    let refresh_wait = PATH_REFRESH_WAIT.as_secs();
+    let refresh_max = source_reads::const_u64("src/mesh/message.rs", "PATH_REFRESH_MAX");
+    let refresh_gap = source_reads::const_secs("src/mesh/routes.rs", "PATH_REFRESH_GAP");
     let cause = unreachable_cause();
     assert!(
         cause.starts_with("could not be reached: you asked the network for a route to it"),
@@ -5049,11 +5048,24 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         "a request to one peer (`.mesh people status`, `.mesh messaging send`, a `mesh__ask`) from a restarted node reaches a peer it already knew at once, without waiting for a heartbeat".to_string(),
         "A bulletin (`.mesh messaging broadcast`) still goes only to peers the transport already has a route to".to_string(),
         "The answer to a path request is not a sighting: `last seen` does not move, and `mesh.peer.discovered` does not fire".to_string(),
-        format!("reports such a peer unreachable at once rather than waiting {timeout} s for each"),
+        format!("ask this host's rnsd only for the paths it already holds, waiting up to {refresh_wait} s in total"),
+        format!("reports a peer rnsd holds no path to unreachable at once rather than waiting {timeout} s for each"),
+        "it asks rnsd at join, and again when an rnsd interface comes back up, for the paths rnsd already holds to the peers in the table, in the background".to_string(),
     ];
     let verbs = [format!("{named_head} {FETCH_UNREACHABLE_TAIL}"), route_line];
-    let timers = [format!(
-        "waits up to {timeout} s for the network to answer a path request; that wait is fixed, and the status sweep skips it"
+    let timers = [
+        format!(
+            "waits up to {timeout} s for the network to answer a path request; that wait is fixed, and the status sweep skips it"
+        ),
+        format!(
+            "asks this host's rnsd only for the paths it already holds, up to {refresh_max} per listing, waiting up to {refresh_wait} s in total for all of them, and asks the same path again at most once every {refresh_gap} s"
+        ),
+    ];
+    let listing = [format!(
+        "The listing never asks the network beyond this host's rnsd: when your session reaches it only through that rnsd, the listing first asks rnsd for the paths rnsd already holds and your session lost, up to {refresh_max} per listing and waiting up to {refresh_wait} s in all, and asks for the same path at most once every {refresh_gap} s"
+    )];
+    let peers_row = [format!(
+        "a path this host's rnsd already holds is asked for before the rows are read, up to {refresh_wait} s in all, and the session also asks rnsd for those paths in the background when it joins and when an rnsd interface comes back up, so a restarted session reaches the peers it already knew without a listing"
     )];
     let peers_keys = ["`session_gone: true`", "`reachable`", "`left_secs_ago`"].map(String::from);
     let peers = mesh_declaration("peers").description;
@@ -5063,8 +5075,20 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             "the mesh__peers description does not name {key}"
         );
     }
-    let quotes: [(&str, Option<&str>, &[String]); 8] = [
+    let declared = format!(
+        "a path the local rnsd already holds is asked for first, up to {refresh_wait} s in all"
+    );
+    assert!(
+        flat(&peers).contains(&declared),
+        "the mesh__peers description does not say {declared:?}"
+    );
+    let quotes: [(&str, Option<&str>, &[String]); 10] = [
         ("Mesh-Commands.md", Some("### `.mesh status`"), &status),
+        (
+            "Mesh-Commands.md",
+            Some("### `.mesh people list`"),
+            &listing,
+        ),
         ("Mesh-Commands.md", Some("### `.mesh access ask`"), &ask),
         ("Mesh-Platform-Support.md", None, &platform),
         (
@@ -5076,6 +5100,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         ("Mesh-File-Sharing.md", Some("## The verbs"), &verbs),
         ("Mesh-Configuration.md", Some("## Timers"), &timers),
         ("Mesh.md", None, &peers_keys),
+        ("Mesh.md", None, &peers_row),
     ];
     for (_, _, needles) in quotes {
         assert_phrase_fixture(needles);
@@ -5093,6 +5118,20 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             None => (page.to_string(), text),
         };
         hits.extend(phrase_hits(&label, &text, needles));
+    }
+    for (page, text) in wiki_pages(&wiki) {
+        if !page.starts_with("Mesh") {
+            continue;
+        }
+        let text = flat(&text);
+        for retired in [
+            "such a peer unreachable at once",
+            "only reads the paths the transport already holds",
+        ] {
+            if text.contains(retired) {
+                hits.push(format!("{page}: still says {retired:?}"));
+            }
+        }
     }
     report("restart-story quotes the pages do not carry", &hits);
 }
@@ -8870,17 +8909,16 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let page = read(wiki.join("Mesh-Commands.md"));
         let peers_section = section("Mesh-Commands.md", &page, "### `.mesh people list`");
-        let sample = peers_section
-            .split("```text\n")
-            .nth(1)
-            .and_then(|block| block.split("\n```").next())
-            .expect("the `.mesh people list` section opens with a text sample");
-        let table = boxed_table("the `.mesh people list` sample", sample);
-        let footer: Vec<&str> = sample
-            .lines()
-            .skip_while(|line| !line.starts_with('└'))
-            .skip(1)
-            .collect();
+        let (above_lines, lines_block) = peers_section.split_once("```text\n").expect(
+            "the `.mesh people list` section quotes the lines under its table in a text sample",
+        );
+        let lines_block = lines_block.split("\n```").next().unwrap();
+        let sample = format!("{above_lines}```text\n{lines_block}");
+        let table = markdown_table(
+            "Mesh-Commands.md's `.mesh people list` section",
+            above_lines,
+        );
+        let footer: Vec<&str> = lines_block.lines().collect();
         let name_line = const_str(mesh, "NAME_ADDRESSING_LINE");
         assert!(
             !footer.contains(&name_line.as_str()),
@@ -9023,13 +9061,10 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let page = read(wiki.join("Mesh-Commands.md"));
         let peers_section = section("Mesh-Commands.md", &page, "### `.mesh people list`");
-        let sample = peers_section
-            .split("```text\n")
-            .nth(1)
-            .and_then(|block| block.split("\n```").next())
-            .expect("the `.mesh people list` section opens with a text sample");
-        let names: Vec<(String, String)> = boxed_table("the `.mesh people list` sample", sample)
-            [1..]
+        let names: Vec<(String, String)> = markdown_table(
+            "Mesh-Commands.md's `.mesh people list` section",
+            &peers_section,
+        )[1..]
             .iter()
             .map(|cells| (cells[0].clone(), cells[1].clone()))
             .collect();
@@ -9192,7 +9227,7 @@ mod mesh_docs {
     /// The `envoy_memory:` block is documented wherever the other mesh keys are: the template,
     /// the example, the README table and the Configuration page's yaml block and Keys table
     /// each carry all seven keys; the template, example and wiki yaml lines are byte-equal;
-    /// and `enabled`'s README and wiki rows say the memory is off by default.
+    /// and `enabled`'s README and wiki rows say what `false` does.
     /// `prune_unused_after_days` applies whether or not the memory is enabled, so its wiki
     /// condition says when set.
     #[test]
@@ -9235,10 +9270,10 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("README.md has no `mesh.envoy_memory.{key}` row"))
                 .to_string()
         };
-        let off_by_default = |label: &str, row: String| {
+        let says_what_false_does = |label: &str, row: String| {
             assert!(
-                row.contains("off by default"),
-                "{label}'s `envoy_memory.enabled` row does not say the memory is off by default: {row}"
+                row.contains("`false`"),
+                "{label}'s `envoy_memory.enabled` row does not say what `false` does: {row}"
             );
         };
 
@@ -9260,7 +9295,7 @@ mod mesh_docs {
                 "config.example.yaml's `envoy_memory.{key}` line differs from the template"
             );
             if key == "enabled" {
-                off_by_default("README.md", readme_row(key));
+                says_what_false_does("README.md", readme_row(key));
             } else {
                 assert!(
                     template_line.ends_with("must be 1 or more)"),
@@ -9293,7 +9328,7 @@ mod mesh_docs {
                 "Mesh-Configuration.md's `envoy_memory.{key}` line differs from the template"
             );
             if key == "enabled" {
-                off_by_default("Mesh-Configuration.md", wiki_row(key));
+                says_what_false_does("Mesh-Configuration.md", wiki_row(key));
             } else {
                 assert_eq!(
                     table_cells(&wiki_row(key)).last().map(String::as_str),
