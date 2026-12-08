@@ -15,8 +15,9 @@ else
 fi
 
 # emit_baseline prints the node's state update from the BASELINE_* variables,
-# reading the failing test ids on stdin. Every outcome goes on to implement:
-# with no red baseline, verify_tests keeps its plain exit-code verdict.
+# reading the failing test ids on stdin. Every outcome it prints goes on to
+# implement: with no red baseline, verify_tests keeps its plain exit-code
+# verdict. Only a gate_workdir failure, handled before it, ends the run.
 # BASELINE_EXTRA, when set, is appended to the note as its own paragraph.
 # BASELINE_MODE, set only in the round tier, adds baseline_mode,
 # baseline_key and baseline_base.

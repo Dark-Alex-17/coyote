@@ -3564,7 +3564,9 @@ fn path_with(bin: &Path) -> String {
 /// `.worktrees/x` work tree is still byte-unchanged after the gate. A tree
 /// with no such file never runs the formatter without files (on stdin),
 /// with the xargs on PATH and, where it is installed, GNU xargs as
-/// `gxargs` too.
+/// `gxargs` too. A tracked file deleted from the work tree and not staged
+/// is never handed to the formatter, which fails on a missing file as a
+/// real one does.
 #[cfg(unix)]
 #[test]
 fn finalize_gate_default_formatters_leave_nested_work_trees_alone() {
@@ -3579,6 +3581,7 @@ fn finalize_gate_default_formatters_leave_nested_work_trees_alone() {
 seen=0
 for arg in "$@"; do
   case "$arg" in -*) continue ;; esac
+  [ -e "$arg" ] || {{ echo "no such file: $arg"; exit 2; }}
   seen=1
   find "$arg" -type f \( -name '*.go' -o -name '*.py' \) | while IFS= read -r f; do
     printf 'formatted\n' > "$f"
@@ -3677,12 +3680,33 @@ done
             );
         }
     }
+
+    for (label, marker, manifest, ext) in legs {
+        let dir = root.0.join(format!("{label}-deleted"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(marker), manifest).unwrap();
+        fs::write(dir.join(format!("main.{ext}")), "formatted\n").unwrap();
+        fs::write(dir.join(format!("gone.{ext}")), "unformatted\n").unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "fixture"]);
+        fs::remove_file(dir.join(format!("gone.{ext}"))).unwrap();
+        let out = finalize(&dir, &envs);
+        assert_eq!(
+            str_field(item(&out, "fmt"), "verdict"),
+            "green",
+            "{label}: {out}"
+        );
+    }
 }
 
 /// The lint item names the program the lint command runs (its first word
-/// after any VAR=value assignment) and the first line of its `--version`.
-/// A program whose `--version` fails, or hangs, gets no version, the hung
-/// one is killed within seconds, and the lint verdict is unaffected.
+/// after any VAR=value assignment), by its absolute path, and the first line
+/// of its `--version`. A program whose `--version` fails, or hangs, gets no
+/// version, the hung one is killed within seconds, and the lint verdict is
+/// unaffected. A program inside the project is never run with `--version`,
+/// a red lint run still names its program, and a command that is not found
+/// (exit 127) names none.
 #[cfg(unix)]
 #[test]
 fn finalize_gate_records_the_lint_program_and_its_version() {
@@ -3727,7 +3751,7 @@ fn finalize_gate_records_the_lint_program_and_its_version() {
         assert_eq!(str_field(lint_item, "verdict"), "green", "{name}: {out}");
         assert_eq!(
             str_field(lint_item, "tool_path"),
-            path_str(&program),
+            path_str(&program.canonicalize().unwrap()),
             "{name}: {out}"
         );
         assert_eq!(
@@ -3749,6 +3773,48 @@ fn finalize_gate_records_the_lint_program_and_its_version() {
             "{name}: {recorded}"
         );
     }
+
+    let marker = root.0.join("local-lint-ran-with-version");
+    let local = fake_program(
+        &dir.join("scripts"),
+        "lint.sh",
+        &format!(
+            "[ \"$1\" = --version ] && {{ touch '{}'; echo 'local-lint 9'; }}\nexit 0\n",
+            marker.display()
+        ),
+    );
+    let red = fake_program(
+        &bin,
+        "red-lint",
+        "[ \"$1\" = --version ] && { echo 'red-lint 4.5'; exit 0; }\nexit 1\n",
+    );
+    let local = local.canonicalize().unwrap();
+    let red = red.canonicalize().unwrap();
+    let legs = [
+        ("./scripts/lint.sh --all", "green", path_str(&local), ""),
+        ("red-lint --all", "red", path_str(&red), "red-lint 4.5"),
+        ("no-such-lint-program --all", "unavailable", "", ""),
+    ];
+    for (lint, verdict, tool_path, version) in legs {
+        detect_commands(&dir, "", lint);
+        let out = finalize(&dir, &envs);
+        let lint_item = item(&out, "lint");
+        assert_eq!(str_field(lint_item, "verdict"), verdict, "{lint}: {out}");
+        assert_eq!(
+            str_field(lint_item, "tool_path"),
+            tool_path,
+            "{lint}: {out}"
+        );
+        assert_eq!(
+            str_field(lint_item, "tool_version"),
+            version,
+            "{lint}: {out}"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "the project's own lint script was run with --version"
+    );
 }
 
 /// A gate whose step timed out, or whose suite could not be judged, writes

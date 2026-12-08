@@ -110,9 +110,13 @@ _detect_heuristic() {
   # Default formatters get the tree's tracked and unignored files, never `.`:
   # a walk of `.` descends into nested work trees such as .worktrees/* and
   # rewrites other sessions' files, while git lists none of their files.
+  # A tracked file deleted from the work tree is still listed, so the loop
+  # drops every path that is gone before the formatter would fail on it; it
+  # is plain bash because the gate runs the command in a fresh `bash -c`.
   # xargs -r keeps GNU xargs from running the formatter with no file (on
   # stdin) when the list is empty; BSD xargs accepts -r and never does.
   local scoped_files="git ls-files -z -c -o --exclude-standard --"
+  local existing_only="while IFS= read -r -d '' f; do if test -e \"\$f\"; then printf '%s\\0' \"\$f\"; fi; done"
 
   # Go
   if [[ -f "${dir}/go.mod" ]]; then
@@ -120,7 +124,8 @@ _detect_heuristic() {
     if compgen -G "${dir}/.golangci.*" &>/dev/null && command -v golangci-lint &>/dev/null; then
       go_lint="golangci-lint run"
     fi
-    echo "{\"type\":\"go\",\"build\":\"go build ./...\",\"test\":\"go test ./...\",\"check\":\"go vet ./...\",\"lint\":\"${go_lint}\",\"fmt\":\"${scoped_files} '*.go' | xargs -0 -r gofmt -w\"}"
+    DETECT_LINT=${go_lint} DETECT_FMT="${scoped_files} '*.go' | ${existing_only} | xargs -0 -r gofmt -w" \
+      jq -nc '{type: "go", build: "go build ./...", test: "go test ./...", check: "go vet ./...", lint: env.DETECT_LINT, fmt: env.DETECT_FMT}'
     return 0
   fi
 
@@ -172,7 +177,8 @@ _detect_heuristic() {
       check_cmd="uv run ruff check ."
     fi
 
-    echo "{\"type\":\"python\",\"build\":\"\",\"test\":\"${test_cmd}\",\"check\":\"${check_cmd}\",\"lint\":\"${check_cmd}\",\"fmt\":\"${scoped_files} '*.py' '*.pyi' | xargs -0 -r ruff format\"}"
+    DETECT_TEST=${test_cmd} DETECT_CHECK=${check_cmd} DETECT_FMT="${scoped_files} '*.py' '*.pyi' | ${existing_only} | xargs -0 -r ruff format --force-exclude" \
+      jq -nc '{type: "python", build: "", test: env.DETECT_TEST, check: env.DETECT_CHECK, lint: env.DETECT_CHECK, fmt: env.DETECT_FMT}'
     return 0
   fi
 

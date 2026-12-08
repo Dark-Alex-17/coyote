@@ -58,6 +58,7 @@ gate_workdir() {
       return 1
     fi
     while IFS= read -r path; do
+      [[ -n "$path" ]] || continue
       planned=$((planned + 1))
       path=$(gate_posix_path "$path")
       [[ "$path" == /* || "$path" =~ ^[A-Za-z]:/ ]] || continue

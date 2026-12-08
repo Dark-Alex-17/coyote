@@ -267,7 +267,7 @@ nodes:
   analyze_fault:
     id: analyze_fault
     type: script
-    description: "Reached when analyze_request dies (iteration cap, API failure). Writes an empty plan whose plan_summary quotes the error, adds a risk naming the fault, scores it 7 and routes to gate_approval (baseline_tests under CODER_AUTOAPPROVE=1), so implement plans from the request itself and the fault shows on the Plan: line. A crash of this script fails the run closed."
+    description: "Reached when analyze_request dies (iteration cap, API failure). Writes an empty plan whose plan_summary quotes the error, adds a risk naming the fault, scores it 7 and routes to gate_approval (baseline_tests under CODER_AUTOAPPROVE=1), so implement plans from the request itself and the fault shows on the Plan: line. With project_dir left unset, the empty plan names no files, so baseline_tests ends the run (end_failure) rather than guess the engine's directory. A crash of this script fails the run closed."
     script: scripts/analyze_fault.sh
     timeout: 5
     fallback: end_failure

@@ -115,21 +115,28 @@ add_result() {
 }
 
 # lint_tool sets LINT_TOOL to {tool_path, tool_version} for lint command $1:
-# where its first word after any VAR=value assignments resolves in DIR, and
-# the first line of `<that> --version`, capped at 200 characters. The version
-# is kept only when it exits 0 within 5 s; it runs in its own process group
-# so a hung one is killed whole. A word that is no file on disk (a builtin, a
-# shell keyword, nothing found) gets an empty version without running
-# anything. Best effort: it never changes a verdict.
+# the absolute path its first word after any VAR=value assignments resolves
+# to in DIR, and the first line of `<that> --version`, capped at 200
+# characters. The version is kept only when it exits 0 within 5 s; it runs in
+# its own process group so a hung one is killed whole. A word that is no file
+# on disk (a builtin, a shell keyword, nothing found) gets an empty path, and
+# a program inside DIR or its work tree TOP gets an empty version, without
+# running anything: a project script need not understand --version. Best
+# effort: it never changes a verdict.
 lint_tool() {
-  local word='' bin version='' ver_file pid ticks=0 rc=0
+  local word='' bin bin_dir version='' ver_file pid ticks=0 rc=0
   local -a words=()
   read -r -a words <<<"$1"
   for word in ${words[@]+"${words[@]}"}; do
     [[ "$word" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || break
   done
   bin=$(cd "$dir" && command -v "$word" 2>/dev/null) || bin=''
-  if [[ "$bin" == */* ]] && ver_file=$(mktemp); then
+  if [[ "$bin" == */* ]] && bin_dir=$(cd "$dir" && cd "$(dirname "$bin")" 2>/dev/null && pwd -P); then
+    bin=${bin_dir%/}/${bin##*/}
+  else
+    bin=''
+  fi
+  if [[ -n "$bin" && "$bin" != "$dir"/* && "$bin" != "$top"/* ]] && ver_file=$(mktemp); then
     set -m
     (cd "$dir" && exec "$bin" --version) >"$ver_file" 2>/dev/null </dev/null &
     pid=$!

@@ -121,6 +121,7 @@ fn fixture_dir(label: &str) -> TempDirGuard {
 fn project_cache_file(dir: &Path) -> PathBuf {
     let mut cmd = Command::new("python3");
     isolated_cache(&mut cmd);
+    hermetic_git_env(&mut cmd);
     let output = cmd
         .arg("-B")
         .arg(asset(".shared/cache_root.py"))
@@ -9874,8 +9875,11 @@ fn run_utils_snippet(snippet: &str, envs: &[(&str, &str)]) -> (i32, String, Stri
 
 /// Runner targets are read under a shell that forces color. A `task` that
 /// colors its listing whenever FORCE_COLOR or CLICOLOR_FORCE is set, even
-/// with NO_COLOR, and a `just` that always colors still yield their
-/// targets, and so does a Makefile.
+/// with NO_COLOR, still yields its targets. A `just` that lists nothing
+/// while FORCE_COLOR or CLICOLOR_FORCE is set, and lists its targets only
+/// under NO_COLOR=1, proves the listing runs without the one and with the
+/// other. The make leg only checks the target regex: make targets are read
+/// from the Makefile, with no runner.
 #[cfg(unix)]
 #[test]
 fn detect_heuristic_reads_runner_targets_under_forced_color() {
@@ -9902,7 +9906,14 @@ fi
             "just",
             r#"#!/bin/sh
 [ "$1" = --summary ] || exit 1
-printf '\033[1mbuild\033[0m \033[1mtest\033[0m\n'
+if [ -n "$FORCE_COLOR" ] || [ -n "$CLICOLOR_FORCE" ]; then
+  exit 3
+fi
+if [ "$NO_COLOR" = 1 ]; then
+  printf 'build test\n'
+else
+  printf '\033[1mcolored\033[0m\n'
+fi
 "#,
         ),
     ];
