@@ -389,12 +389,12 @@ fn the_tui_with_mesh_disabled_never_joins() {
     assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
 }
 
-/// The full-screen UI cannot ask whether to send, so a bulletin without `--yes` is
-/// refused with the verb's usage in the slash sigil, and the same bulletin with a
-/// `--yes` after its quoted text is confirmed: with no trusted session it reports
-/// that nothing was sent, and no refusal follows it.
+/// A bulletin without `--yes` asks in a dialog that shows what a bulletin reaches: a
+/// no or an Esc sends nothing, a yes goes on to the empty report of a mesh with no
+/// trusted session, and a `--yes` after the quoted text goes there without asking.
+/// Every answer closes the dialog.
 #[test]
-fn a_tui_broadcast_takes_yes_after_the_quoted_text_and_its_refusal_says_so() {
+fn a_tui_broadcast_asks_in_a_dialog_unless_yes_follows_the_quoted_text() {
     let relay = SilentRelay::start();
     let dir = fresh_config_dir("mesh-tui-broadcast-yes");
     let _guard = TempDirGuard(dir.clone());
@@ -405,27 +405,105 @@ fn a_tui_broadcast_takes_yes_after_the_quoted_text_and_its_refusal_says_so() {
     wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
     wait_for_marker(&mut pty, &dir, "MESH_STARTED");
     pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
+    let command = "/mesh messaging broadcast \"hi\"";
+    let sent_nothing = "No trusted session has a known path right now";
+    let dialog = [
+        "Send the bulletin?",
+        "every session you trust that has a known path",
+        "y = yes",
+    ];
+    let assert_closed = |frame: &str, what: &str| {
+        assert!(
+            !frame.contains("y=yes") && !frame.contains("Esc=cancel"),
+            "the dialog is still up after {what}: {frame}"
+        );
+    };
 
     let typed_at = pty.raw().len();
-    pty.send(b"/mesh messaging broadcast \"hi\"\r").unwrap();
-    wait_for_mesh_text(&mut pty, "cannot ask this yet", typed_at, "the refusal");
-    repainted_frame_showing(
+    pty.send(format!("{command}\r").as_bytes()).unwrap();
+    wait_for_the_modal(&mut pty, typed_at, command, &dialog);
+    pty.read_for(HOTKEY_GAP);
+    pty.send(b"n").unwrap();
+    wait_for_mesh_text(
         &mut pty,
-        "Send the bulletin? The full-screen UI cannot ask this yet; pass --yes before the text, \
-         or after it when the text is quoted, to confirm: /mesh messaging broadcast [--yes] \"text\"",
-        "the refusal spelled with the slash usage",
+        "Nothing was sent.",
+        typed_at,
+        "the declined bulletin",
     );
+    let frame = squeezed(&repainted_frame_showing(
+        &mut pty,
+        "Nothing was sent.",
+        "the declined bulletin",
+    ));
+    assert_closed(&frame, "a no");
+    let declined = frame
+        .rfind(&squeezed(command))
+        .unwrap_or_else(|| panic!("the declined line is not in the transcript: {frame}"));
+    let after = &frame[declined..];
+    assert!(after.contains(&squeezed("Nothing was sent.")), "{after}");
+    assert!(
+        !after.contains(&squeezed(sent_nothing)) && !after.contains("Bulletin"),
+        "a no sends nothing: {after}"
+    );
+
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
+    let typed_at = pty.raw().len();
+    pty.send(format!("{command}\r").as_bytes()).unwrap();
+    wait_for_the_modal(&mut pty, typed_at, command, &dialog);
+    esc_cancels_the_modal(&mut pty, command);
+    // The declined bulletin's line is already on screen, so the frame waited for shows
+    // the line twice.
+    let nothing_sent = squeezed("Nothing was sent.");
+    let mut frame = String::new();
+    for _ in 0..REPAINTS {
+        frame = squeezed(&flipped_frame(&mut pty));
+        if frame.matches(&nothing_sent).count() >= 2 {
+            break;
+        }
+    }
+    let cancelled = frame
+        .rfind(&squeezed(command))
+        .unwrap_or_else(|| panic!("the cancelled line is not in the transcript: {frame}"));
+    let since = &frame[cancelled..];
+    assert!(
+        since.contains(&nothing_sent),
+        "the bulletin cancelled with Esc never said so: {frame}"
+    );
+    assert!(
+        !since.contains(&squeezed(sent_nothing)) && !since.contains("Bulletin"),
+        "an Esc sends nothing: {since}"
+    );
+
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
+    let typed_at = pty.raw().len();
+    pty.send(format!("{command}\r").as_bytes()).unwrap();
+    wait_for_the_modal(&mut pty, typed_at, command, &dialog);
+    pty.read_for(HOTKEY_GAP);
+    pty.send(b"y").unwrap();
+    wait_for_mesh_text(&mut pty, sent_nothing, typed_at, "the confirmed bulletin");
+    let frame = squeezed(&repainted_frame_showing(
+        &mut pty,
+        sent_nothing,
+        "the confirmed bulletin",
+    ));
+    assert_closed(&frame, "a yes");
 
     pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
     let typed_at = pty.raw().len();
     pty.send(b"/mesh messaging broadcast \"hi\" --yes\r")
         .unwrap();
-    let sent_nothing = "No trusted session has a known path right now";
     wait_for_mesh_text(
         &mut pty,
         sent_nothing,
         typed_at,
         "the empty bulletin report",
+    );
+    let since = squeezed(&strip_ansi(&String::from_utf8_lossy(
+        &pty.raw()[typed_at..],
+    )));
+    assert!(
+        !since.contains("Esc=cancel"),
+        "a --yes after the quoted text asks nothing: {since}"
     );
     let frame = squeezed(&repainted_frame_showing(
         &mut pty,
@@ -437,10 +515,6 @@ fn a_tui_broadcast_takes_yes_after_the_quoted_text_and_its_refusal_says_so() {
         .unwrap_or_else(|| panic!("the confirmed line is not in the transcript: {frame}"));
     let after = &frame[confirmed..];
     assert!(after.contains(&squeezed(sent_nothing)), "{after}");
-    assert!(
-        !after.contains(&squeezed("cannot ask this yet")),
-        "a --yes after the quoted text confirms: {after}"
-    );
 
     pty.send(b"\x04").unwrap();
     let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();

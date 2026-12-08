@@ -60,6 +60,7 @@ use crate::mesh::{
     human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
     rfc3339_utc, short, span_text,
 };
+use crate::prompt::Prompter;
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
 use crate::supervisor::mailbox::EnvelopePayload;
@@ -581,18 +582,24 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         bail!(MESH_NEEDS_SESSION);
     };
     let cwd = env::current_dir()?;
+    let mut shown = Vec::new();
     if preview {
-        out_text(&render_on_preview(
-            &config,
-            &session_name,
-            fresh,
-            shared_count(ctx),
-        ));
+        let text = render_on_preview(&config, &session_name, fresh, shared_count(ctx));
+        shown.push(out_text_shown(&text));
     }
     if let Some(warning) = cwd_warning(&cwd, dirs::home_dir().as_deref()) {
-        err_text(&warning);
+        let warning = live_prefix().render_hints(&warning).into_owned();
+        err_path_text(&warning);
+        shown.push(warning);
     }
-    if !confirm_or_flag(&on_question(&config), "--yes", yes)? {
+    let shown = shown.join("\n");
+    if !confirm_or_flag_showing(
+        ctx.prompter.as_ref(),
+        &on_question(&config),
+        (!shown.is_empty()).then_some(shown.as_str()),
+        "--yes",
+        yes,
+    )? {
         out_text("Mesh stays off.");
         return Ok(());
     }
@@ -655,7 +662,7 @@ async fn turn_off(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     }
     let question =
         "Turn mesh off? Other sessions lose this one and the mesh__* tools leave the tool catalog.";
-    if !confirm_or_flag(question, "--yes", args.has("--yes"))? {
+    if !confirm_or_flag(ctx.prompter.as_ref(), question, "--yes", args.has("--yes"))? {
         out_text("Mesh stays on.");
         return Ok(());
     }
@@ -1525,7 +1532,7 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
         question.push_str(&format!(" {}", kept_for_model_text(view.unread_by_model)));
     }
     question.push_str(" This cannot be undone.");
-    if !confirm_or_flag(&question, "--yes", yes)? {
+    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
@@ -1641,7 +1648,7 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
         "Remove {count} ({size}) staged under {}? They are copies other sessions sent; this cannot be undone.",
         inbox_root.display()
     );
-    if !confirm_or_flag(&question, "--yes", yes)? {
+    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
@@ -2336,7 +2343,8 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         out_path_text(&joined_text(lines, "\n").render(live_prefix()));
         return Ok(());
     }
-    out_path_text(&joined_text(lines, "\n").render(live_prefix()));
+    let rows = joined_text(lines, "\n").render(live_prefix());
+    out_path_text(&rows);
     let count = questions.len();
     let open_questions = plural(count, "open question", "open questions");
     let question = if silent {
@@ -2344,7 +2352,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     } else {
         format!("Dismiss {open_questions}? Each asker hears that {HUMAN_DECLINED}.")
     };
-    if !confirm_or_flag(&question, "--yes", yes)? {
+    if !confirm_preview_or_flag(ctx.prompter.as_ref(), &rows, &question, "--yes", yes)? {
         out_path_text(&NoticeText::from(NOTHING_CHANGED).render(live_prefix()));
         return Ok(());
     }
@@ -2632,26 +2640,27 @@ async fn message(
     let trust = runtime.trust();
     let who = runtime.who_at(&destination);
     let name = who.to_string();
-    out_path_text(
-        &send_confirmation(
-            &name,
-            &destination,
-            trust_label(
-                trust.authorize(&peer.identity_hash, &destination),
-                trust.identity_standing(&peer.identity_hash),
-            ),
-        )
-        .render(live_prefix()),
-    );
+    let mut preview = send_confirmation(
+        &name,
+        &destination,
+        trust_label(
+            trust.authorize(&peer.identity_hash, &destination),
+            trust.identity_standing(&peer.identity_hash),
+        ),
+    )
+    .render(live_prefix());
+    out_path_text(&preview);
     if let Some(attachment) = &attachment {
-        out_path_text(&attaching_notice(attachment, &destination));
+        let notice = attaching_notice(attachment, &destination);
+        out_path_text(&notice);
+        preview = format!("{preview}\n{notice}");
     }
-    if !confirm_or_flag_for_text(
+    if !confirm_preview_or_flag(
+        ctx.prompter.as_ref(),
+        &preview,
         "Send it?",
         "--yes",
         yes_first || outgoing.yes,
-        "messaging",
-        "send",
     )? {
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
@@ -3858,13 +3867,13 @@ async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let runtime = live(ctx)?;
-    out_text(BROADCAST_NOTICE);
-    if !confirm_or_flag_for_text(
+    let notice = out_text_shown(BROADCAST_NOTICE);
+    if !confirm_preview_or_flag(
+        ctx.prompter.as_ref(),
+        &notice,
         "Send the bulletin?",
         "--yes",
         outgoing.yes,
-        "messaging",
-        "broadcast",
     )? {
         out_text("Nothing was sent.");
         return Ok(());
@@ -3909,7 +3918,7 @@ async fn sync(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     let mut failed = 0;
     for target in targets {
         let outcome = tokio::select! {
-            outcome = runtime.fetch_propagated_from(&LoggingInboundSink, target) => outcome,
+            outcome = runtime.fetch_propagated_from(&LoggingInboundSink, target, true) => outcome,
             _ = wait_user_interrupt(Some(abort_signal)) => {
                 out_text("Sync interrupted.");
                 return Ok(());
@@ -3991,16 +4000,21 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         bail!(refusal);
     }
     let intro = KnockIntro::new(args.intro.as_deref().unwrap_or(""))?;
-    out_path_text(
-        &knock_confirmation(
-            &name,
-            &destination,
-            trust_label(verdict, standing),
-            intro.as_str(),
-        )
-        .render(live_prefix()),
-    );
-    if !confirm_or_flag("Ask to be trusted?", "--yes", args.yes)? {
+    let preview = knock_confirmation(
+        &name,
+        &destination,
+        trust_label(verdict, standing),
+        intro.as_str(),
+    )
+    .render(live_prefix());
+    out_path_text(&preview);
+    if !confirm_preview_or_flag(
+        ctx.prompter.as_ref(),
+        &preview,
+        "Ask to be trusted?",
+        "--yes",
+        args.yes,
+    )? {
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
@@ -4156,7 +4170,7 @@ async fn request(
         valid.paths.len(),
         valid.paths.join(", ")
     );
-    if !confirm_or_flag(&question, "--yes", args.yes)? {
+    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", args.yes)? {
         out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
         return Ok(());
     }
@@ -4835,13 +4849,19 @@ fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_text(&lines.join("\n"));
         return Ok(());
     }
-    if !preview.rows.is_empty() {
+    let shown = (!preview.rows.is_empty()).then(|| {
         let mut lines = vec![format!("Forgetting {subject}:")];
         lines.extend(preview.rows);
-        out_text(&lines.join("\n"));
-    }
+        out_text_shown(&lines.join("\n"))
+    });
     let question = format!("Forget {subject}? This cannot be undone.");
-    if !confirm_or_flag(&question, "--yes", args.yes)? {
+    if !confirm_or_flag_showing(
+        ctx.prompter.as_ref(),
+        &question,
+        shown.as_deref(),
+        "--yes",
+        args.yes,
+    )? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
@@ -5283,8 +5303,9 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
             if refused {
                 preview.push_str(" This also lifts the block on it.");
             }
-            out_text(&preview);
-            if !confirm_or_flag(&format!("Trust {who}?"), "--yes", yes)? {
+            let preview = out_text_shown(&preview);
+            let question = format!("Trust {who}?");
+            if !confirm_preview_or_flag(ctx.prompter.as_ref(), &preview, &question, "--yes", yes)? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
@@ -5333,9 +5354,9 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
                     plural(refused, "session", "sessions")
                 ));
             }
-            out_text(&preview);
+            let preview = out_text_shown(&preview);
             let question = format!("Trust {every_session}, now and later?");
-            if !confirm_or_flag(&question, "--yes", yes)? {
+            if !confirm_preview_or_flag(ctx.prompter.as_ref(), &preview, &question, "--yes", yes)? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
@@ -5509,17 +5530,24 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let preview = store.untrust_destination(mesh, &destination, true)?;
             let namer = trust_namer(ctx, &store);
             let who = namer.who(Some(&preview.identity), &destination);
-            out_text(&format!(
+            let disclosure = format!(
                 "This revokes {who}: it can no longer message you, ask your envoy or fetch your files; {} stays known, so they can ask again and you will see the request. {}",
                 who.user,
                 untrusted_tail(&destination, preview.deny_stays)
-            ));
+            );
+            let disclosure = out_text_shown(&disclosure);
             if dry_run {
                 out_text(DRY_RUN_NOTHING_CHANGED);
                 return Ok(());
             }
             let question = format!("Revoke {who}?");
-            if !confirm_or_flag(&question, "--yes", yes)? {
+            if !confirm_preview_or_flag(
+                ctx.prompter.as_ref(),
+                &disclosure,
+                &question,
+                "--yes",
+                yes,
+            )? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
@@ -5952,10 +5980,17 @@ fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let user_clause = preview.identity.as_ref().map_or_else(String::new, |_| {
                 format!("; {} is otherwise unchanged", who.user)
             });
-            out_text(&format!(
+            let disclosure = format!(
                 "This blocks {who}: it is refused and its requests to be trusted are ignored, and any trust you gave it goes{user_clause}."
-            ));
-            if !confirm_or_flag(&format!("Block {who}?"), "--yes", yes)? {
+            );
+            let disclosure = out_text_shown(&disclosure);
+            if !confirm_preview_or_flag(
+                ctx.prompter.as_ref(),
+                &disclosure,
+                &format!("Block {who}?"),
+                "--yes",
+                yes,
+            )? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
@@ -5981,7 +6016,10 @@ fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 identity: &identity,
                 via: via.as_deref(),
             };
-            if block_identity(&store, &namer, mesh, target, yes, note, now)? {
+            let confirm = |preview: &str, question: &str| {
+                confirm_preview_or_flag(ctx.prompter.as_ref(), preview, question, "--yes", yes)
+            };
+            if block_identity(&store, &namer, mesh, target, confirm, note, now)? {
                 reset_knock_surfacing(ctx, &identity);
             }
         }
@@ -5996,7 +6034,7 @@ fn block_identity(
     namer: &Namer,
     mesh: &dyn LiveMesh,
     target: UserTarget<'_>,
-    yes: bool,
+    confirm: impl FnOnce(&str, &str) -> Result<bool>,
     note: Option<String>,
     now: SystemTime,
 ) -> Result<bool> {
@@ -6036,7 +6074,7 @@ fn block_identity(
     {
         memory_clause.push_str(&format!(" {stores}."));
     }
-    out_text(&format!(
+    let disclosure = format!(
         "{}This blocks {user}: every session of {theirs}, now and later, is refused, {their} requests to be trusted are dropped without a word, and any trust you gave {} goes{memory_clause}",
         via_session_clause(namer, identity, target.via),
         if namer.is_you(identity) {
@@ -6044,11 +6082,11 @@ fn block_identity(
         } else {
             "them or their sessions"
         }
-    ));
-    if !confirm_or_flag(
+    );
+    let disclosure = out_text_shown(&disclosure);
+    if !confirm(
+        &disclosure,
         &format!("Block {user} and every session of {theirs}, now and later?"),
-        "--yes",
-        yes,
     )? {
         out_text(NOTHING_CHANGED);
         return Ok(false);
@@ -6096,11 +6134,18 @@ fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let destination = destination_hash(ctx, &target)?;
             let preview = store.undeny_destination(mesh, &destination, true)?;
             let who = session_who(ctx, &store, &destination);
-            out_text(&format!(
+            let disclosure = format!(
                 "This lifts the block on {who}; afterwards {}",
                 unblocked_standing(&namer, &destination, &preview)
-            ));
-            if !confirm_or_flag(&format!("Unblock {who}?"), "--yes", yes)? {
+            );
+            let disclosure = out_text_shown(&disclosure);
+            if !confirm_preview_or_flag(
+                ctx.prompter.as_ref(),
+                &disclosure,
+                &format!("Unblock {who}?"),
+                "--yes",
+                yes,
+            )? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
@@ -6114,12 +6159,19 @@ fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let (identity, via) = user_target(ctx, &target)?;
             let user = namer.user(Some(&identity));
             store.unblock_identity(mesh, &identity, true)?;
-            out_text(&format!(
+            let disclosure = format!(
                 "{}This lifts the block on {user}, so {} may ask to be trusted again; trust is not restored.",
                 via_session_clause(&namer, &identity, via.as_deref()),
                 UserWords::of(&namer, &identity).they
-            ));
-            if !confirm_or_flag(&format!("Unblock {user}?"), "--yes", yes)? {
+            );
+            let disclosure = out_text_shown(&disclosure);
+            if !confirm_preview_or_flag(
+                ctx.prompter.as_ref(),
+                &disclosure,
+                &format!("Unblock {user}?"),
+                "--yes",
+                yes,
+            )? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
@@ -6500,11 +6552,12 @@ fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     } else {
         ""
     };
-    out_path_text(&format!(
+    let intent = format!(
         "{} write to {}: allow `{pattern}` for {audience}{lift}.",
         intent_verb(dry_run),
         target.written_to()
-    ));
+    );
+    out_path_text(&intent);
     if dry_run {
         out_text(DRY_RUN_NOTHING_CHANGED);
         return Ok(());
@@ -6514,7 +6567,7 @@ fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             "Share {} files matching `{pattern}` with {audience}?",
             matches.words
         );
-        if !confirm_or_flag(&question, "--yes", yes)? {
+        if !confirm_preview_or_flag(ctx.prompter.as_ref(), &intent, &question, "--yes", yes)? {
             out_text(NOTHING_CHANGED);
             return Ok(());
         }
@@ -6620,11 +6673,12 @@ fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_path_text(&already);
         return Ok(());
     }
-    out_path_text(&format!(
+    let intent = format!(
         "{} write to {}: deny `{pattern}` to every session.",
         intent_verb(dry_run),
         target.written_to()
-    ));
+    );
+    out_path_text(&intent);
     if dry_run {
         out_text(DRY_RUN_NOTHING_CHANGED);
         return Ok(());
@@ -6634,7 +6688,7 @@ fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             "Deny {} files matching `{pattern}` to every session?",
             matches.words
         );
-        if !confirm_or_flag(&question, "--yes", yes)? {
+        if !confirm_preview_or_flag(ctx.prompter.as_ref(), &intent, &question, "--yes", yes)? {
             out_text(NOTHING_CHANGED);
             return Ok(());
         }
@@ -6758,8 +6812,9 @@ fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     let total: usize = targets.iter().map(|(_, held)| held.len()).sum();
     let matches = describe_matches(&set, &pattern, &root, case_insensitive)?;
+    let mut shown = Vec::new();
     if total > 1 {
-        out_path_text(&format!("`{pattern}` is held by:"));
+        shown.push(format!("`{pattern}` is held by:"));
         let namer = ctx.app.mesh.namer();
         for (layer, held) in &targets {
             for holder in held {
@@ -6778,18 +6833,20 @@ fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                         format!(" (scoped to no user or session: `{}`)", shown_pattern(text))
                     }
                 };
-                out_path_text(&format!("  {}{scope} in {}", holder.kind, path_of(*layer)));
+                shown.push(format!("  {}{scope} in {}", holder.kind, path_of(*layer)));
             }
         }
     }
     for (layer, held) in &targets {
-        out_path_text(&format!(
+        shown.push(format!(
             "{} remove the {} for `{pattern}` from {}.",
             intent_verb(dry_run),
             kind_list(held),
             path_of(*layer)
         ));
     }
+    let shown = shown.join("\n");
+    out_path_text(&shown);
     if dry_run {
         out_text(DRY_RUN_NOTHING_CHANGED);
         return Ok(());
@@ -6808,7 +6865,7 @@ fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             ),
             _ => format!("Remove all {total} rules for `{pattern}`{breadth}?"),
         };
-        if !confirm_or_flag(&question, "--yes", yes)? {
+        if !confirm_preview_or_flag(ctx.prompter.as_ref(), &shown, &question, "--yes", yes)? {
             out_text(NOTHING_CHANGED);
             return Ok(());
         }
@@ -10737,45 +10794,41 @@ fn dropped_warning(dropped: usize) -> String {
     )
 }
 
-/// Asks the human when nothing already said yes: `flag_given` skips the prompt, no
-/// terminal on stdin is an error naming the flag rather than a hang, and any prompt
-/// failure (Ctrl-C, EOF, a broken terminal) counts as no.
-pub(crate) fn confirm_or_flag(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
-    confirm_or_flag_refusing(question, flag, flag_given, || {
-        format!("{question} The full-screen UI cannot ask this yet; pass {flag} to confirm.")
-    })
-}
-
-/// `confirm_or_flag` for a verb that takes free text, whose refusal under the
-/// full-screen UI shows where `flag` goes with the verb's usage line.
-fn confirm_or_flag_for_text(
+/// Asks the human when nothing already said yes: `flag_given` skips the prompt, the
+/// full-screen UI asks through `prompter` as a dialog, no terminal on stdin is an
+/// error naming the flag rather than a hang, and any prompt failure or cancel (Esc,
+/// Ctrl-C, EOF, a broken terminal) counts as no.
+pub(crate) fn confirm_or_flag(
+    prompter: &dyn Prompter,
     question: &str,
     flag: &str,
     flag_given: bool,
-    group: &str,
-    verb: &str,
 ) -> Result<bool> {
-    confirm_or_flag_refusing(question, flag, flag_given, || {
-        flag_around_text_refusal(question, flag, group, verb)
-    })
+    confirm_or_flag_showing(prompter, question, None, flag, flag_given)
 }
 
-fn flag_around_text_refusal(question: &str, flag: &str, group: &str, verb: &str) -> String {
-    let usage = NoticeText::from(verb_usage(group, verb)).render(live_prefix());
-    format!(
-        "{question} The full-screen UI cannot ask this yet; pass {flag} before the text, or after it when the text is quoted, to confirm: {usage}"
-    )
+/// `confirm_or_flag` after printing `preview`. The full-screen UI shows a command's
+/// output only once it returns, so the dialog carries `preview` as its help.
+fn confirm_preview_or_flag(
+    prompter: &dyn Prompter,
+    preview: &str,
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+) -> Result<bool> {
+    confirm_or_flag_showing(prompter, question, Some(preview), flag, flag_given)
 }
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "an inquire prompt on the REPL's terminal; under the TUI the prompt is refused before it is drawn"
+    reason = "an inquire prompt on the REPL's terminal; under the TUI the question goes to the prompter instead"
 )]
-fn confirm_or_flag_refusing(
+fn confirm_or_flag_showing(
+    prompter: &dyn Prompter,
     question: &str,
+    preview: Option<&str>,
     flag: &str,
     flag_given: bool,
-    tui_refusal: impl FnOnce() -> String,
 ) -> Result<bool> {
     #[cfg(test)]
     if let Some(forced_tty) = prompt_script::forced_tty() {
@@ -10784,13 +10837,25 @@ fn confirm_or_flag_refusing(
         });
     }
     if !flag_given && crate::tui::active() {
-        bail!(tui_refusal());
+        let answer = match preview {
+            Some(preview) => crate::prompt::confirm_with_help(prompter, question, false, preview),
+            None => crate::prompt::confirm(prompter, question, false),
+        };
+        return Ok(answer.unwrap_or_else(|err| {
+            // The question can carry a peer's name, which mesh log lines never do.
+            debug!(
+                "mesh confirmation for {flag} read as no: {}",
+                redact_hashes(&format!("{err:#}"))
+            );
+            false
+        }));
     }
     confirm_or_flag_with(
         question,
         flag,
         flag_given,
-        std::io::stdin().is_terminal(),
+        // A test never opens a prompt on the terminal it was started from.
+        !cfg!(test) && std::io::stdin().is_terminal(),
         |question| {
             drain_stale_tty_input();
             Confirm::new(question).with_default(false).prompt().ok()
@@ -10903,6 +10968,13 @@ fn mesh_table(header: &[&str]) -> comfy_table::Table {
 /// Prints `text` with its command hints in the live prefix, as the human types them.
 pub(crate) fn out_text(text: &str) {
     out_path_text(&live_prefix().render_hints(text));
+}
+
+/// `out_text` that returns the text as printed, for a dialog that repeats it.
+fn out_text_shown(text: &str) -> String {
+    let shown = live_prefix().render_hints(text).into_owned();
+    out_path_text(&shown);
+    shown
 }
 
 pub(crate) fn err_text(text: &str) {
@@ -12397,14 +12469,6 @@ fn render_verb_help(group: &str, verb: &str) -> String {
         },
         None => render_help(),
     }
-}
-
-fn verb_usage(group: &str, verb: &str) -> &'static str {
-    COMMANDS
-        .iter()
-        .find(|(g, v, _, _)| *g == group && *v == verb)
-        .map(|(_, _, usage, _)| *usage)
-        .unwrap_or_default()
 }
 
 /// What a command's `--help` says after its one-line summary: one or two plain
@@ -15557,6 +15621,83 @@ mod tests {
     #[test]
     fn an_interrupted_prompt_counts_as_no() {
         assert!(!confirm_or_flag_with("Go?", "--yes", false, true, |_| None).unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn under_the_tui_a_given_flag_confirms_without_asking() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let scripted = crate::prompt::ScriptedPrompter::refusing();
+        assert!(confirm_or_flag(&scripted, "Go?", "--yes", true).unwrap());
+        assert!(scripted.requests().is_empty());
+    }
+
+    /// With the TUI off the prompter is never asked: the question is the terminal's, and
+    /// with no terminal on stdin it is refused naming the flag.
+    #[test]
+    #[serial_test::serial]
+    fn without_the_tui_the_prompter_is_never_asked() {
+        let scripted = crate::prompt::ScriptedPrompter::refusing();
+        let err = confirm_or_flag(&scripted, "Go?", "--yes", false)
+            .unwrap_err()
+            .to_string();
+        assert!(scripted.requests().is_empty());
+        assert!(
+            err.starts_with("Go? Standard input is not a terminal"),
+            "{err}"
+        );
+        assert!(err.ends_with("pass --yes to confirm."), "{err}");
+    }
+
+    /// Under the TUI the question is a confirm through the prompter, and only a yes
+    /// confirms: a no, Esc, Ctrl-C or a failing prompter is a no, never an error.
+    #[test]
+    #[serial_test::serial]
+    fn under_the_tui_the_prompter_asks_and_only_a_yes_confirms() {
+        use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        for (answer, confirmed) in [
+            (PromptAnswer::Confirmed(true), true),
+            (PromptAnswer::Confirmed(false), false),
+            (PromptAnswer::Cancelled, false),
+            (PromptAnswer::Interrupted, false),
+        ] {
+            let scripted = ScriptedPrompter::new(vec![answer.clone()]);
+            assert_eq!(
+                confirm_or_flag(&scripted, "Send the bulletin?", "--yes", false).unwrap(),
+                confirmed,
+                "{answer:?}"
+            );
+            let [req] = scripted.requests().try_into().unwrap();
+            assert_eq!(req.action, PromptAction::Confirm);
+            assert_eq!(req.question, "Send the bulletin?");
+        }
+        let failing = ScriptedPrompter::failing("the terminal went away");
+        assert!(!confirm_or_flag(&failing, "Go?", "--yes", false).unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn under_the_tui_the_dialog_carries_the_preview_as_help() {
+        use crate::prompt::{PromptAnswer, ScriptedPrompter};
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let scripted = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]);
+        assert!(
+            confirm_preview_or_flag(
+                &scripted,
+                BROADCAST_NOTICE,
+                "Send the bulletin?",
+                "--yes",
+                false
+            )
+            .unwrap()
+        );
+        let [req] = scripted.requests().try_into().unwrap();
+        assert_eq!(req.help.as_deref(), Some(BROADCAST_NOTICE));
+        let scripted = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]);
+        assert!(confirm_or_flag(&scripted, "Go?", "--yes", false).unwrap());
+        let [req] = scripted.requests().try_into().unwrap();
+        assert_eq!(req.help, None);
     }
 
     /// The answer prompt: typed text is trimmed, blank or cancelled text is nothing to
@@ -20672,31 +20813,6 @@ mod tests {
         assert_eq!(out.text, "see this --yes");
     }
 
-    /// The full-screen UI's refusal for a text verb shows where `--yes` goes with the
-    /// verb's usage line, spelled in the live prefix.
-    #[test]
-    #[serial_test::serial]
-    fn text_verb_refusal_shows_where_the_flag_goes_in_the_live_prefix() {
-        use crate::config::{LivePrefix, live_prefix_override};
-        let live = LivePrefix::default();
-        live.store(CommandPrefix::Slash);
-        let _prefix = live_prefix_override::install(live);
-        for (question, verb) in [("Send it?", "send"), ("Send the bulletin?", "broadcast")] {
-            let usage = verb_usage("messaging", verb);
-            let slashed = format!("/{}", usage.strip_prefix('.').unwrap());
-            assert_eq!(
-                flag_around_text_refusal(question, "--yes", "messaging", verb),
-                format!(
-                    "{question} The full-screen UI cannot ask this yet; pass --yes before the text, or after it when the text is quoted, to confirm: {slashed}"
-                )
-            );
-        }
-        assert_eq!(
-            flag_around_text_refusal("Send it?", "--yes", "messaging", "send"),
-            "Send it? The full-screen UI cannot ask this yet; pass --yes before the text, or after it when the text is quoted, to confirm: /mesh messaging send <session> [--yes] \"text\" [--attach <path> [--force]]"
-        );
-    }
-
     fn recipient(name: Option<&str>, outcome: RecipientOutcome) -> RecipientReport {
         RecipientReport {
             destination: "ab".repeat(16),
@@ -21120,6 +21236,16 @@ mod tests {
                     ],
                     "the path sink leaves the path alone; the hint sink would not"
                 );
+            }
+
+            #[test]
+            #[serial]
+            fn out_text_shown_returns_the_line_as_printed_under_slash() {
+                let _prefix = installed(CommandPrefix::Slash);
+                let _capture = capture::install();
+                let shown = out_text_shown("`.mesh access unblock session 1a2b3c4d` lifts it.");
+                assert_eq!(shown, "`/mesh access unblock session 1a2b3c4d` lifts it.");
+                assert_eq!(stdout_of_capture(), [shown]);
             }
 
             fn stdout_of_capture() -> Vec<String> {
@@ -33119,6 +33245,11 @@ mod tests {
                         .await
                         .unwrap();
                     assert!(out.contains(NOTHING_CHANGED), "{out}");
+                    assert_eq!(
+                        out.matches("This revokes Tia / ").count(),
+                        1,
+                        "the REPL prints the disclosure once and the prompt does not repeat it: {out}"
+                    );
                     assert_eq!(prompt_script::prompts_asked(), 1);
                     assert_eq!(trust_file(&trust), before);
                     assert_eq!(trust.authorize(&id, &dest).decision, Decision::Allow);
