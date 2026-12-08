@@ -30,6 +30,9 @@
 # more; still failing that way, its verdict is `infra_failure`, and with
 # nothing else red the status is `infra_failure` too.
 #
+# A lint item that ran also says which program ran it: tool_path and
+# tool_version (see lint_tool), both best effort and empty when unknown.
+#
 # Prints {status: green|red|unavailable|infra_failure, tree, items};
 # `unavailable` means nothing new failed but the suite could not be shown
 # green: there is no test command, or a red suite had no base to be compared
@@ -96,17 +99,56 @@ saved=$(mktemp -d)
 trap 'rm -rf "$out_file" "$results_file" "$saved"' EXIT
 
 # add_result appends one result: role $1, command $2, exit $3, duration $4,
-# verdict $5, note $6, with the tail of the last command's output.
+# verdict $5, note $6, with the tail of the last command's output and the
+# fields of JSON object $7 when one is given.
 add_result() {
-  local role=$1 cmd=$2 exit_code=$3 duration=$4 verdict=$5 tail_text=''
+  local role=$1 cmd=$2 exit_code=$3 duration=$4 verdict=$5 tail_text='' extra=${7:-}
+  [[ -n "$extra" ]] || extra='{}'
   if [[ "$verdict" != not_run && -s "$out_file" ]]; then
     tail_text=$(tail -c 2000 "$out_file")
   fi
   RESULT_NOTE=$6 RESULT_TAIL=$tail_text \
     jq -nc --arg role "$role" --arg cmd "$cmd" --argjson exit "$exit_code" --argjson duration "$duration" \
-    --arg verdict "$verdict" \
-    '{role: $role, cmd: $cmd, exit: $exit, duration_s: $duration, verdict: $verdict, note: env.RESULT_NOTE, tail: env.RESULT_TAIL}' \
+    --arg verdict "$verdict" --argjson extra "$extra" \
+    '{role: $role, cmd: $cmd, exit: $exit, duration_s: $duration, verdict: $verdict, note: env.RESULT_NOTE, tail: env.RESULT_TAIL} + $extra' \
     >>"$results_file"
+}
+
+# lint_tool sets LINT_TOOL to {tool_path, tool_version} for lint command $1:
+# where its first word after any VAR=value assignments resolves in DIR, and
+# the first line of `<that> --version`, capped at 200 characters. The version
+# is kept only when it exits 0 within 5 s; it runs in its own process group
+# so a hung one is killed whole. A word that is no file on disk (a builtin, a
+# shell keyword, nothing found) gets an empty version without running
+# anything. Best effort: it never changes a verdict.
+lint_tool() {
+  local word='' bin version='' ver_file pid ticks=0 rc=0
+  local -a words=()
+  read -r -a words <<<"$1"
+  for word in ${words[@]+"${words[@]}"}; do
+    [[ "$word" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || break
+  done
+  bin=$(cd "$dir" && command -v "$word" 2>/dev/null) || bin=''
+  if [[ "$bin" == */* ]] && ver_file=$(mktemp); then
+    set -m
+    (cd "$dir" && exec "$bin" --version) >"$ver_file" 2>/dev/null </dev/null &
+    pid=$!
+    set +m
+    while kill -0 "$pid" 2>/dev/null && (( ticks < 25 )); do
+      sleep 0.2
+      ticks=$((ticks + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+    fi
+    wait "$pid" 2>/dev/null || rc=$?
+    if (( rc == 0 )); then
+      version=$(head -n 1 "$ver_file" | tr -d '\r')
+      version=${version:0:200}
+    fi
+    rm -f "$ver_file"
+  fi
+  LINT_TOOL=$(jq -nc --arg path "$bin" --arg version "$version" '{tool_path: $path, tool_version: $version}')
 }
 
 # run_step runs command $1 and sets STEP_RC, STEP_SECS, STEP_TIMED_OUT and
@@ -322,17 +364,22 @@ for role in check lint; do
     add_result "$role" "" 0 0 not_run "no $role command detected"
     continue
   fi
+  tool='{}'
+  if [[ "$role" == lint ]]; then
+    lint_tool "$c"
+    tool=$LINT_TOOL
+  fi
   run_step "$c"
   if (( STEP_TIMED_OUT == 1 )); then
-    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE"
+    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" timed_out "$STEP_LIMIT_NOTE" "$tool"
   elif [[ -n "$STEP_INFRA_LINE" ]]; then
-    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE"
+    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" infra_failure "$STEP_INFRA_NOTE" "$tool"
   elif (( STEP_RC == 0 )); then
-    add_result "$role" "$c" 0 "$STEP_SECS" green ""
+    add_result "$role" "$c" 0 "$STEP_SECS" green "" "$tool"
   elif [[ "$role" == lint && "$STEP_RC" == 127 ]]; then
-    add_result lint "$c" 127 "$STEP_SECS" unavailable "the detected lint command was not found (exit 127), so lint could not be shown clean"
+    add_result lint "$c" 127 "$STEP_SECS" unavailable "the detected lint command was not found (exit 127), so lint could not be shown clean" "$tool"
   else
-    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" red ""
+    add_result "$role" "$c" "$STEP_RC" "$STEP_SECS" red "" "$tool"
   fi
 done
 

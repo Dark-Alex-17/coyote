@@ -39,20 +39,29 @@ gate_tree_root() {
 # state. It is project_dir, except when resolve_paths recorded that the
 # project_dir variable was left unset: script nodes inherit the engine's
 # working directory, which for a spawned coder is the orchestrator's checkout,
-# not the tree being edited. Then the planned files decide: when every
-# absolute path in files_to_modify / files_to_create lies in one git work
-# tree that does not already contain project_dir, the gates run at that
-# tree's root. Anything else (relative paths, no git, several trees) keeps
-# project_dir. resolve_gate_dir is applied last either way.
+# not the tree being edited. Then the planned files decide: the absolute
+# paths in files_to_modify / files_to_create that lie in a git work tree must
+# all lie in the same one, and the gates run at its root unless project_dir
+# is already inside it. Anything else (no planned files, only relative paths,
+# no git, several trees) would leave the gates guessing at the engine's
+# directory, so gate_workdir prints why on stdout instead and returns 1; its
+# callers end the run with that note as an engine fault, never as a red run
+# for the fix loop. resolve_gate_dir is applied last.
 gate_workdir() {
-  local state=$1 dir defaulted path parent next top resolved_dir dir_top
+  local state=$1 dir defaulted path parent next top known resolved_dir dir_top planned=0 absolute=0
   local -a tops=()
   dir=$(printf '%s' "$state" | jq -r '.project_dir // "" | if . == "" then "." else . end')
   defaulted=$(printf '%s' "$state" | jq -r '.project_dir_defaulted // false')
-  if [[ "$defaulted" == "true" ]] && command -v git >/dev/null 2>&1; then
+  if [[ "$defaulted" == "true" ]]; then
+    if ! command -v git >/dev/null 2>&1; then
+      printf '%s' "project_dir was left unset and git is not on PATH, so no work tree can be told from the planned files; set project_dir"
+      return 1
+    fi
     while IFS= read -r path; do
+      planned=$((planned + 1))
       path=$(gate_posix_path "$path")
       [[ "$path" == /* || "$path" =~ ^[A-Za-z]:/ ]] || continue
+      absolute=$((absolute + 1))
       parent=$path
       while [[ ! -d "$parent" ]]; do
         next=$(dirname "$parent")
@@ -61,21 +70,32 @@ gate_workdir() {
       done
       [[ -d "$parent" && "$parent" != "." ]] || continue
       top=$(gate_tree_root "$parent") || continue
-      if [[ ${#tops[@]} -eq 0 ]]; then
-        tops=("$top")
-      elif [[ "${tops[0]}" != "$top" ]]; then
-        tops+=("$top")
-      fi
+      for known in ${tops[@]+"${tops[@]}"}; do
+        [[ "$known" != "$top" ]] || continue 2
+      done
+      tops+=("$top")
     done < <(printf '%s' "$state" | jq -r '
       [.files_to_modify, .files_to_create]
       | map(if type == "array" then .[] else empty end)
       | .[] | strings')
-    if [[ ${#tops[@]} -eq 1 ]]; then
-      dir_top=$(gate_tree_root "$dir") || dir_top=''
-      resolved_dir=$(cd "$dir" 2>/dev/null && pwd -P) || resolved_dir=$dir
-      if [[ "$dir_top" != "${tops[0]}" && "$resolved_dir" != "${tops[0]}" && "$resolved_dir" != "${tops[0]}"/* ]]; then
-        dir=${tops[0]}
+    if [[ ${#tops[@]} -ne 1 ]]; then
+      printf 'project_dir was left unset and '
+      if (( planned == 0 )); then
+        printf 'the plan names no files'
+      elif (( absolute == 0 )); then
+        printf 'the plan names only relative paths'
+      elif [[ ${#tops[@]} -eq 0 ]]; then
+        printf 'no planned file lies in a git work tree'
+      else
+        printf 'the planned files lie in %d git work trees (%s)' "${#tops[@]}" "${tops[*]}"
       fi
+      printf ', so the gates cannot tell which tree to run in; set project_dir'
+      return 1
+    fi
+    dir_top=$(gate_tree_root "$dir") || dir_top=''
+    resolved_dir=$(cd "$dir" 2>/dev/null && pwd -P) || resolved_dir=$dir
+    if [[ "$dir_top" != "${tops[0]}" && "$resolved_dir" != "${tops[0]}" && "$resolved_dir" != "${tops[0]}"/* ]]; then
+      dir=${tops[0]}
     fi
   fi
   resolve_gate_dir "$dir"

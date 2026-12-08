@@ -6,15 +6,26 @@ set -euo pipefail
 ## PROJECT DETECTION ##
 #######################
 
-# Cache file name for detected project info
-_COYOTE_PROJECT_CACHE=".coyote-project.json"
+# Detection results are cached in the user cache dir, never in the project:
+# .shared/cache_root.py names the file (project-cache). A .coyote-project.json
+# that older runs left in a project is neither read nor removed. Without
+# python3 nothing is cached and detection simply runs every time.
+_COYOTE_CACHE_ROOT_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/cache_root.py" || true
+
+# Prints the detection cache file for a directory, its directory created.
+# Usage: _project_cache_file "/path/to/project"
+_project_cache_file() {
+  local file
+  file=$(python3 -B "${_COYOTE_CACHE_ROOT_PY}" project-cache "$1" 2>/dev/null) && [[ -n "${file}" ]] || return 1
+  printf '%s' "${file%$'\r'}"
+}
 
 # Read cached project detection if valid
 # Usage: _read_project_cache "/path/to/project"
 # Returns: cached JSON on stdout (exit 0) or nothing (exit 1)
 _read_project_cache() {
-  local dir="$1"
-  local cache_file="${dir}/${_COYOTE_PROJECT_CACHE}"
+  local cache_file
+  cache_file=$(_project_cache_file "$1") || return 1
 
   if [[ -f "${cache_file}" ]]; then
     local cached
@@ -30,11 +41,23 @@ _read_project_cache() {
 # Write project detection result to cache
 # Usage: _write_project_cache "/path/to/project" '{"type":"rust",...}'
 _write_project_cache() {
-  local dir="$1"
   local json="$2"
-  local cache_file="${dir}/${_COYOTE_PROJECT_CACHE}"
+  local cache_file
+  cache_file=$(_project_cache_file "$1") || return 0
 
   echo "${json}" > "${cache_file}" 2>/dev/null || true
+}
+
+# _plain_listing runs a command that lists runner targets and prints its
+# output as plain text. A shell forcing color (FORCE_COLOR, CLICOLOR_FORCE)
+# makes runners wrap every target name in escape codes the target parsers
+# never match, so the command runs without those and with NO_COLOR=1, and
+# any escape sequence it prints regardless is stripped.
+_plain_listing() {
+  local esc
+  esc=$(printf '\033')
+  (unset FORCE_COLOR CLICOLOR_FORCE; NO_COLOR=1 "$@") 2>/dev/null |
+    LC_ALL=C sed -E "s/${esc}\[[0-9;?]*[A-Za-z]//g; s/${esc}[()][A-Za-z0-9]//g"
 }
 
 _detect_heuristic() {
@@ -43,17 +66,17 @@ _detect_heuristic() {
   local runner="" runner_type="" runner_targets=""
   if [[ -f "${dir}/Taskfile.yml" || -f "${dir}/Taskfile.yaml" || -f "${dir}/taskfile.yml" || -f "${dir}/taskfile.yaml" ]]; then
     runner="task" runner_type="taskfile"
-    runner_targets=$( (cd "${dir}" && task --list-all 2>/dev/null | sed -n 's/^\* \([^:[:space:]]*\):.*/\1/p') || true)
+    runner_targets=$( (cd "${dir}" && _plain_listing task --list-all | sed -n 's/^\* \([^:[:space:]]*\):.*/\1/p') || true)
   elif [[ -f "${dir}/justfile" || -f "${dir}/Justfile" ]]; then
     runner="just" runner_type="just"
-    runner_targets=$( (cd "${dir}" && just --summary 2>/dev/null | tr ' ' '\n') || true)
+    runner_targets=$( (cd "${dir}" && _plain_listing just --summary | tr ' ' '\n') || true)
   elif [[ -f "${dir}/Makefile" || -f "${dir}/makefile" || -f "${dir}/GNUmakefile" ]]; then
     runner="make" runner_type="make"
     local mk mkfiles=()
     for mk in Makefile makefile GNUmakefile; do
       [[ -f "${dir}/${mk}" ]] && mkfiles+=("${dir}/${mk}")
     done
-    runner_targets=$(sed -n 's/^\([A-Za-z0-9_][A-Za-z0-9_.-]*\):\([^=].*\|\)$/\1/p' "${mkfiles[@]}" 2>/dev/null | sort -u || true)
+    runner_targets=$(_plain_listing sed -n -E 's/^([A-Za-z0-9_][A-Za-z0-9_.-]*):([^=].*)?$/\1/p' "${mkfiles[@]}" | sort -u || true)
   fi
   if [[ -n "${runner}" && -n "${runner_targets}" ]]; then
     _pick_target() {
@@ -84,13 +107,20 @@ _detect_heuristic() {
     return 0
   fi
 
+  # Default formatters get the tree's tracked and unignored files, never `.`:
+  # a walk of `.` descends into nested work trees such as .worktrees/* and
+  # rewrites other sessions' files, while git lists none of their files.
+  # xargs -r keeps GNU xargs from running the formatter with no file (on
+  # stdin) when the list is empty; BSD xargs accepts -r and never does.
+  local scoped_files="git ls-files -z -c -o --exclude-standard --"
+
   # Go
   if [[ -f "${dir}/go.mod" ]]; then
     local go_lint=""
     if compgen -G "${dir}/.golangci.*" &>/dev/null && command -v golangci-lint &>/dev/null; then
       go_lint="golangci-lint run"
     fi
-    echo "{\"type\":\"go\",\"build\":\"go build ./...\",\"test\":\"go test ./...\",\"check\":\"go vet ./...\",\"lint\":\"${go_lint}\",\"fmt\":\"gofmt -w .\"}"
+    echo "{\"type\":\"go\",\"build\":\"go build ./...\",\"test\":\"go test ./...\",\"check\":\"go vet ./...\",\"lint\":\"${go_lint}\",\"fmt\":\"${scoped_files} '*.go' | xargs -0 -r gofmt -w\"}"
     return 0
   fi
 
@@ -142,7 +172,7 @@ _detect_heuristic() {
       check_cmd="uv run ruff check ."
     fi
 
-    echo "{\"type\":\"python\",\"build\":\"\",\"test\":\"${test_cmd}\",\"check\":\"${check_cmd}\",\"lint\":\"${check_cmd}\",\"fmt\":\"ruff format .\"}"
+    echo "{\"type\":\"python\",\"build\":\"\",\"test\":\"${test_cmd}\",\"check\":\"${check_cmd}\",\"lint\":\"${check_cmd}\",\"fmt\":\"${scoped_files} '*.py' '*.pyi' | xargs -0 -r ruff format\"}"
     return 0
   fi
 

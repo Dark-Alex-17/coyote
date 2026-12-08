@@ -97,7 +97,13 @@ valid_record() {
 export BASELINE_STATUS=none BASELINE_EXIT=0 BASELINE_HASH='' BASELINE_NOTE='' BASELINE_REASON='' BASELINE_EXTRA='' BASELINE_REUSED_FROM=''
 export BASELINE_MODE='' BASELINE_KEY='' BASELINE_BASE=''
 
-project_dir=$(gate_workdir "$state")
+if ! project_dir=$(gate_workdir "$state"); then
+  GATE_WORKDIR_NOTE=$project_dir jq -nc '{
+    "gate_error": ("baseline_tests did not run: " + env.GATE_WORKDIR_NOTE),
+    "_next": "end_failure"
+  }'
+  exit 0
+fi
 cmd=$(gate_test_command_for_run "$(gate_test_command "$project_dir")")
 
 if [[ -z "$cmd" ]]; then

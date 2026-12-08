@@ -14,7 +14,15 @@ else
   state='{}'
 fi
 
-project_dir=$(gate_workdir "$state")
+if ! project_dir=$(gate_workdir "$state"); then
+  GATE_WORKDIR_NOTE=$project_dir jq -nc '{
+    "build_ok": false,
+    "build_output": "(GATE NOT RUN: the directory to verify in could not be told from the plan.)",
+    "gate_error": ("verify_build did not run: " + env.GATE_WORKDIR_NOTE),
+    "_next": "end_failure"
+  }'
+  exit 0
+fi
 
 # The round tier picks this lap's tests before verify_tests runs them.
 GATE_TESTS_NEXT=verify_tests

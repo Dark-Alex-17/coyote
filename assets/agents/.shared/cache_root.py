@@ -13,6 +13,12 @@ repositories never do. Each kind of record (coyote-baselines,
 coyote-verification, gauntlet-rounds) is a directory below that, created
 with mode 0700.
 
+Project detection (.shared/utils.sh detect_project) caches what it found
+for a directory in `<repo-id>/coyote-project/<dir-id>.json`, where
+`<dir-id>` is the first 16 hex digits of the sha256 of the directory's real
+path: linked worktrees share a repo-id but may hold different runner files.
+A directory outside git uses `nogit-<dir-id>` as its repo-id.
+
 Older runs kept coyote-baselines and coyote-verification inside git, at
 `<git-common-dir>/<kind>` and, before that, `git rev-parse --git-path
 <kind>`. legacy_dirs names those so readers still find what was stored
@@ -23,6 +29,8 @@ CLI:
                                       for the repository holding DIR
                                       (created), then each older directory
                                       still read, one per line
+  cache_root.py project-cache DIR     prints the detection cache file for
+                                      DIR (its directory created)
 """
 
 import argparse
@@ -35,6 +43,7 @@ import sys
 GIT_SECS = 60
 APP = "coyote"
 KINDS = ("coyote-baselines", "coyote-verification", "gauntlet-rounds")
+PROJECT_KIND = "coyote-project"
 # A caller resolves the same directories many times in one run (base_suite
 # walks up to 50 commits), and git's answer for a path does not change.
 _resolved = {}
@@ -92,21 +101,40 @@ def repo_id(path, timeout=GIT_SECS):
     return f"{digest}-{name}"
 
 
-def kind_dir(path, kind, create=False, timeout=GIT_SECS):
-    """The directory `kind` is written to for the repository holding `path`.
+def _make_private(repo, directory):
+    """Creates the repository's directory and `directory` below it with mode
+    0700; os.makedirs would give that mode to the last directory only."""
+    os.makedirs(os.path.dirname(repo), exist_ok=True)
+    for d in (repo, directory):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
 
-    With `create`, the repository's directory and this one are made 0700;
-    os.makedirs would give that mode to the last directory only."""
+
+def kind_dir(path, kind, create=False, timeout=GIT_SECS):
+    """The directory `kind` is written to for the repository holding `path`,
+    with `create` made as _make_private does."""
     repo = os.path.join(root(), repo_id(path, timeout))
     directory = os.path.join(repo, kind)
     if create:
-        os.makedirs(os.path.dirname(repo), exist_ok=True)
-        for d in (repo, directory):
-            try:
-                os.mkdir(d, 0o700)
-            except FileExistsError:
-                pass
+        _make_private(repo, directory)
     return directory
+
+
+def project_cache_file(path, create=False, timeout=GIT_SECS):
+    """The detection cache file for directory `path`, with `create` making
+    its directory as _make_private does."""
+    real = os.path.realpath(path)
+    dir_id = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
+    try:
+        repo = repo_id(real, timeout)
+    except (OSError, RuntimeError):
+        repo = f"nogit-{dir_id}"
+    directory = os.path.join(root(), repo, PROJECT_KIND)
+    if create:
+        _make_private(os.path.dirname(directory), directory)
+    return os.path.join(directory, f"{dir_id}.json")
 
 
 def legacy_dirs(path, kind, timeout=GIT_SECS):
@@ -132,9 +160,14 @@ def main(argv=None):
     p = sub.add_parser("cache-root")
     p.add_argument("dir")
     p.add_argument("kind", choices=KINDS)
+    p = sub.add_parser("project-cache")
+    p.add_argument("dir")
     args = parser.parse_args(argv)
     try:
-        dirs = read_dirs(args.dir, args.kind, create=True)
+        if args.action == "project-cache":
+            dirs = [project_cache_file(args.dir, create=True)]
+        else:
+            dirs = read_dirs(args.dir, args.kind, create=True)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"cache_root.py: {str(e)[:300]}", file=sys.stderr)
         return 1

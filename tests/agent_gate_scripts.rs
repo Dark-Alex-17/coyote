@@ -108,12 +108,41 @@ fn fixture_dir(label: &str) -> TempDirGuard {
         std::process::id()
     ));
     fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join(".coyote-project.json"),
+    seed_project_cache(
+        &dir,
         r#"{"type":"unknown","build":"","test":"","check":"","lint":"","fmt":""}"#,
-    )
-    .unwrap();
+    );
     TempDirGuard(dir)
+}
+
+/// The detection cache file detect_project reads for `dir`, as
+/// `.shared/cache_root.py project-cache` names it under this process's
+/// cache root (its directory created).
+fn project_cache_file(dir: &Path) -> PathBuf {
+    let mut cmd = Command::new("python3");
+    isolated_cache(&mut cmd);
+    let output = cmd
+        .arg("-B")
+        .arg(asset(".shared/cache_root.py"))
+        .arg("project-cache")
+        .arg(dir)
+        .output()
+        .expect("spawn python3");
+    assert!(
+        output.status.success(),
+        "cache_root.py project-cache {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// Seeds the detection cache of `dir` with `json`. Without python3 the
+/// scripts cache nothing, so there is nothing to seed.
+fn seed_project_cache(dir: &Path, json: &str) {
+    if which::which("python3").is_ok() {
+        fs::write(project_cache_file(dir), json).unwrap();
+    }
 }
 
 /// `total` bytes of numbered 10-byte lines, ending in `LAST_LINE` without a
@@ -146,13 +175,19 @@ fn bash() -> Command {
 /// binary spawns, and these script runs are not binary spawns.
 fn isolated_cache(cmd: &mut Command) -> &mut Command {
     const CACHE_DIR_VAR: &str = "COYOTE_CACHE_DIR";
+    cmd.env(CACHE_DIR_VAR, test_cache_root())
+        .env_remove("XDG_CACHE_HOME")
+}
+
+/// The user cache root of this test process, which isolated_cache points
+/// every script at.
+fn test_cache_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    let root = ROOT.get_or_init(|| {
+    ROOT.get_or_init(|| {
         let dir = env::temp_dir().join(format!("coyote-gate-scripts-cache-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
-    });
-    cmd.env(CACHE_DIR_VAR, root).env_remove("XDG_CACHE_HOME")
+    })
 }
 
 fn run(output: Output) -> (i32, String, String) {
@@ -7913,7 +7948,17 @@ fn a_failed_mktemp_d_stops_each_script_before_jq_and_names_its_cause() {
 const JQ_ARG_ALLOW_LIST: &[(&str, &[&str])] = &[
     (
         ".shared/finalize_gate.sh",
-        &["role", "cmd", "exit_code", "duration", "verdict", "tree"],
+        &[
+            "role",
+            "cmd",
+            "exit_code",
+            "duration",
+            "verdict",
+            "tree",
+            "bin",
+            "version",
+            "extra",
+        ],
     ),
     (".shared/utils.sh", &["s"]),
     (
@@ -9810,4 +9855,166 @@ fn jq_argv_pin_tracks_quotes_across_lines_and_continuations() {
         stdout, expected,
         "bash did not join the continued word the way the pin assumes"
     );
+}
+
+/// Runs `snippet` in a bash that has sourced utils.sh, with git kept off
+/// the caller's repository.
+fn run_utils_snippet(snippet: &str, envs: &[(&str, &str)]) -> (i32, String, String) {
+    let script = format!(
+        "source '{}'; {snippet}",
+        asset(".shared/utils.sh").display()
+    );
+    let mut cmd = bash();
+    hermetic_git_env(&mut cmd).arg("-c").arg(script);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    run(cmd.output().expect("spawn bash"))
+}
+
+/// Runner targets are read under a shell that forces color. A `task` that
+/// colors its listing whenever FORCE_COLOR or CLICOLOR_FORCE is set, even
+/// with NO_COLOR, and a `just` that always colors still yield their
+/// targets, and so does a Makefile.
+#[cfg(unix)]
+#[test]
+fn detect_heuristic_reads_runner_targets_under_forced_color() {
+    use std::os::unix::fs::PermissionsExt;
+    if tools_missing() {
+        return;
+    }
+    let dir = fixture_dir("forced-color");
+    let bin = dir.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let fakes = [
+        (
+            "task",
+            r#"#!/bin/sh
+[ "$1" = --list-all ] || exit 1
+if [ -n "$FORCE_COLOR" ] || [ -n "$CLICOLOR_FORCE" ]; then
+  printf '\033[33m* \033[0m\033[32mbuild:\033[0m  compile\n\033[33m* \033[0m\033[32mtest:\033[0m  run\n'
+else
+  printf '* build:  compile\n* test:  run\n'
+fi
+"#,
+        ),
+        (
+            "just",
+            r#"#!/bin/sh
+[ "$1" = --summary ] || exit 1
+printf '\033[1mbuild\033[0m \033[1mtest\033[0m\n'
+"#,
+        ),
+    ];
+    for (name, body) in fakes {
+        let fake = bin.join(name);
+        fs::write(&fake, body).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The system tools come first so macOS runs its own BSD sed even where a
+    // GNU one leads PATH.
+    let path = format!(
+        "{}:/usr/bin:/bin:{}",
+        bin.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+    let projects = [
+        ("task", "Taskfile.yml", "version: '3'\n"),
+        ("just", "justfile", "build:\n\techo build\n"),
+        (
+            "make",
+            "Makefile",
+            "build:\n\techo build\ntest:\n\techo test\n",
+        ),
+    ];
+    for (runner, file, body) in projects {
+        let project = dir.0.join(runner);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(file), body).unwrap();
+        let (code, stdout, stderr) = run_utils_snippet(
+            &format!("_detect_heuristic '{}'", project.display()),
+            &[
+                ("PATH", path.as_str()),
+                ("FORCE_COLOR", "1"),
+                ("CLICOLOR_FORCE", "1"),
+            ],
+        );
+        assert_eq!(code, 0, "{runner}: stdout: {stdout}\nstderr: {stderr}");
+        let detected: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{runner}: {e}: {stdout}"));
+        assert_eq!(detected["build"], format!("{runner} build"), "{detected}");
+        assert_eq!(detected["test"], format!("{runner} test"), "{detected}");
+    }
+}
+
+/// detect_project keeps its cache under the user cache root, keyed by the
+/// directory, and writes nothing into the project: a git work tree stays
+/// clean even counting ignored files, and a plain directory gets an entry
+/// too. A `.coyote-project.json` older runs left in a project is neither
+/// read nor removed, and the cache entry is what a later call returns.
+#[test]
+fn detect_project_caches_under_the_cache_root_and_never_in_the_project() {
+    if tools_missing() || which::which("git").is_err() || which::which("python3").is_err() {
+        eprintln!("skipping: git or python3 not available");
+        return;
+    }
+    let dir = fixture_dir("detect-cache");
+    let repo = dir.0.join("repo");
+    let plain = dir.0.join("plain");
+    for project in [&repo, &plain] {
+        fs::create_dir_all(project).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    }
+    scratch_git(&repo, &["init", "-q"]);
+    scratch_git(&repo, &["add", "-A"]);
+    scratch_git(&repo, &["commit", "-qm", "base"]);
+    let legacy = r#"{"type":"legacy","build":"","test":"","check":"","lint":"","fmt":""}"#;
+    fs::write(plain.join(".coyote-project.json"), legacy).unwrap();
+
+    for project in [&repo, &plain] {
+        let (code, stdout, stderr) =
+            run_utils_snippet(&format!("detect_project '{}'", project.display()), &[]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        let detected: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(
+            detected["type"],
+            "rust",
+            "{}: {detected}",
+            project.display()
+        );
+        let cache = project_cache_file(project);
+        assert!(
+            cache.starts_with(fs::canonicalize(test_cache_root()).unwrap()),
+            "{}",
+            cache.display()
+        );
+        let cached: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(cached["type"], "rust", "{}: {cached}", cache.display());
+    }
+    assert_eq!(
+        scratch_git(&repo, &["status", "--porcelain", "--ignored", "-uall"]),
+        ""
+    );
+    assert_eq!(
+        fs::read_to_string(plain.join(".coyote-project.json")).unwrap(),
+        legacy
+    );
+    let plain_repo_id = project_cache_file(&plain)
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(plain_repo_id.starts_with("nogit-"), "{plain_repo_id}");
+
+    seed_project_cache(
+        &repo,
+        r#"{"type":"seeded","build":"","test":"","check":"","lint":"","fmt":""}"#,
+    );
+    let (_, stdout, stderr) =
+        run_utils_snippet(&format!("detect_project '{}'", repo.display()), &[]);
+    let detected: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("{e}: {stdout}\nstderr: {stderr}"));
+    assert_eq!(detected["type"], "seeded", "{detected}");
 }
