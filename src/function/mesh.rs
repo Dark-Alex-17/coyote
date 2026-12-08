@@ -8422,6 +8422,11 @@ mod tests {
             live.stub.stop().await;
         }
 
+        // The `with_status` sweep asks a trusted peer with a held path for its card unless
+        // the row is a peer that said it left or a session of yours that has ended. A
+        // failed last link does not keep it from being asked. The three tests below pin
+        // each of those rows against an otherwise askable one.
+
         /// A trusted peer whose last link failed is still asked for its card while a path
         /// is held, and the link that served the card makes its row read reachable.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8451,6 +8456,137 @@ mod tests {
 
             assert!(live.ctx.app.mesh.stop().await.unwrap());
             live.stub.stop().await;
+        }
+
+        /// A trusted peer with a held path that said it left is not asked for its card,
+        /// though it would serve one.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_status_sweep_does_not_ask_a_peer_that_said_it_left() {
+            use crate::mesh::request::STATUS_PATH;
+            use crate::mesh::test_support::FarewellTime;
+
+            let mut live = trusted_stub("mesh-tool-peers-card-after-left").await;
+            live.stub.serve(STATUS_PATH, Arc::new(InjectedCard));
+            let runtime = live.started.runtime.clone();
+            runtime.peers().mark_left(
+                &live.to,
+                FarewellTime::Stamped(SystemTime::now() + Duration::from_millis(1)),
+            );
+            assert!(runtime.path_known(&live.to).await);
+            assert_eq!(
+                runtime
+                    .trust()
+                    .authorize(&live.stub.identity_hex(), &live.to)
+                    .decision,
+                Decision::Allow
+            );
+
+            let result = handle_mesh_tool(
+                &mut live.ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({"with_status": true}),
+            )
+            .await
+            .unwrap();
+
+            let rows = result["peers"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{result}");
+            let row = &rows[0];
+            assert!(row.get("left_secs_ago").is_some(), "{row}");
+            assert!(row.get("status").is_none(), "{row}");
+            assert!(row.get("status_error").is_none(), "{row}");
+            assert_eq!(row["reachable"], false, "{row}");
+            assert!(runtime.path_known(&live.to).await);
+
+            assert!(live.ctx.app.mesh.stop().await.unwrap());
+            live.stub.stop().await;
+        }
+
+        /// A row for a session of yours that has ended is not asked for its card, though
+        /// a path to it is held and your own identity is allowed. Its farewell is lifted
+        /// first, so only its having ended keeps it from being asked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_status_sweep_does_not_ask_an_ended_session_of_yours() {
+            use crate::config::Session;
+            use crate::mesh::test_support::{
+                TempDir, TransportRelay, mesh_paths, private_config, wait_until,
+            };
+            use crate::mesh::{MeshRuntime, MeshSlot, NodeOptions};
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-card-after-ended");
+            let relay = TransportRelay::start().await;
+            let tmp = TempDir::new("mesh-tool-peers-card-after-ended");
+            let start_as = |name: &str| {
+                let mut session = Session::default();
+                session.set_name(name.to_string());
+                let config = private_config(relay.port);
+                let paths = mesh_paths(&tmp);
+                async move {
+                    MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
+                        .await
+                        .unwrap()
+                }
+            };
+            let a = start_as("a").await;
+            let temp = start_as("temp").await;
+            let temp_slot = Arc::new(MeshSlot::default());
+            temp_slot.install(temp.clone()).unwrap();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(a.clone()).unwrap();
+            let temp_dest = temp.current_destination_hash();
+            a.peers().observe(
+                PeerSighting {
+                    destination_hash: temp_dest.clone(),
+                    identity_hash: a.fingerprint().to_string(),
+                    name_hash: String::new(),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: 1,
+                    hops: 1,
+                },
+                SystemTime::now(),
+            );
+            // Asked for while temp still runs, so `a` holds a path to it after.
+            assert!(a.resolve_route(&temp_dest).await.is_some());
+
+            assert!(temp_slot.stop().await.unwrap());
+            wait_until("the ended session's farewell", || {
+                a.peers()
+                    .get(&temp_dest)
+                    .is_some_and(|peer| peer.left_at.is_some())
+            })
+            .await;
+            assert!(a.peers().clear_left(&temp_dest));
+
+            assert!(a.path_known(&temp_dest).await);
+            assert_eq!(
+                a.trust().authorize(a.fingerprint(), &temp_dest).decision,
+                Decision::Allow
+            );
+            assert!(a.resolve_destination_cached(&temp_dest).await.is_some());
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({"with_status": true}),
+            )
+            .await
+            .unwrap();
+
+            let row = result["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["destination"] == temp_dest.as_str())
+                .unwrap_or_else(|| panic!("{temp_dest} missing from {result}"))
+                .clone();
+            assert_eq!(row["session_gone"], true, "{result}");
+            assert!(row.get("status").is_none(), "{result}");
+            assert!(row.get("status_error").is_none(), "{result}");
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
         }
 
         /// Serves `/status` with a card that attacks every string it carries: each free-text
