@@ -449,7 +449,12 @@ fn gates_end_the_run_when_a_defaulted_project_dir_names_no_single_tree() {
     // are Git Bash paths no canonicalized Rust path equals, so the two-trees
     // leg checks only each tree's final directory name.
     let legs: [(&str, Value, &str, &[&str]); 4] = [
-        ("no files", serde_json::json!([]), "the plan names no files", &[]),
+        (
+            "no files",
+            serde_json::json!([]),
+            "the plan names no files",
+            &[],
+        ),
         (
             "relative paths",
             serde_json::json!(["src/new.rs", "./README.md"]),
@@ -495,9 +500,8 @@ fn gates_end_the_run_when_a_defaulted_project_dir_names_no_single_tree() {
                 "{rel} ({label}): {out}"
             );
             let error = str_field(&out, "gate_error");
-            let head = format!(
-                "{node} did not run: project_dir was left unset (or \".\") and {why}"
-            );
+            let head =
+                format!("{node} did not run: project_dir was left unset (or \".\") and {why}");
             let tail = ", so the gates cannot tell which tree to run in; set project_dir";
             if trees.is_empty() {
                 assert_eq!(error, format!("{head}{tail}"), "{rel} ({label})");
@@ -507,7 +511,10 @@ fn gates_end_the_run_when_a_defaulted_project_dir_names_no_single_tree() {
                     "{rel} ({label}): {error}"
                 );
                 for tree in trees {
-                    assert!(error.contains(tree), "{rel} ({label}) lacks {tree}: {error}");
+                    assert!(
+                        error.contains(tree),
+                        "{rel} ({label}) lacks {tree}: {error}"
+                    );
                 }
             }
             assert!(
