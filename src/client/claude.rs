@@ -702,12 +702,13 @@ fn claude_tool_result_content(tool_result: &ToolResult) -> Value {
 /// Two moving breakpoints guarantee a cache read every turn: turn N+1's
 /// second-to-last breakpoint sits exactly where turn N's last one was.
 ///
-/// `ttl` goes on the tool and system breakpoints only. Anthropic requires
-/// TTLs to be non-increasing from tools through system to messages, so a
-/// longer TTL can never sit on the message breakpoints, and the stable
-/// prefix is the only part worth paying the longer-TTL write premium for.
+/// `ttl` goes on all four breakpoints. Anthropic only requires TTLs to be
+/// non-increasing from tools through system to messages, so a uniform TTL is
+/// valid. The history is most of the prompt, and a 5-minute entry on it
+/// expires whenever a turn waits longer (a slow tool, a blocking collect),
+/// which forces a full rewrite at the write price on the next request.
 fn apply_prompt_cache_breakpoints(body: &mut Value, ttl: Option<&str>) {
-    let prefix_cache_control = match ttl {
+    let cache_control = match ttl {
         Some(ttl) => json!({ "type": "ephemeral", "ttl": ttl }),
         None => json!({ "type": "ephemeral" }),
     };
@@ -715,7 +716,7 @@ fn apply_prompt_cache_breakpoints(body: &mut Value, ttl: Option<&str>) {
         body["system"] = json!([{
             "type": "text",
             "text": text,
-            "cache_control": prefix_cache_control.clone(),
+            "cache_control": cache_control.clone(),
         }]);
     }
     if let Some(tool) = body
@@ -723,7 +724,7 @@ fn apply_prompt_cache_breakpoints(body: &mut Value, ttl: Option<&str>) {
         .and_then(|v| v.as_array_mut())
         .and_then(|v| v.last_mut())
     {
-        tool["cache_control"] = prefix_cache_control;
+        tool["cache_control"] = cache_control.clone();
     }
     let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
@@ -740,7 +741,7 @@ fn apply_prompt_cache_breakpoints(body: &mut Value, ttl: Option<&str>) {
             message["content"] = json!([{ "type": "text", "text": text }]);
         }
         if let Some(block) = message["content"].as_array_mut().and_then(|v| v.last_mut()) {
-            block["cache_control"] = json!({ "type": "ephemeral" });
+            block["cache_control"] = cache_control.clone();
             remaining -= 1;
         }
     }
@@ -1256,16 +1257,16 @@ mod tests {
         }
     }
 
-    /// The system block and last tool carry `prefix_cache_control`; the two
-    /// message breakpoints are always the bare default.
-    fn assert_breakpoints(body: &Value, prefix_cache_control: &Value) {
+    /// The system block, the last tool and the two message breakpoints all
+    /// carry `cache_control`.
+    fn assert_breakpoints(body: &Value, cache_control: &Value) {
         let tools = body["tools"].as_array().unwrap();
         assert!(tools[0].get("cache_control").is_none(), "body: {body}");
-        assert_eq!(&tools[1]["cache_control"], prefix_cache_control, "body: {body}");
+        assert_eq!(&tools[1]["cache_control"], cache_control, "body: {body}");
 
         let system = body["system"].as_array().unwrap();
         assert_eq!(system.last().unwrap()["text"], "sys");
-        assert_eq!(&system.last().unwrap()["cache_control"], prefix_cache_control);
+        assert_eq!(&system.last().unwrap()["cache_control"], cache_control);
 
         let messages = body["messages"].as_array().unwrap();
         assert!(
@@ -1276,7 +1277,7 @@ mod tests {
             let blocks = messages[idx]["content"].as_array().unwrap();
             let last = blocks.last().unwrap();
             assert_eq!(last["type"], "text", "body: {body}");
-            assert_eq!(last["cache_control"], json!({ "type": "ephemeral" }), "body: {body}");
+            assert_eq!(&last["cache_control"], cache_control, "body: {body}");
         }
     }
 
@@ -1295,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_cache_ttl_marks_system_and_last_tool_only() {
+    fn prompt_cache_ttl_marks_every_breakpoint() {
         let functions = vec![function_declaration("a"), function_declaration("b")];
         let body = claude_build_chat_completions_body(
             multi_turn_data(Some(functions), Some("1h")),
@@ -1305,7 +1306,7 @@ mod tests {
         .unwrap();
 
         assert_breakpoints(&body, &json!({ "type": "ephemeral", "ttl": "1h" }));
-        assert_eq!(body.to_string().matches("\"ttl\"").count(), 2, "body: {body}");
+        assert_eq!(body.to_string().matches("\"ttl\"").count(), 4, "body: {body}");
     }
 
     fn breakpoint_fixture() -> Value {
@@ -1348,9 +1349,9 @@ mod tests {
                 "system": [{ "type": "text", "text": "sys", "cache_control": { "type": "ephemeral", "ttl": "1h" } }],
                 "tools": [{ "name": "a" }, { "name": "b", "cache_control": { "type": "ephemeral", "ttl": "1h" } }],
                 "messages": [
-                    { "role": "user", "content": [{ "type": "text", "text": "first", "cache_control": { "type": "ephemeral" } }] },
+                    { "role": "user", "content": [{ "type": "text", "text": "first", "cache_control": { "type": "ephemeral", "ttl": "1h" } }] },
                     { "role": "assistant", "content": "reply" },
-                    { "role": "user", "content": [{ "type": "text", "text": "second", "cache_control": { "type": "ephemeral" } }] },
+                    { "role": "user", "content": [{ "type": "text", "text": "second", "cache_control": { "type": "ephemeral", "ttl": "1h" } }] },
                 ],
             })
         );
