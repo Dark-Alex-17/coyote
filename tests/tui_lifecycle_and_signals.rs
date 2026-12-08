@@ -709,9 +709,11 @@ mod binary_lifecycle {
         }
     }
 
-    /// A streamed dry-run reply: the turn shows its working status row, then
-    /// the rendered reply lands in the transcript while the UI stays live
-    /// enough to take Ctrl+D afterwards.
+    /// A streamed dry-run reply lands rendered in the transcript while the UI
+    /// stays live enough to take Ctrl+D afterwards. The working status row is
+    /// not asserted here: the dry run hands over its reply in one piece, often
+    /// before the turn's first frame, so whether any frame shows the row is
+    /// timing. `a_dry_run_turn_streams_into_the_transcript` covers the row.
     #[test]
     fn a_typed_prompt_gets_a_dry_run_reply_in_the_transcript() {
         let dir = fresh_config_dir("reply");
@@ -722,17 +724,6 @@ mod binary_lifecycle {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.send(MARKDOWN_PROMPT).unwrap();
         let transcript = wait_for_rendered_reply(&mut pty);
-        let working = transcript
-            .find("Working")
-            .unwrap_or_else(|| panic!("no working status row was shown:\n{transcript}"));
-        let squeezed_after: String = transcript[working..]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            squeezed_after.contains("zebraandquartzmarker"),
-            "the reply was painted before the working row:\n{transcript}"
-        );
         assert!(
             transcript.contains("**zebra**"),
             "the user's own prompt never reached the screen:\n{transcript}"
