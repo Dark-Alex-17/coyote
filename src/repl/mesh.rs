@@ -47,8 +47,8 @@ use crate::mesh::shares::{
 use crate::mesh::trust::{
     BindingConflict, Decision, Forgotten, IdentityStanding, KeyChange, LiveMesh, Rule,
     SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions,
-    TrustOutcome, TrustRecord, TrustStore, Verdict, decode_name_hash, parse_hash, row_derives,
-    same_hash, trust_label,
+    TrustOutcome, TrustRecord, TrustStore, Verdict, decode_name_hash, parse_hash, same_hash,
+    trust_label,
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
@@ -56,7 +56,7 @@ use crate::mesh::{
     ForegroundLending, HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession,
     InterfaceState, InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH,
     MESH_ALREADY_ON, MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT,
-    PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord,
+    PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerFacts, PeerRecord, PropagationNodeRecord,
     ReadEffort, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
     canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
     human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
@@ -739,21 +739,11 @@ async fn peers(ctx: &RequestContext) -> Result<()> {
     let namer = runtime.namer();
     runtime.refresh_listed_paths(&records, &sessions).await;
     let now = SystemTime::now();
+    let trust = runtime.trust();
     let mut facts = Vec::with_capacity(records.len());
     for peer in &records {
-        let is_you = same_hash(&peer.identity_hash, runtime.fingerprint());
-        let own_gone = is_you
-            && !sessions.running.contains_key(&peer.destination_hash)
-            && sessions.gone.contains_key(&peer.destination_hash);
-        facts.push(HeardFacts {
-            no_route: own_gone
-                || runtime.link_failed(&peer.destination_hash)
-                || !runtime.path_known(&peer.destination_hash).await,
-            own_gone,
-            claimed_only: !row_derives(peer),
-        });
+        facts.push(PeerFacts::of(&runtime, peer, &sessions, &trust).await);
     }
-    let trust = runtime.trust();
     let heard: Vec<String> = records
         .iter()
         .map(|peer| peer.destination_hash.clone())
@@ -764,12 +754,13 @@ async fn peers(ctx: &RequestContext) -> Result<()> {
         .zip(facts)
         .map(|(peer, facts)| {
             let standing = trust.identity_standing(&peer.identity_hash);
-            let label = trust_label(
-                trust.authorize(&peer.identity_hash, &peer.destination_hash),
-                standing,
-            );
             let mark = key_change_mark(peer, &trust_records, standing_grants_all(standing));
-            PeerRow::Heard(peer.clone(), label, mark, facts)
+            let heard = HeardFacts {
+                no_route: !facts.reachable,
+                own_gone: facts.own_gone,
+                claimed_only: facts.claimed_only,
+            };
+            PeerRow::Heard(peer.clone(), facts.trust_label, mark, heard)
         })
         .collect();
     let successors: Vec<(String, &PeerRecord)> = records
@@ -13346,11 +13337,12 @@ enum PeerRow {
 
 /// What you know about a heard row beyond its record: whether it has no route, as a row
 /// the transport holds no path to (from the cached path table alone), one whose last link
-/// failed or one of your sessions that has ended reads; and whether it is one of your own
-/// sessions that the instance registry keeps as ended. Its user and session names come
-/// from the `Namer` the table is rendered with, under the row's identity only when the
-/// destination re-derives from it: `claimed_only` marks a row whose identity column is the
-/// peer's word alone, which then names no user.
+/// failed, one that said it left (rendered as left instead) or one of your sessions that
+/// has ended reads; and whether it is one of your own sessions that the instance registry
+/// keeps as ended. Its user and session names come from the `Namer` the table is rendered
+/// with, under the row's identity only when the destination re-derives from it:
+/// `claimed_only` marks a row whose identity column is the peer's word alone, which then
+/// names no user.
 #[derive(Debug, Default, Clone)]
 struct HeardFacts {
     no_route: bool,
@@ -25438,6 +25430,7 @@ mod tests {
                 #[serial]
                 fn a_row_bound_by_trust_but_not_derived_is_named_by_the_tool_alone() {
                     use crate::function::mesh::handle_mesh_tool;
+                    use crate::mesh::trust::row_derives;
 
                     let _guard = TestConfigDirGuard::new("repl-mesh-peers-bound-claim");
                     let _capture = capture::install();

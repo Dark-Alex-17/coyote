@@ -24,11 +24,11 @@ use crate::mesh::pending::{
 };
 use crate::mesh::people::{Namer, Who, YOU};
 use crate::mesh::request::short;
-use crate::mesh::trust::{Decision, same_hash, trust_label};
+use crate::mesh::trust::{Decision, same_hash};
 use crate::mesh::{
     AskPolicy, Background, ContactRefusal, CorrelationOpen, InstanceSession, MESH_PROTOCOL_VERSION,
-    MeshRuntime, MeshSlot, PeerRecord, RequestOptions, TrackedOpen, TrackedSend, canonical_hash,
-    decode_hex, display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
+    MeshRuntime, MeshSlot, PeerFacts, PeerRecord, RequestOptions, TrackedOpen, TrackedSend,
+    canonical_hash, decode_hex, display_text, hex_lower, redact_hashes, rfc3339_utc, session_tail,
 };
 use crate::repl::mesh::envoy_memory_text;
 use crate::supervisor::mailbox::EnvelopePayload;
@@ -1063,22 +1063,7 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
     runtime.refresh_listed_paths(&records, &sessions).await;
     let now = SystemTime::now();
     for (index, peer) in records.iter().enumerate() {
-        let grant = trust.authorize(&peer.identity_hash, &peer.destination_hash);
-        let standing = trust.identity_standing(&peer.identity_hash);
-        let is_you = same_hash(&peer.identity_hash, runtime.fingerprint());
-        let running = sessions
-            .running
-            .get(&peer.destination_hash)
-            .filter(|_| is_you);
-        let gone = sessions
-            .gone
-            .get(&peer.destination_hash)
-            .filter(|_| is_you && running.is_none());
-        let path_known = runtime.path_known(&peer.destination_hash).await;
-        let reachable = path_known
-            && gone.is_none()
-            && peer.left_at.is_none()
-            && !runtime.link_failed(&peer.destination_hash);
+        let facts = PeerFacts::of(runtime, peer, &sessions, &trust).await;
         let mut row = json!({
             "destination": peer.destination_hash,
             "identity": peer.identity_hash,
@@ -1087,12 +1072,12 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
                 .as_deref()
                 .and_then(|name| display_text(name, DISPLAY_NAME_MAX_CHARS)),
             "name_hash": peer.name_hash,
-            "trust": trust_label(grant, standing),
+            "trust": facts.trust_label,
             "compatibility": peer.compatibility.status_word(),
             "last_seen_secs_ago": now.duration_since(peer.last_seen).unwrap_or_default().as_secs(),
             "first_seen": rfc3339_utc(peer.first_seen),
             "hops": peer.hops,
-            "reachable": reachable,
+            "reachable": facts.reachable,
         });
         if let Some(note) = peer.compatibility_line() {
             row["compatibility_note"] = json!(note);
@@ -1106,17 +1091,17 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
             }
             _ => naming.name_claimed(&mut row, &peer.identity_hash, &peer.destination_hash),
         }
-        if gone.is_some() {
+        if facts.own_gone {
             row["session_gone"] = json!(true);
         }
         peers.push(row);
         // A peer whose last link failed is still asked while a path is held; a session of
         // yours that has gone is not, and neither is a peer that said it was leaving.
         if with_status
-            && path_known
-            && gone.is_none()
-            && peer.left_at.is_none()
-            && grant.decision == Decision::Allow
+            && facts.path_known()
+            && !facts.own_gone
+            && !facts.left
+            && facts.grant().decision == Decision::Allow
             && let Some(desc) = runtime
                 .resolve_destination_cached(&peer.destination_hash)
                 .await
@@ -2934,7 +2919,7 @@ mod tests {
         PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord, PendingStore,
     };
     use crate::mesh::test_support::TempDir;
-    use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict};
+    use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict, trust_label};
     use crate::source_scan;
     use crate::supervisor::escalation::EscalationRequest;
     use crate::supervisor::notification::{

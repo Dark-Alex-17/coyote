@@ -33,6 +33,7 @@ pub(crate) mod message;
 mod node;
 pub(crate) mod notify;
 mod ordered_snapshot;
+mod peer_facts;
 mod peers;
 pub(crate) mod pending;
 pub(crate) mod people;
@@ -86,6 +87,7 @@ pub(crate) use node::{
     UPSTREAM_NETWORK_CHANGED, UPSTREAM_PAST_CAP_LEAD, UPSTREAM_PAST_CAP_TAIL,
     UPSTREAM_RECONNECTED_TAIL,
 };
+pub(crate) use peer_facts::PeerFacts;
 pub(crate) use peers::{PEER_STALE_AFTER, PEER_TTL, PeerRecord};
 pub(crate) use propagation_fetch::{
     FetchReport, LoggingInboundSink, MAX_WANTS_PER_FETCH, SyncError,
