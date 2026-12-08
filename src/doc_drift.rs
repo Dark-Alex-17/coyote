@@ -3000,6 +3000,14 @@ fn the_mesh_pages_count_and_list_the_mesh_tools_the_code_declares() {
 #[test]
 fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
     let config = EnvoyMemoryConfig::default();
+    assert!(
+        config.enabled,
+        "EnvoyMemoryConfig::default no longer turns the memory on:\n{config:?}"
+    );
+    assert!(
+        config.prune_unused_after_days.is_none(),
+        "EnvoyMemoryConfig::default no longer leaves prune_unused_after_days unset:\n{config:?}"
+    );
     assert_eq!(
         (
             config.max_sessions,
