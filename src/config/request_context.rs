@@ -2746,6 +2746,7 @@ impl RequestContext {
             let sessions_dir = self.sessions_dir_for(session.scope());
             session.exit(
                 &sessions_dir,
+                self.app.config.save_session,
                 self.working_mode.is_repl(),
                 self.prompter.as_ref(),
                 Origin::from(&*self),
@@ -2778,7 +2779,7 @@ impl RequestContext {
         // succeeded and even with no session attached: a sessionless process
         // root still has a directory to drop.
         if let Some(root) = self.child_session_root.as_ref() {
-            child_sessions::settle_parent_exit(root, taken.as_ref());
+            child_sessions::settle_parent_exit(root, taken.as_ref(), self.app.config.save_session);
         }
         // The next session engaged in this context resolves its own root;
         // keeping this one would file its children under the exited uid.
@@ -2952,7 +2953,7 @@ impl RequestContext {
             .child_session_root
             .take_if(|root| matches!(**root, ChildSessionRoot::Proc { .. }))
         {
-            child_sessions::settle_parent_exit(&root, None);
+            child_sessions::settle_parent_exit(&root, None, None);
         }
         self.child_session_root = None;
         ForkedSession {
@@ -3155,10 +3156,11 @@ impl RequestContext {
             return Ok(());
         }
         let is_child = self.self_agent_id.is_some();
+        let save_default = self.app.config.save_session;
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
-        if session.effective_save_session() != Some(true) {
+        if session.resolved_save_session(save_default) != Some(true) {
             return Ok(());
         }
         match session.flush() {
@@ -7543,7 +7545,7 @@ impl RequestContext {
                 }
                 "save_session" => {
                     let save_session = if let Some(session) = &self.session {
-                        session.save_session()
+                        session.resolved_save_session(app.save_session)
                     } else {
                         app.save_session
                     };
@@ -9055,7 +9057,7 @@ impl RequestContext {
             .child_session_root
             .take_if(|root| matches!(**root, ChildSessionRoot::Proc { .. }))
         {
-            child_sessions::settle_parent_exit(&root, None);
+            child_sessions::settle_parent_exit(&root, None, None);
         }
         self.graph_chat_fc_warned = false;
         // Adopt the session's todo state wholesale: a session without any todo
@@ -9776,7 +9778,9 @@ impl RequestContext {
     }
 
     pub fn maybe_autoname_session(&mut self) -> bool {
+        let save_default = self.app.config.save_session;
         if let Some(session) = self.session.as_mut()
+            && session.resolved_save_session(save_default) == Some(true)
             && session.need_autoname()
         {
             session.set_autonaming(true);
@@ -22374,7 +22378,7 @@ mod tests {
         assert!(ctx.child_session_root.is_none());
 
         remove_file(&old_path).unwrap();
-        child_sessions::settle_parent_exit(&root, None);
+        child_sessions::settle_parent_exit(&root, None, None);
         assert!(
             !root.dir().exists(),
             "with both copies gone the root has no parent left"
@@ -26557,6 +26561,158 @@ mod tests {
         ]);
 
         assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn exit_session_follows_the_configs_save_session_for_a_session_without_its_own() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let session_path = ctx.session_file("follows-config");
+        let mut session = Session::default();
+        session
+            .save("follows-config", &session_path, false)
+            .unwrap();
+        session.set_skills_enabled(Some(false));
+        ctx.session = Some(session);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = std::fs::read_to_string(&session_path).unwrap();
+        assert!(saved.contains("skills_enabled: false"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn a_new_session_under_the_configs_save_session_saves_on_exit_without_taking_it() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("new-follows"), utils::create_abort_signal()))
+            .unwrap();
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        complete_turn(&mut ctx, "hello", "reply");
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(ctx.session_file("new-follows")).unwrap();
+        assert!(saved.contains("reply"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_writes_every_turn_when_the_config_says_true_for_a_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-follows");
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        ctx.update_app_config(|app| app.save_session = Some(true));
+
+        complete_turn(&mut ctx, "first", "reply one");
+        assert!(read_to_string(&path).unwrap().contains("reply one"));
+        complete_turn(&mut ctx, "second", "reply two");
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("reply two"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_leaves_the_file_alone_when_the_config_says_false_for_a_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-follows-off");
+        let before = read_to_string(&path).unwrap();
+        ctx.update_app_config(|app| app.save_session = Some(false));
+
+        complete_turn(&mut ctx, "hello", "reply");
+
+        assert_eq!(read_to_string(&path).unwrap(), before);
+        assert!(ctx.session.as_ref().unwrap().dirty());
+    }
+
+    fn temp_session_after_one_exchange(ctx: &RequestContext) -> Session {
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        let input = Input::from_str(ctx, "hello", None).unwrap();
+        session.add_message(&input, "reply").unwrap();
+        session
+    }
+
+    #[test]
+    #[serial]
+    fn maybe_autoname_session_follows_the_config_for_a_temp_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        for (save_default, autonames) in [(Some(true), true), (None, false), (Some(false), false)] {
+            let mut ctx = create_test_ctx();
+            ctx.update_app_config(|app| app.save_session = save_default);
+            ctx.session = Some(temp_session_after_one_exchange(&ctx));
+
+            assert_eq!(
+                ctx.maybe_autoname_session(),
+                autonames,
+                "config save_session {save_default:?}"
+            );
+            let session = ctx.session.as_ref().unwrap();
+            assert!(session.chat_history_for_autonaming().is_some());
+            assert_eq!(session.need_autoname(), !autonames);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn set_save_session_null_makes_a_session_follow_the_config_on_exit() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let session_path = ctx.session_file("set-null");
+        let mut session = Session::default();
+        session.set_save_session(Some(false));
+        session.save("set-null", &session_path, false).unwrap();
+        assert!(
+            read_to_string(&session_path)
+                .unwrap()
+                .contains("save_session: false")
+        );
+        ctx.session = Some(session);
+        run_async(ctx.update("save_session null", utils::create_abort_signal())).unwrap();
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        assert_eq!(ctx.app.config.save_session, Some(true));
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&session_path).unwrap();
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn set_save_session_completion_offers_against_the_resolved_value() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        ctx.session = Some(Session::default());
+
+        let values = ctx.repl_complete(".set", &["save_session", ""], "save_session ");
+
+        let names: Vec<&str> = values.iter().map(|(v, _, _)| v.as_str()).collect();
+        assert_eq!(names, ["false", "null"]);
     }
 
     #[test]

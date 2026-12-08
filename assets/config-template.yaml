@@ -185,7 +185,8 @@ agent_session: null              # Set a session to use when starting an agent (
 
 # ---- Session ----
 # See the [Session documentation](https://github.com/Dark-Alex-17/coyote/wiki/Sessions) for more information
-save_session: null               # Controls the persistence of the session. If true, auto save; if false, don't auto-save; if null, ask the user what to do
+save_session: null               # Controls the persistence of the session. If true, auto save; if false, don't auto-save; if null, ask the user what to do.
+                                 # A session's own save_session (.set save_session inside it) wins; a session with none (null) follows this value
 compression_threshold: 4000      # Compress the session when the token count reaches or exceeds this threshold
 compression_keep_last: 0         # Upper bound on the most-recent messages kept verbatim after compression; the kept tail always starts at a user message
                                  # and must also fit a derived token budget (0 = keep nothing). Set at runtime with .set compression_keep_last

@@ -571,7 +571,6 @@ impl Session {
         let role = ctx.base_role_before_mcp_additions(app);
         let mut session = Self {
             name: name.to_string(),
-            save_session: app.save_session,
             todo_list: ctx.todo_list.clone(),
             auto_continue_paused: ctx.auto_continue_paused.clone(),
             notifications: ctx.notices.clone(),
@@ -854,6 +853,13 @@ impl Session {
         } else {
             self.save_session()
         }
+    }
+
+    /// The setting that governs this session: its own, or `app_default`
+    /// (the config's `save_session`) when it has none. The fallback is never
+    /// written back, so a file without the key keeps following the config.
+    pub fn resolved_save_session(&self, app_default: Option<bool>) -> Option<bool> {
+        self.effective_save_session().or(app_default)
     }
 
     pub fn tokens(&self) -> usize {
@@ -1328,6 +1334,7 @@ impl Session {
         &self.chat_agent_instructions
     }
 
+    /// `None` makes the session follow the config's `save_session`.
     pub fn set_save_session(&mut self, value: Option<bool>) {
         if self.save_session != value {
             self.save_session = value;
@@ -1629,14 +1636,17 @@ impl Session {
     /// Saves the session the way the user or `save_session` decides and
     /// returns the name `coyote -s` resumes it by, when it ends up on disk.
     /// `None` when the save was declined, never written, or skipped.
+    /// `save_default` is the config's `save_session`, followed when the
+    /// session has no setting of its own.
     pub fn exit(
         &mut self,
         session_dir: &Path,
+        save_default: Option<bool>,
         is_repl: bool,
         prompter: &dyn Prompter,
         origin: Origin,
     ) -> Result<Option<String>> {
-        let save_session = self.effective_save_session();
+        let save_session = self.resolved_save_session(save_default);
         // Unsaved changes under `save_session: false` mean the file on disk,
         // if any, is not what this exit leaves behind.
         if self.dirty && save_session == Some(false) {
@@ -1835,7 +1845,10 @@ impl Session {
             }
         } else {
             if self.messages.is_empty() {
-                if self.name == TEMP_SESSION_NAME && self.save_session == Some(true) {
+                // Recorded for every temp session:
+                // `RequestContext::maybe_autoname_session` names it only when
+                // the setting resolved against the config is true.
+                if self.name == TEMP_SESSION_NAME {
                     let raw_input = input.raw_without_image_slots();
                     let chat_history = format!("USER: {raw_input}\nASSISTANT: {output}\n");
                     self.autoname = Some(AutoName::new_from_chat_history(chat_history));
@@ -4527,6 +4540,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4576,6 +4590,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 false,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4595,7 +4610,7 @@ last_run:
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
 
         let name = session
-            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
             .unwrap();
 
         assert_eq!(name, None);
@@ -4627,7 +4642,7 @@ last_run:
             node: None,
         };
         let name = session
-            .exit(&sessions_dir, true, &prompter, origin.clone())
+            .exit(&sessions_dir, None, true, &prompter, origin.clone())
             .unwrap();
 
         assert_eq!(name.as_deref(), Some("my-sess-9z"));
@@ -4658,6 +4673,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4675,6 +4691,7 @@ last_run:
         let again = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4695,6 +4712,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4717,6 +4735,7 @@ last_run:
         let saved = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4729,6 +4748,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4748,11 +4768,82 @@ last_run:
             ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true), PromptAnswer::Cancelled]);
 
         let err = session
-            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
             .unwrap_err();
 
         assert_eq!(err.to_string(), "Operation was canceled by the user");
         assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session saved to `notes.yaml` without a `save_session` of its own,
+    /// then given a message the exit has to decide about.
+    fn changed_session_saved_without_a_setting(sessions_dir: &Path) -> (Session, PathBuf) {
+        let destination = sessions_dir.join("notes.yaml");
+        let mut session = Session::default();
+        session.save("notes", &destination, false).unwrap();
+        session.messages.push(Message::new(
+            MessageRole::User,
+            MessageContent::Text("since the save".to_string()),
+        ));
+        session.mark_dirty();
+        assert_eq!(session.effective_save_session(), None);
+        (session, destination)
+    }
+
+    #[test]
+    #[serial]
+    fn exit_without_a_setting_of_its_own_follows_the_config() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-config-default");
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(true),
+                true,
+                &prompter,
+                Origin::detached(),
+            )
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("notes"));
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&destination).unwrap();
+        assert!(saved.contains("since the save"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert_eq!(session.save_session(), None);
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let before = read_to_string(&destination).unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(false),
+                true,
+                &prompter,
+                Origin::detached(),
+            )
+            .unwrap();
+        assert_eq!(name, None);
+        assert!(prompter.requests().is_empty());
+        assert_eq!(read_to_string(&destination).unwrap(), before);
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let before = read_to_string(&destination).unwrap();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+        assert_eq!(name, None);
+        let questions: Vec<String> = prompter
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(questions, vec!["Save session?"]);
+        assert_eq!(read_to_string(&destination).unwrap(), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5098,8 +5189,11 @@ last_run:
     }
 
     #[test]
-    fn session_new_from_ctx_captures_save_session() {
-        let app_config = Arc::new(AppConfig::default());
+    fn session_new_from_ctx_leaves_save_session_to_the_config() {
+        let app_config = Arc::new(AppConfig {
+            save_session: Some(true),
+            ..AppConfig::default()
+        });
         let app_state = Arc::new(AppState {
             config: app_config.clone(),
             vault: Arc::new(Vault::default()),
@@ -5116,7 +5210,11 @@ last_run:
         let session = Session::new_from_ctx(&ctx, &app_config, "test-session").unwrap();
 
         assert_eq!(session.name(), "test-session");
-        assert_eq!(session.save_session(), app_config.save_session);
+        assert_eq!(session.save_session(), None);
+        assert_eq!(
+            session.resolved_save_session(app_config.save_session),
+            Some(true)
+        );
         assert!(session.is_empty());
         assert!(!session.dirty());
     }

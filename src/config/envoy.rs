@@ -1540,9 +1540,10 @@ mod tests {
 
         let mut ctx = ctx_with_app(|app| app.save_session = Some(true));
         use_envoy(&mut ctx, Some(TEMP_SESSION_NAME)).unwrap();
+        let save_default = ctx.app.config.save_session;
         {
             let session = ctx.session.as_mut().unwrap();
-            assert_eq!(session.save_session(), Some(true));
+            assert_eq!(session.resolved_save_session(save_default), Some(true));
             session.set_save_session_this_time();
             session.set_compression_threshold(Some(7));
             assert!(session.dirty());
