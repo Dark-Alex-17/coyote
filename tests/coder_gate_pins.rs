@@ -130,6 +130,7 @@ fn project(dir: &Path, name: &str) {
 /// Seeds the detection cache of `dir` with `json`, at the file
 /// `.shared/cache_root.py project-cache` names under test_cache_root.
 /// Without python3 the scripts cache nothing, so there is nothing to seed.
+/// Keep in step with the seeding helpers in tests/{agent_gate_scripts,verify_tiers}.rs.
 fn seed_project_cache(dir: &Path, json: &str) {
     if which::which("python3").is_err() {
         return;
@@ -444,33 +445,28 @@ fn gates_end_the_run_when_a_defaulted_project_dir_names_no_single_tree() {
     for dir in [&orch, &one, &two] {
         commit_all(dir);
     }
-    let real = |dir: &Path| {
-        fs::canonicalize(dir)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
-    };
-    let two_trees = format!(
-        "the planned files lie in 2 git work trees ({} {})",
-        real(&one),
-        real(&two)
-    );
-    let legs: [(&str, Value, &str); 4] = [
-        ("no files", serde_json::json!([]), "the plan names no files"),
+    // The script names the trees by their `pwd -P` paths, which on Windows
+    // are Git Bash paths no canonicalized Rust path equals, so the two-trees
+    // leg checks only each tree's final directory name.
+    let legs: [(&str, Value, &str, &[&str]); 4] = [
+        ("no files", serde_json::json!([]), "the plan names no files", &[]),
         (
             "relative paths",
             serde_json::json!(["src/new.rs", "./README.md"]),
             "the plan names only relative paths",
+            &[],
         ),
         (
             "outside git",
             serde_json::json!([plain.join("src/new.rs")]),
             "no planned file lies in a git work tree",
+            &[],
         ),
         (
             "two trees",
             serde_json::json!([one.join("src/a.rs"), two.join("src/b.rs")]),
-            two_trees.as_str(),
+            "the planned files lie in 2 git work trees (",
+            &["/one ", "/two)"],
         ),
     ];
     let scripts = [
@@ -484,7 +480,7 @@ fn gates_end_the_run_when_a_defaulted_project_dir_names_no_single_tree() {
         ("BUILD_CMD", "cat where.txt"),
         ("TEST_CMD", "cat where.txt"),
     ];
-    for (label, files, why) in legs {
+    for (label, files, why, trees) in legs {
         let state = serde_json::json!({
             "project_dir": orch.to_string_lossy(),
             "project_dir_defaulted": true,
@@ -499,14 +495,21 @@ fn gates_end_the_run_when_a_defaulted_project_dir_names_no_single_tree() {
                 "{rel} ({label}): {out}"
             );
             let error = str_field(&out, "gate_error");
-            assert_eq!(
-                error,
-                format!(
-                    "{node} did not run: project_dir was left unset and {why}, so the gates \
-                     cannot tell which tree to run in; set project_dir"
-                ),
-                "{rel} ({label})"
+            let head = format!(
+                "{node} did not run: project_dir was left unset (or \".\") and {why}"
             );
+            let tail = ", so the gates cannot tell which tree to run in; set project_dir";
+            if trees.is_empty() {
+                assert_eq!(error, format!("{head}{tail}"), "{rel} ({label})");
+            } else {
+                assert!(
+                    error.starts_with(&head) && error.ends_with(tail),
+                    "{rel} ({label}): {error}"
+                );
+                for tree in trees {
+                    assert!(error.contains(tree), "{rel} ({label}) lacks {tree}: {error}");
+                }
+            }
             assert!(
                 !out.to_string().contains("in-orchestrator"),
                 "{rel} ({label}) ran in the engine's directory: {out}"

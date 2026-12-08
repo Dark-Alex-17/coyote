@@ -118,6 +118,7 @@ fn fixture_dir(label: &str) -> TempDirGuard {
 /// The detection cache file detect_project reads for `dir`, as
 /// `.shared/cache_root.py project-cache` names it under this process's
 /// cache root (its directory created).
+/// Keep in step with the seeding helpers in tests/{coder_gate_pins,verify_tiers}.rs.
 fn project_cache_file(dir: &Path) -> PathBuf {
     let mut cmd = Command::new("python3");
     isolated_cache(&mut cmd);
@@ -9874,8 +9875,8 @@ fn run_utils_snippet(snippet: &str, envs: &[(&str, &str)]) -> (i32, String, Stri
 }
 
 /// Runner targets are read under a shell that forces color. A `task` that
-/// colors its listing whenever FORCE_COLOR or CLICOLOR_FORCE is set, even
-/// with NO_COLOR, still yields its targets. A `just` that lists nothing
+/// always colors its listing still yields its targets, which only the
+/// escape-code strip allows. A `just` that lists nothing
 /// while FORCE_COLOR or CLICOLOR_FORCE is set, and lists its targets only
 /// under NO_COLOR=1, proves the listing runs without the one and with the
 /// other. The make leg only checks the target regex: make targets are read
@@ -9895,11 +9896,7 @@ fn detect_heuristic_reads_runner_targets_under_forced_color() {
             "task",
             r#"#!/bin/sh
 [ "$1" = --list-all ] || exit 1
-if [ -n "$FORCE_COLOR" ] || [ -n "$CLICOLOR_FORCE" ]; then
-  printf '\033[33m* \033[0m\033[32mbuild:\033[0m  compile\n\033[33m* \033[0m\033[32mtest:\033[0m  run\n'
-else
-  printf '* build:  compile\n* test:  run\n'
-fi
+printf '\033[33m* \033[0m\033[32mbuild:\033[0m  compile\n\033[33m* \033[0m\033[32mtest:\033[0m  run\n'
 "#,
         ),
         (
@@ -9994,8 +9991,12 @@ fn detect_project_caches_under_the_cache_root_and_never_in_the_project() {
             project.display()
         );
         let cache = project_cache_file(project);
+        // Both sides canonicalized: on Windows the script prints a plain
+        // drive path and fs::canonicalize a verbatim `\\?\` one.
         assert!(
-            cache.starts_with(fs::canonicalize(test_cache_root()).unwrap()),
+            fs::canonicalize(&cache)
+                .unwrap()
+                .starts_with(fs::canonicalize(test_cache_root()).unwrap()),
             "{}",
             cache.display()
         );

@@ -129,7 +129,7 @@ def project_cache_file(path, create=False, timeout=GIT_SECS):
     dir_id = hashlib.sha256(real.encode("utf-8")).hexdigest()[:16]
     try:
         repo = repo_id(real, timeout)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         repo = f"nogit-{dir_id}"
     directory = os.path.join(root(), repo, PROJECT_KIND)
     if create:

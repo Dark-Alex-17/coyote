@@ -124,7 +124,7 @@ _detect_heuristic() {
     if compgen -G "${dir}/.golangci.*" &>/dev/null && command -v golangci-lint &>/dev/null; then
       go_lint="golangci-lint run"
     fi
-    DETECT_LINT=${go_lint} DETECT_FMT="${scoped_files} '*.go' | ${existing_only} | xargs -0 -r gofmt -w" \
+    DETECT_LINT=${go_lint} DETECT_FMT="${scoped_files} '*.go' | ${existing_only} | xargs -0 -r gofmt -w --" \
       jq -nc '{type: "go", build: "go build ./...", test: "go test ./...", check: "go vet ./...", lint: env.DETECT_LINT, fmt: env.DETECT_FMT}'
     return 0
   fi
@@ -177,7 +177,7 @@ _detect_heuristic() {
       check_cmd="uv run ruff check ."
     fi
 
-    DETECT_TEST=${test_cmd} DETECT_CHECK=${check_cmd} DETECT_FMT="${scoped_files} '*.py' '*.pyi' | ${existing_only} | xargs -0 -r ruff format --force-exclude" \
+    DETECT_TEST=${test_cmd} DETECT_CHECK=${check_cmd} DETECT_FMT="${scoped_files} '*.py' '*.pyi' | ${existing_only} | xargs -0 -r ruff format --force-exclude --" \
       jq -nc '{type: "python", build: "", test: env.DETECT_TEST, check: env.DETECT_CHECK, lint: env.DETECT_CHECK, fmt: env.DETECT_FMT}'
     return 0
   fi

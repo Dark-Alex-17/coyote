@@ -224,6 +224,7 @@ fn committed(root: &Path) -> PathBuf {
 /// The detection cache file detect_project reads for `dir`, as
 /// `.shared/cache_root.py project-cache` names it under test_cache_root
 /// (its directory created).
+/// Keep in step with the seeding helpers in tests/{agent_gate_scripts,coder_gate_pins}.rs.
 fn project_cache_file(dir: &Path) -> PathBuf {
     let output = scrubbed(Path::new("python3"))
         .arg(asset(".shared/cache_root.py"))
@@ -3561,10 +3562,11 @@ fn path_with(bin: &Path) -> String {
 /// hand the formatter this tree's tracked and unignored files only. A fake
 /// formatter rewrites every file it is given and walks any directory it is
 /// given, as a whole-tree formatter does; an unformatted file in a nested
-/// `.worktrees/x` work tree is still byte-unchanged after the gate. A tree
-/// with no such file never runs the formatter without files (on stdin),
-/// with the xargs on PATH and, where it is installed, GNU xargs as
-/// `gxargs` too. A tracked file deleted from the work tree and not staged
+/// `.worktrees/x` work tree is still byte-unchanged after the gate, as is a
+/// .gitignore'd source file, while an uncommitted unignored one is
+/// formatted. A tree with no such file never runs the formatter without
+/// files (on stdin), with the xargs on PATH and, where it is installed, GNU
+/// xargs as `gxargs` too. A tracked file deleted from the work tree and not staged
 /// is never handed to the formatter, which fails on a missing file as a
 /// real one does.
 #[cfg(unix)]
@@ -3615,9 +3617,14 @@ done
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(marker), manifest).unwrap();
         fs::write(dir.join(&source), "unformatted\n").unwrap();
+        let ignored = dir.join(format!("ignored.{ext}"));
+        fs::write(dir.join(".gitignore"), format!("ignored.{ext}\n")).unwrap();
+        fs::write(&ignored, "unformatted\n").unwrap();
         git(&dir, &["init", "-q"]);
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "fixture"]);
+        let untracked = format!("new.{ext}");
+        fs::write(dir.join(&untracked), "unformatted\n").unwrap();
         let nested = dir.join(".worktrees/x");
         fs::create_dir_all(&nested).unwrap();
         git(&nested, &["init", "-q"]);
@@ -3638,6 +3645,15 @@ done
         assert!(
             str_field(fmt, "note").contains(&source),
             "{label}: the formatter never got {source}: {out}"
+        );
+        assert!(
+            str_field(fmt, "note").contains(&untracked),
+            "{label}: the formatter never got {untracked}: {out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&ignored).unwrap(),
+            "unformatted\n",
+            "{label}: {out}"
         );
         assert_eq!(
             fs::read_to_string(dir.join(&source)).unwrap(),
@@ -3770,6 +3786,11 @@ fn finalize_gate_records_the_lint_program_and_its_version() {
         assert_eq!(
             str_field(&lint_result, "tool_version"),
             version,
+            "{name}: {recorded}"
+        );
+        assert_eq!(
+            str_field(&lint_result, "tool_path"),
+            path_str(&program.canonicalize().unwrap()),
             "{name}: {recorded}"
         );
     }

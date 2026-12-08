@@ -54,7 +54,7 @@ gate_workdir() {
   defaulted=$(printf '%s' "$state" | jq -r '.project_dir_defaulted // false')
   if [[ "$defaulted" == "true" ]]; then
     if ! command -v git >/dev/null 2>&1; then
-      printf '%s' "project_dir was left unset and git is not on PATH, so no work tree can be told from the planned files; set project_dir"
+      printf '%s' 'project_dir was left unset (or ".") and git is not on PATH, so no work tree can be told from the planned files; set project_dir'
       return 1
     fi
     while IFS= read -r path; do
@@ -80,7 +80,7 @@ gate_workdir() {
       | map(if type == "array" then .[] else empty end)
       | .[] | strings')
     if [[ ${#tops[@]} -ne 1 ]]; then
-      printf 'project_dir was left unset and '
+      printf 'project_dir was left unset (or ".") and '
       if (( planned == 0 )); then
         printf 'the plan names no files'
       elif (( absolute == 0 )); then
