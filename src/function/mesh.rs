@@ -8437,6 +8437,37 @@ mod tests {
             live.stub.stop().await;
         }
 
+        /// A trusted peer whose last link failed is still asked for its card while a path
+        /// is held, and the link that served the card makes its row read reachable.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_card_served_to_a_peer_whose_last_link_failed_makes_its_row_reachable() {
+            use crate::mesh::request::STATUS_PATH;
+
+            let mut live = trusted_stub("mesh-tool-peers-card-after-failed-link").await;
+            live.stub.serve(STATUS_PATH, Arc::new(InjectedCard));
+            let runtime = live.started.runtime.clone();
+            runtime.peers().mark_link_failed(&live.to);
+            assert!(runtime.link_failed(&live.to));
+
+            let result = handle_mesh_tool(
+                &mut live.ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({"with_status": true}),
+            )
+            .await
+            .unwrap();
+
+            let rows = result["peers"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{result}");
+            let row = &rows[0];
+            assert_eq!(row["status"]["display_name"], "Stub", "{row}");
+            assert_eq!(row["reachable"], true, "{row}");
+
+            assert!(live.ctx.app.mesh.stop().await.unwrap());
+            live.stub.stop().await;
+        }
+
         /// Serves `/status` with a card that attacks every string it carries: each free-text
         /// field is an instruction or the end marker of the fence it will be read in, and
         /// the identifiers are the fence's own markers (the begin marker as the display
@@ -8799,6 +8830,55 @@ mod tests {
                 started.runtime.link_failed(&failed),
                 "a restored path must not clear link_failed"
             );
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// A peer that said it was leaving lists `reachable: false` with `left_secs_ago`,
+        /// though a path to it is still held here.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_lists_a_left_peer_unreachable_while_its_path_is_held() {
+            use crate::mesh::message::held_path_fake::FakeSource;
+            use crate::mesh::test_support::{FarewellTime, derived_sighting};
+            use rns_transport::hash::AddressHash;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-left-held");
+            let started = started_runtime("mesh-tool-peers-left-held").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            let sighting = derived_sighting("mesh-tool-peers-left-held-peer", None);
+            let left = sighting.destination_hash.clone();
+            let hash = AddressHash::new_from_hex_string(&left).unwrap();
+            started.runtime.peers().observe(sighting, now);
+            started
+                .runtime
+                .peers()
+                .mark_left(&left, FarewellTime::Stamped(now + Duration::from_millis(1)));
+            started
+                .runtime
+                .set_held_path_source(std::sync::Arc::new(FakeSource {
+                    local: parking_lot::Mutex::new(std::collections::HashSet::from([hash])),
+                    ..FakeSource::default()
+                }));
+            assert!(started.runtime.path_known(&left).await);
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+
+            let rows = result["peers"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{result}");
+            let row = &rows[0];
+            assert_eq!(row["destination"], left.as_str(), "{row}");
+            assert_eq!(row["reachable"], false, "{row}");
+            assert!(row["left_secs_ago"].is_u64(), "{row}");
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             started.relay_handle.abort();

@@ -13742,6 +13742,30 @@ mod peers_route_tests {
         assert!(!state.contains("no route"), "{text}");
     }
 
+    /// A superseded session of yours that has ended says where its identity went, not
+    /// `no route`.
+    #[test]
+    fn superseded_outranks_an_ended_session_of_yours() {
+        let now = SystemTime::now();
+        let rows = vec![
+            heard(at("11", 5, now), HeardFacts::default()),
+            heard(
+                at("22", PEER_STALE_AFTER.as_secs(), now),
+                HeardFacts {
+                    no_route: true,
+                    own_gone: true,
+                    claimed_only: false,
+                },
+            ),
+        ];
+
+        let text = render_peers(&rows, now).plain();
+
+        let state = &table_rows(&text)[1][5];
+        assert!(state.starts_with("(superseded by 11111111"), "{text}");
+        assert!(!state.contains("no route"), "{text}");
+    }
+
     /// A row whose instance said goodbye reads `left <age>` by its receive time, in place
     /// of `no route` and `stale`; a superseded row still says where its identity went;
     /// the legend says what `left` means.
@@ -25346,6 +25370,129 @@ mod tests {
                             ),
                             "{out}"
                         );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A peer that said it was leaving reads `left <age>`, not `no route`,
+                /// whether a path to it is still held or it has none and its last link
+                /// failed.
+                #[test]
+                #[serial]
+                fn a_peer_that_said_it_left_reads_left_with_or_without_a_route() {
+                    use crate::mesh::message::held_path_fake::FakeSource;
+                    use crate::mesh::test_support::FarewellTime;
+                    use rns_transport::hash::AddressHash;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-left");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-peers-left").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (routed, _) = heard_peer(&runtime, "Tia", now);
+                        let (failed, _) = heard_peer(&runtime, "Uma", now);
+                        for destination in [&routed, &failed] {
+                            runtime.peers().mark_left(
+                                destination,
+                                FarewellTime::Stamped(now + Duration::from_millis(1)),
+                            );
+                        }
+                        runtime.peers().mark_link_failed(&failed);
+                        let routed_hash = AddressHash::new_from_hex_string(&routed).unwrap();
+                        runtime.set_held_path_source(Arc::new(FakeSource {
+                            local: Mutex::new(std::collections::HashSet::from([routed_hash])),
+                            ..FakeSource::default()
+                        }));
+                        assert!(runtime.path_known(&routed).await);
+                        assert!(!runtime.path_known(&failed).await);
+
+                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
+                        let rows = table_rows(&out);
+                        for destination in [&routed, &failed] {
+                            let state = &rows
+                                .iter()
+                                .find(|row| row[6].ends_with(&format!(" / {}", short(destination))))
+                                .unwrap_or_else(|| panic!("no row for {destination} in {out}"))[5];
+                            assert!(
+                                state.starts_with("(left ")
+                                    && state.ends_with(" ago: it said it was leaving the mesh)"),
+                                "{out}"
+                            );
+                        }
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A row whose destination no longer re-derives from the identity it
+                /// carries, while its trust record binds that same identity: `mesh__peers`
+                /// names it by the bound identity's user, and `.mesh people list` reads the
+                /// identity as the row's claim alone and names no user.
+                #[test]
+                #[serial]
+                fn a_row_bound_by_trust_but_not_derived_is_named_by_the_tool_alone() {
+                    use crate::function::mesh::handle_mesh_tool;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-bound-claim");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-peers-bound-claim").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let now = SystemTime::now();
+                        let (destination, identity) = heard_peer(&runtime, "Tia", now);
+                        out_of(
+                            &mut ctx,
+                            &format!(".mesh access trust session {destination} --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        runtime.peers().observe(
+                            PeerSighting {
+                                destination_hash: destination.clone(),
+                                identity_hash: identity.clone(),
+                                name_hash: String::new(),
+                                public_key: None,
+                                display_name: Some("Tia".to_string()),
+                                protocol_version: 1,
+                                hops: 1,
+                            },
+                            now,
+                        );
+                        assert!(!row_derives(&runtime.peers().get(&destination).unwrap()));
+                        assert_eq!(
+                            runtime.identity_at(&destination).as_deref(),
+                            Some(identity.as_str())
+                        );
+
+                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
+                        let rows = table_rows(&out);
+                        let row = rows
+                            .iter()
+                            .find(|row| row[6].ends_with(&format!(" / {}", short(&destination))))
+                            .unwrap_or_else(|| panic!("no row for {destination} in {out}"));
+                        assert_eq!(row[0], short(&identity), "{out}");
+                        assert!(!out.contains("Tia"), "{out}");
+
+                        let result =
+                            handle_mesh_tool(&mut ctx, "mesh__peers", &serde_json::json!({}))
+                                .await
+                                .unwrap();
+                        let row = result["peers"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|row| row["destination"] == destination.as_str())
+                            .unwrap_or_else(|| panic!("{destination} missing from {result}"))
+                            .clone();
+                        assert_eq!(row["user"], "Tia", "{row}");
 
                         assert!(ctx.app.mesh.stop().await.unwrap());
                         started.relay_handle.abort();
