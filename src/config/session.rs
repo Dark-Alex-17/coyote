@@ -2673,12 +2673,14 @@ mod tests {
             output_tokens: Some(10),
             cache_creation_input_tokens: Some(50),
             cache_read_input_tokens: None,
+            cache_creation_1h_input_tokens: Some(20),
         });
         session.accumulate_token_usage(&TokenUsage {
             input_tokens: Some(1),
             output_tokens: None,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(90),
+            cache_creation_1h_input_tokens: None,
         });
         assert!(session.dirty());
         assert_eq!(session.token_usage().input_tokens, Some(101));
@@ -2690,6 +2692,10 @@ mod tests {
         let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(reloaded.token_usage().input_tokens, Some(101));
         assert_eq!(reloaded.token_usage().cache_read_input_tokens, Some(90));
+        assert_eq!(
+            reloaded.token_usage().cache_creation_1h_input_tokens,
+            Some(20)
+        );
     }
 
     #[test]
@@ -3756,6 +3762,7 @@ last_run:
             output_tokens: Some(7),
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(3),
+            cache_creation_1h_input_tokens: None,
         });
         let exported = session.export(None).unwrap();
         assert!(exported.contains("scope: workspace"));

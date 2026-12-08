@@ -258,6 +258,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extractor_keeps_the_default_prompt_cache_ttl_under_a_session() {
+        let mut ctx = structured_ctx();
+        let mut session = crate::config::Session::default();
+        session.set_model(ctx.current_model().clone());
+        ctx.session = Some(session);
+        let mut ttls = Vec::new();
+        let mut transport = transport_call(|input, client, _ctx, _abort| {
+            ttls.push(
+                input
+                    .prepare_completion_data(client.model(), false)
+                    .unwrap()
+                    .prompt_cache_ttl,
+            );
+            boxed_completion(async { Ok((r#"{"a": 1}"#.to_string(), vec![])) })
+        });
+
+        extract_via_extractor(
+            "prose",
+            &json!({"type": "object"}),
+            &mut ctx,
+            &create_abort_signal(),
+            &mut transport,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ttls, vec![None]);
+    }
+
+    #[tokio::test]
     async fn extractor_repair_pass_keeps_the_rejection_from_the_first_pass() {
         let mut ctx = structured_ctx();
         let schema = json!({"type": "object"});

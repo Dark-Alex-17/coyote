@@ -488,7 +488,7 @@ async fn run_chat_turns(
     let abort = abort.clone();
     let app_cfg = Arc::clone(&ctx.app.config);
     let role_for_input = ctx.role.clone();
-    let mut input = Input::from_str(ctx, prompt, role_for_input)?;
+    let mut input = Input::from_str(ctx, prompt, role_for_input)?.long_lived();
     let mut accumulated = String::new();
 
     let mut turn: u32 = 0;
@@ -556,7 +556,7 @@ async fn run_chat_turns(
                         );
                     }
                     let role = ctx.role.clone();
-                    input = Input::from_str(ctx, &prompt, role)?;
+                    input = Input::from_str(ctx, &prompt, role)?.long_lived();
                 }
             }
         } else {
@@ -1516,6 +1516,55 @@ mod tests {
 
         assert_eq!(out.text, "partial");
         assert_eq!(attempts, 2);
+    }
+
+    /// The node's opening input, its tool-result follow-ups and its guardrail
+    /// reminders all form one conversation, so each request asks for the
+    /// extended prompt-cache TTL.
+    #[tokio::test]
+    async fn run_chat_turns_requests_the_extended_prompt_cache_ttl_on_every_turn() {
+        use crate::function::ToolCall;
+
+        let node = node_with(None);
+        let mut ctx = plain_ctx();
+        let _job_abort = register_sleeping_job(&mut ctx, "job_1");
+        let abort = create_abort_signal();
+        let mut ttls: Vec<Option<String>> = Vec::new();
+
+        run_chat_turns(
+            "node",
+            &node,
+            "user",
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|input, _ctx, _abort| {
+                ttls.push(
+                    input
+                        .prepare_completion_data(input.role().model(), false)
+                        .unwrap()
+                        .prompt_cache_ttl,
+                );
+                if ttls.len() == 1 {
+                    boxed_completion(async {
+                        let call = ToolCall::new("t".into(), json!({}), Some("id-0".into()));
+                        Ok((String::new(), vec![ToolResult::new(call, json!("ok"))]))
+                    })
+                } else {
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            ttls.len() >= 3,
+            "expected a tool round and a reminder: {ttls:?}"
+        );
+        assert!(
+            ttls.iter().all(|ttl| ttl.as_deref() == Some("1h")),
+            "{ttls:?}"
+        );
     }
 
     /// Both warns the fix adds name the node, so an operator reading the

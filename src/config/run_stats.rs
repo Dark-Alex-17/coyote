@@ -87,6 +87,7 @@ mod tests {
             output_tokens: Some(output),
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         }
     }
 

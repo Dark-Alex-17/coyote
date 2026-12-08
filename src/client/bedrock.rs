@@ -741,7 +741,27 @@ fn bedrock_parse_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["outputTokens"].as_u64(),
         cache_creation_input_tokens: usage["cacheWriteInputTokens"].as_u64(),
         cache_read_input_tokens: usage["cacheReadInputTokens"].as_u64(),
+        cache_creation_1h_input_tokens: bedrock_cache_write_1h_tokens(usage),
     })
+}
+
+/// The 1h rows of `cacheDetails`, trusted only when every row has a known TTL
+/// and the rows add up to `cacheWriteInputTokens`; otherwise None, which
+/// prices every write at 5m.
+fn bedrock_cache_write_1h_tokens(usage: &Value) -> Option<u64> {
+    let total = usage["cacheWriteInputTokens"].as_u64()?;
+    let rows = usage["cacheDetails"].as_array().filter(|rows| !rows.is_empty())?;
+    let (mut sum, mut one_hour) = (0u64, 0u64);
+    for row in rows {
+        let tokens = row["inputTokens"].as_u64()?;
+        match row["ttl"].as_str()? {
+            "1h" => one_hour = one_hour.checked_add(tokens)?,
+            "5m" => {}
+            _ => return None,
+        }
+        sum = sum.checked_add(tokens)?;
+    }
+    (sum == total).then_some(one_hour)
 }
 
 fn bedrock_tool_result_content(output: &Value) -> Value {
@@ -965,6 +985,58 @@ fn gen_signing_key(key: &str, date_stamp: &str, region: &str, service: &str) -> 
 mod tests {
     use super::*;
     use crate::function::{FunctionDeclaration, ImageAttachment, ToolCall, ToolResult};
+
+    fn usage_with_cache_details(details: Value) -> Value {
+        json!({
+            "inputTokens": 0,
+            "cacheReadInputTokens": 0,
+            "cacheWriteInputTokens": 1_000_000,
+            "cacheDetails": details,
+            "outputTokens": 0,
+        })
+    }
+
+    #[test]
+    fn parse_usage_sums_the_1h_rows_of_cache_details_in_any_order() {
+        let usage = bedrock_parse_usage(&usage_with_cache_details(json!([
+            {"ttl": "5m", "inputTokens": 500_000},
+            {"ttl": "1h", "inputTokens": 250_000},
+            {"ttl": "1h", "inputTokens": 250_000},
+        ])))
+        .unwrap();
+        assert_eq!(usage.cache_creation_input_tokens, Some(1_000_000));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(500_000));
+
+        let only_5m = bedrock_parse_usage(&usage_with_cache_details(json!([
+            {"ttl": "5m", "inputTokens": 1_000_000},
+        ])))
+        .unwrap();
+        assert_eq!(only_5m.cache_creation_1h_input_tokens, Some(0));
+    }
+
+    #[test]
+    fn parse_usage_ignores_a_cache_details_split_it_cannot_trust() {
+        let untrusted = [
+            Value::Null,
+            json!([]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "24h", "inputTokens": 750_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "5m", "inputTokens": 700_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"inputTokens": 750_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "5m"}]),
+        ];
+        for details in untrusted {
+            let usage = bedrock_parse_usage(&usage_with_cache_details(details.clone())).unwrap();
+            assert_eq!(usage.cache_creation_1h_input_tokens, None, "{details}");
+        }
+
+        let no_total = json!({"cacheDetails": [{"ttl": "1h", "inputTokens": 1}]});
+        assert_eq!(
+            bedrock_parse_usage(&no_total)
+                .unwrap()
+                .cache_creation_1h_input_tokens,
+            None
+        );
+    }
 
     #[test]
     fn native_structured_output_dialect_is_anthropic() {

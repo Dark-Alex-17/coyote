@@ -1834,12 +1834,14 @@ clients:
 
     #[test]
     fn config_template_documents_prompt_cache_ttl() {
-        assert!(CONFIG_TEMPLATE.contains("\nprompt_cache_ttl: null"));
-        assert!(CONFIG_TEMPLATE.contains("long-lived root session turns"));
-        assert!(CONFIG_TEMPLATE.contains("Spawned children and graph nodes always use 5m"));
         let example = include_str!("../../config.example.yaml");
-        assert!(example.contains("\nprompt_cache_ttl: null"));
-        assert!(example.contains("Spawned children and graph nodes always use 5m"));
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nprompt_cache_ttl: null"));
+            assert!(text.contains(
+                "Long-lived turns are root and spawned-agent session turns and graph llm node conversations"
+            ));
+            assert!(text.contains("One-shot calls"));
+        }
         let cfg = Config::load_from_str(example).unwrap();
         assert_eq!(cfg.prompt_cache_ttl, None);
     }
