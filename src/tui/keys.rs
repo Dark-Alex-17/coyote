@@ -125,8 +125,14 @@ pub(crate) struct KeyContext {
     pub(crate) command_running: bool,
     pub(crate) composer_empty: bool,
     /// Whether the composer holds one line (an empty one counts): only
-    /// then do the plain arrows walk the history instead of the draft.
+    /// then do Ctrl+P and Ctrl+N walk the history instead of the draft.
     pub(crate) single_line: bool,
+    /// Whether the composer's cursor is on its first line: Up there walks
+    /// the history instead of moving up a line. True on one line.
+    pub(crate) cursor_on_first_line: bool,
+    /// Whether the composer's cursor is on its last line: Down there
+    /// walks the history instead of moving down a line. True on one line.
+    pub(crate) cursor_on_last_line: bool,
     pub(crate) modal: Option<ModalKind>,
     /// Whether a second has passed since the last key pressed (accepted
     /// or ignored, outside a modal or under one) or since the previous
@@ -531,7 +537,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             Composer,
             "Up / Down / Ctrl+P / Ctrl+N",
-            "Walk the history on a one-line composer",
+            "Walk the history on one line, and Up / Down from a longer draft's first or last line",
         ),
         row(Composer, "Ctrl+R", "Search the history"),
         row(
@@ -594,7 +600,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             ComposerEditing,
             "Up / Down / Ctrl+P / Ctrl+N",
-            "Move the cursor a line in a multi-line draft",
+            "Move the cursor a line in a multi-line draft, except Up on its first line and Down on its last",
         ),
         row(
             ComposerEditing,
@@ -1145,11 +1151,17 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Enter if ctx.focused && ctx.composer_empty => Action::ToggleFocused,
             KeyCode::Enter if ctx.turn_running => Action::QueueInput,
             KeyCode::Enter => Action::Submit,
-            KeyCode::Up if ctx.single_line && key.modifiers.is_empty() => Action::HistoryPrev,
-            KeyCode::Down if ctx.single_line && key.modifiers.is_empty() => Action::HistoryNext,
-            // Readline's history chords, as the arrows: the history on a
-            // one-line draft, the textarea's line moves on a longer one. Under
-            // a band they stay the textarea's.
+            // On a longer draft the arrows move a line until the cursor is
+            // on the edge line they would leave by.
+            KeyCode::Up if ctx.cursor_on_first_line && key.modifiers.is_empty() => {
+                Action::HistoryPrev
+            }
+            KeyCode::Down if ctx.cursor_on_last_line && key.modifiers.is_empty() => {
+                Action::HistoryNext
+            }
+            // Readline's history chords: the history on a one-line draft,
+            // the textarea's line moves on a longer one. Under a band they
+            // stay the textarea's.
             KeyCode::Char('p' | 'n')
                 if ctx.single_line
                     && ctx.popup.is_none()
@@ -1443,6 +1455,8 @@ mod tests {
         command_running: false,
         composer_empty: true,
         single_line: true,
+        cursor_on_first_line: true,
+        cursor_on_last_line: true,
         modal: None,
         idle_ok: true,
         field_settled: true,
@@ -1785,16 +1799,15 @@ mod tests {
         assert_eq!(map_key(typed, &popup), Action::ComposerInput(typed));
     }
 
-    /// The plain arrows walk the history only on a one-line composer;
-    /// a multi-line draft keeps them for its own cursor, and a modifier
-    /// (Alt+Up edits the queue) keeps them too.
+    /// The plain arrows walk the history on a one-line composer; a
+    /// multi-line draft keeps them for its own cursor except Up on its
+    /// top line and Down on its bottom line, plain or under vi. A
+    /// modifier (Alt+Up edits the queue) keeps them too.
     #[test]
     fn single_line_arrows_walk_the_history() {
-        let multi_line = KeyContext {
-            single_line: false,
-            composer_empty: false,
-            ..IDLE
-        };
+        let multi_line = MULTI_LINE;
+        let top_line = MULTI_LINE_TOP;
+        let bottom_line = MULTI_LINE_BOTTOM;
         let running = KeyContext {
             turn_running: true,
             ..IDLE
@@ -1818,6 +1831,25 @@ mod tests {
                 multi_line,
                 Action::ComposerInput(plain(KeyCode::Down)),
             ),
+            (plain(KeyCode::Up), top_line, Action::HistoryPrev),
+            (
+                plain(KeyCode::Down),
+                top_line,
+                Action::ComposerInput(plain(KeyCode::Down)),
+            ),
+            (plain(KeyCode::Down), bottom_line, Action::HistoryNext),
+            (
+                plain(KeyCode::Up),
+                bottom_line,
+                Action::ComposerInput(plain(KeyCode::Up)),
+            ),
+            (ctrl('p'), top_line, Action::ComposerInput(ctrl('p'))),
+            (ctrl('n'), bottom_line, Action::ComposerInput(ctrl('n'))),
+            (
+                press(KeyCode::Up, KeyModifiers::SHIFT),
+                top_line,
+                Action::ScrollLines(-1),
+            ),
             (
                 press(KeyCode::Up, KeyModifiers::ALT),
                 IDLE,
@@ -1830,19 +1862,39 @@ mod tests {
         for (key, ctx, expected) in cases {
             assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
         }
+        for mode in [ViMode::Insert, ViMode::Normal] {
+            let vi = |ctx: KeyContext| KeyContext {
+                vi: Some(mode),
+                ..ctx
+            };
+            let cases = [
+                (plain(KeyCode::Up), vi(top_line), Action::HistoryPrev),
+                (plain(KeyCode::Down), vi(bottom_line), Action::HistoryNext),
+                (
+                    plain(KeyCode::Up),
+                    vi(multi_line),
+                    Action::ComposerInput(plain(KeyCode::Up)),
+                ),
+                (
+                    plain(KeyCode::Down),
+                    vi(top_line),
+                    Action::ComposerInput(plain(KeyCode::Down)),
+                ),
+            ];
+            for (key, ctx, expected) in cases {
+                assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
+            }
+        }
     }
 
     /// Ctrl+P and Ctrl+N do what Up and Down do in the composer: the
-    /// history on a one-line draft, a line move on a longer one; with the
-    /// palette open, in a modal or in the transcript view they keep the
-    /// meaning they had.
+    /// history on a one-line draft, a line move inside a longer one, where
+    /// unlike the arrows they never leave the draft from its edge lines;
+    /// with the palette open, in a modal or in the transcript view they
+    /// keep the meaning they had.
     #[test]
     fn ctrl_p_and_ctrl_n_walk_the_history_like_the_arrows() {
-        let multi_line = KeyContext {
-            single_line: false,
-            composer_empty: false,
-            ..IDLE
-        };
+        let multi_line = MULTI_LINE;
         let running = KeyContext {
             turn_running: true,
             ..IDLE
@@ -1865,6 +1917,12 @@ mod tests {
                 map_key(ctrl(chord), &multi_line),
                 Action::ComposerInput(ctrl(chord))
             );
+            for edge in [MULTI_LINE_TOP, MULTI_LINE_BOTTOM] {
+                assert_eq!(
+                    map_key(ctrl(chord), &edge),
+                    Action::ComposerInput(ctrl(chord))
+                );
+            }
             assert_eq!(
                 map_key(plain(arrow), &multi_line),
                 Action::ComposerInput(plain(arrow))
@@ -2108,12 +2166,13 @@ mod tests {
         };
         let focused_multi_line = KeyContext {
             single_line: false,
+            cursor_on_first_line: false,
+            cursor_on_last_line: false,
             ..focused_typing
         };
         let scrolled_multi_line = KeyContext {
-            single_line: false,
-            composer_empty: false,
-            ..scrolled
+            scrolled: true,
+            ..MULTI_LINE
         };
         let shift = |code: KeyCode| press(code, KeyModifiers::SHIFT);
         let control = |code: KeyCode| press(code, KeyModifiers::CONTROL);
@@ -3044,7 +3103,17 @@ mod tests {
     };
     const MULTI_LINE: KeyContext = KeyContext {
         single_line: false,
+        cursor_on_first_line: false,
+        cursor_on_last_line: false,
         ..TYPING
+    };
+    const MULTI_LINE_TOP: KeyContext = KeyContext {
+        cursor_on_first_line: true,
+        ..MULTI_LINE
+    };
+    const MULTI_LINE_BOTTOM: KeyContext = KeyContext {
+        cursor_on_last_line: true,
+        ..MULTI_LINE
     };
     const SCROLLED: KeyContext = KeyContext {
         scrolled: true,
