@@ -120,7 +120,7 @@ macro_rules! register_client {
                     return $client::create_client_config(vault, prompter).await
                 }
             )+
-            if let Some(ret) = create_openai_compatible_client_config(client).await? {
+            if let Some(ret) = create_openai_compatible_client_config(prompter, client).await? {
                 return Ok(ret);
             }
             anyhow::bail!("Unknown client '{}'", client)
@@ -276,18 +276,14 @@ macro_rules! create_client_config {
 #[macro_export]
 macro_rules! create_oauth_supported_client_config {
     () => {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "first-run config wizard; runs before any UI starts"
-        )]
         pub async fn create_client_config(vault: &$crate::vault::Vault, prompter: &dyn $crate::prompt::Prompter) -> anyhow::Result<(String, serde_json::Value)> {
         let mut config = serde_json::json!({ "type": Self::NAME });
 
-        let auth_method = inquire::Select::new(
+        let auth_method = $crate::prompt::select_closed(
+            prompter,
             "Authentication method:",
-            vec!["API Key", "OAuth"],
-        )
-        .prompt()?;
+            vec!["API Key".to_string(), "OAuth".to_string()],
+        )?;
 
         if auth_method == "API Key" {
             let env_name = format!("{}_API_KEY", Self::NAME).to_ascii_uppercase();
@@ -297,7 +293,7 @@ macro_rules! create_oauth_supported_client_config {
             config["auth"] = "oauth".into();
         }
 
-        let model = $crate::client::set_client_models_config(&mut config, Self::NAME).await?;
+        let model = $crate::client::set_client_models_config(prompter, &mut config, Self::NAME).await?;
         let clients = json!(vec![config]);
         Ok((model, clients))
       }

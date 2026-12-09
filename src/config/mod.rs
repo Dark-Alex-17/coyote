@@ -1175,7 +1175,8 @@ async fn create_config_file_sandbox(config_path: &Path) -> Result<()> {
         }
     }
 
-    let model = set_client_models_config(&mut client_config, client).await?;
+    let prompter = crate::prompt::InquirePrompter::new(Arc::default());
+    let model = set_client_models_config(&prompter, &mut client_config, client).await?;
 
     let command_prefix = prompt_command_prefix()?;
 
