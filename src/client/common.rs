@@ -4510,6 +4510,91 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
+    async fn an_unnamed_catalog_openai_compatible_client_keeps_its_legacy_key_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-deepseek");
+        let model = first_chat_model("deepseek");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("sk-deepseek".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("deepseek", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("password", "API Key (optional):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(model_id, format!("deepseek:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "deepseek",
+                "api_base": "https://api.deepseek.com",
+                "api_key": "{{DEEPSEEK_API_KEY}}",
+            }])
+        );
+        assert_eq!(
+            store.vault.list_secrets(false).unwrap(),
+            ["DEEPSEEK_API_KEY"]
+        );
+        assert_eq!(
+            store.vault.get_secret("DEEPSEEK_API_KEY", false).unwrap(),
+            "sk-deepseek"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_unnamed_catalog_client_with_bundled_oauth_keeps_its_legacy_key_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-xai");
+        let model = first_chat_model("xai");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Text("sk-xai".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) = create_client_config("xai", None, None, &store.vault, &prompter)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("select", "Authentication method:".to_string()),
+                ("password", "API Key (optional):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(prompter.requests()[0].options, ["API Key", "OAuth"]);
+        assert_eq!(model_id, format!("xai:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "xai",
+                "api_base": "https://api.x.ai/v1",
+                "api_key": "{{XAI_API_KEY}}",
+            }])
+        );
+        assert_eq!(store.vault.list_secrets(false).unwrap(), ["XAI_API_KEY"]);
+        assert_eq!(
+            store.vault.get_secret("XAI_API_KEY", false).unwrap(),
+            "sk-xai"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
     async fn the_generic_provider_name_is_asked_again_until_it_is_valid() {
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
         let store = TempLocalVault::new("wizard-provider-name");
