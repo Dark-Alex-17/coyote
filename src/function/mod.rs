@@ -5382,6 +5382,21 @@ mod tests {
     }
 
     #[test]
+    fn loop_tracker_exempts_no_bare_or_undeclared_mesh_name() {
+        for name in [
+            "peers",
+            "check_inbox",
+            "collect",
+            "list",
+            "mesh__other",
+            "Mesh__peers",
+            "meshy__peers",
+        ] {
+            assert!(!is_loop_tracker_exempt(name), "{name} must not be exempt");
+        }
+    }
+
+    #[test]
     fn tracker_exempt_tools_never_trip() {
         for name in declared_agent_and_job_tool_names() {
             let name = name.as_str();
@@ -9542,6 +9557,52 @@ mod tests {
         let err = out["tool_call_error"].as_str().unwrap();
         assert!(err.starts_with("Todo tool failed"), "{err}");
         assert!(err.contains("Auto-continue is not enabled"), "{err}");
+    }
+
+    fn undescribed_declaration(name: &str) -> FunctionDeclaration {
+        FunctionDeclaration {
+            name: name.to_string(),
+            description: String::new(),
+            parameters: JsonSchema::default(),
+            agent: false,
+        }
+    }
+
+    /// A user-declared `mesh__` name is swept with the built-in mesh tools; names that
+    /// only look like one are not.
+    #[test]
+    fn mesh_function_sweeps_take_any_mesh_prefixed_declaration() {
+        let mut f = Functions::default();
+        f.append_declaration(undescribed_declaration("meshy__x"));
+        f.append_declaration(undescribed_declaration("Mesh__x"));
+        assert!(!f.has_mesh_functions());
+
+        f.append_declaration(undescribed_declaration("mesh__other"));
+        assert!(f.has_mesh_functions());
+
+        f.remove_mesh_functions();
+        assert!(!f.contains("mesh__other"));
+        assert!(f.contains("meshy__x"));
+        assert!(f.contains("Mesh__x"));
+        assert!(!f.has_mesh_functions());
+    }
+
+    #[test]
+    fn eval_routes_a_user_declared_mesh_prefixed_tool_to_the_mesh_handler() {
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.tool_scope
+            .functions
+            .append_declaration(undescribed_declaration("mesh__other"));
+
+        let out = run_async(call_with_args("mesh__other", json!({})).eval(&mut ctx)).unwrap();
+
+        assert_eq!(
+            out,
+            json!({
+                "status": "error",
+                "message": "The mesh is not on in this session. Run `.mesh on` in the REPL (it is session-scoped; config.yaml is not changed).",
+            })
+        );
     }
 
     #[test]

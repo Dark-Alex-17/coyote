@@ -2167,6 +2167,25 @@ mod tests {
         assert!(message.contains("interactive"));
     }
 
+    #[test]
+    fn whitelist_rejects_any_mesh_prefixed_tool_as_already_asynchronous() {
+        let rejection = whitelist_rejection("mesh__other").unwrap();
+        let message = rejection["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("'mesh__other' is already asynchronous; call it directly."),
+            "{message}"
+        );
+        for tool in ["meshy__x", "Mesh__x"] {
+            let message = whitelist_rejection(tool)
+                .map(|rejection| rejection["message"].to_string())
+                .unwrap_or_default();
+            assert!(
+                !message.contains("already asynchronous"),
+                "{tool}: {message}"
+            );
+        }
+    }
+
     /// The three file tools are kept off `job__start` by the same prefix refusal as the
     /// other six: `mesh__list`/`mesh__fetch` are synchronous with a timeout of their own
     /// and `mesh__request_access` is async through `mesh__collect`.
