@@ -714,9 +714,9 @@ mod tests {
 
     /// Only a `vault.yml` under an app dir is the secrets file; an app
     /// dir alone is not.
-    #[test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
-    fn a_local_vault_has_a_secrets_file_only_once_vault_yml_exists() {
+    async fn a_local_vault_has_a_secrets_file_only_once_vault_yml_exists() {
         let store = TempLocalVault::new("testing-secrets-file");
         let app_dir = store.dir.join("some-app");
         std::fs::create_dir_all(&app_dir).unwrap();

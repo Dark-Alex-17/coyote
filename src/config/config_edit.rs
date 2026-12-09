@@ -342,6 +342,16 @@ mod tests {
     }
 
     #[test]
+    fn append_after_last_item_without_trailing_newline() {
+        let edited = assert_appended("clients:\n- type: openai");
+        assert!(
+            edited
+                .starts_with("clients:\n- type: openai\n- type: openai-compatible\n  name: groq\n"),
+            "{edited}"
+        );
+    }
+
+    #[test]
     fn append_to_four_space_list() {
         let src = "clients:\n    - type: openai\n      api_key: x\nmodel: a\n";
         let edited = assert_appended(src);

@@ -566,8 +566,9 @@ mod tests {
         assert_eq!(store.vault.get_secret("direct", false).unwrap(), "s3cret");
     }
 
-    #[test]
-    fn setting_a_value_is_refused_in_sandbox() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn setting_a_value_is_refused_in_sandbox() {
         let vault = Vault {
             sandbox_mode: true,
             ..Vault::default()

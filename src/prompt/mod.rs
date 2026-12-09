@@ -1917,6 +1917,26 @@ mod tests {
 
     #[test]
     #[serial]
+    fn password_asks_masked_and_accepts_an_empty_answer() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Text(String::new())]);
+        assert_eq!(password(&prompter, "key? pm-pw1").unwrap(), "");
+        let recorded = prompter.requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].action, PromptAction::Password);
+        assert_eq!(recorded[0].question, "key? pm-pw1");
+    }
+
+    #[test]
+    #[serial]
+    fn a_cancelled_password_is_an_error() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Cancelled]);
+        let err = password(&prompter, "key? pm-pw2").unwrap_err();
+        assert!(PromptCancelled::caused(&err), "{err:#}");
+        assert!(!PromptCancelled::interrupted(&err), "{err:#}");
+    }
+
+    #[test]
+    #[serial]
     fn checkbox_rejects_an_answer_outside_the_options() {
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
             "a".to_string(),
